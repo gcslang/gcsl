@@ -115,7 +115,7 @@ Each name is computed only when it is needed, like any binding, so taking
 a value apart computes nothing. A list's length is checked when one of the
 pattern's names is first needed.
 
-A pattern declares locals only: it can't follow a field's place, be `mut`,
+A pattern declares locals only: it can't take a field's place, be `mut`,
 or have a type, and it can't rename a field. `for` takes the same patterns;
 see [Loops](~gcsl2/language/loops).
 

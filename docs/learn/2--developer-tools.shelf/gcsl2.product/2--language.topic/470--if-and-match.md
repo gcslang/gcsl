@@ -26,7 +26,8 @@ The condition is a `Bool`, written without parentheses. Nothing else counts
 as true or false: `if 1 { … }` is an error.
 
 A `{` after the condition always starts the body, so a condition can't
-contain a block unless the block is in parentheses: `if (x == {}) { … }`.
+contain a block unless the block is in parentheses:
+`if ({ let n = count * 2; n > 10 }) { … }`.
 
 `else` must be on the same line as the `}` before it. A line that starts
 with `else` is an error, whose diagnostic offers to join the lines.
