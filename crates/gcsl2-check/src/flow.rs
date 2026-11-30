@@ -50,12 +50,41 @@ pub(crate) struct Narrowing {
     ty: Ty,
 }
 
+/// What is known about a binding's type: that while it has the version
+/// numbered `seq`, its value is of type `ty`.
+#[derive(Clone)]
+pub(crate) struct Fact {
+    binding: BindingId,
+    seq: u64,
+    ty: Ty,
+}
+
+impl Fact {
+    /// That the version of the binding `read` was read, is of type `ty`.
+    pub(crate) fn about(read: &Read, ty: Ty) -> Self {
+        Self {
+            binding: read.binding,
+            seq: read.seq,
+            ty,
+        }
+    }
+}
+
+/// A name's read of a binding: which binding and version it read, and the
+/// type it was known to have then.
+#[derive(Clone, Debug)]
+pub(crate) struct Read {
+    pub(crate) binding: BindingId,
+    pub(crate) seq: u64,
+    pub(crate) ty: Ty,
+}
+
 /// What a condition tells about bindings' types: when it is true, and when
 /// it is false.
 #[derive(Default)]
 pub(crate) struct Facts {
-    pub(crate) when_true: Vec<(BindingId, Ty)>,
-    pub(crate) when_false: Vec<(BindingId, Ty)>,
+    pub(crate) when_true: Vec<Fact>,
+    pub(crate) when_false: Vec<Fact>,
 }
 
 impl Facts {
@@ -107,15 +136,15 @@ impl Checker {
             .map_or_else(|| binding.ty.clone(), |narrowing| narrowing.ty.clone())
     }
 
-    /// Takes `facts` as known from here on, while each binding keeps its
-    /// version.
-    pub(crate) fn assume(&mut self, facts: &[(BindingId, Ty)]) {
-        for (binding, ty) in facts {
-            let seq = self.scopes.bindings[binding.0].current.seq;
+    /// Takes `facts` as known from here on. Each holds while its binding
+    /// keeps the version it is about, so a fact about a binding that has
+    /// changed since it was learned tells nothing.
+    pub(crate) fn assume(&mut self, facts: &[Fact]) {
+        for fact in facts {
             self.narrowings.push(Narrowing {
-                binding: *binding,
-                seq,
-                ty: ty.clone(),
+                binding: fact.binding,
+                seq: fact.seq,
+                ty: fact.ty.clone(),
             });
         }
     }
@@ -124,7 +153,7 @@ impl Checker {
     /// to bindings from before it, and returns them.
     pub(crate) fn branch<T>(
         &mut self,
-        facts: &[(BindingId, Ty)],
+        facts: &[Fact],
         check: impl FnOnce(&mut Self) -> T,
     ) -> Branch<T> {
         let bindings_before = self.scopes.bindings.len();
@@ -278,7 +307,8 @@ impl Checker {
                 })
             },
         );
-        // After a branch that never finishes, what chose the other holds.
+        // After a branch that never finishes, what chose the other holds,
+        // unless the other changed the binding it is about.
         match diverges {
             [true, false] => self.assume(&facts.when_false),
             [false, true] => self.assume(&facts.when_true),
@@ -397,15 +427,13 @@ impl Checker {
                 let (Some(Expr::Name(name)), Some(ty)) = (is.operand(), is.ty()) else {
                     return Facts::default();
                 };
-                let (Some(id), Some(pattern)) =
-                    (self.binding_of(&name), self.type_expr(&ty, false))
+                let (Some(read), Some(pattern)) = (self.read_of(&name), self.type_expr(&ty, false))
                 else {
                     return Facts::default();
                 };
-                let ty = self.narrowed(id);
                 Facts {
-                    when_true: vec![(id, ty.intersect(&pattern))],
-                    when_false: vec![(id, ty.subtract(&pattern))],
+                    when_true: vec![Fact::about(&read, read.ty.intersect(&pattern))],
+                    when_false: vec![Fact::about(&read, read.ty.subtract(&pattern))],
                 }
             }
             Expr::Comparison(comparison) => {
@@ -425,13 +453,12 @@ impl Checker {
                     }
                     _ => return Facts::default(),
                 };
-                let Some(id) = self.binding_of(name) else {
+                let Some(read) = self.read_of(name) else {
                     return Facts::default();
                 };
-                let ty = self.narrowed(id);
                 let facts = Facts {
-                    when_true: vec![(id, ty.narrow_equal(&literal))],
-                    when_false: vec![(id, ty.subtract(&literal))],
+                    when_true: vec![Fact::about(&read, read.ty.narrow_equal(&literal))],
+                    when_false: vec![Fact::about(&read, read.ty.subtract(&literal))],
                 };
                 if *op == CompareOp::Eq {
                     facts
@@ -443,10 +470,10 @@ impl Checker {
         }
     }
 
-    /// The binding `name` refers to, without counting this as a use.
-    pub(crate) fn binding_of(&self, name: &NameRef) -> Option<BindingId> {
-        let (id, _) = self.scopes.lookup(&name.text()?)?;
-        Some(id)
+    /// What `name`, already checked, read: a fact about a name holds for
+    /// the version it read, even if the binding changed after.
+    pub(crate) fn read_of(&self, name: &NameRef) -> Option<Read> {
+        self.reads.get(&name.syntax().text_range()).cloned()
     }
 
     /// The literal type of `expr`, if it is a literal: a number, perhaps

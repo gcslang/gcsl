@@ -28,6 +28,7 @@ use gcsl2_syntax::ast::{
 use gcsl2_syntax::{SyntaxKind, SyntaxToken, name};
 
 use crate::expr::{Operand, Operands, quoted};
+use crate::flow::Read;
 use crate::suggest::{similar, splits};
 use crate::ty::ObjectTy;
 use crate::{Checker, SlotAt, Ty, Typed};
@@ -996,6 +997,12 @@ impl Checker {
         };
         self.warn_if_spread_differs(&name, id, found, span);
         let ty = self.narrowed(id);
+        let read = Read {
+            binding: id,
+            seq: self.scopes.bindings[id.0].current.seq,
+            ty: ty.clone(),
+        };
+        self.reads.insert(name_ref.syntax().text_range(), read);
         let binding = &mut self.scopes.bindings[id.0];
         binding.read = true;
         binding.current.read = true;

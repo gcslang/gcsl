@@ -424,6 +424,12 @@ fn conditions_narrow_types() {
             "let x = if true { 1 } else { none }\nif not (x is Int) { 0 } else { x }",
             "1",
         ),
+        // After a branch that always leaves a loop, what chose the other
+        // holds.
+        (
+            "let x = if true { 1 } else { none }\nfor _i in [1] { if x == none { break }; x + 1 }",
+            "[2]",
+        ),
     ]);
 }
 
@@ -949,6 +955,8 @@ failures! {
     pattern_with_a_type: "let [a]: Int = [1]\na",
     pattern_without_let: "mut [a] = [1]",
     rest_before_the_end: "let [...rest, a] = [1]\na",
+    narrowing_after_a_branch_that_leaves_forgets_a_changed_binding: "let mut x = if true { 1 } else { none }\n(for _i in [1] { if x == none { break } else { x := none }; x + 1 })[0]",
+    narrowing_forgets_a_binding_changed_in_its_condition: "let mut x = if true { 1 } else { none }\nif x is Int and ({ x := none; true }) { x + 1 } else { 0 }",
     match_uses_the_narrowed_type_outside_its_arm: "let x = if true { 1 } else { none }\nlet _y = match x { Int => x; None => 0 }\nx + 1",
 }
 

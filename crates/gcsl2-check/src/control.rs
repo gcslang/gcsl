@@ -29,7 +29,7 @@ use gcsl2_syntax::SyntaxNode;
 use gcsl2_syntax::ast::{BlockExpr, Expr, ForExpr, MatchArm, MatchExpr, Pattern, Stmt, WhileExpr};
 
 use crate::block::{BindingId, Version};
-use crate::flow::Branch;
+use crate::flow::{Branch, Fact};
 use crate::ty::Literal;
 use crate::{Checker, SlotAt, Ty, Typed};
 
@@ -45,7 +45,7 @@ impl Checker {
             .as_ref()
             .map_or(Typed::ERROR, |scrutinee| self.expr(scrutinee));
         let name = match &scrutinee_expr {
-            Some(Expr::Name(name)) => self.binding_of(name),
+            Some(Expr::Name(name)) => self.read_of(name),
             _ => None,
         };
         let slot = scrutinee.node.map(|node| self.slot(node));
@@ -94,7 +94,10 @@ impl Checker {
                         .with_primary_label(label),
                 );
             }
-            let facts: Vec<_> = name.map(|id| (id, matched.clone())).into_iter().collect();
+            let facts: Vec<_> = name
+                .iter()
+                .map(|read| Fact::about(read, matched.clone()))
+                .collect();
             self.plan_open(control);
             let branch = self.branch(&facts, |this| arm_value(this, &arm, control));
             plans.push(self.plan_close(control));

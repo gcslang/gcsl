@@ -40,7 +40,7 @@ pub use ty::{ObjectTy, Ty};
 
 use crate::block::{BindingId, Scopes, Version};
 use crate::control::LoopContext;
-use crate::flow::Narrowing;
+use crate::flow::{Narrowing, Read};
 
 /// The result of checking.
 #[derive(Debug)]
@@ -75,6 +75,7 @@ pub fn check(file: FileId, root: &Root) -> Checked {
         diverging: false,
         loops: Vec::new(),
         control: false,
+        reads: std::collections::HashMap::new(),
     };
     let statements: Vec<_> = root.statements().collect();
     let span = checker.span(root.syntax());
@@ -152,6 +153,8 @@ pub(crate) struct Checker {
     /// one, where `break` and `continue` can be used. Each expression
     /// takes this when it is checked, so it applies to one expression.
     control: bool,
+    /// What each name checked read, by the name's place in the source.
+    reads: std::collections::HashMap<gcsl2_diagnostics::TextRange, Read>,
 }
 
 impl Checker {
