@@ -1,0 +1,15 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let [a]: Int = [1]\\na\")"
+---
+error: a pattern cannot have a type
+  ╭▸ input:1:8
+  │
+1 │ let [a]: Int = [1]
+  │        ━━━━━
+  ╰╴
+help: remove the type
+  ╭╴
+1 - let [a]: Int = [1]
+1 + let [a] = [1]
+  ╰╴

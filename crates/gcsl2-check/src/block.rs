@@ -20,9 +20,10 @@ use std::sync::Arc;
 
 use gcsl2_diagnostics::{Applicability, Diagnostic, Edit, Span, TextRange};
 use gcsl2_runtime::ir::{FieldSource, NodeKind, ObjectNode};
+use gcsl2_runtime::{Int, Sequence, Value};
 use gcsl2_syntax::ast::{
-    AssignOp, Assignment, Binding, Expr, ExprStmt, NameRef, Pattern, PrefixOp, Spread, Stmt,
-    TypeAnnotation,
+    AssignOp, Assignment, Binding, Expr, ExprStmt, ListPatternItem, NameRef, Pattern, PrefixOp,
+    Spread, Stmt, TypeAnnotation,
 };
 use gcsl2_syntax::{SyntaxKind, SyntaxToken, name};
 
@@ -366,6 +367,10 @@ impl Checker {
 
     /// `x = 1`, `let x = 1`, and their `mut` forms.
     fn binding(&mut self, binding: &Binding) {
+        if let Some(pattern) = binding.pattern() {
+            self.destructure(binding, &pattern);
+            return;
+        }
         // The value first, so that a name in it refers to an earlier
         // binding: `let x = x + 1` uses the `x` from before.
         let declaring = binding.name().and_then(|name| name.text()).map(Arc::from);
@@ -508,17 +513,225 @@ impl Checker {
     }
 
     /// Declares the names in `pattern`, whose value is held in `slot` and
-    /// has type `ty`, as locals of the current scope.
+    /// has type `ty`, as locals of the current scope. Each name gets a slot
+    /// of its own, so a pattern stays as lazy as the value it takes apart:
+    /// a list pattern checks the list's length only when one of its names
+    /// is first needed.
     pub(crate) fn declare_pattern(&mut self, pattern: &Pattern, slot: Option<SlotAt>, ty: Ty) {
+        let span = self.span(pattern.syntax());
         match pattern {
             Pattern::Name(name) => {
                 let Some(text) = name.text() else {
                     return;
                 };
-                let span = self.span(name.syntax());
                 self.declare_local(text.into(), span, slot, ty);
             }
+            Pattern::Object(object) => {
+                let object_ty = match ty.widen() {
+                    Ty::Object(object_ty) => Some(object_ty),
+                    Ty::Error => None,
+                    other => {
+                        self.report(
+                            Diagnostic::error(
+                                format!(
+                                    "`{{ … }}` takes fields from an object, not from {}",
+                                    other.with_article()
+                                ),
+                                span,
+                            )
+                            .with_primary_label(format!("this takes {}", other.with_article())),
+                        );
+                        None
+                    }
+                };
+                for name in object.names() {
+                    let Some(text) = name.text() else {
+                        continue;
+                    };
+                    let name_span = self.span(name.syntax());
+                    let (field_slot, field_ty) = match &object_ty {
+                        None => (None, Ty::Error),
+                        Some(object_ty) => match object_ty.field(&text) {
+                            Some((index, field_ty)) => {
+                                let field_ty = field_ty.clone();
+                                let field_slot = slot.map(|slot| {
+                                    let object = self.load(slot, name_span);
+                                    let index =
+                                        u32::try_from(index).expect("fewer than 2 ** 32 fields");
+                                    let node = self.add(NodeKind::Field(object, index), name_span);
+                                    self.slot(node)
+                                });
+                                (field_slot, field_ty)
+                            }
+                            None => {
+                                self.missing_field_in_pattern(object_ty, &text, name_span);
+                                (None, Ty::Error)
+                            }
+                        },
+                    };
+                    self.declare_local(text.into(), name_span, field_slot, field_ty);
+                }
+            }
+            Pattern::List(list) => {
+                let element = match ty.widen() {
+                    Ty::List(element) => Some((*element).clone()),
+                    Ty::Error => None,
+                    other => {
+                        self.report(
+                            Diagnostic::error(
+                                format!(
+                                    "`[…]` takes items from a list, not from {}",
+                                    other.with_article()
+                                ),
+                                span,
+                            )
+                            .with_primary_label(format!("this takes {}", other.with_article())),
+                        );
+                        None
+                    }
+                };
+                let items: Vec<ListPatternItem> = list.items().collect();
+                let count = items
+                    .iter()
+                    .filter(|item| matches!(item, ListPatternItem::Pattern(_)))
+                    .count();
+                let rest = items.len() > count;
+                // A rest anywhere but last, or more than one, has been
+                // reported by the parser.
+                let well_formed = items.len() <= count + 1
+                    && items[..count]
+                        .iter()
+                        .all(|item| matches!(item, ListPatternItem::Pattern(_)));
+                let checked = match (&element, slot) {
+                    (Some(_), Some(slot)) if well_formed => {
+                        let list = self.load(slot, span);
+                        let node = self.add(NodeKind::CheckLength { list, count, rest }, span);
+                        Some(self.slot(node))
+                    }
+                    _ => None,
+                };
+                let element = element.unwrap_or(Ty::Error);
+                let mut position: usize = 0;
+                for item in items {
+                    match item {
+                        ListPatternItem::Pattern(pattern) => {
+                            let item_span = self.span(pattern.syntax());
+                            let index = i64::try_from(position).expect("fewer than 2 ** 63 items");
+                            let item_slot = checked.map(|checked| {
+                                let list = self.load(checked, item_span);
+                                let index = self
+                                    .add(NodeKind::Const(Value::Int(Int::from(index))), item_span);
+                                let node = self
+                                    .add(NodeKind::Index(Sequence::List, list, index), item_span);
+                                self.slot(node)
+                            });
+                            self.declare_pattern(&pattern, item_slot, element.clone());
+                            position += 1;
+                        }
+                        ListPatternItem::Rest(rest) => {
+                            let Some(name) = rest.name() else {
+                                continue;
+                            };
+                            let Some(text) = name.text() else {
+                                continue;
+                            };
+                            let rest_span = self.span(rest.syntax());
+                            let start = i64::try_from(position).expect("fewer than 2 ** 63 items");
+                            let rest_slot = checked.map(|checked| {
+                                let list = self.load(checked, rest_span);
+                                let start = self
+                                    .add(NodeKind::Const(Value::Int(Int::from(start))), rest_span);
+                                let range = self.add(
+                                    NodeKind::Range {
+                                        start: Some(start),
+                                        end: None,
+                                        inclusive: false,
+                                    },
+                                    rest_span,
+                                );
+                                let node = self
+                                    .add(NodeKind::Slice(Sequence::List, list, range), rest_span);
+                                self.slot(node)
+                            });
+                            let name_span = self.span(name.syntax());
+                            let rest_ty = Ty::List(Arc::new(element.clone()));
+                            self.declare_local(text.into(), name_span, rest_slot, rest_ty);
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    /// Reports a field an object pattern names that the object lacks.
+    fn missing_field_in_pattern(&mut self, object_ty: &ObjectTy, name: &str, span: Span) {
+        let mut diagnostic =
+            Diagnostic::error(format!("this object has no field {}", quoted(name)), span)
+                .with_note(format!(
+                    "the object is `{}`",
+                    Ty::Object(Arc::new(object_ty.clone()))
+                ));
+        let names = object_ty.fields().iter().map(|(name, _)| &**name);
+        if let Some(similar) = similar(name, names) {
+            diagnostic = diagnostic.with_possible_suggestion(
+                format!("a field with a similar name exists: {}", quoted(similar)),
+                span,
+                name::display(similar),
+            );
+        }
+        self.report(diagnostic);
+    }
+
+    /// `let pattern = value`, which takes the value apart.
+    fn destructure(&mut self, binding: &Binding, pattern: &Pattern) {
+        let value = binding
+            .value()
+            .map_or(Typed::ERROR, |value| self.expr(&value));
+        let pattern_span = self.span(pattern.syntax());
+        let mut ok = true;
+        if binding.let_token().is_none() {
+            // `mut [a] = …` meant locals too: `let` replaces the `mut`.
+            let (at, replacement) = match binding.mut_token() {
+                Some(token) => (token.text_range(), "let"),
+                None => (
+                    TextRange::empty(binding.syntax().text_range().start()),
+                    "let ",
+                ),
+            };
+            self.report(
+                Diagnostic::error("only `let` can take a value apart", pattern_span)
+                    .with_note("a field needs a name of its own")
+                    .with_suggestion(
+                        "to declare locals, start with `let`",
+                        Span::new(self.file, at),
+                        replacement,
+                    ),
+            );
+            ok = false;
+        } else if let Some(token) = binding.mut_token() {
+            let mut_span = Span::new(self.file, with_following_space(&token));
+            self.report(
+                Diagnostic::error("a pattern cannot be `mut`", mut_span)
+                    .with_note(
+                        "to change a name it gives, declare a `let mut` binding with its value",
+                    )
+                    .with_suggestion("remove `mut`", mut_span, ""),
+            );
+            ok = false;
+        }
+        if let Some(ty) = binding.ty() {
+            let ty_span = self.span(ty.syntax());
+            self.report(
+                Diagnostic::error("a pattern cannot have a type", ty_span).with_suggestion(
+                    "remove the type",
+                    ty_span,
+                    "",
+                ),
+            );
+            ok = false;
+        }
+        let slot = value.node.filter(|_| ok).map(|node| self.slot(node));
+        self.declare_pattern(pattern, slot, value.ty);
     }
 
     /// Declares the local `name`, declared at `name_span`, whose value is

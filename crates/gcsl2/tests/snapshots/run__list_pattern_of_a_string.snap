@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let [c] = \\\"a\\\"\\nc\")"
+---
+error: `[…]` takes items from a list, not from a `String`
+  ╭▸ input:1:5
+  │
+1 │ let [c] = "a"
+  ╰╴    ━━━ this takes a `String`

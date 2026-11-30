@@ -1,0 +1,30 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"let [...rest, last] = xs\")"
+---
+Root@0..24
+  Binding@0..24
+    LetKw@0..3 "let"
+    Whitespace@3..4 " "
+    ListPattern@4..19
+      LBracket@4..5 "["
+      RestPattern@5..12
+        Dot3@5..8 "..."
+        Name@8..12
+          Ident@8..12 "rest"
+      Comma@12..13 ","
+      Whitespace@13..14 " "
+      Name@14..18
+        Ident@14..18 "last"
+      RBracket@18..19 "]"
+    Whitespace@19..20 " "
+    Eq@20..21 "="
+    Whitespace@21..22 " "
+    NameRef@22..24
+      Ident@22..24 "xs"
+
+error: `...` takes the items left, so it must come last
+  ╭▸ input:1:6
+  │
+1 │ let [...rest, last] = xs
+  ╰╴     ━━━

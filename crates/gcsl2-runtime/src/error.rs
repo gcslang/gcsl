@@ -58,6 +58,16 @@ pub enum ErrorKind {
         /// Its length.
         len: usize,
     },
+    /// A list pattern was given a list of the wrong length.
+    PatternLength {
+        /// How many items it names.
+        wanted: usize,
+        /// Whether it takes the items left, so that it takes at least
+        /// `wanted`.
+        rest: bool,
+        /// How many the list has.
+        len: usize,
+    },
     /// A slice's range reached past either end of a list or string, or
     /// ended before it started.
     SliceOutOfRange {
@@ -105,6 +115,24 @@ impl EvalError {
                     &format!("this is {index}, but {}", sequence.describe(*len)),
                 )
                 .with_note("a negative index counts from the end, so `-1` is the last");
+            }
+            ErrorKind::PatternLength { wanted, rest, len } => {
+                let takes = match (rest, wanted) {
+                    (false, 1) => "1 item".to_owned(),
+                    (false, wanted) => format!("{wanted} items"),
+                    (true, 1) => "at least 1 item".to_owned(),
+                    (true, wanted) => format!("at least {wanted} items"),
+                };
+                let mut diagnostic = error(
+                    "this pattern does not fit the list",
+                    &format!("this takes {takes}, but {}", Sequence::List.describe(*len)),
+                );
+                if !rest {
+                    diagnostic = diagnostic.with_help(
+                        "to take the items left as a list, end the pattern with `...rest`",
+                    );
+                }
+                return diagnostic;
             }
             ErrorKind::SliceOutOfRange {
                 range,

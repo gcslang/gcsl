@@ -1,0 +1,32 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"let { name: n } = pkg\")"
+---
+Root@0..21
+  Binding@0..21
+    LetKw@0..3 "let"
+    Whitespace@3..4 " "
+    ObjectPattern@4..15
+      LBrace@4..5 "{"
+      Whitespace@5..6 " "
+      Name@6..10
+        Ident@6..10 "name"
+      Error@10..13
+        Colon@10..11 ":"
+        Whitespace@11..12 " "
+        Ident@12..13 "n"
+      Whitespace@13..14 " "
+      RBrace@14..15 "}"
+    Whitespace@15..16 " "
+    Eq@16..17 "="
+    Whitespace@17..18 " "
+    NameRef@18..21
+      Ident@18..21 "pkg"
+
+error: a field cannot be renamed in a pattern
+  ╭▸ input:1:11
+  │
+1 │ let { name: n } = pkg
+  │           ━
+  │
+  ╰ note: an object pattern names the fields it takes

@@ -741,6 +741,47 @@ fn long_loops_do_not_overflow_the_stack() {
 }
 
 #[test]
+fn destructuring() {
+    programs(&[
+        (
+            "let pkg = { name = \"zlib\"; version = 2 }\nlet { name; version } = pkg\n\"{name} {version}\"",
+            r#""zlib 2""#,
+        ),
+        ("let { name } = { name = 1; other = 2 }\nname", "1"),
+        (
+            "let [first, ...rest] = [1, 2, 3]\n[first, rest]",
+            "[1, [2, 3]]",
+        ),
+        ("let [a, b] = [1, 2]\na + b", "3"),
+        ("let [...all] = [1, 2]\nall", "[1, 2]"),
+        ("let [a, ...rest] = [1]\n[a] + rest", "[1]"),
+        ("let [[a, b], [c]] = [[1, 2], [3]]\na + b + c", "6"),
+        ("let [{ x }] = [{ x = 4 }]\nx", "4"),
+        ("for [a, b] in [[1, 2], [3, 4]] { a * b }", "[2, 12]"),
+        (
+            "let pairs = [{ k = \"a\"; v = 1 }]\nfor { k; v } in pairs { \"{k}{v}\" }",
+            r#"["a1"]"#,
+        ),
+        ("for i, [a] in [[5], [6]] { i + a }", "[5, 7]"),
+        // The names are declared after the value, so it uses older ones.
+        (
+            "let a = 1\nlet b = 2\nlet [a2, b2] = [b, a]\n[a2, b2]",
+            "[2, 1]",
+        ),
+    ]);
+}
+
+#[test]
+fn destructuring_is_lazy() {
+    programs(&[
+        // The length is checked only when a name is needed.
+        ("let [_a, _b] = [1, 2, 3]\n5", "5"),
+        ("let [_x, ...more] = [1 // 0, 2]\nmore", "[2]"),
+        ("let { a } = { a = 1; b = 1 // 0 }\na", "1"),
+    ]);
+}
+
+#[test]
 fn values_nobody_needs_are_never_computed() {
     programs(&[
         ("{ a = 1; b = 1 // 0 }.a", "1"),
@@ -899,6 +940,15 @@ failures! {
     loop_that_changes_nothing: "let xs = [1]\nfor x in xs { x + 1 }\n2",
     loop_changing_a_binding_to_another_type: "let mut found = none\nfor x in [3, 8] { if x > 5 { found := x; break } }\nfound",
     loop_changing_only_its_own_binding: "let mut x = 1\nfor i in [1] { let mut x = 5; x += i; let _y = x }\nx",
+    list_pattern_too_short: "let [a, b] = [1, 2, 3]\na + b",
+    list_pattern_too_long: "let [a, b, ...rest] = [1]\n[a, b] + rest",
+    object_pattern_missing_a_field: "let { nmae } = { name = 1 }\nnmae",
+    object_pattern_of_a_number: "let { a } = 1\na",
+    list_pattern_of_a_string: "let [c] = \"a\"\nc",
+    mutable_pattern: "let mut [a] = [1]\na",
+    pattern_with_a_type: "let [a]: Int = [1]\na",
+    pattern_without_let: "mut [a] = [1]",
+    rest_before_the_end: "let [...rest, a] = [1]\na",
     match_uses_the_narrowed_type_outside_its_arm: "let x = if true { 1 } else { none }\nlet _y = match x { Int => x; None => 0 }\nx + 1",
 }
 

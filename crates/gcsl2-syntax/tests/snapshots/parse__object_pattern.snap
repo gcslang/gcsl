@@ -1,0 +1,24 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"let { name; version } = pkg\")"
+---
+Root@0..27
+  Binding@0..27
+    LetKw@0..3 "let"
+    Whitespace@3..4 " "
+    ObjectPattern@4..21
+      LBrace@4..5 "{"
+      Whitespace@5..6 " "
+      Name@6..10
+        Ident@6..10 "name"
+      Semicolon@10..11 ";"
+      Whitespace@11..12 " "
+      Name@12..19
+        Ident@12..19 "version"
+      Whitespace@19..20 " "
+      RBrace@20..21 "}"
+    Whitespace@21..22 " "
+    Eq@22..23 "="
+    Whitespace@23..24 " "
+    NameRef@24..27
+      Ident@24..27 "pkg"

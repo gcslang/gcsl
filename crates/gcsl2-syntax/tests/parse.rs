@@ -176,6 +176,16 @@ cases! {
     for_over_a_brace: "for x in { a = 1 } { x }",
     while_loop: "while n > 0 { n -= 1 }",
     break_with_a_value: "for x in xs { break 1 }",
+
+    // Patterns.
+    object_pattern: "let { name; version } = pkg",
+    object_pattern_across_lines: "let {\n  name\n  version\n} = pkg",
+    object_pattern_with_commas: "let { name, version } = pkg",
+    object_pattern_renaming_a_field: "let { name: n } = pkg",
+    list_pattern: "let [first, [a, b], ...rest] = xs",
+    rest_before_the_end: "let [...rest, last] = xs",
+    two_rests: "let [...a, ...b] = xs",
+    patterns_in_for: "for [a, b] in pairs { a }; for i, { name } in pkgs { name }",
 }
 
 #[test]

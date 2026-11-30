@@ -1,0 +1,35 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"let [first, [a, b], ...rest] = xs\")"
+---
+Root@0..33
+  Binding@0..33
+    LetKw@0..3 "let"
+    Whitespace@3..4 " "
+    ListPattern@4..28
+      LBracket@4..5 "["
+      Name@5..10
+        Ident@5..10 "first"
+      Comma@10..11 ","
+      Whitespace@11..12 " "
+      ListPattern@12..18
+        LBracket@12..13 "["
+        Name@13..14
+          Ident@13..14 "a"
+        Comma@14..15 ","
+        Whitespace@15..16 " "
+        Name@16..17
+          Ident@16..17 "b"
+        RBracket@17..18 "]"
+      Comma@18..19 ","
+      Whitespace@19..20 " "
+      RestPattern@20..27
+        Dot3@20..23 "..."
+        Name@23..27
+          Ident@23..27 "rest"
+      RBracket@27..28 "]"
+    Whitespace@28..29 " "
+    Eq@29..30 "="
+    Whitespace@30..31 " "
+    NameRef@31..33
+      Ident@31..33 "xs"

@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let { a } = 1\\na\")"
+---
+error: `{ … }` takes fields from an object, not from an `Int`
+  ╭▸ input:1:5
+  │
+1 │ let { a } = 1
+  ╰╴    ━━━━━ this takes an `Int`

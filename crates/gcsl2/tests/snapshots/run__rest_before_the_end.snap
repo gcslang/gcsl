@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let [...rest, a] = [1]\\na\")"
+---
+error: `...` takes the items left, so it must come last
+  ╭▸ input:1:6
+  │
+1 │ let [...rest, a] = [1]
+  ╰╴     ━━━

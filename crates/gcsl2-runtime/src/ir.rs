@@ -406,6 +406,16 @@ pub enum NodeKind {
     Index(Sequence, NodeId, NodeId),
     /// The items or characters of a list or string in a range.
     Slice(Sequence, NodeId, NodeId),
+    /// A list, if it has `count` items, or at least that many if `rest` is
+    /// set; otherwise a failure, as a list pattern needs.
+    CheckLength {
+        /// The list.
+        list: NodeId,
+        /// How many items it must have.
+        count: usize,
+        /// Whether it may have more.
+        rest: bool,
+    },
     /// Whether the second value holds the first, or does not if `negate`
     /// is set.
     Contains {
@@ -463,6 +473,7 @@ impl NodeKind {
             | NodeKind::IntToFloat(operand)
             | NodeKind::Not(operand)
             | NodeKind::Is(_, operand)
+            | NodeKind::CheckLength { list: operand, .. }
             | NodeKind::Field(operand, _) => (Some(*operand), None, &[]),
             NodeKind::Object(object) => (None, None, &object.spreads),
             NodeKind::Arith(_, _, lhs, rhs)

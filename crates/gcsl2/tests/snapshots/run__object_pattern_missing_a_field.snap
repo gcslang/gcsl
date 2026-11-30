@@ -1,0 +1,16 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let { nmae } = { name = 1 }\\nnmae\")"
+---
+error: this object has no field `nmae`
+  ╭▸ input:1:7
+  │
+1 │ let { nmae } = { name = 1 }
+  │       ━━━━
+  │
+  ╰ note: the object is `{ name: Int }`
+help: a field with a similar name exists: `name`
+  ╭╴
+1 - let { nmae } = { name = 1 }
+1 + let { name } = { name = 1 }
+  ╰╴

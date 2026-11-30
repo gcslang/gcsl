@@ -1,0 +1,16 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let mut [a] = [1]\\na\")"
+---
+error: a pattern cannot be `mut`
+  ╭▸ input:1:5
+  │
+1 │ let mut [a] = [1]
+  │     ━━━━
+  │
+  ╰ note: to change a name it gives, declare a `let mut` binding with its value
+help: remove `mut`
+  ╭╴
+1 - let mut [a] = [1]
+1 + let [a] = [1]
+  ╰╴

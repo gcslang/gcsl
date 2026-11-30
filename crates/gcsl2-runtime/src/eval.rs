@@ -802,6 +802,28 @@ impl<'p> Machine<'p> {
                 };
                 Ok(Value::Bool(found != negate))
             }
+            &NodeKind::CheckLength { count, rest, .. } => {
+                let Value::List(list) = self.pop() else {
+                    unreachable!("the checker guarantees a list");
+                };
+                let fits = if rest {
+                    list.len() >= count
+                } else {
+                    list.len() == count
+                };
+                if fits {
+                    Ok(Value::List(list))
+                } else {
+                    Err(EvalError {
+                        kind: ErrorKind::PatternLength {
+                            wanted: count,
+                            rest,
+                            len: list.len(),
+                        },
+                        span: node.span,
+                    })
+                }
+            }
             NodeKind::Is(tests, _) => {
                 let value = self.pop();
                 Ok(Value::Bool(tests.iter().any(|test| passes(test, &value))))

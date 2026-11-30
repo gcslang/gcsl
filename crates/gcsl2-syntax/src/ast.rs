@@ -73,9 +73,19 @@ impl Binding {
         token(&self.0, SyntaxKind::MutKw)
     }
 
-    /// The name declared.
+    /// The name declared, unless a pattern is.
     pub fn name(&self) -> Option<Name> {
         self.0.children().find_map(Name::cast)
+    }
+
+    /// The pattern declared, if it is not a name.
+    pub fn pattern(&self) -> Option<Pattern> {
+        self.0
+            .children()
+            .find_map(|node| match Pattern::cast(node)? {
+                Pattern::Name(_) => None,
+                pattern => Some(pattern),
+            })
     }
 
     /// The type written for it, if any.
@@ -177,7 +187,8 @@ impl ExprStmt {
 pub struct Name(SyntaxNode);
 
 impl Name {
-    fn cast(node: SyntaxNode) -> Option<Self> {
+    /// `node` as a name, if it is one.
+    pub fn cast(node: SyntaxNode) -> Option<Self> {
         (node.kind() == SyntaxKind::Name).then_some(Self(node))
     }
 
@@ -797,11 +808,15 @@ impl IfExpr {
     }
 }
 
-/// What declares names: a name, for now.
+/// What declares names: a name, or a pattern that takes a value apart.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Pattern {
     /// A name.
     Name(Name),
+    /// `{ name; version }`.
+    Object(ObjectPattern),
+    /// `[first, ...rest]`.
+    List(ListPattern),
 }
 
 impl Pattern {
@@ -809,6 +824,8 @@ impl Pattern {
     pub fn cast(node: SyntaxNode) -> Option<Self> {
         Some(match node.kind() {
             SyntaxKind::Name => Pattern::Name(Name(node)),
+            SyntaxKind::ObjectPattern => Pattern::Object(ObjectPattern(node)),
+            SyntaxKind::ListPattern => Pattern::List(ListPattern(node)),
             _ => return None,
         })
     }
@@ -817,7 +834,57 @@ impl Pattern {
     pub fn syntax(&self) -> &SyntaxNode {
         match self {
             Pattern::Name(name) => &name.0,
+            Pattern::Object(pattern) => &pattern.0,
+            Pattern::List(pattern) => &pattern.0,
         }
+    }
+}
+
+/// `{ name; version }`: takes the fields it names from an object.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ObjectPattern(SyntaxNode);
+
+impl ObjectPattern {
+    /// The fields' names, in order.
+    pub fn names(&self) -> impl Iterator<Item = Name> {
+        self.0.children().filter_map(Name::cast)
+    }
+}
+
+/// `[first, second, ...rest]`: takes the items of a list by position.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ListPattern(SyntaxNode);
+
+/// An item of a list pattern.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum ListPatternItem {
+    /// One item, taken apart by a pattern.
+    Pattern(Pattern),
+    /// `...rest`: the items left.
+    Rest(RestPattern),
+}
+
+impl ListPattern {
+    /// The items, in order.
+    pub fn items(&self) -> impl Iterator<Item = ListPatternItem> {
+        self.0.children().filter_map(|node| {
+            if node.kind() == SyntaxKind::RestPattern {
+                Some(ListPatternItem::Rest(RestPattern(node)))
+            } else {
+                Pattern::cast(node).map(ListPatternItem::Pattern)
+            }
+        })
+    }
+}
+
+/// `...rest` in a list pattern.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct RestPattern(SyntaxNode);
+
+impl RestPattern {
+    /// The name the items left are given.
+    pub fn name(&self) -> Option<Name> {
+        self.0.children().find_map(Name::cast)
     }
 }
 
@@ -1122,5 +1189,8 @@ syntax_accessors!(
     WhileExpr,
     ForExpr,
     BreakExpr,
-    ContinueExpr
+    ContinueExpr,
+    ObjectPattern,
+    ListPattern,
+    RestPattern
 );

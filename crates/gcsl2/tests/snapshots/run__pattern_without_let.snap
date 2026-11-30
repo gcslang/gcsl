@@ -1,0 +1,16 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"mut [a] = [1]\")"
+---
+error: only `let` can take a value apart
+  ╭▸ input:1:5
+  │
+1 │ mut [a] = [1]
+  │     ━━━
+  │
+  ╰ note: a field needs a name of its own
+help: to declare locals, start with `let`
+  ╭╴
+1 - mut [a] = [1]
+1 + let [a] = [1]
+  ╰╴

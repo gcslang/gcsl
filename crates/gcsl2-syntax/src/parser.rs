@@ -608,10 +608,13 @@ impl Parser<'_> {
             self.bump();
         }
         let name = self.current_range();
+        let mut pattern_depth = 0;
         if self.current().is_name() {
             self.start(SyntaxKind::Name);
             self.name_token();
             self.finish();
+        } else if matches!(self.current(), SyntaxKind::LBrace | SyntaxKind::LBracket) {
+            pattern_depth = self.pattern();
         } else {
             let span = self.current_span();
             let found = self.current().describe();
@@ -656,7 +659,7 @@ impl Parser<'_> {
             0
         };
         self.finish();
-        depth
+        depth.max(pattern_depth)
     }
 
     /// Reports `x+= 1`, which reads as the name `x+` followed by `=`, if the
@@ -1559,19 +1562,166 @@ impl Parser<'_> {
     /// A pattern, which declares names: a name, for now. Returns its
     /// depth.
     fn pattern(&mut self) -> u32 {
-        if self.current().is_name() {
-            self.start(SyntaxKind::Name);
-            self.name_token();
-            self.finish();
-            return 1;
+        use SyntaxKind as K;
+        match self.current() {
+            kind if kind.is_name() => {
+                self.start(K::Name);
+                self.name_token();
+                self.finish();
+                1
+            }
+            K::LBrace => self.object_pattern(),
+            K::LBracket => self.list_pattern(),
+            _ => {
+                let span = self.current_span();
+                let found = self.current().describe();
+                self.report(Diagnostic::error(
+                    format!("expected a name or a pattern, found {found}"),
+                    span,
+                ));
+                0
+            }
         }
-        let span = self.current_span();
-        let found = self.current().describe();
-        self.report(Diagnostic::error(
-            format!("expected a name, found {found}"),
-            span,
-        ));
-        0
+    }
+
+    /// `{ name; version }`: names of fields, separated as statements are.
+    /// Returns its depth.
+    fn object_pattern(&mut self) -> u32 {
+        use SyntaxKind as K;
+        let open = self.current_range();
+        self.start(K::ObjectPattern);
+        self.bump();
+        self.bracketed(K::RBrace, true, |parser| {
+            while !parser.too_deep {
+                match parser.current() {
+                    K::Eof | K::RBrace => break,
+                    K::Semicolon => parser.bump(),
+                    K::Comma => {
+                        let span = parser.current_span();
+                        parser.report(
+                            Diagnostic::error(
+                                "the names in an object pattern are separated by `;`, not `,`",
+                                span,
+                            )
+                            .with_suggestion("use `;`", span, ";"),
+                        );
+                        parser.bump_error();
+                    }
+                    kind if kind.is_name() => {
+                        parser.start(K::Name);
+                        parser.name_token();
+                        parser.finish();
+                        if parser.current() == K::Colon {
+                            let span = parser.current_span();
+                            parser.report(
+                                Diagnostic::error("a field cannot be renamed in a pattern", span)
+                                    .with_note("an object pattern names the fields it takes"),
+                            );
+                            parser.skip_rest_of_statement();
+                        } else {
+                            parser.end_of_statement();
+                        }
+                    }
+                    kind => {
+                        let span = parser.current_span();
+                        parser.report(Diagnostic::error(
+                            format!("expected a field's name, found {}", kind.describe()),
+                            span,
+                        ));
+                        if is_closing(kind) {
+                            break;
+                        }
+                        parser.skip_rest_of_statement();
+                    }
+                }
+            }
+        });
+        if !self.too_deep {
+            self.close(open, K::RBrace);
+        }
+        self.finish();
+        2
+    }
+
+    /// `[first, second, ...rest]`. Returns its depth.
+    fn list_pattern(&mut self) -> u32 {
+        use SyntaxKind as K;
+        let open = self.current_range();
+        self.start(K::ListPattern);
+        self.bump();
+        let inner = self.bracketed(K::RBracket, false, |parser| {
+            parser.nested(|parser| {
+                let mut deepest = 0;
+                let mut rest: Option<TextRange> = None;
+                while !parser.too_deep {
+                    match parser.current() {
+                        K::Eof | K::RBracket => break,
+                        kind if is_closing(kind) => break,
+                        K::Dot3 => {
+                            let dots = parser.current_range();
+                            parser.start(K::RestPattern);
+                            parser.bump();
+                            if parser.current().is_name() {
+                                parser.start(K::Name);
+                                parser.name_token();
+                                parser.finish();
+                            } else {
+                                let span = parser.current_span();
+                                let found = parser.current().describe();
+                                parser.report(Diagnostic::error(
+                                    format!("expected a name after `...`, found {found}"),
+                                    span,
+                                ));
+                            }
+                            parser.finish();
+                            if let Some(first) = rest {
+                                parser.report(
+                                    Diagnostic::error(
+                                        "a list pattern can only have one `...`",
+                                        parser.span(dots),
+                                    )
+                                    .with_label(parser.span(first), "the first is here"),
+                                );
+                            }
+                            rest = Some(dots);
+                        }
+                        _ => {
+                            let before = parser.index;
+                            if let Some(first) = rest {
+                                parser.report(Diagnostic::error(
+                                    "`...` takes the items left, so it must come last",
+                                    parser.span(first),
+                                ));
+                                rest = None;
+                            }
+                            deepest = deepest.max(parser.pattern());
+                            if parser.index == before {
+                                parser.bump_error();
+                            }
+                        }
+                    }
+                    match parser.current() {
+                        K::Comma => parser.bump(),
+                        K::Eof | K::RBracket => break,
+                        kind if is_closing(kind) => break,
+                        kind => {
+                            let span = parser.current_span();
+                            parser.report(Diagnostic::error(
+                                format!("expected `,` or `]`, found {}", kind.describe()),
+                                span,
+                            ));
+                            parser.bump_error();
+                        }
+                    }
+                }
+                Some(deepest)
+            })
+        });
+        if !self.too_deep {
+            self.close(open, K::RBracket);
+        }
+        self.finish();
+        inner.unwrap_or(0) + 1
     }
 
     /// `match x { T => … }`. Returns its depth.
