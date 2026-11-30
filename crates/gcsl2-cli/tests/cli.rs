@@ -19,6 +19,13 @@ fn eval_prints_the_value() {
 }
 
 #[test]
+fn an_expression_can_start_with_a_minus() {
+    let output = gcsl2(&["eval", "-7 // 2"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "-4\n");
+}
+
+#[test]
 fn eval_reports_errors_on_standard_error_and_fails() {
     let output = gcsl2(&["eval", "--color", "never", "1 / 0"]);
     assert_eq!(output.status.code(), Some(1));

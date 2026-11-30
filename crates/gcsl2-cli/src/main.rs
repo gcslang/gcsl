@@ -24,6 +24,7 @@ enum Command {
     /// Evaluate an expression and print its value.
     Eval {
         /// The expression.
+        #[arg(allow_hyphen_values = true)]
         expression: String,
     },
 }
