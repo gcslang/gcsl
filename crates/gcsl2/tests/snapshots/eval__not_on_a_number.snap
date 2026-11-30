@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/eval.rs
+expression: "failure(\"not 1\")"
+---
+error: `not` works on `Bool`, not `Int`
+  ╭▸ input:1:5
+  │
+1 │ not 1
+  ╰╴    ━ this is an `Int`

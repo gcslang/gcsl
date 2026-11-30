@@ -86,19 +86,38 @@ pub enum NodeKind {
     Arith(ArithOp, NumKind, NodeId, NodeId),
     /// A comparison.
     Compare(CmpOp, CmpKind, NodeId, NodeId),
+    /// A chain of comparisons, as in `0 <= i < n`: each operand compared
+    /// with the next. It is true if every comparison is. Each operand is
+    /// computed once, in order, and none after the first false comparison.
+    /// There is one more operand than comparisons, and at least three.
+    Chain(Vec<NodeId>, Vec<(CmpOp, CmpKind)>),
+    /// The negation of a boolean.
+    Not(NodeId),
+    /// `true` if both booleans are. The second is only computed if the
+    /// first is `true`.
+    And(NodeId, NodeId),
+    /// `true` if either boolean is. The second is only computed if the
+    /// first is `false`.
+    Or(NodeId, NodeId),
 }
 
 impl NodeKind {
-    /// The nodes this one computes from, in the order they are evaluated.
-    pub fn operands(&self) -> impl DoubleEndedIterator<Item = NodeId> {
-        let (first, second) = match *self {
-            NodeKind::Const(_) => (None, None),
-            NodeKind::Neg(_, operand) | NodeKind::IntToFloat(operand) => (Some(operand), None),
-            NodeKind::Arith(_, _, lhs, rhs) | NodeKind::Compare(_, _, lhs, rhs) => {
-                (Some(lhs), Some(rhs))
+    /// The nodes this one computes from, in the order they are first
+    /// evaluated. An operation that can stop early, such as `And`, might
+    /// not evaluate them all.
+    pub fn operands(&self) -> impl DoubleEndedIterator<Item = NodeId> + '_ {
+        let (first, second, rest): (_, _, &[NodeId]) = match self {
+            NodeKind::Const(_) => (None, None, &[]),
+            NodeKind::Neg(_, operand) | NodeKind::IntToFloat(operand) | NodeKind::Not(operand) => {
+                (Some(*operand), None, &[])
             }
+            NodeKind::Arith(_, _, lhs, rhs)
+            | NodeKind::Compare(_, _, lhs, rhs)
+            | NodeKind::And(lhs, rhs)
+            | NodeKind::Or(lhs, rhs) => (Some(*lhs), Some(*rhs), &[]),
+            NodeKind::Chain(operands, _) => (None, None, operands),
         };
-        first.into_iter().chain(second)
+        first.into_iter().chain(second).chain(rest.iter().copied())
     }
 }
 
@@ -149,6 +168,12 @@ impl ProgramBuilder {
             kind.operands().all(|operand| (operand.0 as usize) < len),
             "operands must be added first"
         );
+        if let NodeKind::Chain(operands, comparisons) = &kind {
+            assert!(
+                operands.len() >= 3 && operands.len() == comparisons.len() + 1,
+                "a chain has at least three operands, one more than its comparisons"
+            );
+        }
         let id = NodeId(u32::try_from(len).expect("too many nodes"));
         self.nodes.push(Node { kind, span });
         id

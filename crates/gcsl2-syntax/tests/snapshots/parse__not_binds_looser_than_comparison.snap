@@ -1,0 +1,16 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"not 1 == 2\")"
+---
+Root@0..10
+  PrefixExpr@0..10
+    NotKw@0..3 "not"
+    Whitespace@3..4 " "
+    ComparisonExpr@4..10
+      Literal@4..5
+        IntNumber@4..5 "1"
+      Whitespace@5..6 " "
+      Eq2@6..8 "=="
+      Whitespace@8..9 " "
+      Literal@9..10
+        IntNumber@9..10 "2"

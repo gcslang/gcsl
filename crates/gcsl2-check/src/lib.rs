@@ -20,7 +20,9 @@ use gcsl2_runtime::ir::{
     ArithOp, CmpKind, CmpOp, NodeId, NodeKind, NumKind, Program, ProgramBuilder,
 };
 use gcsl2_runtime::{ArithError, Float, Int, MAX_INT_BITS, Value};
-use gcsl2_syntax::ast::{BinaryExpr, BinaryOp, Expr, Literal, PrefixExpr, PrefixOp, Root};
+use gcsl2_syntax::ast::{
+    BinaryExpr, BinaryOp, CompareOp, ComparisonExpr, Expr, Literal, PrefixExpr, PrefixOp, Root,
+};
 use gcsl2_syntax::literal::{Number, parse_number};
 use gcsl2_syntax::{SyntaxKind, SyntaxNode};
 
@@ -149,7 +151,18 @@ impl Checker {
             Expr::Paren(paren) => paren.expr().map_or(Typed::ERROR, |inner| self.expr(&inner)),
             Expr::Prefix(prefix) => self.prefix(prefix),
             Expr::Binary(binary) => self.binary(binary),
+            Expr::Comparison(comparison) => self.comparison(comparison),
         }
+    }
+
+    /// Checks `expr` as an operand, with its span.
+    fn operand(&mut self, expr: &Expr) -> Option<Operand> {
+        let typed = self.expr(expr);
+        Some(Operand {
+            node: typed.node?,
+            ty: typed.ty,
+            span: self.span(expr.syntax()),
+        })
     }
 
     fn literal(&mut self, literal: &Literal) -> Typed {
@@ -202,25 +215,30 @@ impl Checker {
     }
 
     fn prefix(&mut self, prefix: &PrefixExpr) -> Typed {
-        let (Some((PrefixOp::Neg, _)), Some(operand)) = (prefix.op(), prefix.operand()) else {
+        let (Some((op, _)), Some(operand)) = (prefix.op(), prefix.operand()) else {
             return Typed::ERROR;
         };
-        let typed = self.expr(&operand);
-        let Some(node) = typed.node else {
+        let Some(operand) = self.operand(&operand) else {
             return Typed::ERROR;
         };
         let span = self.span(prefix.syntax());
-        match typed.ty.num_kind() {
-            Some(kind) => Typed::new(self.add(NodeKind::Neg(kind, node), span), typed.ty),
-            None => {
-                let operand_span = self.span(operand.syntax());
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        format!("`-` works on numbers, not `{}`", typed.ty),
-                        operand_span,
-                    )
-                    .with_primary_label(format!("this is {}", typed.ty.with_article())),
-                );
+        match (op, operand.ty) {
+            (PrefixOp::Neg, Ty::Int | Ty::Float) => {
+                let kind = operand.ty.num_kind().expect("a number");
+                Typed::new(
+                    self.add(NodeKind::Neg(kind, operand.node), span),
+                    operand.ty,
+                )
+            }
+            (PrefixOp::Not, Ty::Bool) => {
+                Typed::new(self.add(NodeKind::Not(operand.node), span), Ty::Bool)
+            }
+            (PrefixOp::Neg, _) => {
+                self.wrong_operands("-", "numbers", &operand, None);
+                Typed::ERROR
+            }
+            (PrefixOp::Not, _) => {
+                self.wrong_operands("not", "`Bool`", &operand, None);
                 Typed::ERROR
             }
         }
@@ -235,51 +253,99 @@ impl Checker {
             }
             return Typed::ERROR;
         };
-        let left = self.expr(&lhs);
-        let right = self.expr(&rhs);
-        // A chained comparison has been reported by the parser; comparing a
-        // comparison's `Bool` would report it again as a type error.
-        if is_comparison(op)
-            && matches!(&lhs, Expr::Binary(inner) if inner.op().is_some_and(|(op, _)| is_comparison(op)))
-        {
-            return Typed::ERROR;
-        }
-        let (Some(left_node), Some(right_node)) = (left.node, right.node) else {
+        let left = self.operand(&lhs);
+        let right = self.operand(&rhs);
+        let (Some(left), Some(right)) = (left, right) else {
             return Typed::ERROR;
         };
-        let operands = Operands {
-            left: Operand {
-                node: left_node,
-                ty: left.ty,
-                span: self.span(lhs.syntax()),
-            },
-            right: Operand {
-                node: right_node,
-                ty: right.ty,
-                span: self.span(rhs.syntax()),
-            },
-        };
+        let operands = Operands { left, right };
         let span = self.span(binary.syntax());
 
-        let result = match op {
-            BinaryOp::Add => self.arith(ArithOp::Add, &operands, span),
-            BinaryOp::Sub => self.arith(ArithOp::Sub, &operands, span),
-            BinaryOp::Mul => self.arith(ArithOp::Mul, &operands, span),
-            BinaryOp::Div => self.arith(ArithOp::Div, &operands, span),
-            BinaryOp::FloorDiv => self.arith(ArithOp::FloorDiv, &operands, span),
-            BinaryOp::Rem => self.arith(ArithOp::Rem, &operands, span),
-            BinaryOp::Pow => self.arith(ArithOp::Pow, &operands, span),
-            BinaryOp::Eq => self.compare(CmpOp::Eq, &operands, span),
-            BinaryOp::Ne => self.compare(CmpOp::Ne, &operands, span),
-            BinaryOp::Lt => self.compare(CmpOp::Lt, &operands, span),
-            BinaryOp::Le => self.compare(CmpOp::Le, &operands, span),
-            BinaryOp::Gt => self.compare(CmpOp::Gt, &operands, span),
-            BinaryOp::Ge => self.compare(CmpOp::Ge, &operands, span),
+        let arith = match op {
+            BinaryOp::Add => ArithOp::Add,
+            BinaryOp::Sub => ArithOp::Sub,
+            BinaryOp::Mul => ArithOp::Mul,
+            BinaryOp::Div => ArithOp::Div,
+            BinaryOp::FloorDiv => ArithOp::FloorDiv,
+            BinaryOp::Rem => ArithOp::Rem,
+            BinaryOp::Pow => ArithOp::Pow,
+            BinaryOp::And | BinaryOp::Or => return self.logical(op, &operands, span),
         };
-        result.unwrap_or_else(|| {
-            self.not_numbers(op, &operands);
+        self.arith(arith, &operands, span).unwrap_or_else(|| {
+            self.not_numbers(op.symbol(), &operands);
             Typed::ERROR
         })
+    }
+
+    /// `and` or `or`, on two booleans.
+    fn logical(&mut self, op: BinaryOp, operands: &Operands, span: Span) -> Typed {
+        let (left, right) = (&operands.left, &operands.right);
+        match (left.ty, right.ty) {
+            (Ty::Bool, Ty::Bool) => {
+                let kind = if op == BinaryOp::And {
+                    NodeKind::And(left.node, right.node)
+                } else {
+                    NodeKind::Or(left.node, right.node)
+                };
+                Typed::new(self.add(kind, span), Ty::Bool)
+            }
+            (Ty::Bool, _) => {
+                self.wrong_operands(op.symbol(), "`Bool`", right, None);
+                Typed::ERROR
+            }
+            (_, Ty::Bool) => {
+                self.wrong_operands(op.symbol(), "`Bool`", left, None);
+                Typed::ERROR
+            }
+            _ => {
+                self.wrong_operands(op.symbol(), "`Bool`", left, Some(right));
+                Typed::ERROR
+            }
+        }
+    }
+
+    /// A comparison, or a chain of them, each operand compared with the
+    /// next.
+    fn comparison(&mut self, comparison: &ComparisonExpr) -> Typed {
+        let exprs: Vec<Expr> = comparison.operands().collect();
+        let ops: Vec<CompareOp> = comparison.operators().map(|(op, _)| op).collect();
+        let operands: Vec<Option<Operand>> = exprs.iter().map(|expr| self.operand(expr)).collect();
+        // A missing operand, or a chain that cannot be one, has been
+        // reported by the parser.
+        let chains = ops.windows(2).all(|pair| pair[0].chains_with(pair[1]));
+        if operands.len() != ops.len() + 1 || !chains {
+            return Typed::ERROR;
+        }
+        let Some(operands) = operands.into_iter().collect::<Option<Vec<Operand>>>() else {
+            return Typed::ERROR;
+        };
+
+        let mut comparisons = Vec::with_capacity(ops.len());
+        for (index, op) in ops.iter().enumerate() {
+            let (left, right) = (&operands[index], &operands[index + 1]);
+            let Some(kind) = cmp_kind(cmp_op(*op), left.ty, right.ty) else {
+                // Only the first pair at fault: an operand is in two pairs,
+                // and one mistake is reported once.
+                let pair = Operands {
+                    left: left.clone(),
+                    right: right.clone(),
+                };
+                self.not_numbers(op.symbol(), &pair);
+                return Typed::ERROR;
+            };
+            comparisons.push((cmp_op(*op), kind));
+        }
+
+        let span = self.span(comparison.syntax());
+        let node = if let [(op, kind)] = comparisons[..] {
+            NodeKind::Compare(op, kind, operands[0].node, operands[1].node)
+        } else {
+            NodeKind::Chain(
+                operands.iter().map(|operand| operand.node).collect(),
+                comparisons,
+            )
+        };
+        Typed::new(self.add(node, span), Ty::Bool)
     }
 
     /// Arithmetic. Integers stay integers, except under `/`; otherwise any
@@ -313,30 +379,11 @@ impl Checker {
         }
     }
 
-    /// A comparison. Numbers of either kind compare with each other exactly;
-    /// booleans compare with booleans for equality only. `None` if the
-    /// operands cannot be compared.
-    fn compare(&mut self, op: CmpOp, operands: &Operands, span: Span) -> Option<Typed> {
-        let kind = match (operands.left.ty, operands.right.ty) {
-            (Ty::Int, Ty::Int) => CmpKind::Int,
-            (Ty::Float, Ty::Float) => CmpKind::Float,
-            (Ty::Int, Ty::Float) => CmpKind::IntFloat,
-            (Ty::Float, Ty::Int) => CmpKind::FloatInt,
-            (Ty::Bool, Ty::Bool) if matches!(op, CmpOp::Eq | CmpOp::Ne) => CmpKind::Bool,
-            _ => return None,
-        };
-        let node = self.add(
-            NodeKind::Compare(op, kind, operands.left.node, operands.right.node),
-            span,
-        );
-        Some(Typed::new(node, Ty::Bool))
-    }
-
-    /// Reports operands that do not fit `op`.
-    fn not_numbers(&mut self, op: BinaryOp, operands: &Operands) {
-        let symbol = op.symbol();
+    /// Reports operands that do not fit the arithmetic or comparison
+    /// operator `symbol`.
+    fn not_numbers(&mut self, symbol: &str, operands: &Operands) {
         let (left, right) = (&operands.left, &operands.right);
-        let equality = matches!(op, BinaryOp::Eq | BinaryOp::Ne);
+        let equality = matches!(symbol, "==" | "!=");
         let left_is_number = left.ty.num_kind().is_some();
         let right_is_number = right.ty.num_kind().is_some();
 
@@ -357,27 +404,62 @@ impl Checker {
         }
 
         // Otherwise an operator that needs numbers was given something else.
-        let culprit = if left_is_number { right } else { left };
+        if left_is_number {
+            self.wrong_operands(symbol, "numbers", right, None);
+        } else {
+            let also = (!right_is_number).then_some(right);
+            self.wrong_operands(symbol, "numbers", left, also);
+        }
+    }
+
+    /// Reports that the operator `symbol`, which works on `wanted`, was
+    /// given `culprit`, and perhaps also `also`.
+    fn wrong_operands(
+        &mut self,
+        symbol: &str,
+        wanted: &str,
+        culprit: &Operand,
+        also: Option<&Operand>,
+    ) {
         let mut diagnostic = Diagnostic::error(
-            format!("`{symbol}` works on numbers, not `{}`", culprit.ty),
+            format!("`{symbol}` works on {wanted}, not `{}`", culprit.ty),
             culprit.span,
         )
         .with_primary_label(format!("this is {}", culprit.ty.with_article()));
-        if !left_is_number && !right_is_number {
+        if let Some(also) = also {
             diagnostic =
-                diagnostic.with_label(right.span, format!("this is {}", right.ty.with_article()));
+                diagnostic.with_label(also.span, format!("this is {}", also.ty.with_article()));
         }
         self.diagnostics.push(diagnostic);
     }
 }
 
-fn is_comparison(op: BinaryOp) -> bool {
-    matches!(
-        op,
-        BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
-    )
+fn cmp_op(op: CompareOp) -> CmpOp {
+    match op {
+        CompareOp::Eq => CmpOp::Eq,
+        CompareOp::Ne => CmpOp::Ne,
+        CompareOp::Lt => CmpOp::Lt,
+        CompareOp::Le => CmpOp::Le,
+        CompareOp::Gt => CmpOp::Gt,
+        CompareOp::Ge => CmpOp::Ge,
+    }
 }
 
+/// How `op` compares values of types `left` and `right`, if it can.
+/// Numbers of either kind compare with each other exactly; booleans compare
+/// with booleans for equality only.
+fn cmp_kind(op: CmpOp, left: Ty, right: Ty) -> Option<CmpKind> {
+    Some(match (left, right) {
+        (Ty::Int, Ty::Int) => CmpKind::Int,
+        (Ty::Float, Ty::Float) => CmpKind::Float,
+        (Ty::Int, Ty::Float) => CmpKind::IntFloat,
+        (Ty::Float, Ty::Int) => CmpKind::FloatInt,
+        (Ty::Bool, Ty::Bool) if matches!(op, CmpOp::Eq | CmpOp::Ne) => CmpKind::Bool,
+        _ => return None,
+    })
+}
+
+#[derive(Clone)]
 struct Operand {
     node: NodeId,
     ty: Ty,

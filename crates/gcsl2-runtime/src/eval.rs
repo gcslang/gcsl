@@ -8,9 +8,10 @@
 //! thread.
 //!
 //! Evaluation is demand-driven: a node's operands are evaluated because the
-//! node needs their values. In this calculator every value is needed as
-//! soon as it can be computed, so nothing is deferred yet; futures arrive
-//! with the first construct that can produce a value nobody has asked for.
+//! node needs their values, and `and`, `or` and chains of comparisons only
+//! evaluate a later operand if the result still depends on it. Nothing is
+//! deferred yet: futures arrive with the first construct that can produce a
+//! value nobody has asked for.
 
 use std::cmp::Ordering;
 
@@ -35,6 +36,13 @@ enum Task {
     /// Apply a node's operation to its operands' values, which are on the
     /// top of the value stack.
     Apply(NodeId),
+    /// Finish an `And` or `Or` whose first operand's value is on the top of
+    /// the value stack: push the result, or evaluate the second operand.
+    Choose(NodeId),
+    /// Make comparison `i` of a chain, between operands `i - 1` and `i`,
+    /// whose values are on the top of the value stack: stop if it is false,
+    /// or go on to the next.
+    ChainStep(NodeId, usize),
 }
 
 struct Machine<'p> {
@@ -60,6 +68,8 @@ impl<'p> Machine<'p> {
                     let value = self.apply(id)?;
                     self.values.push(value);
                 }
+                Task::Choose(id) => self.choose(id),
+                Task::ChainStep(id, index) => self.chain_step(id, index),
             }
         }
         debug_assert_eq!(self.values.len(), 1, "a program computes one value");
@@ -69,13 +79,57 @@ impl<'p> Machine<'p> {
     fn eval(&mut self, id: NodeId) {
         let program = self.program;
         let kind = &program.node(id).kind;
-        if let NodeKind::Const(value) = kind {
-            self.values.push(value.clone());
+        match kind {
+            NodeKind::Const(value) => self.values.push(value.clone()),
+            NodeKind::And(first, _) | NodeKind::Or(first, _) => {
+                self.tasks.push(Task::Choose(id));
+                self.tasks.push(Task::Eval(*first));
+            }
+            NodeKind::Chain(operands, _) => {
+                self.tasks.push(Task::ChainStep(id, 1));
+                self.tasks.push(Task::Eval(operands[1]));
+                self.tasks.push(Task::Eval(operands[0]));
+            }
+            _ => {
+                self.tasks.push(Task::Apply(id));
+                // Pushed in reverse, so operands are evaluated in order.
+                self.tasks.extend(kind.operands().rev().map(Task::Eval));
+            }
+        }
+    }
+
+    fn choose(&mut self, id: NodeId) {
+        let first = boolean(self.pop());
+        let (stop_on, second) = match self.program.node(id).kind {
+            NodeKind::And(_, second) => (false, second),
+            NodeKind::Or(_, second) => (true, second),
+            _ => unreachable!("only `And` and `Or` choose"),
+        };
+        if first == stop_on {
+            self.values.push(Value::Bool(first));
+        } else {
+            // The second operand's value is the result.
+            self.tasks.push(Task::Eval(second));
+        }
+    }
+
+    fn chain_step(&mut self, id: NodeId, index: usize) {
+        let NodeKind::Chain(operands, comparisons) = &self.program.node(id).kind else {
+            unreachable!("only chains step");
+        };
+        let right = self.pop();
+        let left = self.pop();
+        let (op, kind) = comparisons[index - 1];
+        let holds = compare(op, kind, &left, &right);
+        if !holds || index + 1 == operands.len() {
+            self.values.push(Value::Bool(holds));
             return;
         }
-        self.tasks.push(Task::Apply(id));
-        // Pushed in reverse, so operands are evaluated in order.
-        self.tasks.extend(kind.operands().rev().map(Task::Eval));
+        // The right operand is the next comparison's left: keep its value,
+        // so that it is computed once.
+        self.values.push(right);
+        self.tasks.push(Task::ChainStep(id, index + 1));
+        self.tasks.push(Task::Eval(operands[index + 1]));
     }
 
     fn pop(&mut self) -> Value {
@@ -90,7 +144,10 @@ impl<'p> Machine<'p> {
             span: program.node(at).span,
         };
         match node.kind {
-            NodeKind::Const(_) => unreachable!("constants are pushed directly"),
+            NodeKind::Const(_) | NodeKind::And(..) | NodeKind::Or(..) | NodeKind::Chain(..) => {
+                unreachable!("evaluated without `Apply`")
+            }
+            NodeKind::Not(_) => Ok(Value::Bool(!boolean(self.pop()))),
             NodeKind::Neg(NumKind::Int, _) => Ok(Value::Int(int(self.pop()).neg())),
             NodeKind::Neg(NumKind::Float, _) => Ok(Value::Float(float(self.pop()).neg())),
             NodeKind::IntToFloat(_) => {
@@ -124,6 +181,13 @@ fn int(value: Value) -> Int {
     match value {
         Value::Int(value) => value,
         _ => unreachable!("the checker guarantees an integer"),
+    }
+}
+
+fn boolean(value: Value) -> bool {
+    match value {
+        Value::Bool(value) => value,
+        _ => unreachable!("the checker guarantees a boolean"),
     }
 }
 

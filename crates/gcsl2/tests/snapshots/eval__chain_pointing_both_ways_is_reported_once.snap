@@ -1,0 +1,14 @@
+---
+source: crates/gcsl2/tests/eval.rs
+expression: "failure(\"1 < 2 > 0\")"
+---
+error: `<` and `>` point opposite ways, so they cannot be chained
+  ╭▸ input:1:7
+  │
+1 │ 1 < 2 > 0
+  │   ┬   ━
+  │   │
+  │   chained to this
+  │
+  ├ note: only comparisons that all point one way chain, as in `0 <= i < n`
+  ╰ help: compare each pair separately, joined with `and`

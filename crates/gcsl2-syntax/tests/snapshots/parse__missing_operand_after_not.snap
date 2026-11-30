@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"not\")"
+---
+Root@0..3
+  PrefixExpr@0..3
+    NotKw@0..3 "not"
+
+error: expected an expression after `not`, found the end of the input
+  ╭▸ input:1:4
+  │
+1 │ not
+  ╰╴   ━

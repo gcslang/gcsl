@@ -3,7 +3,7 @@ source: crates/gcsl2-syntax/tests/parse.rs
 expression: "describe(\"1 + 1 < 3\")"
 ---
 Root@0..9
-  BinaryExpr@0..9
+  ComparisonExpr@0..9
     BinaryExpr@0..5
       Literal@0..1
         IntNumber@0..1 "1"

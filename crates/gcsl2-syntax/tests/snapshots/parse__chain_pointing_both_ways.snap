@@ -1,0 +1,29 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"1 < 2 > 0\")"
+---
+Root@0..9
+  ComparisonExpr@0..9
+    Literal@0..1
+      IntNumber@0..1 "1"
+    Whitespace@1..2 " "
+    Lt@2..3 "<"
+    Whitespace@3..4 " "
+    Literal@4..5
+      IntNumber@4..5 "2"
+    Whitespace@5..6 " "
+    Gt@6..7 ">"
+    Whitespace@7..8 " "
+    Literal@8..9
+      IntNumber@8..9 "0"
+
+error: `<` and `>` point opposite ways, so they cannot be chained
+  ╭▸ input:1:7
+  │
+1 │ 1 < 2 > 0
+  │   ┬   ━
+  │   │
+  │   chained to this
+  │
+  ├ note: only comparisons that all point one way chain, as in `0 <= i < n`
+  ╰ help: compare each pair separately, joined with `and`

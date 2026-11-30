@@ -1,0 +1,22 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"not true or false and true\")"
+---
+Root@0..26
+  BinaryExpr@0..26
+    PrefixExpr@0..8
+      NotKw@0..3 "not"
+      Whitespace@3..4 " "
+      Literal@4..8
+        TrueKw@4..8 "true"
+    Whitespace@8..9 " "
+    OrKw@9..11 "or"
+    Whitespace@11..12 " "
+    BinaryExpr@12..26
+      Literal@12..17
+        FalseKw@12..17 "false"
+      Whitespace@17..18 " "
+      AndKw@18..21 "and"
+      Whitespace@21..22 " "
+      Literal@22..26
+        TrueKw@22..26 "true"

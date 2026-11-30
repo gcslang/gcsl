@@ -89,6 +89,49 @@ fn float_arithmetic() {
 }
 
 #[test]
+fn logical_operators() {
+    values(&[
+        ("true and false", "false"),
+        ("true or false", "true"),
+        ("not true", "false"),
+        ("not not true", "true"),
+        // `and` binds tighter than `or`, and `not` tighter than both.
+        ("true or false and false", "true"),
+        ("not true or true", "true"),
+        ("not false and false", "false"),
+        // `not` binds looser than comparisons.
+        ("not 1 == 2", "true"),
+        ("1 < 2 and 2 < 3", "true"),
+    ]);
+}
+
+#[test]
+fn logical_operators_stop_early() {
+    // The second operand would fail if it were evaluated.
+    values(&[
+        ("false and 1 // 0 == 0", "false"),
+        ("true or 1 // 0 == 0", "true"),
+    ]);
+    assert!(failure("true and 1 // 0 == 0").starts_with("error: division by zero"));
+}
+
+#[test]
+fn comparison_chains() {
+    values(&[
+        ("1 < 2 < 3", "true"),
+        ("0 <= 5 < 10", "true"),
+        ("0 <= 10 < 10", "false"),
+        ("3 > 2 >= 2 > 1", "true"),
+        ("1 < 2.5 < 3", "true"),
+        // A chain stops at the first false comparison, so the operand after
+        // it is never evaluated.
+        ("3 < 2 < 1 // 0", "false"),
+        ("(1 < 2) == true", "true"),
+    ]);
+    assert!(failure("1 < 2 < 1 // 0").starts_with("error: division by zero"));
+}
+
+#[test]
 fn comparisons() {
     values(&[
         ("1 < 2", "true"),
@@ -155,6 +198,10 @@ failures! {
     comparing_a_number_with_a_boolean: "1 == true",
     syntax_and_type_errors_together: "(true + 1) * (2 +",
     errors_are_reported_once: "(1 +) + true",
-    chained_comparison_is_reported_once: "1 < 2 < 3",
     comparing_a_comparison_in_parentheses: "(1 < 2) < 3",
+    chain_pointing_both_ways_is_reported_once: "1 < 2 > 0",
+    wrong_type_in_a_chain: "1 < true < 3",
+    and_on_a_number: "1 and true",
+    or_on_two_numbers: "1 or 2",
+    not_on_a_number: "not 1",
 }

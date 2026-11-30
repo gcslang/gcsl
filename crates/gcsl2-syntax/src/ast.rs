@@ -37,6 +37,8 @@ pub enum Expr {
     Prefix(PrefixExpr),
     /// An operator between two operands.
     Binary(BinaryExpr),
+    /// A comparison, or a chain of them.
+    Comparison(ComparisonExpr),
 }
 
 impl Expr {
@@ -47,6 +49,7 @@ impl Expr {
             SyntaxKind::ParenExpr => Expr::Paren(ParenExpr(node)),
             SyntaxKind::PrefixExpr => Expr::Prefix(PrefixExpr(node)),
             SyntaxKind::BinaryExpr => Expr::Binary(BinaryExpr(node)),
+            SyntaxKind::ComparisonExpr => Expr::Comparison(ComparisonExpr(node)),
             _ => return None,
         })
     }
@@ -58,6 +61,7 @@ impl Expr {
             Expr::Paren(expr) => &expr.0,
             Expr::Prefix(expr) => &expr.0,
             Expr::Binary(expr) => &expr.0,
+            Expr::Comparison(expr) => &expr.0,
         }
     }
 }
@@ -93,6 +97,8 @@ impl ParenExpr {
 pub enum PrefixOp {
     /// `-`
     Neg,
+    /// `not`
+    Not,
 }
 
 /// An operator before its operand.
@@ -105,6 +111,7 @@ impl PrefixExpr {
         let token = first_token(&self.0)?;
         let op = match token.kind() {
             SyntaxKind::Minus => PrefixOp::Neg,
+            SyntaxKind::NotKw => PrefixOp::Not,
             _ => return None,
         };
         Some((op, token))
@@ -127,12 +134,8 @@ pub enum BinaryOp {
     FloorDiv,
     Rem,
     Pow,
-    Eq,
-    Ne,
-    Lt,
-    Le,
-    Gt,
-    Ge,
+    And,
+    Or,
 }
 
 impl BinaryOp {
@@ -146,12 +149,8 @@ impl BinaryOp {
             K::Slash2 => BinaryOp::FloorDiv,
             K::Percent => BinaryOp::Rem,
             K::Star2 => BinaryOp::Pow,
-            K::Eq2 => BinaryOp::Eq,
-            K::BangEq => BinaryOp::Ne,
-            K::Lt => BinaryOp::Lt,
-            K::LtEq => BinaryOp::Le,
-            K::Gt => BinaryOp::Gt,
-            K::GtEq => BinaryOp::Ge,
+            K::AndKw => BinaryOp::And,
+            K::OrKw => BinaryOp::Or,
             _ => return None,
         })
     }
@@ -166,13 +165,85 @@ impl BinaryOp {
             BinaryOp::FloorDiv => "//",
             BinaryOp::Rem => "%",
             BinaryOp::Pow => "**",
-            BinaryOp::Eq => "==",
-            BinaryOp::Ne => "!=",
-            BinaryOp::Lt => "<",
-            BinaryOp::Le => "<=",
-            BinaryOp::Gt => ">",
-            BinaryOp::Ge => ">=",
+            BinaryOp::And => "and",
+            BinaryOp::Or => "or",
         }
+    }
+}
+
+/// A comparison operator.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[allow(missing_docs, reason = "each operator is named for what it does")]
+pub enum CompareOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl CompareOp {
+    /// The comparison operator a token of `kind` is, if any.
+    pub fn from_kind(kind: SyntaxKind) -> Option<Self> {
+        use SyntaxKind as K;
+        Some(match kind {
+            K::Eq2 => CompareOp::Eq,
+            K::BangEq => CompareOp::Ne,
+            K::Lt => CompareOp::Lt,
+            K::LtEq => CompareOp::Le,
+            K::Gt => CompareOp::Gt,
+            K::GtEq => CompareOp::Ge,
+            _ => return None,
+        })
+    }
+
+    /// The operator as it is written.
+    pub fn symbol(self) -> &'static str {
+        match self {
+            CompareOp::Eq => "==",
+            CompareOp::Ne => "!=",
+            CompareOp::Lt => "<",
+            CompareOp::Le => "<=",
+            CompareOp::Gt => ">",
+            CompareOp::Ge => ">=",
+        }
+    }
+
+    /// Whether the operator compares for equality, not order.
+    pub fn is_equality(self) -> bool {
+        matches!(self, CompareOp::Eq | CompareOp::Ne)
+    }
+
+    fn ascends(self) -> bool {
+        matches!(self, CompareOp::Lt | CompareOp::Le)
+    }
+
+    /// Whether `next` may follow `self` in a chain, as in `0 <= i < n`.
+    /// Only orderings chain, and only when they point the same way: `a < b
+    /// > c` and `a == b == c` read as more than they say.
+    pub fn chains_with(self, next: CompareOp) -> bool {
+        !self.is_equality() && !next.is_equality() && self.ascends() == next.ascends()
+    }
+}
+
+/// A comparison, or a chain of them, such as `0 <= i < n`, which means
+/// `0 <= i and i < n` with `i` computed once.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ComparisonExpr(SyntaxNode);
+
+impl ComparisonExpr {
+    /// The values compared, in order.
+    pub fn operands(&self) -> impl Iterator<Item = Expr> {
+        self.0.children().filter_map(Expr::cast)
+    }
+
+    /// The operators between them, in order, with their tokens.
+    pub fn operators(&self) -> impl Iterator<Item = (CompareOp, SyntaxToken)> {
+        self.0
+            .children_with_tokens()
+            .filter_map(rowan::NodeOrToken::into_token)
+            .filter_map(|token| Some((CompareOp::from_kind(token.kind())?, token)))
     }
 }
 
@@ -227,4 +298,4 @@ macro_rules! syntax_accessors {
     };
 }
 
-syntax_accessors!(Literal, ParenExpr, PrefixExpr, BinaryExpr);
+syntax_accessors!(Literal, ParenExpr, PrefixExpr, BinaryExpr, ComparisonExpr);

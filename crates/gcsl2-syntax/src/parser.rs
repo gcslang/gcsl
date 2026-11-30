@@ -7,21 +7,30 @@
 //!
 //! Expressions are parsed by precedence climbing. From loosest to tightest:
 //!
-//! | Operators                      | Grouping            |
-//! |--------------------------------|---------------------|
-//! | `==` `!=` `<` `<=` `>` `>=`    | cannot be chained   |
-//! | `+` `-`                        | left                |
-//! | `*` `/` `//` `%`               | left                |
-//! | unary `-`                      |                     |
-//! | `**`                           | right               |
+//! | Operators                      | Grouping                          |
+//! |--------------------------------|-----------------------------------|
+//! | `or`                           | left                              |
+//! | `and`                          | left                              |
+//! | `not`                          |                                   |
+//! | `==` `!=` `<` `<=` `>` `>=`    | chains of one direction           |
+//! | `+` `-`                        | left                              |
+//! | `*` `/` `//` `%`               | left                              |
+//! | unary `-`                      |                                   |
+//! | `**`                           | right                             |
 //!
 //! `**` binds tighter than a unary `-` on its left, so `-2 ** 2` is
 //! `-(2 ** 2)`, and its right operand may itself be negated: `2 ** -1`.
+//! `not` binds looser than comparisons, so `not a == b` is `not (a == b)`.
+//!
+//! Comparisons form one node, however many there are: `0 <= i < n` is a
+//! chain of two. Only orderings pointing one way chain; see
+//! [`CompareOp::chains_with`].
 
 use gcsl2_diagnostics::{Diagnostic, FileId, Span};
 use rowan::{GreenNode, GreenNodeBuilder, TextRange, TextSize};
 
 use crate::SyntaxKind;
+use crate::ast::CompareOp;
 use crate::lexer::Token;
 use crate::literal::parse_number;
 
@@ -70,26 +79,53 @@ struct Parser<'t> {
 fn infix_power(kind: SyntaxKind) -> Option<(u8, u8)> {
     use SyntaxKind as K;
     Some(match kind {
-        K::Eq2 | K::BangEq | K::Lt | K::LtEq | K::Gt | K::GtEq => (1, 2),
-        K::Plus | K::Minus => (3, 4),
-        K::Star | K::Slash | K::Slash2 | K::Percent => (5, 6),
-        K::Star2 => (9, 8),
+        K::OrKw => (1, 2),
+        K::AndKw => (3, 4),
+        _ if is_comparison(kind) => COMPARISON_POWER,
+        K::Plus | K::Minus => (9, 10),
+        K::Star | K::Slash | K::Slash2 | K::Percent => (11, 12),
+        K::Star2 => (15, 14),
         _ => return None,
     })
 }
 
+/// The diagnostic for `next` following `before` in a chain they cannot
+/// form.
+fn bad_chain(before: (CompareOp, Span), next: (CompareOp, Span)) -> Diagnostic {
+    let (before_op, before_span) = before;
+    let (next_op, next_span) = next;
+    let message = match [before_op, next_op].into_iter().find(|op| op.is_equality()) {
+        Some(equality) => format!("`{}` cannot be part of a chain", equality.symbol()),
+        None => format!(
+            "`{}` and `{}` point opposite ways, so they cannot be chained",
+            before_op.symbol(),
+            next_op.symbol()
+        ),
+    };
+    Diagnostic::error(message, next_span)
+        .with_label(before_span, "chained to this")
+        .with_note("only comparisons that all point one way chain, as in `0 <= i < n`")
+        .with_help("compare each pair separately, joined with `and`")
+}
+
+/// How tightly comparisons bind their operands.
+const COMPARISON_POWER: (u8, u8) = (7, 8);
+
+/// How tightly `not` binds its operand: looser than comparisons.
+const NOT_POWER: u8 = 5;
+
 /// How tightly a unary `-` binds its operand: looser than `**`.
-const PREFIX_POWER: u8 = 7;
+const NEGATION_POWER: u8 = 13;
 
 fn is_comparison(kind: SyntaxKind) -> bool {
-    infix_power(kind) == Some((1, 2))
+    CompareOp::from_kind(kind).is_some()
 }
 
 fn starts_expression(kind: SyntaxKind) -> bool {
     use SyntaxKind as K;
     matches!(
         kind,
-        K::IntNumber | K::FloatNumber | K::TrueKw | K::FalseKw | K::LParen | K::Minus
+        K::IntNumber | K::FloatNumber | K::TrueKw | K::FalseKw | K::LParen | K::Minus | K::NotKw
     )
 }
 
@@ -247,7 +283,6 @@ impl Parser<'_> {
         self.skip_trivia();
         let checkpoint = self.builder.checkpoint();
         let mut depth = self.operand()?;
-        let mut previous_comparison: Option<TextRange> = None;
 
         loop {
             if self.too_deep {
@@ -261,35 +296,64 @@ impl Parser<'_> {
                 break;
             }
 
-            let operator = self.current_range();
-            self.check_spacing(operator);
-            if is_comparison(kind) {
-                if let Some(first) = previous_comparison {
-                    self.report(
-                        Diagnostic::error("comparisons cannot be chained", self.span(operator))
-                            .with_label(self.span(first), "after this comparison")
-                            .with_help("compare the values one pair at a time"),
-                    );
-                }
-                previous_comparison = Some(operator);
-            }
-
-            self.start_at(checkpoint, SyntaxKind::BinaryExpr);
-            self.bump();
-            self.depth += 1;
-            let right = self.nested(|parser| parser.expression(right_power));
-            self.depth -= 1;
-            if right.is_none() && !self.too_deep {
-                self.expected_operand(operator);
-            }
-            self.finish();
-
-            depth = depth.max(right.unwrap_or(0)) + 1;
+            depth = if is_comparison(kind) {
+                self.comparison(checkpoint, depth)
+            } else {
+                self.start_at(checkpoint, SyntaxKind::BinaryExpr);
+                let right = self.operator_and_operand(right_power);
+                self.finish();
+                depth.max(right) + 1
+            };
             if self.depth + depth > MAX_NESTING {
                 self.refuse_depth();
             }
         }
         Some(depth)
+    }
+
+    /// Takes the infix operator that is next, and its right operand, which
+    /// binds at least as tightly as `power`. Returns the operand's depth.
+    fn operator_and_operand(&mut self, power: u8) -> u32 {
+        let operator = self.current_range();
+        self.check_spacing(operator);
+        self.bump();
+        self.depth += 1;
+        let right = self.nested(|parser| parser.expression(power));
+        self.depth -= 1;
+        if right.is_none() && !self.too_deep {
+            self.expected_operand(operator);
+        }
+        right.unwrap_or(0)
+    }
+
+    /// A comparison, or a chain of them, whose first operand has been parsed
+    /// since `checkpoint` and is `depth` deep. Reports a chain whose
+    /// operators cannot chain. Returns the depth of the whole.
+    fn comparison(&mut self, checkpoint: rowan::Checkpoint, depth: u32) -> u32 {
+        self.start_at(checkpoint, SyntaxKind::ComparisonExpr);
+        let mut deepest = depth;
+        let mut previous: Option<(CompareOp, TextRange)> = None;
+        let mut reported = false;
+        while !self.too_deep {
+            let Some(op) = CompareOp::from_kind(self.current()) else {
+                break;
+            };
+            let operator = self.current_range();
+            if let Some((before, before_range)) = previous
+                && !before.chains_with(op)
+                && !reported
+            {
+                reported = true;
+                self.report(bad_chain(
+                    (before, self.span(before_range)),
+                    (op, self.span(operator)),
+                ));
+            }
+            previous = Some((op, operator));
+            deepest = deepest.max(self.operator_and_operand(COMPARISON_POWER.1));
+        }
+        self.finish();
+        deepest + 1
     }
 
     /// Reports the binary operator at `operator` if it lacks a space on
@@ -363,27 +427,33 @@ impl Parser<'_> {
                 Some(1)
             }
             K::LParen => self.parenthesized(),
-            K::Minus => {
-                self.start(K::PrefixExpr);
-                self.bump();
-                self.depth += 1;
-                let operand = self.nested(|parser| parser.expression(PREFIX_POWER));
-                self.depth -= 1;
-                if operand.is_none() && !self.too_deep {
-                    let span = self.current_span();
-                    let found = self.current().describe();
-                    self.report(Diagnostic::error(
-                        format!("expected an expression after `-`, found {found}"),
-                        span,
-                    ));
-                }
-                self.finish();
-                Some(operand.unwrap_or(0) + 1)
-            }
+            K::Minus => Some(self.prefix(NEGATION_POWER)),
+            K::NotKw => Some(self.prefix(NOT_POWER)),
             K::Eof => None,
             K::RParen if self.open_parens > 0 => None,
             _ => self.skip_to_operand(),
         }
+    }
+
+    /// A prefix operator and its operand, which binds at least as tightly as
+    /// `power`. Returns the depth of the whole.
+    fn prefix(&mut self, power: u8) -> u32 {
+        let symbol = self.current().describe();
+        self.start(SyntaxKind::PrefixExpr);
+        self.bump();
+        self.depth += 1;
+        let operand = self.nested(|parser| parser.expression(power));
+        self.depth -= 1;
+        if operand.is_none() && !self.too_deep {
+            let span = self.current_span();
+            let found = self.current().describe();
+            self.report(Diagnostic::error(
+                format!("expected an expression after {symbol}, found {found}"),
+                span,
+            ));
+        }
+        self.finish();
+        operand.unwrap_or(0) + 1
     }
 
     /// Reports the tokens before the next one that can start an expression,

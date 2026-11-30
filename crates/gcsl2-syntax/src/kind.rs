@@ -15,6 +15,9 @@ pub enum SyntaxKind {
     FloatNumber,
     TrueKw,
     FalseKw,
+    AndKw,
+    OrKw,
+    NotKw,
     Ident,
 
     // Punctuation.
@@ -49,6 +52,8 @@ pub enum SyntaxKind {
     ParenExpr,
     PrefixExpr,
     BinaryExpr,
+    /// One comparison, or a chain of them, such as `0 <= i < n`.
+    ComparisonExpr,
     /// Source the parser could not make sense of.
     Error,
 
@@ -71,6 +76,9 @@ impl SyntaxKind {
             K::IntNumber | K::FloatNumber => "a number",
             K::TrueKw => "`true`",
             K::FalseKw => "`false`",
+            K::AndKw => "`and`",
+            K::OrKw => "`or`",
+            K::NotKw => "`not`",
             K::Ident => "a name",
             K::Plus => "`+`",
             K::Minus => "`-`",
@@ -94,9 +102,13 @@ impl SyntaxKind {
             K::Pound => "`#[`",
             K::ErrorToken => "an unknown character",
             K::Eof => "the end of the input",
-            K::Root | K::Literal | K::ParenExpr | K::PrefixExpr | K::BinaryExpr | K::Error => {
-                "an expression"
-            }
+            K::Root
+            | K::Literal
+            | K::ParenExpr
+            | K::PrefixExpr
+            | K::BinaryExpr
+            | K::ComparisonExpr
+            | K::Error => "an expression",
         }
     }
 
@@ -120,6 +132,9 @@ const ALL: [SyntaxKind; SyntaxKind::LAST as usize + 1] = {
         K::FloatNumber,
         K::TrueKw,
         K::FalseKw,
+        K::AndKw,
+        K::OrKw,
+        K::NotKw,
         K::Ident,
         K::Plus,
         K::Minus,
@@ -147,6 +162,7 @@ const ALL: [SyntaxKind; SyntaxKind::LAST as usize + 1] = {
         K::ParenExpr,
         K::PrefixExpr,
         K::BinaryExpr,
+        K::ComparisonExpr,
         K::Error,
         K::Eof,
     ]

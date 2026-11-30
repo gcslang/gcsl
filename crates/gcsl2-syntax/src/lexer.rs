@@ -166,6 +166,9 @@ impl Lexer<'_> {
         match &self.text[start..self.pos] {
             "true" => SyntaxKind::TrueKw,
             "false" => SyntaxKind::FalseKw,
+            "and" => SyntaxKind::AndKw,
+            "or" => SyntaxKind::OrKw,
+            "not" => SyntaxKind::NotKw,
             _ => SyntaxKind::Ident,
         }
     }

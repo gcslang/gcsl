@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/eval.rs
+expression: "failure(\"1 and true\")"
+---
+error: `and` works on `Bool`, not `Int`
+  ╭▸ input:1:1
+  │
+1 │ 1 and true
+  ╰╴━ this is an `Int`

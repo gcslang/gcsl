@@ -1,8 +1,9 @@
 ---
 title: Expressions
 type: reference
-description: The literals, comments, operators, precedence, and comparison
-  rules of GCSL 2's expressions, and the limit on how deeply they nest.
+description: The literals, comments, operators, precedence, comparison
+  chains, and logical operators of GCSL 2's expressions, and the limit on how
+  deeply they nest.
 related:
   - gcsl2/language/numbers
   - gcsl2/getting-started/evaluating-expressions
@@ -55,7 +56,10 @@ From the loosest binding to the tightest:
 
 | Operators | Meaning | Grouping |
 |---|---|---|
-| `==` `!=` `<` `<=` `>` `>=` | Comparison | Can't be chained |
+| `or` | Either is true | Left to right |
+| `and` | Both are true | Left to right |
+| `not` | Negation of a boolean | |
+| `==` `!=` `<` `<=` `>` `>=` | Comparison | Chains, in one direction |
 | `+` `-` | Addition, subtraction | Left to right |
 | `*` `/` `//` `%` | Multiplication, true division, floor division, remainder | Left to right |
 | `-` before an operand | Negation | |
@@ -85,12 +89,40 @@ A comparison gives a `Bool`.
 - A number never equals a boolean. Comparing one with the other is an
   error, not `false`.
 
-A comparison can't be chained: `1 < 2 < 3` is an error. Compare each pair
-of values separately.
+Comparisons that point the same way can be chained, which is the natural
+way to check a range:
+
+```gcsl
+0 <= i < n    # 0 <= i and i < n
+```
+
+A chain is true if each comparison in it is. Each value in the chain is
+computed once, and the chain stops at the first false comparison. Only `<`
+with `<=`, or `>` with `>=`, can be chained. A chain that points both ways,
+such as `a < b > c`, or that contains `==` or `!=`, is an error, because it
+reads as saying more than it does: `a != b != c` doesn't mean that all
+three differ. Compare each pair separately, and join the comparisons with
+`and`.
+
+## Logical operators
+
+`and`, `or`, and `not` work on booleans only. A number is never treated as
+true or false, so `1 and true` is an error.
+
+`and` and `or` compute their second operand only when the result depends on
+it. In `false and x`, `x` is never computed, so an expression that would
+fail there doesn't:
+
+```gcsl
+false and 1 // 0 == 0    # false
+```
+
+`not` binds more loosely than a comparison, so `not a == b` means
+`not (a == b)`.
 
 ## Nesting
 
 An expression can nest at most 512 levels deep. Parentheses, negation, and
-each operator in a chain of operators count as a level. An expression nested
+each operator in a run of operators count as a level. An expression nested
 more deeply is refused with one diagnostic. The limit keeps any expression
 from exhausting the resources needed to check or run it.
