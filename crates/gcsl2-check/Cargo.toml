@@ -1,0 +1,16 @@
+[package]
+name = "gcsl2-check"
+description = "GCSL 2's type checker, which lowers syntax trees to programs the runtime can run."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+gcsl2-diagnostics = { path = "../gcsl2-diagnostics" }
+gcsl2-runtime = { path = "../gcsl2-runtime" }
+gcsl2-syntax = { path = "../gcsl2-syntax" }
+
+[lints]
+workspace = true

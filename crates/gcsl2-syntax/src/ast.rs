@@ -213,3 +213,18 @@ fn first_token(node: &SyntaxNode) -> Option<SyntaxToken> {
         .filter_map(rowan::NodeOrToken::into_token)
         .find(|token| !token.kind().is_trivia())
 }
+
+macro_rules! syntax_accessors {
+    ($($ty:ident),*) => {
+        $(
+            impl $ty {
+                /// The underlying node.
+                pub fn syntax(&self) -> &SyntaxNode {
+                    &self.0
+                }
+            }
+        )*
+    };
+}
+
+syntax_accessors!(Literal, ParenExpr, PrefixExpr, BinaryExpr);
