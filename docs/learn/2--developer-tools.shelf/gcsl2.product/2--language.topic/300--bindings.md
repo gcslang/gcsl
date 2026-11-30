@@ -72,7 +72,7 @@ nothing else. A binding that used the old value keeps it:
 let mut n = 1
 let before = n
 n := 5
-before    # 1
+before * 10 + n    # 15: before is still 1
 ```
 
 A field declared with `mut` can change while its block runs. The object

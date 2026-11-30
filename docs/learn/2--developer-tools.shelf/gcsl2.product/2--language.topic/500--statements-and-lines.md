@@ -39,9 +39,12 @@ That is the case when any of these holds:
 
 | Where | What |
 |---|---|
-| The line ends with | an operator, `=`, `:=`, a compound assignment, `,`, `not`, or `\` |
-| The next line starts with | `*`, `/`, `//`, `%`, `**`, a comparison, `and`, `or`, `=`, `.`, or a closing bracket |
+| The line ends with | an operator, `=`, `:=`, a compound assignment, `not`, or `\` |
+| The next line starts with | `*`, `/`, `//`, `%`, `**`, a comparison, `and`, `or`, `.`, or a closing bracket |
 | The line break is inside | `(` or `[` |
+
+A declaration's `=` or `:` can also start the line after its name, as in
+`let width` followed by `= 3` on the next line.
 
 ```gcsl
 total = base +

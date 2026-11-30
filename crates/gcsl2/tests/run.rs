@@ -189,6 +189,13 @@ fn mutable_bindings() {
             "15",
         ),
         ("mut deps = 1\ndeps += 1", "{ deps = 2 }"),
+        // An outer binding changed inside a block refers to the new value
+        // after it, whether or not the block's value is ever computed.
+        (
+            "let mut n = 1\nlet a = n\nlet _o = { n := 5; b = 1 }\na * 10 + n",
+            "15",
+        ),
+        ("let mut n = 1\nlet m = { n += 1; n * 10 }\nm + n", "22"),
     ]);
 }
 
