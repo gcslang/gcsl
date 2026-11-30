@@ -1,0 +1,64 @@
+//! GCSL 2's lexer, parser and syntax tree.
+//!
+//! [`parse`] turns source text into a lossless syntax tree: every byte of
+//! the input, whitespace included, is in the tree, so the text can be
+//! recovered exactly and tools such as a formatter can work from it. Parsing
+//! never fails. Errors are reported as diagnostics, and the tree still holds
+//! everything, with text the parser could not make sense of in
+//! [`SyntaxKind::Error`] nodes.
+//!
+//! The tree is built with [rowan]. Its underlying green tree is immutable
+//! and can be shared between threads; [`Parse::syntax`] gives a view of it
+//! for walking.
+
+pub mod ast;
+mod kind;
+pub mod lexer;
+pub mod literal;
+mod parser;
+
+use gcsl2_diagnostics::{Diagnostic, FileId};
+use rowan::GreenNode;
+
+pub use kind::{Lang, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
+pub use parser::MAX_NESTING;
+
+/// The result of parsing: a syntax tree and the problems found building it.
+#[derive(Clone, Debug)]
+pub struct Parse {
+    green: GreenNode,
+    diagnostics: Vec<Diagnostic>,
+}
+
+impl Parse {
+    /// The tree's root node.
+    pub fn syntax(&self) -> SyntaxNode {
+        SyntaxNode::new_root(self.green.clone())
+    }
+
+    /// The tree's root, typed.
+    ///
+    /// # Panics
+    ///
+    /// Never: the parser always builds a root.
+    pub fn root(&self) -> ast::Root {
+        ast::Root::cast(self.syntax()).expect("the parser builds a root")
+    }
+
+    /// The problems found while parsing.
+    pub fn diagnostics(&self) -> &[Diagnostic] {
+        &self.diagnostics
+    }
+
+    /// The immutable tree, which can be shared between threads.
+    pub fn green(&self) -> &GreenNode {
+        &self.green
+    }
+}
+
+/// Parses `text`, the contents of `file`, as an expression.
+pub fn parse(file: FileId, text: &str) -> Parse {
+    let tokens = lexer::lex(text);
+    let (green, diagnostics) = parser::parse(file, text, &tokens);
+    Parse { green, diagnostics }
+}

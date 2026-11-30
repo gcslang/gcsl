@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"\")"
+---
+Root@0..0
+
+error: expected an expression
+  ╭▸ input:1:1
+  │
+1 │
+  ╰╴━

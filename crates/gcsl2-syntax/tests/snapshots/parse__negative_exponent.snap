@@ -1,0 +1,15 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"2 ** -1\")"
+---
+Root@0..7
+  BinaryExpr@0..7
+    Literal@0..1
+      IntNumber@0..1 "2"
+    Whitespace@1..2 " "
+    Star2@2..4 "**"
+    Whitespace@4..5 " "
+    PrefixExpr@5..7
+      Minus@5..6 "-"
+      Literal@6..7
+        IntNumber@6..7 "1"

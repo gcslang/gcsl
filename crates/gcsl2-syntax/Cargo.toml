@@ -1,0 +1,18 @@
+[package]
+name = "gcsl2-syntax"
+description = "GCSL 2's lexer, parser and lossless syntax tree."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+gcsl2-diagnostics = { path = "../gcsl2-diagnostics" }
+rowan = "0.16.1"
+
+[dev-dependencies]
+insta = "1.49"
+
+[lints]
+workspace = true

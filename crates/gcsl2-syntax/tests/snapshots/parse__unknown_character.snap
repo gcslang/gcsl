@@ -1,0 +1,19 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"1 + $\")"
+---
+Root@0..5
+  BinaryExpr@0..5
+    Literal@0..1
+      IntNumber@0..1 "1"
+    Whitespace@1..2 " "
+    Plus@2..3 "+"
+    Whitespace@3..4 " "
+    Error@4..5
+      ErrorToken@4..5 "$"
+
+error: `$` is not part of the language
+  ╭▸ input:1:5
+  │
+1 │ 1 + $
+  ╰╴    ━

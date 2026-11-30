@@ -1,0 +1,38 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"1__0 + _1 + 1_\")"
+---
+Root@0..14
+  BinaryExpr@0..14
+    Literal@0..4
+      IntNumber@0..4 "1__0"
+    Whitespace@4..5 " "
+    Plus@5..6 "+"
+    Whitespace@6..7 " "
+    Error@7..11
+      Ident@7..9 "_1"
+      Whitespace@9..10 " "
+      Plus@10..11 "+"
+    Whitespace@11..12 " "
+    Literal@12..14
+      IntNumber@12..14 "1_"
+
+error: `_` must sit between two digits
+  ╭▸ input:1:2
+  │
+1 │ 1__0 + _1 + 1_
+  ╰╴─━── in this number
+
+error: expected an expression, found a name
+  ╭▸ input:1:8
+  │
+1 │ 1__0 + _1 + 1_
+  ╰╴       ━━
+
+error: `_` must sit between two digits
+  ╭▸ input:1:14
+  │
+1 │ 1__0 + _1 + 1_
+  │             ┬━
+  │             │
+  ╰╴            in this number

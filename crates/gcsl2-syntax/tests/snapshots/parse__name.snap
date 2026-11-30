@@ -1,0 +1,18 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"x + 1\")"
+---
+Root@0..5
+  Error@0..3
+    Ident@0..1 "x"
+    Whitespace@1..2 " "
+    Plus@2..3 "+"
+  Whitespace@3..4 " "
+  Literal@4..5
+    IntNumber@4..5 "1"
+
+error: expected an expression, found a name
+  ╭▸ input:1:1
+  │
+1 │ x + 1
+  ╰╴━
