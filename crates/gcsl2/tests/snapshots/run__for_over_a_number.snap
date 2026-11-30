@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"for x in 5 { x }\")"
+---
+error: `for` iterates lists, ranges, strings and objects, not an `Int`
+  ╭▸ input:1:10
+  │
+1 │ for x in 5 { x }
+  ╰╴         ━ this is an `Int`

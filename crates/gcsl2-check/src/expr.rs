@@ -1,7 +1,7 @@
 //! Checking expressions.
 
 use gcsl2_diagnostics::{Diagnostic, Span};
-use gcsl2_runtime::ir::{ArithOp, CmpKind, CmpOp, JoinKind, NodeId, NodeKind, NumKind};
+use gcsl2_runtime::ir::{ArithOp, CmpKind, CmpOp, ExitKind, JoinKind, NodeId, NodeKind, NumKind};
 use gcsl2_runtime::{ArithError, Float, Int, MAX_INT_BITS, Value};
 use gcsl2_syntax::SyntaxKind;
 use gcsl2_syntax::ast::{
@@ -31,6 +31,8 @@ impl Checker {
     /// Checks `expr`. The parser bounds how deeply expressions and blocks
     /// nest, which bounds this recursion.
     pub(crate) fn expr(&mut self, expr: &Expr) -> Typed {
+        // Only a block, a branch or an arm passes control position on.
+        let control = std::mem::take(&mut self.control);
         match expr {
             Expr::Literal(literal) => self.literal(literal),
             Expr::Name(name) => self.name_ref(name),
@@ -39,7 +41,7 @@ impl Checker {
                 let statements: Vec<_> = block.statements().collect();
                 let span = self.span(block.syntax());
                 self.scopes.push();
-                let typed = self.block(&statements, span);
+                let typed = self.block(&statements, span, control);
                 self.pop_scope();
                 typed
             }
@@ -48,12 +50,16 @@ impl Checker {
             Expr::Binary(binary) => self.binary(binary),
             Expr::Comparison(comparison) => self.comparison(comparison),
             Expr::String(string) => self.string(string),
-            Expr::If(expr) => self.if_expr(expr),
+            Expr::If(expr) => self.if_expr(expr, control),
             Expr::Is(expr) => self.is_expr(expr),
             Expr::List(list) => self.list(list),
             Expr::Index(index) => self.index(index),
             Expr::Range(range) => self.range(range),
-            Expr::Match(expr) => self.match_expr(expr),
+            Expr::Match(expr) => self.match_expr(expr, control),
+            Expr::For(expr) => self.for_expr(expr),
+            Expr::While(expr) => self.while_expr(expr),
+            Expr::Break(expr) => self.leave(expr.syntax(), ExitKind::Stop, control),
+            Expr::Continue(expr) => self.leave(expr.syntax(), ExitKind::Skip, control),
         }
     }
 

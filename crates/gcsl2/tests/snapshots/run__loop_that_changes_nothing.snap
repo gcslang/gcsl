@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let xs = [1]\\nfor x in xs { x + 1 }\\n2\")"
+---
+error: this value is never used
+  ╭▸ input:2:1
+  │
+2 │ for x in xs { x + 1 }
+  │ ━━━━━━━━━━━━━━━━━━━━━
+  │
+  ╰ note: it has no effect, so it would never be computed

@@ -274,6 +274,14 @@ pub enum Expr {
     Range(RangeExpr),
     /// `match x { … }`.
     Match(MatchExpr),
+    /// `for x in xs { … }`.
+    For(ForExpr),
+    /// `while c { … }`.
+    While(WhileExpr),
+    /// `break`.
+    Break(BreakExpr),
+    /// `continue`.
+    Continue(ContinueExpr),
 }
 
 impl Expr {
@@ -295,6 +303,10 @@ impl Expr {
             SyntaxKind::IndexExpr => Expr::Index(IndexExpr(node)),
             SyntaxKind::RangeExpr => Expr::Range(RangeExpr(node)),
             SyntaxKind::MatchExpr => Expr::Match(MatchExpr(node)),
+            SyntaxKind::ForExpr => Expr::For(ForExpr(node)),
+            SyntaxKind::WhileExpr => Expr::While(WhileExpr(node)),
+            SyntaxKind::BreakExpr => Expr::Break(BreakExpr(node)),
+            SyntaxKind::ContinueExpr => Expr::Continue(ContinueExpr(node)),
             _ => return None,
         })
     }
@@ -317,6 +329,10 @@ impl Expr {
             Expr::Index(expr) => &expr.0,
             Expr::Range(expr) => &expr.0,
             Expr::Match(expr) => &expr.0,
+            Expr::For(expr) => &expr.0,
+            Expr::While(expr) => &expr.0,
+            Expr::Break(expr) => &expr.0,
+            Expr::Continue(expr) => &expr.0,
         }
     }
 }
@@ -781,6 +797,114 @@ impl IfExpr {
     }
 }
 
+/// What declares names: a name, for now.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum Pattern {
+    /// A name.
+    Name(Name),
+}
+
+impl Pattern {
+    /// `node` as a pattern, if it is one.
+    pub fn cast(node: SyntaxNode) -> Option<Self> {
+        Some(match node.kind() {
+            SyntaxKind::Name => Pattern::Name(Name(node)),
+            _ => return None,
+        })
+    }
+
+    /// The underlying node.
+    pub fn syntax(&self) -> &SyntaxNode {
+        match self {
+            Pattern::Name(name) => &name.0,
+        }
+    }
+}
+
+/// `while c { … }`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct WhileExpr(SyntaxNode);
+
+impl WhileExpr {
+    /// The condition.
+    pub fn condition(&self) -> Option<Expr> {
+        let exprs: Vec<Expr> = self.0.children().filter_map(Expr::cast).collect();
+        match &exprs[..] {
+            [condition, Expr::Block(_)] => Some(condition.clone()),
+            [Expr::Block(_)] | [] => None,
+            [condition, ..] => Some(condition.clone()),
+        }
+    }
+
+    /// The body.
+    pub fn body(&self) -> Option<BlockExpr> {
+        let exprs: Vec<Expr> = self.0.children().filter_map(Expr::cast).collect();
+        match exprs.last() {
+            Some(Expr::Block(block)) => Some(block.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// `for x in xs if c { … }`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ForExpr(SyntaxNode);
+
+impl ForExpr {
+    /// The patterns before `in`: one, or two, as in `for i, x`.
+    pub fn patterns(&self) -> Vec<Pattern> {
+        self.0.children().filter_map(Pattern::cast).collect()
+    }
+
+    /// The expressions after the `kind` token, other than the body, and
+    /// before the token `before`, if there is one.
+    fn between(&self, kind: SyntaxKind, before: Option<SyntaxKind>) -> Option<Expr> {
+        let start = token(&self.0, kind)?.text_range().end();
+        let end = before
+            .and_then(|before| token(&self.0, before))
+            .map_or(self.0.text_range().end(), |token| {
+                token.text_range().start()
+            });
+        let body = self.body();
+        self.0
+            .children()
+            .filter(|node| node.text_range().start() >= start && node.text_range().end() <= end)
+            .filter(|node| body.as_ref().is_none_or(|body| body.0 != *node))
+            .find_map(Expr::cast)
+    }
+
+    /// What is iterated.
+    pub fn iterable(&self) -> Option<Expr> {
+        self.between(SyntaxKind::InKw, Some(SyntaxKind::IfKw))
+    }
+
+    /// The filter, if there is one.
+    pub fn filter(&self) -> Option<Expr> {
+        self.between(SyntaxKind::IfKw, None)
+    }
+
+    /// The `if` before the filter, if there is one.
+    pub fn filter_token(&self) -> Option<SyntaxToken> {
+        token(&self.0, SyntaxKind::IfKw)
+    }
+
+    /// The body.
+    pub fn body(&self) -> Option<BlockExpr> {
+        match self.0.children().filter_map(Expr::cast).last() {
+            Some(Expr::Block(block)) => Some(block),
+            _ => None,
+        }
+    }
+}
+
+/// `break`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct BreakExpr(SyntaxNode);
+
+/// `continue`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ContinueExpr(SyntaxNode);
+
 /// `match x { T => … }`.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct MatchExpr(SyntaxNode);
@@ -994,5 +1118,9 @@ syntax_accessors!(
     IndexExpr,
     RangeExpr,
     MatchExpr,
-    MatchArm
+    MatchArm,
+    WhileExpr,
+    ForExpr,
+    BreakExpr,
+    ContinueExpr
 );

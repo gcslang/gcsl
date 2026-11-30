@@ -22,4 +22,7 @@ error: expected an expression, found `{`
 1 │ if { 1 }
   │ ┬─ ━
   │ │
-  ╰╴`if` needs an expression after it
+  │ `if` needs an expression after it
+  │
+  ├ note: a `{` after a condition starts the body
+  ╰ help: to use a block in the condition, put it in parentheses

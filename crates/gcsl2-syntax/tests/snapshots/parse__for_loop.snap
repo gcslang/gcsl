@@ -1,0 +1,25 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"for x in xs { x }\")"
+---
+Root@0..17
+  ExprStmt@0..17
+    ForExpr@0..17
+      ForKw@0..3 "for"
+      Whitespace@3..4 " "
+      Name@4..5
+        Ident@4..5 "x"
+      Whitespace@5..6 " "
+      InKw@6..8 "in"
+      Whitespace@8..9 " "
+      NameRef@9..11
+        Ident@9..11 "xs"
+      Whitespace@11..12 " "
+      BlockExpr@12..17
+        LBrace@12..13 "{"
+        Whitespace@13..14 " "
+        ExprStmt@14..15
+          NameRef@14..15
+            Ident@14..15 "x"
+        Whitespace@15..16 " "
+        RBrace@16..17 "}"

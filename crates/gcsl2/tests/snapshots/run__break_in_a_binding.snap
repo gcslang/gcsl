@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"for x in [1] { let y = if x > 0 { break } else { 1 }; y }\")"
+---
+error: `break` can only be used as a statement
+  ╭▸ input:1:35
+  │
+1 │ for x in [1] { let y = if x > 0 { break } else { 1 }; y }
+  │                                   ━━━━━
+  │
+  ╰ note: `break` can stand on its own in a loop's body, or in a branch of an `if` or a `match` that does

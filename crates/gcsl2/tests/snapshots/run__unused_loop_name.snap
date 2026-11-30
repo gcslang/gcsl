@@ -1,0 +1,17 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "warned(\"for x in [1, 2] { 0 }\")"
+---
+warning: `x` is never used
+  ╭▸ input:1:5
+  │
+1 │ for x in [1, 2] { 0 }
+  │     ━
+  │
+  ╰ note: so it is never computed
+help: if that is deliberate, start the name with `_`
+  ╭╴
+1 │ for _x in [1, 2] { 0 }
+  ╰╴    +
+
+value: [0, 0]

@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let x = 1\\nif x > 0 { continue }\")"
+---
+error: `continue` can only be used in a loop
+  ╭▸ input:2:12
+  │
+2 │ if x > 0 { continue }
+  ╰╴           ━━━━━━━━

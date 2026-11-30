@@ -37,6 +37,7 @@ use gcsl2_syntax::literal::{Number, parse_number};
 use gcsl2_syntax::string::{Cooked, Piece, cook};
 
 use crate::block::{BindingId, Version};
+use crate::control::Selector;
 use crate::expr::quoted;
 use crate::suggest::similar;
 use crate::ty::Literal;
@@ -221,29 +222,45 @@ impl Checker {
         }
     }
 
-    /// `if c { … } else { … }`.
-    pub(crate) fn if_expr(&mut self, expr: &IfExpr) -> Typed {
+    /// `if c { … } else { … }`, its branches in control position if
+    /// `control` is set.
+    pub(crate) fn if_expr(&mut self, expr: &IfExpr, control: bool) -> Typed {
         let span = self.span(expr.syntax());
         let condition = expr.condition();
-        let cond = condition
-            .as_ref()
-            .map_or(Typed::ERROR, |condition| self.condition(condition, "if"));
+        let cond = condition.as_ref().map_or(Typed::ERROR, |condition| {
+            self.condition(condition, "the condition of `if`")
+        });
         let facts = condition
             .as_ref()
             .map(|condition| self.facts(condition))
             .unwrap_or_default();
         let cond_slot = cond.node.map(|node| self.slot(node));
 
+        self.plan_open(control);
         let then = self.branch(&facts.when_true, |this| match expr.then_branch() {
-            Some(block) => this.expr(&Expr::Block(block)),
+            Some(block) => {
+                this.control = control;
+                this.expr(&Expr::Block(block))
+            }
             None => Typed::ERROR,
         });
+        let then_plan = self.plan_close(control);
+        self.plan_open(control);
         let otherwise = self.branch(&facts.when_false, |this| match expr.else_branch() {
-            Some(ElseBranch::Block(block)) => this.expr(&Expr::Block(block)),
-            Some(ElseBranch::If(inner)) => this.if_expr(&inner),
+            Some(ElseBranch::Block(block)) => {
+                this.control = control;
+                this.expr(&Expr::Block(block))
+            }
+            Some(ElseBranch::If(inner)) => this.if_expr(&inner, control),
             None if expr.else_token().is_some() => Typed::ERROR,
             None => this.empty_object(span),
         });
+        let else_plan = self.plan_close(control);
+        self.plan_branch(
+            control,
+            cond_slot.map(Selector::If),
+            vec![then_plan, else_plan],
+        );
 
         let diverges = [then.diverges, otherwise.diverges];
         self.merge(
@@ -307,9 +324,9 @@ impl Checker {
         Typed::new(node, Ty::empty_object())
     }
 
-    /// Checks `condition`, the condition of `keyword`, which must be a
+    /// Checks `condition`, which `what` describes, and which must be a
     /// `Bool`.
-    pub(crate) fn condition(&mut self, condition: &Expr, keyword: &str) -> Typed {
+    pub(crate) fn condition(&mut self, condition: &Expr, what: &str) -> Typed {
         let typed = self.expr(condition);
         if typed.ty.is_bool() || typed.ty == Ty::Error {
             return typed;
@@ -317,10 +334,7 @@ impl Checker {
         let span = self.span(condition.syntax());
         self.report(
             Diagnostic::error(
-                format!(
-                    "the condition of `{keyword}` must be a `Bool`, not {}",
-                    typed.ty.with_article()
-                ),
+                format!("{what} must be a `Bool`, not {}", typed.ty.with_article()),
                 span,
             )
             .with_primary_label(format!("this is {}", typed.ty.with_article()))

@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "warned(\"for x in [1, 2] { break; x }\")"
+---
+warning: this code never runs
+  ╭▸ input:1:26
+  │
+1 │ for x in [1, 2] { break; x }
+  │                          ━
+  │
+  ╰ note: it comes after a `break` or `continue` that always runs
+
+value: []

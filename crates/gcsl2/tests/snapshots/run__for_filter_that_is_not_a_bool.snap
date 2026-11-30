@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"for x in [1] if x { x }\")"
+---
+error: the filter of `for` must be a `Bool`, not an `Int`
+  ╭▸ input:1:17
+  │
+1 │ for x in [1] if x { x }
+  │                 ━ this is an `Int`
+  │
+  ╰ note: nothing but `true` and `false` is treated as true or false

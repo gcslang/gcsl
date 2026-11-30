@@ -168,6 +168,14 @@ cases! {
     match_arm_without_a_type: "match x { => 1 }",
     match_arm_that_assigns: "match x { Int => n += 1 }",
     match_without_braces: "match x",
+
+    // Loops.
+    for_loop: "for x in xs { x }",
+    for_with_two_names_and_a_filter: "for i, x in xs if i > 0 { break; continue }",
+    for_without_in: "for x xs { x }",
+    for_over_a_brace: "for x in { a = 1 } { x }",
+    while_loop: "while n > 0 { n -= 1 }",
+    break_with_a_value: "for x in xs { break 1 }",
 }
 
 #[test]

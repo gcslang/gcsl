@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"for x in [1] if break { x }\")"
+---
+error: `break` can only be used as a statement
+  ╭▸ input:1:17
+  │
+1 │ for x in [1] if break { x }
+  │                 ━━━━━
+  │
+  ╰ note: `break` can stand on its own in a loop's body, or in a branch of an `if` or a `match` that does

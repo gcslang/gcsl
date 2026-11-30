@@ -21,7 +21,8 @@ use std::sync::Arc;
 use gcsl2_diagnostics::{Applicability, Diagnostic, Edit, Span, TextRange};
 use gcsl2_runtime::ir::{FieldSource, NodeKind, ObjectNode};
 use gcsl2_syntax::ast::{
-    AssignOp, Assignment, Binding, Expr, ExprStmt, NameRef, PrefixOp, Spread, Stmt, TypeAnnotation,
+    AssignOp, Assignment, Binding, Expr, ExprStmt, NameRef, Pattern, PrefixOp, Spread, Stmt,
+    TypeAnnotation,
 };
 use gcsl2_syntax::{SyntaxKind, SyntaxToken, name};
 
@@ -147,10 +148,31 @@ impl Scopes {
 }
 
 impl Checker {
-    /// Checks a block's statements, in a scope already pushed for it.
-    pub(crate) fn block(&mut self, statements: &[Stmt], span: Span) -> Typed {
+    /// Checks a block's statements, in a scope already pushed for it. If
+    /// `control` is set, the block is where `break` and `continue` can be
+    /// used: a loop's body, or a block in one.
+    pub(crate) fn block(&mut self, statements: &[Stmt], span: Span, control: bool) -> Typed {
+        let diverging_before = self.diverging;
+        let mut unreachable_reported = false;
         let mut exprs = Vec::new();
         for (index, statement) in statements.iter().enumerate() {
+            if self.diverging && !diverging_before && !unreachable_reported {
+                let end = statements
+                    .last()
+                    .expect("there is this one")
+                    .syntax()
+                    .text_range()
+                    .end();
+                let start = statement.syntax().text_range().start();
+                self.report(
+                    Diagnostic::warning(
+                        "this code never runs",
+                        Span::new(self.file, TextRange::new(start, end)),
+                    )
+                    .with_note("it comes after a `break` or `continue` that always runs"),
+                );
+                unreachable_reported = true;
+            }
             match statement {
                 Stmt::Binding(binding) => self.binding(binding),
                 Stmt::Assignment(assignment) => self.assignment(assignment),
@@ -158,13 +180,18 @@ impl Checker {
                 Stmt::Expr(stmt) => {
                     let bindings_before = self.scopes.bindings.len();
                     let changes_before = self.changes.len();
+                    let exits_before = self.exit_count();
+                    self.control = control;
                     let typed = stmt.expr().map_or(Typed::ERROR, |expr| self.expr(&expr));
-                    // A statement that changes a binding from outside it is
-                    // there for that, whatever its value.
-                    let changes = self.changes[changes_before..]
-                        .iter()
-                        .any(|(id, _)| id.0 < bindings_before);
-                    exprs.push((index, stmt.clone(), typed, changes));
+                    self.control = false;
+                    // A statement that changes a binding from outside it, or
+                    // can leave a loop's iteration, is there for that,
+                    // whatever its value.
+                    let purposeful = self.exit_count() != exits_before
+                        || self.changes[changes_before..]
+                            .iter()
+                            .any(|(id, _)| id.0 < bindings_before);
+                    exprs.push((index, stmt.clone(), typed, purposeful));
                 }
             }
         }
@@ -177,10 +204,10 @@ impl Checker {
             .filter(|last| !exports && matches!(statements[*last], Stmt::Expr(_)));
 
         let mut value = None;
-        for (index, stmt, typed, changes) in exprs {
+        for (index, stmt, typed, purposeful) in exprs {
             if Some(index) == value_index {
                 value = Some(typed);
-            } else if typed.node.is_some() && !stmt.has_error() && !changes {
+            } else if typed.node.is_some() && !stmt.has_error() && !purposeful {
                 let previous_end = index
                     .checked_sub(1)
                     .map(|previous| statements[previous].syntax().text_range().end());
@@ -189,13 +216,18 @@ impl Checker {
             }
         }
 
-        if exports {
+        let mut typed = if exports {
             self.object(span)
         } else if let Some(value) = value {
             value
         } else {
             self.object(span)
+        };
+        // A block that always leaves a loop's iteration gives no value.
+        if self.diverging && !diverging_before {
+            typed.ty = Ty::Never;
         }
+        typed
     }
 
     /// The object of the current block's fields, which may have none.
@@ -475,6 +507,46 @@ impl Checker {
         }
     }
 
+    /// Declares the names in `pattern`, whose value is held in `slot` and
+    /// has type `ty`, as locals of the current scope.
+    pub(crate) fn declare_pattern(&mut self, pattern: &Pattern, slot: Option<SlotAt>, ty: Ty) {
+        match pattern {
+            Pattern::Name(name) => {
+                let Some(text) = name.text() else {
+                    return;
+                };
+                let span = self.span(name.syntax());
+                self.declare_local(text.into(), span, slot, ty);
+            }
+        }
+    }
+
+    /// Declares the local `name`, declared at `name_span`, whose value is
+    /// held in `slot` and has type `ty`.
+    pub(crate) fn declare_local(
+        &mut self,
+        name: Arc<str>,
+        name_span: Span,
+        slot: Option<SlotAt>,
+        ty: Ty,
+    ) {
+        let id = BindingId(self.scopes.bindings.len());
+        let current = self.version(slot, name_span);
+        self.scopes.bindings.push(BindingInfo {
+            name: name.clone(),
+            name_span,
+            local: true,
+            mut_range: None,
+            ty,
+            current,
+            read: false,
+            assigned: false,
+        });
+        let scope = self.scopes.current();
+        scope.names.insert(name, id);
+        scope.declared.push(id);
+    }
+
     /// The type an annotation names; `None`, having reported it, if it
     /// names none.
     fn annotation(&mut self, annotation: &TypeAnnotation) -> Option<Ty> {
@@ -518,6 +590,8 @@ impl Checker {
                     "mut ",
                 ),
             );
+            let value_span = self.span(value_expr.syntax());
+            self.failed_assignment(id, value_span);
             return;
         }
         let (ty, slot) = (binding.ty.clone(), binding.current.slot);
@@ -533,6 +607,7 @@ impl Checker {
                 binding.read = true;
                 binding.current.read = true;
                 let (Some(slot), Some(right)) = (slot, value.node) else {
+                    self.failed_assignment(id, value_span);
                     return;
                 };
                 let left = Operand {
@@ -567,6 +642,7 @@ impl Checker {
                     )
                     .with_note("a binding keeps its type, so that code using it stays correct"),
                 );
+                self.failed_assignment(id, value_span);
                 return;
             }
         };
@@ -588,6 +664,15 @@ impl Checker {
         }
         let slot = typed.node.map(|node| self.slot(node));
         let version = self.version(slot, value_span);
+        self.set_version(id, version);
+    }
+
+    /// Gives binding `id` a wrong value, given at `span`, after an
+    /// assignment to it that is wrong: its author meant it to change, and
+    /// what uses it after should not be reported again.
+    fn failed_assignment(&mut self, id: BindingId, span: Span) {
+        let mut version = self.version(None, span);
+        version.read = true;
         self.set_version(id, version);
     }
 

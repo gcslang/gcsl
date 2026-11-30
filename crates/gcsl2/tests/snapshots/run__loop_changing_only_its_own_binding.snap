@@ -1,0 +1,25 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let mut x = 1\\nfor i in [1] { let mut x = 5; x += i; let _y = x }\\nx\")"
+---
+warning: `x` never changes
+  ╭▸ input:1:9
+  │
+1 │ let mut x = 1
+  │     ┬───━
+  │     │
+  │     it is declared `mut`
+  ╰╴
+help: remove `mut`
+  ╭╴
+1 - let mut x = 1
+1 + let x = 1
+  ╰╴
+
+error: this value is never used
+  ╭▸ input:2:1
+  │
+2 │ for i in [1] { let mut x = 5; x += i; let _y = x }
+  │ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  │
+  ╰ note: it has no effect, so it would never be computed

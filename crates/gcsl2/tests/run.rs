@@ -597,6 +597,145 @@ fn match_arms_change_bindings() {
 }
 
 #[test]
+fn for_collects_a_list() {
+    programs(&[
+        ("for x in [1, 2, 3] { x * 2 }", "[2, 4, 6]"),
+        ("for x in [] { x }", "[]"),
+        ("for i in 0..4 { i }", "[0, 1, 2, 3]"),
+        ("for i in 0..=2 { i }", "[0, 1, 2]"),
+        ("for i in 3..1 { i }", "[]"),
+        (r#"for c in "héllo" { c }"#, r#"["h", "é", "l", "l", "o"]"#),
+        (r#"for i, x in ["a", "b"] { "{i}{x}" }"#, r#"["0a", "1b"]"#),
+        (
+            r#"let o = { a = 1; b = 2 }
+for key, value in o { "{key}={value}" }"#,
+            r#"["a=1", "b=2"]"#,
+        ),
+        ("for i in 0..6 if i % 2 == 0 { i }", "[0, 2, 4]"),
+        (
+            "let names = for x in [1, 2] { \"n{x}\" }\nnames[1]",
+            r#""n2""#,
+        ),
+        ("for x in [1] { { a = x } }", "[{ a = 1 }]"),
+    ]);
+}
+
+#[test]
+fn break_and_continue() {
+    programs(&[
+        (
+            "for x in [1, 2, 3, 4, 5] { if x == 2 { continue }; if x == 4 { break }; x * 10 }",
+            "[10, 30]",
+        ),
+        ("for _x in [1, 2] { break }", "[]"),
+        (
+            "for x in [1, 2, 3] { if x > 1 { break } else { x } }",
+            "[1]",
+        ),
+        (
+            "let mut t = 0\nfor x in [1, 2, 3] { match x { 2 => { continue }; else => {} }; t += x }\nt",
+            "4",
+        ),
+        // `break` leaves the innermost loop.
+        (
+            "let mut pairs = 0\nfor i in 0..4 { for j in 0..4 { if j > i { break }; pairs += 1 } }\npairs",
+            "10",
+        ),
+    ]);
+}
+
+#[test]
+fn loops_change_bindings() {
+    programs(&[
+        (
+            "let mut total = 0\nfor x in [1, 2, 3] { total += x }\ntotal",
+            "6",
+        ),
+        (
+            "mut total = 0\nfor x in [1, 2] { total += x }",
+            "{ total = 3 }",
+        ),
+        (
+            "let mut n = 10\nlet mut steps = 0\nwhile n > 1 {\n  if n % 2 == 0 { n := n // 2 } else { n := 3 * n + 1 }\n  steps += 1\n}\nsteps",
+            "6",
+        ),
+        ("let mut n = 0\nwhile false { n += 1 }\nn", "0"),
+        (
+            "let mut s = \"\"\nfor c in \"abc\" { s := c + s }\ns",
+            r#""cba""#,
+        ),
+        // A value given before `break` is the one the loop ends with.
+        (
+            "let mut last = 0\nfor x in [1, 2, 3] { last := x; if x == 2 { break }; last := 0 }\nlast",
+            "2",
+        ),
+        (
+            "let mut count = 0\nfor row in [[1, 2], [3], []] { for x in row { count += x } }\ncount",
+            "6",
+        ),
+        // A loop gives a value and changes bindings at once.
+        (
+            "let mut total = 0\nlet squares = for i in 0..3 { total += i; i * i }\nsquares + [total]",
+            "[0, 1, 4, 3]",
+        ),
+        // A value used before a loop keeps it.
+        (
+            "let mut n = 1\nlet before = n\nfor _x in [1, 2] { n *= 10 }\nbefore + n",
+            "101",
+        ),
+    ]);
+}
+
+#[test]
+fn loops_are_lazy() {
+    programs(&[
+        // Items, and the values the body gives, are computed only if used.
+        (
+            "let mut last = 0\nfor x in [1, 1 // 0, 3] { last := x }\nlast",
+            "3",
+        ),
+        ("for _x in [1 // 0, 2] { 5 }", "[5, 5]"),
+        ("(for x in [1, 2] { 10 // (x - 1) })[1]", "10"),
+        // A loop nothing needs never runs, however long it would.
+        ("let mut n = 0\nwhile true { n += 1 }\n5", "5"),
+        // A filter that would fail on a skipped item is never computed.
+        (
+            "let mut total = 0\nfor x in [1, 2] if x > 1 { total += 10 // (x - 1) }\ntotal",
+            "10",
+        ),
+    ]);
+}
+
+#[test]
+fn filters_and_conditions_narrow_types() {
+    programs(&[
+        ("for x in [1, none, 3] if x != none { x * 2 }", "[2, 6]"),
+        (
+            "let mut x = if true { 3 } else { none }\nlet mut n = 0\nwhile x != none { n += x; x := none }\nn",
+            "3",
+        ),
+    ]);
+}
+
+#[test]
+fn long_loops_do_not_overflow_the_stack() {
+    // Each iteration's value refers to the one before, so computing the
+    // last computes a chain as long as the loop.
+    programs(&[
+        (
+            "let mut total = 0\nfor i in 0..200000 { total += i }\ntotal",
+            "19999900000",
+        ),
+        (
+            "let mut o = { v = 0 }\nfor _i in 0..200000 { o := { v = o.v + 1 } }\no.v",
+            "200000",
+        ),
+        ("let mut n = 0\nwhile n < 200000 { n += 1 }\nn", "200000"),
+        ("let xs = for i in 0..200000 { i }\nxs[-1]", "199999"),
+    ]);
+}
+
+#[test]
 fn values_nobody_needs_are_never_computed() {
     programs(&[
         ("{ a = 1; b = 1 // 0 }.a", "1"),
@@ -742,6 +881,19 @@ failures! {
     match_missing_a_type: "let x = if true { 1 } else { none }\nmatch x { Int => 1 }",
     match_of_a_list_without_else: "match [1] { Int => 1 }",
     match_arm_that_assigns: "let mut n = 0\nmatch n { Int => n += 1 }\nn",
+    for_over_a_number: "for x in 5 { x }",
+    for_over_an_object_with_one_name: "let o = { a = 1 }\nfor x in o { x }",
+    for_over_a_string_with_two_names: r#"for i, c in "ab" { c }"#,
+    for_filter_that_is_not_a_bool: "for x in [1] if x { x }",
+    while_condition_that_is_not_a_bool: "while 1 { }",
+    break_outside_a_loop: "break",
+    continue_outside_a_loop: "let x = 1\nif x > 0 { continue }",
+    break_in_a_binding: "for x in [1] { let y = if x > 0 { break } else { 1 }; y }",
+    break_in_an_operand: "for x in [1] { x + break }",
+    break_in_a_filter: "for x in [1] if break { x }",
+    loop_that_changes_nothing: "let xs = [1]\nfor x in xs { x + 1 }\n2",
+    loop_changing_a_binding_to_another_type: "let mut found = none\nfor x in [3, 8] { if x > 5 { found := x; break } }\nfound",
+    loop_changing_only_its_own_binding: "let mut x = 1\nfor i in [1] { let mut x = 5; x += i; let _y = x }\nx",
     match_uses_the_narrowed_type_outside_its_arm: "let x = if true { 1 } else { none }\nlet _y = match x { Int => x; None => 0 }\nx + 1",
 }
 
@@ -766,6 +918,8 @@ warnings! {
     value_changed_in_a_branch_is_unused: "let mut x = 1\nif true { x := 2 }\n3",
     match_arm_after_every_case: "b = true\nx = match b { true => 1; false => 0; else => 2 }",
     match_arm_of_a_type_the_value_never_has: "n = 1\nx = match n { String => 1; else => 2 }",
+    code_after_break: "for x in [1, 2] { break; x }",
+    unused_loop_name: "for x in [1, 2] { 0 }",
     match_arm_after_else: "n = 1\nx = match n { else => 1; Int => 2 }",
     match_arm_covered_by_the_arms_above: "n = 1\nx = match n { Int => 1; 2 => 2; else => 3 }",
 }

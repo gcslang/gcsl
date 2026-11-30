@@ -39,6 +39,7 @@ use gcsl2_syntax::ast::Root;
 pub use ty::{ObjectTy, Ty};
 
 use crate::block::{BindingId, Scopes, Version};
+use crate::control::LoopContext;
 use crate::flow::Narrowing;
 
 /// The result of checking.
@@ -72,11 +73,13 @@ pub fn check(file: FileId, root: &Root) -> Checked {
         branch_start: 0,
         narrowings: Vec::new(),
         diverging: false,
+        loops: Vec::new(),
+        control: false,
     };
     let statements: Vec<_> = root.statements().collect();
     let span = checker.span(root.syntax());
     checker.scopes.push();
-    let typed = checker.block(&statements, span);
+    let typed = checker.block(&statements, span, false);
     checker.pop_scope();
     let has_errors = checker.diagnostics.iter().any(Diagnostic::is_error);
     let program = match typed.node {
@@ -142,6 +145,13 @@ pub(crate) struct Checker {
     /// Whether the code being checked has left its branch for good, by
     /// `break` or `continue`, so that what follows never runs.
     diverging: bool,
+    /// The loops being checked, innermost last.
+    loops: Vec<LoopContext>,
+    /// Whether the expression about to be checked is in control position:
+    /// a statement in a loop's body, or in a block, branch or arm that is
+    /// one, where `break` and `continue` can be used. Each expression
+    /// takes this when it is checked, so it applies to one expression.
+    control: bool,
 }
 
 impl Checker {

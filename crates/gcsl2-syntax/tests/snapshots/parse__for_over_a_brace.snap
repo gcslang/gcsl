@@ -1,0 +1,51 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"for x in { a = 1 } { x }\")"
+---
+Root@0..24
+  ExprStmt@0..18
+    ForExpr@0..18
+      ForKw@0..3 "for"
+      Whitespace@3..4 " "
+      Name@4..5
+        Ident@4..5 "x"
+      Whitespace@5..6 " "
+      InKw@6..8 "in"
+      Whitespace@8..9 " "
+      BlockExpr@9..18
+        LBrace@9..10 "{"
+        Whitespace@10..11 " "
+        Binding@11..16
+          Name@11..12
+            Ident@11..12 "a"
+          Whitespace@12..13 " "
+          Eq@13..14 "="
+          Whitespace@14..15 " "
+          Literal@15..16
+            IntNumber@15..16 "1"
+        Whitespace@16..17 " "
+        RBrace@17..18 "}"
+  Whitespace@18..19 " "
+  Error@19..24
+    LBrace@19..20 "{"
+    Whitespace@20..21 " "
+    Ident@21..22 "x"
+    Whitespace@22..23 " "
+    RBrace@23..24 "}"
+
+error: expected an expression, found `{`
+  ╭▸ input:1:10
+  │
+1 │ for x in { a = 1 } { x }
+  │       ┬─ ━
+  │       │
+  │       `in` needs an expression after it
+  │
+  ├ note: a `{` after a condition starts the body
+  ╰ help: to use a block in the condition, put it in parentheses
+
+error: expected `;` or a line break after the statement, found `{`
+  ╭▸ input:1:20
+  │
+1 │ for x in { a = 1 } { x }
+  ╰╴                   ━

@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(r#\"for i, c in \"ab\" { c }\"#)"
+---
+error: `for` over a range or a string takes one name
+  ╭▸ input:1:5
+  │
+1 │ for i, c in "ab" { c }
+  ╰╴    ━━━━    ──── this is a `String`

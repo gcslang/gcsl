@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"break\")"
+---
+error: `break` can only be used in a loop
+  ╭▸ input:1:1
+  │
+1 │ break
+  ╰╴━━━━━

@@ -1,0 +1,31 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"while n > 0 { n -= 1 }\")"
+---
+Root@0..22
+  ExprStmt@0..22
+    WhileExpr@0..22
+      WhileKw@0..5 "while"
+      Whitespace@5..6 " "
+      ComparisonExpr@6..11
+        NameRef@6..7
+          Ident@6..7 "n"
+        Whitespace@7..8 " "
+        Gt@8..9 ">"
+        Whitespace@9..10 " "
+        Literal@10..11
+          IntNumber@10..11 "0"
+      Whitespace@11..12 " "
+      BlockExpr@12..22
+        LBrace@12..13 "{"
+        Whitespace@13..14 " "
+        Assignment@14..20
+          NameRef@14..15
+            Ident@14..15 "n"
+          Whitespace@15..16 " "
+          MinusEq@16..18 "-="
+          Whitespace@18..19 " "
+          Literal@19..20
+            IntNumber@19..20 "1"
+        Whitespace@20..21 " "
+        RBrace@21..22 "}"

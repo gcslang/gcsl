@@ -213,6 +213,10 @@ fn starts_expression(kind: SyntaxKind) -> bool {
             | K::NoneKw
             | K::IfKw
             | K::MatchKw
+            | K::ForKw
+            | K::WhileKw
+            | K::BreakKw
+            | K::ContinueKw
             | K::LBracket
     )
 }
@@ -1096,6 +1100,19 @@ impl Parser<'_> {
             K::LBrace => self.block(),
             K::IfKw => Some(self.if_expr()),
             K::MatchKw => Some(self.match_expr()),
+            K::ForKw => Some(self.for_expr()),
+            K::WhileKw => Some(self.while_expr()),
+            K::BreakKw | K::ContinueKw => {
+                let kind = if self.current() == K::BreakKw {
+                    K::BreakExpr
+                } else {
+                    K::ContinueExpr
+                };
+                self.start(kind);
+                self.bump();
+                self.finish();
+                Some(1)
+            }
             K::LBracket => Some(self.list()),
             K::Minus => Some(self.prefix(NEGATION_POWER)),
             K::NotKw => Some(self.prefix(NOT_POWER)),
@@ -1486,6 +1503,77 @@ impl Parser<'_> {
         depth + 1
     }
 
+    /// `while c { … }`. Returns its depth.
+    fn while_expr(&mut self) -> u32 {
+        self.start(SyntaxKind::WhileExpr);
+        let keyword = self.current_range();
+        self.bump();
+        let mut depth = self.condition(keyword);
+        depth = depth.max(self.body(keyword));
+        self.finish();
+        depth + 1
+    }
+
+    /// `for x in xs { … }`, with a second name, as in `for i, x`, and a
+    /// filter, as in `for x in xs if c`, if there are. Returns its depth.
+    fn for_expr(&mut self) -> u32 {
+        use SyntaxKind as K;
+        self.start(K::ForExpr);
+        let keyword = self.current_range();
+        self.bump();
+        let mut depth = self.pattern();
+        if self.current() == K::Comma {
+            self.bump();
+            depth = depth.max(self.pattern());
+        }
+        if self.current() == K::InKw {
+            let in_keyword = self.current_range();
+            self.bump();
+            depth = depth.max(self.condition(in_keyword));
+        } else if !self.too_deep {
+            let span = self.current_span();
+            let found = self.current().describe();
+            self.report(
+                Diagnostic::error(format!("expected `in`, found {found}"), span)
+                    .with_label(self.span(keyword), "`for` names what it takes, then `in`"),
+            );
+            // Take what follows as what is iterated, so that it is not
+            // reported again.
+            if starts_expression(self.current())
+                && self.current() != K::LBrace
+                && !self.line_break_before()
+            {
+                depth = depth.max(self.condition(keyword));
+            }
+        }
+        if self.current() == K::IfKw {
+            let if_keyword = self.current_range();
+            self.bump();
+            depth = depth.max(self.condition(if_keyword));
+        }
+        depth = depth.max(self.body(keyword));
+        self.finish();
+        depth + 1
+    }
+
+    /// A pattern, which declares names: a name, for now. Returns its
+    /// depth.
+    fn pattern(&mut self) -> u32 {
+        if self.current().is_name() {
+            self.start(SyntaxKind::Name);
+            self.name_token();
+            self.finish();
+            return 1;
+        }
+        let span = self.current_span();
+        let found = self.current().describe();
+        self.report(Diagnostic::error(
+            format!("expected a name, found {found}"),
+            span,
+        ));
+        0
+    }
+
     /// `match x { T => … }`. Returns its depth.
     fn match_expr(&mut self) -> u32 {
         use SyntaxKind as K;
@@ -1609,10 +1697,10 @@ impl Parser<'_> {
         self.depth += 1;
         let condition = self.nested(|parser| parser.expression(0));
         self.depth -= 1;
-        self.no_block = outer;
         if condition.is_none() && !self.too_deep {
             self.expected_operand(keyword);
         }
+        self.no_block = outer;
         condition.unwrap_or(0)
     }
 

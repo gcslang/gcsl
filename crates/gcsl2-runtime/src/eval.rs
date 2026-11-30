@@ -24,11 +24,11 @@ use crate::error::{ArithError, ErrorKind, EvalError, Sequence};
 use crate::float::Float;
 use crate::int::Int;
 use crate::ir::{
-    ArithOp, BodyId, CmpKind, CmpOp, ContainsKind, FieldSource, JoinKind, ListSource, NodeId,
-    NodeKind, NumKind, Program, TypeTest,
+    ArithOp, BodyId, CmpKind, CmpOp, ContainsKind, ExitKind, FieldSource, Iterate, JoinKind,
+    ListSource, NodeId, NodeKind, NumKind, Program, SlotRef, TypeTest,
 };
 use crate::lazy::{Frame, Lazy, State};
-use crate::value::{List, Object, Range, Value};
+use crate::value::{FieldName, List, Object, Range, Shape, Value};
 
 /// Evaluates `program`, and computes its value in full: every field of an
 /// object it gives, however deeply nested, is computed before it returns.
@@ -94,6 +94,113 @@ enum Task {
     /// Take whether the item at `index` equals the value looked for off
     /// the value stack, and stop or go on.
     ContainsCheck(Contains),
+    /// Start the loop node `NodeId` asks for, taking what it iterates off
+    /// the value stack if it iterates something.
+    LoopStart(NodeId),
+    /// Run a loop's next iteration, or finish it if there are none.
+    LoopNext(Box<Looping>),
+    /// Take the exit the iteration in the frame took off the value stack,
+    /// and go on as it says.
+    LoopExit(Box<Looping>, Arc<Frame>),
+}
+
+/// A loop being run.
+struct Looping {
+    /// The loop node.
+    id: NodeId,
+    /// The frame the loop runs in, which each iteration's frame is inside.
+    parent: Arc<Frame>,
+    /// What is left to iterate.
+    items: Items,
+    /// The values of the carried bindings the next iteration is given.
+    carried: Vec<Lazy>,
+    /// The values collected so far.
+    collected: Vec<Lazy>,
+}
+
+/// What a loop has left to iterate.
+enum Items {
+    /// Nothing, forever: a `while` loop, which only a `Stop` exit ends.
+    Nothing,
+    List {
+        list: List,
+        next: usize,
+        positions: bool,
+    },
+    Range {
+        next: Int,
+        end: Int,
+        inclusive: bool,
+    },
+    String {
+        text: Arc<str>,
+        /// Where the next character starts, in bytes.
+        offset: usize,
+    },
+    Object {
+        object: Object,
+        next: usize,
+    },
+}
+
+impl Items {
+    /// The inputs the next iteration is given for its item, if there is a
+    /// next iteration.
+    fn next(&mut self) -> Option<Vec<Lazy>> {
+        match self {
+            Items::Nothing => Some(Vec::new()),
+            Items::List {
+                list,
+                next,
+                positions,
+            } => {
+                let item = list.items().get(*next)?.clone();
+                let position =
+                    Int::from(i64::try_from(*next).expect("lists are shorter than 2 ** 63"));
+                *next += 1;
+                Some(if *positions {
+                    vec![Lazy::done(Value::Int(position)), item]
+                } else {
+                    vec![item]
+                })
+            }
+            Items::Range {
+                next,
+                end,
+                inclusive,
+            } => {
+                let more = if *inclusive {
+                    *next <= *end
+                } else {
+                    *next < *end
+                };
+                if !more {
+                    return None;
+                }
+                let value = next.clone();
+                match next.add(&Int::from(1)) {
+                    Ok(following) => *next = following,
+                    // There is no larger integer, so this is the last.
+                    Err(_) => {
+                        *end = value.clone();
+                        *inclusive = false;
+                    }
+                }
+                Some(vec![Lazy::done(Value::Int(value))])
+            }
+            Items::String { text, offset } => {
+                let c = text[*offset..].chars().next()?;
+                *offset += c.len_utf8();
+                Some(vec![Lazy::done(Value::String(c.to_string().into()))])
+            }
+            Items::Object { object, next } => {
+                let field = object.fields().get(*next)?.clone();
+                let name = object.shape().fields()[*next].name.clone();
+                *next += 1;
+                Some(vec![Lazy::done(Value::String(name)), field])
+            }
+        }
+    }
 }
 
 /// Pairs of values still to compare for equality.
@@ -121,7 +228,6 @@ struct Machine<'p> {
     frames: Vec<Arc<Frame>>,
     /// Every frame made so far. Frames live as long as the evaluation,
     /// which keeps their pending values usable.
-    #[allow(dead_code, reason = "it is never read: it only keeps frames alive")]
     arena: Vec<Arc<Frame>>,
 }
 
@@ -203,6 +309,9 @@ impl<'p> Machine<'p> {
                         negate: false,
                     }));
                 }
+                Task::LoopStart(id) => self.loop_start(id),
+                Task::LoopNext(looping) => self.loop_next(looping),
+                Task::LoopExit(looping, frame) => self.loop_exit(looping, &frame),
                 Task::ContainsCheck(mut contains) => {
                     if boolean(self.pop()) {
                         self.values.push(Value::Bool(!contains.negate));
@@ -286,6 +395,116 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// Starts the loop node `id`.
+    fn loop_start(&mut self, id: NodeId) {
+        let NodeKind::Loop(node) = &self.program.node(id).kind else {
+            unreachable!("only a loop starts");
+        };
+        let items = match node.iterate {
+            Iterate::Nothing => Items::Nothing,
+            iterate => match (iterate, self.pop()) {
+                (Iterate::List { positions }, Value::List(list)) => Items::List {
+                    list,
+                    next: 0,
+                    positions,
+                },
+                (Iterate::Range, Value::Range(range)) => Items::Range {
+                    next: range.start.expect("the checker guarantees a start"),
+                    end: range.end.expect("the checker guarantees an end"),
+                    inclusive: range.inclusive,
+                },
+                (Iterate::String, Value::String(text)) => Items::String { text, offset: 0 },
+                (Iterate::Object, Value::Object(object)) => Items::Object { object, next: 0 },
+                _ => unreachable!("the checker guarantees what a loop iterates"),
+            },
+        };
+        let parent = self.frame().clone();
+        let carried = node
+            .initial
+            .iter()
+            .map(|slot| parent.slot(*slot).clone())
+            .collect();
+        self.tasks.push(Task::LoopNext(Box::new(Looping {
+            id,
+            parent,
+            items,
+            carried,
+            collected: Vec::new(),
+        })));
+    }
+
+    /// Runs a loop's next iteration, or finishes it.
+    fn loop_next(&mut self, mut looping: Box<Looping>) {
+        let program = self.program;
+        let NodeKind::Loop(node) = &program.node(looping.id).kind else {
+            unreachable!("only a loop runs iterations");
+        };
+        let Some(mut inputs) = looping.items.next() else {
+            self.loop_finish(*looping);
+            return;
+        };
+        inputs.extend(looping.carried.iter().cloned());
+        let slots = program.body(node.body).slot_count();
+        let frame = Frame::new(node.body, Some(looping.parent.clone()), inputs, slots);
+        self.arena.push(frame.clone());
+        self.tasks.push(Task::LoopExit(looping, frame.clone()));
+        self.tasks.push(Task::LeaveFrame);
+        self.tasks.push(Task::Eval(node.control));
+        self.frames.push(frame);
+    }
+
+    /// Goes on after an iteration that ran in `frame`, whose exit is on
+    /// the top of the value stack.
+    fn loop_exit(&mut self, mut looping: Box<Looping>, frame: &Frame) {
+        let NodeKind::Loop(node) = &self.program.node(looping.id).kind else {
+            unreachable!("only a loop runs iterations");
+        };
+        let index = int(self.pop())
+            .to_i64()
+            .and_then(|index| usize::try_from(index).ok())
+            .expect("the checker gives exits small indexes");
+        let exit = &node.exits[index];
+        looping.carried = exit
+            .carried
+            .iter()
+            .map(|slot| frame.slot(SlotRef::local(*slot)).clone())
+            .collect();
+        if let Some(value) = exit.value {
+            looping
+                .collected
+                .push(frame.slot(SlotRef::local(value)).clone());
+        }
+        match exit.kind {
+            ExitKind::Next | ExitKind::Skip => self.tasks.push(Task::LoopNext(looping)),
+            ExitKind::Stop => self.loop_finish(*looping),
+        }
+    }
+
+    /// Pushes the value of a loop that has stopped: an object of its
+    /// carried bindings' values, then the list it collected, if it
+    /// collects.
+    fn loop_finish(&mut self, looping: Looping) {
+        let NodeKind::Loop(node) = &self.program.node(looping.id).kind else {
+            unreachable!("only a loop finishes");
+        };
+        let mut fields = looping.carried;
+        if node.collect {
+            fields.push(Lazy::done(Value::List(List::new(looping.collected))));
+        }
+        let names: Vec<FieldName> = (0..fields.len())
+            .map(|index| {
+                let name: Arc<str> = index.to_string().into();
+                FieldName {
+                    name: name.clone(),
+                    written: name,
+                }
+            })
+            .collect();
+        let shape = Arc::new(Shape::new(names));
+        self.values
+            .push(Value::Object(Object::new(shape, fields.into_boxed_slice())));
+    }
+
     /// Pushes the item of a list that node `id` indexes.
     fn get_item(&mut self, id: NodeId) -> Result<(), EvalError> {
         let NodeKind::Index(_, _, index_node) = self.program.node(id).kind else {
@@ -365,6 +584,10 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::Eval(*first));
             }
             NodeKind::Unreachable => unreachable!("the checker guarantees nothing needs this"),
+            NodeKind::Loop(node) => {
+                self.tasks.push(Task::LoopStart(id));
+                self.tasks.extend(node.iterable.map(Task::Eval));
+            }
             &NodeKind::Index(Sequence::List, base, index) => {
                 self.tasks.push(Task::GetItem(id));
                 self.tasks.push(Task::Eval(index));
@@ -467,6 +690,7 @@ impl<'p> Machine<'p> {
             | NodeKind::Or(..)
             | NodeKind::If { .. }
             | NodeKind::Match { .. }
+            | NodeKind::Loop(_)
             | NodeKind::Unreachable
             | NodeKind::Chain(..)
             | NodeKind::Load(_)

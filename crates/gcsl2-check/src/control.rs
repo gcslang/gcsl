@@ -1,18 +1,44 @@
-//! Checking `match`.
+//! Checking `match` and loops.
+//!
+//! # Loops
+//!
+//! A loop's body is a body of the program of its own, run once for each
+//! iteration in a frame of its own. A loop carries the bindings from
+//! outside it that it assigns to: each iteration is given their values
+//! from the iteration before as inputs, and the loop gives their values
+//! after its last. A carried binding that the loop does not in fact change
+//! keeps its value from before it.
+//!
+//! An iteration can end in several ways: at the end of the body, at a
+//! `break` or `continue`, or where a filter or a `while` condition stops
+//! it. Each is an exit, which records the carried bindings' values there.
+//! The control plan records, in order, the exits and the conditions of
+//! the `if`s and `match`es that lead to them; from it the checker builds
+//! the node that decides which exit an iteration takes, which computes
+//! only those conditions. So a loop stays as lazy as the rest of the
+//! language: running it computes only what decides how far it goes.
 
-use gcsl2_diagnostics::Diagnostic;
-use gcsl2_runtime::ir::{NodeKind, TypeTest};
-use gcsl2_syntax::ast::{Expr, MatchArm, MatchExpr};
+use std::sync::Arc;
 
+use gcsl2_diagnostics::{Diagnostic, Span};
+use gcsl2_runtime::ir::{
+    BodyId, Exit, ExitKind, Iterate, LoopNode, NodeId, NodeKind, Slot, SlotRef, TypeTest,
+};
+use gcsl2_runtime::{Int, Value};
+use gcsl2_syntax::SyntaxNode;
+use gcsl2_syntax::ast::{BlockExpr, Expr, ForExpr, MatchArm, MatchExpr, Pattern, Stmt, WhileExpr};
+
+use crate::block::{BindingId, Version};
 use crate::flow::Branch;
-use crate::{Checker, Ty, Typed};
+use crate::ty::Literal;
+use crate::{Checker, SlotAt, Ty, Typed};
 
 impl Checker {
     /// `match x { T => … }`. Each arm takes the values of its type that no
     /// arm above it took, and the matched value, if it is a name, is
     /// narrowed to them inside the arm. Every value must be taken by some
     /// arm.
-    pub(crate) fn match_expr(&mut self, expr: &MatchExpr) -> Typed {
+    pub(crate) fn match_expr(&mut self, expr: &MatchExpr, control: bool) -> Typed {
         let span = self.span(expr.syntax());
         let scrutinee_expr = expr.scrutinee();
         let scrutinee = scrutinee_expr
@@ -29,6 +55,7 @@ impl Checker {
         let mut branches: Vec<Branch<Typed>> = Vec::new();
         let mut ok = true;
         let mut has_else = false;
+        let mut plans = Vec::new();
         for arm in expr.arms() {
             let (pattern, test) = if arm.else_token().is_some() {
                 has_else = true;
@@ -43,7 +70,9 @@ impl Checker {
             let Some(pattern) = pattern else {
                 ok = false;
                 // Check the arm's value anyway, for its own errors.
-                let branch = self.branch(&[], |this| arm_value(this, &arm));
+                self.plan_open(control);
+                let branch = self.branch(&[], |this| arm_value(this, &arm, control));
+                plans.push(self.plan_close(control));
                 branches.push(branch);
                 tests.push(None);
                 continue;
@@ -66,7 +95,9 @@ impl Checker {
                 );
             }
             let facts: Vec<_> = name.map(|id| (id, matched.clone())).into_iter().collect();
-            let branch = self.branch(&facts, |this| arm_value(this, &arm));
+            self.plan_open(control);
+            let branch = self.branch(&facts, |this| arm_value(this, &arm, control));
+            plans.push(self.plan_close(control));
             branches.push(branch);
             tests.push(test);
             remaining = remaining.subtract(&pattern);
@@ -84,6 +115,11 @@ impl Checker {
             ok = false;
         }
 
+        self.plan_branch(
+            control,
+            slot.map(|slot| Selector::Match(slot, tests.clone())),
+            plans,
+        );
         let diverges: Vec<bool> = branches.iter().map(|branch| branch.diverges).collect();
         let ends: Vec<&[_]> = branches.iter().map(|branch| &branch.ends[..]).collect();
         let merge_tests = tests.clone();
@@ -128,10 +164,571 @@ impl Checker {
 
 /// Checks an arm's value, if it has one. An assignment in its place has
 /// been reported, but is checked, so that the binding counts as changed.
-fn arm_value(checker: &mut Checker, arm: &MatchArm) -> Typed {
+fn arm_value(checker: &mut Checker, arm: &MatchArm, control: bool) -> Typed {
     if let Some(assignment) = arm.assignment() {
         checker.assignment(&assignment);
         return Typed::ERROR;
     }
-    arm.body().map_or(Typed::ERROR, |body| checker.expr(&body))
+    arm.body().map_or(Typed::ERROR, |body| {
+        checker.control = control;
+        checker.expr(&body)
+    })
+}
+
+/// A loop being checked.
+pub(crate) struct LoopContext {
+    /// The bindings it carries, with the input slots that hold their
+    /// values at the start of each iteration.
+    carried: Vec<(BindingId, SlotAt)>,
+    /// The ways its iterations can end.
+    exits: Vec<ExitPlan>,
+    /// The control plan: the sequences being recorded, innermost last.
+    plan: Vec<Vec<PlanItem>>,
+}
+
+/// One way an iteration can end, as the checker records it.
+struct ExitPlan {
+    kind: ExitKind,
+    /// The carried bindings' slots there; `None` where a value is wrong.
+    carried: Vec<Option<SlotAt>>,
+    /// The value collected there, if any; inner `None` if it is wrong.
+    value: Option<Option<SlotAt>>,
+}
+
+/// A step of a loop's control plan: how an iteration decides which way it
+/// ends. The steps of a sequence are taken in order until one ends the
+/// iteration.
+pub(crate) enum PlanItem {
+    /// End the iteration by exit `usize`.
+    Exit(usize),
+    /// Choose one of the sequences, then go on with what follows.
+    Branch(Selector, Vec<Vec<PlanItem>>),
+}
+
+/// What chooses among a branch's sequences.
+pub(crate) enum Selector {
+    /// A condition in a slot: the first sequence if it is `true`.
+    If(SlotAt),
+    /// A value in a slot, matched against each sequence's tests.
+    Match(SlotAt, Vec<Option<Vec<TypeTest>>>),
+}
+
+/// What a loop is, beyond its body.
+enum LoopSpec {
+    /// `for patterns in iterable if filter`.
+    For {
+        iterate: Option<Iterate>,
+        iterable: Option<NodeId>,
+        patterns: Vec<Pattern>,
+        items: Vec<Ty>,
+        filter: Option<Expr>,
+    },
+    /// `while condition`.
+    While { condition: Option<Expr> },
+}
+
+impl Checker {
+    /// How many exits the innermost loop has recorded.
+    pub(crate) fn exit_count(&self) -> usize {
+        self.loops.last().map_or(0, |context| context.exits.len())
+    }
+
+    /// Starts recording a branch's control plan, if the branch is in
+    /// `control` position in a loop.
+    pub(crate) fn plan_open(&mut self, control: bool) {
+        if let (true, Some(context)) = (control, self.loops.last_mut()) {
+            context.plan.push(Vec::new());
+        }
+    }
+
+    /// Finishes recording a branch's control plan, which `plan_open`
+    /// started with the same `control`.
+    pub(crate) fn plan_close(&mut self, control: bool) -> Vec<PlanItem> {
+        match (control, self.loops.last_mut()) {
+            (true, Some(context)) => context.plan.pop().expect("a sequence was opened"),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Adds to the control plan, if the code is in `control` position in a
+    /// loop, a choice among `arms` made by `selector`, unless none of them
+    /// can end the iteration.
+    pub(crate) fn plan_branch(
+        &mut self,
+        control: bool,
+        selector: Option<Selector>,
+        arms: Vec<Vec<PlanItem>>,
+    ) {
+        let (true, Some(selector), Some(context)) = (control, selector, self.loops.last_mut())
+        else {
+            return;
+        };
+        if arms.iter().any(|arm| !arm.is_empty()) {
+            context
+                .plan
+                .last_mut()
+                .expect("a sequence is open")
+                .push(PlanItem::Branch(selector, arms));
+        }
+    }
+
+    /// The slots the innermost loop's carried bindings have now. Their
+    /// values are used, by the next iteration or after the loop.
+    fn snapshot(&mut self) -> Vec<Option<SlotAt>> {
+        let context = self.loops.last().expect("a loop is being checked");
+        context
+            .carried
+            .iter()
+            .map(|(id, _)| {
+                let current = &mut self.scopes.bindings[id.0].current;
+                current.read = true;
+                current.slot
+            })
+            .collect()
+    }
+
+    /// Records an exit of the innermost loop, with the carried bindings'
+    /// current values, and adds it to the plan.
+    fn exit(&mut self, kind: ExitKind, value: Option<Option<SlotAt>>) {
+        let carried = self.snapshot();
+        let context = self.loops.last_mut().expect("a loop is being checked");
+        let index = context.exits.len();
+        context.exits.push(ExitPlan {
+            kind,
+            carried,
+            value,
+        });
+        context
+            .plan
+            .last_mut()
+            .expect("a sequence is open")
+            .push(PlanItem::Exit(index));
+    }
+
+    /// `break` or `continue`, which `kind` says. Either must be a statement
+    /// in a loop, in `control` position.
+    pub(crate) fn leave(&mut self, node: &SyntaxNode, kind: ExitKind, control: bool) -> Typed {
+        let word = if kind == ExitKind::Stop {
+            "break"
+        } else {
+            "continue"
+        };
+        let span = self.span(node);
+        if self.loops.is_empty() {
+            self.report(Diagnostic::error(
+                format!("`{word}` can only be used in a loop"),
+                span,
+            ));
+            return Typed::ERROR;
+        }
+        if !control {
+            self.report(
+                Diagnostic::error(format!("`{word}` can only be used as a statement"), span)
+                    .with_note(format!(
+                        "`{word}` can stand on its own in a loop's body, or in a branch of an `if` or a `match` that does"
+                    )),
+            );
+            return Typed::ERROR;
+        }
+        self.exit(kind, None);
+        self.diverging = true;
+        Typed::new(self.add(NodeKind::Unreachable, span), Ty::Never)
+    }
+
+    /// `for x in xs if c { … }`.
+    pub(crate) fn for_expr(&mut self, expr: &ForExpr) -> Typed {
+        let span = self.span(expr.syntax());
+        let patterns = expr.patterns();
+        let iterable_expr = expr.iterable();
+        let iterable = iterable_expr
+            .as_ref()
+            .map_or(Typed::ERROR, |iterable| self.expr(iterable));
+        let two = patterns.len() == 2;
+        let iterable_span = iterable_expr
+            .as_ref()
+            .map_or(span, |iterable| self.span(iterable.syntax()));
+        let (iterate, items) = match iterable.ty.widen() {
+            Ty::List(element) => {
+                let element = (*element).clone();
+                let items = if two {
+                    vec![Ty::Int, element]
+                } else {
+                    vec![element]
+                };
+                (Some(Iterate::List { positions: two }), items)
+            }
+            Ty::Range => (Some(Iterate::Range), vec![Ty::Int]),
+            Ty::String => (Some(Iterate::String), vec![Ty::String]),
+            Ty::Object(object) => {
+                let keys = Ty::union(
+                    object
+                        .fields()
+                        .iter()
+                        .map(|(name, _)| Ty::Literal(Literal::String(name.clone()))),
+                );
+                let values = Ty::union(object.fields().iter().map(|(_, ty)| ty.clone()));
+                (Some(Iterate::Object), vec![keys, values])
+            }
+            Ty::Error => (None, vec![Ty::Error; 2]),
+            other => {
+                self.report(
+                    Diagnostic::error(
+                        format!(
+                            "`for` iterates lists, ranges, strings and objects, not {}",
+                            other.with_article()
+                        ),
+                        iterable_span,
+                    )
+                    .with_primary_label(format!("this is {}", other.with_article())),
+                );
+                (None, vec![Ty::Error; 2])
+            }
+        };
+        let names_wanted = iterate.map(Iterate::inputs);
+        let iterate = match names_wanted {
+            Some(wanted) if wanted != patterns.len() && !patterns.is_empty() => {
+                let message = match iterate {
+                    Some(Iterate::Object) => {
+                        "`for` over an object takes two names, for each key and value"
+                    }
+                    Some(Iterate::List { .. }) => {
+                        "`for` over a list takes one name, or two for each position and item"
+                    }
+                    _ => "`for` over a range or a string takes one name",
+                };
+                let names_span = self
+                    .span(patterns[0].syntax())
+                    .cover(self.span(patterns[patterns.len() - 1].syntax()));
+                self.report(Diagnostic::error(message, names_span).with_label(
+                    iterable_span,
+                    format!("this is {}", iterable.ty.with_article()),
+                ));
+                None
+            }
+            _ => iterate,
+        };
+        // A loop that is wrong still declares every name, so that its body
+        // can be checked.
+        let items = if iterate.is_some() {
+            items
+        } else {
+            vec![Ty::Error; patterns.len()]
+        };
+        let spec = LoopSpec::For {
+            iterate,
+            iterable: iterable.node,
+            patterns,
+            items,
+            filter: expr.filter(),
+        };
+        self.run_loop(spec, expr.body(), span)
+    }
+
+    /// `while c { … }`.
+    pub(crate) fn while_expr(&mut self, expr: &WhileExpr) -> Typed {
+        let span = self.span(expr.syntax());
+        let spec = LoopSpec::While {
+            condition: expr.condition(),
+        };
+        self.run_loop(spec, expr.body(), span)
+    }
+
+    /// The bindings from outside `nodes` that code in them assigns to:
+    /// those it carries if they are a loop's parts. A name assigned to
+    /// inside may be a binding declared inside, which hides one outside;
+    /// carrying the outer one too does no harm, since a carried binding a
+    /// loop does not change keeps its value.
+    fn assigned_in(&self, nodes: &[&SyntaxNode]) -> Vec<BindingId> {
+        let mut carried: Vec<BindingId> = nodes
+            .iter()
+            .flat_map(|node| node.descendants())
+            .filter_map(|node| match Stmt::cast(node)? {
+                Stmt::Assignment(assignment) => assignment.target()?.text(),
+                _ => None,
+            })
+            .filter_map(|name| {
+                let (id, _) = self.scopes.lookup(&name)?;
+                self.scopes.bindings[id.0].mut_range.is_some().then_some(id)
+            })
+            .collect();
+        carried.sort();
+        carried.dedup();
+        carried
+    }
+
+    /// Checks a loop, whose body is `body`.
+    fn run_loop(&mut self, spec: LoopSpec, body: Option<BlockExpr>, span: Span) -> Typed {
+        let mut parts: Vec<&SyntaxNode> = body.iter().map(BlockExpr::syntax).collect();
+        let (filter, collect) = match &spec {
+            LoopSpec::For { filter, .. } => (filter.as_ref(), true),
+            LoopSpec::While { condition } => (condition.as_ref(), false),
+        };
+        parts.extend(filter.map(Expr::syntax));
+        let carried = self.assigned_in(&parts);
+        // Each value before the loop is used by it, or after it if it runs
+        // no iterations.
+        let initial: Vec<Version> = carried
+            .iter()
+            .map(|id| {
+                let version = &mut self.scopes.bindings[id.0].current;
+                version.read = true;
+                *version
+            })
+            .collect();
+        let item_count = match &spec {
+            LoopSpec::For {
+                iterate: Some(iterate),
+                ..
+            } => iterate.inputs(),
+            LoopSpec::For { patterns, .. } => patterns.len(),
+            LoopSpec::While { .. } => 0,
+        };
+
+        let body_id = self.builder.begin_body(item_count + carried.len());
+        let depth = self.builder.depth();
+        let input = |builder: &gcsl2_runtime::ir::ProgramBuilder, index: usize| SlotAt {
+            depth,
+            slot: builder.input(index),
+        };
+        let inputs: Vec<(BindingId, SlotAt)> = carried
+            .iter()
+            .enumerate()
+            .map(|(index, id)| (*id, input(&self.builder, item_count + index)))
+            .collect();
+        let branch = self.branch(&[], |this| {
+            this.loops.push(LoopContext {
+                carried: inputs.clone(),
+                exits: Vec::new(),
+                plan: vec![Vec::new()],
+            });
+            // Each iteration starts with the values the one before ended
+            // with.
+            for (id, slot) in &inputs {
+                let mut version = this.version(Some(*slot), span);
+                version.read = true;
+                this.set_version(*id, version);
+            }
+            this.scopes.push();
+            if let LoopSpec::For {
+                patterns, items, ..
+            } = &spec
+            {
+                // Without anything to iterate, the names have no values, and
+                // are not reported unused: the loop is wrong already.
+                let iterates = matches!(
+                    spec,
+                    LoopSpec::For {
+                        iterate: Some(_),
+                        ..
+                    }
+                );
+                for (index, (pattern, ty)) in patterns.iter().zip(items).enumerate() {
+                    let slot = iterates.then(|| input(&this.builder, index));
+                    this.declare_pattern(pattern, slot, ty.clone());
+                }
+            }
+
+            // The filter or condition decides whether the body runs.
+            let gate = filter.map(|gate| {
+                let what = match spec {
+                    LoopSpec::For { .. } => "the filter of `for`",
+                    LoopSpec::While { .. } => "the condition of `while`",
+                };
+                let typed = this.condition(gate, what);
+                let facts = this.facts(gate);
+                (typed.node.map(|node| this.slot(node)), facts)
+            });
+            if let Some((_, facts)) = &gate {
+                this.assume(&facts.when_true);
+                this.plan_open(true);
+            }
+
+            let value = body.as_ref().map_or(Typed::ERROR, |body| {
+                this.control = true;
+                this.expr(&Expr::Block(body.clone()))
+            });
+            if !this.diverging {
+                let value = collect.then(|| value.node.map(|node| this.slot(node)));
+                this.exit(ExitKind::Next, value);
+            }
+
+            if let Some((slot, _)) = gate {
+                let then = this.plan_close(true);
+                // When the gate is closed, the bindings have the values the
+                // iteration started with.
+                let kind = match spec {
+                    LoopSpec::For { .. } => ExitKind::Skip,
+                    LoopSpec::While { .. } => ExitKind::Stop,
+                };
+                let context = this.loops.last_mut().expect("this loop");
+                let index = context.exits.len();
+                context.exits.push(ExitPlan {
+                    kind,
+                    carried: inputs.iter().map(|(_, slot)| Some(*slot)).collect(),
+                    value: None,
+                });
+                let selector = slot.map(Selector::If);
+                this.plan_branch(true, selector, vec![then, vec![PlanItem::Exit(index)]]);
+            }
+
+            let plan = this
+                .loops
+                .last_mut()
+                .expect("this loop")
+                .plan
+                .pop()
+                .expect("the loop's own sequence");
+            let control = this.control_node(&plan, span);
+            this.pop_scope();
+            let context = this.loops.pop().expect("this loop");
+            (context, control, value)
+        });
+        self.builder.end_body();
+        let (context, control, value) = branch.value;
+
+        let node = self.loop_node(&spec, body_id, &initial, &context, control, collect, span);
+        let loop_slot = node.map(|node| self.slot(node));
+
+        // Each carried binding the loop changes takes its value from the
+        // loop's.
+        for (index, (id, input)) in context.carried.iter().enumerate() {
+            let changed = context
+                .exits
+                .iter()
+                .any(|exit| exit.carried[index] != Some(*input));
+            if !changed {
+                continue;
+            }
+            let slot = loop_slot.map(|loop_slot| {
+                let load = self.load(loop_slot, span);
+                let field = u32::try_from(index).expect("fewer than 2 ** 32 bindings");
+                let node = self.add(NodeKind::Field(load, field), span);
+                self.slot(node)
+            });
+            let mut version = self.version(slot, span);
+            version.read = true;
+            self.set_version(*id, version);
+        }
+
+        if !collect {
+            return self.empty_object(span);
+        }
+        let ty = Ty::List(Arc::new(value.ty.widen()));
+        let Some(loop_slot) = loop_slot else {
+            return Typed { node: None, ty };
+        };
+        let load = self.load(loop_slot, span);
+        let field = u32::try_from(context.carried.len()).expect("fewer than 2 ** 32 bindings");
+        Typed::new(self.add(NodeKind::Field(load, field), span), ty)
+    }
+
+    /// The loop node, unless a part of it is wrong.
+    #[allow(clippy::too_many_arguments, reason = "the parts of one loop")]
+    fn loop_node(
+        &mut self,
+        spec: &LoopSpec,
+        body: BodyId,
+        initial: &[Version],
+        context: &LoopContext,
+        control: Option<NodeId>,
+        collect: bool,
+        span: Span,
+    ) -> Option<NodeId> {
+        let (iterate, iterable) = match spec {
+            LoopSpec::For {
+                iterate, iterable, ..
+            } => (iterate.as_ref().copied()?, Some((*iterable)?)),
+            LoopSpec::While { .. } => (Iterate::Nothing, None),
+        };
+        let initial: Option<Vec<SlotRef>> = initial
+            .iter()
+            .map(|version| version.slot.map(|slot| self.slot_ref(slot)))
+            .collect();
+        let exits: Option<Vec<Exit>> = context
+            .exits
+            .iter()
+            .map(|exit| {
+                let carried: Option<Vec<Slot>> = exit
+                    .carried
+                    .iter()
+                    .map(|slot| slot.map(|slot| slot.slot))
+                    .collect();
+                let value = match exit.value {
+                    Some(value) => Some(value?.slot),
+                    None => None,
+                };
+                Some(Exit {
+                    kind: exit.kind,
+                    carried: carried?,
+                    value,
+                })
+            })
+            .collect();
+        let node = LoopNode {
+            iterate,
+            iterable,
+            body,
+            initial: initial?,
+            control: control?,
+            exits: exits?,
+            collect,
+        };
+        Some(self.add(NodeKind::Loop(Box::new(node)), span))
+    }
+
+    /// The node that follows `plan` to the index of the exit an iteration
+    /// takes. Plans nest only as deeply as the code they come from, which
+    /// the parser bounds.
+    fn control_node(&mut self, plan: &[PlanItem], span: Span) -> Option<NodeId> {
+        let end = self.add(NodeKind::Unreachable, span);
+        self.plan_node(plan, end, span)
+    }
+
+    /// The node that follows `plan`, then `next` if the plan does not end
+    /// the iteration.
+    fn plan_node(&mut self, plan: &[PlanItem], next: NodeId, span: Span) -> Option<NodeId> {
+        let mut node = next;
+        for item in plan.iter().rev() {
+            node = match item {
+                PlanItem::Exit(index) => {
+                    let index = i64::try_from(*index).expect("fewer than 2 ** 63 exits");
+                    self.add(NodeKind::Const(Value::Int(Int::from(index))), span)
+                }
+                PlanItem::Branch(selector, arms) => {
+                    let arms: Option<Vec<NodeId>> = arms
+                        .iter()
+                        .map(|arm| self.plan_node(arm, node, span))
+                        .collect();
+                    let arms = arms?;
+                    match selector {
+                        Selector::If(slot) => {
+                            let condition = self.load(*slot, span);
+                            let [then, otherwise] = arms[..] else {
+                                unreachable!("an `if` has two branches");
+                            };
+                            self.add(
+                                NodeKind::If {
+                                    condition,
+                                    branches: [then, otherwise],
+                                },
+                                span,
+                            )
+                        }
+                        Selector::Match(slot, tests) => {
+                            let scrutinee = self.load(*slot, span);
+                            self.add(
+                                NodeKind::Match {
+                                    scrutinee,
+                                    tests: tests.clone(),
+                                    arms,
+                                },
+                                span,
+                            )
+                        }
+                    }
+                }
+            };
+        }
+        Some(node)
+    }
 }

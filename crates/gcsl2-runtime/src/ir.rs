@@ -172,6 +172,97 @@ pub enum ContainsKind {
     Key,
 }
 
+/// What a loop iterates, and so what each iteration of its body is given
+/// first among its inputs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Iterate {
+    /// Nothing: a `while` loop, whose iterations are given nothing.
+    Nothing,
+    /// The items of a list: each iteration is given the item, after its
+    /// position if `positions` is set.
+    List {
+        /// Whether the position comes first.
+        positions: bool,
+    },
+    /// The integers of a range, each given alone.
+    Range,
+    /// The characters of a string, each given alone as a string.
+    String,
+    /// The fields of an object: each iteration is given the field's name,
+    /// then its value.
+    Object,
+}
+
+impl Iterate {
+    /// How many inputs each iteration is given for its item.
+    pub fn inputs(self) -> usize {
+        match self {
+            Iterate::Nothing => 0,
+            Iterate::List { positions: false } | Iterate::Range | Iterate::String => 1,
+            Iterate::List { positions: true } | Iterate::Object => 2,
+        }
+    }
+}
+
+/// How an iteration of a loop ends.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExitKind {
+    /// It finishes: the loop goes on, and collects the body's value if it
+    /// collects.
+    Next,
+    /// It skips, as `continue` does: the loop goes on without collecting.
+    Skip,
+    /// It stops the loop, as `break` does.
+    Stop,
+}
+
+/// One way an iteration of a loop can end.
+#[derive(Clone, Debug)]
+pub struct Exit {
+    /// What the loop does next.
+    pub kind: ExitKind,
+    /// The slots of the body that hold the carried bindings' values when
+    /// the iteration ends this way, in order.
+    pub carried: Vec<Slot>,
+    /// The slot of the body that holds the value the loop collects, if it
+    /// collects one on this exit.
+    pub value: Option<Slot>,
+}
+
+/// How to run a loop.
+///
+/// Each iteration runs the loop's body in a frame of its own, whose inputs
+/// are the item, if the loop iterates something, then the values of the
+/// carried bindings: the bindings from outside the loop that it changes.
+/// The first iteration is given their values from before the loop, and
+/// each later one those the iteration before it ended with. The body's
+/// `control` node decides how the iteration ends, by giving the index of
+/// one of its `exits`; it computes only what that decision needs, so the
+/// rest of the body stays lazy.
+///
+/// The loop's value is an object whose fields are the carried bindings'
+/// values when it stopped, in order, then the list of values it collected
+/// if it collects.
+#[derive(Clone, Debug)]
+pub struct LoopNode {
+    /// What it iterates.
+    pub iterate: Iterate,
+    /// The value it iterates, unless it iterates nothing.
+    pub iterable: Option<NodeId>,
+    /// The body run for each iteration.
+    pub body: BodyId,
+    /// The carried bindings' values before the loop: slots of the frame
+    /// the loop runs in or one around it.
+    pub initial: Vec<SlotRef>,
+    /// A node of the body that gives the index of the exit an iteration
+    /// takes.
+    pub control: NodeId,
+    /// The ways an iteration can end.
+    pub exits: Vec<Exit>,
+    /// Whether it collects values into a list.
+    pub collect: bool,
+}
+
 /// A node: what it computes and where it came from.
 #[derive(Clone, Debug)]
 pub struct Node {
@@ -295,6 +386,8 @@ pub enum NodeKind {
     },
     /// Two strings or two lists joined.
     Join(JoinKind, NodeId, NodeId),
+    /// A loop, run in full when its value is first needed.
+    Loop(Box<LoopNode>),
     /// A new list.
     List(ListNode),
     /// A range from the first integer to the second, which it includes if
@@ -386,6 +479,7 @@ impl NodeKind {
             } => (Some(*lhs), Some(*rhs), &[]),
             NodeKind::Range { start, end, .. } => (*start, *end, &[]),
             NodeKind::List(list) => (None, None, &list.spreads),
+            NodeKind::Loop(node) => (node.iterable, None, &[]),
             NodeKind::Chain(operands, _) => (None, None, operands),
             NodeKind::Interpolate { values, .. } => (None, None, values),
         };
@@ -500,6 +594,7 @@ impl ProgramBuilder {
                     }
                 }
             }
+            NodeKind::Loop(node) => self.check_loop(node),
             NodeKind::Match { tests, arms, .. } => {
                 assert_eq!(tests.len(), arms.len(), "a match has tests for each arm")
             }
@@ -530,6 +625,46 @@ impl ProgramBuilder {
         self.nodes.push(Node { kind, span });
         self.node_bodies.push(body);
         id
+    }
+
+    /// Asserts that a loop's body is ended, and that its parts exist.
+    fn check_loop(&self, node: &LoopNode) {
+        let body = &self.bodies[node.body.index()];
+        assert!(
+            !self.open.contains(&node.body),
+            "a loop's body must be ended"
+        );
+        assert!(
+            (node.control.0 as usize) < self.nodes.len()
+                && self.node_bodies[node.control.0 as usize] == node.body,
+            "a loop's control is a node of its body"
+        );
+        assert_eq!(
+            body.input_count(),
+            node.iterate.inputs() + node.initial.len(),
+            "a loop's body has an input for its item and each carried binding"
+        );
+        assert_eq!(
+            node.iterable.is_some(),
+            node.iterate != Iterate::Nothing,
+            "a loop has a value to iterate if it iterates something"
+        );
+        for slot in &node.initial {
+            self.check_slot(*slot);
+        }
+        for exit in &node.exits {
+            assert_eq!(
+                exit.carried.len(),
+                node.initial.len(),
+                "an exit gives each carried binding a value"
+            );
+            for slot in exit.carried.iter().chain(&exit.value) {
+                assert!(
+                    slot.index() < body.slot_count(),
+                    "an exit's slots are slots of the loop's body"
+                );
+            }
+        }
     }
 
     /// Asserts that `slot` exists, seen from the current body.
@@ -578,6 +713,17 @@ impl ProgramBuilder {
         });
         self.open.push(id);
         id
+    }
+
+    /// Input `index` of the current body.
+    ///
+    /// # Panics
+    ///
+    /// If the current body has no such input.
+    pub fn input(&self, index: usize) -> Slot {
+        let body = &self.bodies[self.current_body().index()];
+        assert!(index < body.input_count(), "no such input");
+        Slot::new(index)
     }
 
     /// Ends the current body, so that nodes are added to the one around it
