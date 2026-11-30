@@ -1,0 +1,168 @@
+//! The intermediate representation the evaluator runs.
+//!
+//! The checker lowers a syntax tree to a [`Program`]: a flat list of nodes
+//! that refer to each other by [`NodeId`]. By then every operation has been
+//! resolved to the types it works on, and every conversion between types is
+//! an explicit node, so the evaluator never decides what an operator means.
+//! A program holds no syntax tree, only spans into the source, so it can be
+//! shared between threads.
+
+use gcsl2_diagnostics::Span;
+
+use crate::value::Value;
+
+/// Identifies a node in a [`Program`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct NodeId(u32);
+
+/// A node: what it computes and where it came from.
+#[derive(Clone, Debug)]
+pub struct Node {
+    /// What the node computes.
+    pub kind: NodeKind,
+    /// The source it came from.
+    pub span: Span,
+}
+
+/// The kinds of number an operation works on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NumKind {
+    /// Integers.
+    Int,
+    /// Floats.
+    Float,
+}
+
+/// An arithmetic operation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(missing_docs, reason = "each operation is named for what it does")]
+pub enum ArithOp {
+    Add,
+    Sub,
+    Mul,
+    /// True division, which always gives a float; on integers, the exact
+    /// quotient correctly rounded.
+    Div,
+    FloorDiv,
+    Rem,
+    Pow,
+}
+
+/// A comparison.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(missing_docs, reason = "each comparison is named for what it does")]
+pub enum CmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// The kinds of value a comparison compares. Mixed comparisons of an
+/// integer and a float are exact, with neither converted.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(missing_docs, reason = "each kind is named for its operands")]
+pub enum CmpKind {
+    Int,
+    Float,
+    IntFloat,
+    FloatInt,
+    /// Booleans, for `==` and `!=` only.
+    Bool,
+}
+
+/// What a node computes.
+#[derive(Clone, Debug)]
+pub enum NodeKind {
+    /// A constant.
+    Const(Value),
+    /// The negation of a number.
+    Neg(NumKind, NodeId),
+    /// An integer converted to the nearest float.
+    IntToFloat(NodeId),
+    /// Arithmetic on two numbers of one kind.
+    Arith(ArithOp, NumKind, NodeId, NodeId),
+    /// A comparison.
+    Compare(CmpOp, CmpKind, NodeId, NodeId),
+}
+
+impl NodeKind {
+    /// The nodes this one computes from, in the order they are evaluated.
+    pub fn operands(&self) -> impl DoubleEndedIterator<Item = NodeId> {
+        let (first, second) = match *self {
+            NodeKind::Const(_) => (None, None),
+            NodeKind::Neg(_, operand) | NodeKind::IntToFloat(operand) => (Some(operand), None),
+            NodeKind::Arith(_, _, lhs, rhs) | NodeKind::Compare(_, _, lhs, rhs) => {
+                (Some(lhs), Some(rhs))
+            }
+        };
+        first.into_iter().chain(second)
+    }
+}
+
+/// A program the evaluator can run.
+///
+/// Programs are built by the checker, which guarantees that every operation
+/// is given operands of the kinds it names. The evaluator relies on that.
+#[derive(Clone, Debug)]
+pub struct Program {
+    nodes: Vec<Node>,
+    root: NodeId,
+}
+
+impl Program {
+    /// The node whose value is the program's.
+    pub fn root(&self) -> NodeId {
+        self.root
+    }
+
+    /// The node `id` identifies.
+    pub fn node(&self, id: NodeId) -> &Node {
+        &self.nodes[id.0 as usize]
+    }
+}
+
+/// Builds a [`Program`] node by node. A node can only refer to nodes added
+/// before it, so a program never has a cycle.
+#[derive(Default, Debug)]
+pub struct ProgramBuilder {
+    nodes: Vec<Node>,
+}
+
+impl ProgramBuilder {
+    /// An empty builder.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds a node and returns its identifier.
+    ///
+    /// # Panics
+    ///
+    /// If an operand was not returned by this builder, or the program has
+    /// `u32::MAX` nodes.
+    pub fn add(&mut self, kind: NodeKind, span: Span) -> NodeId {
+        let len = self.nodes.len();
+        assert!(
+            kind.operands().all(|operand| (operand.0 as usize) < len),
+            "operands must be added first"
+        );
+        let id = NodeId(u32::try_from(len).expect("too many nodes"));
+        self.nodes.push(Node { kind, span });
+        id
+    }
+
+    /// The finished program, whose value is `root`'s.
+    pub fn finish(self, root: NodeId) -> Program {
+        assert!(
+            (root.0 as usize) < self.nodes.len(),
+            "root must be a node of the program"
+        );
+        Program {
+            nodes: self.nodes,
+            root,
+        }
+    }
+}
