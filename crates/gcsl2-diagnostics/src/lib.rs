@@ -9,7 +9,7 @@ mod render;
 
 use std::sync::Arc;
 
-pub use render::{Colour, render};
+pub use render::{Color, render};
 pub use text_size::{TextRange, TextSize};
 
 /// Identifies a file in a [`SourceMap`].

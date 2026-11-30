@@ -310,7 +310,7 @@ impl Parser<'_> {
         );
     }
 
-    /// A literal, parenthesised or negated expression. Skips, and reports,
+    /// A literal, parenthesized or negated expression. Skips, and reports,
     /// tokens that cannot start one. Returns `None`, having reported
     /// nothing, if the input ends or the parentheses close first.
     fn operand(&mut self) -> Option<u32> {
@@ -326,7 +326,7 @@ impl Parser<'_> {
                 self.finish();
                 Some(1)
             }
-            K::LParen => self.parenthesised(),
+            K::LParen => self.parenthesized(),
             K::Minus => {
                 self.start(K::PrefixExpr);
                 self.bump();
@@ -400,7 +400,7 @@ impl Parser<'_> {
         self.finish();
     }
 
-    fn parenthesised(&mut self) -> Option<u32> {
+    fn parenthesized(&mut self) -> Option<u32> {
         let open = self.current_range();
         self.start(SyntaxKind::ParenExpr);
         self.bump();

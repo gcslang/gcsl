@@ -1,6 +1,6 @@
 //! Parsing whole inputs: the tree built and the diagnostics reported.
 
-use gcsl2_diagnostics::{Colour, SourceMap, render};
+use gcsl2_diagnostics::{Color, SourceMap, render};
 use gcsl2_syntax::{MAX_NESTING, parse};
 
 /// The tree and rendered diagnostics for `text`, checking on the way that
@@ -17,7 +17,7 @@ fn describe(text: &str) -> String {
     );
 
     let mut out = format!("{tree:#?}");
-    let diagnostics = render(parse.diagnostics(), &sources, Colour::Never);
+    let diagnostics = render(parse.diagnostics(), &sources, Color::Never);
     if !diagnostics.is_empty() {
         out.push('\n');
         out.push_str(&diagnostics);

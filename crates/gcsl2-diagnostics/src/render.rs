@@ -5,21 +5,21 @@ use annotate_snippets::{AnnotationKind, Group, Level, Renderer, Snippet};
 
 use crate::{Diagnostic, FileId, Label, Severity, SourceMap};
 
-/// Whether rendered diagnostics use terminal colours.
+/// Whether rendered diagnostics use terminal colors.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Colour {
+pub enum Color {
     /// Plain text.
     Never,
-    /// ANSI colours.
+    /// ANSI colors.
     Always,
 }
 
 /// Renders `diagnostics` as text for a terminal, each followed by a blank
 /// line.
-pub fn render(diagnostics: &[Diagnostic], sources: &SourceMap, colour: Colour) -> String {
-    let renderer = match colour {
-        Colour::Never => Renderer::plain(),
-        Colour::Always => Renderer::styled(),
+pub fn render(diagnostics: &[Diagnostic], sources: &SourceMap, color: Color) -> String {
+    let renderer = match color {
+        Color::Never => Renderer::plain(),
+        Color::Always => Renderer::styled(),
     }
     .decor_style(DecorStyle::Unicode);
 
@@ -103,7 +103,7 @@ mod tests {
             .with_note("a note")
             .with_help("some help");
 
-        let text = render(&[diagnostic], &sources, Colour::Never);
+        let text = render(&[diagnostic], &sources, Color::Never);
 
         assert_eq!(
             text,
