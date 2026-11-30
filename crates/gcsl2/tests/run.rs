@@ -660,6 +660,11 @@ fn loops_change_bindings() {
             "6",
         ),
         ("let mut n = 0\nwhile false { n += 1 }\nn", "0"),
+        // A condition can change a binding itself, before it decides.
+        (
+            "let mut n = 3\nlet mut runs = 0\nwhile ({ n -= 1; n > 0 }) { runs += 1 }\n[n, runs]",
+            "[0, 2]",
+        ),
         (
             "let mut s = \"\"\nfor c in \"abc\" { s := c + s }\ns",
             r#""cba""#,

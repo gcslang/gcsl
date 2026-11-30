@@ -536,9 +536,11 @@ impl Checker {
                 };
                 let typed = this.condition(gate, what);
                 let facts = this.facts(gate);
-                (typed.node.map(|node| this.slot(node)), facts)
+                // The gate can change bindings itself, in a block.
+                let after_gate = this.snapshot();
+                (typed.node.map(|node| this.slot(node)), facts, after_gate)
             });
-            if let Some((_, facts)) = &gate {
+            if let Some((_, facts, _)) = &gate {
                 this.assume(&facts.when_true);
                 this.plan_open(true);
             }
@@ -552,10 +554,10 @@ impl Checker {
                 this.exit(ExitKind::Next, value);
             }
 
-            if let Some((slot, _)) = gate {
+            if let Some((slot, _, after_gate)) = gate {
                 let then = this.plan_close(true);
                 // When the gate is closed, the bindings have the values the
-                // iteration started with.
+                // gate left them with.
                 let kind = match spec {
                     LoopSpec::For { .. } => ExitKind::Skip,
                     LoopSpec::While { .. } => ExitKind::Stop,
@@ -564,7 +566,7 @@ impl Checker {
                 let index = context.exits.len();
                 context.exits.push(ExitPlan {
                     kind,
-                    carried: inputs.iter().map(|(_, slot)| Some(*slot)).collect(),
+                    carried: after_gate,
                     value: None,
                 });
                 let selector = slot.map(Selector::If);
