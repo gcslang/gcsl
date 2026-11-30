@@ -1,14 +1,20 @@
 ---
-source: crates/gcsl2/tests/eval.rs
+source: crates/gcsl2/tests/run.rs
 expression: "failure(\"(true + 1) * (2 +\")"
 ---
+error: `+` works on numbers, not `Bool`
+  ╭▸ input:1:2
+  │
+1 │ (true + 1) * (2 +
+  ╰╴ ━━━━ this is a `Bool`
+
 error: expected an expression, found the end of the input
   ╭▸ input:1:18
   │
 1 │ (true + 1) * (2 +
   │                 ┬━
   │                 │
-  ╰╴                this operator needs an operand
+  ╰╴                `+` needs an expression after it
 
 error: expected `)`
   ╭▸ input:1:18
@@ -17,9 +23,3 @@ error: expected `)`
   │              ┬   ━
   │              │
   ╰╴             to close this
-
-error: `+` works on numbers, not `Bool`
-  ╭▸ input:1:2
-  │
-1 │ (true + 1) * (2 +
-  ╰╴ ━━━━ this is a `Bool`

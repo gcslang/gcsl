@@ -1,0 +1,17 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"`rust-1.83` = 1\\n`let`\")"
+---
+Root@0..21
+  Binding@0..15
+    Name@0..11
+      QuotedIdent@0..11 "`rust-1.83`"
+    Whitespace@11..12 " "
+    Eq@12..13 "="
+    Whitespace@13..14 " "
+    Literal@14..15
+      IntNumber@14..15 "1"
+  Whitespace@15..16 "\n"
+  ExprStmt@16..21
+    NameRef@16..21
+      QuotedIdent@16..21 "`let`"

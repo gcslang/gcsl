@@ -9,19 +9,23 @@
 //!
 //! Evaluation is demand-driven: a node's operands are evaluated because the
 //! node needs their values, and `and`, `or` and chains of comparisons only
-//! evaluate a later operand if the result still depends on it. Nothing is
-//! deferred yet: futures arrive with the first construct that can produce a
-//! value nobody has asked for.
+//! evaluate a later operand if the result still depends on it. Bindings
+//! and fields are lazier still: each is a [`Thunk`], computed the first time
+//! something needs it and never again, so a value nobody needs is never
+//! computed at all.
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use crate::error::{ArithError, EvalError};
 use crate::float::Float;
 use crate::int::Int;
-use crate::ir::{ArithOp, CmpKind, CmpOp, NodeId, NodeKind, NumKind, Program};
-use crate::value::Value;
+use crate::ir::{ArithOp, CmpKind, CmpOp, FieldSource, NodeId, NodeKind, NumKind, Program};
+use crate::thunk::{Frame, State, Thunk};
+use crate::value::{Object, Value};
 
-/// Evaluates `program`.
+/// Evaluates `program`, and computes its value in full: every field of an
+/// object it gives, however deeply nested, is computed before it returns.
 ///
 /// # Errors
 ///
@@ -31,6 +35,23 @@ pub fn evaluate(program: &Program) -> Result<Value, EvalError> {
 }
 
 enum Task {
+    /// Compute the value on the top of the value stack in full, leaving it
+    /// there.
+    Complete,
+    /// Compute every field of a value, if it is an object.
+    CompleteValue(Value),
+    /// Compute a thunk's value in full.
+    CompleteThunk(Thunk),
+    /// Compute in full the value on the top of the value stack, taking it
+    /// off.
+    CompletePopped,
+    /// Record the value on the top of the value stack as a thunk's.
+    Fill(Thunk),
+    /// Return to the frame before the current one.
+    LeaveFrame,
+    /// Take the object on the top of the value stack and push the value of
+    /// its field at an index.
+    GetField(u32),
     /// Compute a node's value and push it.
     Eval(NodeId),
     /// Apply a node's operation to its operands' values, which are on the
@@ -49,14 +70,18 @@ struct Machine<'p> {
     program: &'p Program,
     tasks: Vec<Task>,
     values: Vec<Value>,
+    /// The frames of the code being run, the current one last. They live as
+    /// long as the evaluation, which keeps their pending thunks usable.
+    frames: Vec<Arc<Frame>>,
 }
 
 impl<'p> Machine<'p> {
     fn new(program: &'p Program) -> Self {
         Self {
             program,
-            tasks: vec![Task::Eval(program.root())],
+            tasks: vec![Task::Complete, Task::Eval(program.root())],
             values: Vec::new(),
+            frames: vec![Frame::new(program.slot_count())],
         }
     }
 
@@ -70,10 +95,78 @@ impl<'p> Machine<'p> {
                 }
                 Task::Choose(id) => self.choose(id),
                 Task::ChainStep(id, index) => self.chain_step(id, index),
+                Task::GetField(index) => {
+                    let Value::Object(object) = self.pop() else {
+                        unreachable!("the checker guarantees an object");
+                    };
+                    self.force(&object.fields()[index as usize]);
+                }
+                Task::Fill(thunk) => {
+                    let value = self.values.last().expect("a value was computed");
+                    thunk.fill(value.clone());
+                }
+                Task::LeaveFrame => {
+                    self.frames.pop();
+                }
+                Task::Complete => {
+                    let value = self.values.last().expect("a value was computed");
+                    self.tasks.push(Task::CompleteValue(value.clone()));
+                }
+                Task::CompleteValue(value) => {
+                    if let Value::Object(object) = value {
+                        self.tasks.extend(
+                            object
+                                .fields()
+                                .iter()
+                                .rev()
+                                .cloned()
+                                .map(Task::CompleteThunk),
+                        );
+                    }
+                }
+                Task::CompleteThunk(thunk) => {
+                    self.tasks.push(Task::CompletePopped);
+                    self.force(&thunk);
+                }
+                Task::CompletePopped => {
+                    let value = self.pop();
+                    self.tasks.push(Task::CompleteValue(value));
+                }
             }
         }
         debug_assert_eq!(self.values.len(), 1, "a program computes one value");
         Ok(self.values.pop().expect("a program computes a value"))
+    }
+
+    fn frame(&self) -> &Arc<Frame> {
+        self.frames.last().expect("code runs in a frame")
+    }
+
+    /// Pushes a thunk's value, after computing it if it has not been.
+    fn force(&mut self, thunk: &Thunk) {
+        let mut state = thunk.lock();
+        match &*state {
+            State::Done(value) => {
+                let value = value.clone();
+                drop(state);
+                self.values.push(value);
+            }
+            State::Pending { frame, slot } => {
+                let frame = frame
+                    .upgrade()
+                    .expect("a pending thunk's frame lives as long as its evaluation");
+                let initializer = self.program.initializer(*slot);
+                *state = State::Running;
+                drop(state);
+                self.tasks.push(Task::Fill(thunk.clone()));
+                self.tasks.push(Task::LeaveFrame);
+                self.tasks.push(Task::Eval(initializer));
+                self.frames.push(frame);
+            }
+            State::Running => {
+                unreachable!("a value never depends on itself: bindings refer only to earlier ones")
+            }
+        }
     }
 
     fn eval(&mut self, id: NodeId) {
@@ -81,6 +174,14 @@ impl<'p> Machine<'p> {
         let kind = &program.node(id).kind;
         match kind {
             NodeKind::Const(value) => self.values.push(value.clone()),
+            NodeKind::Load(slot) => {
+                let thunk = self.frame().slot(*slot).clone();
+                self.force(&thunk);
+            }
+            NodeKind::Field(object, index) => {
+                self.tasks.push(Task::GetField(*index));
+                self.tasks.push(Task::Eval(*object));
+            }
             NodeKind::And(first, _) | NodeKind::Or(first, _) => {
                 self.tasks.push(Task::Choose(id));
                 self.tasks.push(Task::Eval(*first));
@@ -143,9 +244,38 @@ impl<'p> Machine<'p> {
             kind,
             span: program.node(at).span,
         };
-        match node.kind {
-            NodeKind::Const(_) | NodeKind::And(..) | NodeKind::Or(..) | NodeKind::Chain(..) => {
+        match &node.kind {
+            NodeKind::Const(_)
+            | NodeKind::And(..)
+            | NodeKind::Or(..)
+            | NodeKind::Chain(..)
+            | NodeKind::Load(_)
+            | NodeKind::Field(..) => {
                 unreachable!("evaluated without `Apply`")
+            }
+            NodeKind::Object(object) => {
+                let spread_values = self
+                    .values
+                    .split_off(self.values.len() - object.spreads.len());
+                let spreads: Vec<Object> = spread_values
+                    .into_iter()
+                    .map(|value| match value {
+                        Value::Object(object) => object,
+                        _ => unreachable!("the checker guarantees that spreads are objects"),
+                    })
+                    .collect();
+                let frame = self.frame();
+                let fields = object
+                    .fields
+                    .iter()
+                    .map(|source| match *source {
+                        FieldSource::Slot(slot) => frame.slot(slot).clone(),
+                        FieldSource::Spread { spread, field } => {
+                            spreads[spread as usize].fields()[field as usize].clone()
+                        }
+                    })
+                    .collect();
+                Ok(Value::Object(Object::new(object.shape.clone(), fields)))
             }
             NodeKind::Not(_) => Ok(Value::Bool(!boolean(self.pop()))),
             NodeKind::Neg(NumKind::Int, _) => Ok(Value::Int(int(self.pop()).neg())),
@@ -156,7 +286,7 @@ impl<'p> Machine<'p> {
                     Float::new(value).expect("conversion gives a finite float"),
                 ))
             }
-            NodeKind::Arith(op, kind, _, rhs) => {
+            &NodeKind::Arith(op, kind, _, rhs) => {
                 let right = self.pop();
                 let left = self.pop();
                 arith(op, kind, left, right).map_err(|error| {
@@ -168,7 +298,7 @@ impl<'p> Machine<'p> {
                     fail(error, at)
                 })
             }
-            NodeKind::Compare(op, kind, _, _) => {
+            &NodeKind::Compare(op, kind, _, _) => {
                 let right = self.pop();
                 let left = self.pop();
                 Ok(Value::Bool(compare(op, kind, &left, &right)))

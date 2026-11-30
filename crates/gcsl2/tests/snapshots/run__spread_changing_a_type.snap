@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"{ x = 1; ...{ x = true } }\")"
+---
+error: this spread replaces `x`, which is an `Int`, with a `Bool`
+  ╭▸ input:1:10
+  │
+1 │ { x = 1; ...{ x = true } }
+  │   ┬      ━━━━━━━━━━━━━━━
+  │   │
+  │   declared here
+  │
+  ╰ note: a field keeps its type, so that code using it stays correct

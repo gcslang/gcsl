@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let mut x = 1\\nx += 1.5\\nx\")"
+---
+error: `x` is an `Int`, so it cannot become a `Float`
+  ╭▸ input:2:1
+  │
+2 │ x += 1.5
+  │ ━━━━━━━━
+  │
+  ╰ note: a binding keeps its type, so that code using it stays correct

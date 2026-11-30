@@ -1,0 +1,18 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"x = a\\n  .b\")"
+---
+Root@0..10
+  Binding@0..10
+    Name@0..1
+      Ident@0..1 "x"
+    Whitespace@1..2 " "
+    Eq@2..3 "="
+    Whitespace@3..4 " "
+    FieldExpr@4..10
+      NameRef@4..5
+        Ident@4..5 "a"
+      Whitespace@5..8 "\n  "
+      Dot@8..9 "."
+      NameRef@9..10
+        Ident@9..10 "b"

@@ -3,5 +3,6 @@ source: crates/gcsl2-syntax/tests/parse.rs
 expression: "describe(\"1.5e3\")"
 ---
 Root@0..5
-  Literal@0..5
-    FloatNumber@0..5 "1.5e3"
+  ExprStmt@0..5
+    Literal@0..5
+      FloatNumber@0..5 "1.5e3"

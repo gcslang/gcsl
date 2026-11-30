@@ -77,13 +77,20 @@ impl Lexer<'_> {
             }
             '0'..='9' => self.number(c),
             c if c.is_ascii_alphabetic() || c == '_' => self.word(),
-            '+' => K::Plus,
-            '-' => K::Minus,
-            '*' if self.eat('*') => K::Star2,
-            '*' => K::Star,
-            '/' if self.eat('/') => K::Slash2,
-            '/' => K::Slash,
-            '%' => K::Percent,
+            '`' => {
+                // A name in backticks runs to the closing backtick, or to the
+                // end of the line if there is none, for the parser to report.
+                self.eat_while(|c| c != '`' && c != '\n' && c != '\r');
+                self.eat('`');
+                K::QuotedIdent
+            }
+            '+' => self.then_eq(K::Plus, K::PlusEq),
+            '-' => self.then_eq(K::Minus, K::MinusEq),
+            '*' if self.eat('*') => self.then_eq(K::Star2, K::Star2Eq),
+            '*' => self.then_eq(K::Star, K::StarEq),
+            '/' if self.eat('/') => self.then_eq(K::Slash2, K::Slash2Eq),
+            '/' => self.then_eq(K::Slash, K::SlashEq),
+            '%' => self.then_eq(K::Percent, K::PercentEq),
             '=' if self.eat('=') => K::Eq2,
             '=' => K::Eq,
             '!' if self.eat('=') => K::BangEq,
@@ -91,11 +98,24 @@ impl Lexer<'_> {
             '<' => K::Lt,
             '>' if self.eat('=') => K::GtEq,
             '>' => K::Gt,
+            ':' if self.eat('=') => K::ColonEq,
+            ':' => K::Colon,
+            '.' if self.peek(0) == Some('.') && self.peek(1) == Some('.') => {
+                self.bump();
+                self.bump();
+                K::Dot3
+            }
             '.' => K::Dot,
+            ';' => K::Semicolon,
+            ',' => K::Comma,
             '(' => K::LParen,
             ')' => K::RParen,
             '[' => K::LBracket,
             ']' => K::RBracket,
+            '{' => K::LBrace,
+            '}' => K::RBrace,
+            '$' => K::Dollar,
+            '\\' => K::Backslash,
             '#' if self.peek(0) == Some('[') => K::Pound,
             '#' => {
                 self.eat_while(|c| c != '\n' && c != '\r');
@@ -103,6 +123,11 @@ impl Lexer<'_> {
             }
             _ => K::ErrorToken,
         }
+    }
+
+    /// `with_eq` if an `=` follows, which is taken; otherwise `alone`.
+    fn then_eq(&mut self, alone: SyntaxKind, with_eq: SyntaxKind) -> SyntaxKind {
+        if self.eat('=') { with_eq } else { alone }
     }
 
     /// A number whose first digit, `first`, has been taken.
@@ -169,6 +194,8 @@ impl Lexer<'_> {
             "and" => SyntaxKind::AndKw,
             "or" => SyntaxKind::OrKw,
             "not" => SyntaxKind::NotKw,
+            "let" => SyntaxKind::LetKw,
+            "mut" => SyntaxKind::MutKw,
             _ => SyntaxKind::Ident,
         }
     }
@@ -195,21 +222,21 @@ mod tests {
     fn splits_operators_greedily() {
         use SyntaxKind as K;
         assert_eq!(
-            kinds("**//==!=<=>=*/=<>"),
+            kinds("==**!=//<=>=*/<>="),
             [
-                (K::Star2, "**"),
-                (K::Slash2, "//"),
                 (K::Eq2, "=="),
+                (K::Star2, "**"),
                 (K::BangEq, "!="),
+                (K::Slash2, "//"),
                 (K::LtEq, "<="),
                 (K::GtEq, ">="),
                 (K::Star, "*"),
                 (K::Slash, "/"),
-                (K::Eq, "="),
                 (K::Lt, "<"),
-                (K::Gt, ">"),
+                (K::GtEq, ">="),
             ]
         );
+        assert_eq!(kinds("//=="), [(K::Slash2Eq, "//="), (K::Eq, "=")]);
     }
 
     #[test]
@@ -248,13 +275,87 @@ mod tests {
     fn unknown_characters_are_tokens_of_their_own() {
         use SyntaxKind as K;
         assert_eq!(
-            kinds("1$é"),
+            kinds("1é~"),
             [
                 (K::IntNumber, "1"),
-                (K::ErrorToken, "$"),
-                (K::ErrorToken, "é")
+                (K::ErrorToken, "é"),
+                (K::ErrorToken, "~")
             ]
         );
+    }
+
+    #[test]
+    fn assignment_operators() {
+        use SyntaxKind as K;
+        assert_eq!(
+            kinds(":= : += -= *= **= /= //= %="),
+            [
+                (K::ColonEq, ":="),
+                (K::Whitespace, " "),
+                (K::Colon, ":"),
+                (K::Whitespace, " "),
+                (K::PlusEq, "+="),
+                (K::Whitespace, " "),
+                (K::MinusEq, "-="),
+                (K::Whitespace, " "),
+                (K::StarEq, "*="),
+                (K::Whitespace, " "),
+                (K::Star2Eq, "**="),
+                (K::Whitespace, " "),
+                (K::SlashEq, "/="),
+                (K::Whitespace, " "),
+                (K::Slash2Eq, "//="),
+                (K::Whitespace, " "),
+                (K::PercentEq, "%="),
+            ]
+        );
+        // A name can end in `+`, so this is the name `x+` and `=`, which the
+        // parser reports for want of a space.
+        assert_eq!(kinds("x+="), [(K::Ident, "x+"), (K::Eq, "=")]);
+    }
+
+    #[test]
+    fn punctuation() {
+        use SyntaxKind as K;
+        assert_eq!(
+            kinds("{...a.b;,}$\\"),
+            [
+                (K::LBrace, "{"),
+                (K::Dot3, "..."),
+                (K::Ident, "a"),
+                (K::Dot, "."),
+                (K::Ident, "b"),
+                (K::Semicolon, ";"),
+                (K::Comma, ","),
+                (K::RBrace, "}"),
+                (K::Dollar, "$"),
+                (K::Backslash, "\\"),
+            ]
+        );
+        assert_eq!(kinds(".."), [(K::Dot, "."), (K::Dot, ".")]);
+    }
+
+    #[test]
+    fn names_in_backticks() {
+        use SyntaxKind as K;
+        assert_eq!(
+            kinds("`rust-1.83`.x"),
+            [
+                (K::QuotedIdent, "`rust-1.83`"),
+                (K::Dot, "."),
+                (K::Ident, "x")
+            ]
+        );
+        // An unclosed name stops at the end of the line.
+        assert_eq!(
+            kinds("`abc\nx"),
+            [
+                (K::QuotedIdent, "`abc"),
+                (K::Whitespace, "\n"),
+                (K::Ident, "x")
+            ]
+        );
+        assert_eq!(kinds("``"), [(K::QuotedIdent, "``")]);
     }
 
     #[test]
@@ -307,13 +408,19 @@ mod tests {
     fn keywords_and_names() {
         use SyntaxKind as K;
         assert_eq!(
-            kinds("true false truest"),
+            kinds("true false truest let mut let-x"),
             [
                 (K::TrueKw, "true"),
                 (K::Whitespace, " "),
                 (K::FalseKw, "false"),
                 (K::Whitespace, " "),
                 (K::Ident, "truest"),
+                (K::Whitespace, " "),
+                (K::LetKw, "let"),
+                (K::Whitespace, " "),
+                (K::MutKw, "mut"),
+                (K::Whitespace, " "),
+                (K::Ident, "let-x"),
             ]
         );
     }

@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"x\\n  = 1\")"
+---
+Root@0..7
+  Binding@0..7
+    Name@0..1
+      Ident@0..1 "x"
+    Whitespace@1..4 "\n  "
+    Eq@4..5 "="
+    Whitespace@5..6 " "
+    Literal@6..7
+      IntNumber@6..7 "1"

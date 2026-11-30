@@ -12,20 +12,24 @@ mod eval;
 mod float;
 mod int;
 pub mod ir;
+mod thunk;
 mod value;
 
 pub use error::{ArithError, EvalError};
 pub use eval::evaluate;
 pub use float::Float;
 pub use int::{Int, MAX_INT_BITS};
-pub use value::Value;
+pub use value::{FieldName, Object, Shape, Value};
 
 #[cfg(test)]
 mod tests {
     use gcsl2_diagnostics::{FileId, SourceMap, Span, TextRange, TextSize};
 
     use super::*;
-    use crate::ir::{ArithOp, CmpKind, CmpOp, NodeKind, NumKind, Program, ProgramBuilder};
+    use crate::ir::{
+        ArithOp, CmpKind, CmpOp, FieldSource, NodeId, NodeKind, NumKind, ObjectNode, Program,
+        ProgramBuilder,
+    };
 
     fn assert_send_sync<T: Send + Sync>() {}
 
@@ -87,9 +91,145 @@ mod tests {
             NodeKind::Compare(CmpOp::Gt, CmpKind::FloatInt, sum, limit),
             span(0),
         );
+        let value = evaluate(&builder.finish(compare)).unwrap();
+        assert!(matches!(value, Value::Bool(true)));
+    }
+
+    fn int(builder: &mut ProgramBuilder, value: i64) -> NodeId {
+        builder.add(NodeKind::Const(Value::Int(Int::from(value))), span(0))
+    }
+
+    #[test]
+    fn a_slot_is_computed_once_however_often_it_is_used() {
+        // Each slot is twice the one before. Computing a slot again each time
+        // it is used would take 2 ** 200 steps.
+        let mut builder = ProgramBuilder::new();
+        let one = int(&mut builder, 1);
+        let mut slot = builder.slot(one);
+        for _ in 0..200 {
+            let a = builder.add(NodeKind::Load(slot), span(0));
+            let b = builder.add(NodeKind::Load(slot), span(0));
+            let sum = builder.add(NodeKind::Arith(ArithOp::Add, NumKind::Int, a, b), span(0));
+            slot = builder.slot(sum);
+        }
+        let root = builder.add(NodeKind::Load(slot), span(0));
+        let value = evaluate(&builder.finish(root)).unwrap();
         assert_eq!(
-            evaluate(&builder.finish(compare)).unwrap(),
-            Value::Bool(true)
+            value.to_string(),
+            "1606938044258990275541962092341162602522202993782792835301376"
         );
+    }
+
+    #[test]
+    fn a_slot_nobody_needs_is_never_computed() {
+        let mut builder = ProgramBuilder::new();
+        let one = int(&mut builder, 1);
+        let zero = int(&mut builder, 0);
+        let fails = builder.add(
+            NodeKind::Arith(ArithOp::FloorDiv, NumKind::Int, one, zero),
+            span(0),
+        );
+        builder.slot(fails);
+        let two = int(&mut builder, 2);
+        assert!(matches!(evaluate(&builder.finish(two)), Ok(Value::Int(_))));
+    }
+
+    #[test]
+    fn long_chains_of_slots_do_not_overflow_the_stack() {
+        let mut builder = ProgramBuilder::new();
+        let zero = int(&mut builder, 0);
+        let mut slot = builder.slot(zero);
+        for _ in 0..1_000_000 {
+            let previous = builder.add(NodeKind::Load(slot), span(0));
+            let one = int(&mut builder, 1);
+            let sum = builder.add(
+                NodeKind::Arith(ArithOp::Add, NumKind::Int, previous, one),
+                span(0),
+            );
+            slot = builder.slot(sum);
+        }
+        let root = builder.add(NodeKind::Load(slot), span(0));
+        assert_eq!(
+            evaluate(&builder.finish(root)).unwrap().to_string(),
+            "1000000"
+        );
+    }
+
+    fn shape(names: &[&str]) -> std::sync::Arc<Shape> {
+        std::sync::Arc::new(Shape::new(
+            names
+                .iter()
+                .map(|name| FieldName {
+                    name: (*name).into(),
+                    written: (*name).into(),
+                })
+                .collect::<Vec<_>>(),
+        ))
+    }
+
+    #[test]
+    fn deeply_nested_objects_are_computed_and_shown_without_overflowing() {
+        // `{ a = { a = { … { a = 0 } … } } }`, a million deep.
+        let mut builder = ProgramBuilder::new();
+        let shape = shape(&["a"]);
+        let mut inner = int(&mut builder, 0);
+        for _ in 0..1_000_000 {
+            let slot = builder.slot(inner);
+            inner = builder.add(
+                NodeKind::Object(ObjectNode {
+                    shape: shape.clone(),
+                    spreads: Vec::new(),
+                    fields: vec![FieldSource::Slot(slot)],
+                }),
+                span(0),
+            );
+        }
+        let value = evaluate(&builder.finish(inner)).unwrap();
+        let shown = value.to_string();
+        assert!(shown.starts_with("{ a = { a = "), "{}", &shown[..40]);
+        assert!(shown.contains(" 0 }"));
+        assert_eq!(shown.matches('{').count(), 1_000_000);
+    }
+
+    #[test]
+    fn a_spread_shares_the_fields_it_copies() {
+        // `base = { a = 1 // 0; b = 2 }`, then `{ ...base; b = 3 }.b`: the
+        // copy's `a` is never computed, because nothing needs it.
+        let mut builder = ProgramBuilder::new();
+        let one = int(&mut builder, 1);
+        let zero = int(&mut builder, 0);
+        let fails = builder.add(
+            NodeKind::Arith(ArithOp::FloorDiv, NumKind::Int, one, zero),
+            span(0),
+        );
+        let a = builder.slot(fails);
+        let two = int(&mut builder, 2);
+        let b = builder.slot(two);
+        let base = builder.add(
+            NodeKind::Object(ObjectNode {
+                shape: shape(&["a", "b"]),
+                spreads: Vec::new(),
+                fields: vec![FieldSource::Slot(a), FieldSource::Slot(b)],
+            }),
+            span(0),
+        );
+        let three = int(&mut builder, 3);
+        let new_b = builder.slot(three);
+        let copy = builder.add(
+            NodeKind::Object(ObjectNode {
+                shape: shape(&["a", "b"]),
+                spreads: vec![base],
+                fields: vec![
+                    FieldSource::Spread {
+                        spread: 0,
+                        field: 0,
+                    },
+                    FieldSource::Slot(new_b),
+                ],
+            }),
+            span(0),
+        );
+        let field = builder.add(NodeKind::Field(copy, 1), span(0));
+        assert_eq!(evaluate(&builder.finish(field)).unwrap().to_string(), "3");
     }
 }

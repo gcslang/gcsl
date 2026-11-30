@@ -3,11 +3,12 @@ source: crates/gcsl2-syntax/tests/parse.rs
 expression: "describe(\"true == false\")"
 ---
 Root@0..13
-  ComparisonExpr@0..13
-    Literal@0..4
-      TrueKw@0..4 "true"
-    Whitespace@4..5 " "
-    Eq2@5..7 "=="
-    Whitespace@7..8 " "
-    Literal@8..13
-      FalseKw@8..13 "false"
+  ExprStmt@0..13
+    ComparisonExpr@0..13
+      Literal@0..4
+        TrueKw@0..4 "true"
+      Whitespace@4..5 " "
+      Eq2@5..7 "=="
+      Whitespace@7..8 " "
+      Literal@8..13
+        FalseKw@8..13 "false"

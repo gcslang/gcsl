@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"x = 1\\nx + 1\")"
+---
+error: this value is never used
+  ╭▸ input:2:1
+  │
+2 │ x + 1
+  │ ━━━━━
+  │
+  ├ note: it has no effect, so it would never be computed
+  ╰ note: a block that has fields gives an object of them, not its last expression

@@ -1,0 +1,25 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"{ a = 1\")"
+---
+Root@0..7
+  ExprStmt@0..7
+    BlockExpr@0..7
+      LBrace@0..1 "{"
+      Whitespace@1..2 " "
+      Binding@2..7
+        Name@2..3
+          Ident@2..3 "a"
+        Whitespace@3..4 " "
+        Eq@4..5 "="
+        Whitespace@5..6 " "
+        Literal@6..7
+          IntNumber@6..7 "1"
+
+error: expected `}`
+  ╭▸ input:1:8
+  │
+1 │ { a = 1
+  │ ┬      ━
+  │ │
+  ╰╴to close this

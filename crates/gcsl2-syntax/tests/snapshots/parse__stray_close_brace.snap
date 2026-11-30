@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"}\")"
+---
+Root@0..1
+  Error@0..1
+    RBrace@0..1 "}"
+
+error: `}` closes nothing
+  ╭▸ input:1:1
+  │
+1 │ }
+  ╰╴━

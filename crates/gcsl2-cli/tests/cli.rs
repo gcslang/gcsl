@@ -1,6 +1,7 @@
 //! Running the `gcsl2` command.
 
-use std::process::{Command, Output};
+use std::io::Write;
+use std::process::{Command, Output, Stdio};
 
 fn gcsl2(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_gcsl2"))
@@ -10,39 +11,105 @@ fn gcsl2(args: &[&str]) -> Output {
         .expect("gcsl2 runs")
 }
 
+fn stdout(output: &Output) -> &str {
+    std::str::from_utf8(&output.stdout).unwrap()
+}
+
+fn stderr(output: &Output) -> &str {
+    std::str::from_utf8(&output.stderr).unwrap()
+}
+
 #[test]
-fn eval_prints_the_value() {
-    let output = gcsl2(&["eval", "1 + 2 * 3"]);
+fn run_prints_the_value() {
+    let output = gcsl2(&["run", "-e", "1 + 2 * 3"]);
     assert!(output.status.success());
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), "7\n");
+    assert_eq!(stdout(&output), "7\n");
     assert!(output.stderr.is_empty());
 }
 
 #[test]
-fn an_expression_can_start_with_a_minus() {
-    let output = gcsl2(&["eval", "-7 // 2"]);
+fn a_program_can_start_with_a_minus() {
+    let output = gcsl2(&["run", "-e", "-7 // 2"]);
     assert!(output.status.success(), "{output:?}");
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), "-4\n");
+    assert_eq!(stdout(&output), "-4\n");
 }
 
 #[test]
-fn eval_reports_errors_on_standard_error_and_fails() {
-    let output = gcsl2(&["eval", "--color", "never", "1 / 0"]);
+fn run_runs_a_file() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("run_runs_a_file");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.gcsl");
+    std::fs::write(&path, "name = 1\nversion = name + 1\n").unwrap();
+    let output = gcsl2(&["run", path.to_str().unwrap()]);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(stdout(&output), "{ name = 1; version = 2 }\n");
+}
+
+#[test]
+fn run_reads_standard_input() {
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_gcsl2"))
+        .args(["run", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"let x = 20\nx + 1\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(stdout(&output), "21\n");
+}
+
+#[test]
+fn an_empty_object_is_not_printed() {
+    let output = gcsl2(&["run", "-e", "let _x = 1"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn warnings_are_shown_but_the_program_runs() {
+    let output = gcsl2(&["run", "--color", "never", "-e", "let x = 1\n2"]);
+    assert!(output.status.success());
+    assert_eq!(stdout(&output), "2\n");
+    assert!(
+        stderr(&output).starts_with("warning: `x` is never used\n"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn run_reports_errors_on_standard_error_and_fails() {
+    let output = gcsl2(&["run", "--color", "never", "-e", "1 / 0"]);
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
-    let stderr = String::from_utf8(output.stderr).unwrap();
+    let stderr = stderr(&output);
     assert!(stderr.starts_with("error: division by zero\n"), "{stderr}");
-    assert!(stderr.contains("<expression>:1:5"), "{stderr}");
+    assert!(stderr.contains("<program>:1:5"), "{stderr}");
+}
+
+#[test]
+fn a_missing_file_is_reported() {
+    let output = gcsl2(&["run", "/nonexistent/config.gcsl"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).starts_with("error: cannot read `/nonexistent/config.gcsl`"));
 }
 
 #[test]
 fn color_is_off_when_standard_error_is_not_a_terminal() {
-    let output = gcsl2(&["eval", "1 +"]);
-    assert!(!String::from_utf8(output.stderr).unwrap().contains('\x1b'));
+    let output = gcsl2(&["run", "-e", "1 +"]);
+    assert!(!stderr(&output).contains('\x1b'));
 }
 
 #[test]
 fn color_can_be_forced() {
-    let output = gcsl2(&["eval", "--color", "always", "1 +"]);
-    assert!(String::from_utf8(output.stderr).unwrap().contains('\x1b'));
+    let output = gcsl2(&["run", "--color", "always", "-e", "1 +"]);
+    assert!(stderr(&output).contains('\x1b'));
 }

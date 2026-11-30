@@ -1,14 +1,29 @@
 //! The kinds of token and node in a syntax tree.
 
-/// The kind of a token or node.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-#[repr(u16)]
-#[allow(missing_docs, reason = "each kind is named for what it is")]
-pub enum SyntaxKind {
+/// Defines [`SyntaxKind`] and [`ALL`] from one list, so that the two cannot
+/// disagree.
+macro_rules! kinds {
+    ($($(#[$meta:meta])* $kind:ident,)*) => {
+        /// The kind of a token or node.
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+        #[repr(u16)]
+        #[allow(missing_docs, reason = "each kind is named for what it is")]
+        pub enum SyntaxKind {
+            $($(#[$meta])* $kind,)*
+        }
+
+        /// Every kind, indexed by discriminant.
+        const ALL: &[SyntaxKind] = &[$(SyntaxKind::$kind,)*];
+    };
+}
+
+kinds! {
     // Trivia.
     Whitespace,
     /// `#` to the end of the line, unless the `#` starts `#[`.
     Comment,
+    /// A `\` that continues a statement onto the next line.
+    Backslash,
 
     // Literals and words.
     IntNumber,
@@ -18,7 +33,11 @@ pub enum SyntaxKind {
     AndKw,
     OrKw,
     NotKw,
+    LetKw,
+    MutKw,
     Ident,
+    /// A name in backticks, such as `` `rust-1.83` ``.
+    QuotedIdent,
 
     // Punctuation.
     Plus,
@@ -35,21 +54,55 @@ pub enum SyntaxKind {
     LtEq,
     Gt,
     GtEq,
+    ColonEq,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    Star2Eq,
+    SlashEq,
+    Slash2Eq,
+    PercentEq,
     Dot,
+    Dot3,
+    Colon,
+    Semicolon,
+    Comma,
     LParen,
     RParen,
     LBracket,
     RBracket,
+    LBrace,
+    RBrace,
     /// The `#` of `#[`, which starts a property.
     Pound,
+    /// `$`, reserved for computed names.
+    Dollar,
 
     /// A character that starts no token.
     ErrorToken,
 
     // Nodes.
     Root,
+    /// `x = 1`, `let x = 1`, `mut x: Int = 1` or `let mut x = 1`.
+    Binding,
+    /// `x := 1` or `x += 1`.
+    Assignment,
+    /// `...base`.
+    Spread,
+    /// An expression used as a statement.
+    ExprStmt,
+    /// The name a binding declares.
+    Name,
+    /// `: Int`.
+    TypeAnnotation,
     Literal,
+    /// A name used in an expression or a type.
+    NameRef,
     ParenExpr,
+    /// `{ … }`.
+    BlockExpr,
+    /// `a.b`.
+    FieldExpr,
     PrefixExpr,
     BinaryExpr,
     /// One comparison, or a chain of them, such as `0 <= i < n`.
@@ -64,7 +117,15 @@ pub enum SyntaxKind {
 impl SyntaxKind {
     /// Whether the kind is trivia: text with no meaning, such as whitespace.
     pub fn is_trivia(self) -> bool {
-        matches!(self, SyntaxKind::Whitespace | SyntaxKind::Comment)
+        matches!(
+            self,
+            SyntaxKind::Whitespace | SyntaxKind::Comment | SyntaxKind::Backslash
+        )
+    }
+
+    /// Whether the kind is a name: plain or in backticks.
+    pub fn is_name(self) -> bool {
+        matches!(self, SyntaxKind::Ident | SyntaxKind::QuotedIdent)
     }
 
     /// How diagnostics describe a token of this kind.
@@ -73,13 +134,16 @@ impl SyntaxKind {
         match self {
             K::Whitespace => "whitespace",
             K::Comment => "a comment",
+            K::Backslash => "`\\`",
             K::IntNumber | K::FloatNumber => "a number",
             K::TrueKw => "`true`",
             K::FalseKw => "`false`",
             K::AndKw => "`and`",
             K::OrKw => "`or`",
             K::NotKw => "`not`",
-            K::Ident => "a name",
+            K::LetKw => "`let`",
+            K::MutKw => "`mut`",
+            K::Ident | K::QuotedIdent => "a name",
             K::Plus => "`+`",
             K::Minus => "`-`",
             K::Star => "`*`",
@@ -94,17 +158,41 @@ impl SyntaxKind {
             K::LtEq => "`<=`",
             K::Gt => "`>`",
             K::GtEq => "`>=`",
+            K::ColonEq => "`:=`",
+            K::PlusEq => "`+=`",
+            K::MinusEq => "`-=`",
+            K::StarEq => "`*=`",
+            K::Star2Eq => "`**=`",
+            K::SlashEq => "`/=`",
+            K::Slash2Eq => "`//=`",
+            K::PercentEq => "`%=`",
             K::Dot => "`.`",
+            K::Dot3 => "`...`",
+            K::Colon => "`:`",
+            K::Semicolon => "`;`",
+            K::Comma => "`,`",
             K::LParen => "`(`",
             K::RParen => "`)`",
             K::LBracket => "`[`",
             K::RBracket => "`]`",
+            K::LBrace => "`{`",
+            K::RBrace => "`}`",
             K::Pound => "`#[`",
+            K::Dollar => "`$`",
             K::ErrorToken => "an unknown character",
             K::Eof => "the end of the input",
             K::Root
+            | K::Binding
+            | K::Assignment
+            | K::Spread
+            | K::ExprStmt
+            | K::Name
+            | K::TypeAnnotation
             | K::Literal
+            | K::NameRef
             | K::ParenExpr
+            | K::BlockExpr
+            | K::FieldExpr
             | K::PrefixExpr
             | K::BinaryExpr
             | K::ComparisonExpr
@@ -112,61 +200,13 @@ impl SyntaxKind {
         }
     }
 
-    const LAST: SyntaxKind = SyntaxKind::Eof;
-
     fn from_raw(raw: u16) -> SyntaxKind {
-        assert!(raw <= SyntaxKind::LAST as u16, "no syntax kind {raw}");
-        // Every value up to `LAST` is a variant, because the enum is
+        // Every value below `ALL.len()` is a variant, because the enum is
         // `repr(u16)` with implicit, consecutive discriminants.
-        ALL[raw as usize]
+        *ALL.get(raw as usize)
+            .unwrap_or_else(|| panic!("no syntax kind {raw}"))
     }
 }
-
-/// Every kind, indexed by discriminant.
-const ALL: [SyntaxKind; SyntaxKind::LAST as usize + 1] = {
-    use SyntaxKind as K;
-    [
-        K::Whitespace,
-        K::Comment,
-        K::IntNumber,
-        K::FloatNumber,
-        K::TrueKw,
-        K::FalseKw,
-        K::AndKw,
-        K::OrKw,
-        K::NotKw,
-        K::Ident,
-        K::Plus,
-        K::Minus,
-        K::Star,
-        K::Star2,
-        K::Slash,
-        K::Slash2,
-        K::Percent,
-        K::Eq,
-        K::Eq2,
-        K::BangEq,
-        K::Lt,
-        K::LtEq,
-        K::Gt,
-        K::GtEq,
-        K::Dot,
-        K::LParen,
-        K::RParen,
-        K::LBracket,
-        K::RBracket,
-        K::Pound,
-        K::ErrorToken,
-        K::Root,
-        K::Literal,
-        K::ParenExpr,
-        K::PrefixExpr,
-        K::BinaryExpr,
-        K::ComparisonExpr,
-        K::Error,
-        K::Eof,
-    ]
-};
 
 /// GCSL 2 as a rowan language.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -201,5 +241,6 @@ mod tests {
             assert_eq!(*kind as usize, index);
             assert_eq!(SyntaxKind::from_raw(*kind as u16), *kind);
         }
+        assert_eq!(*ALL.last().unwrap(), SyntaxKind::Eof);
     }
 }

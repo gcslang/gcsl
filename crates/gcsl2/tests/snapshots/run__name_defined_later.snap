@@ -1,0 +1,21 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let a = b\\nlet b = 1\\na\")"
+---
+error: `b` is not defined
+  ╭▸ input:1:9
+  │
+1 │ let a = b
+  ╰╴        ━
+
+warning: `b` is never used
+  ╭▸ input:2:5
+  │
+2 │ let b = 1
+  │     ━
+  │
+  ╰ note: so it is never computed
+help: if that is deliberate, start the name with `_`
+  ╭╴
+2 │ let _b = 1
+  ╰╴    +

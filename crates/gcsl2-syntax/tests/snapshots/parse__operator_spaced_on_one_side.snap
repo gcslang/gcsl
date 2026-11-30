@@ -3,19 +3,20 @@ source: crates/gcsl2-syntax/tests/parse.rs
 expression: "describe(\"2 **10 // 3\")"
 ---
 Root@0..11
-  BinaryExpr@0..11
-    BinaryExpr@0..6
-      Literal@0..1
-        IntNumber@0..1 "2"
-      Whitespace@1..2 " "
-      Star2@2..4 "**"
-      Literal@4..6
-        IntNumber@4..6 "10"
-    Whitespace@6..7 " "
-    Slash2@7..9 "//"
-    Whitespace@9..10 " "
-    Literal@10..11
-      IntNumber@10..11 "3"
+  ExprStmt@0..11
+    BinaryExpr@0..11
+      BinaryExpr@0..6
+        Literal@0..1
+          IntNumber@0..1 "2"
+        Whitespace@1..2 " "
+        Star2@2..4 "**"
+        Literal@4..6
+          IntNumber@4..6 "10"
+      Whitespace@6..7 " "
+      Slash2@7..9 "//"
+      Whitespace@9..10 " "
+      Literal@10..11
+        IntNumber@10..11 "3"
 
 error: `**` needs a space on each side
   ╭▸ input:1:3

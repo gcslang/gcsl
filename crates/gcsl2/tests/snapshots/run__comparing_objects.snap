@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"{} == {}\")"
+---
+error: objects cannot be compared yet
+  ╭▸ input:1:1
+  │
+1 │ {} == {}
+  │ ━━━━━━━━
+  │
+  ╰ note: comparing objects arrives with the design of object types

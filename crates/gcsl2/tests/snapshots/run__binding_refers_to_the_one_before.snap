@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let x = x + 1\")"
+---
+error: `x` is not defined
+  ╭▸ input:1:9
+  │
+1 │ let x = x + 1
+  │         ━
+  │
+  ╰ note: a binding cannot use itself: `x` is only defined after its value

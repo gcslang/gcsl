@@ -15,6 +15,7 @@ pub mod ast;
 mod kind;
 pub mod lexer;
 pub mod literal;
+pub mod name;
 mod parser;
 
 use gcsl2_diagnostics::{Diagnostic, FileId};
@@ -56,7 +57,8 @@ impl Parse {
     }
 }
 
-/// Parses `text`, the contents of `file`, as an expression.
+/// Parses `text`, the contents of `file`, as a file: a sequence of
+/// statements.
 pub fn parse(file: FileId, text: &str) -> Parse {
     let tokens = lexer::lex(text);
     let (green, diagnostics) = parser::parse(file, text, &tokens);

@@ -1,0 +1,46 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"let mut x = 1\\nx := 2\\nx += 3\\nmut y = 4\")"
+---
+Root@0..37
+  Binding@0..13
+    LetKw@0..3 "let"
+    Whitespace@3..4 " "
+    MutKw@4..7 "mut"
+    Whitespace@7..8 " "
+    Name@8..9
+      Ident@8..9 "x"
+    Whitespace@9..10 " "
+    Eq@10..11 "="
+    Whitespace@11..12 " "
+    Literal@12..13
+      IntNumber@12..13 "1"
+  Whitespace@13..14 "\n"
+  Assignment@14..20
+    NameRef@14..15
+      Ident@14..15 "x"
+    Whitespace@15..16 " "
+    ColonEq@16..18 ":="
+    Whitespace@18..19 " "
+    Literal@19..20
+      IntNumber@19..20 "2"
+  Whitespace@20..21 "\n"
+  Assignment@21..27
+    NameRef@21..22
+      Ident@21..22 "x"
+    Whitespace@22..23 " "
+    PlusEq@23..25 "+="
+    Whitespace@25..26 " "
+    Literal@26..27
+      IntNumber@26..27 "3"
+  Whitespace@27..28 "\n"
+  Binding@28..37
+    MutKw@28..31 "mut"
+    Whitespace@31..32 " "
+    Name@32..33
+      Ident@32..33 "y"
+    Whitespace@33..34 " "
+    Eq@34..35 "="
+    Whitespace@35..36 " "
+    Literal@36..37
+      IntNumber@36..37 "4"

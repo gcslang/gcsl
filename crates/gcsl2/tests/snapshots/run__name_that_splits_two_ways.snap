@@ -1,0 +1,21 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let total = 1; let count = 2; let total-count = 3\\ntotal-count-1\")"
+---
+error: `total-count-1` is not defined
+  ╭▸ input:2:1
+  │
+2 │ total-count-1
+  │ ━━━━━━━━━━━━━
+  │
+  ╰ note: names can contain `-` and `+`, so `total-count-1` is one name
+help: perhaps `total-count - 1`
+  ╭╴
+2 - total-count-1
+2 + total-count - 1
+  ╰╴
+help: perhaps `total - count - 1`
+  ╭╴
+2 - total-count-1
+2 + total - count - 1
+  ╰╴

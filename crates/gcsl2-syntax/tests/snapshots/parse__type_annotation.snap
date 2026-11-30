@@ -1,0 +1,20 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"let x: Int = 1\")"
+---
+Root@0..14
+  Binding@0..14
+    LetKw@0..3 "let"
+    Whitespace@3..4 " "
+    Name@4..5
+      Ident@4..5 "x"
+    TypeAnnotation@5..10
+      Colon@5..6 ":"
+      Whitespace@6..7 " "
+      NameRef@7..10
+        Ident@7..10 "Int"
+    Whitespace@10..11 " "
+    Eq@11..12 "="
+    Whitespace@12..13 " "
+    Literal@13..14
+      IntNumber@13..14 "1"

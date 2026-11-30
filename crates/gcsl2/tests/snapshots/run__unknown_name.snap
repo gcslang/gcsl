@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"nothing\")"
+---
+error: `nothing` is not defined
+  ╭▸ input:1:1
+  │
+1 │ nothing
+  ╰╴━━━━━━━

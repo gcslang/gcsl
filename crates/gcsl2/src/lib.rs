@@ -5,32 +5,62 @@
 //! rather than the stages directly. It is also where the embedding API will
 //! grow.
 
-pub use gcsl2_check::Ty;
+pub use gcsl2_check::{ObjectTy, Ty};
 pub use gcsl2_diagnostics::{self as diagnostics, Diagnostic, SourceMap};
-pub use gcsl2_runtime::{Float, Int, Value};
+pub use gcsl2_runtime::{Float, Int, Object, Value};
 pub use gcsl2_syntax::MAX_NESTING;
 
-/// Evaluates `text` as an expression, adding it to `sources` as `name`.
+/// The result of running a program.
+#[derive(Debug)]
+pub struct Outcome {
+    /// The program's value, computed in full; `None` if it could not be
+    /// run or failed.
+    pub value: Option<Value>,
+    /// Every problem found: errors, which stop the program running or
+    /// mean it failed, and warnings, which do not.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl Outcome {
+    /// Whether the program ran and gave a value.
+    pub fn succeeded(&self) -> bool {
+        self.value.is_some()
+    }
+}
+
+/// Runs `text`, a file's contents, adding it to `sources` as `name`.
 ///
-/// # Errors
-///
-/// Every problem found while parsing and checking, or the error raised
-/// while evaluating. Evaluation only starts when parsing and checking found
-/// no errors.
-pub fn eval_expression(
-    sources: &mut SourceMap,
-    name: &str,
-    text: &str,
-) -> Result<Value, Vec<Diagnostic>> {
+/// The program is only run when parsing and checking found no errors.
+/// Warnings do not stop it.
+pub fn run(sources: &mut SourceMap, name: &str, text: &str) -> Outcome {
     let file = sources.add(name, text);
     let parse = gcsl2_syntax::parse(file, text);
     let checked = gcsl2_check::check(file, &parse.root());
 
     let mut diagnostics = parse.diagnostics().to_vec();
     diagnostics.extend(checked.diagnostics);
+    // In the order of the source, so that they read from top to bottom.
+    diagnostics.sort_by_key(|diagnostic| diagnostic.primary.span.range.start());
     let program = match checked.program {
         Some(program) if !diagnostics.iter().any(Diagnostic::is_error) => program,
-        _ => return Err(diagnostics),
+        _ => {
+            return Outcome {
+                value: None,
+                diagnostics,
+            };
+        }
     };
-    gcsl2_runtime::evaluate(&program).map_err(|error| vec![error.to_diagnostic()])
+    match gcsl2_runtime::evaluate(&program) {
+        Ok(value) => Outcome {
+            value: Some(value),
+            diagnostics,
+        },
+        Err(error) => {
+            diagnostics.push(error.to_diagnostic());
+            Outcome {
+                value: None,
+                diagnostics,
+            }
+        }
+    }
 }

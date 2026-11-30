@@ -1,0 +1,18 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"x =\")"
+---
+Root@0..3
+  Binding@0..3
+    Name@0..1
+      Ident@0..1 "x"
+    Whitespace@1..2 " "
+    Eq@2..3 "="
+
+error: expected an expression, found the end of the input
+  ╭▸ input:1:4
+  │
+1 │ x =
+  │   ┬━
+  │   │
+  ╰╴  `=` needs an expression after it

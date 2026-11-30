@@ -3,8 +3,9 @@ source: crates/gcsl2-syntax/tests/parse.rs
 expression: "describe(\"-\")"
 ---
 Root@0..1
-  PrefixExpr@0..1
-    Minus@0..1 "-"
+  ExprStmt@0..1
+    PrefixExpr@0..1
+      Minus@0..1 "-"
 
 error: expected an expression after `-`, found the end of the input
   ╭▸ input:1:2

@@ -1,0 +1,18 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let x = 1\\nx := 2\\nx\")"
+---
+error: `x` cannot be changed
+  ╭▸ input:2:3
+  │
+1 │ let x = 1
+  │     ─ declared here
+2 │ x := 2
+  │ ┬ ━━
+  │ │
+  │ `x` is not declared `mut`
+  ╰╴
+help: to let `x` change, declare it `mut`
+  ╭╴
+1 │ let mut x = 1
+  ╰╴    +++

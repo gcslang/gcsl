@@ -3,8 +3,9 @@ source: crates/gcsl2-syntax/tests/parse.rs
 expression: "describe(\"007\")"
 ---
 Root@0..3
-  Literal@0..3
-    IntNumber@0..3 "007"
+  ExprStmt@0..3
+    Literal@0..3
+      IntNumber@0..3 "007"
 
 error: a number cannot start with `0`
   ╭▸ input:1:1

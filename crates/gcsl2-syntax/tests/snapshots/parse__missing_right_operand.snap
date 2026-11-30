@@ -3,11 +3,12 @@ source: crates/gcsl2-syntax/tests/parse.rs
 expression: "describe(\"1 +\")"
 ---
 Root@0..3
-  BinaryExpr@0..3
-    Literal@0..1
-      IntNumber@0..1 "1"
-    Whitespace@1..2 " "
-    Plus@2..3 "+"
+  ExprStmt@0..3
+    BinaryExpr@0..3
+      Literal@0..1
+        IntNumber@0..1 "1"
+      Whitespace@1..2 " "
+      Plus@2..3 "+"
 
 error: expected an expression, found the end of the input
   ╭▸ input:1:4
@@ -15,4 +16,4 @@ error: expected an expression, found the end of the input
 1 │ 1 +
   │   ┬━
   │   │
-  ╰╴  this operator needs an operand
+  ╰╴  `+` needs an expression after it

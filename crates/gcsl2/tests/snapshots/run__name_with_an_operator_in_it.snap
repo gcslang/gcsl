@@ -1,0 +1,16 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let i = 1\\ni+1\")"
+---
+error: `i+1` is not defined
+  ╭▸ input:2:1
+  │
+2 │ i+1
+  │ ━━━
+  │
+  ╰ note: names can contain `-` and `+`, so `i+1` is one name
+help: to use the operators, add spaces around them
+  ╭╴
+2 - i+1
+2 + i + 1
+  ╰╴

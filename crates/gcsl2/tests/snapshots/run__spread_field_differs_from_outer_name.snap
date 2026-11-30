@@ -1,0 +1,22 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "warned(\"let version = 1\\nlet base = { version = 2 }\\n{ ...base; v = version }\")"
+---
+warning: `version` here is not the field `version` from the spread above
+  ╭▸ input:3:16
+  │
+1 │ let version = 1
+  │     ─────── `version` refers to the binding declared here
+2 │ let base = { version = 2 }
+3 │ { ...base; v = version }
+  │   ┬──────      ━━━━━━━
+  │   │
+  │   this spread has a field `version`
+  │
+  ╰ note: a spread adds fields, but never names: only declarations add names
+help: to use the spread's field, read it from the spread object
+  ╭╴
+3 │ { ...base; v = base.version }
+  ╰╴               +++++
+
+value: { version = 2; v = 1 }

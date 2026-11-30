@@ -1,0 +1,836 @@
+//! Checking blocks: their statements, bindings and scopes.
+//!
+//! A block, like a file, keeps two lists:
+//!
+//! - its **names**, which code in it can refer to;
+//! - its **fields**, which the object it gives holds.
+//!
+//! `let x = …` adds a name, `x = …` a name and a field, and `...s` every
+//! field of `s` but no names: names come only from declarations, so what a
+//! name means never depends on what a spread happens to contain. A spread
+//! does replace the values of fields declared above it, and their names
+//! follow, so code after the spread sees the new values.
+//!
+//! A block that declares or spreads fields gives an object of them.
+//! Otherwise it gives its last expression's value, or the empty object,
+//! `{}`, if it does not end in one.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use gcsl2_diagnostics::{Applicability, Diagnostic, Edit, Span, TextRange};
+use gcsl2_runtime::ir::{FieldSource, NodeKind, ObjectNode, Slot};
+use gcsl2_syntax::ast::{
+    AssignOp, Assignment, Binding, Expr, ExprStmt, NameRef, PrefixOp, Spread, Stmt, TypeAnnotation,
+};
+use gcsl2_syntax::{SyntaxKind, SyntaxToken, name};
+
+use crate::expr::{Operand, Operands, quoted};
+use crate::suggest::{similar, splits};
+use crate::ty::ObjectTy;
+use crate::{Checker, Ty, Typed};
+
+/// Identifies a binding.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct BindingId(usize);
+
+/// A binding: what a declaration made a name refer to.
+struct BindingInfo {
+    name: Arc<str>,
+    /// Where the name is declared.
+    name_span: Span,
+    /// Whether it is a local, declared with `let`, rather than a field.
+    local: bool,
+    /// The `mut` that lets it change, and the space after it, if any.
+    mut_range: Option<TextRange>,
+    ty: Ty,
+    /// The slot holding its current value; `None` if the value is wrong.
+    slot: Option<Slot>,
+    /// Whether any of its values is used.
+    read: bool,
+    /// Whether it was ever assigned to.
+    assigned: bool,
+    /// Whether its current value is used.
+    current_read: bool,
+    /// Where its current value was given.
+    current_span: Span,
+}
+
+/// Where a field of a block's object comes from.
+enum Source {
+    /// A field declared in the block.
+    Binding(BindingId),
+    /// Field `field` of the block's spread `spread`.
+    Spread { spread: usize, field: usize },
+}
+
+struct FieldEntry {
+    name: Arc<str>,
+    ty: Ty,
+    source: Source,
+    /// The binding that declared the field, if one did. A spread that
+    /// replaces the field's value updates it.
+    binding: Option<BindingId>,
+    /// Where the block declared the field, if it did.
+    declared: Option<Span>,
+    /// The spread that last gave the field its value, if one did.
+    spread: Option<usize>,
+}
+
+struct SpreadEntry {
+    /// The slot holding the spread object; `None` if it is wrong.
+    slot: Option<Slot>,
+    span: Span,
+    /// The spread expression's text, if it is short enough to read a
+    /// field through, as in `base` or `config.defaults`.
+    reference: Option<String>,
+}
+
+/// A block's names and fields.
+#[derive(Default)]
+struct Scope {
+    names: HashMap<Arc<str>, BindingId>,
+    declared: Vec<BindingId>,
+    fields: Vec<FieldEntry>,
+    spreads: Vec<SpreadEntry>,
+    /// Names already warned to differ from a spread's field.
+    warned: HashSet<Arc<str>>,
+}
+
+impl Scope {
+    fn field(&self, name: &str) -> Option<usize> {
+        self.fields.iter().position(|field| &*field.name == name)
+    }
+}
+
+/// The bindings, and the scopes of the blocks being checked, innermost
+/// last.
+#[derive(Default)]
+pub(crate) struct Scopes {
+    scopes: Vec<Scope>,
+    bindings: Vec<BindingInfo>,
+}
+
+impl Scopes {
+    pub(crate) fn push(&mut self) {
+        self.scopes.push(Scope::default());
+    }
+
+    fn current(&mut self) -> &mut Scope {
+        self.scopes.last_mut().expect("a block is being checked")
+    }
+
+    /// The binding `name` refers to, and the index of the scope it is in.
+    fn lookup(&self, name: &str) -> Option<(BindingId, usize)> {
+        self.scopes
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, scope)| Some((*scope.names.get(name)?, index)))
+    }
+
+    fn names(&self) -> impl Iterator<Item = &str> {
+        self.scopes
+            .iter()
+            .flat_map(|scope| scope.names.keys().map(|name| &**name))
+    }
+}
+
+impl Checker {
+    /// Checks a block's statements, in a scope already pushed for it.
+    pub(crate) fn block(&mut self, statements: &[Stmt], span: Span) -> Typed {
+        let mut exprs = Vec::new();
+        for (index, statement) in statements.iter().enumerate() {
+            match statement {
+                Stmt::Binding(binding) => self.binding(binding),
+                Stmt::Assignment(assignment) => self.assignment(assignment),
+                Stmt::Spread(spread) => self.spread(spread),
+                Stmt::Expr(stmt) => {
+                    let typed = stmt.expr().map_or(Typed::ERROR, |expr| self.expr(&expr));
+                    exprs.push((index, stmt.clone(), typed));
+                }
+            }
+        }
+
+        let scope = self.scopes.current();
+        let exports = !scope.fields.is_empty() || !scope.spreads.is_empty();
+        let value_index = statements
+            .len()
+            .checked_sub(1)
+            .filter(|last| !exports && matches!(statements[*last], Stmt::Expr(_)));
+
+        let mut value = None;
+        for (index, stmt, typed) in exprs {
+            if Some(index) == value_index {
+                value = Some(typed);
+            } else if typed.node.is_some() && !stmt.has_error() {
+                let previous_end = index
+                    .checked_sub(1)
+                    .map(|previous| statements[previous].syntax().text_range().end());
+                let last = index + 1 == statements.len();
+                self.unused_value(&stmt, previous_end, last);
+            }
+        }
+
+        if exports {
+            self.object(span)
+        } else if let Some(value) = value {
+            value
+        } else {
+            self.object(span)
+        }
+    }
+
+    /// The object of the current block's fields, which may have none.
+    fn object(&mut self, span: Span) -> Typed {
+        let scope = self.scopes.scopes.last().expect("a block is being checked");
+        let ty = ObjectTy::new(
+            scope
+                .fields
+                .iter()
+                .map(|field| (field.name.clone(), field.ty.clone()))
+                .collect(),
+        );
+        let mut sources = Vec::with_capacity(scope.fields.len());
+        for field in &scope.fields {
+            sources.push(match field.source {
+                Source::Binding(id) => self.scopes.bindings[id.0].slot.map(FieldSource::Slot),
+                Source::Spread { spread, field } => {
+                    scope.spreads[spread].slot.map(|_| FieldSource::Spread {
+                        spread: u32::try_from(spread).expect("fewer than 2 ** 32 spreads"),
+                        field: u32::try_from(field).expect("fewer than 2 ** 32 fields"),
+                    })
+                }
+            });
+        }
+        let spread_slots: Option<Vec<Slot>> =
+            scope.spreads.iter().map(|spread| spread.slot).collect();
+        let shape = Arc::new(ty.shape());
+        let ty = Ty::Object(Arc::new(ty));
+        let (Some(fields), Some(spread_slots)) = (
+            sources.into_iter().collect::<Option<Vec<_>>>(),
+            spread_slots,
+        ) else {
+            return Typed { node: None, ty };
+        };
+        let spreads = spread_slots
+            .into_iter()
+            .map(|slot| self.add(NodeKind::Load(slot), span))
+            .collect();
+        let node = self.add(
+            NodeKind::Object(ObjectNode {
+                shape,
+                spreads,
+                fields,
+            }),
+            span,
+        );
+        Typed::new(node, ty)
+    }
+
+    /// Reports an expression statement whose value nothing uses.
+    fn unused_value(
+        &mut self,
+        stmt: &ExprStmt,
+        previous_end: Option<gcsl2_diagnostics::TextSize>,
+        last: bool,
+    ) {
+        let span = self.span(stmt.syntax());
+        let mut diagnostic = Diagnostic::error("this value is never used", span)
+            .with_note("it has no effect, so it would never be computed");
+        if last {
+            diagnostic = diagnostic.with_note(
+                "a block that has fields gives an object of them, not its last expression",
+            );
+        }
+        // A line starting with `-` meant to continue the line before.
+        if let (Some(Expr::Prefix(prefix)), Some(end)) = (stmt.expr(), previous_end)
+            && let Some((PrefixOp::Neg, minus)) = prefix.op()
+            && let Some(operand) = prefix.operand()
+            && let Some(first) = first_token(operand.syntax())
+        {
+            let between = self.text(TextRange::new(end, minus.text_range().start()));
+            if between.contains('\n') || between.contains('\r') {
+                let replacement = format!(" -{between}{}", first.text());
+                diagnostic = diagnostic.with_edits(
+                    "to subtract, end the line before with `-`",
+                    vec![Edit::new(
+                        Span::new(self.file, TextRange::new(end, first.text_range().end())),
+                        replacement,
+                    )],
+                    Applicability::Possible,
+                );
+            }
+        }
+        self.report(diagnostic);
+    }
+
+    /// Ends the current block's scope, reporting bindings declared in it
+    /// that are never used or never changed.
+    pub(crate) fn pop_scope(&mut self) {
+        let scope = self.scopes.scopes.pop().expect("a block is being checked");
+        let mut warnings = Vec::new();
+        for id in scope.declared {
+            let binding = &self.scopes.bindings[id.0];
+            let name = &binding.name;
+            let shown = quoted(name);
+            if binding.local && !binding.read {
+                // A binding whose value is wrong has been reported already.
+                if !name.starts_with('_') && binding.slot.is_some() {
+                    warnings.push(
+                        Diagnostic::warning(format!("{shown} is never used"), binding.name_span)
+                            .with_note("so it is never computed")
+                            .with_possible_suggestion(
+                                "if that is deliberate, start the name with `_`",
+                                binding.name_span,
+                                name::display(&format!("_{name}")),
+                            ),
+                    );
+                }
+                continue;
+            }
+            if let Some(mut_range) = binding.mut_range
+                && !binding.assigned
+            {
+                let mut_span = Span::new(self.file, mut_range);
+                warnings.push(
+                    Diagnostic::warning(format!("{shown} never changes"), binding.name_span)
+                        .with_label(mut_span, "it is declared `mut`")
+                        .with_suggestion("remove `mut`", mut_span, ""),
+                );
+            }
+            if binding.local && binding.assigned && !binding.current_read {
+                warnings.push(
+                    Diagnostic::warning(
+                        format!("this value of {shown} is never used"),
+                        binding.current_span,
+                    )
+                    .with_note("so it is never computed"),
+                );
+            }
+        }
+        self.diagnostics.extend(warnings);
+    }
+
+    /// `x = 1`, `let x = 1`, and their `mut` forms.
+    fn binding(&mut self, binding: &Binding) {
+        // The value first, so that a name in it refers to an earlier
+        // binding: `let x = x + 1` uses the `x` from before.
+        let declaring = binding.name().and_then(|name| name.text()).map(Arc::from);
+        let outer = std::mem::replace(&mut self.declaring, declaring);
+        let value = binding
+            .value()
+            .map_or(Typed::ERROR, |value| self.expr(&value));
+        self.declaring = outer;
+        let (Some(name_node), Some(value_expr)) = (binding.name(), binding.value()) else {
+            return;
+        };
+        let Some(name) = name_node.text() else {
+            return;
+        };
+        let name: Arc<str> = name.into();
+        let name_span = self.span(name_node.syntax());
+        let value_span = self.span(value_expr.syntax());
+        let local = binding.let_token().is_some();
+
+        // The type it must have: as written, or as a spread gave the field
+        // it replaces.
+        let annotation = binding
+            .ty()
+            .map(|ty| (self.annotation(&ty), self.span(ty.syntax())));
+        let replaced = if local {
+            None
+        } else {
+            self.scopes.current().field(&name)
+        };
+        if let Some(index) = replaced
+            && let Some(first) = self.scopes.current().fields[index].declared
+        {
+            self.report(
+                Diagnostic::error(
+                    format!("the field {} is declared twice", quoted(&name)),
+                    name_span,
+                )
+                .with_label(first, "first declared here"),
+            );
+            return;
+        }
+        let spread_ty = replaced.map(|index| self.scopes.current().fields[index].ty.clone());
+
+        let mut typed = value;
+        if let Some((Some(expected), ty_span)) = &annotation {
+            match self.convert(typed.clone(), expected, value_span) {
+                Some(converted) => typed = converted,
+                None => {
+                    self.report(
+                        Diagnostic::error(
+                            format!(
+                                "{} is declared as `{expected}`, but its value is {}",
+                                quoted(&name),
+                                typed.ty.with_article()
+                            ),
+                            value_span,
+                        )
+                        .with_label(*ty_span, format!("declared as `{expected}` here")),
+                    );
+                    typed = Typed {
+                        node: None,
+                        ty: expected.clone(),
+                    };
+                }
+            }
+        } else if let Some((None, _)) = annotation {
+            typed.node = None;
+        }
+        if let Some(expected) = &spread_ty {
+            match self.convert(typed.clone(), expected, value_span) {
+                Some(converted) => typed = converted,
+                None => {
+                    let spread = self.scopes.current().fields[replaced.expect("replaced")]
+                        .spread
+                        .map(|spread| self.scopes.current().spreads[spread].span);
+                    let mut diagnostic = Diagnostic::error(
+                        format!(
+                            "{} replaces a field that is {}, but its value is {}",
+                            quoted(&name),
+                            expected.with_article(),
+                            typed.ty.with_article()
+                        ),
+                        value_span,
+                    )
+                    .with_note("a field keeps its type, so that code using it stays correct");
+                    if let Some(spread) = spread {
+                        diagnostic =
+                            diagnostic.with_label(spread, "the field comes from this spread");
+                    }
+                    self.report(diagnostic);
+                    typed = Typed {
+                        node: None,
+                        ty: expected.clone(),
+                    };
+                }
+            }
+        }
+
+        let mut_range = binding
+            .mut_token()
+            .map(|token| with_following_space(&token));
+        let id = BindingId(self.scopes.bindings.len());
+        let slot = typed.node.map(|node| self.builder.slot(node));
+        self.scopes.bindings.push(BindingInfo {
+            name: name.clone(),
+            name_span,
+            local,
+            mut_range,
+            ty: typed.ty.clone(),
+            slot,
+            read: false,
+            assigned: false,
+            current_read: false,
+            current_span: value_span,
+        });
+        let scope = self.scopes.current();
+        scope.names.insert(name.clone(), id);
+        scope.declared.push(id);
+        if local {
+            return;
+        }
+        let entry = FieldEntry {
+            name,
+            ty: typed.ty,
+            source: Source::Binding(id),
+            binding: Some(id),
+            declared: Some(name_span),
+            spread: None,
+        };
+        match replaced {
+            Some(index) => scope.fields[index] = entry,
+            None => scope.fields.push(entry),
+        }
+    }
+
+    /// The type an annotation names; `None`, having reported it, if it
+    /// names none.
+    fn annotation(&mut self, annotation: &TypeAnnotation) -> Option<Ty> {
+        let name_ref = annotation.name()?;
+        let name = name_ref.text()?;
+        let ty = match name.as_str() {
+            "Int" => Ty::Int,
+            "Float" => Ty::Float,
+            "Bool" => Ty::Bool,
+            _ => {
+                let span = self.span(name_ref.syntax());
+                let mut diagnostic =
+                    Diagnostic::error(format!("there is no type {}", quoted(&name)), span)
+                        .with_note("the types so far are `Int`, `Float` and `Bool`");
+                if let Some(similar) = similar(&name, ["Int", "Float", "Bool"]) {
+                    diagnostic = diagnostic.with_possible_suggestion(
+                        format!("a type with a similar name exists: `{similar}`"),
+                        span,
+                        similar,
+                    );
+                }
+                self.report(diagnostic);
+                return None;
+            }
+        };
+        Some(ty)
+    }
+
+    /// `x := 1` and compound assignments such as `x += 1`.
+    fn assignment(&mut self, assignment: &Assignment) {
+        let value = assignment
+            .value()
+            .map_or(Typed::ERROR, |value| self.expr(&value));
+        let (Some(target), Some((op, op_token)), Some(value_expr)) =
+            (assignment.target(), assignment.op(), assignment.value())
+        else {
+            return;
+        };
+        let Some(name) = target.text() else {
+            return;
+        };
+        let target_span = self.span(target.syntax());
+        let Some((id, _)) = self.scopes.lookup(&name) else {
+            self.unknown_name(&target, &name);
+            return;
+        };
+
+        let binding = &self.scopes.bindings[id.0];
+        if binding.mut_range.is_none() {
+            let shown = quoted(&name);
+            let declared = binding.name_span;
+            self.report(
+                Diagnostic::error(
+                    format!("{shown} cannot be changed"),
+                    Span::new(self.file, op_token.text_range()),
+                )
+                .with_label(target_span, format!("{shown} is not declared `mut`"))
+                .with_label(declared, "declared here")
+                .with_suggestion(
+                    format!("to let {shown} change, declare it `mut`"),
+                    Span::new(self.file, TextRange::empty(declared.range.start())),
+                    "mut ",
+                ),
+            );
+            return;
+        }
+        let (ty, slot) = (binding.ty.clone(), binding.slot);
+        let span = self.span(assignment.syntax());
+        let value_span = self.span(value_expr.syntax());
+        // Even if the assignment is wrong, its author meant `x` to change.
+        self.scopes.bindings[id.0].assigned = true;
+
+        let typed = match op {
+            AssignOp::Replace => value,
+            AssignOp::Compound(op) => {
+                let binding = &mut self.scopes.bindings[id.0];
+                binding.read = true;
+                binding.current_read = true;
+                let (Some(slot), Some(right)) = (slot, value.node) else {
+                    return;
+                };
+                let left = Operand {
+                    node: self.add(NodeKind::Load(slot), target_span),
+                    ty: ty.clone(),
+                    span: target_span,
+                };
+                let right = Operand {
+                    node: right,
+                    ty: value.ty,
+                    span: value_span,
+                };
+                self.binary_op(op, &Operands { left, right }, span)
+            }
+        };
+        let typed = match self.convert(typed.clone(), &ty, value_span) {
+            Some(converted) => converted,
+            None => {
+                self.report(
+                    Diagnostic::error(
+                        format!(
+                            "{} is {}, so it cannot become {}",
+                            quoted(&name),
+                            ty.with_article(),
+                            typed.ty.with_article()
+                        ),
+                        if matches!(op, AssignOp::Replace) {
+                            value_span
+                        } else {
+                            span
+                        },
+                    )
+                    .with_note("a binding keeps its type, so that code using it stays correct"),
+                );
+                return;
+            }
+        };
+
+        let binding = &self.scopes.bindings[id.0];
+        if binding.local && !binding.current_read && slot.is_some() {
+            let shown = quoted(&name);
+            let span = binding.current_span;
+            self.report(
+                Diagnostic::warning(format!("this value of {shown} is never used"), span)
+                    .with_note(format!("{shown} is changed before it is used")),
+            );
+        }
+        let slot = typed.node.map(|node| self.builder.slot(node));
+        let binding = &mut self.scopes.bindings[id.0];
+        binding.slot = slot;
+        binding.current_read = false;
+        binding.current_span = value_span;
+    }
+
+    /// `...base`: every field of `base` becomes a field of the block. Each
+    /// that replaces a field declared above it gives that field's name its
+    /// value.
+    fn spread(&mut self, spread: &Spread) {
+        let Some(value_expr) = spread.value() else {
+            return;
+        };
+        let typed = self.expr(&value_expr);
+        let span = self.span(spread.syntax());
+        let object_ty = match &typed.ty {
+            Ty::Object(object_ty) => object_ty.clone(),
+            Ty::Error => return,
+            other => {
+                let value_span = self.span(value_expr.syntax());
+                self.report(
+                    Diagnostic::error(
+                        format!(
+                            "`...` copies the fields of an object, not of {}",
+                            other.with_article()
+                        ),
+                        value_span,
+                    )
+                    .with_primary_label(format!("this is {}", other.with_article())),
+                );
+                return;
+            }
+        };
+        let slot = typed.node.map(|node| self.builder.slot(node));
+        let reference = matches!(value_expr, Expr::Name(_) | Expr::Field(_))
+            .then(|| value_expr.syntax().text().to_string());
+        let index = self.scopes.current().spreads.len();
+        self.scopes.current().spreads.push(SpreadEntry {
+            slot,
+            span,
+            reference,
+        });
+
+        for (field_index, (name, ty)) in object_ty.fields().iter().enumerate() {
+            let existing = self.scopes.current().field(name);
+            let Some(existing) = existing else {
+                self.scopes.current().fields.push(FieldEntry {
+                    name: name.clone(),
+                    ty: ty.clone(),
+                    source: Source::Spread {
+                        spread: index,
+                        field: field_index,
+                    },
+                    binding: None,
+                    declared: None,
+                    spread: Some(index),
+                });
+                continue;
+            };
+
+            let entry = &self.scopes.current().fields[existing];
+            if entry.ty != *ty && !matches!(entry.ty, Ty::Error) && !matches!(ty, Ty::Error) {
+                let message = format!(
+                    "this spread replaces {}, which is {}, with {}",
+                    quoted(name),
+                    entry.ty.with_article(),
+                    ty.with_article()
+                );
+                let mut diagnostic = Diagnostic::error(message, span)
+                    .with_note("a field keeps its type, so that code using it stays correct");
+                if let Some(declared) = entry.declared {
+                    diagnostic = diagnostic.with_label(declared, "declared here");
+                }
+                self.report(diagnostic);
+                continue;
+            }
+
+            let entry = &mut self.scopes.current().fields[existing];
+            entry.spread = Some(index);
+            match entry.binding {
+                // A declared field: its name follows the new value.
+                Some(id) => {
+                    let new_slot = slot.map(|slot| {
+                        let object = self.add(NodeKind::Load(slot), span);
+                        let field = u32::try_from(field_index).expect("fewer than 2 ** 32 fields");
+                        let node = self.add(NodeKind::Field(object, field), span);
+                        self.builder.slot(node)
+                    });
+                    let binding = &mut self.scopes.bindings[id.0];
+                    binding.slot = new_slot;
+                    binding.current_read = false;
+                    binding.current_span = span;
+                }
+                None => {
+                    entry.source = Source::Spread {
+                        spread: index,
+                        field: field_index,
+                    };
+                }
+            }
+        }
+    }
+
+    /// A name used in an expression.
+    pub(crate) fn name_ref(&mut self, name_ref: &NameRef) -> Typed {
+        let Some(name) = name_ref.text() else {
+            return Typed::ERROR;
+        };
+        let span = self.span(name_ref.syntax());
+        let Some((id, found)) = self.scopes.lookup(&name) else {
+            self.unknown_name(name_ref, &name);
+            return Typed::ERROR;
+        };
+        self.warn_if_spread_differs(&name, id, found, span);
+        let binding = &mut self.scopes.bindings[id.0];
+        binding.read = true;
+        binding.current_read = true;
+        let ty = binding.ty.clone();
+        match binding.slot {
+            Some(slot) => Typed::new(self.add(NodeKind::Load(slot), span), ty),
+            None => Typed { node: None, ty },
+        }
+    }
+
+    /// Warns if a spread in a block between this use of `name` and the
+    /// binding it refers to has a field `name` that the binding is not:
+    /// someone reading the code could take one for the other.
+    fn warn_if_spread_differs(&mut self, name: &str, id: BindingId, found: usize, span: Span) {
+        for index in found..self.scopes.scopes.len() {
+            let scope = &self.scopes.scopes[index];
+            let Some(field) = scope.field(name) else {
+                continue;
+            };
+            let field = &scope.fields[field];
+            let Some(spread) = field.spread else {
+                continue;
+            };
+            if field.binding == Some(id) || scope.warned.contains(name) {
+                continue;
+            }
+            let spread = &scope.spreads[spread];
+            let (spread_span, reference) = (spread.span, spread.reference.clone());
+            let binding = &self.scopes.bindings[id.0];
+            let refers_to = if binding.local && found == index {
+                "the local declared here"
+            } else {
+                "the binding declared here"
+            };
+            let shown = quoted(name);
+            let mut diagnostic = Diagnostic::warning(
+                format!("{shown} here is not the field {shown} from the spread above"),
+                span,
+            )
+            .with_label(spread_span, format!("this spread has a field {shown}"))
+            .with_label(binding.name_span, format!("{shown} refers to {refers_to}"))
+            .with_note("a spread adds fields, but never names: only declarations add names");
+            if let Some(reference) = reference {
+                diagnostic = diagnostic.with_possible_suggestion(
+                    "to use the spread's field, read it from the spread object",
+                    span,
+                    format!("{reference}.{}", name::display(name)),
+                );
+            }
+            self.scopes.scopes[index].warned.insert(name.into());
+            self.report(diagnostic);
+            return;
+        }
+    }
+
+    /// Reports a name that refers to nothing, suggesting what it may have
+    /// meant.
+    fn unknown_name(&mut self, name_ref: &NameRef, name: &str) {
+        let span = self.span(name_ref.syntax());
+        let mut diagnostic = Diagnostic::error(format!("{} is not defined", quoted(name)), span);
+
+        // `i+1` meant as `i + 1`: only a plain name can be split.
+        let found = if name_ref.token().kind() == SyntaxKind::Ident {
+            splits(name, |part| self.scopes.lookup(part).is_some())
+        } else {
+            Vec::new()
+        };
+        if !found.is_empty() {
+            diagnostic = diagnostic.with_note(format!(
+                "names can contain `-` and `+`, so {} is one name",
+                quoted(name)
+            ));
+        }
+        // A binding the author most likely meant is used, as far as warnings
+        // about unused bindings go: they would only add noise.
+        let mut meant = Vec::new();
+        match &found[..] {
+            [] => {
+                let names: Vec<String> = self.scopes.names().map(str::to_owned).collect();
+                if let Some(similar) = similar(name, names.iter().map(String::as_str)) {
+                    diagnostic = diagnostic.with_possible_suggestion(
+                        format!("a binding with a similar name exists: {}", quoted(similar)),
+                        span,
+                        name::display(similar),
+                    );
+                    meant.push(similar.to_owned());
+                }
+            }
+            [only] => {
+                diagnostic = diagnostic.with_suggestion(
+                    "to use the operators, add spaces around them",
+                    span,
+                    only,
+                );
+                meant.extend(only.split(' ').map(str::to_owned));
+            }
+            several => {
+                for split in several.iter().take(3) {
+                    diagnostic = diagnostic.with_possible_suggestion(
+                        format!("perhaps `{split}`"),
+                        span,
+                        split,
+                    );
+                }
+                meant.extend(
+                    several
+                        .iter()
+                        .flat_map(|split| split.split(' '))
+                        .map(str::to_owned),
+                );
+            }
+        }
+        if self.declaring.as_deref() == Some(name) {
+            diagnostic = diagnostic.with_note(format!(
+                "a binding cannot use itself: {} is only defined after its value",
+                quoted(name)
+            ));
+        }
+        for name in meant {
+            if let Some((id, _)) = self.scopes.lookup(&name) {
+                self.scopes.bindings[id.0].read = true;
+            }
+        }
+        self.report(diagnostic);
+    }
+}
+
+/// The first token of `node` that is not trivia.
+fn first_token(node: &gcsl2_syntax::SyntaxNode) -> Option<SyntaxToken> {
+    node.descendants_with_tokens()
+        .filter_map(|element| element.into_token())
+        .find(|token| !token.kind().is_trivia())
+}
+
+/// `token`'s range and that of the whitespace after it, if any: what to
+/// remove to remove a keyword cleanly.
+fn with_following_space(token: &SyntaxToken) -> TextRange {
+    match token.next_token() {
+        Some(next) if next.kind() == SyntaxKind::Whitespace && !next.text().contains('\n') => {
+            token.text_range().cover(next.text_range())
+        }
+        _ => token.text_range(),
+    }
+}

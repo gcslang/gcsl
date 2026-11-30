@@ -1,0 +1,23 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"x = 1 \\\\ # why\\n+ 2\")"
+---
+Root@0..17
+  Binding@0..17
+    Name@0..1
+      Ident@0..1 "x"
+    Whitespace@1..2 " "
+    Eq@2..3 "="
+    Whitespace@3..4 " "
+    BinaryExpr@4..17
+      Literal@4..5
+        IntNumber@4..5 "1"
+      Whitespace@5..6 " "
+      Backslash@6..7 "\\"
+      Whitespace@7..8 " "
+      Comment@8..13 "# why"
+      Whitespace@13..14 "\n"
+      Plus@14..15 "+"
+      Whitespace@15..16 " "
+      Literal@16..17
+        IntNumber@16..17 "2"

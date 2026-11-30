@@ -66,13 +66,54 @@ cases! {
     hyphenated_name: "total-count",
     stray_close: ")",
     doubled_operator: "1 +* 2",
-    unknown_character: "1 + $",
+    unknown_character: "1 + ~",
     assignment_instead_of_comparison: "1 = 1",
     name: "x + 1",
     malformed_separators: "1__0 + _1 + 1_",
     leading_zero: "007",
     bad_suffix: "1foo",
     missing_negated_operand: "-",
+
+    // Statements.
+    statements_on_lines: "let x = 1\ny = x + 2\ny",
+    semicolons_separate_statements: "a = 1; b = 2;",
+    commas_do_not_separate_statements: "{ a = 1, b = 2 }",
+    missing_separator: "x = 1 y = 2",
+    mutable_bindings: "let mut x = 1\nx := 2\nx += 3\nmut y = 4",
+    type_annotation: "let x: Int = 1",
+    let_without_name: "let = 1",
+    binding_without_value: "x =",
+    unspaced_equals: "x=1",
+    name_running_into_equals: "x+= 1",
+    unspaced_assignment: "x:=1",
+
+    // Blocks, fields and spreads.
+    block: "{ a = 1; let b = 2 }",
+    nested_blocks: "{ { 1 } }",
+    spread: "{ ...base; version = 2 }",
+    field_access: "a.b.c ** 2",
+    field_access_on_a_new_line: "x = a\n  .b",
+    missing_field_name: "a.1",
+    unclosed_block: "{ a = 1",
+    stray_close_brace: "}",
+
+    // Line breaks.
+    line_ending_with_an_operator_continues: "x = 1 +\n  2",
+    line_starting_with_an_operator_continues: "x = 1\n  * 2",
+    line_starting_with_minus_starts_a_statement: "x = 1\n- 2",
+    line_starting_with_plus_is_reported: "x = 1\n+ 2",
+    line_breaks_inside_parentheses_are_ignored: "x = (1\n+ 2)",
+    line_breaks_inside_a_block_in_parentheses_count: "x = ({\n  a = 1\n  b = 2\n})",
+    equals_on_the_next_line: "x\n  = 1",
+    backslash_continues_a_line: "x = 1 \\ # why\n+ 2",
+    backslash_before_more_on_its_line: "x = 1 \\ 2",
+    backslash_at_the_end_of_the_input: "x = 1 \\",
+
+    // Names.
+    names_in_backticks: "`rust-1.83` = 1\n`let`",
+    unclosed_backtick: "`abc = 1",
+    empty_backticks: "`` = 1",
+    computed_name: "x = $y",
 }
 
 #[test]
@@ -99,6 +140,25 @@ fn long_operator_chains_are_refused_without_overflowing() {
 fn long_right_grouping_chains_are_refused_without_overflowing() {
     let text = vec!["2"; 100_000].join(" ** ");
     assert_eq!(nesting_errors(&parse_text(&text)), 1);
+}
+
+#[test]
+fn deep_blocks_are_refused_without_overflowing() {
+    let depth = 100_000;
+    let text = format!("{}1{}", "{".repeat(depth), "}".repeat(depth));
+    assert_eq!(nesting_errors(&parse_text(&text)), 1);
+}
+
+#[test]
+fn long_field_chains_are_refused_without_overflowing() {
+    let text = format!("a{}", ".b".repeat(100_000));
+    assert_eq!(nesting_errors(&parse_text(&text)), 1);
+}
+
+#[test]
+fn many_statements_do_not_nest() {
+    let text = "x = 1\n".repeat(100_000);
+    assert!(parse_text(&text).diagnostics().is_empty());
 }
 
 #[test]

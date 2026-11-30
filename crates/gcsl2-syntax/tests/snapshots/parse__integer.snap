@@ -3,5 +3,6 @@ source: crates/gcsl2-syntax/tests/parse.rs
 expression: "describe(\"42\")"
 ---
 Root@0..2
-  Literal@0..2
-    IntNumber@0..2 "42"
+  ExprStmt@0..2
+    Literal@0..2
+      IntNumber@0..2 "42"

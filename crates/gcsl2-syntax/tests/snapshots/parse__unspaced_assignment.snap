@@ -1,0 +1,23 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"x:=1\")"
+---
+Root@0..4
+  Assignment@0..4
+    NameRef@0..1
+      Ident@0..1 "x"
+    ColonEq@1..3 ":="
+    Literal@3..4
+      IntNumber@3..4 "1"
+
+error: `:=` needs a space on each side
+  ╭▸ input:1:2
+  │
+1 │ x:=1
+  │  ━━
+  │
+  ╰ note: names can contain `-` and `+`, so spaces tell an operator apart
+help: add the spaces
+  ╭╴
+1 │ x := 1
+  ╰╴  ±±

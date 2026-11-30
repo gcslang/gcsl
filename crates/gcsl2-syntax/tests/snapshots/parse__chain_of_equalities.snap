@@ -3,19 +3,20 @@ source: crates/gcsl2-syntax/tests/parse.rs
 expression: "describe(\"1 == 1 == 1\")"
 ---
 Root@0..11
-  ComparisonExpr@0..11
-    Literal@0..1
-      IntNumber@0..1 "1"
-    Whitespace@1..2 " "
-    Eq2@2..4 "=="
-    Whitespace@4..5 " "
-    Literal@5..6
-      IntNumber@5..6 "1"
-    Whitespace@6..7 " "
-    Eq2@7..9 "=="
-    Whitespace@9..10 " "
-    Literal@10..11
-      IntNumber@10..11 "1"
+  ExprStmt@0..11
+    ComparisonExpr@0..11
+      Literal@0..1
+        IntNumber@0..1 "1"
+      Whitespace@1..2 " "
+      Eq2@2..4 "=="
+      Whitespace@4..5 " "
+      Literal@5..6
+        IntNumber@5..6 "1"
+      Whitespace@6..7 " "
+      Eq2@7..9 "=="
+      Whitespace@9..10 " "
+      Literal@10..11
+        IntNumber@10..11 "1"
 
 error: `==` cannot be part of a chain
   ╭▸ input:1:8

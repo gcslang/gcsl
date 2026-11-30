@@ -1,0 +1,16 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"`abc = 1\")"
+---
+Root@0..8
+  ExprStmt@0..8
+    NameRef@0..8
+      QuotedIdent@0..8 "`abc = 1"
+
+error: this name has no closing backtick
+  ╭▸ input:1:1
+  │
+1 │ `abc = 1
+  │ ━━━━━━━━
+  │
+  ╰ note: a name in backticks ends on the line it starts

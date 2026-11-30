@@ -5,6 +5,25 @@
 //! cannot make sense of in [`SyntaxKind::Error`] nodes, and carries on, so
 //! that later stages and tools see as much of the program as possible.
 //!
+//! # Statements
+//!
+//! A file, like a block, is a sequence of statements, separated by `;` or
+//! by line breaks. A line break ends a statement unless the statement
+//! clearly goes on:
+//!
+//! - the line ends with something that needs more, such as an operator;
+//! - the next line starts with something that cannot start a statement,
+//!   such as `*` or `.`;
+//! - the line break is inside `(` or `[`;
+//! - or the line ends with `\`.
+//!
+//! `+` and `-` are the exception to the second rule: a line starting with
+//! either starts a new statement, because `-` can start one, as a negation,
+//! and `+` behaves the same way for consistency. Inside `{`, line breaks
+//! separate statements again.
+//!
+//! # Expressions
+//!
 //! Expressions are parsed by precedence climbing. From loosest to tightest:
 //!
 //! | Operators                      | Grouping                          |
@@ -17,6 +36,7 @@
 //! | `*` `/` `//` `%`               | left                              |
 //! | unary `-`                      |                                   |
 //! | `**`                           | right                             |
+//! | `.` (field access)             | left                              |
 //!
 //! `**` binds tighter than a unary `-` on its left, so `-2 ** 2` is
 //! `-(2 ** 2)`, and its right operand may itself be negated: `2 ** -1`.
@@ -26,17 +46,18 @@
 //! chain of two. Only orderings pointing one way chain; see
 //! [`CompareOp::chains_with`].
 
-use gcsl2_diagnostics::{Diagnostic, FileId, Span};
+use gcsl2_diagnostics::{Applicability, Diagnostic, Edit, FileId, Span};
 use rowan::{GreenNode, GreenNodeBuilder, TextRange, TextSize};
 
 use crate::SyntaxKind;
 use crate::ast::CompareOp;
 use crate::lexer::Token;
 use crate::literal::parse_number;
+use crate::name::{QuotedNameError, text as name_text};
 
-/// How deeply expressions may nest: parentheses, operators and their
-/// operands all count. Deeper input is refused with a diagnostic, which
-/// bounds the recursion of every stage that walks a tree.
+/// How deeply expressions may nest: blocks, parentheses, operators and
+/// their operands all count. Deeper input is refused with a diagnostic,
+/// which bounds the recursion of every stage that walks a tree.
 pub const MAX_NESTING: u32 = 512;
 
 pub(crate) fn parse(file: FileId, text: &str, tokens: &[Token]) -> (GreenNode, Vec<Diagnostic>) {
@@ -49,9 +70,11 @@ pub(crate) fn parse(file: FileId, text: &str, tokens: &[Token]) -> (GreenNode, V
         builder: GreenNodeBuilder::new(),
         diagnostics: Vec::new(),
         depth: 0,
-        open_parens: 0,
+        closer: None,
+        lines_matter: true,
         too_deep: false,
     };
+    parser.check_backslashes();
     parser.root();
     (parser.builder.finish(), parser.diagnostics)
 }
@@ -68,8 +91,11 @@ struct Parser<'t> {
     diagnostics: Vec<Diagnostic>,
     /// How many expressions enclose the one being parsed.
     depth: u32,
-    /// How many `(` are open around the expression being parsed.
-    open_parens: u32,
+    /// The bracket that closes the innermost one open, if any.
+    closer: Option<SyntaxKind>,
+    /// Whether a line break can end what is being parsed: true at the top
+    /// level and inside `{`, false inside `(`.
+    lines_matter: bool,
     /// Whether the input has been found to nest too deeply, after which
     /// the parser stops and takes the rest of the input as an error.
     too_deep: bool,
@@ -121,12 +147,57 @@ fn is_comparison(kind: SyntaxKind) -> bool {
     CompareOp::from_kind(kind).is_some()
 }
 
+/// Whether `kind` is `:=` or a compound assignment such as `+=`.
+fn is_assignment_operator(kind: SyntaxKind) -> bool {
+    use SyntaxKind as K;
+    matches!(
+        kind,
+        K::ColonEq
+            | K::PlusEq
+            | K::MinusEq
+            | K::StarEq
+            | K::Star2Eq
+            | K::SlashEq
+            | K::Slash2Eq
+            | K::PercentEq
+    )
+}
+
 fn starts_expression(kind: SyntaxKind) -> bool {
     use SyntaxKind as K;
     matches!(
         kind,
-        K::IntNumber | K::FloatNumber | K::TrueKw | K::FalseKw | K::LParen | K::Minus | K::NotKw
+        K::IntNumber
+            | K::FloatNumber
+            | K::TrueKw
+            | K::FalseKw
+            | K::Ident
+            | K::QuotedIdent
+            | K::LParen
+            | K::LBrace
+            | K::Minus
+            | K::NotKw
+            | K::Dollar
     )
+}
+
+fn is_opening(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        SyntaxKind::LParen | SyntaxKind::LBracket | SyntaxKind::LBrace
+    )
+}
+
+fn is_closing(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        SyntaxKind::RParen | SyntaxKind::RBracket | SyntaxKind::RBrace
+    )
+}
+
+/// How many line breaks `text` holds, counting `\r\n` as one.
+fn line_breaks(text: &str) -> usize {
+    text.matches('\n').count() + text.matches('\r').count() - text.matches("\r\n").count()
 }
 
 impl Parser<'_> {
@@ -155,12 +226,25 @@ impl Parser<'_> {
         (index, offset)
     }
 
+    /// The kind of the significant token `n` after the next one.
+    fn nth(&self, n: usize) -> SyntaxKind {
+        let (mut index, _) = self.next_significant();
+        let mut left = n;
+        while index < self.tokens.len() {
+            if !self.tokens[index].kind.is_trivia() {
+                if left == 0 {
+                    return self.tokens[index].kind;
+                }
+                left -= 1;
+            }
+            index += 1;
+        }
+        SyntaxKind::Eof
+    }
+
     /// The next token's kind, after trivia.
     fn current(&self) -> SyntaxKind {
-        let (index, _) = self.next_significant();
-        self.tokens
-            .get(index)
-            .map_or(SyntaxKind::Eof, |token| token.kind)
+        self.nth(0)
     }
 
     /// The next token's range, after trivia; empty at the end of the input.
@@ -172,6 +256,34 @@ impl Parser<'_> {
 
     fn current_text(&self) -> &str {
         &self.text[self.current_range()]
+    }
+
+    /// Whether a line break separates the next token from the one before,
+    /// not counting one continued by `\`.
+    fn line_break_before(&self) -> bool {
+        let mut continued = false;
+        let mut offset = self.offset as usize;
+        for token in &self.tokens[self.index..] {
+            if !token.kind.is_trivia() {
+                break;
+            }
+            let text = &self.text[offset..offset + token.len as usize];
+            offset += token.len as usize;
+            match token.kind {
+                SyntaxKind::Backslash => continued = true,
+                SyntaxKind::Whitespace => {
+                    let breaks = line_breaks(text);
+                    if breaks > usize::from(continued) {
+                        return true;
+                    }
+                    if breaks > 0 {
+                        continued = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     /// Adds the next token, trivia or not, to the open node.
@@ -207,6 +319,13 @@ impl Parser<'_> {
         self.builder.finish_node();
     }
 
+    /// Wraps the next token in an error node.
+    fn bump_error(&mut self) {
+        self.start(SyntaxKind::Error);
+        self.bump();
+        self.finish();
+    }
+
     // Diagnostics.
 
     fn span(&self, range: TextRange) -> Span {
@@ -235,34 +354,58 @@ impl Parser<'_> {
         }
     }
 
-    // Grammar.
+    /// Reports each `\` that is not the last thing on its line, apart from a
+    /// comment.
+    fn check_backslashes(&mut self) {
+        let mut offset = 0u32;
+        for (index, token) in self.tokens.iter().enumerate() {
+            let range = TextRange::at(TextSize::new(offset), TextSize::new(token.len));
+            offset += token.len;
+            if token.kind != SyntaxKind::Backslash {
+                continue;
+            }
+            let mut after = self.tokens[index + 1..].iter();
+            let mut text_offset = offset as usize;
+            let mut ends_line = false;
+            let mut at_end = true;
+            for next in after.by_ref() {
+                at_end = false;
+                let text = &self.text[text_offset..text_offset + next.len as usize];
+                text_offset += next.len as usize;
+                match next.kind {
+                    SyntaxKind::Whitespace if line_breaks(text) > 0 => {
+                        ends_line = true;
+                        break;
+                    }
+                    SyntaxKind::Whitespace | SyntaxKind::Comment => at_end = true,
+                    _ => break,
+                }
+            }
+            if ends_line {
+                continue;
+            }
+            let span = self.span(range);
+            let diagnostic = if at_end {
+                Diagnostic::error(
+                    "`\\` continues a statement onto the next line, but there is none",
+                    span,
+                )
+            } else {
+                Diagnostic::error("`\\` must be the last thing on its line", span).with_note(
+                    "`\\` continues a statement onto the next line; only a comment can follow it",
+                )
+            };
+            self.report(diagnostic);
+        }
+    }
+
+    // Statements.
 
     fn root(&mut self) {
         // Not `start`, which would add leading trivia before the root.
         self.builder
             .start_node(rowan::SyntaxKind(SyntaxKind::Root as u16));
-        if self.current() == SyntaxKind::Eof {
-            let span = self.current_span();
-            self.report(Diagnostic::error("expected an expression", span));
-        } else {
-            self.expression(0);
-        }
-
-        if !self.too_deep && self.current() != SyntaxKind::Eof {
-            let kind = self.current();
-            let span = self.current_span();
-            let mut diagnostic = Diagnostic::error(
-                format!(
-                    "expected an operator or the end of the input, found {}",
-                    kind.describe()
-                ),
-                span,
-            );
-            if kind == SyntaxKind::Eq {
-                diagnostic = diagnostic.with_help("compare with `==`");
-            }
-            self.report(diagnostic);
-        }
+        self.statements();
 
         // Whatever is left could not be parsed.
         if self.current() != SyntaxKind::Eof {
@@ -275,6 +418,345 @@ impl Parser<'_> {
         self.skip_trivia();
         self.finish();
     }
+
+    /// Statements up to the end of the input or, in a block, its `}`.
+    /// Returns the depth of the deepest.
+    fn statements(&mut self) -> u32 {
+        let mut deepest = 0;
+        // Where the last statement ended, for fixes that continue it.
+        let mut previous_end: Option<TextSize> = None;
+        while !self.too_deep {
+            match self.current() {
+                SyntaxKind::Eof => break,
+                kind if Some(kind) == self.closer => break,
+                SyntaxKind::Semicolon => {
+                    self.bump();
+                    continue;
+                }
+                SyntaxKind::Comma => {
+                    self.comma_separator();
+                    continue;
+                }
+                kind if is_closing(kind) => {
+                    let span = self.current_span();
+                    self.report(Diagnostic::error(
+                        format!("{} closes nothing", kind.describe()),
+                        span,
+                    ));
+                    self.bump_error();
+                    continue;
+                }
+                _ => {}
+            }
+
+            let before = self.index;
+            deepest = deepest.max(self.statement(previous_end));
+            if self.index == before {
+                // Nothing could start a statement here: skip the token, so
+                // that parsing goes on.
+                let span = self.current_span();
+                let found = self.current().describe();
+                self.report(Diagnostic::error(
+                    format!("expected a statement, found {found}"),
+                    span,
+                ));
+                self.bump_error();
+            }
+            previous_end = Some(TextSize::new(self.offset));
+            self.end_of_statement();
+        }
+        deepest
+    }
+
+    /// Reports a `,` used to separate statements, with a fix, and takes it.
+    fn comma_separator(&mut self) {
+        let span = self.current_span();
+        self.report(
+            Diagnostic::error("statements are separated by `;`, not `,`", span)
+                .with_note("`,` separates the items of a list")
+                .with_suggestion("use `;`", span, ";"),
+        );
+        self.bump_error();
+    }
+
+    /// Checks that the statement just parsed is followed by a separator or
+    /// the end of its block, and skips to one if it is not.
+    fn end_of_statement(&mut self) {
+        if self.too_deep {
+            return;
+        }
+        let kind = self.current();
+        // A bracket that closes nothing is reported by the caller.
+        if matches!(
+            kind,
+            SyntaxKind::Semicolon | SyntaxKind::Comma | SyntaxKind::Eof
+        ) || is_closing(kind)
+            || self.line_break_before()
+        {
+            return;
+        }
+        let span = self.current_span();
+        let mut diagnostic = Diagnostic::error(
+            format!(
+                "expected `;` or a line break after the statement, found {}",
+                kind.describe()
+            ),
+            span,
+        );
+        if kind == SyntaxKind::Eq {
+            diagnostic = diagnostic.with_help("to compare, use `==`");
+        }
+        self.report(diagnostic);
+
+        // Skip the rest of the statement: to a separator or the end of the
+        // block, passing over anything in brackets.
+        self.start(SyntaxKind::Error);
+        let mut nesting = 0u32;
+        loop {
+            let kind = self.current();
+            if kind == SyntaxKind::Eof {
+                break;
+            }
+            if nesting == 0
+                && (kind == SyntaxKind::Semicolon
+                    || Some(kind) == self.closer
+                    || self.line_break_before())
+            {
+                break;
+            }
+            if is_opening(kind) {
+                nesting += 1;
+            } else if is_closing(kind) {
+                if nesting == 0 {
+                    break;
+                }
+                nesting -= 1;
+            }
+            self.bump();
+        }
+        self.finish();
+    }
+
+    /// One statement. Returns its depth.
+    fn statement(&mut self, previous_end: Option<TextSize>) -> u32 {
+        use SyntaxKind as K;
+        match self.current() {
+            K::LetKw | K::MutKw => self.binding(),
+            K::Dot3 => self.spread(),
+            kind if kind.is_name() && matches!(self.nth(1), K::Eq | K::Colon) => self.binding(),
+            kind if kind.is_name() && is_assignment_operator(self.nth(1)) => self.assignment(),
+            K::Plus => self.plus_statement(previous_end),
+            _ => {
+                self.start(K::ExprStmt);
+                let depth = self.expression(0);
+                self.finish();
+                depth.unwrap_or(0)
+            }
+        }
+    }
+
+    /// `x = 1`, `let x = 1`, `mut x: Int = 1` and `let mut x = 1`.
+    fn binding(&mut self) -> u32 {
+        self.start(SyntaxKind::Binding);
+        if self.current() == SyntaxKind::LetKw {
+            self.bump();
+        }
+        if self.current() == SyntaxKind::MutKw {
+            self.bump();
+        }
+        let name = self.current_range();
+        if self.current().is_name() {
+            self.start(SyntaxKind::Name);
+            self.name_token();
+            self.finish();
+        } else {
+            let span = self.current_span();
+            let found = self.current().describe();
+            self.report(Diagnostic::error(
+                format!("expected a name, found {found}"),
+                span,
+            ));
+        }
+
+        if self.current() == SyntaxKind::Colon {
+            self.start(SyntaxKind::TypeAnnotation);
+            self.bump();
+            if self.current().is_name() {
+                self.start(SyntaxKind::NameRef);
+                self.name_token();
+                self.finish();
+            } else {
+                let span = self.current_span();
+                let found = self.current().describe();
+                self.report(Diagnostic::error(
+                    format!("expected a type, found {found}"),
+                    span,
+                ));
+            }
+            self.finish();
+        }
+
+        let depth = if self.current() == SyntaxKind::Eq {
+            let eq = self.current_range();
+            if !self.glued_to_name(name, eq) {
+                self.check_spacing(eq);
+            }
+            self.bump();
+            self.value(eq)
+        } else {
+            let span = self.current_span();
+            let found = self.current().describe();
+            self.report(Diagnostic::error(
+                format!("expected `=`, found {found}"),
+                span,
+            ));
+            0
+        };
+        self.finish();
+        depth
+    }
+
+    /// Reports `x+= 1`, which reads as the name `x+` followed by `=`, if the
+    /// name at `name` ends in `+` or `-` and runs straight into the `=` at
+    /// `eq`. Returns whether it did.
+    fn glued_to_name(&mut self, name: TextRange, eq: TextRange) -> bool {
+        let text = &self.text[name];
+        let Some(operator) = text.chars().last().filter(|c| matches!(c, '+' | '-')) else {
+            return false;
+        };
+        if name.end() != eq.start() {
+            return false;
+        }
+        let both = name.cover(eq);
+        let stem = &text[..text.len() - 1];
+        let span = self.span(both);
+        let (index, _) = self.next_significant();
+        let space = if self
+            .tokens
+            .get(index + 1)
+            .is_some_and(|token| token.kind.is_trivia())
+        {
+            ""
+        } else {
+            " "
+        };
+        self.report(
+            Diagnostic::error(
+                format!("`{text}=` reads as the name `{text}` followed by `=`"),
+                span,
+            )
+            .with_note("names can contain `-` and `+`, so `=` needs a space before it")
+            .with_possible_suggestion(
+                format!("to change `{stem}`, write `{operator}=` after a space"),
+                span,
+                format!("{stem} {operator}={space}"),
+            )
+            .with_possible_suggestion(
+                format!("to declare `{text}`, add the spaces"),
+                span,
+                format!("{text} ={space}"),
+            ),
+        );
+        true
+    }
+
+    /// `x := 1` and compound assignments such as `x += 1`.
+    fn assignment(&mut self) -> u32 {
+        self.start(SyntaxKind::Assignment);
+        self.start(SyntaxKind::NameRef);
+        self.name_token();
+        self.finish();
+        let operator = self.current_range();
+        self.check_spacing(operator);
+        self.bump();
+        let depth = self.value(operator);
+        self.finish();
+        depth
+    }
+
+    /// `...base`.
+    fn spread(&mut self) -> u32 {
+        self.start(SyntaxKind::Spread);
+        let dots = self.current_range();
+        self.bump();
+        let depth = self.value(dots);
+        self.finish();
+        depth
+    }
+
+    /// The expression after the token at `after`, which needs one. Returns
+    /// its depth.
+    fn value(&mut self, after: TextRange) -> u32 {
+        let depth = self.expression(0);
+        if depth.is_none() && !self.too_deep {
+            self.expected_operand(after);
+        }
+        depth.unwrap_or(0)
+    }
+
+    /// A statement starting with `+`, which cannot start one. A line
+    /// starting with `+` most likely meant to continue the line before.
+    fn plus_statement(&mut self, previous_end: Option<TextSize>) -> u32 {
+        let plus = self.current_range();
+        let span = self.span(plus);
+        let mut diagnostic = Diagnostic::error("a statement cannot start with `+`", span);
+        if let Some(end) = previous_end.filter(|_| self.line_break_before()) {
+            diagnostic = diagnostic
+                .with_note("a line break ends a statement before a line that starts with `+`");
+            // Move the `+` to the end of the line before. The edit runs to the
+            // end of the operand's first token, so that it shows both lines.
+            let (index, _) = self.next_significant();
+            let mut operand = plus.end();
+            let mut after = self.tokens[index + 1..].iter();
+            let mut token = after.next();
+            while let Some(next) = token.filter(|next| next.kind == SyntaxKind::Whitespace) {
+                operand += TextSize::new(next.len);
+                token = after.next();
+            }
+            if let Some(token) = token.filter(|token| !token.kind.is_trivia()) {
+                let operand = TextRange::at(operand, TextSize::new(token.len));
+                let between = &self.text[TextRange::new(end, plus.start())];
+                let replacement = format!(" +{between}{}", &self.text[operand]);
+                diagnostic = diagnostic.with_edits(
+                    "to continue the line before, end it with `+`",
+                    vec![Edit::new(
+                        self.span(TextRange::new(end, operand.end())),
+                        replacement,
+                    )],
+                    Applicability::Possible,
+                );
+            }
+        }
+        self.report(diagnostic);
+        self.start(SyntaxKind::ExprStmt);
+        self.bump_error();
+        let depth = if starts_expression(self.current()) {
+            self.expression(0)
+        } else {
+            None
+        };
+        self.finish();
+        depth.unwrap_or(0)
+    }
+
+    /// Adds a name token, reporting it if it is malformed.
+    fn name_token(&mut self) {
+        let kind = self.current();
+        let span = self.current_span();
+        if let Err(error) = name_text(kind, self.current_text()) {
+            let diagnostic = match error {
+                QuotedNameError::Unclosed => {
+                    Diagnostic::error("this name has no closing backtick", span)
+                        .with_note("a name in backticks ends on the line it starts")
+                }
+                QuotedNameError::Empty => Diagnostic::error("a name cannot be empty", span),
+            };
+            self.report(diagnostic);
+        }
+        self.bump();
+    }
+
+    // Expressions.
 
     /// An expression whose operators bind at least as tightly as
     /// `min_power`. Returns the depth of the tree it built, or `None` if it
@@ -293,6 +775,13 @@ impl Parser<'_> {
                 break;
             };
             if left_power < min_power {
+                break;
+            }
+            // A line starting with `+` or `-` starts a new statement.
+            if self.lines_matter
+                && matches!(kind, SyntaxKind::Plus | SyntaxKind::Minus)
+                && self.line_break_before()
+            {
                 break;
             }
 
@@ -356,12 +845,12 @@ impl Parser<'_> {
         deepest + 1
     }
 
-    /// Reports the binary operator at `operator` if it lacks a space on
-    /// either side, with a fix that adds them.
+    /// Reports the operator at `operator` if it lacks a space on either
+    /// side, with a fix that adds them.
     ///
     /// Names can contain `-` and `+`, so `a-b` is a name; requiring spaces
-    /// around every binary operator, not only those, means nothing written
-    /// without them ever quietly parses as something else.
+    /// around every binary operator and every `=`, not only those, means
+    /// nothing written without them ever quietly parses as something else.
     fn check_spacing(&mut self, operator: TextRange) {
         let (index, _) = self.next_significant();
         let spaced = |token: Option<&Token>| token.is_none_or(|token| token.kind.is_trivia());
@@ -400,20 +889,62 @@ impl Parser<'_> {
         parse(self)
     }
 
-    /// Reports that the operator at `operator` has no right operand.
+    /// Reports that the token at `operator` has no operand after it.
     fn expected_operand(&mut self, operator: TextRange) {
         let span = self.current_span();
         let found = self.current().describe();
+        let symbol = &self.text[operator];
         self.report(
-            Diagnostic::error(format!("expected an expression, found {found}"), span)
-                .with_label(self.span(operator), "this operator needs an operand"),
+            Diagnostic::error(format!("expected an expression, found {found}"), span).with_label(
+                self.span(operator),
+                format!("`{symbol}` needs an expression after it"),
+            ),
         );
     }
 
-    /// A literal, parenthesized or negated expression. Skips, and reports,
+    /// An operand and any field accesses after it. Skips, and reports,
     /// tokens that cannot start one. Returns `None`, having reported
-    /// nothing, if the input ends or the parentheses close first.
+    /// nothing, if the input ends or the enclosing bracket closes first.
     fn operand(&mut self) -> Option<u32> {
+        self.skip_trivia();
+        let checkpoint = self.builder.checkpoint();
+        let mut depth = self.primary()?;
+        while self.current() == SyntaxKind::Dot && !self.too_deep {
+            self.start_at(checkpoint, SyntaxKind::FieldExpr);
+            self.bump();
+            match self.current() {
+                kind if kind.is_name() => {
+                    self.start(SyntaxKind::NameRef);
+                    self.name_token();
+                    self.finish();
+                }
+                SyntaxKind::Dollar => self.dollar(),
+                kind => {
+                    let span = self.current_span();
+                    self.report(Diagnostic::error(
+                        format!("expected a field name after `.`, found {}", kind.describe()),
+                        span,
+                    ));
+                    // A number in a field's place, as in `a.1`, is taken
+                    // with the error rather than reported again.
+                    if matches!(kind, SyntaxKind::IntNumber | SyntaxKind::FloatNumber)
+                        && !self.line_break_before()
+                    {
+                        self.bump_error();
+                    }
+                }
+            }
+            self.finish();
+            depth += 1;
+            if self.depth + depth > MAX_NESTING {
+                self.refuse_depth();
+            }
+        }
+        Some(depth)
+    }
+
+    /// A literal, name, or parenthesized, block or negated expression.
+    fn primary(&mut self) -> Option<u32> {
         use SyntaxKind as K;
         match self.current() {
             K::IntNumber | K::FloatNumber => {
@@ -426,13 +957,44 @@ impl Parser<'_> {
                 self.finish();
                 Some(1)
             }
+            kind if kind.is_name() => {
+                self.start(K::NameRef);
+                self.name_token();
+                self.finish();
+                Some(1)
+            }
             K::LParen => self.parenthesized(),
+            K::LBrace => self.block(),
             K::Minus => Some(self.prefix(NEGATION_POWER)),
             K::NotKw => Some(self.prefix(NOT_POWER)),
+            K::Dollar => {
+                self.dollar();
+                Some(1)
+            }
             K::Eof => None,
-            K::RParen if self.open_parens > 0 => None,
+            kind if Some(kind) == self.closer => None,
             _ => self.skip_to_operand(),
         }
+    }
+
+    /// Reports `$`, which is reserved, and takes it with the name or
+    /// parenthesized expression after it.
+    fn dollar(&mut self) {
+        let span = self.current_span();
+        self.report(
+            Diagnostic::error("computed names are not available yet", span)
+                .with_note("`$` is reserved for names computed from values, as in `fn $name()`"),
+        );
+        self.start(SyntaxKind::Error);
+        self.bump();
+        match self.current() {
+            kind if kind.is_name() => self.bump(),
+            SyntaxKind::LParen => {
+                self.parenthesized();
+            }
+            _ => {}
+        }
+        self.finish();
     }
 
     /// A prefix operator and its operand, which binds at least as tightly as
@@ -472,8 +1034,11 @@ impl Parser<'_> {
         loop {
             self.bump();
             let next = self.current();
-            let closes = next == SyntaxKind::RParen && self.open_parens > 0;
-            if next == SyntaxKind::Eof || closes || starts_expression(next) {
+            let stops = next == SyntaxKind::Eof
+                || Some(next) == self.closer
+                || starts_expression(next)
+                || (self.lines_matter && self.line_break_before());
+            if stops {
                 break;
             }
         }
@@ -481,7 +1046,7 @@ impl Parser<'_> {
 
         // Having reported the error, the error node stands for the operand,
         // so that callers do not report it missing as well.
-        if starts_expression(self.current()) {
+        if starts_expression(self.current()) && !(self.lines_matter && self.line_break_before()) {
             self.operand()
         } else {
             Some(0)
@@ -506,15 +1071,31 @@ impl Parser<'_> {
         self.finish();
     }
 
+    /// Runs `parse` inside a bracket closed by `closer`, in which line
+    /// breaks matter or not.
+    fn bracketed<T>(
+        &mut self,
+        closer: SyntaxKind,
+        lines_matter: bool,
+        parse: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let outer = (self.closer, self.lines_matter);
+        self.closer = Some(closer);
+        self.lines_matter = lines_matter;
+        self.depth += 1;
+        let result = parse(self);
+        self.depth -= 1;
+        (self.closer, self.lines_matter) = outer;
+        result
+    }
+
     fn parenthesized(&mut self) -> Option<u32> {
         let open = self.current_range();
         self.start(SyntaxKind::ParenExpr);
         self.bump();
-        self.open_parens += 1;
-        self.depth += 1;
-        let inner = self.nested(|parser| parser.expression(0));
-        self.depth -= 1;
-        self.open_parens -= 1;
+        let inner = self.bracketed(SyntaxKind::RParen, false, |parser| {
+            parser.nested(|parser| parser.expression(0))
+        });
 
         if self.too_deep {
             self.finish();
@@ -528,45 +1109,60 @@ impl Parser<'_> {
                 span,
             ));
         }
+        self.close(open, SyntaxKind::RParen);
+        self.finish();
+        Some(inner.unwrap_or(0) + 1)
+    }
 
-        match self.current() {
-            SyntaxKind::RParen => self.bump(),
-            kind => {
-                let span = self.current_span();
-                let message = if kind == SyntaxKind::Eof {
-                    "expected `)`".to_owned()
-                } else {
-                    format!("expected `)`, found {}", kind.describe())
-                };
-                self.report(
-                    Diagnostic::error(message, span).with_label(self.span(open), "to close this"),
-                );
-                self.skip_to_close();
-            }
+    /// `{ … }`: statements in braces.
+    fn block(&mut self) -> Option<u32> {
+        let open = self.current_range();
+        self.start(SyntaxKind::BlockExpr);
+        self.bump();
+        let inner = self.bracketed(SyntaxKind::RBrace, true, |parser| {
+            parser.nested(|parser| Some(parser.statements()))
+        });
+        if !self.too_deep {
+            self.close(open, SyntaxKind::RBrace);
         }
         self.finish();
         Some(inner.unwrap_or(0) + 1)
     }
 
-    /// Skips to the `)` that closes the current parentheses, and takes it.
-    fn skip_to_close(&mut self) {
-        if self.current() == SyntaxKind::Eof {
+    /// Takes `closer`, which closes the bracket at `open`, reporting and
+    /// skipping anything before it.
+    fn close(&mut self, open: TextRange, closer: SyntaxKind) {
+        let kind = self.current();
+        if kind == closer {
+            self.bump();
             return;
         }
+        let span = self.current_span();
+        let message = if kind == SyntaxKind::Eof {
+            format!("expected {}", closer.describe())
+        } else {
+            format!("expected {}, found {}", closer.describe(), kind.describe())
+        };
+        self.report(Diagnostic::error(message, span).with_label(self.span(open), "to close this"));
+        if kind == SyntaxKind::Eof {
+            return;
+        }
+
+        // Skip to the bracket that closes this one, passing over others.
         self.start(SyntaxKind::Error);
         let mut nesting = 0u32;
         loop {
             match self.current() {
                 SyntaxKind::Eof => break,
-                SyntaxKind::RParen if nesting == 0 => break,
-                SyntaxKind::RParen => nesting -= 1,
-                SyntaxKind::LParen => nesting += 1,
+                kind if kind == closer && nesting == 0 => break,
+                kind if is_opening(kind) => nesting += 1,
+                kind if is_closing(kind) => nesting = nesting.saturating_sub(1),
                 _ => {}
             }
             self.bump();
         }
         self.finish();
-        if self.current() == SyntaxKind::RParen {
+        if self.current() == closer {
             self.bump();
         }
     }

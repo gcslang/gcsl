@@ -3,8 +3,9 @@ source: crates/gcsl2-syntax/tests/parse.rs
 expression: "describe(\"1foo\")"
 ---
 Root@0..4
-  Literal@0..4
-    IntNumber@0..4 "1foo"
+  ExprStmt@0..4
+    Literal@0..4
+      IntNumber@0..4 "1foo"
 
 error: `foo` cannot follow a number
   ╭▸ input:1:2

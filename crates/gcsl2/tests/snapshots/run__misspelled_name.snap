@@ -1,0 +1,14 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let total = 1\\ntotl + 1\")"
+---
+error: `totl` is not defined
+  ╭▸ input:2:1
+  │
+2 │ totl + 1
+  │ ━━━━
+  ╰╴
+help: a binding with a similar name exists: `total`
+  ╭╴
+2 │ total + 1
+  ╰╴   +

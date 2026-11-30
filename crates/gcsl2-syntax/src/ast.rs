@@ -3,9 +3,10 @@
 //! Each type wraps a node of one kind and reads its parts. A part can be
 //! missing when the source has an error, so accessors return `Option`.
 
+use crate::name::text as name_text;
 use crate::{SyntaxKind, SyntaxNode, SyntaxToken};
 
-/// A whole parsed input.
+/// A whole parsed file: its statements.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Root(SyntaxNode);
 
@@ -15,14 +16,229 @@ impl Root {
         (node.kind() == SyntaxKind::Root).then_some(Self(node))
     }
 
-    /// The expression the input holds.
-    pub fn expr(&self) -> Option<Expr> {
-        self.0.children().find_map(Expr::cast)
+    /// The file's statements, in order.
+    pub fn statements(&self) -> impl Iterator<Item = Stmt> {
+        self.0.children().filter_map(Stmt::cast)
+    }
+}
+
+/// A statement.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum Stmt {
+    /// `x = 1`, `let x = 1`, and their `mut` forms.
+    Binding(Binding),
+    /// `x := 1` or `x += 1`.
+    Assignment(Assignment),
+    /// `...base`.
+    Spread(Spread),
+    /// An expression used as a statement.
+    Expr(ExprStmt),
+}
+
+impl Stmt {
+    /// `node` as a statement, if it is one.
+    pub fn cast(node: SyntaxNode) -> Option<Self> {
+        Some(match node.kind() {
+            SyntaxKind::Binding => Stmt::Binding(Binding(node)),
+            SyntaxKind::Assignment => Stmt::Assignment(Assignment(node)),
+            SyntaxKind::Spread => Stmt::Spread(Spread(node)),
+            SyntaxKind::ExprStmt => Stmt::Expr(ExprStmt(node)),
+            _ => return None,
+        })
     }
 
     /// The underlying node.
     pub fn syntax(&self) -> &SyntaxNode {
-        &self.0
+        match self {
+            Stmt::Binding(stmt) => &stmt.0,
+            Stmt::Assignment(stmt) => &stmt.0,
+            Stmt::Spread(stmt) => &stmt.0,
+            Stmt::Expr(stmt) => &stmt.0,
+        }
+    }
+}
+
+/// `x = 1`, `let x = 1`, `mut x: Int = 1` or `let mut x = 1`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct Binding(SyntaxNode);
+
+impl Binding {
+    /// The `let` that makes the binding a local, if there is one.
+    pub fn let_token(&self) -> Option<SyntaxToken> {
+        token(&self.0, SyntaxKind::LetKw)
+    }
+
+    /// The `mut` that lets the binding change, if there is one.
+    pub fn mut_token(&self) -> Option<SyntaxToken> {
+        token(&self.0, SyntaxKind::MutKw)
+    }
+
+    /// The name declared.
+    pub fn name(&self) -> Option<Name> {
+        self.0.children().find_map(Name::cast)
+    }
+
+    /// The type written for it, if any.
+    pub fn ty(&self) -> Option<TypeAnnotation> {
+        self.0.children().find_map(TypeAnnotation::cast)
+    }
+
+    /// The `=`.
+    pub fn eq_token(&self) -> Option<SyntaxToken> {
+        token(&self.0, SyntaxKind::Eq)
+    }
+
+    /// The value.
+    pub fn value(&self) -> Option<Expr> {
+        self.0.children().find_map(Expr::cast)
+    }
+}
+
+/// How an assignment changes its binding.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum AssignOp {
+    /// `:=`: replace the value.
+    Replace,
+    /// `+=`, `-=` and the others: apply the operator to the value.
+    Compound(BinaryOp),
+}
+
+/// `x := 1` or a compound assignment such as `x += 1`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct Assignment(SyntaxNode);
+
+impl Assignment {
+    /// The binding changed.
+    pub fn target(&self) -> Option<NameRef> {
+        self.0.children().find_map(NameRef::cast)
+    }
+
+    /// The operator and its token.
+    pub fn op(&self) -> Option<(AssignOp, SyntaxToken)> {
+        use SyntaxKind as K;
+        tokens(&self.0).find_map(|token| {
+            let op = match token.kind() {
+                K::ColonEq => AssignOp::Replace,
+                K::PlusEq => AssignOp::Compound(BinaryOp::Add),
+                K::MinusEq => AssignOp::Compound(BinaryOp::Sub),
+                K::StarEq => AssignOp::Compound(BinaryOp::Mul),
+                K::Star2Eq => AssignOp::Compound(BinaryOp::Pow),
+                K::SlashEq => AssignOp::Compound(BinaryOp::Div),
+                K::Slash2Eq => AssignOp::Compound(BinaryOp::FloorDiv),
+                K::PercentEq => AssignOp::Compound(BinaryOp::Rem),
+                _ => return None,
+            };
+            Some((op, token))
+        })
+    }
+
+    /// The value on the right.
+    pub fn value(&self) -> Option<Expr> {
+        // The target is a name, which is an expression too.
+        let op = self.op()?.1;
+        self.0
+            .children()
+            .filter(|node| node.text_range().start() >= op.text_range().end())
+            .find_map(Expr::cast)
+    }
+}
+
+/// `...base`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct Spread(SyntaxNode);
+
+impl Spread {
+    /// The object spread.
+    pub fn value(&self) -> Option<Expr> {
+        self.0.children().find_map(Expr::cast)
+    }
+}
+
+/// An expression used as a statement.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ExprStmt(SyntaxNode);
+
+impl ExprStmt {
+    /// The expression.
+    pub fn expr(&self) -> Option<Expr> {
+        self.0.children().find_map(Expr::cast)
+    }
+
+    /// Whether the statement holds a syntax error of its own, already
+    /// reported.
+    pub fn has_error(&self) -> bool {
+        self.0
+            .children()
+            .any(|node| node.kind() == SyntaxKind::Error)
+    }
+}
+
+/// The name a binding declares.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct Name(SyntaxNode);
+
+impl Name {
+    fn cast(node: SyntaxNode) -> Option<Self> {
+        (node.kind() == SyntaxKind::Name).then_some(Self(node))
+    }
+
+    /// The name's token.
+    ///
+    /// # Panics
+    ///
+    /// If the parser built a name without a token, which it never does.
+    pub fn token(&self) -> SyntaxToken {
+        first_token(&self.0).expect("a name has a token")
+    }
+
+    /// The name, without backticks, or `None` if it is malformed.
+    pub fn text(&self) -> Option<String> {
+        token_name(&self.token())
+    }
+}
+
+/// A name used in an expression or a type.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct NameRef(SyntaxNode);
+
+impl NameRef {
+    fn cast(node: SyntaxNode) -> Option<Self> {
+        (node.kind() == SyntaxKind::NameRef).then_some(Self(node))
+    }
+
+    /// The name's token.
+    ///
+    /// # Panics
+    ///
+    /// If the parser built a name without a token, which it never does.
+    pub fn token(&self) -> SyntaxToken {
+        first_token(&self.0).expect("a name has a token")
+    }
+
+    /// The name, without backticks, or `None` if it is malformed.
+    pub fn text(&self) -> Option<String> {
+        token_name(&self.token())
+    }
+}
+
+fn token_name(token: &SyntaxToken) -> Option<String> {
+    name_text(token.kind(), token.text())
+        .ok()
+        .map(str::to_owned)
+}
+
+/// `: Int`, the type written for a binding.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct TypeAnnotation(SyntaxNode);
+
+impl TypeAnnotation {
+    fn cast(node: SyntaxNode) -> Option<Self> {
+        (node.kind() == SyntaxKind::TypeAnnotation).then_some(Self(node))
+    }
+
+    /// The type's name.
+    pub fn name(&self) -> Option<NameRef> {
+        self.0.children().find_map(NameRef::cast)
     }
 }
 
@@ -31,8 +247,14 @@ impl Root {
 pub enum Expr {
     /// A number or `true` or `false`.
     Literal(Literal),
+    /// A name.
+    Name(NameRef),
     /// An expression in parentheses.
     Paren(ParenExpr),
+    /// Statements in braces.
+    Block(BlockExpr),
+    /// A field of an object.
+    Field(FieldExpr),
     /// An operator before its operand.
     Prefix(PrefixExpr),
     /// An operator between two operands.
@@ -46,7 +268,10 @@ impl Expr {
     pub fn cast(node: SyntaxNode) -> Option<Self> {
         Some(match node.kind() {
             SyntaxKind::Literal => Expr::Literal(Literal(node)),
+            SyntaxKind::NameRef => Expr::Name(NameRef(node)),
             SyntaxKind::ParenExpr => Expr::Paren(ParenExpr(node)),
+            SyntaxKind::BlockExpr => Expr::Block(BlockExpr(node)),
+            SyntaxKind::FieldExpr => Expr::Field(FieldExpr(node)),
             SyntaxKind::PrefixExpr => Expr::Prefix(PrefixExpr(node)),
             SyntaxKind::BinaryExpr => Expr::Binary(BinaryExpr(node)),
             SyntaxKind::ComparisonExpr => Expr::Comparison(ComparisonExpr(node)),
@@ -58,7 +283,10 @@ impl Expr {
     pub fn syntax(&self) -> &SyntaxNode {
         match self {
             Expr::Literal(expr) => &expr.0,
+            Expr::Name(expr) => &expr.0,
             Expr::Paren(expr) => &expr.0,
+            Expr::Block(expr) => &expr.0,
+            Expr::Field(expr) => &expr.0,
             Expr::Prefix(expr) => &expr.0,
             Expr::Binary(expr) => &expr.0,
             Expr::Comparison(expr) => &expr.0,
@@ -89,6 +317,38 @@ impl ParenExpr {
     /// The expression inside.
     pub fn expr(&self) -> Option<Expr> {
         self.0.children().find_map(Expr::cast)
+    }
+}
+
+/// Statements in braces: `{ … }`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct BlockExpr(SyntaxNode);
+
+impl BlockExpr {
+    /// The block's statements, in order.
+    pub fn statements(&self) -> impl Iterator<Item = Stmt> {
+        self.0.children().filter_map(Stmt::cast)
+    }
+}
+
+/// A field of an object: `a.b`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct FieldExpr(SyntaxNode);
+
+impl FieldExpr {
+    /// The object.
+    pub fn object(&self) -> Option<Expr> {
+        self.0.children().find_map(Expr::cast)
+    }
+
+    /// The field's name.
+    pub fn field(&self) -> Option<NameRef> {
+        // The object may itself be a name; the field's comes after the `.`.
+        let dot = token(&self.0, SyntaxKind::Dot)?;
+        self.0
+            .children()
+            .filter(|node| node.text_range().start() >= dot.text_range().end())
+            .find_map(NameRef::cast)
     }
 }
 
@@ -240,10 +500,7 @@ impl ComparisonExpr {
 
     /// The operators between them, in order, with their tokens.
     pub fn operators(&self) -> impl Iterator<Item = (CompareOp, SyntaxToken)> {
-        self.0
-            .children_with_tokens()
-            .filter_map(rowan::NodeOrToken::into_token)
-            .filter_map(|token| Some((CompareOp::from_kind(token.kind())?, token)))
+        tokens(&self.0).filter_map(|token| Some((CompareOp::from_kind(token.kind())?, token)))
     }
 }
 
@@ -254,10 +511,7 @@ pub struct BinaryExpr(SyntaxNode);
 impl BinaryExpr {
     /// The operator and its token.
     pub fn op(&self) -> Option<(BinaryOp, SyntaxToken)> {
-        self.0
-            .children_with_tokens()
-            .filter_map(rowan::NodeOrToken::into_token)
-            .find_map(|token| Some((BinaryOp::from_kind(token.kind())?, token)))
+        tokens(&self.0).find_map(|token| Some((BinaryOp::from_kind(token.kind())?, token)))
     }
 
     /// The operand before the operator.
@@ -279,10 +533,18 @@ impl BinaryExpr {
     }
 }
 
-fn first_token(node: &SyntaxNode) -> Option<SyntaxToken> {
+/// The node's own tokens, not those of its children.
+fn tokens(node: &SyntaxNode) -> impl Iterator<Item = SyntaxToken> {
     node.children_with_tokens()
         .filter_map(rowan::NodeOrToken::into_token)
-        .find(|token| !token.kind().is_trivia())
+}
+
+fn first_token(node: &SyntaxNode) -> Option<SyntaxToken> {
+    tokens(node).find(|token| !token.kind().is_trivia())
+}
+
+fn token(node: &SyntaxNode, kind: SyntaxKind) -> Option<SyntaxToken> {
+    tokens(node).find(|token| token.kind() == kind)
 }
 
 macro_rules! syntax_accessors {
@@ -298,4 +560,20 @@ macro_rules! syntax_accessors {
     };
 }
 
-syntax_accessors!(Literal, ParenExpr, PrefixExpr, BinaryExpr, ComparisonExpr);
+syntax_accessors!(
+    Root,
+    Binding,
+    Assignment,
+    Spread,
+    ExprStmt,
+    Name,
+    NameRef,
+    TypeAnnotation,
+    Literal,
+    ParenExpr,
+    BlockExpr,
+    FieldExpr,
+    PrefixExpr,
+    BinaryExpr,
+    ComparisonExpr
+);

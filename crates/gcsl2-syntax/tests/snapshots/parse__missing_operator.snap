@@ -3,13 +3,14 @@ source: crates/gcsl2-syntax/tests/parse.rs
 expression: "describe(\"1 2\")"
 ---
 Root@0..3
-  Literal@0..1
-    IntNumber@0..1 "1"
+  ExprStmt@0..1
+    Literal@0..1
+      IntNumber@0..1 "1"
   Whitespace@1..2 " "
   Error@2..3
     IntNumber@2..3 "2"
 
-error: expected an operator or the end of the input, found a number
+error: expected `;` or a line break after the statement, found a number
   ╭▸ input:1:3
   │
 1 │ 1 2

@@ -1,0 +1,31 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"{ a = 1; let b = 2 }\")"
+---
+Root@0..20
+  ExprStmt@0..20
+    BlockExpr@0..20
+      LBrace@0..1 "{"
+      Whitespace@1..2 " "
+      Binding@2..7
+        Name@2..3
+          Ident@2..3 "a"
+        Whitespace@3..4 " "
+        Eq@4..5 "="
+        Whitespace@5..6 " "
+        Literal@6..7
+          IntNumber@6..7 "1"
+      Semicolon@7..8 ";"
+      Whitespace@8..9 " "
+      Binding@9..18
+        LetKw@9..12 "let"
+        Whitespace@12..13 " "
+        Name@13..14
+          Ident@13..14 "b"
+        Whitespace@14..15 " "
+        Eq@15..16 "="
+        Whitespace@16..17 " "
+        Literal@17..18
+          IntNumber@17..18 "2"
+      Whitespace@18..19 " "
+      RBrace@19..20 "}"

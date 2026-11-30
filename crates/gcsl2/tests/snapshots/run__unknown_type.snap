@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let x: Integer = 1\\nx\")"
+---
+error: there is no type `Integer`
+  ╭▸ input:1:8
+  │
+1 │ let x: Integer = 1
+  │        ━━━━━━━
+  │
+  ╰ note: the types so far are `Int`, `Float` and `Bool`

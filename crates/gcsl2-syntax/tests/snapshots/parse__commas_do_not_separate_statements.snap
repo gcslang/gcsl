@@ -1,0 +1,43 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"{ a = 1, b = 2 }\")"
+---
+Root@0..16
+  ExprStmt@0..16
+    BlockExpr@0..16
+      LBrace@0..1 "{"
+      Whitespace@1..2 " "
+      Binding@2..7
+        Name@2..3
+          Ident@2..3 "a"
+        Whitespace@3..4 " "
+        Eq@4..5 "="
+        Whitespace@5..6 " "
+        Literal@6..7
+          IntNumber@6..7 "1"
+      Error@7..8
+        Comma@7..8 ","
+      Whitespace@8..9 " "
+      Binding@9..14
+        Name@9..10
+          Ident@9..10 "b"
+        Whitespace@10..11 " "
+        Eq@11..12 "="
+        Whitespace@12..13 " "
+        Literal@13..14
+          IntNumber@13..14 "2"
+      Whitespace@14..15 " "
+      RBrace@15..16 "}"
+
+error: statements are separated by `;`, not `,`
+  ╭▸ input:1:8
+  │
+1 │ { a = 1, b = 2 }
+  │        ━
+  │
+  ╰ note: `,` separates the items of a list
+help: use `;`
+  ╭╴
+1 - { a = 1, b = 2 }
+1 + { a = 1; b = 2 }
+  ╰╴

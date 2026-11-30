@@ -1,0 +1,28 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"x+= 1\")"
+---
+Root@0..5
+  Binding@0..5
+    Name@0..2
+      Ident@0..2 "x+"
+    Eq@2..3 "="
+    Whitespace@3..4 " "
+    Literal@4..5
+      IntNumber@4..5 "1"
+
+error: `x+=` reads as the name `x+` followed by `=`
+  ╭▸ input:1:1
+  │
+1 │ x+= 1
+  │ ━━━
+  │
+  ╰ note: names can contain `-` and `+`, so `=` needs a space before it
+help: to change `x`, write `+=` after a space
+  ╭╴
+1 │ x += 1
+  ╰╴ +
+help: to declare `x+`, add the spaces
+  ╭╴
+1 │ x+ = 1
+  ╰╴  +

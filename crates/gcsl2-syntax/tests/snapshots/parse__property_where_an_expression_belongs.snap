@@ -3,17 +3,27 @@ source: crates/gcsl2-syntax/tests/parse.rs
 expression: "describe(\"#[x] 1\")"
 ---
 Root@0..6
-  Error@0..4
-    Pound@0..1 "#"
-    LBracket@1..2 "["
-    Ident@2..3 "x"
+  ExprStmt@0..3
+    Error@0..2
+      Pound@0..1 "#"
+      LBracket@1..2 "["
+    NameRef@2..3
+      Ident@2..3 "x"
+  Error@3..4
     RBracket@3..4 "]"
   Whitespace@4..5 " "
-  Literal@5..6
-    IntNumber@5..6 "1"
+  ExprStmt@5..6
+    Literal@5..6
+      IntNumber@5..6 "1"
 
 error: expected an expression, found `#[`
   ╭▸ input:1:1
   │
 1 │ #[x] 1
   ╰╴━
+
+error: `]` closes nothing
+  ╭▸ input:1:4
+  │
+1 │ #[x] 1
+  ╰╴   ━

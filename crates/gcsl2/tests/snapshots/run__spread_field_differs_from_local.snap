@@ -1,0 +1,16 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "warned(\"{ let v = 1; ...{ v = 2 }; w = v }\")"
+---
+warning: `v` here is not the field `v` from the spread above
+  ╭▸ input:1:32
+  │
+1 │ { let v = 1; ...{ v = 2 }; w = v }
+  │       ┬      ┬───────────      ━
+  │       │      │
+  │       │      this spread has a field `v`
+  │       `v` refers to the local declared here
+  │
+  ╰ note: a spread adds fields, but never names: only declarations add names
+
+value: { v = 2; w = 1 }

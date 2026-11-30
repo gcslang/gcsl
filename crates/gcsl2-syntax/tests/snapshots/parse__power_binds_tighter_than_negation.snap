@@ -3,13 +3,14 @@ source: crates/gcsl2-syntax/tests/parse.rs
 expression: "describe(\"-2 ** 2\")"
 ---
 Root@0..7
-  PrefixExpr@0..7
-    Minus@0..1 "-"
-    BinaryExpr@1..7
-      Literal@1..2
-        IntNumber@1..2 "2"
-      Whitespace@2..3 " "
-      Star2@3..5 "**"
-      Whitespace@5..6 " "
-      Literal@6..7
-        IntNumber@6..7 "2"
+  ExprStmt@0..7
+    PrefixExpr@0..7
+      Minus@0..1 "-"
+      BinaryExpr@1..7
+        Literal@1..2
+          IntNumber@1..2 "2"
+        Whitespace@2..3 " "
+        Star2@3..5 "**"
+        Whitespace@5..6 " "
+        Literal@6..7
+          IntNumber@6..7 "2"

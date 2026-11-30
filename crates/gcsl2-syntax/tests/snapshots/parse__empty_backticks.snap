@@ -1,0 +1,19 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"`` = 1\")"
+---
+Root@0..6
+  Binding@0..6
+    Name@0..2
+      QuotedIdent@0..2 "``"
+    Whitespace@2..3 " "
+    Eq@3..4 "="
+    Whitespace@4..5 " "
+    Literal@5..6
+      IntNumber@5..6 "1"
+
+error: a name cannot be empty
+  ╭▸ input:1:1
+  │
+1 │ `` = 1
+  ╰╴━━

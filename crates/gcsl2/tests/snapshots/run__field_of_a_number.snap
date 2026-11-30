@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let n = 1\\nn.x\")"
+---
+error: `.` reads a field of an object, not of an `Int`
+  ╭▸ input:2:3
+  │
+2 │ n.x
+  │ ┬ ━
+  │ │
+  ╰╴this is an `Int`

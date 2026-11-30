@@ -1,16 +1,18 @@
-//! Evaluating expressions from source text to a value or diagnostics.
+//! Running programs from source text to a value or diagnostics.
 
 use gcsl2::diagnostics::{Color, render};
-use gcsl2::{MAX_NESTING, SourceMap, eval_expression};
+use gcsl2::{MAX_NESTING, SourceMap, run};
 
-/// The value of `text`, as it is shown.
+/// The value of `text`, as it is shown. The program must run without any
+/// diagnostic, not even a warning.
 fn value(text: &str) -> String {
     let mut sources = SourceMap::new();
-    match eval_expression(&mut sources, "input", text) {
-        Ok(value) => value.to_string(),
-        Err(diagnostics) => panic!(
-            "`{text}` failed:\n{}",
-            render(&diagnostics, &sources, Color::Never)
+    let outcome = run(&mut sources, "input", text);
+    match outcome.value {
+        Some(value) if outcome.diagnostics.is_empty() => value.to_string(),
+        _ => panic!(
+            "`{text}` failed or warned:\n{}",
+            render(&outcome.diagnostics, &sources, Color::Never)
         ),
     }
 }
@@ -18,9 +20,21 @@ fn value(text: &str) -> String {
 /// The rendered diagnostics for `text`, which must fail.
 fn failure(text: &str) -> String {
     let mut sources = SourceMap::new();
-    match eval_expression(&mut sources, "input", text) {
-        Ok(value) => panic!("`{text}` should fail, but gave {value}"),
-        Err(diagnostics) => render(&diagnostics, &sources, Color::Never),
+    let outcome = run(&mut sources, "input", text);
+    match outcome.value {
+        Some(value) => panic!("`{text}` should fail, but gave {value}"),
+        None => render(&outcome.diagnostics, &sources, Color::Never),
+    }
+}
+
+/// The rendered warnings for `text`, which must run, followed by its value.
+fn warned(text: &str) -> String {
+    let mut sources = SourceMap::new();
+    let outcome = run(&mut sources, "input", text);
+    let rendered = render(&outcome.diagnostics, &sources, Color::Never);
+    match outcome.value {
+        Some(value) if !outcome.diagnostics.is_empty() => format!("{rendered}value: {value}"),
+        _ => panic!("`{text}` should run with warnings:\n{rendered}"),
     }
 }
 
@@ -148,6 +162,114 @@ fn comparisons() {
     ]);
 }
 
+/// Checks each program's value.
+fn programs(cases: &[(&str, &str)]) {
+    values(cases);
+}
+
+#[test]
+fn bindings() {
+    programs(&[
+        ("let x = 2\nx * 3", "6"),
+        ("let x = 1\nlet x = x + 1\nx", "2"),
+        ("let x: Float = 1\nx", "1.0"),
+        ("let `let` = 2\n`let` * 2", "4"),
+        ("let a = 1; let b = 2; a + b", "3"),
+    ]);
+}
+
+#[test]
+fn mutable_bindings() {
+    programs(&[
+        ("let mut n = 1\nn += 2\nn *= 3\nn", "9"),
+        ("let mut n = 7\nn //= 2\nn", "3"),
+        ("let mut f = 1.0\nf += 1\nf", "2.0"),
+        (
+            "let mut n = 1\nlet before = n\nn := 5\nbefore * 10 + n",
+            "15",
+        ),
+        ("mut deps = 1\ndeps += 1", "{ deps = 2 }"),
+    ]);
+}
+
+#[test]
+fn a_file_with_fields_is_an_object() {
+    programs(&[
+        ("x = 1; y = x + 1", "{ x = 1; y = 2 }"),
+        (
+            "width = 3\nheight = 4\narea = width * height",
+            "{ width = 3; height = 4; area = 12 }",
+        ),
+        ("`rust-1.83` = 1", "{ `rust-1.83` = 1 }"),
+        ("", "{}"),
+        (
+            "let unused-but-fine = 1; _x = unused-but-fine",
+            "{ _x = 1 }",
+        ),
+    ]);
+}
+
+#[test]
+fn blocks() {
+    programs(&[
+        ("{ let t = 2; t * t }", "4"),
+        ("{}", "{}"),
+        ("let o = { a = { b = 1 } }\no.a.b", "1"),
+        ("let o = { a = 1; b = 2 }\no.b", "2"),
+        ("{ { { 1 } } }", "1"),
+        ("let x = 2\n{ let y = x * 2; y + 1 }", "5"),
+    ]);
+}
+
+#[test]
+fn spreads() {
+    programs(&[
+        (
+            "let base = { a = 1; b = 2 }\n{ ...base; b = 3 }",
+            "{ a = 1; b = 3 }",
+        ),
+        ("{ ...{ a = 1 }; ...{ a = 2 } }", "{ a = 2 }"),
+        ("{ ...{} }", "{}"),
+        // A spread replaces a field declared above it, and the name follows.
+        (
+            "{ hello = 10; ...{ hello = 5 }; bye = hello * 2 }",
+            "{ hello = 5; bye = 10 }",
+        ),
+        ("{ mut n = 1; ...{ n = 5 }; n += 1 }", "{ n = 6 }"),
+        // Defaults, then overrides, then something derived from both.
+        (
+            "let overrides = { version = 2 }\n{ version = 1; ...overrides; url = version * 100 }",
+            "{ version = 2; url = 200 }",
+        ),
+        ("{ x = 1.0; ...{ x = 2.0 } }.x", "2.0"),
+    ]);
+}
+
+#[test]
+fn line_breaks() {
+    programs(&[
+        ("x = 1 +\n  2", "{ x = 3 }"),
+        ("x = 2\n  * 3", "{ x = 6 }"),
+        ("x = (1\n+ 2)", "{ x = 3 }"),
+        ("x = 1 \\ # more\n  + 2", "{ x = 3 }"),
+        ("let o = { a = { b = 1 } }\no\n  .a\n  .b", "1"),
+        ("let x\n  = 1\nx", "1"),
+    ]);
+}
+
+#[test]
+fn values_nobody_needs_are_never_computed() {
+    programs(&[
+        ("{ a = 1; b = 1 // 0 }.a", "1"),
+        ("let o = { a = 1 // 0; b = 2 }\n{ ...o; a = 3 }.b", "2"),
+        ("let o = { a = 1 // 0; b = 2 }\no.b", "2"),
+        // `_` marks a binding as deliberately unused.
+        ("let _x = 1 // 0\n2", "2"),
+    ]);
+    // A field is computed when the object is shown.
+    assert!(failure("{ a = 1 // 0 }").starts_with("error: division by zero"));
+}
+
 #[test]
 fn nesting_up_to_the_limit_evaluates() {
     // The root and the innermost literal take a level each, and each `(-`
@@ -204,4 +326,52 @@ failures! {
     and_on_a_number: "1 and true",
     or_on_two_numbers: "1 or 2",
     not_on_a_number: "not 1",
+
+    // Names.
+    unknown_name: "nothing",
+    name_with_an_operator_in_it: "let i = 1\ni+1",
+    name_that_splits_two_ways: "let total = 1; let count = 2; let total-count = 3\ntotal-count-1",
+    misspelled_name: "let total = 1\ntotl + 1",
+    name_defined_later: "let a = b\nlet b = 1\na",
+    binding_refers_to_the_one_before: "let x = x + 1",
+
+    // Bindings.
+    changing_a_let: "let x = 1\nx := 2\nx",
+    changing_a_field: "x = 1\nx += 1",
+    changing_the_type: "let mut x = 1\nx := true\nx",
+    compound_assignment_changing_the_type: "let mut x = 1\nx += 1.5\nx",
+    wrong_annotation: "let x: Bool = 1\nx",
+    unknown_type: "let x: Integer = 1\nx",
+    field_declared_twice: "x = 1\nx = 2",
+
+    // Blocks and objects.
+    unused_value: "1 + 1\n2",
+    expression_after_fields: "x = 1\nx + 1",
+    line_starting_with_minus: "total = 10\n  - 2",
+    missing_field: "let o = { width = 1 }\no.widht",
+    field_of_a_number: "let n = 1\nn.x",
+    spread_of_a_number: "{ ...1 }",
+    spread_changing_a_type: "{ x = 1; ...{ x = true } }",
+    field_changing_a_spread_type: "{ ...{ x = 1 }; x = true }",
+    spread_adds_no_names: "{ ...{ a = 1 }; b = a }",
+    comparing_objects: "{} == {}",
+}
+
+macro_rules! warnings {
+    ($($name:ident: $text:expr,)*) => {
+        $(
+            #[test]
+            fn $name() {
+                insta::assert_snapshot!(warned($text));
+            }
+        )*
+    };
+}
+
+warnings! {
+    unused_local_is_never_computed: "let x = 1 // 0\n2",
+    mut_that_never_changes: "let mut x = 1\nx",
+    value_overwritten_before_use: "let mut x = 1\nx := 2\nx",
+    spread_field_differs_from_outer_name: "let version = 1\nlet base = { version = 2 }\n{ ...base; v = version }",
+    spread_field_differs_from_local: "{ let v = 1; ...{ v = 2 }; w = v }",
 }

@@ -1,0 +1,21 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"x = 1 \\\\\")"
+---
+Root@0..7
+  Binding@0..5
+    Name@0..1
+      Ident@0..1 "x"
+    Whitespace@1..2 " "
+    Eq@2..3 "="
+    Whitespace@3..4 " "
+    Literal@4..5
+      IntNumber@4..5 "1"
+  Whitespace@5..6 " "
+  Backslash@6..7 "\\"
+
+error: `\` continues a statement onto the next line, but there is none
+  ╭▸ input:1:7
+  │
+1 │ x = 1 \
+  ╰╴      ━

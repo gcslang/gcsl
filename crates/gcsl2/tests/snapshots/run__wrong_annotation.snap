@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let x: Bool = 1\\nx\")"
+---
+error: `x` is declared as `Bool`, but its value is an `Int`
+  ╭▸ input:1:15
+  │
+1 │ let x: Bool = 1
+  │      ┬─────   ━
+  │      │
+  ╰╴     declared as `Bool` here
