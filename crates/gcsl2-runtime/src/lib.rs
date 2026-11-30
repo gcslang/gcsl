@@ -12,7 +12,7 @@ mod eval;
 mod float;
 mod int;
 pub mod ir;
-mod thunk;
+mod lazy;
 mod value;
 
 pub use error::{ArithError, EvalError};

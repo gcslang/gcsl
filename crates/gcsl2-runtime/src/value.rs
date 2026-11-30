@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::float::Float;
 use crate::int::Int;
-use crate::thunk::Thunk;
+use crate::lazy::Lazy;
 
 /// A value a program computes.
 #[derive(Clone, Debug)]
@@ -64,7 +64,7 @@ pub struct Object(Arc<ObjectData>);
 #[derive(Debug)]
 struct ObjectData {
     shape: Arc<Shape>,
-    fields: Box<[Thunk]>,
+    fields: Box<[Lazy]>,
 }
 
 /// Takes nested objects apart without recursing, so that dropping one
@@ -73,19 +73,19 @@ struct ObjectData {
 /// own `drop` has nothing to do.
 impl Drop for ObjectData {
     fn drop(&mut self) {
-        let mut thunks = std::mem::take(&mut self.fields).into_vec();
-        while let Some(thunk) = thunks.pop() {
-            if let Some(Value::Object(object)) = thunk.into_unique_value()
+        let mut fields = std::mem::take(&mut self.fields).into_vec();
+        while let Some(field) = fields.pop() {
+            if let Some(Value::Object(object)) = field.into_unique_value()
                 && let Ok(mut data) = Arc::try_unwrap(object.0)
             {
-                thunks.extend(std::mem::take(&mut data.fields).into_vec());
+                fields.extend(std::mem::take(&mut data.fields).into_vec());
             }
         }
     }
 }
 
 impl Object {
-    pub(crate) fn new(shape: Arc<Shape>, fields: Box<[Thunk]>) -> Self {
+    pub(crate) fn new(shape: Arc<Shape>, fields: Box<[Lazy]>) -> Self {
         debug_assert_eq!(shape.fields().len(), fields.len(), "one value per field");
         Self(Arc::new(ObjectData { shape, fields }))
     }
@@ -95,7 +95,7 @@ impl Object {
         &self.0.shape
     }
 
-    pub(crate) fn fields(&self) -> &[Thunk] {
+    pub(crate) fn fields(&self) -> &[Lazy] {
         &self.0.fields
     }
 
@@ -162,8 +162,8 @@ impl fmt::Display for Value {
                     // Pushed in reverse, so that they are written in order.
                     pieces.push(Piece::Text(" }".to_owned()));
                     let fields = object.shape().fields().iter().zip(object.fields());
-                    for (index, (name, thunk)) in fields.enumerate().rev() {
-                        pieces.push(match thunk.value() {
+                    for (index, (name, field)) in fields.enumerate().rev() {
+                        pieces.push(match field.value() {
                             Some(value) => Piece::Value(value),
                             None => Piece::Text("…".to_owned()),
                         });

@@ -10,7 +10,7 @@
 //! Evaluation is demand-driven: a node's operands are evaluated because the
 //! node needs their values, and `and`, `or` and chains of comparisons only
 //! evaluate a later operand if the result still depends on it. Bindings
-//! and fields are lazier still: each is a [`Thunk`], computed the first time
+//! and fields are lazier still: each is a [`Lazy`], computed the first time
 //! something needs it and never again, so a value nobody needs is never
 //! computed at all.
 
@@ -21,7 +21,7 @@ use crate::error::{ArithError, EvalError};
 use crate::float::Float;
 use crate::int::Int;
 use crate::ir::{ArithOp, CmpKind, CmpOp, FieldSource, NodeId, NodeKind, NumKind, Program};
-use crate::thunk::{Frame, State, Thunk};
+use crate::lazy::{Frame, Lazy, State};
 use crate::value::{Object, Value};
 
 /// Evaluates `program`, and computes its value in full: every field of an
@@ -40,13 +40,13 @@ enum Task {
     Complete,
     /// Compute every field of a value, if it is an object.
     CompleteValue(Value),
-    /// Compute a thunk's value in full.
-    CompleteThunk(Thunk),
+    /// Compute a lazy value in full.
+    CompleteLazy(Lazy),
     /// Compute in full the value on the top of the value stack, taking it
     /// off.
     CompletePopped,
-    /// Record the value on the top of the value stack as a thunk's.
-    Fill(Thunk),
+    /// Record the value on the top of the value stack as a lazy value's.
+    Fill(Lazy),
     /// Return to the frame before the current one.
     LeaveFrame,
     /// Take the object on the top of the value stack and push the value of
@@ -71,7 +71,7 @@ struct Machine<'p> {
     tasks: Vec<Task>,
     values: Vec<Value>,
     /// The frames of the code being run, the current one last. They live as
-    /// long as the evaluation, which keeps their pending thunks usable.
+    /// long as the evaluation, which keeps their pending values usable.
     frames: Vec<Arc<Frame>>,
 }
 
@@ -101,9 +101,9 @@ impl<'p> Machine<'p> {
                     };
                     self.force(&object.fields()[index as usize]);
                 }
-                Task::Fill(thunk) => {
+                Task::Fill(lazy) => {
                     let value = self.values.last().expect("a value was computed");
-                    thunk.fill(value.clone());
+                    lazy.fill(value.clone());
                 }
                 Task::LeaveFrame => {
                     self.frames.pop();
@@ -120,13 +120,13 @@ impl<'p> Machine<'p> {
                                 .iter()
                                 .rev()
                                 .cloned()
-                                .map(Task::CompleteThunk),
+                                .map(Task::CompleteLazy),
                         );
                     }
                 }
-                Task::CompleteThunk(thunk) => {
+                Task::CompleteLazy(lazy) => {
                     self.tasks.push(Task::CompletePopped);
-                    self.force(&thunk);
+                    self.force(&lazy);
                 }
                 Task::CompletePopped => {
                     let value = self.pop();
@@ -142,9 +142,9 @@ impl<'p> Machine<'p> {
         self.frames.last().expect("code runs in a frame")
     }
 
-    /// Pushes a thunk's value, after computing it if it has not been.
-    fn force(&mut self, thunk: &Thunk) {
-        let mut state = thunk.lock();
+    /// Pushes a lazy value, after computing it if it has not been.
+    fn force(&mut self, lazy: &Lazy) {
+        let mut state = lazy.lock();
         match &*state {
             State::Done(value) => {
                 let value = value.clone();
@@ -154,11 +154,11 @@ impl<'p> Machine<'p> {
             State::Pending { frame, slot } => {
                 let frame = frame
                     .upgrade()
-                    .expect("a pending thunk's frame lives as long as its evaluation");
+                    .expect("a pending value's frame lives as long as its evaluation");
                 let initializer = self.program.initializer(*slot);
                 *state = State::Running;
                 drop(state);
-                self.tasks.push(Task::Fill(thunk.clone()));
+                self.tasks.push(Task::Fill(lazy.clone()));
                 self.tasks.push(Task::LeaveFrame);
                 self.tasks.push(Task::Eval(initializer));
                 self.frames.push(frame);
@@ -175,8 +175,8 @@ impl<'p> Machine<'p> {
         match kind {
             NodeKind::Const(value) => self.values.push(value.clone()),
             NodeKind::Load(slot) => {
-                let thunk = self.frame().slot(*slot).clone();
-                self.force(&thunk);
+                let lazy = self.frame().slot(*slot).clone();
+                self.force(&lazy);
             }
             NodeKind::Field(object, index) => {
                 self.tasks.push(Task::GetField(*index));
