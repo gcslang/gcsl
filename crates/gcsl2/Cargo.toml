@@ -1,0 +1,20 @@
+[package]
+name = "gcsl2"
+description = "GCSL 2, for programs that embed it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+gcsl2-check = { path = "../gcsl2-check" }
+gcsl2-diagnostics = { path = "../gcsl2-diagnostics" }
+gcsl2-runtime = { path = "../gcsl2-runtime" }
+gcsl2-syntax = { path = "../gcsl2-syntax" }
+
+[dev-dependencies]
+insta = "1.49"
+
+[lints]
+workspace = true

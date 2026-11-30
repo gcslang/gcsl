@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/eval.rs
+expression: "failure(\"1e308 * 10\")"
+---
+error: this float would be too large
+  ╭▸ input:1:1
+  │
+1 │ 1e308 * 10
+  │ ━━━━━━━━━━ the result would be infinite
+  │
+  ╰ note: a float is always finite: arithmetic that would give infinity is an error

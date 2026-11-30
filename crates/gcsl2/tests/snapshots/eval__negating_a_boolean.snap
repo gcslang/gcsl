@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/eval.rs
+expression: "failure(\"-true\")"
+---
+error: `-` works on numbers, not `Bool`
+  ╭▸ input:1:2
+  │
+1 │ -true
+  ╰╴ ━━━━ this is a `Bool`

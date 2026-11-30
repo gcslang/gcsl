@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/eval.rs
+expression: "failure(\"(-8.0) ** 0.5\")"
+---
+error: a negative number raised to a fractional power has no real value
+  ╭▸ input:1:1
+  │
+1 │ (-8.0) ** 0.5
+  ╰╴━━━━━━━━━━━━━ this raises a negative number to a fractional power

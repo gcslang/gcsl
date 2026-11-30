@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/eval.rs
+expression: "failure(\"2 ** 1024 + 0.5\")"
+---
+error: this integer is too large to convert to a float
+  ╭▸ input:1:1
+  │
+1 │ 2 ** 1024 + 0.5
+  ╰╴━━━━━━━━━ this is used in arithmetic with a float

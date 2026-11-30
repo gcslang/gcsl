@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/eval.rs
+expression: "failure(\"1e400\")"
+---
+error: this float is too large
+  ╭▸ input:1:1
+  │
+1 │ 1e400
+  ╰╴━━━━━ the largest float is about `1.8e308`

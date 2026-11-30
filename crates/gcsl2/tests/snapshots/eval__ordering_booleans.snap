@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/eval.rs
+expression: "failure(\"true < false\")"
+---
+error: `<` works on numbers, not `Bool`
+  ╭▸ input:1:1
+  │
+1 │ true < false
+  │ ┯━━━   ───── this is a `Bool`
+  │ │
+  ╰╴this is a `Bool`

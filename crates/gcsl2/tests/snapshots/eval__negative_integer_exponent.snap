@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/eval.rs
+expression: "failure(\"2 ** -1\")"
+---
+error: an integer cannot be raised to a negative power
+  ╭▸ input:1:6
+  │
+1 │ 2 ** -1
+  │      ━━ this is negative
+  │
+  ╰ help: the result is a fraction: raise a float instead, as in `2.0 ** -1`

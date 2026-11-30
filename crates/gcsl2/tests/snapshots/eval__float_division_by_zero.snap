@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/eval.rs
+expression: "failure(\"1.0 % 0.0\")"
+---
+error: division by zero
+  ╭▸ input:1:7
+  │
+1 │ 1.0 % 0.0
+  ╰╴      ━━━ this is zero

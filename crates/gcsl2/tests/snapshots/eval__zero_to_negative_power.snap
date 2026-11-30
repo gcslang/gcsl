@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/eval.rs
+expression: "failure(\"0.0 ** -1\")"
+---
+error: zero cannot be raised to a negative power
+  ╭▸ input:1:1
+  │
+1 │ 0.0 ** -1
+  ╰╴━━━━━━━━━ this raises zero to a negative power
