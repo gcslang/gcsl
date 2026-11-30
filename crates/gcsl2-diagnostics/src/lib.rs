@@ -123,14 +123,37 @@ pub struct Edit {
     pub replacement: String,
 }
 
-/// A fix that can be applied mechanically: an editor can offer it as a quick
-/// fix, and a tool can apply it without asking.
+impl Edit {
+    /// Replaces `span` with `replacement`.
+    pub fn new(span: Span, replacement: impl Into<String>) -> Self {
+        Self {
+            span,
+            replacement: replacement.into(),
+        }
+    }
+}
+
+/// How sure a [`Suggestion`] is to be what the author meant.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Applicability {
+    /// The fix is certainly right: a tool can apply it without asking.
+    Certain,
+    /// The fix is a likely guess, such as one of several names that could
+    /// have been meant: an editor can offer it, but only the author can
+    /// choose it.
+    Possible,
+}
+
+/// A fix made of edits to the source: an editor can offer it as a quick
+/// fix, and a tool can apply it if it is [`Applicability::Certain`].
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Suggestion {
     /// What the fix does.
     pub message: String,
     /// The edits that make it, which do not overlap.
     pub edits: Vec<Edit>,
+    /// How sure the fix is.
+    pub applicability: Applicability,
 }
 
 /// A problem with a program.
@@ -214,20 +237,48 @@ impl Diagnostic {
         self
     }
 
-    /// Adds a fix made of one edit.
+    /// Adds a certain fix made of one edit.
     #[must_use]
     pub fn with_suggestion(
-        mut self,
+        self,
         message: impl Into<String>,
         span: Span,
         replacement: impl Into<String>,
     ) -> Self {
+        self.with_edits(
+            message,
+            vec![Edit::new(span, replacement)],
+            Applicability::Certain,
+        )
+    }
+
+    /// Adds a possible fix made of one edit.
+    #[must_use]
+    pub fn with_possible_suggestion(
+        self,
+        message: impl Into<String>,
+        span: Span,
+        replacement: impl Into<String>,
+    ) -> Self {
+        self.with_edits(
+            message,
+            vec![Edit::new(span, replacement)],
+            Applicability::Possible,
+        )
+    }
+
+    /// Adds a fix made of several edits, which must not overlap.
+    #[must_use]
+    pub fn with_edits(
+        mut self,
+        message: impl Into<String>,
+        edits: Vec<Edit>,
+        applicability: Applicability,
+    ) -> Self {
         self.suggestions.push(Suggestion {
             message: message.into(),
-            edits: vec![Edit {
-                span,
-                replacement: replacement.into(),
-            }],
+            edits,
+            applicability,
         });
         self
     }
