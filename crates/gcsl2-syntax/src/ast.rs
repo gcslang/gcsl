@@ -164,11 +164,10 @@ impl ExprStmt {
         self.0.children().find_map(Expr::cast)
     }
 
-    /// Whether the statement holds a syntax error of its own, already
-    /// reported.
+    /// Whether the statement holds a syntax error, already reported.
     pub fn has_error(&self) -> bool {
         self.0
-            .children()
+            .descendants()
             .any(|node| node.kind() == SyntaxKind::Error)
     }
 }
@@ -273,6 +272,8 @@ pub enum Expr {
     Index(IndexExpr),
     /// `a..b`.
     Range(RangeExpr),
+    /// `match x { … }`.
+    Match(MatchExpr),
 }
 
 impl Expr {
@@ -293,6 +294,7 @@ impl Expr {
             SyntaxKind::ListExpr => Expr::List(ListExpr(node)),
             SyntaxKind::IndexExpr => Expr::Index(IndexExpr(node)),
             SyntaxKind::RangeExpr => Expr::Range(RangeExpr(node)),
+            SyntaxKind::MatchExpr => Expr::Match(MatchExpr(node)),
             _ => return None,
         })
     }
@@ -314,6 +316,7 @@ impl Expr {
             Expr::List(expr) => &expr.0,
             Expr::Index(expr) => &expr.0,
             Expr::Range(expr) => &expr.0,
+            Expr::Match(expr) => &expr.0,
         }
     }
 }
@@ -778,6 +781,74 @@ impl IfExpr {
     }
 }
 
+/// `match x { T => … }`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct MatchExpr(SyntaxNode);
+
+impl MatchExpr {
+    /// The value matched.
+    pub fn scrutinee(&self) -> Option<Expr> {
+        let open = token(&self.0, SyntaxKind::LBrace).map_or(self.0.text_range().end(), |token| {
+            token.text_range().start()
+        });
+        self.0
+            .children()
+            .filter(|node| node.text_range().end() <= open)
+            .find_map(Expr::cast)
+    }
+
+    /// The arms, in order.
+    pub fn arms(&self) -> impl Iterator<Item = MatchArm> {
+        self.0
+            .children()
+            .filter(|node| node.kind() == SyntaxKind::MatchArm)
+            .map(MatchArm)
+    }
+}
+
+/// `T => value` in a `match`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct MatchArm(SyntaxNode);
+
+impl MatchArm {
+    /// The `else` that makes this arm match whatever is left, if it does.
+    pub fn else_token(&self) -> Option<SyntaxToken> {
+        token(&self.0, SyntaxKind::ElseKw)
+    }
+
+    fn arrow(&self) -> Option<SyntaxToken> {
+        token(&self.0, SyntaxKind::FatArrow)
+    }
+
+    /// The type the arm matches, unless it is `else`.
+    pub fn pattern(&self) -> Option<TypeExpr> {
+        let end = self.arrow().map_or(self.0.text_range().end(), |arrow| {
+            arrow.text_range().start()
+        });
+        self.0
+            .children()
+            .filter(|node| node.text_range().end() <= end)
+            .find_map(TypeExpr::cast)
+    }
+
+    /// An assignment written as the arm's value, which is an error.
+    pub fn assignment(&self) -> Option<Assignment> {
+        self.0.children().find_map(|node| match Stmt::cast(node)? {
+            Stmt::Assignment(assignment) => Some(assignment),
+            _ => None,
+        })
+    }
+
+    /// The value the arm gives.
+    pub fn body(&self) -> Option<Expr> {
+        let arrow = self.arrow()?.text_range().end();
+        self.0
+            .children()
+            .filter(|node| node.text_range().start() >= arrow)
+            .find_map(Expr::cast)
+    }
+}
+
 /// `x is T`.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct IsExpr(SyntaxNode);
@@ -921,5 +992,7 @@ syntax_accessors!(
     UnionType,
     ListExpr,
     IndexExpr,
-    RangeExpr
+    RangeExpr,
+    MatchExpr,
+    MatchArm
 );

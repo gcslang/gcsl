@@ -23,6 +23,7 @@
 //! [`ir::Program`]: gcsl2_runtime::ir::Program
 
 mod block;
+mod control;
 mod expr;
 mod flow;
 mod list;

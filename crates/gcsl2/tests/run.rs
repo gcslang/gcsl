@@ -534,6 +534,69 @@ fn list_items_are_lazy() {
 }
 
 #[test]
+fn match_expressions() {
+    programs(&[
+        (
+            "let x = if true { 1 } else { \"a\" }\nmatch x {\n  Int => x + 1\n  String => 0\n}",
+            "2",
+        ),
+        (
+            "let x = if false { 1 } else { \"a\" }\nmatch x { Int => \"int\"; String => x + \"!\" }",
+            r#""a!""#,
+        ),
+        (
+            "let mode = if false { \"debug\" } else { \"release\" }\nmatch mode { \"debug\" => 1; \"release\" => 2 }",
+            "2",
+        ),
+        (
+            "let x = if true { 3 } else { none }\nmatch x { None => 0; Int => x * 2 }",
+            "6",
+        ),
+        // The first arm that takes the value wins.
+        (
+            "n = 2\nkind = match n { 1 | 2 => \"small\"; else => \"big\" }",
+            "{ n = 2; kind = \"small\" }",
+        ),
+        (
+            "n = 7\nkind = match n { 1 | 2 => \"small\"; Int => \"big\" }",
+            "{ n = 7; kind = \"big\" }",
+        ),
+        (
+            "b = true\nx = match b { true => 1; false => 0 }",
+            "{ b = true; x = 1 }",
+        ),
+        // Only the arm chosen is computed.
+        (
+            "n = 1\nx = match n { 1 => 10; else => 1 // 0 }",
+            "{ n = 1; x = 10 }",
+        ),
+        // A literal pattern takes only its own kind of value.
+        (
+            "f = 1.0\nx = match f { Float => \"float\" }",
+            "{ f = 1.0; x = \"float\" }",
+        ),
+    ]);
+}
+
+#[test]
+fn match_arms_change_bindings() {
+    programs(&[
+        (
+            "let mut total = 0\nlet x = if true { 1 } else { \"a\" }\nmatch x { Int => { total += x }; String => { total := 100 } }\ntotal",
+            "1",
+        ),
+        (
+            "let mut total = 0\nlet x = if false { 1 } else { \"a\" }\nmatch x { Int => { total += x }; else => {} }\ntotal",
+            "0",
+        ),
+        (
+            "mut n = 0\nlet x = if true { 3 } else { none }\nmatch x {\n  None => {}\n  Int => { n := x * 10 }\n}",
+            "{ n = 30 }",
+        ),
+    ]);
+}
+
+#[test]
 fn values_nobody_needs_are_never_computed() {
     programs(&[
         ("{ a = 1; b = 1 // 0 }.a", "1"),
@@ -673,6 +736,13 @@ failures! {
     range_of_floats: "0.5..2",
     comparing_lists_of_objects: "[{ a = 1 }] == [{ a = 1 }]",
     range_of_a_range: "1..2..3",
+
+    // `match`.
+    match_missing_a_case: "let mode = if true { \"debug\" } else { \"release\" }\nmatch mode { \"debug\" => 1 }",
+    match_missing_a_type: "let x = if true { 1 } else { none }\nmatch x { Int => 1 }",
+    match_of_a_list_without_else: "match [1] { Int => 1 }",
+    match_arm_that_assigns: "let mut n = 0\nmatch n { Int => n += 1 }\nn",
+    match_uses_the_narrowed_type_outside_its_arm: "let x = if true { 1 } else { none }\nlet _y = match x { Int => x; None => 0 }\nx + 1",
 }
 
 macro_rules! warnings {
@@ -694,4 +764,8 @@ warnings! {
     spread_field_differs_from_local: "{ let v = 1; ...{ v = 2 }; w = v }",
     value_overwritten_in_a_branch: "let mut x = 1\nif true { x := 2; x := 3 }\nx",
     value_changed_in_a_branch_is_unused: "let mut x = 1\nif true { x := 2 }\n3",
+    match_arm_after_every_case: "b = true\nx = match b { true => 1; false => 0; else => 2 }",
+    match_arm_of_a_type_the_value_never_has: "n = 1\nx = match n { String => 1; else => 2 }",
+    match_arm_after_else: "n = 1\nx = match n { else => 1; Int => 2 }",
+    match_arm_covered_by_the_arms_above: "n = 1\nx = match n { Int => 1; 2 => 2; else => 3 }",
 }

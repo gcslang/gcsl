@@ -1,0 +1,15 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let mut n = 0\\nmatch n { Int => n += 1 }\\nn\")"
+---
+error: an arm's value cannot be an assignment
+  ╭▸ input:2:20
+  │
+2 │ match n { Int => n += 1 }
+  │                    ━━
+  │
+  ╰ note: an arm's value is an expression; an assignment is a statement
+help: to change a binding, put the assignment in braces
+  ╭╴
+2 │ match n { Int => { n += 1 } }
+  ╰╴                 +        +

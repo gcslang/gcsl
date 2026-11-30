@@ -335,6 +335,17 @@ pub enum NodeKind {
     },
     /// Whether a value passes any of the tests.
     Is(Vec<TypeTest>, NodeId),
+    /// The value of the first arm whose tests the scrutinee passes. An arm
+    /// with no tests, `None`, takes any value. Only that arm is computed.
+    /// The checker guarantees that some arm takes every value.
+    Match {
+        /// The value matched.
+        scrutinee: NodeId,
+        /// Each arm's tests: it is chosen if any passes.
+        tests: Vec<Option<Vec<TypeTest>>>,
+        /// What each arm computes.
+        arms: Vec<NodeId>,
+    },
     /// A value that is never computed, such as that of a branch that
     /// always leaves its loop. The checker guarantees that nothing needs
     /// it.
@@ -352,6 +363,9 @@ impl NodeKind {
                 condition,
                 branches,
             } => (Some(*condition), None, branches),
+            NodeKind::Match {
+                scrutinee, arms, ..
+            } => (Some(*scrutinee), None, arms),
             NodeKind::Neg(_, operand)
             | NodeKind::IntToFloat(operand)
             | NodeKind::Not(operand)
@@ -485,6 +499,9 @@ impl ProgramBuilder {
                         ),
                     }
                 }
+            }
+            NodeKind::Match { tests, arms, .. } => {
+                assert_eq!(tests.len(), arms.len(), "a match has tests for each arm")
             }
             NodeKind::Interpolate { texts, values } => assert_eq!(
                 texts.len(),

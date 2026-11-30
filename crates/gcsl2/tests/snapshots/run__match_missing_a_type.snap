@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let x = if true { 1 } else { none }\\nmatch x { Int => 1 }\")"
+---
+error: this `match` does not handle every value
+  ╭▸ input:2:7
+  │
+2 │ match x { Int => 1 }
+  │       ━ this can also be `None`
+  │
+  ╰ help: add an arm for what is missing, or an `else` arm

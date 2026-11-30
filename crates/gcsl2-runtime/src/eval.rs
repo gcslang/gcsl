@@ -357,6 +357,9 @@ impl<'p> Machine<'p> {
             | NodeKind::Or(first, _)
             | NodeKind::If {
                 condition: first, ..
+            }
+            | NodeKind::Match {
+                scrutinee: first, ..
             } => {
                 self.tasks.push(Task::Choose(id));
                 self.tasks.push(Task::Eval(*first));
@@ -396,6 +399,19 @@ impl<'p> Machine<'p> {
     }
 
     fn choose(&mut self, id: NodeId) {
+        if let NodeKind::Match { tests, arms, .. } = &self.program.node(id).kind {
+            let value = self.pop();
+            let arm = tests
+                .iter()
+                .position(|tests| {
+                    tests
+                        .as_ref()
+                        .is_none_or(|tests| tests.iter().any(|test| passes(test, &value)))
+                })
+                .expect("the checker guarantees that some arm takes every value");
+            self.tasks.push(Task::Eval(arms[arm]));
+            return;
+        }
         let first = boolean(self.pop());
         let (stop_on, second) = match self.program.node(id).kind {
             NodeKind::And(_, second) => (false, second),
@@ -405,7 +421,7 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::Eval(branch));
                 return;
             }
-            _ => unreachable!("only `And`, `Or` and `If` choose"),
+            _ => unreachable!("only `And`, `Or`, `If` and `Match` choose"),
         };
         if first == stop_on {
             self.values.push(Value::Bool(first));
@@ -450,6 +466,7 @@ impl<'p> Machine<'p> {
             | NodeKind::And(..)
             | NodeKind::Or(..)
             | NodeKind::If { .. }
+            | NodeKind::Match { .. }
             | NodeKind::Unreachable
             | NodeKind::Chain(..)
             | NodeKind::Load(_)
@@ -754,7 +771,11 @@ fn passes(test: &TypeTest, value: &Value) -> bool {
         | (TypeTest::List, Value::List(_))
         | (TypeTest::Range, Value::Range(_))
         | (TypeTest::Object, Value::Object(_)) => true,
-        (TypeTest::Literal(literal), value) => equal(literal, value),
+        // Only a value of the literal's own kind: `1` is not `1.0`.
+        (TypeTest::Literal(literal), value) => {
+            std::mem::discriminant(literal) == std::mem::discriminant(value)
+                && equal(literal, value)
+        }
         _ => false,
     }
 }

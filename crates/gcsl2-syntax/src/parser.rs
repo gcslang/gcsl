@@ -212,6 +212,7 @@ fn starts_expression(kind: SyntaxKind) -> bool {
             | K::StringOpen
             | K::NoneKw
             | K::IfKw
+            | K::MatchKw
             | K::LBracket
     )
 }
@@ -542,9 +543,12 @@ impl Parser<'_> {
             diagnostic = diagnostic.with_help("to compare, use `==`");
         }
         self.report(diagnostic);
+        self.skip_rest_of_statement();
+    }
 
-        // Skip the rest of the statement: to a separator or the end of the
-        // block, passing over anything in brackets.
+    /// Wraps the rest of the statement in an error node: up to a separator
+    /// or the end of the block, passing over anything in brackets.
+    fn skip_rest_of_statement(&mut self) {
         self.start(SyntaxKind::Error);
         let mut nesting = 0u32;
         loop {
@@ -880,7 +884,7 @@ impl Parser<'_> {
                 let operator = self.current_range();
                 self.check_spacing(operator);
                 self.bump();
-                let right = self.type_expr(operator);
+                let right = self.type_expr(Some(operator));
                 self.finish();
                 depth.max(right) + 1
             } else {
@@ -1091,6 +1095,7 @@ impl Parser<'_> {
             K::LBrace if self.no_block => None,
             K::LBrace => self.block(),
             K::IfKw => Some(self.if_expr()),
+            K::MatchKw => Some(self.match_expr()),
             K::LBracket => Some(self.list()),
             K::Minus => Some(self.prefix(NEGATION_POWER)),
             K::NotKw => Some(self.prefix(NOT_POWER)),
@@ -1481,6 +1486,122 @@ impl Parser<'_> {
         depth + 1
     }
 
+    /// `match x { T => … }`. Returns its depth.
+    fn match_expr(&mut self) -> u32 {
+        use SyntaxKind as K;
+        self.start(K::MatchExpr);
+        let keyword = self.current_range();
+        self.bump();
+        let mut depth = self.condition(keyword);
+        if !self.too_deep {
+            if self.current() == K::LBrace {
+                let open = self.current_range();
+                self.bump();
+                let arms = self.bracketed(K::RBrace, true, |parser| {
+                    parser.nested(|parser| Some(parser.match_arms()))
+                });
+                depth = depth.max(arms.unwrap_or(0) + 1);
+                if !self.too_deep {
+                    self.close(open, K::RBrace);
+                }
+            } else {
+                let span = self.current_span();
+                let found = self.current().describe();
+                self.report(
+                    Diagnostic::error(format!("expected `{{`, found {found}"), span)
+                        .with_label(self.span(keyword), "`match` needs arms in braces after it"),
+                );
+            }
+        }
+        self.finish();
+        depth + 1
+    }
+
+    /// The arms of a `match`, up to its `}`. Returns the depth of the
+    /// deepest.
+    fn match_arms(&mut self) -> u32 {
+        use SyntaxKind as K;
+        let mut deepest = 0;
+        while !self.too_deep {
+            match self.current() {
+                K::Eof => break,
+                kind if Some(kind) == self.closer => break,
+                K::Semicolon => {
+                    self.bump();
+                    continue;
+                }
+                K::Comma => {
+                    let span = self.current_span();
+                    self.report(
+                        Diagnostic::error("arms are separated by `;`, not `,`", span)
+                            .with_suggestion("use `;`", span, ";"),
+                    );
+                    self.bump_error();
+                    continue;
+                }
+                _ => {}
+            }
+            let before = self.index;
+            self.start(K::MatchArm);
+            if self.current() == K::ElseKw {
+                self.bump();
+            } else {
+                self.type_expr(None);
+            }
+            if self.current() == K::FatArrow {
+                let arrow = self.current_range();
+                self.check_spacing(arrow);
+                self.bump();
+                self.skip_trivia();
+                let value = self.builder.checkpoint();
+                let value_start = TextSize::new(self.offset);
+                deepest = deepest.max(self.value(arrow));
+                if is_assignment_operator(self.current()) {
+                    self.assignment_in_arm(value, value_start);
+                }
+            } else if self.index != before {
+                let span = self.current_span();
+                let found = self.current().describe();
+                self.report(Diagnostic::error(
+                    format!("expected `=>`, found {found}"),
+                    span,
+                ));
+                self.skip_rest_of_statement();
+            }
+            self.finish();
+            if self.index == before {
+                // Nothing could start an arm here: skip the token.
+                self.bump_error();
+            }
+            self.end_of_statement();
+        }
+        deepest
+    }
+
+    /// Reports an assignment used as an arm's value, whose target has been
+    /// parsed since `checkpoint`, at `start`, and whose operator is next.
+    /// The assignment is kept in the tree, so that the checker sees it.
+    fn assignment_in_arm(&mut self, checkpoint: rowan::Checkpoint, start: TextSize) {
+        let operator = self.current_span();
+        self.start_at(checkpoint, SyntaxKind::Assignment);
+        self.bump();
+        self.value(operator.range);
+        self.finish();
+        let end = TextSize::new(self.offset);
+        self.report(
+            Diagnostic::error("an arm's value cannot be an assignment", operator)
+                .with_note("an arm's value is an expression; an assignment is a statement")
+                .with_edits(
+                    "to change a binding, put the assignment in braces",
+                    vec![
+                        Edit::new(self.span(TextRange::empty(start)), "{ "),
+                        Edit::new(self.span(TextRange::empty(end)), " }"),
+                    ],
+                    Applicability::Certain,
+                ),
+        );
+    }
+
     /// The condition after `keyword`, in which a `{` starts the body.
     /// Returns its depth.
     fn condition(&mut self, keyword: TextRange) -> u32 {
@@ -1516,7 +1637,9 @@ impl Parser<'_> {
     }
 
     /// A type: a name, a literal, or a union of them. Returns its depth.
-    fn type_expr(&mut self, after: TextRange) -> u32 {
+    /// Reports a missing type as wanted after the token at `after`, if
+    /// given.
+    fn type_expr(&mut self, after: Option<TextRange>) -> u32 {
         self.skip_trivia();
         let checkpoint = self.builder.checkpoint();
         if !self.type_atom(after) {
@@ -1530,14 +1653,14 @@ impl Parser<'_> {
             let pipe = self.current_range();
             self.check_spacing(pipe);
             self.bump();
-            self.type_atom(pipe);
+            self.type_atom(Some(pipe));
         }
         self.finish();
         2
     }
 
     /// One member of a type. Returns whether there was one.
-    fn type_atom(&mut self, after: TextRange) -> bool {
+    fn type_atom(&mut self, after: Option<TextRange>) -> bool {
         use SyntaxKind as K;
         match self.current() {
             kind if kind.is_name() => {
@@ -1589,13 +1712,16 @@ impl Parser<'_> {
             _ => {
                 let span = self.current_span();
                 let found = self.current().describe();
-                let symbol = &self.text[after];
-                self.report(
-                    Diagnostic::error(format!("expected a type, found {found}"), span).with_label(
+                let mut diagnostic =
+                    Diagnostic::error(format!("expected a type, found {found}"), span);
+                if let Some(after) = after {
+                    let symbol = &self.text[after];
+                    diagnostic = diagnostic.with_label(
                         self.span(after),
                         format!("`{symbol}` needs a type after it"),
-                    ),
-                );
+                    );
+                }
+                self.report(diagnostic);
                 return false;
             }
         }

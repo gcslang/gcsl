@@ -53,6 +53,7 @@ impl Checker {
             Expr::List(list) => self.list(list),
             Expr::Index(index) => self.index(index),
             Expr::Range(range) => self.range(range),
+            Expr::Match(expr) => self.match_expr(expr),
         }
     }
 
@@ -437,7 +438,8 @@ impl Checker {
             .with_label(right.span, format!("this is {}", right.ty.with_article()));
             let number_and_string = |a: &Ty, b: &Ty| a.num_kind().is_some() && b.is_string();
             if symbol == "+"
-                && (number_and_string(&left.ty, &right.ty) || number_and_string(&right.ty, &left.ty))
+                && (number_and_string(&left.ty, &right.ty)
+                    || number_and_string(&right.ty, &left.ty))
             {
                 diagnostic = diagnostic.with_help(
                     "to put a value in a string, interpolate it, as in `\"total: {n}\"`",

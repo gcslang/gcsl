@@ -160,13 +160,14 @@ impl Checker {
 
     /// After branches that ended with `ends`, of which those marked in
     /// `diverges` never finish, gives each binding they changed a version
-    /// that `choose` makes from each finishing branch's version, in order.
+    /// that `choose` makes from each branch's version, in order: a node
+    /// that reads it, or `None` for a branch that never finishes.
     pub(crate) fn merge(
         &mut self,
         ends: &[&[(BindingId, Version)]],
         diverges: &[bool],
         span: Span,
-        mut choose: impl FnMut(&mut Self, Vec<NodeId>) -> Option<NodeKind>,
+        mut choose: impl FnMut(&mut Self, Vec<Option<NodeId>>) -> Option<NodeKind>,
     ) {
         let mut changed: Vec<BindingId> = ends
             .iter()
@@ -194,11 +195,19 @@ impl Checker {
                 self.set_version(id, only);
                 continue;
             }
-            let slots: Option<Vec<SlotAt>> = finishing.iter().map(|version| version.slot).collect();
+            // `Some(None)` for a branch that never finishes, `None` for a
+            // value that is wrong.
+            let slots: Option<Vec<Option<SlotAt>>> = versions
+                .iter()
+                .map(|version| match version {
+                    Some(version) => version.slot.map(Some),
+                    None => Some(None),
+                })
+                .collect();
             let slot = slots.and_then(|slots| {
                 let loads = slots
                     .into_iter()
-                    .map(|slot| self.load(slot, span))
+                    .map(|slot| slot.map(|slot| self.load(slot, span)))
                     .collect();
                 let kind = choose(self, loads)?;
                 let node = self.add(kind, span);
@@ -243,8 +252,9 @@ impl Checker {
             span,
             |this, mut loads| {
                 let condition = this.load(cond_slot?, span);
-                let otherwise = loads.pop()?;
-                let then = loads.pop()?;
+                // Both finish: a branch that does not leaves one version.
+                let otherwise = loads.pop()??;
+                let then = loads.pop()??;
                 Some(NodeKind::If {
                     condition,
                     branches: [then, otherwise],
@@ -420,7 +430,7 @@ impl Checker {
     }
 
     /// The binding `name` refers to, without counting this as a use.
-    fn binding_of(&self, name: &NameRef) -> Option<BindingId> {
+    pub(crate) fn binding_of(&self, name: &NameRef) -> Option<BindingId> {
         let (id, _) = self.scopes.lookup(&name.text()?)?;
         Some(id)
     }

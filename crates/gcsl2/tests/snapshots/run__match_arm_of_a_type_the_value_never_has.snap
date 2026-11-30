@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "warned(\"n = 1\\nx = match n { String => 1; else => 2 }\")"
+---
+warning: this arm never runs
+  ╭▸ input:2:15
+  │
+2 │ x = match n { String => 1; else => 2 }
+  ╰╴              ━━━━━━ the value is never `String`
+
+value: { n = 1; x = 2 }

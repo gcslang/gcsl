@@ -483,7 +483,7 @@ impl Checker {
     }
 
     /// `x := 1` and compound assignments such as `x += 1`.
-    fn assignment(&mut self, assignment: &Assignment) {
+    pub(crate) fn assignment(&mut self, assignment: &Assignment) {
         let value = assignment
             .value()
             .map_or(Typed::ERROR, |value| self.expr(&value));

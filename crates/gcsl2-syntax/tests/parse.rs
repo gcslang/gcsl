@@ -160,6 +160,14 @@ cases! {
     range_of_a_range: "1..2..3",
     in_and_not_in: "a in xs and b not in ys",
     in_after_a_comparison: "a == b in xs",
+
+    // `match`.
+    match_arms: "match x {\n  Int | None => 1\n  \"a\" => { 2 }; else => 3\n}",
+    match_arms_separated_by_commas: "match x { Int => 1, else => 2 }",
+    match_arm_without_an_arrow: "match x { Int 1 }",
+    match_arm_without_a_type: "match x { => 1 }",
+    match_arm_that_assigns: "match x { Int => n += 1 }",
+    match_without_braces: "match x",
 }
 
 #[test]

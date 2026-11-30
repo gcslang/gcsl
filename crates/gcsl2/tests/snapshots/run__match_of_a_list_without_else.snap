@@ -1,0 +1,17 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"match [1] { Int => 1 }\")"
+---
+error: this `match` does not handle every value
+  ╭▸ input:1:7
+  │
+1 │ match [1] { Int => 1 }
+  │       ━━━ this can also be `List<Int>`
+  │
+  ╰ help: add an arm for what is missing, or an `else` arm
+
+warning: this arm never runs
+  ╭▸ input:1:13
+  │
+1 │ match [1] { Int => 1 }
+  ╰╴            ━━━ the value is never `Int`

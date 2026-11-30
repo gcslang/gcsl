@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "warned(\"b = true\\nx = match b { true => 1; false => 0; else => 2 }\")"
+---
+warning: this arm never runs
+  ╭▸ input:2:38
+  │
+2 │ x = match b { true => 1; false => 0; else => 2 }
+  ╰╴                                     ━━━━━━━━━ the arms above take every value
+
+value: { b = true; x = 1 }
