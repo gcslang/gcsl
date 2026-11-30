@@ -1,0 +1,19 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"# leading\\n1 + # between\\n2 # trailing\")"
+---
+Root@0..36
+  Comment@0..9 "# leading"
+  Whitespace@9..10 "\n"
+  BinaryExpr@10..25
+    Literal@10..11
+      IntNumber@10..11 "1"
+    Whitespace@11..12 " "
+    Plus@12..13 "+"
+    Whitespace@13..14 " "
+    Comment@14..23 "# between"
+    Whitespace@23..24 "\n"
+    Literal@24..25
+      IntNumber@24..25 "2"
+  Whitespace@25..26 " "
+  Comment@26..36 "# trailing"

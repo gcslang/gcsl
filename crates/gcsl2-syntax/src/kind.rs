@@ -7,6 +7,8 @@
 pub enum SyntaxKind {
     // Trivia.
     Whitespace,
+    /// `#` to the end of the line, unless the `#` starts `#[`.
+    Comment,
 
     // Literals and words.
     IntNumber,
@@ -33,6 +35,10 @@ pub enum SyntaxKind {
     Dot,
     LParen,
     RParen,
+    LBracket,
+    RBracket,
+    /// The `#` of `#[`, which starts a property.
+    Pound,
 
     /// A character that starts no token.
     ErrorToken,
@@ -53,7 +59,7 @@ pub enum SyntaxKind {
 impl SyntaxKind {
     /// Whether the kind is trivia: text with no meaning, such as whitespace.
     pub fn is_trivia(self) -> bool {
-        self == SyntaxKind::Whitespace
+        matches!(self, SyntaxKind::Whitespace | SyntaxKind::Comment)
     }
 
     /// How diagnostics describe a token of this kind.
@@ -61,6 +67,7 @@ impl SyntaxKind {
         use SyntaxKind as K;
         match self {
             K::Whitespace => "whitespace",
+            K::Comment => "a comment",
             K::IntNumber | K::FloatNumber => "a number",
             K::TrueKw => "`true`",
             K::FalseKw => "`false`",
@@ -82,6 +89,9 @@ impl SyntaxKind {
             K::Dot => "`.`",
             K::LParen => "`(`",
             K::RParen => "`)`",
+            K::LBracket => "`[`",
+            K::RBracket => "`]`",
+            K::Pound => "`#[`",
             K::ErrorToken => "an unknown character",
             K::Eof => "the end of the input",
             K::Root | K::Literal | K::ParenExpr | K::PrefixExpr | K::BinaryExpr | K::Error => {
@@ -105,6 +115,7 @@ const ALL: [SyntaxKind; SyntaxKind::LAST as usize + 1] = {
     use SyntaxKind as K;
     [
         K::Whitespace,
+        K::Comment,
         K::IntNumber,
         K::FloatNumber,
         K::TrueKw,
@@ -127,6 +138,9 @@ const ALL: [SyntaxKind; SyntaxKind::LAST as usize + 1] = {
         K::Dot,
         K::LParen,
         K::RParen,
+        K::LBracket,
+        K::RBracket,
+        K::Pound,
         K::ErrorToken,
         K::Root,
         K::Literal,

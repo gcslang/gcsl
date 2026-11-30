@@ -94,6 +94,13 @@ impl Lexer<'_> {
             '.' => K::Dot,
             '(' => K::LParen,
             ')' => K::RParen,
+            '[' => K::LBracket,
+            ']' => K::RBracket,
+            '#' if self.peek(0) == Some('[') => K::Pound,
+            '#' => {
+                self.eat_while(|c| c != '\n' && c != '\r');
+                K::Comment
+            }
             _ => K::ErrorToken,
         }
     }
@@ -239,6 +246,28 @@ mod tests {
                 (K::ErrorToken, "$"),
                 (K::ErrorToken, "é")
             ]
+        );
+    }
+
+    #[test]
+    fn comments_run_to_the_end_of_the_line_but_pound_bracket_is_a_property() {
+        use SyntaxKind as K;
+        assert_eq!(
+            kinds("1 # one\n#[x]"),
+            [
+                (K::IntNumber, "1"),
+                (K::Whitespace, " "),
+                (K::Comment, "# one"),
+                (K::Whitespace, "\n"),
+                (K::Pound, "#"),
+                (K::LBracket, "["),
+                (K::Ident, "x"),
+                (K::RBracket, "]"),
+            ]
+        );
+        assert_eq!(
+            kinds("# [not a property]"),
+            [(K::Comment, "# [not a property]")]
         );
     }
 

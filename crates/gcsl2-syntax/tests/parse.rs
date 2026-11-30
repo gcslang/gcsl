@@ -40,6 +40,8 @@ cases! {
     integer: "42",
     float: "1.5e3",
     booleans: "true == false",
+    comments_are_kept_as_trivia: "# leading\n1 + # between\n2 # trailing",
+    property_where_an_expression_belongs: "#[x] 1",
     whitespace_is_kept: "  1 +\n 2  ",
     precedence: "1 + 2 * 3 - 4 / 5",
     left_grouping: "1 - 2 - 3",
