@@ -25,6 +25,8 @@ $ gcsl2 eval '2 ** 100 / 3'
   the evaluator that runs them.
 - `crates/gcsl2`: the stages run in order, for programs that embed GCSL.
 - `crates/gcsl2-cli`: the `gcsl2` command.
+- `docs/learn`: the Learn documentation, a Trail site of its own. It is not
+  merged into the Peios Learn site yet.
 
 ## Use
 

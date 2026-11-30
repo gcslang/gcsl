@@ -1,0 +1,4 @@
+title = "GCSL 2"
+monogram = "G2"
+color = "#0d9488"
+description = "The redesigned GCSL: a scripting and configuration language for builds and tests."

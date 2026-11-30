@@ -1,0 +1,553 @@
+TrKïh„õ/e|A3Jﬁ∆Z,ùåëﬂ7Ñ˘<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Language ‚Äî Peios Learn</title>
+<script>
+// What this build knows about itself, for the scripts below and for
+// search.js: `base` is the path prefix every link on this page carries
+// ("" on the site itself, "/<cbpath>" inside the cache-busting copy),
+// and `cachebust` is the copy's path when one was published.
+window.trail = {"base":"","cachebust":null};
+// Apply the saved theme choice before first paint (no flash).
+try {
+    const theme = localStorage.getItem("trail-theme");
+    if (theme === "light" || theme === "dark") {
+        document.documentElement.dataset.theme = theme;
+    }
+} catch {
+    // Storage can be unavailable; keep this page's default or in-memory state.
+}
+</script>
+<link rel="stylesheet" href="/assets/style.css">
+<link rel="alternate" type="text/markdown" href="/gcsl2/language/print.md">
+<meta property="og:title" content="The Language">
+<meta property="og:site_name" content="Peios Learn">
+<meta property="og:type" content="article">
+<meta name="twitter:card" content="summary">
+<link rel="canonical" href="/gcsl2/language/print/">
+</head>
+<body>
+
+<header class="site-header">
+  <a class="wordmark" href="/">Peios&nbsp;<span>Learn</span></a>
+  <nav class="site-nav" aria-label="Site navigation">
+    <details class="nav-dropdown">
+      <summary>Documentation</summary>
+      <div class="menu">
+        <p class="menu-heading">Developer Tools</p>
+        <a class="menu-item" href="/gcsl2" style="--pc: #0d9488; --tile-chars: 2"><span class="tile tile-menu">G2</span>GCSL 2</a>
+      </div>
+    </details>
+  </nav>
+  <button class="theme-toggle" type="button" data-theme-toggle data-theme-state="system" aria-label="Theme: system">
+    <svg data-theme-icon="system" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18z" fill="currentColor" stroke="none"/></svg>
+    <svg data-theme-icon="light" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4.5"/><path d="M12 2.5v2.6m0 13.8v2.6M2.5 12h2.6m13.8 0h2.6M5.2 5.2l1.9 1.9m9.8 9.8 1.9 1.9m0-13.6-1.9 1.9M7.1 16.9l-1.9 1.9"/></svg>
+    <svg data-theme-icon="dark" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11z"/></svg>
+  </button>
+  <button class="search search-small" type="button" data-search-open aria-label="Search">
+    <svg class="search-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-4.2-4.2"/></svg>
+    <span class="search-placeholder">Search‚Ä¶</span>
+    <kbd data-search-kbd>‚åòK</kbd>
+  </button>
+</header>
+
+<main>
+
+<div class="print-page" style="--pc: #0d9488">
+  <header class="print-header">
+    <nav class="crumbs" aria-label="Breadcrumbs">
+      <a href="/gcsl2">GCSL 2</a>
+    </nav>
+    <h1>The Language</h1>
+    <p class="print-note">Single-page view ¬∑ <a href="/gcsl2/language/print.md">as markdown</a></p>
+  </header>
+  <section class="print-article">
+    <header>
+      <h2 id="numbers">Numbers</h2>
+      <p class="print-crumbs">GCSL 2 / The Language</p>
+    </header>
+    <p>GCSL 2 has two kinds of number: <code>Int</code>, an exact integer, and <code>Float</code>, a
+64-bit floating-point number. If you have used Python, their arithmetic will
+be familiar; the differences are that a float is always finite and that an
+integer has a size limit.</p>
+<h2 id="numbers--integers">Integers <a class="heading-anchor" href="#numbers--integers" aria-label="Link to this section">#</a></h2>
+<p>An <code>Int</code> is exact. It grows as large as its value needs, so arithmetic on
+integers never overflows or wraps around:</p>
+<div class="code-block" data-language="gcsl"><button class="copy-code" type="button" data-copy-code><span class="copy-label">Copy</span></button><pre><code>2 ** 100    # 1267650600228229401496703205376
+</code></pre></div>
+<p><code>+</code>, <code>-</code>, <code>*</code>, <code>//</code>, <code>%</code>, and <code>**</code> on two integers give an integer. <code>//</code> is
+floor division: it rounds the quotient down, toward negative infinity, and
+<code>%</code> gives the matching remainder, which has the sign of the divisor:</p>
+<div class="code-block" data-language="gcsl"><button class="copy-code" type="button" data-copy-code><span class="copy-label">Copy</span></button><pre><code>-7 // 2     # -4
+-7 % 2      # 1
+7 % -2      # -1
+</code></pre></div>
+<p>An integer can't be raised to a negative power, because the result is a
+fraction. The type of every expression is decided before the program runs,
+from the types of its operands alone, so <code>**</code> on two integers always has to
+give an integer. Raise a float instead: <code>2.0 ** -1</code> is <code>0.5</code>.</p>
+<h2 id="numbers--the-size-limit">The size limit <a class="heading-anchor" href="#numbers--the-size-limit" aria-label="Link to this section">#</a></h2>
+<p>An integer can have at most 1,048,576 bits, which is about 315,000 decimal
+digits. An operation whose result would be larger is an error. The limit
+keeps a single operation, such as <code>2 ** 10 ** 9</code>, from taking all of the
+memory and time a program has. At the limit, every operation, including
+printing the value, still finishes in a fraction of a second.</p>
+<h2 id="numbers--floats">Floats <a class="heading-anchor" href="#numbers--floats" aria-label="Link to this section">#</a></h2>
+<p>A <code>Float</code> is a 64-bit IEEE 754 floating-point number. Like any binary
+floating-point number, it holds most decimal fractions only approximately:</p>
+<div class="code-block" data-language="gcsl"><button class="copy-code" type="button" data-copy-code><span class="copy-label">Copy</span></button><pre><code>0.1 + 0.2   # 0.30000000000000004
+</code></pre></div>
+<p>A float is always finite. Arithmetic that would give infinity or an
+undefined result is an error instead:</p>
+<ul>
+<li>a result too large to represent, such as <code>1e308 * 10</code></li>
+<li>division, floor division, or remainder by zero</li>
+<li>zero raised to a negative power</li>
+<li>a negative number raised to a power that is not a whole number</li>
+</ul>
+<p>Because no float is infinite or undefined, every float equals itself and
+any two floats can be ordered. A mistake surfaces where it happens, rather
+than traveling through the program as an infinity.</p>
+<h2 id="numbers--mixing-integers-and-floats">Mixing integers and floats <a class="heading-anchor" href="#numbers--mixing-integers-and-floats" aria-label="Link to this section">#</a></h2>
+<p>When an operator has an integer on one side and a float on the other, the
+integer is converted to the nearest float, and the result is a float:</p>
+<div class="code-block" data-language="gcsl"><button class="copy-code" type="button" data-copy-code><span class="copy-label">Copy</span></button><pre><code>1 + 2.5     # 3.5
+7 // 2.0    # 3.0
+</code></pre></div>
+<p>An integer too large for any float, such as <code>2 ** 1024</code>, can't be converted,
+and using it with a float is an error.</p>
+<p><code>/</code> is true division. It always gives a float, even for two integers:</p>
+<div class="code-block" data-language="gcsl"><button class="copy-code" type="button" data-copy-code><span class="copy-label">Copy</span></button><pre><code>6 / 3       # 2.0
+1 / 3       # 0.3333333333333333
+</code></pre></div>
+<p>Dividing two integers gives the float nearest to the exact quotient, however
+large the integers are.</p>
+<p>Comparisons are exact and never convert. An integer and a float compare by
+their true values, so <code>2 ** 53 + 1 &gt; 9007199254740992.0</code> is <code>true</code>, though
+converting the integer would round it to the float it is compared with.</p>
+<h2 id="numbers--how-floats-are-shown">How floats are shown <a class="heading-anchor" href="#numbers--how-floats-are-shown" aria-label="Link to this section">#</a></h2>
+<p>A float is shown as the shortest text that reads back as the same float. A
+whole number keeps its <code>.0</code>, and a very large or small number uses an
+exponent: <code>1e16</code>, <code>1e-5</code>. Each form is also a valid float literal.</p>
+
+  </section>
+  <section class="print-article">
+    <header>
+      <h2 id="expressions">Expressions</h2>
+      <p class="print-crumbs">GCSL 2 / The Language</p>
+    </header>
+    <p>An expression combines literals with operators to compute a value. This page
+lists the forms an expression can take. <a href="#numbers">Numbers</a>
+explains how the arithmetic behaves.</p>
+<h2 id="expressions--literals">Literals <a class="heading-anchor" href="#expressions--literals" aria-label="Link to this section">#</a></h2>
+<p><strong>Integers</strong> are written in decimal, or in another base after a lowercase
+prefix:</p>
+<div class="table-scroll">
+<table><thead><tr><th>Form</th><th>Example</th><th>Value</th></tr></thead><tbody>
+<tr><td>Decimal</td><td><code>255</code></td><td>255</td></tr>
+<tr><td>Hexadecimal, after <code>0x</code></td><td><code>0xff</code></td><td>255</td></tr>
+<tr><td>Octal, after <code>0o</code></td><td><code>0o377</code></td><td>255</td></tr>
+<tr><td>Binary, after <code>0b</code></td><td><code>0b1111_1111</code></td><td>255</td></tr>
+</tbody></table>
+</div>
+<p>A decimal integer other than zero can't start with <code>0</code>, so that <code>017</code> is
+never mistaken for an octal number.</p>
+<p><strong>Floats</strong> have digits on both sides of a decimal point, an exponent, or
+both: <code>1.5</code>, <code>1e9</code>, <code>2.5e-3</code>. A float literal too large to represent, such
+as <code>1e400</code>, is an error. One too small rounds to <code>0.0</code>.</p>
+<p><strong>Booleans</strong> are <code>true</code> and <code>false</code>.</p>
+<p>In any number, <code>_</code> can separate digits to make the number easier to read:
+<code>1_000_000</code>. It must sit between two digits, one at a time, or directly
+after a base prefix, as in <code>0x_ff</code>.</p>
+<h2 id="expressions--comments">Comments <a class="heading-anchor" href="#expressions--comments" aria-label="Link to this section">#</a></h2>
+<p>A <code>#</code> starts a comment, which runs to the end of the line:</p>
+<div class="code-block" data-language="gcsl"><button class="copy-code" type="button" data-copy-code><span class="copy-label">Copy</span></button><pre><code>1 + 2  # three
+</code></pre></div>
+<p>The exception is <code>#[</code>, which is reserved for properties and never starts a
+comment.</p>
+<h2 id="expressions--operators">Operators <a class="heading-anchor" href="#expressions--operators" aria-label="Link to this section">#</a></h2>
+<p>From the loosest binding to the tightest:</p>
+<div class="table-scroll">
+<table><thead><tr><th>Operators</th><th>Meaning</th><th>Grouping</th></tr></thead><tbody>
+<tr><td><code>==</code> <code>!=</code> <code>&lt;</code> <code>&lt;=</code> <code>&gt;</code> <code>&gt;=</code></td><td>Comparison</td><td>Can't be chained</td></tr>
+<tr><td><code>+</code> <code>-</code></td><td>Addition, subtraction</td><td>Left to right</td></tr>
+<tr><td><code>*</code> <code>/</code> <code>//</code> <code>%</code></td><td>Multiplication, true division, floor division, remainder</td><td>Left to right</td></tr>
+<tr><td><code>-</code> before an operand</td><td>Negation</td><td></td></tr>
+<tr><td><code>**</code></td><td>Power</td><td>Right to left</td></tr>
+</tbody></table>
+</div>
+<p>Parentheses override the order: <code>(1 + 2) * 3</code> is <code>9</code>.</p>
+<p><code>**</code> binds more tightly than a <code>-</code> written before it, so <code>-2 ** 2</code> is <code>-4</code>.
+Write <code>(-2) ** 2</code> to square a negative number. The exponent can itself be
+negated: <code>2.0 ** -1</code> is <code>0.5</code>.</p>
+<p>Right-to-left grouping means <code>2 ** 3 ** 2</code> is <code>2 ** 9</code>, which is <code>512</code>.</p>
+<h2 id="expressions--comparisons">Comparisons <a class="heading-anchor" href="#expressions--comparisons" aria-label="Link to this section">#</a></h2>
+<p>A comparison gives a <code>Bool</code>.</p>
+<ul>
+<li>Numbers of either kind compare with each other by their exact values.</li>
+<li>Booleans compare with booleans, for equality only: <code>==</code> and <code>!=</code>.</li>
+<li>A number never equals a boolean. Comparing one with the other is an
+error, not <code>false</code>.</li>
+</ul>
+<p>A comparison can't be chained: <code>1 &lt; 2 &lt; 3</code> is an error. Compare each pair
+of values separately.</p>
+<h2 id="expressions--nesting">Nesting <a class="heading-anchor" href="#expressions--nesting" aria-label="Link to this section">#</a></h2>
+<p>An expression can nest at most 512 levels deep. Parentheses, negation, and
+each operator in a chain of operators count as a level. An expression nested
+more deeply is refused with one diagnostic. The limit keeps any expression
+from exhausting the resources needed to check or run it.</p>
+
+  </section>
+</div>
+
+</main>
+
+<footer class="site-footer">
+  <p>Peios Learn</p>
+  <p class="colophon">Built with Trail.</p>
+</footer>
+
+<button class="back-to-top" type="button" data-back-to-top aria-label="Back to top">
+  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+</button>
+
+<dialog class="search-modal" id="search-modal" aria-label="Search Peios Learn">
+  <div class="search-panel">
+    <div class="search-box">
+      <input type="search" placeholder="Search Peios Learn, or / for commands‚Ä¶" autocomplete="off" aria-label="Search query">
+      <button class="search-close" type="button" data-search-close aria-label="Close search"><kbd>Esc</kbd></button>
+    </div>
+    <ul class="search-results" role="listbox"></ul>
+    <p class="search-status" role="status"></p>
+  </div>
+</dialog>
+<script src="/assets/search.js" defer></script>
+
+<script>
+// Theme toggle: cycles system ‚Üí light ‚Üí dark, persisted per browser.
+(() => {
+    const button = document.querySelector("[data-theme-toggle]");
+    if (!button) {
+        return;
+    }
+    const apply = (state) => {
+        if (state === "system") {
+            delete document.documentElement.dataset.theme;
+            try {
+                localStorage.removeItem("trail-theme");
+            } catch {
+                // Storage can be unavailable; keep this page's default or in-memory state.
+            }
+        } else {
+            document.documentElement.dataset.theme = state;
+            try {
+                localStorage.setItem("trail-theme", state);
+            } catch {
+                // Storage can be unavailable; keep this page's default or in-memory state.
+            }
+        }
+        button.dataset.themeState = state;
+        button.setAttribute("aria-label", "Theme: " + state);
+        button.title = "Theme: " + state;
+    };
+    apply(document.documentElement.dataset.theme || "system");
+    const order = ["system", "light", "dark"];
+    const cycle = () => apply(order[(order.indexOf(button.dataset.themeState) + 1) % order.length]);
+    button.addEventListener("click", cycle);
+    // The /theme command in the search box drives the same state as the
+    // button, so the two can never disagree.
+    window.trail.themes = order;
+    window.trail.setTheme = (state) => {
+        if (!order.includes(state)) {
+            return null;
+        }
+        apply(state);
+        return state;
+    };
+    window.trail.cycleTheme = () => {
+        cycle();
+        return button.dataset.themeState;
+    };
+})();
+
+// Book tree: chapters expanded by hand stay expanded while moving
+// between the book's pages (per tab, via sessionStorage). The server
+// opens the trail to the current page; this only adds to it.
+(() => {
+    const tree = document.querySelector("[data-book-nav]");
+    if (!tree) {
+        return;
+    }
+    const key = "trail-open-chapters:" + tree.dataset.bookNav;
+    let stored = [];
+    try {
+        stored = JSON.parse(sessionStorage.getItem(key)) || [];
+    } catch {
+        // Storage can be unavailable; keep this page's default or in-memory state.
+    }
+    for (const details of tree.querySelectorAll("details[data-chapter]")) {
+        if (stored.includes(details.dataset.chapter)) {
+            details.open = true;
+        }
+    }
+    // "toggle" doesn't bubble; listen in the capture phase.
+    tree.addEventListener(
+        "toggle",
+        () => {
+            const open = [...tree.querySelectorAll("details[open]")].map(
+                (details) => details.dataset.chapter,
+            );
+            sessionStorage.setItem(key, JSON.stringify(open));
+        },
+        true,
+    );
+})();
+
+// Copy buttons on code blocks: the code's own text is the source of
+// truth, so nothing is duplicated into the markup.
+(() => {
+    document.addEventListener("click", async (event) => {
+        const button = event.target.closest("[data-copy-code]");
+        if (!button) {
+            return;
+        }
+        const code = button.parentElement.querySelector("code");
+        if (!code) {
+            return;
+        }
+        const label = button.querySelector(".copy-label");
+        try {
+            await navigator.clipboard.writeText(code.textContent);
+            label.textContent = "Copied";
+        } catch {
+            label.textContent = "Press ‚åòC";
+        }
+        button.dataset.copied = "";
+        setTimeout(() => {
+            label.textContent = "Copy";
+            delete button.dataset.copied;
+        }, 1500);
+    });
+})();
+
+// Tab groups: one panel visible at a time, scoped per group so
+// several groups on a page stay independent.
+(() => {
+    for (const group of document.querySelectorAll("[data-tabs]")) {
+        const buttons = [...group.querySelectorAll(".tab-button")];
+        const panels = [...group.querySelectorAll(".tab-panel")];
+        // Print needs each panel labelled, since the buttons are hidden.
+        panels.forEach((panel, index) => {
+            panel.dataset.tabLabel = buttons[index]?.textContent ?? "";
+        });
+        group.addEventListener("click", (event) => {
+            const button = event.target.closest(".tab-button");
+            if (!button) {
+                return;
+            }
+            const chosen = Number(button.dataset.tab);
+            buttons.forEach((other, index) =>
+                other.setAttribute("aria-selected", String(index === chosen)),
+            );
+            panels.forEach((panel, index) => (panel.hidden = index !== chosen));
+        });
+    }
+})();
+
+// Back to top: appears once there's a page worth returning up.
+(() => {
+    const button = document.querySelector("[data-back-to-top]");
+    if (!button) {
+        return;
+    }
+    const sync = () => {
+        if (scrollY > 600) {
+            button.dataset.visible = "";
+        } else {
+            delete button.dataset.visible;
+        }
+    };
+    addEventListener("scroll", sync, { passive: true });
+    button.addEventListener("click", () => scrollTo({ top: 0, behavior: "smooth" }));
+    sync();
+})();
+
+// Search landing: ?q= marks the terms that brought the reader here
+// and scrolls the first one into view.
+(() => {
+    const query = new URLSearchParams(location.search).get("q");
+    const body = document.querySelector(".article-body");
+    if (!query || !body) {
+        return;
+    }
+    const terms = [
+        ...new Set(
+            query
+                .toLowerCase()
+                .split(/\s+/)
+                .filter((t) => t.length > 1),
+        ),
+    ];
+    if (terms.length === 0) {
+        return;
+    }
+    const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT, {
+        acceptNode: (node) =>
+            node.parentElement.closest("code, pre, .crumbs, script, style")
+                ? NodeFilter.FILTER_REJECT
+                : NodeFilter.FILTER_ACCEPT,
+    });
+    const texts = [];
+    while (walker.nextNode()) {
+        texts.push(walker.currentNode);
+    }
+    let first = null;
+    for (const node of texts) {
+        // Walk the node, marking every occurrence, not just the first.
+        let current = node;
+        while (current) {
+            const lower = current.textContent.toLowerCase();
+            let at = -1;
+            let term = null;
+            for (const candidate of terms) {
+                const index = lower.indexOf(candidate);
+                if (index !== -1 && (at === -1 || index < at)) {
+                    at = index;
+                    term = candidate;
+                }
+            }
+            if (at === -1) {
+                break;
+            }
+            const hit = current.splitText(at);
+            const rest = hit.splitText(term.length);
+            const mark = document.createElement("mark");
+            mark.className = "search-hit";
+            mark.textContent = hit.textContent;
+            hit.replaceWith(mark);
+            first ??= mark;
+            current = rest;
+        }
+    }
+    first?.scrollIntoView({ block: "center" });
+})();
+
+// Reading size: scales the prose only, remembered per browser.
+(() => {
+    const controls = document.querySelector("[data-reading-size]");
+    const scales = { sm: "0.94", md: "1", lg: "1.12" };
+    const apply = (size) => {
+        document.documentElement.style.setProperty("--reading-scale", scales[size] ?? "1");
+        controls
+            ?.querySelectorAll("button")
+            .forEach((button) =>
+                button.setAttribute("aria-pressed", String(button.dataset.size === size)),
+            );
+    };
+    let saved = "md";
+    try {
+        saved = localStorage.getItem("trail-reading-size") || "md";
+    } catch {
+        // Storage can be unavailable; keep this page's default or in-memory state.
+    }
+    apply(saved in scales ? saved : "md");
+    controls?.addEventListener("click", (event) => {
+        const button = event.target.closest("button");
+        if (!button) {
+            return;
+        }
+        apply(button.dataset.size);
+        try {
+            localStorage.setItem("trail-reading-size", button.dataset.size);
+        } catch {
+            // Storage can be unavailable; keep this page's default or in-memory state.
+        }
+    });
+})();
+
+// Mobile drawer: on narrow screens the sidebar slides in over the page.
+// Pages without a sidebar render no toggle, so this does nothing there.
+(() => {
+    const toggle = document.querySelector("[data-drawer-toggle]");
+    if (!toggle) {
+        return;
+    }
+    const set = (open) => {
+        document.body.classList.toggle("drawer-open", open);
+        toggle.setAttribute("aria-expanded", open);
+    };
+    toggle.addEventListener("click", () => set(!document.body.classList.contains("drawer-open")));
+    document.querySelector("[data-drawer-close]")?.addEventListener("click", () => set(false));
+    // Following a link (a page, or an anchor on this one) closes the drawer.
+    document.querySelector(".sidebar")?.addEventListener("click", (event) => {
+        if (event.target.closest("a")) {
+            set(false);
+        }
+    });
+    addEventListener("keydown", (event) => {
+        if (event.key === "Escape" && document.body.classList.contains("drawer-open")) {
+            set(false);
+        }
+    });
+})();
+</script>
+
+<script>
+// Citation anchors: clicking one copies the full citation string
+// ("Kernel TRM *copy-up.preserves-ownership") rather than navigating,
+// because copying it into a test is the whole reason it is there. The
+// href still points at the anchor, so middle-click and "copy link"
+// behave normally and the page is usable without JS.
+(() => {
+    const KEY = "trail:citations-hidden";
+    const body = document.body;
+    try {
+        if (localStorage.getItem(KEY) === "1") {
+            body.classList.add("citations-hidden");
+        }
+    } catch {
+        // Storage can be unavailable; keep this page's default or in-memory state.
+    }
+
+    document.addEventListener("click", (event) => {
+        const anchor = event.target.closest(".citation-anchor");
+        if (!anchor) {
+            return;
+        }
+        const citation = anchor.dataset.citation;
+        if (!citation) {
+            return;
+        }
+        event.preventDefault();
+        history.replaceState(null, "", anchor.getAttribute("href"));
+        const done = () => {
+            anchor.classList.add("copied");
+            setTimeout(() => anchor.classList.remove("copied"), 1400);
+        };
+        const failed = () => {
+            anchor.title = "Copy failed. Copy the citation from the link title: " + citation;
+        };
+        if (navigator.clipboard?.writeText) {
+            navigator.clipboard.writeText(citation).then(done, failed);
+        } else {
+            failed();
+        }
+    });
+
+    // Exposed for a future settings control; usable from the console
+    // meanwhile. Persisted per reader, per origin.
+    window.trailToggleCitations = () => {
+        const hidden = body.classList.toggle("citations-hidden");
+        try {
+            localStorage.setItem(KEY, hidden ? "1" : "0");
+        } catch {
+            // Storage can be unavailable; keep this page's default or in-memory state.
+        }
+        return hidden;
+    };
+})();
+</script>
+</body>
+</html>

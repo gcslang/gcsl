@@ -1,0 +1,18 @@
+sitename = "Peios Learn"
+title = "GCSL 2"
+description = "Guides and reference for GCSL 2, the redesigned GCSL."
+footer = "Peios Learn"
+featured = ["gcsl2"]
+
+[lint]
+rules = [
+  "spelling", "em-dash", "double-hyphen", "curly-quotes",
+  "invisible-characters", "exclamation", "ampersand", "double-space",
+  "title-case", "heading-case", "heading-punctuation", "heading-levels",
+  "code-language", "shell-prompt", "line-length", "hex-case", "serial-comma",
+]
+line_length = 78
+proper_nouns = ["Peios", "GCSL", "Python"]
+
+[lint.spelling]
+banned-words = ["banned-words.txt"]
