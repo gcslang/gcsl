@@ -1,0 +1,15 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(r#\"sh\"{x}\"\"#)"
+---
+Root@0..7
+  ExprStmt@0..7
+    StringExpr@0..7
+      StringTag@0..2 "sh"
+      StringOpen@2..3 "\""
+      Interpolation@3..6
+        InterpOpen@3..4 "{"
+        NameRef@4..5
+          Ident@4..5 "x"
+        InterpClose@5..6 "}"
+      StringClose@6..7 "\""

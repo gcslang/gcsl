@@ -162,6 +162,61 @@ fn comparisons() {
     ]);
 }
 
+#[test]
+fn strings() {
+    values(&[
+        (r#""hello""#, r#""hello""#),
+        (r#""""#, r#""""#),
+        (r#""a" + "b""#, r#""ab""#),
+        (r#""a\tb\n\"c\" \\ \u{1F600}""#, r#""a\tb\n\"c\" \\ 😀""#),
+        (r#""{{braces}}""#, r#""{{braces}}""#),
+        (r#""""say "hi" """"#, r#""say \"hi\" ""#),
+        (r#"r"C:\new\{x}""#, r#""C:\\new\\{{x}}""#),
+        ("\"one \\\n  two\"", r#""one   two""#),
+        // Control characters are shown escaped.
+        (r#""\u{7}""#, r#""\u{7}""#),
+    ]);
+}
+
+#[test]
+fn multi_line_strings_lose_their_indentation() {
+    values(&[
+        (
+            "\"\"\"\n    first\n      second\n    \"\"\"",
+            r#""first\n  second""#,
+        ),
+        ("\"\n  a\n\n  b\n  \"", r#""a\n\nb""#),
+        ("r\"\"\"\n  a\\n\n  \"\"\"", r#""a\\n""#),
+    ]);
+}
+
+#[test]
+fn interpolation() {
+    programs(&[
+        (
+            "let n = 3\n\"{n} items at {1.5} each: {n * 1.5}, {n > 2}\"",
+            r#""3 items at 1.5 each: 4.5, true""#,
+        ),
+        ("let name = \"zlib\"\n\"lib{name}.so\"", r#""libzlib.so""#),
+        (r#""{"in" + "ner"}""#, r#""inner""#),
+        (r#""{ 1 + 1 }""#, r#""2""#),
+    ]);
+}
+
+#[test]
+fn comparing_strings() {
+    values(&[
+        (r#""a" < "b""#, "true"),
+        (r#""b" == "b""#, "true"),
+        (r#""a" != "b""#, "true"),
+        (r#""ab" < "b""#, "true"),
+        // Code points, not any locale's order.
+        (r#""Z" < "a""#, "true"),
+        (r#""é" > "z""#, "true"),
+        (r#""a" <= "b" < "c""#, "true"),
+    ]);
+}
+
 /// Checks each program's value.
 fn programs(cases: &[(&str, &str)]) {
     values(cases);
@@ -362,6 +417,14 @@ failures! {
     field_changing_a_spread_type: "{ ...{ x = 1 }; x = true }",
     spread_adds_no_names: "{ ...{ a = 1 }; b = a }",
     comparing_objects: "{} == {}",
+
+    // Strings.
+    adding_a_number_to_a_string: r#""total: " + 1"#,
+    comparing_a_string_with_a_number: r#""1" < 2"#,
+    interpolating_an_object: "let o = { a = 1 }\n\"{o}\"",
+    unknown_string_tag: r#"sh"ls""#,
+    unknown_escape_in_a_string: r#""\d+""#,
+    subtracting_strings: r#""a" - "b""#,
 }
 
 macro_rules! warnings {

@@ -35,9 +35,31 @@ kinds! {
     NotKw,
     LetKw,
     MutKw,
+    IfKw,
+    ElseKw,
+    ForKw,
+    InKw,
+    WhileKw,
+    MatchKw,
+    BreakKw,
+    ContinueKw,
+    IsKw,
+    NoneKw,
     Ident,
     /// A name in backticks, such as `` `rust-1.83` ``.
     QuotedIdent,
+    /// The name directly before a string's opening quotes, as in `r"…"`.
+    StringTag,
+    /// The quotes that open a string.
+    StringOpen,
+    /// Text inside a string, as written.
+    StringContent,
+    /// The quotes that close a string.
+    StringClose,
+    /// The `{` that opens an interpolation in a string.
+    InterpOpen,
+    /// The `}` that closes an interpolation in a string.
+    InterpClose,
 
     // Punctuation.
     Plus,
@@ -63,7 +85,11 @@ kinds! {
     Slash2Eq,
     PercentEq,
     Dot,
+    Dot2,
+    Dot2Eq,
     Dot3,
+    Pipe,
+    FatArrow,
     Colon,
     Semicolon,
     Comma,
@@ -107,6 +133,40 @@ kinds! {
     BinaryExpr,
     /// One comparison, or a chain of them, such as `0 <= i < n`.
     ComparisonExpr,
+    /// A string, with its tag and interpolations.
+    StringExpr,
+    /// `{expression}` in a string.
+    Interpolation,
+    /// `[a, b, ...rest]`.
+    ListExpr,
+    /// `xs[i]` or `xs[1..3]`.
+    IndexExpr,
+    /// `a..b` or `a..=b`, either end of which can be left out in a slice.
+    RangeExpr,
+    /// `if c { … } else { … }`.
+    IfExpr,
+    /// `while c { … }`.
+    WhileExpr,
+    /// `for x in xs { … }`.
+    ForExpr,
+    /// `match x { … }`.
+    MatchExpr,
+    /// `Int => …` in a `match`.
+    MatchArm,
+    BreakExpr,
+    ContinueExpr,
+    /// `x is T`.
+    IsExpr,
+    /// `A | B`, a type.
+    UnionType,
+    /// A literal used as a type, such as `"debug"` or `1`.
+    LiteralType,
+    /// `{ name; version }`, a pattern.
+    ObjectPattern,
+    /// `[first, ...rest]`, a pattern.
+    ListPattern,
+    /// `...rest` in a list pattern.
+    RestPattern,
     /// Source the parser could not make sense of.
     Error,
 
@@ -143,7 +203,22 @@ impl SyntaxKind {
             K::NotKw => "`not`",
             K::LetKw => "`let`",
             K::MutKw => "`mut`",
+            K::IfKw => "`if`",
+            K::ElseKw => "`else`",
+            K::ForKw => "`for`",
+            K::InKw => "`in`",
+            K::WhileKw => "`while`",
+            K::MatchKw => "`match`",
+            K::BreakKw => "`break`",
+            K::ContinueKw => "`continue`",
+            K::IsKw => "`is`",
+            K::NoneKw => "`none`",
             K::Ident | K::QuotedIdent => "a name",
+            K::StringTag => "a string's tag",
+            K::StringOpen | K::StringContent => "a string",
+            K::StringClose => "the end of a string",
+            K::InterpOpen => "`{`",
+            K::InterpClose => "`}`",
             K::Plus => "`+`",
             K::Minus => "`-`",
             K::Star => "`*`",
@@ -167,7 +242,11 @@ impl SyntaxKind {
             K::Slash2Eq => "`//=`",
             K::PercentEq => "`%=`",
             K::Dot => "`.`",
+            K::Dot2 => "`..`",
+            K::Dot2Eq => "`..=`",
             K::Dot3 => "`...`",
+            K::Pipe => "`|`",
+            K::FatArrow => "`=>`",
             K::Colon => "`:`",
             K::Semicolon => "`;`",
             K::Comma => "`,`",
@@ -196,7 +275,22 @@ impl SyntaxKind {
             | K::PrefixExpr
             | K::BinaryExpr
             | K::ComparisonExpr
+            | K::StringExpr
+            | K::Interpolation
+            | K::ListExpr
+            | K::IndexExpr
+            | K::RangeExpr
+            | K::IfExpr
+            | K::WhileExpr
+            | K::ForExpr
+            | K::MatchExpr
+            | K::MatchArm
+            | K::BreakExpr
+            | K::ContinueExpr
+            | K::IsExpr
             | K::Error => "an expression",
+            K::UnionType | K::LiteralType => "a type",
+            K::ObjectPattern | K::ListPattern | K::RestPattern => "a pattern",
         }
     }
 

@@ -17,6 +17,7 @@ pub mod lexer;
 pub mod literal;
 pub mod name;
 mod parser;
+pub mod string;
 
 use gcsl2_diagnostics::{Diagnostic, FileId};
 use rowan::GreenNode;

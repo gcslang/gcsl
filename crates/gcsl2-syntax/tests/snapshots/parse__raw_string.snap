@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(r#\"r\"a\\q{b}\"\"#)"
+---
+Root@0..9
+  ExprStmt@0..9
+    StringExpr@0..9
+      StringTag@0..1 "r"
+      StringOpen@1..2 "\""
+      StringContent@2..8 "a\\q{b}"
+      StringClose@8..9 "\""

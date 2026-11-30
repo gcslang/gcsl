@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(r#\"sh\"ls\"\"#)"
+---
+error: there is no string tag `sh`
+  ╭▸ input:1:1
+  │
+1 │ sh"ls"
+  │ ━━
+  │
+  ├ note: the only string tag so far is `r`, which makes a raw string
+  ╰ note: a name directly before a quote is a tag

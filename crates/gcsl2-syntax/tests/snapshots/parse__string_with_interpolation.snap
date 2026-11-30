@@ -1,0 +1,22 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(r#\"\"a{x + 1}b\"\"#)"
+---
+Root@0..11
+  ExprStmt@0..11
+    StringExpr@0..11
+      StringOpen@0..1 "\""
+      StringContent@1..2 "a"
+      Interpolation@2..9
+        InterpOpen@2..3 "{"
+        BinaryExpr@3..8
+          NameRef@3..4
+            Ident@3..4 "x"
+          Whitespace@4..5 " "
+          Plus@5..6 "+"
+          Whitespace@6..7 " "
+          Literal@7..8
+            IntNumber@7..8 "1"
+        InterpClose@8..9 "}"
+      StringContent@9..10 "b"
+      StringClose@10..11 "\""

@@ -54,6 +54,7 @@ use crate::ast::CompareOp;
 use crate::lexer::Token;
 use crate::literal::parse_number;
 use crate::name::{QuotedNameError, text as name_text};
+use crate::string::check_text;
 
 /// How deeply expressions may nest: blocks, parentheses, operators and
 /// their operands all count. Deeper input is refused with a diagnostic,
@@ -178,20 +179,22 @@ fn starts_expression(kind: SyntaxKind) -> bool {
             | K::Minus
             | K::NotKw
             | K::Dollar
+            | K::StringTag
+            | K::StringOpen
     )
 }
 
 fn is_opening(kind: SyntaxKind) -> bool {
     matches!(
         kind,
-        SyntaxKind::LParen | SyntaxKind::LBracket | SyntaxKind::LBrace
+        SyntaxKind::LParen | SyntaxKind::LBracket | SyntaxKind::LBrace | SyntaxKind::InterpOpen
     )
 }
 
 fn is_closing(kind: SyntaxKind) -> bool {
     matches!(
         kind,
-        SyntaxKind::RParen | SyntaxKind::RBracket | SyntaxKind::RBrace
+        SyntaxKind::RParen | SyntaxKind::RBracket | SyntaxKind::RBrace | SyntaxKind::InterpClose
     )
 }
 
@@ -963,6 +966,7 @@ impl Parser<'_> {
                 self.finish();
                 Some(1)
             }
+            K::StringTag | K::StringOpen => Some(self.string()),
             K::LParen => self.parenthesized(),
             K::LBrace => self.block(),
             K::Minus => Some(self.prefix(NEGATION_POWER)),
@@ -1069,6 +1073,112 @@ impl Parser<'_> {
         self.start(SyntaxKind::Literal);
         self.bump();
         self.finish();
+    }
+
+    /// A string: its tag, if any, its quotes, and the text and
+    /// interpolations between them. Returns its depth.
+    fn string(&mut self) -> u32 {
+        use SyntaxKind as K;
+        self.start(K::StringExpr);
+        let raw = self.current() == K::StringTag && self.current_text() == "r";
+        if self.current() == K::StringTag {
+            self.bump();
+        }
+        let open = self.current_range();
+        let quotes = open.len();
+        self.bump();
+        let mut depth = 1;
+        loop {
+            match self.current() {
+                K::StringContent => {
+                    if !raw {
+                        self.check_string_text();
+                    }
+                    self.bump();
+                }
+                K::InterpOpen => {
+                    depth = depth.max(self.interpolation() + 1);
+                    if self.too_deep {
+                        break;
+                    }
+                }
+                K::StringClose => {
+                    let close = self.current_range();
+                    if close.len() > quotes {
+                        self.report(
+                            Diagnostic::error(
+                                "this string closes with more quotes than it opens with",
+                                self.span(close),
+                            )
+                            .with_label(self.span(open), "it opens here")
+                            .with_help(
+                                "to end the text with a quote, escape it as `\\\"`, \
+                                 or open and close the string with more quotes",
+                            ),
+                        );
+                    }
+                    self.bump();
+                    break;
+                }
+                _ => {
+                    self.report(
+                        Diagnostic::error("this string is never closed", self.span(open))
+                            .with_note(
+                                "a string can span lines, so it runs to the end of the file",
+                            ),
+                    );
+                    break;
+                }
+            }
+        }
+        self.finish();
+        depth
+    }
+
+    /// Reports what is wrong with the string text that is next.
+    fn check_string_text(&mut self) {
+        let start = self.current_range().start();
+        for error in check_text(self.current_text()) {
+            let span = self.span(error.range + start);
+            let mut diagnostic = Diagnostic::error(error.message, span);
+            if let Some(help) = error.help {
+                diagnostic = diagnostic.with_help(help);
+            }
+            if let Some(fix) = error.fix {
+                diagnostic = if fix.certain {
+                    diagnostic.with_suggestion(fix.message, span, fix.replacement)
+                } else {
+                    diagnostic.with_possible_suggestion(fix.message, span, fix.replacement)
+                };
+            }
+            self.report(diagnostic);
+        }
+    }
+
+    /// `{expression}` in a string. Returns its depth.
+    fn interpolation(&mut self) -> u32 {
+        let open = self.current_range();
+        self.start(SyntaxKind::Interpolation);
+        self.bump();
+        let inner = self.bracketed(SyntaxKind::InterpClose, false, |parser| {
+            parser.nested(|parser| parser.expression(0))
+        });
+        if self.too_deep {
+            self.finish();
+            return inner.unwrap_or(0) + 1;
+        }
+        if inner.is_none() {
+            let span = self.current_span();
+            let found = self.current().describe();
+            self.report(
+                Diagnostic::error(format!("expected an expression, found {found}"), span)
+                    .with_label(self.span(open), "this `{` starts an interpolation")
+                    .with_help("to write a brace in a string, double it: `{{`"),
+            );
+        }
+        self.close(open, SyntaxKind::InterpClose);
+        self.finish();
+        inner.unwrap_or(0) + 1
     }
 
     /// Runs `parse` inside a bracket closed by `closer`, in which line

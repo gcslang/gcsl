@@ -460,12 +460,13 @@ impl Checker {
             "Int" => Ty::Int,
             "Float" => Ty::Float,
             "Bool" => Ty::Bool,
+            "String" => Ty::String,
             _ => {
                 let span = self.span(name_ref.syntax());
                 let mut diagnostic =
                     Diagnostic::error(format!("there is no type {}", quoted(&name)), span)
-                        .with_note("the types so far are `Int`, `Float` and `Bool`");
-                if let Some(similar) = similar(&name, ["Int", "Float", "Bool"]) {
+                        .with_note("the types so far are `Int`, `Float`, `Bool` and `String`");
+                if let Some(similar) = similar(&name, ["Int", "Float", "Bool", "String"]) {
                     diagnostic = diagnostic.with_possible_suggestion(
                         format!("a type with a similar name exists: `{similar}`"),
                         span,

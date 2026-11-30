@@ -16,6 +16,8 @@ pub enum Ty {
     Float,
     /// `true` and `false`.
     Bool,
+    /// Text.
+    String,
     /// Objects with these fields.
     Object(Arc<ObjectTy>),
     /// The type of an expression that is already wrong.
@@ -71,7 +73,7 @@ impl Ty {
         match self {
             Ty::Int => Some(NumKind::Int),
             Ty::Float => Some(NumKind::Float),
-            Ty::Bool | Ty::Object(_) | Ty::Error => None,
+            Ty::Bool | Ty::String | Ty::Object(_) | Ty::Error => None,
         }
     }
 
@@ -81,6 +83,7 @@ impl Ty {
             Ty::Int => "an `Int`".to_owned(),
             Ty::Float => "a `Float`".to_owned(),
             Ty::Bool => "a `Bool`".to_owned(),
+            Ty::String => "a `String`".to_owned(),
             Ty::Object(_) => format!("an object, `{self}`"),
             Ty::Error => "an error".to_owned(),
         }
@@ -93,6 +96,7 @@ impl fmt::Display for Ty {
             Ty::Int => f.write_str("Int"),
             Ty::Float => f.write_str("Float"),
             Ty::Bool => f.write_str("Bool"),
+            Ty::String => f.write_str("String"),
             Ty::Error => f.write_str("{error}"),
             Ty::Object(object) if object.fields.is_empty() => f.write_str("{}"),
             Ty::Object(object) => {

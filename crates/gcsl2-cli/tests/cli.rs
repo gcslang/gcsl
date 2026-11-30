@@ -28,6 +28,13 @@ fn run_prints_the_value() {
 }
 
 #[test]
+fn run_prints_a_string_in_quotes() {
+    let output = gcsl2(&["run", "-e", r#""say \"hi\"""#]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(stdout(&output), "\"say \\\"hi\\\"\"\n");
+}
+
+#[test]
 fn a_program_can_start_with_a_minus() {
     let output = gcsl2(&["run", "-e", "-7 // 2"]);
     assert!(output.status.success(), "{output:?}");

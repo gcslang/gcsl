@@ -114,6 +114,22 @@ cases! {
     unclosed_backtick: "`abc = 1",
     empty_backticks: "`` = 1",
     computed_name: "x = $y",
+
+    // Strings.
+    string: r#""hello""#,
+    string_with_interpolation: r#""a{x + 1}b""#,
+    raw_string: r#"r"a\q{b}""#,
+    tagged_string: r#"sh"{x}""#,
+    multi_line_string: "\"\"\"\n  a\n  \"\"\"",
+    string_inside_an_interpolation: r#""{"in"}""#,
+    unknown_escape: r#""a\qb""#,
+    malformed_unicode_escape: r#""\u{110000}""#,
+    lone_closing_brace: r#""a}b""#,
+    unclosed_string: r#"x = "abc"#,
+    unclosed_interpolation: r#""a{x""#,
+    empty_interpolation: r#""{}""#,
+    closing_quotes_outnumber_opening: r#""""a"""""#,
+    string_needs_a_space_after_an_operator: r#"x = "a" +"b""#,
 }
 
 #[test]
@@ -152,6 +168,12 @@ fn deep_blocks_are_refused_without_overflowing() {
 #[test]
 fn long_field_chains_are_refused_without_overflowing() {
     let text = format!("a{}", ".b".repeat(100_000));
+    assert_eq!(nesting_errors(&parse_text(&text)), 1);
+}
+
+#[test]
+fn deep_interpolations_are_refused_without_overflowing() {
+    let text = "\"{".repeat(100_000);
     assert_eq!(nesting_errors(&parse_text(&text)), 1);
 }
 

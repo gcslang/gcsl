@@ -313,6 +313,24 @@ impl<'p> Machine<'p> {
                 let left = self.pop();
                 Ok(Value::Bool(compare(op, kind, &left, &right)))
             }
+            NodeKind::Interpolate { texts, values } => {
+                let parts = self.values.split_off(self.values.len() - values.len());
+                let mut text = texts[0].to_string();
+                for (value, after) in parts.iter().zip(&texts[1..]) {
+                    text.push_str(
+                        &value
+                            .to_text()
+                            .expect("the checker guarantees a value with text"),
+                    );
+                    text.push_str(after);
+                }
+                Ok(Value::String(text.into()))
+            }
+            NodeKind::Join(..) => {
+                let right = string(self.pop());
+                let left = string(self.pop());
+                Ok(Value::String(format!("{left}{right}").into()))
+            }
         }
     }
 }
@@ -328,6 +346,13 @@ fn boolean(value: Value) -> bool {
     match value {
         Value::Bool(value) => value,
         _ => unreachable!("the checker guarantees a boolean"),
+    }
+}
+
+fn string(value: Value) -> Arc<str> {
+    match value {
+        Value::String(text) => text,
+        _ => unreachable!("the checker guarantees a string"),
     }
 }
 
@@ -386,6 +411,8 @@ fn compare(op: CmpOp, kind: CmpKind, left: &Value, right: &Value) -> bool {
             );
             a.cmp(b)
         }
+        // UTF-8 orders strings as their code points do.
+        (CmpKind::String, Value::String(a), Value::String(b)) => a.cmp(b),
         _ => unreachable!("the checker guarantees the operands' kinds"),
     };
     match op {

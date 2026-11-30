@@ -1,0 +1,22 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(r#\"\"a\\qb\"\"#)"
+---
+Root@0..6
+  ExprStmt@0..6
+    StringExpr@0..6
+      StringOpen@0..1 "\""
+      StringContent@1..5 "a\\qb"
+      StringClose@5..6 "\""
+
+error: `\q` is not an escape
+  ╭▸ input:1:3
+  │
+1 │ "a\qb"
+  │   ━━
+  │
+  ╰ help: the escapes are `\n`, `\r`, `\t`, `\\`, `\"` and `\u{…}`
+help: to write a backslash, double it
+  ╭╴
+1 │ "a\\qb"
+  ╰╴  +

@@ -6,6 +6,23 @@
 //! split loosely, taking any letters and digits that follow, so that `1foo`
 //! is one malformed number, not a number followed by a name; their exact
 //! form is checked by [`crate::literal`].
+//!
+//! # Strings
+//!
+//! A string is lexed as several tokens: the quotes that open it, the text
+//! inside, and the quotes that close it, with a name before the opening
+//! quotes if it is tagged. A string opens with one quote or with three or
+//! more, and closes with as many; inside a string opened with three or
+//! more, a shorter run of quotes is text. Two quotes on their own are an
+//! empty string.
+//!
+//! An interpolation, `{expression}`, is lexed as [`SyntaxKind::InterpOpen`],
+//! the expression's own tokens, and [`SyntaxKind::InterpClose`], so the
+//! lexer keeps a stack of what it is inside: code, or a string's text. The
+//! text of a string is kept as written, escapes and all. The parser checks
+//! it, and [`crate::literal`] works out its value. A raw string, tagged
+//! `r`, has no escapes and no interpolations, so its text runs to the
+//! closing quotes.
 
 use crate::SyntaxKind;
 
@@ -25,20 +42,44 @@ pub struct Token {
 /// If `text` is 4 GiB or longer.
 pub fn lex(text: &str) -> Vec<Token> {
     assert!(u32::try_from(text.len()).is_ok(), "source text is too long");
-    let mut lexer = Lexer { text, pos: 0 };
+    let mut lexer = Lexer {
+        text,
+        pos: 0,
+        modes: vec![Mode::Code { braces: 0 }],
+        raw_next: false,
+    };
     let mut tokens = Vec::new();
     while lexer.pos < text.len() {
         let start = lexer.pos;
-        let kind = lexer.token();
+        let kind = match *lexer.modes.last().expect("the lexer is always in a mode") {
+            Mode::Code { .. } => lexer.token(),
+            Mode::Text { quotes, raw } => lexer.string_token(quotes, raw),
+        };
         let len = u32::try_from(lexer.pos - start).expect("checked above");
         tokens.push(Token { kind, len });
     }
     tokens
 }
 
+/// What the lexer is inside.
+#[derive(Clone, Copy)]
+enum Mode {
+    /// Code: the file itself, or an interpolation. `braces` counts the
+    /// braces opened in it and not yet closed, so that the `}` that closes
+    /// an interpolation can be told from one that closes a block.
+    Code { braces: u32 },
+    /// The text of a string opened with `quotes` quotes.
+    Text { quotes: usize, raw: bool },
+}
+
 struct Lexer<'t> {
     text: &'t str,
     pos: usize,
+    /// What the lexer is inside, innermost last.
+    modes: Vec<Mode>,
+    /// Whether the string about to open is raw, because the tag `r` was
+    /// just lexed.
+    raw_next: bool,
 }
 
 impl Lexer<'_> {
@@ -92,7 +133,10 @@ impl Lexer<'_> {
             '/' => self.then_eq(K::Slash, K::SlashEq),
             '%' => self.then_eq(K::Percent, K::PercentEq),
             '=' if self.eat('=') => K::Eq2,
+            '=' if self.eat('>') => K::FatArrow,
             '=' => K::Eq,
+            '|' => K::Pipe,
+            '"' => self.open_string(),
             '!' if self.eat('=') => K::BangEq,
             '<' if self.eat('=') => K::LtEq,
             '<' => K::Lt,
@@ -105,6 +149,7 @@ impl Lexer<'_> {
                 self.bump();
                 K::Dot3
             }
+            '.' if self.eat('.') => self.then_eq(K::Dot2, K::Dot2Eq),
             '.' => K::Dot,
             ';' => K::Semicolon,
             ',' => K::Comma,
@@ -112,8 +157,27 @@ impl Lexer<'_> {
             ')' => K::RParen,
             '[' => K::LBracket,
             ']' => K::RBracket,
-            '{' => K::LBrace,
-            '}' => K::RBrace,
+            '{' => {
+                if let Some(Mode::Code { braces }) = self.modes.last_mut() {
+                    *braces += 1;
+                }
+                K::LBrace
+            }
+            '}' => {
+                let in_interpolation = self.modes.len() > 1;
+                match self.modes.last_mut() {
+                    Some(Mode::Code { braces }) if *braces > 0 => {
+                        *braces -= 1;
+                        K::RBrace
+                    }
+                    // The `}` that ends an interpolation, if this code is one.
+                    _ if in_interpolation => {
+                        self.modes.pop();
+                        K::InterpClose
+                    }
+                    _ => K::RBrace,
+                }
+            }
             '$' => K::Dollar,
             '\\' => K::Backslash,
             '#' if self.peek(0) == Some('[') => K::Pound,
@@ -185,19 +249,113 @@ impl Lexer<'_> {
     /// names such as `zlib-ng-devel` and `build-essentials-c++` need no
     /// quoting. That is why binary operators need spaces around them: `a-b`
     /// is a name, and `a - b` a subtraction.
+    ///
+    /// A name directly before a quote is a string's tag.
     fn word(&mut self) -> SyntaxKind {
+        use SyntaxKind as K;
         let start = self.pos - 1;
         self.eat_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+'));
-        match &self.text[start..self.pos] {
-            "true" => SyntaxKind::TrueKw,
-            "false" => SyntaxKind::FalseKw,
-            "and" => SyntaxKind::AndKw,
-            "or" => SyntaxKind::OrKw,
-            "not" => SyntaxKind::NotKw,
-            "let" => SyntaxKind::LetKw,
-            "mut" => SyntaxKind::MutKw,
-            _ => SyntaxKind::Ident,
+        let kind = match &self.text[start..self.pos] {
+            "true" => K::TrueKw,
+            "false" => K::FalseKw,
+            "and" => K::AndKw,
+            "or" => K::OrKw,
+            "not" => K::NotKw,
+            "let" => K::LetKw,
+            "mut" => K::MutKw,
+            "if" => K::IfKw,
+            "else" => K::ElseKw,
+            "for" => K::ForKw,
+            "in" => K::InKw,
+            "while" => K::WhileKw,
+            "match" => K::MatchKw,
+            "break" => K::BreakKw,
+            "continue" => K::ContinueKw,
+            "is" => K::IsKw,
+            "none" => K::NoneKw,
+            _ => K::Ident,
+        };
+        if kind == K::Ident && self.peek(0) == Some('"') {
+            self.raw_next = &self.text[start..self.pos] == "r";
+            return K::StringTag;
         }
+        kind
+    }
+
+    /// Opens a string whose first quote has been taken. A string opens with
+    /// one quote or with three or more; two are an empty string, whose
+    /// second quote closes it.
+    fn open_string(&mut self) -> SyntaxKind {
+        let mut quotes = 1;
+        while self.peek(0) == Some('"') {
+            self.bump();
+            quotes += 1;
+        }
+        if quotes == 2 {
+            // Give back the second quote, which closes the string.
+            self.pos -= 1;
+            quotes = 1;
+        }
+        let raw = std::mem::take(&mut self.raw_next);
+        self.modes.push(Mode::Text { quotes, raw });
+        SyntaxKind::StringOpen
+    }
+
+    /// The next token of the text of a string opened with `quotes` quotes.
+    fn string_token(&mut self, quotes: usize, raw: bool) -> SyntaxKind {
+        let start = self.pos;
+        loop {
+            match self.peek(0) {
+                None => break,
+                Some('"') => {
+                    let run = self.text[self.pos..]
+                        .bytes()
+                        .take_while(|&b| b == b'"')
+                        .count();
+                    if quotes == 1 || run >= quotes {
+                        break;
+                    }
+                    self.pos += run;
+                }
+                Some('{') if !raw => {
+                    if self.peek(1) != Some('{') {
+                        break;
+                    }
+                    self.pos += 2;
+                }
+                Some('}') if !raw && self.peek(1) == Some('}') => self.pos += 2,
+                Some('\\') if !raw => {
+                    // An escape: the character after the `\` is part of it,
+                    // so that `\"` and `\{` never end the text, and so are
+                    // the braces of `\u{…}`.
+                    self.bump();
+                    if self.peek(0).is_some() && self.bump() == 'u' && self.eat('{') {
+                        self.eat_while(|c| !matches!(c, '}' | '"' | '\n' | '\r'));
+                        self.eat('}');
+                    }
+                }
+                Some(_) => {
+                    self.bump();
+                }
+            }
+        }
+        if self.pos > start {
+            return SyntaxKind::StringContent;
+        }
+        if self.peek(0) == Some('{') {
+            self.bump();
+            self.modes.push(Mode::Code { braces: 0 });
+            return SyntaxKind::InterpOpen;
+        }
+        // A closing run: the delimiter's quotes, and any more after them,
+        // which the parser reports.
+        let run = self.text[self.pos..]
+            .bytes()
+            .take_while(|&b| b == b'"')
+            .count();
+        self.pos += if quotes == 1 { 1 } else { run };
+        self.modes.pop();
+        SyntaxKind::StringClose
     }
 }
 
@@ -257,12 +415,11 @@ mod tests {
         assert_eq!(kinds("1."), [(K::IntNumber, "1"), (K::Dot, ".")]);
         assert_eq!(
             kinds("1..2"),
-            [
-                (K::IntNumber, "1"),
-                (K::Dot, "."),
-                (K::Dot, "."),
-                (K::IntNumber, "2")
-            ]
+            [(K::IntNumber, "1"), (K::Dot2, ".."), (K::IntNumber, "2")]
+        );
+        assert_eq!(
+            kinds("1..=2"),
+            [(K::IntNumber, "1"), (K::Dot2Eq, "..="), (K::IntNumber, "2")]
         );
         assert_eq!(kinds("1e+"), [(K::IntNumber, "1e"), (K::Plus, "+")]);
         assert_eq!(
@@ -332,7 +489,8 @@ mod tests {
                 (K::Backslash, "\\"),
             ]
         );
-        assert_eq!(kinds(".."), [(K::Dot, "."), (K::Dot, ".")]);
+        assert_eq!(kinds(".."), [(K::Dot2, "..")]);
+        assert_eq!(kinds("|=>"), [(K::Pipe, "|"), (K::FatArrow, "=>")]);
     }
 
     #[test]
@@ -421,6 +579,174 @@ mod tests {
                 (K::MutKw, "mut"),
                 (K::Whitespace, " "),
                 (K::Ident, "let-x"),
+            ]
+        );
+    }
+
+    #[test]
+    fn strings_are_split_into_quotes_and_text() {
+        use SyntaxKind as K;
+        assert_eq!(
+            kinds(r#""a b" 1"#),
+            [
+                (K::StringOpen, "\""),
+                (K::StringContent, "a b"),
+                (K::StringClose, "\""),
+                (K::Whitespace, " "),
+                (K::IntNumber, "1"),
+            ]
+        );
+        // Two quotes are an empty string.
+        assert_eq!(
+            kinds(r#""""#),
+            [(K::StringOpen, "\""), (K::StringClose, "\"")]
+        );
+        // An escaped quote is text.
+        assert_eq!(
+            kinds(r#""a\"b""#),
+            [
+                (K::StringOpen, "\""),
+                (K::StringContent, r#"a\"b"#),
+                (K::StringClose, "\""),
+            ]
+        );
+    }
+
+    #[test]
+    fn longer_delimiters_hold_shorter_runs_of_quotes() {
+        use SyntaxKind as K;
+        assert_eq!(
+            kinds(r#""""say "hi" """"#),
+            [
+                (K::StringOpen, r#"""""#),
+                (K::StringContent, r#"say "hi" "#),
+                (K::StringClose, r#"""""#),
+            ]
+        );
+        // A run longer than the delimiter closes the string, and the parser
+        // reports it.
+        assert_eq!(
+            kinds(r#""""a"""""#),
+            [
+                (K::StringOpen, r#"""""#),
+                (K::StringContent, "a"),
+                (K::StringClose, r#""""""#),
+            ]
+        );
+    }
+
+    #[test]
+    fn interpolations_are_code() {
+        use SyntaxKind as K;
+        assert_eq!(
+            kinds(r#""a{ {x}.y }b{{c}}""#),
+            [
+                (K::StringOpen, "\""),
+                (K::StringContent, "a"),
+                (K::InterpOpen, "{"),
+                (K::Whitespace, " "),
+                (K::LBrace, "{"),
+                (K::Ident, "x"),
+                (K::RBrace, "}"),
+                (K::Dot, "."),
+                (K::Ident, "y"),
+                (K::Whitespace, " "),
+                (K::InterpClose, "}"),
+                (K::StringContent, "b{{c}}"),
+                (K::StringClose, "\""),
+            ]
+        );
+        // A string inside an interpolation.
+        assert_eq!(
+            kinds(r#""{"}"}""#),
+            [
+                (K::StringOpen, "\""),
+                (K::InterpOpen, "{"),
+                (K::StringOpen, "\""),
+                (K::StringContent, "}"),
+                (K::StringClose, "\""),
+                (K::InterpClose, "}"),
+                (K::StringClose, "\""),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_name_before_a_quote_is_a_tag() {
+        use SyntaxKind as K;
+        assert_eq!(
+            kinds(r#"r"a\{b}" sh"{c}""#),
+            [
+                (K::StringTag, "r"),
+                (K::StringOpen, "\""),
+                (K::StringContent, r"a\{b}"),
+                (K::StringClose, "\""),
+                (K::Whitespace, " "),
+                (K::StringTag, "sh"),
+                (K::StringOpen, "\""),
+                (K::InterpOpen, "{"),
+                (K::Ident, "c"),
+                (K::InterpClose, "}"),
+                (K::StringClose, "\""),
+            ]
+        );
+        // A raw string's text runs to the first quote.
+        assert_eq!(
+            kinds(r#"r"a\"b"#),
+            [
+                (K::StringTag, "r"),
+                (K::StringOpen, "\""),
+                (K::StringContent, r"a\"),
+                (K::StringClose, "\""),
+                (K::Ident, "b"),
+            ]
+        );
+        // A keyword is never a tag.
+        assert_eq!(
+            kinds(r#"not"a""#),
+            [
+                (K::NotKw, "not"),
+                (K::StringOpen, "\""),
+                (K::StringContent, "a"),
+                (K::StringClose, "\""),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unclosed_string_runs_to_the_end() {
+        use SyntaxKind as K;
+        assert_eq!(
+            kinds("\"ab\nc"),
+            [(K::StringOpen, "\""), (K::StringContent, "ab\nc")]
+        );
+    }
+
+    #[test]
+    fn control_keywords() {
+        use SyntaxKind as K;
+        assert_eq!(
+            kinds("if else for in while match break continue is none"),
+            [
+                (K::IfKw, "if"),
+                (K::Whitespace, " "),
+                (K::ElseKw, "else"),
+                (K::Whitespace, " "),
+                (K::ForKw, "for"),
+                (K::Whitespace, " "),
+                (K::InKw, "in"),
+                (K::Whitespace, " "),
+                (K::WhileKw, "while"),
+                (K::Whitespace, " "),
+                (K::MatchKw, "match"),
+                (K::Whitespace, " "),
+                (K::BreakKw, "break"),
+                (K::Whitespace, " "),
+                (K::ContinueKw, "continue"),
+                (K::Whitespace, " "),
+                (K::IsKw, "is"),
+                (K::Whitespace, " "),
+                (K::NoneKw, "none"),
             ]
         );
     }

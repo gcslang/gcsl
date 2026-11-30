@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(r#\"\"1\" < 2\"#)"
+---
+error: `<` cannot compare a `String` and an `Int`
+  ╭▸ input:1:1
+  │
+1 │ "1" < 2
+  │ ┬──━━━┬
+  │ │     │
+  │ │     this is an `Int`
+  ╰╴this is a `String`

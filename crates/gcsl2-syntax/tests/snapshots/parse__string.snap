@@ -1,0 +1,10 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(r#\"\"hello\"\"#)"
+---
+Root@0..7
+  ExprStmt@0..7
+    StringExpr@0..7
+      StringOpen@0..1 "\""
+      StringContent@1..6 "hello"
+      StringClose@6..7 "\""

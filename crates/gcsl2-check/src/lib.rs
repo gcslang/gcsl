@@ -24,6 +24,7 @@
 
 mod block;
 mod expr;
+mod string;
 mod suggest;
 mod ty;
 

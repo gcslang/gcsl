@@ -1,0 +1,15 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(r#\"\"\\d+\"\"#)"
+---
+error: `\d` is not an escape
+  ╭▸ input:1:2
+  │
+1 │ "\d+"
+  │  ━━
+  │
+  ╰ help: the escapes are `\n`, `\r`, `\t`, `\\`, `\"` and `\u{…}`
+help: to write a backslash, double it
+  ╭╴
+1 │ "\\d+"
+  ╰╴ +

@@ -1,0 +1,38 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(r#\"\"a{x\"\"#)"
+---
+Root@0..5
+  ExprStmt@0..5
+    StringExpr@0..5
+      StringOpen@0..1 "\""
+      StringContent@1..2 "a"
+      Interpolation@2..5
+        InterpOpen@2..3 "{"
+        StringExpr@3..5
+          StringTag@3..4 "x"
+          StringOpen@4..5 "\""
+
+error: this string is never closed
+  ╭▸ input:1:5
+  │
+1 │ "a{x"
+  │     ━
+  │
+  ╰ note: a string can span lines, so it runs to the end of the file
+
+error: expected `}`
+  ╭▸ input:1:6
+  │
+1 │ "a{x"
+  │   ┬  ━
+  │   │
+  ╰╴  to close this
+
+error: this string is never closed
+  ╭▸ input:1:1
+  │
+1 │ "a{x"
+  │ ━
+  │
+  ╰ note: a string can span lines, so it runs to the end of the file

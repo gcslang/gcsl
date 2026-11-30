@@ -1,0 +1,16 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(r#\"\"{\"in\"}\"\"#)"
+---
+Root@0..8
+  ExprStmt@0..8
+    StringExpr@0..8
+      StringOpen@0..1 "\""
+      Interpolation@1..7
+        InterpOpen@1..2 "{"
+        StringExpr@2..6
+          StringOpen@2..3 "\""
+          StringContent@3..5 "in"
+          StringClose@5..6 "\""
+        InterpClose@6..7 "}"
+      StringClose@7..8 "\""

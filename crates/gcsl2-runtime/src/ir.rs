@@ -187,6 +187,8 @@ pub enum CmpKind {
     FloatInt,
     /// Booleans, for `==` and `!=` only.
     Bool,
+    /// Strings, by their code points.
+    String,
 }
 
 /// What a node computes.
@@ -221,6 +223,17 @@ pub enum NodeKind {
     Object(ObjectNode),
     /// The field at an index of an object, computed if it has not been.
     Field(NodeId, u32),
+    /// A string made of text and the text of values: `texts[0]`, then the
+    /// first value's text, then `texts[1]`, and so on. There is one more
+    /// text than values, and each value is a string, a number or a boolean.
+    Interpolate {
+        /// The text around the values.
+        texts: Vec<Arc<str>>,
+        /// The values, in order.
+        values: Vec<NodeId>,
+    },
+    /// Two strings joined.
+    Join(NodeId, NodeId),
 }
 
 impl NodeKind {
@@ -238,8 +251,10 @@ impl NodeKind {
             NodeKind::Arith(_, _, lhs, rhs)
             | NodeKind::Compare(_, _, lhs, rhs)
             | NodeKind::And(lhs, rhs)
-            | NodeKind::Or(lhs, rhs) => (Some(*lhs), Some(*rhs), &[]),
+            | NodeKind::Or(lhs, rhs)
+            | NodeKind::Join(lhs, rhs) => (Some(*lhs), Some(*rhs), &[]),
             NodeKind::Chain(operands, _) => (None, None, operands),
+            NodeKind::Interpolate { values, .. } => (None, None, values),
         };
         first.into_iter().chain(second).chain(rest.iter().copied())
     }
@@ -341,6 +356,11 @@ impl ProgramBuilder {
                 "a chain has at least three operands, one more than its comparisons"
             ),
             NodeKind::Load(slot) => self.check_slot(*slot),
+            NodeKind::Interpolate { texts, values } => assert_eq!(
+                texts.len(),
+                values.len() + 1,
+                "an interpolation has one more text than values"
+            ),
             NodeKind::Object(object) => {
                 assert_eq!(
                     object.shape.fields().len(),

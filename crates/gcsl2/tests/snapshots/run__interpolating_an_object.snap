@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let o = { a = 1 }\\n\\\"{o}\\\"\")"
+---
+error: this value cannot be interpolated into a string
+  ╭▸ input:2:3
+  │
+2 │ "{o}"
+  │   ━ this is an object, `{ a: Int }`
+  │
+  ╰ note: only strings, numbers and booleans can be interpolated so far

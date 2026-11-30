@@ -1,0 +1,18 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(r#\"\"\\u{110000}\"\"#)"
+---
+Root@0..12
+  ExprStmt@0..12
+    StringExpr@0..12
+      StringOpen@0..1 "\""
+      StringContent@1..11 "\\u{110000}"
+      StringClose@11..12 "\""
+
+error: `110000` is not a Unicode character
+  ╭▸ input:1:2
+  │
+1 │ "\u{110000}"
+  │  ━━━━━━━━━━
+  │
+  ╰ help: a code point must be at most `10FFFF`, and not a surrogate

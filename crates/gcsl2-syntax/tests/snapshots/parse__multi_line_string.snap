@@ -1,0 +1,10 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"\\\"\\\"\\\"\\n  a\\n  \\\"\\\"\\\"\")"
+---
+Root@0..13
+  ExprStmt@0..13
+    StringExpr@0..13
+      StringOpen@0..3 "\"\"\""
+      StringContent@3..10 "\n  a\n  "
+      StringClose@10..13 "\"\"\""

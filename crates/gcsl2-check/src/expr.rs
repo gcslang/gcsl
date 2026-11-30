@@ -45,6 +45,7 @@ impl Checker {
             Expr::Prefix(prefix) => self.prefix(prefix),
             Expr::Binary(binary) => self.binary(binary),
             Expr::Comparison(comparison) => self.comparison(comparison),
+            Expr::String(string) => self.string(string),
         }
     }
 
@@ -219,6 +220,14 @@ impl Checker {
             BinaryOp::Pow => ArithOp::Pow,
             BinaryOp::And | BinaryOp::Or => return self.logical(op, operands, span),
         };
+        if op == BinaryOp::Add && operands.left.ty == Ty::String && operands.right.ty == Ty::String
+        {
+            let node = self.add(
+                NodeKind::Join(operands.left.node, operands.right.node),
+                span,
+            );
+            return Typed::new(node, Ty::String);
+        }
         self.arith(arith, operands, span).unwrap_or_else(|| {
             self.not_numbers(op.symbol(), operands);
             Typed::ERROR
@@ -365,12 +374,42 @@ impl Checker {
             return;
         }
 
-        // Otherwise an operator that needs numbers was given something else.
-        if left_is_number {
-            self.wrong_operands(symbol, "numbers", right, None);
+        // `+` and the orderings also work on strings, but not on a string
+        // and a number.
+        let takes_strings = matches!(symbol, "+" | "<" | "<=" | ">" | ">=");
+        let wanted = if takes_strings {
+            "numbers and strings"
         } else {
-            let also = (!right_is_number).then_some(right);
-            self.wrong_operands(symbol, "numbers", left, also);
+            "numbers"
+        };
+        let fits = |ty: &Ty| ty.num_kind().is_some() || (takes_strings && *ty == Ty::String);
+        if takes_strings && fits(&left.ty) && fits(&right.ty) {
+            let verb = if symbol == "+" { "join" } else { "compare" };
+            let mut diagnostic = Diagnostic::error(
+                format!(
+                    "`{symbol}` cannot {verb} {} and {}",
+                    left.ty.with_article(),
+                    right.ty.with_article()
+                ),
+                left.span.cover(right.span),
+            )
+            .with_label(left.span, format!("this is {}", left.ty.with_article()))
+            .with_label(right.span, format!("this is {}", right.ty.with_article()));
+            if symbol == "+" {
+                diagnostic = diagnostic.with_help(
+                    "to put a value in a string, interpolate it, as in `\"total: {n}\"`",
+                );
+            }
+            self.report(diagnostic);
+            return;
+        }
+
+        // Otherwise the operator was given something it does not work on.
+        if fits(&left.ty) {
+            self.wrong_operands(symbol, wanted, right, None);
+        } else {
+            let also = (!fits(&right.ty)).then_some(right);
+            self.wrong_operands(symbol, wanted, left, also);
         }
     }
 
@@ -420,8 +459,8 @@ fn cmp_op(op: CompareOp) -> CmpOp {
 }
 
 /// How `op` compares values of types `left` and `right`, if it can.
-/// Numbers of either kind compare with each other exactly; booleans compare
-/// with booleans for equality only.
+/// Numbers of either kind compare with each other exactly; strings compare
+/// with strings; booleans compare with booleans for equality only.
 fn cmp_kind(op: CmpOp, left: &Ty, right: &Ty) -> Option<CmpKind> {
     Some(match (left, right) {
         (Ty::Int, Ty::Int) => CmpKind::Int,
@@ -429,6 +468,7 @@ fn cmp_kind(op: CmpOp, left: &Ty, right: &Ty) -> Option<CmpKind> {
         (Ty::Int, Ty::Float) => CmpKind::IntFloat,
         (Ty::Float, Ty::Int) => CmpKind::FloatInt,
         (Ty::Bool, Ty::Bool) if matches!(op, CmpOp::Eq | CmpOp::Ne) => CmpKind::Bool,
+        (Ty::String, Ty::String) => CmpKind::String,
         _ => return None,
     })
 }

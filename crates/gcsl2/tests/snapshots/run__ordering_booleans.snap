@@ -1,8 +1,8 @@
 ---
-source: crates/gcsl2/tests/eval.rs
+source: crates/gcsl2/tests/run.rs
 expression: "failure(\"true < false\")"
 ---
-error: `<` works on numbers, not `Bool`
+error: `<` works on numbers and strings, not `Bool`
   ╭▸ input:1:1
   │
 1 │ true < false

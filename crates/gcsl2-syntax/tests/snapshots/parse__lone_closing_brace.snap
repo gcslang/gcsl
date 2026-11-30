@@ -1,0 +1,22 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(r#\"\"a}b\"\"#)"
+---
+Root@0..5
+  ExprStmt@0..5
+    StringExpr@0..5
+      StringOpen@0..1 "\""
+      StringContent@1..4 "a}b"
+      StringClose@4..5 "\""
+
+error: a `}` in a string must be doubled
+  ╭▸ input:1:3
+  │
+1 │ "a}b"
+  │   ━
+  │
+  ╰ help: `{` starts an interpolation, and `}` ends one
+help: to write a brace, double it
+  ╭╴
+1 │ "a}}b"
+  ╰╴   +

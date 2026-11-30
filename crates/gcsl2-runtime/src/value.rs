@@ -16,6 +16,8 @@ pub enum Value {
     Float(Float),
     /// `true` or `false`.
     Bool(bool),
+    /// Text: a sequence of Unicode code points.
+    String(Arc<str>),
     /// An object.
     Object(Object),
 }
@@ -127,9 +129,44 @@ impl Value {
     pub fn is_empty_object(&self) -> bool {
         matches!(self, Value::Object(object) if object.is_empty())
     }
+
+    /// The text the value stands for in a string it is interpolated into,
+    /// if it has one: a string's own text, or a number or boolean as it is
+    /// written.
+    pub fn to_text(&self) -> Option<String> {
+        match self {
+            Value::String(text) => Some(text.to_string()),
+            Value::Int(value) => Some(value.to_string()),
+            Value::Float(value) => Some(value.to_string()),
+            Value::Bool(value) => Some(value.to_string()),
+            Value::Object(_) => None,
+        }
+    }
 }
 
-/// Shows a value as it would be written: `{ a = 1; b = 2.5 }`.
+/// Writes `text` as a string literal that stands for it: in quotes, with
+/// escapes for quotes, backslashes and control characters, and braces
+/// doubled so that they are not read as interpolations.
+fn write_string_literal(f: &mut impl fmt::Write, text: &str) -> fmt::Result {
+    f.write_char('"')?;
+    for c in text.chars() {
+        match c {
+            '"' => f.write_str("\\\"")?,
+            '\\' => f.write_str("\\\\")?,
+            '\n' => f.write_str("\\n")?,
+            '\r' => f.write_str("\\r")?,
+            '\t' => f.write_str("\\t")?,
+            '{' => f.write_str("{{")?,
+            '}' => f.write_str("}}")?,
+            c if c.is_control() => write!(f, "\\u{{{:X}}}", u32::from(c))?,
+            c => f.write_char(c)?,
+        }
+    }
+    f.write_char('"')
+}
+
+/// Shows a value in its debug form, as it would be written: `{ a = 1; b =
+/// "x" }`.
 ///
 /// The value must have been computed in full, as [`evaluate`] does; a field
 /// that has not been computed shows as `…`. Writing does not recurse, so
@@ -157,6 +194,7 @@ impl fmt::Display for Value {
                 Value::Int(value) => write!(f, "{value}")?,
                 Value::Float(value) => write!(f, "{value}")?,
                 Value::Bool(value) => write!(f, "{value}")?,
+                Value::String(text) => write_string_literal(f, &text)?,
                 Value::Object(object) if object.is_empty() => f.write_str("{}")?,
                 Value::Object(object) => {
                     // Pushed in reverse, so that they are written in order.

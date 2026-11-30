@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(r#\"\"a\" - \"b\"\"#)"
+---
+error: `-` works on numbers, not `String`
+  ╭▸ input:1:1
+  │
+1 │ "a" - "b"
+  │ ┯━━   ─── this is a `String`
+  │ │
+  ╰╴this is a `String`

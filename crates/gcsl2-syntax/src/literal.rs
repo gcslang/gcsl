@@ -1,4 +1,4 @@
-//! The exact form of number literals.
+//! The exact form of number literals. Strings are in [`crate::string`].
 //!
 //! The lexer splits numbers loosely; this module decides whether a number
 //! token is well formed and, if so, what it says.
@@ -29,7 +29,7 @@ pub enum Number {
     Float(String),
 }
 
-/// What is wrong with a malformed number literal.
+/// What is wrong with a malformed literal.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct LiteralError {
     /// The part of the literal at fault, relative to its start.
@@ -38,19 +38,48 @@ pub struct LiteralError {
     pub message: String,
     /// How to fix it, if there is something useful to say.
     pub help: Option<String>,
+    /// A fix that replaces the part at fault, if there is one.
+    pub fix: Option<LiteralFix>,
+}
+
+/// A fix for a [`LiteralError`]: text to put in place of the part at
+/// fault.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct LiteralFix {
+    /// What the fix does.
+    pub message: String,
+    /// What to put in place of the part at fault.
+    pub replacement: String,
+    /// Whether the fix is certainly what was meant, rather than a guess.
+    pub certain: bool,
 }
 
 impl LiteralError {
-    fn new(start: usize, end: usize, message: impl Into<String>) -> Self {
+    pub(crate) fn new(start: usize, end: usize, message: impl Into<String>) -> Self {
         Self {
             range: range(start, end),
             message: message.into(),
             help: None,
+            fix: None,
         }
     }
 
-    fn with_help(mut self, help: impl Into<String>) -> Self {
+    pub(crate) fn with_help(mut self, help: impl Into<String>) -> Self {
         self.help = Some(help.into());
+        self
+    }
+
+    pub(crate) fn with_fix(
+        mut self,
+        message: impl Into<String>,
+        replacement: impl Into<String>,
+        certain: bool,
+    ) -> Self {
+        self.fix = Some(LiteralFix {
+            message: message.into(),
+            replacement: replacement.into(),
+            certain,
+        });
         self
     }
 }

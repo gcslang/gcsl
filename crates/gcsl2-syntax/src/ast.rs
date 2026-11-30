@@ -261,6 +261,8 @@ pub enum Expr {
     Binary(BinaryExpr),
     /// A comparison, or a chain of them.
     Comparison(ComparisonExpr),
+    /// A string.
+    String(StringExpr),
 }
 
 impl Expr {
@@ -275,6 +277,7 @@ impl Expr {
             SyntaxKind::PrefixExpr => Expr::Prefix(PrefixExpr(node)),
             SyntaxKind::BinaryExpr => Expr::Binary(BinaryExpr(node)),
             SyntaxKind::ComparisonExpr => Expr::Comparison(ComparisonExpr(node)),
+            SyntaxKind::StringExpr => Expr::String(StringExpr(node)),
             _ => return None,
         })
     }
@@ -290,6 +293,7 @@ impl Expr {
             Expr::Prefix(expr) => &expr.0,
             Expr::Binary(expr) => &expr.0,
             Expr::Comparison(expr) => &expr.0,
+            Expr::String(expr) => &expr.0,
         }
     }
 }
@@ -533,6 +537,68 @@ impl BinaryExpr {
     }
 }
 
+/// A string: `"…"`, perhaps tagged, as in `r"…"`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct StringExpr(SyntaxNode);
+
+/// A part of a string.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum StringPart {
+    /// Text, as written.
+    Text(SyntaxToken),
+    /// `{expression}`.
+    Interpolation(Interpolation),
+}
+
+impl StringExpr {
+    /// The tag before the opening quotes, if any.
+    pub fn tag(&self) -> Option<SyntaxToken> {
+        token(&self.0, SyntaxKind::StringTag)
+    }
+
+    /// The opening quotes.
+    pub fn open(&self) -> Option<SyntaxToken> {
+        token(&self.0, SyntaxKind::StringOpen)
+    }
+
+    /// Whether the string is raw: tagged `r`, with no escapes and no
+    /// interpolations.
+    pub fn is_raw(&self) -> bool {
+        self.tag().is_some_and(|tag| tag.text() == "r")
+    }
+
+    /// Whether the string has its closing quotes.
+    pub fn is_closed(&self) -> bool {
+        token(&self.0, SyntaxKind::StringClose).is_some()
+    }
+
+    /// The text and interpolations between the quotes, in order.
+    pub fn parts(&self) -> impl Iterator<Item = StringPart> {
+        self.0
+            .children_with_tokens()
+            .filter_map(|element| match element {
+                rowan::NodeOrToken::Token(token) if token.kind() == SyntaxKind::StringContent => {
+                    Some(StringPart::Text(token))
+                }
+                rowan::NodeOrToken::Node(node) if node.kind() == SyntaxKind::Interpolation => {
+                    Some(StringPart::Interpolation(Interpolation(node)))
+                }
+                _ => None,
+            })
+    }
+}
+
+/// `{expression}` in a string.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct Interpolation(SyntaxNode);
+
+impl Interpolation {
+    /// The expression.
+    pub fn expr(&self) -> Option<Expr> {
+        self.0.children().find_map(Expr::cast)
+    }
+}
+
 /// The node's own tokens, not those of its children.
 fn tokens(node: &SyntaxNode) -> impl Iterator<Item = SyntaxToken> {
     node.children_with_tokens()
@@ -575,5 +641,7 @@ syntax_accessors!(
     FieldExpr,
     PrefixExpr,
     BinaryExpr,
-    ComparisonExpr
+    ComparisonExpr,
+    StringExpr,
+    Interpolation
 );

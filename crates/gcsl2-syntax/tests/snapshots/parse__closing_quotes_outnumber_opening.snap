@@ -1,0 +1,20 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(r#\"\"\"\"a\"\"\"\"\"#)"
+---
+Root@0..8
+  ExprStmt@0..8
+    StringExpr@0..8
+      StringOpen@0..3 "\"\"\""
+      StringContent@3..4 "a"
+      StringClose@4..8 "\"\"\"\""
+
+error: this string closes with more quotes than it opens with
+  ╭▸ input:1:5
+  │
+1 │ """a""""
+  │ ┬── ━━━━
+  │ │
+  │ it opens here
+  │
+  ╰ help: to end the text with a quote, escape it as `\"`, or open and close the string with more quotes
