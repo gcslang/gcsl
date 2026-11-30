@@ -4,6 +4,8 @@
 //! into source text through [`Span`]s. A [`SourceMap`] owns that text. The
 //! model is independent of how it is shown: [`render`] shows diagnostics in a
 //! terminal, and other consumers, such as an editor, can read them directly.
+//! A diagnostic can carry [`Suggestion`]s: fixes precise enough for an editor
+//! or a tool to apply on its own.
 
 mod render;
 
@@ -112,11 +114,31 @@ pub struct Label {
     pub message: String,
 }
 
+/// A replacement of a span of source text.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Edit {
+    /// The text to replace; empty to insert.
+    pub span: Span,
+    /// What to put in its place.
+    pub replacement: String,
+}
+
+/// A fix that can be applied mechanically: an editor can offer it as a quick
+/// fix, and a tool can apply it without asking.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Suggestion {
+    /// What the fix does.
+    pub message: String,
+    /// The edits that make it, which do not overlap.
+    pub edits: Vec<Edit>,
+}
+
 /// A problem with a program.
 ///
 /// A diagnostic always points at the place most responsible for the problem,
 /// its primary label. Secondary labels point at related places, notes add
-/// context, and help suggests what to do.
+/// context, help suggests what to do, and suggestions are fixes that can be
+/// applied mechanically.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Diagnostic {
     /// How serious it is.
@@ -129,8 +151,10 @@ pub struct Diagnostic {
     pub secondary: Vec<Label>,
     /// Context that has no place of its own in the source.
     pub notes: Vec<String>,
-    /// Suggestions for fixing the problem.
+    /// Advice on fixing the problem.
     pub help: Vec<String>,
+    /// Fixes that can be applied mechanically.
+    pub suggestions: Vec<Suggestion>,
 }
 
 impl Diagnostic {
@@ -155,6 +179,7 @@ impl Diagnostic {
             secondary: Vec::new(),
             notes: Vec::new(),
             help: Vec::new(),
+            suggestions: Vec::new(),
         }
     }
 
@@ -186,6 +211,24 @@ impl Diagnostic {
     #[must_use]
     pub fn with_help(mut self, help: impl Into<String>) -> Self {
         self.help.push(help.into());
+        self
+    }
+
+    /// Adds a fix made of one edit.
+    #[must_use]
+    pub fn with_suggestion(
+        mut self,
+        message: impl Into<String>,
+        span: Span,
+        replacement: impl Into<String>,
+    ) -> Self {
+        self.suggestions.push(Suggestion {
+            message: message.into(),
+            edits: vec![Edit {
+                span,
+                replacement: replacement.into(),
+            }],
+        });
         self
     }
 

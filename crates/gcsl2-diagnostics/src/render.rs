@@ -1,9 +1,9 @@
 //! Showing diagnostics in a terminal.
 
 use annotate_snippets::renderer::DecorStyle;
-use annotate_snippets::{AnnotationKind, Group, Level, Renderer, Snippet};
+use annotate_snippets::{AnnotationKind, Group, Level, Patch, Renderer, Snippet};
 
-use crate::{Diagnostic, FileId, Label, Severity, SourceMap};
+use crate::{Diagnostic, FileId, Label, Severity, SourceMap, Suggestion};
 
 /// Whether rendered diagnostics use terminal colors.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -25,10 +25,45 @@ pub fn render(diagnostics: &[Diagnostic], sources: &SourceMap, color: Color) -> 
 
     let mut out = String::new();
     for diagnostic in diagnostics {
-        out.push_str(&renderer.render(&[group(diagnostic, sources)]));
+        let mut report = vec![group(diagnostic, sources)];
+        report.extend(
+            diagnostic
+                .suggestions
+                .iter()
+                .map(|suggestion| suggested(suggestion, sources)),
+        );
+        out.push_str(&renderer.render(&report));
         out.push_str("\n\n");
     }
     out
+}
+
+/// A suggestion, shown as the source with its edits made.
+fn suggested<'a>(suggestion: &'a Suggestion, sources: &'a SourceMap) -> Group<'a> {
+    let mut group = Group::with_title(Level::HELP.secondary_title(suggestion.message.as_str()));
+    let mut files: Vec<FileId> = Vec::new();
+    for edit in &suggestion.edits {
+        if !files.contains(&edit.span.file) {
+            files.push(edit.span.file);
+        }
+    }
+    for file in files {
+        let source = sources.file(file);
+        let mut snippet = Snippet::source(&**source.text()).path(source.name());
+        for edit in suggestion
+            .edits
+            .iter()
+            .filter(|edit| edit.span.file == file)
+        {
+            let range = edit.span.range;
+            snippet = snippet.patch(Patch::new(
+                range.start().into()..range.end().into(),
+                edit.replacement.as_str(),
+            ));
+        }
+        group = group.element(snippet);
+    }
+    group
 }
 
 fn group<'a>(diagnostic: &'a Diagnostic, sources: &'a SourceMap) -> Group<'a> {
