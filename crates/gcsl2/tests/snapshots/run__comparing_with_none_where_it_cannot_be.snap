@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"1 == none\")"
+---
+error: `==` cannot compare `Int` with `None`
+  ╭▸ input:1:6
+  │
+1 │ 1 == none
+  │ ┬    ━━━━ this is `none`
+  │ │
+  ╰╴this is an `Int`

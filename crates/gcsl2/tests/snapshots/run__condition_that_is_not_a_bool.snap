@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"if 1 { 2 }\")"
+---
+error: the condition of `if` must be a `Bool`, not an `Int`
+  ╭▸ input:1:4
+  │
+1 │ if 1 { 2 }
+  │    ━ this is an `Int`
+  │
+  ╰ note: nothing but `true` and `false` is treated as true or false

@@ -1,0 +1,8 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"none\")"
+---
+Root@0..4
+  ExprStmt@0..4
+    Literal@0..4
+      NoneKw@0..4 "none"

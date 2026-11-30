@@ -130,6 +130,20 @@ cases! {
     empty_interpolation: r#""{}""#,
     closing_quotes_outnumber_opening: r#""""a"""""#,
     string_needs_a_space_after_an_operator: r#"x = "a" +"b""#,
+
+    // Control flow.
+    none: "none",
+    if_else_chain: "if a { 1 } else if b { 2 } else { 3 }",
+    if_without_else: "if a { x := 1 }",
+    if_without_a_condition: "if { 1 }",
+    if_without_a_body: "if a 1",
+    else_on_the_next_line: "if a {\n  1\n}\nelse {\n  2\n}",
+    a_brace_after_the_condition_starts_the_body: "if a == {} { 1 }",
+    braces_in_parentheses_in_a_condition: "if (a == {}) { 1 }",
+    is_a_type: "x is Int",
+    is_a_union_of_literals: r#"x is "debug" | -1 | none"#,
+    is_an_object_type: "x is { a: Int }",
+    is_after_a_comparison: "a < b is Bool",
 }
 
 #[test]

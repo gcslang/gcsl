@@ -263,6 +263,10 @@ pub enum Expr {
     Comparison(ComparisonExpr),
     /// A string.
     String(StringExpr),
+    /// `if c { … } else { … }`.
+    If(IfExpr),
+    /// `x is T`.
+    Is(IsExpr),
 }
 
 impl Expr {
@@ -278,6 +282,8 @@ impl Expr {
             SyntaxKind::BinaryExpr => Expr::Binary(BinaryExpr(node)),
             SyntaxKind::ComparisonExpr => Expr::Comparison(ComparisonExpr(node)),
             SyntaxKind::StringExpr => Expr::String(StringExpr(node)),
+            SyntaxKind::IfExpr => Expr::If(IfExpr(node)),
+            SyntaxKind::IsExpr => Expr::Is(IsExpr(node)),
             _ => return None,
         })
     }
@@ -294,11 +300,13 @@ impl Expr {
             Expr::Binary(expr) => &expr.0,
             Expr::Comparison(expr) => &expr.0,
             Expr::String(expr) => &expr.0,
+            Expr::If(expr) => &expr.0,
+            Expr::Is(expr) => &expr.0,
         }
     }
 }
 
-/// A number or `true` or `false`.
+/// A number, `true`, `false` or `none`.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Literal(SyntaxNode);
 
@@ -599,6 +607,162 @@ impl Interpolation {
     }
 }
 
+/// `if c { … }`, perhaps with `else { … }` or `else if …`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct IfExpr(SyntaxNode);
+
+/// What follows `else`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum ElseBranch {
+    /// `else { … }`.
+    Block(BlockExpr),
+    /// `else if …`.
+    If(IfExpr),
+}
+
+impl IfExpr {
+    /// The expressions before `else`, or all of them if there is none.
+    fn before_else(&self) -> Vec<Expr> {
+        let end = token(&self.0, SyntaxKind::ElseKw).map_or(self.0.text_range().end(), |token| {
+            token.text_range().start()
+        });
+        self.0
+            .children()
+            .filter(|node| node.text_range().end() <= end)
+            .filter_map(Expr::cast)
+            .collect()
+    }
+
+    /// The condition.
+    pub fn condition(&self) -> Option<Expr> {
+        match &self.before_else()[..] {
+            [condition, _] => Some(condition.clone()),
+            // A lone block is the body: a condition never starts with `{`.
+            [Expr::Block(_)] | [] => None,
+            [condition] => Some(condition.clone()),
+            _ => None,
+        }
+    }
+
+    /// The block run when the condition is `true`.
+    pub fn then_branch(&self) -> Option<BlockExpr> {
+        match self.before_else().last() {
+            Some(Expr::Block(block)) => Some(block.clone()),
+            _ => None,
+        }
+    }
+
+    /// The `else` token, if there is one.
+    pub fn else_token(&self) -> Option<SyntaxToken> {
+        token(&self.0, SyntaxKind::ElseKw)
+    }
+
+    /// What follows `else`, if anything does.
+    pub fn else_branch(&self) -> Option<ElseBranch> {
+        let after = self.else_token()?.text_range().end();
+        self.0
+            .children()
+            .filter(|node| node.text_range().start() >= after)
+            .find_map(|node| match Expr::cast(node)? {
+                Expr::Block(block) => Some(ElseBranch::Block(block)),
+                Expr::If(expr) => Some(ElseBranch::If(expr)),
+                _ => None,
+            })
+    }
+}
+
+/// `x is T`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct IsExpr(SyntaxNode);
+
+impl IsExpr {
+    /// The value tested.
+    pub fn operand(&self) -> Option<Expr> {
+        let is = token(&self.0, SyntaxKind::IsKw)?.text_range().start();
+        self.0
+            .children()
+            .filter(|node| node.text_range().end() <= is)
+            .find_map(Expr::cast)
+    }
+
+    /// The type it is tested against.
+    pub fn ty(&self) -> Option<TypeExpr> {
+        let is = token(&self.0, SyntaxKind::IsKw)?.text_range().end();
+        self.0
+            .children()
+            .filter(|node| node.text_range().start() >= is)
+            .find_map(TypeExpr::cast)
+    }
+}
+
+/// A type, as written.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum TypeExpr {
+    /// A type's name, such as `Int`.
+    Name(NameRef),
+    /// A literal, such as `"debug"`.
+    Literal(LiteralType),
+    /// `A | B`.
+    Union(UnionType),
+}
+
+impl TypeExpr {
+    /// `node` as a type, if it is one.
+    pub fn cast(node: SyntaxNode) -> Option<Self> {
+        Some(match node.kind() {
+            SyntaxKind::NameRef => TypeExpr::Name(NameRef(node)),
+            SyntaxKind::LiteralType => TypeExpr::Literal(LiteralType(node)),
+            SyntaxKind::UnionType => TypeExpr::Union(UnionType(node)),
+            _ => return None,
+        })
+    }
+
+    /// The underlying node.
+    pub fn syntax(&self) -> &SyntaxNode {
+        match self {
+            TypeExpr::Name(ty) => &ty.0,
+            TypeExpr::Literal(ty) => &ty.0,
+            TypeExpr::Union(ty) => &ty.0,
+        }
+    }
+}
+
+/// A literal used as a type: a number, perhaps negated, a string, `true`,
+/// `false` or `none`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct LiteralType(SyntaxNode);
+
+impl LiteralType {
+    /// The literal's token, unless it is a string.
+    pub fn token(&self) -> Option<SyntaxToken> {
+        tokens(&self.0).find(|token| !token.kind().is_trivia() && token.kind() != SyntaxKind::Minus)
+    }
+
+    /// Whether a `-` negates the number.
+    pub fn is_negated(&self) -> bool {
+        token(&self.0, SyntaxKind::Minus).is_some()
+    }
+
+    /// The string, if the literal is one.
+    pub fn string(&self) -> Option<StringExpr> {
+        self.0.children().find_map(|node| match Expr::cast(node)? {
+            Expr::String(string) => Some(string),
+            _ => None,
+        })
+    }
+}
+
+/// `A | B`, a type.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct UnionType(SyntaxNode);
+
+impl UnionType {
+    /// The members, in order.
+    pub fn members(&self) -> impl Iterator<Item = TypeExpr> {
+        self.0.children().filter_map(TypeExpr::cast)
+    }
+}
+
 /// The node's own tokens, not those of its children.
 fn tokens(node: &SyntaxNode) -> impl Iterator<Item = SyntaxToken> {
     node.children_with_tokens()
@@ -643,5 +807,9 @@ syntax_accessors!(
     BinaryExpr,
     ComparisonExpr,
     StringExpr,
-    Interpolation
+    Interpolation,
+    IfExpr,
+    IsExpr,
+    LiteralType,
+    UnionType
 );

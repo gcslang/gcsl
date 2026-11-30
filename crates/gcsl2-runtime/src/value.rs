@@ -18,6 +18,8 @@ pub enum Value {
     Bool(bool),
     /// Text: a sequence of Unicode code points.
     String(Arc<str>),
+    /// `none`.
+    None,
     /// An object.
     Object(Object),
 }
@@ -139,7 +141,7 @@ impl Value {
             Value::Int(value) => Some(value.to_string()),
             Value::Float(value) => Some(value.to_string()),
             Value::Bool(value) => Some(value.to_string()),
-            Value::Object(_) => None,
+            Value::None | Value::Object(_) => None,
         }
     }
 }
@@ -195,6 +197,7 @@ impl fmt::Display for Value {
                 Value::Float(value) => write!(f, "{value}")?,
                 Value::Bool(value) => write!(f, "{value}")?,
                 Value::String(text) => write_string_literal(f, &text)?,
+                Value::None => f.write_str("none")?,
                 Value::Object(object) if object.is_empty() => f.write_str("{}")?,
                 Value::Object(object) => {
                     // Pushed in reverse, so that they are written in order.

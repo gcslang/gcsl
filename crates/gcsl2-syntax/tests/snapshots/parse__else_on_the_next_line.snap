@@ -1,0 +1,43 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"if a {\\n  1\\n}\\nelse {\\n  2\\n}\")"
+---
+Root@0..25
+  ExprStmt@0..25
+    IfExpr@0..25
+      IfKw@0..2 "if"
+      Whitespace@2..3 " "
+      NameRef@3..4
+        Ident@3..4 "a"
+      Whitespace@4..5 " "
+      BlockExpr@5..12
+        LBrace@5..6 "{"
+        Whitespace@6..9 "\n  "
+        ExprStmt@9..10
+          Literal@9..10
+            IntNumber@9..10 "1"
+        Whitespace@10..11 "\n"
+        RBrace@11..12 "}"
+      Whitespace@12..13 "\n"
+      ElseKw@13..17 "else"
+      Whitespace@17..18 " "
+      BlockExpr@18..25
+        LBrace@18..19 "{"
+        Whitespace@19..22 "\n  "
+        ExprStmt@22..23
+          Literal@22..23
+            IntNumber@22..23 "2"
+        Whitespace@23..24 "\n"
+        RBrace@24..25 "}"
+
+error: `else` must be on the same line as the `}` before it
+  ╭▸ input:4:1
+  │
+4 │ else {
+  │ ━━━━
+  │
+  ╰ note: a line break ends the `if` before a line that starts with `else`
+help: move `else` up
+  ╭╴
+3 │ } else {
+  ╰╴ +

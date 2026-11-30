@@ -320,6 +320,114 @@ fn line_breaks() {
 }
 
 #[test]
+fn if_expressions() {
+    programs(&[
+        ("if 1 < 2 { \"yes\" } else { \"no\" }", r#""yes""#),
+        (
+            "let v = 2\nif v > 5 { 3 } else if v > 1 { 2 } else { 1 }",
+            "2",
+        ),
+        // A missing `else` gives `{}`.
+        ("if false { 1 }", "{}"),
+        ("let level = if true { 3 } else { 1 }\nlevel * 2", "6"),
+        ("x = if true { 1 } else { 2.5 }", "{ x = 1 }"),
+        // Only the branch chosen is computed.
+        ("if true { 1 } else { 1 // 0 }", "1"),
+        ("if 1 > 2 { 1 // 0 } else { 2 }", "2"),
+    ]);
+}
+
+#[test]
+fn branches_change_bindings() {
+    programs(&[
+        ("let mut x = 1\nif 1 < 2 { x := 10 }\nx", "10"),
+        ("let mut x = 1\nif 1 > 2 { x := 10 }\nx", "1"),
+        (
+            "let mut x = 1\nif false { x := 10 } else { x += 5 }\nx",
+            "6",
+        ),
+        (
+            "let mut x = 1\nif true { if false { x := 2 } else { x := 3 } }\nx",
+            "3",
+        ),
+        (
+            "mut total = 0\nif total == 0 { total += 4 }",
+            "{ total = 4 }",
+        ),
+        // A value used before a branch keeps it.
+        (
+            "let mut x = 1\nlet before = x\nif true { x := 2 }\nbefore * 10 + x",
+            "12",
+        ),
+        // The branch is not computed unless the binding is used after it.
+        (
+            "let mut x = 1\nif 1 // 0 == 1 { x := 2 }\nlet _unused = x\n5",
+            "5",
+        ),
+    ]);
+}
+
+#[test]
+fn none() {
+    values(&[
+        ("none", "none"),
+        ("none == none", "true"),
+        ("let x = if true { 1 } else { none }\nx == none", "false"),
+        ("let x: None = none\nx", "none"),
+    ]);
+}
+
+#[test]
+fn is() {
+    values(&[
+        ("1 is Int", "true"),
+        ("1 is Float", "false"),
+        ("1.5 is Float", "true"),
+        (r#""a" is String | None"#, "true"),
+        ("none is None", "true"),
+        ("let n = 2\nn is 1 | 2", "true"),
+        ("let n = 3\nn is 1 | 2", "false"),
+        ("let n = -1\nn is -1", "true"),
+        (
+            r#"let s = "debug"
+s is "debug""#,
+            "true",
+        ),
+        ("not 1 is String", "true"),
+    ]);
+}
+
+#[test]
+fn conditions_narrow_types() {
+    programs(&[
+        (
+            "let x = if true { 1 } else { none }\nif x != none { x + 1 } else { 0 }",
+            "2",
+        ),
+        (
+            "let x = if true { 1 } else { none }\nif x == none { 0 } else { x + 1 }",
+            "2",
+        ),
+        (
+            "let x = if false { \"a\" } else { 4 }\nif x is String { x + \"!\" } else { x * 2 }",
+            "8",
+        ),
+        (
+            "let x = if true { 1 } else { none }\nx is Int and x > 0",
+            "true",
+        ),
+        (
+            "let x = if true { 1 } else { none }\nx == none or x > 0",
+            "true",
+        ),
+        (
+            "let x = if true { 1 } else { none }\nif not (x is Int) { 0 } else { x }",
+            "1",
+        ),
+    ]);
+}
+
+#[test]
 fn values_nobody_needs_are_never_computed() {
     programs(&[
         ("{ a = 1; b = 1 // 0 }.a", "1"),
@@ -425,6 +533,18 @@ failures! {
     unknown_string_tag: r#"sh"ls""#,
     unknown_escape_in_a_string: r#""\d+""#,
     subtracting_strings: r#""a" - "b""#,
+
+    // Control flow and types.
+    condition_that_is_not_a_bool: "if 1 { 2 }",
+    else_on_its_own_line: "let a = true\nif a {\n  1\n}\nelse {\n  2\n}",
+    using_a_value_that_may_be_none: "let x = if true { 1 } else { none }\nx + 1",
+    narrowing_ends_after_the_branch: "let x = if true { 1 } else { none }\nlet _y = if x != none { x + 1 } else { 0 }\nx + 1",
+    changing_a_binding_forgets_its_narrowing: "let mut x = if true { 1 } else { none }\nif x != none { x := none; x + 1 } else { 0 }",
+    comparing_with_none_where_it_cannot_be: "1 == none",
+    float_as_a_type: "1.5 is 1.5",
+    unknown_type_in_is: "1 is Integer",
+    interpolated_string_as_a_type: "let a = \"x\"\n\"a\" is \"{a}\"",
+    is_after_is: "1 is Int is Bool",
 }
 
 macro_rules! warnings {
@@ -444,4 +564,6 @@ warnings! {
     value_overwritten_before_use: "let mut x = 1\nx := 2\nx",
     spread_field_differs_from_outer_name: "let version = 1\nlet base = { version = 2 }\n{ ...base; v = version }",
     spread_field_differs_from_local: "{ let v = 1; ...{ v = 2 }; w = v }",
+    value_overwritten_in_a_branch: "let mut x = 1\nif true { x := 2; x := 3 }\nx",
+    value_changed_in_a_branch_is_unused: "let mut x = 1\nif true { x := 2 }\n3",
 }

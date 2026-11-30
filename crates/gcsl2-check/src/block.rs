@@ -31,29 +31,39 @@ use crate::ty::ObjectTy;
 use crate::{Checker, SlotAt, Ty, Typed};
 
 /// Identifies a binding.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct BindingId(usize);
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(crate) struct BindingId(pub(crate) usize);
+
+/// One value of a binding: its declaration's, or one an assignment, a
+/// spread or a branch gave it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Version {
+    /// The slot holding the value; `None` if the value is wrong.
+    pub(crate) slot: Option<SlotAt>,
+    /// When it was made: versions are numbered in the order they are made.
+    pub(crate) seq: u64,
+    /// Whether it is used.
+    pub(crate) read: bool,
+    /// Where it was given.
+    pub(crate) span: Span,
+}
 
 /// A binding: what a declaration made a name refer to.
-struct BindingInfo {
-    name: Arc<str>,
+pub(crate) struct BindingInfo {
+    pub(crate) name: Arc<str>,
     /// Where the name is declared.
     name_span: Span,
     /// Whether it is a local, declared with `let`, rather than a field.
     local: bool,
     /// The `mut` that lets it change, and the space after it, if any.
-    mut_range: Option<TextRange>,
-    ty: Ty,
-    /// The slot holding its current value; `None` if the value is wrong.
-    slot: Option<SlotAt>,
+    pub(crate) mut_range: Option<TextRange>,
+    pub(crate) ty: Ty,
+    /// Its current value.
+    pub(crate) current: Version,
     /// Whether any of its values is used.
     read: bool,
     /// Whether it was ever assigned to.
     assigned: bool,
-    /// Whether its current value is used.
-    current_read: bool,
-    /// Where its current value was given.
-    current_span: Span,
 }
 
 /// Where a field of a block's object comes from.
@@ -108,7 +118,7 @@ impl Scope {
 #[derive(Default)]
 pub(crate) struct Scopes {
     scopes: Vec<Scope>,
-    bindings: Vec<BindingInfo>,
+    pub(crate) bindings: Vec<BindingInfo>,
 }
 
 impl Scopes {
@@ -121,7 +131,7 @@ impl Scopes {
     }
 
     /// The binding `name` refers to, and the index of the scope it is in.
-    fn lookup(&self, name: &str) -> Option<(BindingId, usize)> {
+    pub(crate) fn lookup(&self, name: &str) -> Option<(BindingId, usize)> {
         self.scopes
             .iter()
             .enumerate()
@@ -146,8 +156,15 @@ impl Checker {
                 Stmt::Assignment(assignment) => self.assignment(assignment),
                 Stmt::Spread(spread) => self.spread(spread),
                 Stmt::Expr(stmt) => {
+                    let bindings_before = self.scopes.bindings.len();
+                    let changes_before = self.changes.len();
                     let typed = stmt.expr().map_or(Typed::ERROR, |expr| self.expr(&expr));
-                    exprs.push((index, stmt.clone(), typed));
+                    // A statement that changes a binding from outside it is
+                    // there for that, whatever its value.
+                    let changes = self.changes[changes_before..]
+                        .iter()
+                        .any(|(id, _)| id.0 < bindings_before);
+                    exprs.push((index, stmt.clone(), typed, changes));
                 }
             }
         }
@@ -160,10 +177,10 @@ impl Checker {
             .filter(|last| !exports && matches!(statements[*last], Stmt::Expr(_)));
 
         let mut value = None;
-        for (index, stmt, typed) in exprs {
+        for (index, stmt, typed, changes) in exprs {
             if Some(index) == value_index {
                 value = Some(typed);
-            } else if typed.node.is_some() && !stmt.has_error() {
+            } else if typed.node.is_some() && !stmt.has_error() && !changes {
                 let previous_end = index
                     .checked_sub(1)
                     .map(|previous| statements[previous].syntax().text_range().end());
@@ -195,6 +212,7 @@ impl Checker {
         for field in &scope.fields {
             sources.push(match field.source {
                 Source::Binding(id) => self.scopes.bindings[id.0]
+                    .current
                     .slot
                     .map(|slot| FieldSource::Slot(self.slot_ref(slot))),
                 Source::Spread { spread, field } => {
@@ -278,7 +296,7 @@ impl Checker {
             let shown = quoted(name);
             if binding.local && !binding.read {
                 // A binding whose value is wrong has been reported already.
-                if !name.starts_with('_') && binding.slot.is_some() {
+                if !name.starts_with('_') && binding.current.slot.is_some() {
                     warnings.push(
                         Diagnostic::warning(format!("{shown} is never used"), binding.name_span)
                             .with_note("so it is never computed")
@@ -301,11 +319,11 @@ impl Checker {
                         .with_suggestion("remove `mut`", mut_span, ""),
                 );
             }
-            if binding.local && binding.assigned && !binding.current_read {
+            if binding.local && binding.assigned && !binding.current.read {
                 warnings.push(
                     Diagnostic::warning(
                         format!("this value of {shown} is never used"),
-                        binding.current_span,
+                        binding.current.span,
                     )
                     .with_note("so it is never computed"),
                 );
@@ -417,19 +435,25 @@ impl Checker {
         let mut_range = binding
             .mut_token()
             .map(|token| with_following_space(&token));
+        // A literal type stays precise where the value cannot change, and
+        // widens in a field or a binding that can.
+        let ty = match &annotation {
+            Some((Some(expected), _)) => expected.clone(),
+            _ if local && mut_range.is_none() => typed.ty.clone(),
+            _ => typed.ty.widen(),
+        };
         let id = BindingId(self.scopes.bindings.len());
         let slot = typed.node.map(|node| self.slot(node));
+        let current = self.version(slot, value_span);
         self.scopes.bindings.push(BindingInfo {
             name: name.clone(),
             name_span,
             local,
             mut_range,
-            ty: typed.ty.clone(),
-            slot,
+            ty: ty.clone(),
+            current,
             read: false,
             assigned: false,
-            current_read: false,
-            current_span: value_span,
         });
         let scope = self.scopes.current();
         scope.names.insert(name.clone(), id);
@@ -439,7 +463,7 @@ impl Checker {
         }
         let entry = FieldEntry {
             name,
-            ty: typed.ty,
+            ty,
             source: Source::Binding(id),
             binding: Some(id),
             declared: Some(name_span),
@@ -455,29 +479,7 @@ impl Checker {
     /// names none.
     fn annotation(&mut self, annotation: &TypeAnnotation) -> Option<Ty> {
         let name_ref = annotation.name()?;
-        let name = name_ref.text()?;
-        let ty = match name.as_str() {
-            "Int" => Ty::Int,
-            "Float" => Ty::Float,
-            "Bool" => Ty::Bool,
-            "String" => Ty::String,
-            _ => {
-                let span = self.span(name_ref.syntax());
-                let mut diagnostic =
-                    Diagnostic::error(format!("there is no type {}", quoted(&name)), span)
-                        .with_note("the types so far are `Int`, `Float`, `Bool` and `String`");
-                if let Some(similar) = similar(&name, ["Int", "Float", "Bool", "String"]) {
-                    diagnostic = diagnostic.with_possible_suggestion(
-                        format!("a type with a similar name exists: `{similar}`"),
-                        span,
-                        similar,
-                    );
-                }
-                self.report(diagnostic);
-                return None;
-            }
-        };
-        Some(ty)
+        self.type_name(&name_ref, true)
     }
 
     /// `x := 1` and compound assignments such as `x += 1`.
@@ -518,7 +520,7 @@ impl Checker {
             );
             return;
         }
-        let (ty, slot) = (binding.ty.clone(), binding.slot);
+        let (ty, slot) = (binding.ty.clone(), binding.current.slot);
         let span = self.span(assignment.syntax());
         let value_span = self.span(value_expr.syntax());
         // Even if the assignment is wrong, its author meant `x` to change.
@@ -529,7 +531,7 @@ impl Checker {
             AssignOp::Compound(op) => {
                 let binding = &mut self.scopes.bindings[id.0];
                 binding.read = true;
-                binding.current_read = true;
+                binding.current.read = true;
                 let (Some(slot), Some(right)) = (slot, value.node) else {
                     return;
                 };
@@ -570,19 +572,23 @@ impl Checker {
         };
 
         let binding = &self.scopes.bindings[id.0];
-        if binding.local && !binding.current_read && slot.is_some() {
+        // A value given before the branch or loop this assignment is in may
+        // be used on another path through it.
+        if binding.local
+            && !binding.current.read
+            && slot.is_some()
+            && binding.current.seq >= self.branch_start
+        {
             let shown = quoted(&name);
-            let span = binding.current_span;
+            let span = binding.current.span;
             self.report(
                 Diagnostic::warning(format!("this value of {shown} is never used"), span)
                     .with_note(format!("{shown} is changed before it is used")),
             );
         }
         let slot = typed.node.map(|node| self.slot(node));
-        let binding = &mut self.scopes.bindings[id.0];
-        binding.slot = slot;
-        binding.current_read = false;
-        binding.current_span = value_span;
+        let version = self.version(slot, value_span);
+        self.set_version(id, version);
     }
 
     /// `...base`: every field of `base` becomes a field of the block. Each
@@ -667,10 +673,8 @@ impl Checker {
                         let node = self.add(NodeKind::Field(object, field), span);
                         self.slot(node)
                     });
-                    let binding = &mut self.scopes.bindings[id.0];
-                    binding.slot = new_slot;
-                    binding.current_read = false;
-                    binding.current_span = span;
+                    let version = self.version(new_slot, span);
+                    self.set_version(id, version);
                 }
                 None => {
                     entry.source = Source::Spread {
@@ -693,11 +697,11 @@ impl Checker {
             return Typed::ERROR;
         };
         self.warn_if_spread_differs(&name, id, found, span);
+        let ty = self.narrowed(id);
         let binding = &mut self.scopes.bindings[id.0];
         binding.read = true;
-        binding.current_read = true;
-        let ty = binding.ty.clone();
-        match binding.slot {
+        binding.current.read = true;
+        match binding.current.slot {
             Some(slot) => Typed::new(self.load(slot, span), ty),
             None => Typed { node: None, ty },
         }

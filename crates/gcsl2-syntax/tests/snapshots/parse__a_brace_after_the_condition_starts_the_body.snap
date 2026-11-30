@@ -1,0 +1,42 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"if a == {} { 1 }\")"
+---
+Root@0..16
+  ExprStmt@0..10
+    IfExpr@0..10
+      IfKw@0..2 "if"
+      Whitespace@2..3 " "
+      ComparisonExpr@3..8
+        NameRef@3..4
+          Ident@3..4 "a"
+        Whitespace@4..5 " "
+        Eq2@5..7 "=="
+        Whitespace@7..8 " "
+      BlockExpr@8..10
+        LBrace@8..9 "{"
+        RBrace@9..10 "}"
+  Whitespace@10..11 " "
+  Error@11..16
+    LBrace@11..12 "{"
+    Whitespace@12..13 " "
+    IntNumber@13..14 "1"
+    Whitespace@14..15 " "
+    RBrace@15..16 "}"
+
+error: expected an expression, found `{`
+  ╭▸ input:1:9
+  │
+1 │ if a == {} { 1 }
+  │      ┬─ ━
+  │      │
+  │      `==` needs an expression after it
+  │
+  ├ note: a `{` after a condition starts the body
+  ╰ help: to use a block in the condition, put it in parentheses
+
+error: expected `;` or a line break after the statement, found `{`
+  ╭▸ input:1:12
+  │
+1 │ if a == {} { 1 }
+  ╰╴           ━

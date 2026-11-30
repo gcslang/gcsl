@@ -1,0 +1,25 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"if { 1 }\")"
+---
+Root@0..8
+  ExprStmt@0..8
+    IfExpr@0..8
+      IfKw@0..2 "if"
+      Whitespace@2..3 " "
+      BlockExpr@3..8
+        LBrace@3..4 "{"
+        Whitespace@4..5 " "
+        ExprStmt@5..6
+          Literal@5..6
+            IntNumber@5..6 "1"
+        Whitespace@6..7 " "
+        RBrace@7..8 "}"
+
+error: expected an expression, found `{`
+  ╭▸ input:1:4
+  │
+1 │ if { 1 }
+  │ ┬─ ━
+  │ │
+  ╰╴`if` needs an expression after it

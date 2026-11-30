@@ -1,0 +1,17 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "warned(\"let mut x = 1\\nif true { x := 2 }\\n3\")"
+---
+warning: `x` is never used
+  ╭▸ input:1:9
+  │
+1 │ let mut x = 1
+  │         ━
+  │
+  ╰ note: so it is never computed
+help: if that is deliberate, start the name with `_`
+  ╭╴
+1 │ let mut _x = 1
+  ╰╴        +
+
+value: 3

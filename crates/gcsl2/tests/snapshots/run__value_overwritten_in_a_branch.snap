@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "warned(\"let mut x = 1\\nif true { x := 2; x := 3 }\\nx\")"
+---
+warning: this value of `x` is never used
+  ╭▸ input:2:16
+  │
+2 │ if true { x := 2; x := 3 }
+  │                ━
+  │
+  ╰ note: `x` is changed before it is used
+
+value: 3

@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let a = \\\"x\\\"\\n\\\"a\\\" is \\\"{a}\\\"\")"
+---
+error: a string with interpolations is not a type
+  ╭▸ input:2:8
+  │
+2 │ "a" is "{a}"
+  ╰╴       ━━━━━

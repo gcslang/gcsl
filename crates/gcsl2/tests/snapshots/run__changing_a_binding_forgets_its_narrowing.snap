@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let mut x = if true { 1 } else { none }\\nif x != none { x := none; x + 1 } else { 0 }\")"
+---
+error: `+` works on numbers and strings, not `Int | None`
+  ╭▸ input:2:27
+  │
+2 │ if x != none { x := none; x + 1 } else { 0 }
+  ╰╴                          ━ this is `Int | None`

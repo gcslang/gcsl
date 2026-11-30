@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"1 is Int is Bool\")"
+---
+error: `is` cannot follow `is`
+  ╭▸ input:1:10
+  │
+1 │ 1 is Int is Bool
+  │   ┬─     ━━
+  │   │
+  │   this comes first
+  │
+  ╰ help: add parentheses to say which is done first

@@ -1,0 +1,48 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"if a { 1 } else if b { 2 } else { 3 }\")"
+---
+Root@0..37
+  ExprStmt@0..37
+    IfExpr@0..37
+      IfKw@0..2 "if"
+      Whitespace@2..3 " "
+      NameRef@3..4
+        Ident@3..4 "a"
+      Whitespace@4..5 " "
+      BlockExpr@5..10
+        LBrace@5..6 "{"
+        Whitespace@6..7 " "
+        ExprStmt@7..8
+          Literal@7..8
+            IntNumber@7..8 "1"
+        Whitespace@8..9 " "
+        RBrace@9..10 "}"
+      Whitespace@10..11 " "
+      ElseKw@11..15 "else"
+      Whitespace@15..16 " "
+      IfExpr@16..37
+        IfKw@16..18 "if"
+        Whitespace@18..19 " "
+        NameRef@19..20
+          Ident@19..20 "b"
+        Whitespace@20..21 " "
+        BlockExpr@21..26
+          LBrace@21..22 "{"
+          Whitespace@22..23 " "
+          ExprStmt@23..24
+            Literal@23..24
+              IntNumber@23..24 "2"
+          Whitespace@24..25 " "
+          RBrace@25..26 "}"
+        Whitespace@26..27 " "
+        ElseKw@27..31 "else"
+        Whitespace@31..32 " "
+        BlockExpr@32..37
+          LBrace@32..33 "{"
+          Whitespace@33..34 " "
+          ExprStmt@34..35
+            Literal@34..35
+              IntNumber@34..35 "3"
+          Whitespace@35..36 " "
+          RBrace@36..37 "}"

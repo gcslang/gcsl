@@ -11,6 +11,7 @@ use gcsl2_syntax::literal::{Number, parse_number};
 use gcsl2_syntax::name;
 
 use crate::suggest::similar;
+use crate::ty::Literal as LiteralTy;
 use crate::{Checker, Ty, Typed};
 
 #[derive(Clone)]
@@ -46,6 +47,8 @@ impl Checker {
             Expr::Binary(binary) => self.binary(binary),
             Expr::Comparison(comparison) => self.comparison(comparison),
             Expr::String(string) => self.string(string),
+            Expr::If(expr) => self.if_expr(expr),
+            Expr::Is(expr) => self.is_expr(expr),
         }
     }
 
@@ -63,8 +66,9 @@ impl Checker {
         let token = literal.token();
         let span = Span::new(self.file, token.text_range());
         let (value, ty) = match token.kind() {
-            SyntaxKind::TrueKw => (Value::Bool(true), Ty::Bool),
-            SyntaxKind::FalseKw => (Value::Bool(false), Ty::Bool),
+            SyntaxKind::TrueKw => (Value::Bool(true), Ty::Literal(LiteralTy::Bool(true))),
+            SyntaxKind::FalseKw => (Value::Bool(false), Ty::Literal(LiteralTy::Bool(false))),
+            SyntaxKind::NoneKw => (Value::None, Ty::None),
             SyntaxKind::IntNumber | SyntaxKind::FloatNumber => {
                 // A malformed number has been reported by the parser.
                 let Ok(number) = parse_number(token.text()) else {
@@ -83,7 +87,10 @@ impl Checker {
     fn number(&mut self, number: Number, span: Span) -> Option<(Value, Ty)> {
         match number {
             Number::Int { radix, digits } => match Int::from_digits(&digits, radix) {
-                Ok(value) => Some((Value::Int(value), Ty::Int)),
+                Ok(value) => Some((
+                    Value::Int(value.clone()),
+                    Ty::Literal(LiteralTy::Int(value)),
+                )),
                 Err(ArithError::IntTooLarge) => {
                     self.report(
                         Diagnostic::error("this integer is too large", span)
@@ -167,15 +174,12 @@ impl Checker {
             return Typed::ERROR;
         };
         let span = self.span(prefix.syntax());
-        match (op, &operand.ty) {
-            (PrefixOp::Neg, Ty::Int | Ty::Float) => {
-                let kind = operand.ty.num_kind().expect("a number");
-                Typed::new(
-                    self.add(NodeKind::Neg(kind, operand.node), span),
-                    operand.ty,
-                )
-            }
-            (PrefixOp::Not, Ty::Bool) => {
+        match (op, operand.ty.num_kind()) {
+            (PrefixOp::Neg, Some(kind)) => Typed::new(
+                self.add(NodeKind::Neg(kind, operand.node), span),
+                operand.ty.widen(),
+            ),
+            (PrefixOp::Not, _) if operand.ty.is_bool() => {
                 Typed::new(self.add(NodeKind::Not(operand.node), span), Ty::Bool)
             }
             (PrefixOp::Neg, _) => {
@@ -199,7 +203,22 @@ impl Checker {
             return Typed::ERROR;
         };
         let left = self.operand(&lhs);
+        // The right operand of `and` is only computed if the left is true,
+        // and that of `or` only if it is false, which may narrow types.
+        let narrowings = self.narrowings.len();
+        match op {
+            BinaryOp::And => {
+                let facts = self.facts(&lhs);
+                self.assume(&facts.when_true);
+            }
+            BinaryOp::Or => {
+                let facts = self.facts(&lhs);
+                self.assume(&facts.when_false);
+            }
+            _ => {}
+        }
         let right = self.operand(&rhs);
+        self.narrowings.truncate(narrowings);
         let (Some(left), Some(right)) = (left, right) else {
             return Typed::ERROR;
         };
@@ -220,8 +239,7 @@ impl Checker {
             BinaryOp::Pow => ArithOp::Pow,
             BinaryOp::And | BinaryOp::Or => return self.logical(op, operands, span),
         };
-        if op == BinaryOp::Add && operands.left.ty == Ty::String && operands.right.ty == Ty::String
-        {
+        if op == BinaryOp::Add && operands.left.ty.is_string() && operands.right.ty.is_string() {
             let node = self.add(
                 NodeKind::Join(operands.left.node, operands.right.node),
                 span,
@@ -237,8 +255,8 @@ impl Checker {
     /// `and` or `or`, on two booleans.
     fn logical(&mut self, op: BinaryOp, operands: &Operands, span: Span) -> Typed {
         let (left, right) = (&operands.left, &operands.right);
-        match (&left.ty, &right.ty) {
-            (Ty::Bool, Ty::Bool) => {
+        match (left.ty.is_bool(), right.ty.is_bool()) {
+            (true, true) => {
                 let kind = if op == BinaryOp::And {
                     NodeKind::And(left.node, right.node)
                 } else {
@@ -246,11 +264,11 @@ impl Checker {
                 };
                 Typed::new(self.add(kind, span), Ty::Bool)
             }
-            (Ty::Bool, _) => {
+            (true, false) => {
                 self.wrong_operands(op.symbol(), "`Bool`", right, None);
                 Typed::ERROR
             }
-            (_, Ty::Bool) => {
+            (false, true) => {
                 self.wrong_operands(op.symbol(), "`Bool`", left, None);
                 Typed::ERROR
             }
@@ -330,8 +348,8 @@ impl Checker {
     }
 
     fn as_float(&mut self, operand: &Operand) -> NodeId {
-        match operand.ty {
-            Ty::Int => self.add(NodeKind::IntToFloat(operand.node), operand.span),
+        match operand.ty.num_kind() {
+            Some(NumKind::Int) => self.add(NodeKind::IntToFloat(operand.node), operand.span),
             _ => operand.node,
         }
     }
@@ -341,8 +359,6 @@ impl Checker {
     fn not_numbers(&mut self, symbol: &str, operands: &Operands) {
         let (left, right) = (&operands.left, &operands.right);
         let equality = matches!(symbol, "==" | "!=");
-        let left_is_number = left.ty.num_kind().is_some();
-        let right_is_number = right.ty.num_kind().is_some();
 
         // Two objects: comparing them is not designed yet.
         if equality && matches!(left.ty, Ty::Object(_)) && matches!(right.ty, Ty::Object(_)) {
@@ -356,15 +372,15 @@ impl Checker {
             return;
         }
 
-        // `==` between values of different kinds: the mismatch is the
+        // `==` between values that are never equal: the mismatch is the
         // problem.
-        let same_kind = (left_is_number && right_is_number) || left.ty == right.ty;
-        if equality && !same_kind {
+        if equality {
             self.report(
                 Diagnostic::error(
                     format!(
                         "`{symbol}` cannot compare `{}` with `{}`",
-                        left.ty, right.ty
+                        left.ty.widen(),
+                        right.ty.widen()
                     ),
                     right.span,
                 )
@@ -382,7 +398,7 @@ impl Checker {
         } else {
             "numbers"
         };
-        let fits = |ty: &Ty| ty.num_kind().is_some() || (takes_strings && *ty == Ty::String);
+        let fits = |ty: &Ty| ty.num_kind().is_some() || (takes_strings && ty.is_string());
         if takes_strings && fits(&left.ty) && fits(&right.ty) {
             let verb = if symbol == "+" { "join" } else { "compare" };
             let mut diagnostic = Diagnostic::error(
@@ -423,7 +439,7 @@ impl Checker {
         also: Option<&Operand>,
     ) {
         let mut diagnostic = Diagnostic::error(
-            format!("`{symbol}` works on {wanted}, not `{}`", culprit.ty),
+            format!("`{symbol}` works on {wanted}, not `{}`", culprit.ty.widen()),
             culprit.span,
         )
         .with_primary_label(format!("this is {}", culprit.ty.with_article()));
@@ -460,15 +476,28 @@ fn cmp_op(op: CompareOp) -> CmpOp {
 
 /// How `op` compares values of types `left` and `right`, if it can.
 /// Numbers of either kind compare with each other exactly; strings compare
-/// with strings; booleans compare with booleans for equality only.
+/// with strings; booleans compare with booleans for equality only. Any
+/// other values that may be equal, such as `none` and a value that may be
+/// `none`, compare for equality by their contents, unless they may be
+/// objects, which cannot be compared yet.
 fn cmp_kind(op: CmpOp, left: &Ty, right: &Ty) -> Option<CmpKind> {
-    Some(match (left, right) {
+    let (left, right) = (left.widen(), right.widen());
+    let equality = matches!(op, CmpOp::Eq | CmpOp::Ne);
+    let has_object = |ty: &Ty| {
+        ty.members()
+            .iter()
+            .any(|member| matches!(member, Ty::Object(_)))
+    };
+    Some(match (&left, &right) {
         (Ty::Int, Ty::Int) => CmpKind::Int,
         (Ty::Float, Ty::Float) => CmpKind::Float,
         (Ty::Int, Ty::Float) => CmpKind::IntFloat,
         (Ty::Float, Ty::Int) => CmpKind::FloatInt,
         (Ty::Bool, Ty::Bool) if matches!(op, CmpOp::Eq | CmpOp::Ne) => CmpKind::Bool,
         (Ty::String, Ty::String) => CmpKind::String,
+        _ if equality && left.may_equal(&right) && !(has_object(&left) && has_object(&right)) => {
+            CmpKind::Deep
+        }
         _ => return None,
     })
 }

@@ -20,7 +20,9 @@ use std::sync::Arc;
 use crate::error::{ArithError, EvalError};
 use crate::float::Float;
 use crate::int::Int;
-use crate::ir::{ArithOp, BodyId, CmpKind, CmpOp, FieldSource, NodeId, NodeKind, NumKind, Program};
+use crate::ir::{
+    ArithOp, BodyId, CmpKind, CmpOp, FieldSource, NodeId, NodeKind, NumKind, Program, TypeTest,
+};
 use crate::lazy::{Frame, Lazy, State};
 use crate::value::{Object, Value};
 
@@ -192,10 +194,15 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::GetField(*index));
                 self.tasks.push(Task::Eval(*object));
             }
-            NodeKind::And(first, _) | NodeKind::Or(first, _) => {
+            NodeKind::And(first, _)
+            | NodeKind::Or(first, _)
+            | NodeKind::If {
+                condition: first, ..
+            } => {
                 self.tasks.push(Task::Choose(id));
                 self.tasks.push(Task::Eval(*first));
             }
+            NodeKind::Unreachable => unreachable!("the checker guarantees nothing needs this"),
             NodeKind::Chain(operands, _) => {
                 self.tasks.push(Task::ChainStep(id, 1));
                 self.tasks.push(Task::Eval(operands[1]));
@@ -214,7 +221,12 @@ impl<'p> Machine<'p> {
         let (stop_on, second) = match self.program.node(id).kind {
             NodeKind::And(_, second) => (false, second),
             NodeKind::Or(_, second) => (true, second),
-            _ => unreachable!("only `And` and `Or` choose"),
+            NodeKind::If { branches, .. } => {
+                let branch = if first { branches[0] } else { branches[1] };
+                self.tasks.push(Task::Eval(branch));
+                return;
+            }
+            _ => unreachable!("only `And`, `Or` and `If` choose"),
         };
         if first == stop_on {
             self.values.push(Value::Bool(first));
@@ -258,10 +270,16 @@ impl<'p> Machine<'p> {
             NodeKind::Const(_)
             | NodeKind::And(..)
             | NodeKind::Or(..)
+            | NodeKind::If { .. }
+            | NodeKind::Unreachable
             | NodeKind::Chain(..)
             | NodeKind::Load(_)
             | NodeKind::Field(..) => {
                 unreachable!("evaluated without `Apply`")
+            }
+            NodeKind::Is(tests, _) => {
+                let value = self.pop();
+                Ok(Value::Bool(tests.iter().any(|test| passes(test, &value))))
             }
             NodeKind::Object(object) => {
                 let spread_values = self
@@ -396,7 +414,45 @@ fn arith(op: ArithOp, kind: NumKind, left: Value, right: Value) -> Result<Value,
     result.map(Value::Float)
 }
 
+/// Whether `value` passes `test`.
+fn passes(test: &TypeTest, value: &Value) -> bool {
+    match (test, value) {
+        (TypeTest::Int, Value::Int(_))
+        | (TypeTest::Float, Value::Float(_))
+        | (TypeTest::Bool, Value::Bool(_))
+        | (TypeTest::String, Value::String(_))
+        | (TypeTest::None, Value::None)
+        | (TypeTest::Object, Value::Object(_)) => true,
+        (TypeTest::Literal(literal), value) => equal(literal, value),
+        _ => false,
+    }
+}
+
+/// Whether two values are equal. An integer equals a float of the same
+/// value; values of different kinds are never equal.
+fn equal(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Int(a), Value::Int(b)) => a == b,
+        (Value::Float(a), Value::Float(b)) => a.get() == b.get(),
+        (Value::Int(a), Value::Float(b)) | (Value::Float(b), Value::Int(a)) => {
+            a.cmp_f64(b.get()) == Ordering::Equal
+        }
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::String(a), Value::String(b)) => a == b,
+        (Value::None, Value::None) => true,
+        _ => false,
+    }
+}
+
 fn compare(op: CmpOp, kind: CmpKind, left: &Value, right: &Value) -> bool {
+    if kind == CmpKind::Deep {
+        let equal = equal(left, right);
+        return match op {
+            CmpOp::Eq => equal,
+            CmpOp::Ne => !equal,
+            _ => unreachable!("values of any kind are compared for equality only"),
+        };
+    }
     let ordering = match (kind, left, right) {
         (CmpKind::Int, Value::Int(a), Value::Int(b)) => a.cmp(b),
         (CmpKind::Float, Value::Float(a), Value::Float(b)) => {

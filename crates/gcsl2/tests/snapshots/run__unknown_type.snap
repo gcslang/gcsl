@@ -8,4 +8,4 @@ error: there is no type `Integer`
 1 │ let x: Integer = 1
   │        ━━━━━━━
   │
-  ╰ note: the types so far are `Int`, `Float`, `Bool` and `String`
+  ╰ note: the types so far are `Int`, `Float`, `Bool`, `String` and `None`

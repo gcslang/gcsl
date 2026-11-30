@@ -1,0 +1,14 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"x is Int\")"
+---
+Root@0..8
+  ExprStmt@0..8
+    IsExpr@0..8
+      NameRef@0..1
+        Ident@0..1 "x"
+      Whitespace@1..2 " "
+      IsKw@2..4 "is"
+      Whitespace@4..5 " "
+      NameRef@5..8
+        Ident@5..8 "Int"

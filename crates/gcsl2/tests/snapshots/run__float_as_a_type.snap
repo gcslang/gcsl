@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"1.5 is 1.5\")"
+---
+error: a float is not a type
+  ╭▸ input:1:8
+  │
+1 │ 1.5 is 1.5
+  │        ━━━
+  │
+  ╰ note: literal types are integers, strings, `true`, `false` and `none`

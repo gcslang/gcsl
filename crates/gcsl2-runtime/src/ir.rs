@@ -189,6 +189,26 @@ pub enum CmpKind {
     Bool,
     /// Strings, by their code points.
     String,
+    /// Any two values, for `==` and `!=` only, by their contents. An
+    /// integer and a float compare by their values; values of different
+    /// kinds are never equal.
+    Deep,
+}
+
+/// A test of what kind a value is.
+#[derive(Clone, Debug)]
+#[allow(missing_docs, reason = "each test is named for the values it passes")]
+pub enum TypeTest {
+    Int,
+    Float,
+    Bool,
+    String,
+    None,
+    List,
+    Range,
+    Object,
+    /// One value: an integer, a string or a boolean.
+    Literal(Value),
 }
 
 /// What a node computes.
@@ -234,6 +254,20 @@ pub enum NodeKind {
     },
     /// Two strings joined.
     Join(NodeId, NodeId),
+    /// The value of the first branch if the condition is `true`, otherwise
+    /// that of the second. Only the branch chosen is computed.
+    If {
+        /// A boolean.
+        condition: NodeId,
+        /// What to compute if it is `true`, then if it is `false`.
+        branches: [NodeId; 2],
+    },
+    /// Whether a value passes any of the tests.
+    Is(Vec<TypeTest>, NodeId),
+    /// A value that is never computed, such as that of a branch that
+    /// always leaves its loop. The checker guarantees that nothing needs
+    /// it.
+    Unreachable,
 }
 
 impl NodeKind {
@@ -242,10 +276,15 @@ impl NodeKind {
     /// not evaluate them all.
     pub fn operands(&self) -> impl DoubleEndedIterator<Item = NodeId> + '_ {
         let (first, second, rest): (_, _, &[NodeId]) = match self {
-            NodeKind::Const(_) | NodeKind::Load(_) => (None, None, &[]),
+            NodeKind::Const(_) | NodeKind::Load(_) | NodeKind::Unreachable => (None, None, &[]),
+            NodeKind::If {
+                condition,
+                branches,
+            } => (Some(*condition), None, branches),
             NodeKind::Neg(_, operand)
             | NodeKind::IntToFloat(operand)
             | NodeKind::Not(operand)
+            | NodeKind::Is(_, operand)
             | NodeKind::Field(operand, _) => (Some(*operand), None, &[]),
             NodeKind::Object(object) => (None, None, &object.spreads),
             NodeKind::Arith(_, _, lhs, rhs)

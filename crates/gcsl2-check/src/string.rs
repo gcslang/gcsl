@@ -8,6 +8,7 @@ use gcsl2_runtime::ir::{NodeId, NodeKind};
 use gcsl2_syntax::ast::{Expr, StringExpr, StringPart};
 use gcsl2_syntax::string::{Cooked, Piece, cook};
 
+use crate::ty::Literal;
 use crate::{Checker, Ty, Typed};
 
 impl Checker {
@@ -60,21 +61,25 @@ impl Checker {
             }
         }
         texts.push(text.into());
-        let kind = if values.is_empty() {
+        let (kind, ty) = if values.is_empty() {
             let text = texts.pop().expect("a string has text");
-            NodeKind::Const(Value::String(text))
+            (
+                NodeKind::Const(Value::String(text.clone())),
+                Ty::Literal(Literal::String(text)),
+            )
         } else {
-            NodeKind::Interpolate { texts, values }
+            (NodeKind::Interpolate { texts, values }, Ty::String)
         };
-        Typed::new(self.add(kind, span), Ty::String)
+        Typed::new(self.add(kind, span), ty)
     }
 
     /// An interpolated expression, which must have text: `None`, having
     /// reported it, if it does not.
     fn interpolated(&mut self, expr: &Expr) -> Option<NodeId> {
         let typed = self.expr(expr);
+        let has_text = |ty: &Ty| matches!(ty.widen(), Ty::String | Ty::Int | Ty::Float | Ty::Bool);
         match typed.ty {
-            Ty::String | Ty::Int | Ty::Float | Ty::Bool => typed.node,
+            ty if ty != Ty::Never && ty.members().iter().all(has_text) => typed.node,
             Ty::Error => None,
             other => {
                 let span = self.span(expr.syntax());

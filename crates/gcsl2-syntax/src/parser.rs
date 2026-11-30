@@ -73,6 +73,7 @@ pub(crate) fn parse(file: FileId, text: &str, tokens: &[Token]) -> (GreenNode, V
         depth: 0,
         closer: None,
         lines_matter: true,
+        no_block: false,
         too_deep: false,
     };
     parser.check_backslashes();
@@ -100,6 +101,10 @@ struct Parser<'t> {
     /// Whether the input has been found to nest too deeply, after which
     /// the parser stops and takes the rest of the input as an error.
     too_deep: bool,
+    /// Whether a `{` cannot start an operand, because it starts the body
+    /// of the `if`, `for`, `while` or `match` whose condition is being
+    /// parsed. Brackets lift this inside them.
+    no_block: bool,
 }
 
 /// An infix operator's binding power on each side.
@@ -112,6 +117,7 @@ fn infix_power(kind: SyntaxKind) -> Option<(u8, u8)> {
         K::Plus | K::Minus => (9, 10),
         K::Star | K::Slash | K::Slash2 | K::Percent => (11, 12),
         K::Star2 => (15, 14),
+        K::IsKw => COMPARISON_POWER,
         _ => return None,
     })
 }
@@ -148,6 +154,12 @@ fn is_comparison(kind: SyntaxKind) -> bool {
     CompareOp::from_kind(kind).is_some()
 }
 
+/// Whether `kind` is an operator that binds as tightly as a comparison,
+/// none of which chain with each other except comparisons themselves.
+fn is_comparison_level(kind: SyntaxKind) -> bool {
+    is_comparison(kind) || kind == SyntaxKind::IsKw
+}
+
 /// Whether `kind` is `:=` or a compound assignment such as `+=`.
 fn is_assignment_operator(kind: SyntaxKind) -> bool {
     use SyntaxKind as K;
@@ -181,6 +193,8 @@ fn starts_expression(kind: SyntaxKind) -> bool {
             | K::Dollar
             | K::StringTag
             | K::StringOpen
+            | K::NoneKw
+            | K::IfKw
     )
 }
 
@@ -768,6 +782,9 @@ impl Parser<'_> {
         self.skip_trivia();
         let checkpoint = self.builder.checkpoint();
         let mut depth = self.operand()?;
+        // The comparison-level operator before, if any, which the next
+        // cannot chain with.
+        let mut comparison_before: Option<(SyntaxKind, TextRange)> = None;
 
         loop {
             if self.too_deep {
@@ -788,8 +805,30 @@ impl Parser<'_> {
                 break;
             }
 
+            if is_comparison_level(kind) {
+                if let Some(before) = comparison_before {
+                    self.report(
+                        Diagnostic::error(
+                            format!("{} cannot follow {}", kind.describe(), before.0.describe()),
+                            self.current_span(),
+                        )
+                        .with_label(self.span(before.1), "this comes first")
+                        .with_help("add parentheses to say which is done first"),
+                    );
+                }
+                comparison_before = Some((kind, self.current_range()));
+            }
+
             depth = if is_comparison(kind) {
                 self.comparison(checkpoint, depth)
+            } else if kind == SyntaxKind::IsKw {
+                self.start_at(checkpoint, SyntaxKind::IsExpr);
+                let operator = self.current_range();
+                self.check_spacing(operator);
+                self.bump();
+                let right = self.type_expr(operator);
+                self.finish();
+                depth.max(right) + 1
             } else {
                 self.start_at(checkpoint, SyntaxKind::BinaryExpr);
                 let right = self.operator_and_operand(right_power);
@@ -897,12 +936,17 @@ impl Parser<'_> {
         let span = self.current_span();
         let found = self.current().describe();
         let symbol = &self.text[operator];
-        self.report(
+        let mut diagnostic =
             Diagnostic::error(format!("expected an expression, found {found}"), span).with_label(
                 self.span(operator),
                 format!("`{symbol}` needs an expression after it"),
-            ),
-        );
+            );
+        if self.no_block && self.current() == SyntaxKind::LBrace {
+            diagnostic = diagnostic
+                .with_note("a `{` after a condition starts the body")
+                .with_help("to use a block in the condition, put it in parentheses");
+        }
+        self.report(diagnostic);
     }
 
     /// An operand and any field accesses after it. Skips, and reports,
@@ -954,7 +998,7 @@ impl Parser<'_> {
                 self.number();
                 Some(1)
             }
-            K::TrueKw | K::FalseKw => {
+            K::TrueKw | K::FalseKw | K::NoneKw => {
                 self.start(K::Literal);
                 self.bump();
                 self.finish();
@@ -968,7 +1012,9 @@ impl Parser<'_> {
             }
             K::StringTag | K::StringOpen => Some(self.string()),
             K::LParen => self.parenthesized(),
+            K::LBrace if self.no_block => None,
             K::LBrace => self.block(),
+            K::IfKw => Some(self.if_expr()),
             K::Minus => Some(self.prefix(NEGATION_POWER)),
             K::NotKw => Some(self.prefix(NOT_POWER)),
             K::Dollar => {
@@ -1058,6 +1104,14 @@ impl Parser<'_> {
     }
 
     fn number(&mut self) {
+        self.check_number();
+        self.start(SyntaxKind::Literal);
+        self.bump();
+        self.finish();
+    }
+
+    /// Reports the number that is next if it is malformed.
+    fn check_number(&mut self) {
         let range = self.current_range();
         if let Err(error) = parse_number(self.current_text()) {
             let at = error.range + range.start();
@@ -1070,9 +1124,6 @@ impl Parser<'_> {
             }
             self.report(diagnostic);
         }
-        self.start(SyntaxKind::Literal);
-        self.bump();
-        self.finish();
     }
 
     /// A string: its tag, if any, its quotes, and the text and
@@ -1181,6 +1232,171 @@ impl Parser<'_> {
         inner.unwrap_or(0) + 1
     }
 
+    /// `if c { … }`, with `else { … }` or `else if …` after it if there is
+    /// one. Returns its depth.
+    fn if_expr(&mut self) -> u32 {
+        use SyntaxKind as K;
+        self.start(K::IfExpr);
+        let keyword = self.current_range();
+        self.bump();
+        let mut depth = self.condition(keyword);
+        depth = depth.max(self.body(keyword));
+        if self.current() == K::ElseKw && !self.too_deep {
+            if self.line_break_before() {
+                let between =
+                    TextRange::new(TextSize::new(self.offset), self.current_range().start());
+                self.report(
+                    Diagnostic::error(
+                        "`else` must be on the same line as the `}` before it",
+                        self.current_span(),
+                    )
+                    .with_note("a line break ends the `if` before a line that starts with `else`")
+                    .with_suggestion("move `else` up", self.span(between), " "),
+                );
+            }
+            let else_keyword = self.current_range();
+            self.bump();
+            depth = depth.max(match self.current() {
+                K::IfKw => self.nested(|parser| Some(parser.if_expr())).unwrap_or(0),
+                _ => self.body(else_keyword),
+            });
+        }
+        self.finish();
+        depth + 1
+    }
+
+    /// The condition after `keyword`, in which a `{` starts the body.
+    /// Returns its depth.
+    fn condition(&mut self, keyword: TextRange) -> u32 {
+        let outer = std::mem::replace(&mut self.no_block, true);
+        self.depth += 1;
+        let condition = self.nested(|parser| parser.expression(0));
+        self.depth -= 1;
+        self.no_block = outer;
+        if condition.is_none() && !self.too_deep {
+            self.expected_operand(keyword);
+        }
+        condition.unwrap_or(0)
+    }
+
+    /// The block after `keyword`'s condition. Returns its depth.
+    fn body(&mut self, keyword: TextRange) -> u32 {
+        if self.too_deep {
+            return 0;
+        }
+        if self.current() == SyntaxKind::LBrace {
+            return self.block().unwrap_or(0);
+        }
+        let span = self.current_span();
+        let found = self.current().describe();
+        let symbol = &self.text[keyword];
+        self.report(
+            Diagnostic::error(format!("expected `{{`, found {found}"), span).with_label(
+                self.span(keyword),
+                format!("`{symbol}` needs a block after it"),
+            ),
+        );
+        0
+    }
+
+    /// A type: a name, a literal, or a union of them. Returns its depth.
+    fn type_expr(&mut self, after: TextRange) -> u32 {
+        self.skip_trivia();
+        let checkpoint = self.builder.checkpoint();
+        if !self.type_atom(after) {
+            return 0;
+        }
+        if self.current() != SyntaxKind::Pipe || (self.lines_matter && self.line_break_before()) {
+            return 1;
+        }
+        self.start_at(checkpoint, SyntaxKind::UnionType);
+        while self.current() == SyntaxKind::Pipe && !self.too_deep {
+            let pipe = self.current_range();
+            self.check_spacing(pipe);
+            self.bump();
+            self.type_atom(pipe);
+        }
+        self.finish();
+        2
+    }
+
+    /// One member of a type. Returns whether there was one.
+    fn type_atom(&mut self, after: TextRange) -> bool {
+        use SyntaxKind as K;
+        match self.current() {
+            kind if kind.is_name() => {
+                self.start(K::NameRef);
+                self.name_token();
+                self.finish();
+            }
+            K::IntNumber | K::FloatNumber | K::TrueKw | K::FalseKw | K::NoneKw => {
+                self.start(K::LiteralType);
+                self.literal_token();
+                self.finish();
+            }
+            K::Minus if matches!(self.nth(1), K::IntNumber | K::FloatNumber) => {
+                self.start(K::LiteralType);
+                self.bump();
+                self.literal_token();
+                self.finish();
+            }
+            K::StringTag | K::StringOpen => {
+                self.start(K::LiteralType);
+                self.string();
+                self.finish();
+            }
+            K::LBrace => {
+                let span = self.current_span();
+                self.report(Diagnostic::error(
+                    "object types are not available yet",
+                    span,
+                ));
+                self.start(K::Error);
+                let mut nesting = 0u32;
+                loop {
+                    match self.current() {
+                        K::Eof => break,
+                        K::LBrace => nesting += 1,
+                        K::RBrace => {
+                            nesting -= 1;
+                            if nesting == 0 {
+                                self.bump();
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.bump();
+                }
+                self.finish();
+            }
+            _ => {
+                let span = self.current_span();
+                let found = self.current().describe();
+                let symbol = &self.text[after];
+                self.report(
+                    Diagnostic::error(format!("expected a type, found {found}"), span).with_label(
+                        self.span(after),
+                        format!("`{symbol}` needs a type after it"),
+                    ),
+                );
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Adds a literal token, reporting a malformed number.
+    fn literal_token(&mut self) {
+        if matches!(
+            self.current(),
+            SyntaxKind::IntNumber | SyntaxKind::FloatNumber
+        ) {
+            self.check_number();
+        }
+        self.bump();
+    }
+
     /// Runs `parse` inside a bracket closed by `closer`, in which line
     /// breaks matter or not.
     fn bracketed<T>(
@@ -1189,13 +1405,14 @@ impl Parser<'_> {
         lines_matter: bool,
         parse: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        let outer = (self.closer, self.lines_matter);
+        let outer = (self.closer, self.lines_matter, self.no_block);
         self.closer = Some(closer);
         self.lines_matter = lines_matter;
+        self.no_block = false;
         self.depth += 1;
         let result = parse(self);
         self.depth -= 1;
-        (self.closer, self.lines_matter) = outer;
+        (self.closer, self.lines_matter, self.no_block) = outer;
         result
     }
 

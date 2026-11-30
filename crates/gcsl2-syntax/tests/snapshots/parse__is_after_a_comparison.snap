@@ -1,0 +1,30 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"a < b is Bool\")"
+---
+Root@0..13
+  ExprStmt@0..13
+    IsExpr@0..13
+      ComparisonExpr@0..5
+        NameRef@0..1
+          Ident@0..1 "a"
+        Whitespace@1..2 " "
+        Lt@2..3 "<"
+        Whitespace@3..4 " "
+        NameRef@4..5
+          Ident@4..5 "b"
+      Whitespace@5..6 " "
+      IsKw@6..8 "is"
+      Whitespace@8..9 " "
+      NameRef@9..13
+        Ident@9..13 "Bool"
+
+error: `is` cannot follow `<`
+  ╭▸ input:1:7
+  │
+1 │ a < b is Bool
+  │   ┬   ━━
+  │   │
+  │   this comes first
+  │
+  ╰ help: add parentheses to say which is done first

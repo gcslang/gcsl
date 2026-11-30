@@ -24,6 +24,7 @@
 
 mod block;
 mod expr;
+mod flow;
 mod string;
 mod suggest;
 mod ty;
@@ -35,7 +36,8 @@ use gcsl2_syntax::ast::Root;
 
 pub use ty::{ObjectTy, Ty};
 
-use crate::block::Scopes;
+use crate::block::{BindingId, Scopes, Version};
+use crate::flow::Narrowing;
 
 /// The result of checking.
 #[derive(Debug)]
@@ -63,6 +65,10 @@ pub fn check(file: FileId, root: &Root) -> Checked {
         diagnostics: Vec::new(),
         scopes: Scopes::default(),
         declaring: None,
+        changes: Vec::new(),
+        next_seq: 0,
+        branch_start: 0,
+        narrowings: Vec::new(),
     };
     let statements: Vec<_> = root.statements().collect();
     let span = checker.span(root.syntax());
@@ -120,6 +126,16 @@ pub(crate) struct Checker {
     /// The name of the binding whose value is being checked, which is not
     /// defined yet.
     declaring: Option<std::sync::Arc<str>>,
+    /// Every change to a binding's version, with the version it replaced,
+    /// so that a branch's changes can be undone.
+    changes: Vec<(BindingId, Version)>,
+    /// The number the next version made gets.
+    next_seq: u64,
+    /// The number of the first version made in the innermost branch being
+    /// checked: versions before it may be used on another path.
+    branch_start: u64,
+    /// What is known about bindings' types, latest last.
+    narrowings: Vec<Narrowing>,
 }
 
 impl Checker {
@@ -170,10 +186,10 @@ impl Checker {
     /// `typed` converted to `expected`, if it fits: unchanged, or an `Int`
     /// converted to a `Float`. `None` if it does not fit.
     fn convert(&mut self, typed: Typed, expected: &Ty, span: Span) -> Option<Typed> {
-        if typed.ty == *expected || matches!(typed.ty, Ty::Error) || matches!(expected, Ty::Error) {
+        if typed.ty.fits(expected) {
             return Some(typed);
         }
-        if typed.ty == Ty::Int && *expected == Ty::Float {
+        if typed.ty.num_kind() == Some(gcsl2_runtime::ir::NumKind::Int) && *expected == Ty::Float {
             let node = typed
                 .node
                 .map(|node| self.add(NodeKind::IntToFloat(node), span));

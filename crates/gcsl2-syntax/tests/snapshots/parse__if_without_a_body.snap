@@ -1,0 +1,28 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"if a 1\")"
+---
+Root@0..6
+  ExprStmt@0..4
+    IfExpr@0..4
+      IfKw@0..2 "if"
+      Whitespace@2..3 " "
+      NameRef@3..4
+        Ident@3..4 "a"
+  Whitespace@4..5 " "
+  Error@5..6
+    IntNumber@5..6 "1"
+
+error: expected `{`, found a number
+  ╭▸ input:1:6
+  │
+1 │ if a 1
+  │ ┬─   ━
+  │ │
+  ╰╴`if` needs a block after it
+
+error: expected `;` or a line break after the statement, found a number
+  ╭▸ input:1:6
+  │
+1 │ if a 1
+  ╰╴     ━

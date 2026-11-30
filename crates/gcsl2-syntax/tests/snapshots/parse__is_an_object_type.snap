@@ -1,0 +1,27 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"x is { a: Int }\")"
+---
+Root@0..15
+  ExprStmt@0..15
+    IsExpr@0..15
+      NameRef@0..1
+        Ident@0..1 "x"
+      Whitespace@1..2 " "
+      IsKw@2..4 "is"
+      Whitespace@4..5 " "
+      Error@5..15
+        LBrace@5..6 "{"
+        Whitespace@6..7 " "
+        Ident@7..8 "a"
+        Colon@8..9 ":"
+        Whitespace@9..10 " "
+        Ident@10..13 "Int"
+        Whitespace@13..14 " "
+        RBrace@14..15 "}"
+
+error: object types are not available yet
+  ╭▸ input:1:6
+  │
+1 │ x is { a: Int }
+  ╰╴     ━

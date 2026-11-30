@@ -1,0 +1,558 @@
+//! Branches: how bindings change along them, and what they learn about
+//! types.
+//!
+//! # Changing a binding in a branch
+//!
+//! Each value a binding takes is a [`Version`] with a slot of its own.
+//! Every change to a binding's version is logged, with the version it
+//! replaced. A branch is checked like straight-line code; afterwards its
+//! changes to bindings from outside it are undone, and remembered as the
+//! versions the branch ends with. Once every branch is checked, each
+//! binding a branch changed gets a new version whose slot chooses among the
+//! branches' versions the way the branches were chosen: `if c { x := 1 }`
+//! gives `x` a slot that is `if c { 1 } else { x as it was }`. So a branch
+//! that assigns is as pure and lazy as one that does not.
+//!
+//! A branch that never finishes, because it always leaves a loop, has the
+//! type `Never` and gives nothing to merge.
+//!
+//! # Narrowing
+//!
+//! A condition such as `x is Int` or `x == "debug"` tells the branches it
+//! chooses between something about `x`'s type. That knowledge is a
+//! narrowing: a binding's version, with the type it is known to have. It
+//! holds while the binding keeps that version, so changing the binding
+//! forgets it.
+
+use std::sync::Arc;
+
+use gcsl2_diagnostics::{Diagnostic, Span};
+use gcsl2_runtime::Int;
+use gcsl2_runtime::ir::{NodeId, NodeKind, ObjectNode};
+use gcsl2_syntax::SyntaxKind;
+use gcsl2_syntax::ast::{
+    BinaryOp, CompareOp, ElseBranch, Expr, IfExpr, IsExpr, NameRef, PrefixOp, TypeExpr,
+};
+use gcsl2_syntax::literal::{Number, parse_number};
+use gcsl2_syntax::string::{Cooked, Piece, cook};
+
+use crate::block::{BindingId, Version};
+use crate::expr::quoted;
+use crate::suggest::similar;
+use crate::ty::Literal;
+use crate::{Checker, SlotAt, Ty, Typed};
+
+/// What is known about a binding's type while it keeps one version.
+pub(crate) struct Narrowing {
+    binding: BindingId,
+    seq: u64,
+    ty: Ty,
+}
+
+/// What a condition tells about bindings' types: when it is true, and when
+/// it is false.
+#[derive(Default)]
+pub(crate) struct Facts {
+    pub(crate) when_true: Vec<(BindingId, Ty)>,
+    pub(crate) when_false: Vec<(BindingId, Ty)>,
+}
+
+impl Facts {
+    fn swapped(self) -> Facts {
+        Facts {
+            when_true: self.when_false,
+            when_false: self.when_true,
+        }
+    }
+}
+
+/// A checked branch: its value, and the versions it leaves the bindings
+/// it changed from outside it with.
+pub(crate) struct Branch<T> {
+    pub(crate) value: T,
+    pub(crate) ends: Vec<(BindingId, Version)>,
+}
+
+/// The types that can be named so far.
+const TYPE_NAMES: [&str; 5] = ["Int", "Float", "Bool", "String", "None"];
+
+impl Checker {
+    /// A new version of a binding, held in `slot`, given at `span`.
+    pub(crate) fn version(&mut self, slot: Option<SlotAt>, span: Span) -> Version {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        Version {
+            slot,
+            seq,
+            read: false,
+            span,
+        }
+    }
+
+    /// Gives binding `id` the version `version`, logging the change.
+    pub(crate) fn set_version(&mut self, id: BindingId, version: Version) {
+        let old = std::mem::replace(&mut self.scopes.bindings[id.0].current, version);
+        self.changes.push((id, old));
+    }
+
+    /// The type binding `id` is known to have now.
+    pub(crate) fn narrowed(&self, id: BindingId) -> Ty {
+        let binding = &self.scopes.bindings[id.0];
+        self.narrowings
+            .iter()
+            .rev()
+            .find(|narrowing| narrowing.binding == id && narrowing.seq == binding.current.seq)
+            .map_or_else(|| binding.ty.clone(), |narrowing| narrowing.ty.clone())
+    }
+
+    /// Takes `facts` as known from here on, while each binding keeps its
+    /// version.
+    pub(crate) fn assume(&mut self, facts: &[(BindingId, Ty)]) {
+        for (binding, ty) in facts {
+            let seq = self.scopes.bindings[binding.0].current.seq;
+            self.narrowings.push(Narrowing {
+                binding: *binding,
+                seq,
+                ty: ty.clone(),
+            });
+        }
+    }
+
+    /// Checks one branch with `check`, knowing `facts`. Undoes its changes
+    /// to bindings from before it, and returns them.
+    pub(crate) fn branch<T>(
+        &mut self,
+        facts: &[(BindingId, Ty)],
+        check: impl FnOnce(&mut Self) -> T,
+    ) -> Branch<T> {
+        let bindings_before = self.scopes.bindings.len();
+        let changes_mark = self.changes.len();
+        let narrowings_mark = self.narrowings.len();
+        let outer_start = std::mem::replace(&mut self.branch_start, self.next_seq);
+        self.assume(facts);
+        let value = check(self);
+        self.narrowings.truncate(narrowings_mark);
+        self.branch_start = outer_start;
+
+        let mut ends: Vec<(BindingId, Version)> = Vec::new();
+        let undone = self.changes.split_off(changes_mark);
+        for (id, old) in undone.into_iter().rev() {
+            if id.0 >= bindings_before {
+                continue;
+            }
+            if !ends.iter().any(|(binding, _)| *binding == id) {
+                ends.push((id, self.scopes.bindings[id.0].current));
+            }
+            self.scopes.bindings[id.0].current = old;
+        }
+        // In the order the bindings were declared, so that merges are made
+        // in a stable order.
+        ends.sort_by_key(|(id, _)| *id);
+        Branch { value, ends }
+    }
+
+    /// After branches that ended with `ends`, of which those marked in
+    /// `diverges` never finish, gives each binding they changed a version
+    /// that `choose` makes from each finishing branch's version, in order.
+    pub(crate) fn merge(
+        &mut self,
+        ends: &[&[(BindingId, Version)]],
+        diverges: &[bool],
+        span: Span,
+        mut choose: impl FnMut(&mut Self, Vec<NodeId>) -> Option<NodeKind>,
+    ) {
+        let mut changed: Vec<BindingId> = ends
+            .iter()
+            .zip(diverges)
+            .filter(|(_, diverges)| !**diverges)
+            .flat_map(|(ends, _)| ends.iter().map(|(id, _)| *id))
+            .collect();
+        changed.sort();
+        changed.dedup();
+        for id in changed {
+            let before = self.scopes.bindings[id.0].current;
+            let versions: Vec<Option<Version>> = ends
+                .iter()
+                .zip(diverges)
+                .map(|(ends, diverges)| {
+                    (!diverges).then(|| {
+                        ends.iter()
+                            .find(|(binding, _)| *binding == id)
+                            .map_or(before, |(_, version)| *version)
+                    })
+                })
+                .collect();
+            let finishing: Vec<Version> = versions.iter().flatten().copied().collect();
+            if let [only] = finishing[..] {
+                self.set_version(id, only);
+                continue;
+            }
+            let slots: Option<Vec<SlotAt>> = finishing.iter().map(|version| version.slot).collect();
+            let slot = slots.and_then(|slots| {
+                let loads = slots
+                    .into_iter()
+                    .map(|slot| self.load(slot, span))
+                    .collect();
+                let kind = choose(self, loads)?;
+                let node = self.add(kind, span);
+                Some(self.slot(node))
+            });
+            let mut version = self.version(slot, span);
+            // The value before the branches, or one given in them, may be
+            // used through this one; say nothing about it either way.
+            version.read = true;
+            self.set_version(id, version);
+        }
+    }
+
+    /// `if c { … } else { … }`.
+    pub(crate) fn if_expr(&mut self, expr: &IfExpr) -> Typed {
+        let span = self.span(expr.syntax());
+        let condition = expr.condition();
+        let cond = condition
+            .as_ref()
+            .map_or(Typed::ERROR, |condition| self.condition(condition, "if"));
+        let facts = condition
+            .as_ref()
+            .map(|condition| self.facts(condition))
+            .unwrap_or_default();
+        let cond_slot = cond.node.map(|node| self.slot(node));
+
+        let then = self.branch(&facts.when_true, |this| match expr.then_branch() {
+            Some(block) => this.expr(&Expr::Block(block)),
+            None => Typed::ERROR,
+        });
+        let otherwise = self.branch(&facts.when_false, |this| match expr.else_branch() {
+            Some(ElseBranch::Block(block)) => this.expr(&Expr::Block(block)),
+            Some(ElseBranch::If(inner)) => this.if_expr(&inner),
+            None if expr.else_token().is_some() => Typed::ERROR,
+            None => this.empty_object(span),
+        });
+
+        let diverges = [then.value.ty == Ty::Never, otherwise.value.ty == Ty::Never];
+        self.merge(
+            &[&then.ends, &otherwise.ends],
+            &diverges,
+            span,
+            |this, mut loads| {
+                let condition = this.load(cond_slot?, span);
+                let otherwise = loads.pop()?;
+                let then = loads.pop()?;
+                Some(NodeKind::If {
+                    condition,
+                    branches: [then, otherwise],
+                })
+            },
+        );
+        // After a branch that never finishes, what chose the other holds.
+        match diverges {
+            [true, false] => self.assume(&facts.when_false),
+            [false, true] => self.assume(&facts.when_true),
+            _ => {}
+        }
+
+        let ty = Ty::union([then.value.ty, otherwise.value.ty]);
+        let (Some(slot), Some(then), Some(otherwise)) =
+            (cond_slot, then.value.node, otherwise.value.node)
+        else {
+            return Typed { node: None, ty };
+        };
+        let condition = self.load(slot, span);
+        let node = self.add(
+            NodeKind::If {
+                condition,
+                branches: [then, otherwise],
+            },
+            span,
+        );
+        Typed::new(node, ty)
+    }
+
+    /// The empty object, `{}`, at `span`.
+    pub(crate) fn empty_object(&mut self, span: Span) -> Typed {
+        let node = self.add(
+            NodeKind::Object(ObjectNode {
+                shape: Arc::default(),
+                spreads: Vec::new(),
+                fields: Vec::new(),
+            }),
+            span,
+        );
+        Typed::new(node, Ty::empty_object())
+    }
+
+    /// Checks `condition`, the condition of `keyword`, which must be a
+    /// `Bool`.
+    pub(crate) fn condition(&mut self, condition: &Expr, keyword: &str) -> Typed {
+        let typed = self.expr(condition);
+        if typed.ty.is_bool() || typed.ty == Ty::Error {
+            return typed;
+        }
+        let span = self.span(condition.syntax());
+        self.report(
+            Diagnostic::error(
+                format!(
+                    "the condition of `{keyword}` must be a `Bool`, not {}",
+                    typed.ty.with_article()
+                ),
+                span,
+            )
+            .with_primary_label(format!("this is {}", typed.ty.with_article()))
+            .with_note("nothing but `true` and `false` is treated as true or false"),
+        );
+        Typed::ERROR
+    }
+
+    /// `x is T`.
+    pub(crate) fn is_expr(&mut self, expr: &IsExpr) -> Typed {
+        let operand = expr
+            .operand()
+            .map_or(Typed::ERROR, |operand| self.expr(&operand));
+        let pattern = expr.ty().and_then(|ty| self.type_expr(&ty, true));
+        let (Some(node), Some(pattern)) = (operand.node, pattern) else {
+            return Typed {
+                node: None,
+                ty: Ty::Bool,
+            };
+        };
+        let span = self.span(expr.syntax());
+        Typed::new(
+            self.add(NodeKind::Is(pattern.tests(), node), span),
+            Ty::Bool,
+        )
+    }
+
+    /// What `condition`, already checked, tells about the types of the
+    /// bindings it names.
+    pub(crate) fn facts(&mut self, condition: &Expr) -> Facts {
+        match condition {
+            Expr::Paren(paren) => paren
+                .expr()
+                .map(|inner| self.facts(&inner))
+                .unwrap_or_default(),
+            Expr::Prefix(prefix) => match (prefix.op(), prefix.operand()) {
+                (Some((PrefixOp::Not, _)), Some(operand)) => self.facts(&operand).swapped(),
+                _ => Facts::default(),
+            },
+            Expr::Binary(binary) => {
+                let (Some((op, _)), Some(lhs), Some(rhs)) =
+                    (binary.op(), binary.lhs(), binary.rhs())
+                else {
+                    return Facts::default();
+                };
+                let (left, right) = (self.facts(&lhs), self.facts(&rhs));
+                match op {
+                    BinaryOp::And => Facts {
+                        when_true: [left.when_true, right.when_true].concat(),
+                        when_false: Vec::new(),
+                    },
+                    BinaryOp::Or => Facts {
+                        when_true: Vec::new(),
+                        when_false: [left.when_false, right.when_false].concat(),
+                    },
+                    _ => Facts::default(),
+                }
+            }
+            Expr::Is(is) => {
+                let (Some(Expr::Name(name)), Some(ty)) = (is.operand(), is.ty()) else {
+                    return Facts::default();
+                };
+                let (Some(id), Some(pattern)) =
+                    (self.binding_of(&name), self.type_expr(&ty, false))
+                else {
+                    return Facts::default();
+                };
+                let ty = self.narrowed(id);
+                Facts {
+                    when_true: vec![(id, ty.intersect(&pattern))],
+                    when_false: vec![(id, ty.subtract(&pattern))],
+                }
+            }
+            Expr::Comparison(comparison) => {
+                let operands: Vec<Expr> = comparison.operands().collect();
+                let ops: Vec<CompareOp> = comparison.operators().map(|(op, _)| op).collect();
+                let ([left, right], [op @ (CompareOp::Eq | CompareOp::Ne)]) =
+                    (&operands[..], &ops[..])
+                else {
+                    return Facts::default();
+                };
+                let (name, literal) = match (left, right) {
+                    (Expr::Name(name), other) | (other, Expr::Name(name)) => {
+                        match self.literal_of(other) {
+                            Some(literal) => (name, literal),
+                            None => return Facts::default(),
+                        }
+                    }
+                    _ => return Facts::default(),
+                };
+                let Some(id) = self.binding_of(name) else {
+                    return Facts::default();
+                };
+                let ty = self.narrowed(id);
+                let facts = Facts {
+                    when_true: vec![(id, ty.narrow_equal(&literal))],
+                    when_false: vec![(id, ty.subtract(&literal))],
+                };
+                if *op == CompareOp::Eq {
+                    facts
+                } else {
+                    facts.swapped()
+                }
+            }
+            _ => Facts::default(),
+        }
+    }
+
+    /// The binding `name` refers to, without counting this as a use.
+    fn binding_of(&self, name: &NameRef) -> Option<BindingId> {
+        let (id, _) = self.scopes.lookup(&name.text()?)?;
+        Some(id)
+    }
+
+    /// The literal type of `expr`, if it is a literal: a number, perhaps
+    /// negated, a boolean, `none`, or a string without interpolations.
+    fn literal_of(&mut self, expr: &Expr) -> Option<Ty> {
+        match expr {
+            Expr::Literal(literal) => {
+                let token = literal.token();
+                literal_token_type(token.kind(), token.text(), false)
+            }
+            Expr::Prefix(prefix) => match (prefix.op()?, prefix.operand()?) {
+                ((PrefixOp::Neg, _), Expr::Literal(literal)) => {
+                    let token = literal.token();
+                    literal_token_type(token.kind(), token.text(), true)
+                }
+                _ => None,
+            },
+            Expr::String(string) => string_literal_type(string),
+            Expr::Paren(paren) => self.literal_of(&paren.expr()?),
+            _ => None,
+        }
+    }
+
+    /// The type `expr` names; `None` if it names none, which is reported
+    /// if `report` is set.
+    pub(crate) fn type_expr(&mut self, expr: &TypeExpr, report: bool) -> Option<Ty> {
+        match expr {
+            TypeExpr::Name(name) => self.type_name(name, report),
+            TypeExpr::Union(union) => {
+                let members: Vec<Option<Ty>> = union
+                    .members()
+                    .map(|member| self.type_expr(&member, report))
+                    .collect();
+                let members: Option<Vec<Ty>> = members.into_iter().collect();
+                Some(Ty::union(members?))
+            }
+            TypeExpr::Literal(literal) => {
+                if let Some(string) = literal.string() {
+                    let ty = string_literal_type(&string);
+                    if ty.is_none() && report && string.is_closed() {
+                        // Check what is interpolated, so that the names in
+                        // it count as used and its own errors are found.
+                        for part in string.parts() {
+                            if let gcsl2_syntax::ast::StringPart::Interpolation(part) = part
+                                && let Some(expr) = part.expr()
+                            {
+                                self.expr(&expr);
+                            }
+                        }
+                        self.report(Diagnostic::error(
+                            "a string with interpolations is not a type",
+                            self.span(string.syntax()),
+                        ));
+                    }
+                    return ty;
+                }
+                let token = literal.token()?;
+                if token.kind() == SyntaxKind::FloatNumber {
+                    if report {
+                        self.report(
+                            Diagnostic::error(
+                                "a float is not a type",
+                                self.span(literal.syntax()),
+                            )
+                            .with_note(
+                                "literal types are integers, strings, `true`, `false` and `none`",
+                            ),
+                        );
+                    }
+                    return None;
+                }
+                literal_token_type(token.kind(), token.text(), literal.is_negated())
+            }
+        }
+    }
+
+    /// The type `name` names.
+    pub(crate) fn type_name(&mut self, name: &NameRef, report: bool) -> Option<Ty> {
+        let text = name.text()?;
+        let ty = match text.as_str() {
+            "Int" => Ty::Int,
+            "Float" => Ty::Float,
+            "Bool" => Ty::Bool,
+            "String" => Ty::String,
+            "None" => Ty::None,
+            _ => {
+                if report {
+                    let span = self.span(name.syntax());
+                    let mut diagnostic =
+                        Diagnostic::error(format!("there is no type {}", quoted(&text)), span)
+                            .with_note(
+                                "the types so far are `Int`, `Float`, `Bool`, `String` and `None`",
+                            );
+                    if let Some(similar) = similar(&text, TYPE_NAMES) {
+                        diagnostic = diagnostic.with_possible_suggestion(
+                            format!("a type with a similar name exists: `{similar}`"),
+                            span,
+                            similar,
+                        );
+                    }
+                    self.report(diagnostic);
+                }
+                return None;
+            }
+        };
+        Some(ty)
+    }
+}
+
+/// The literal type a token of `kind` and `text` stands for, negated if
+/// `negated` and a number.
+fn literal_token_type(kind: SyntaxKind, text: &str, negated: bool) -> Option<Ty> {
+    Some(match kind {
+        SyntaxKind::TrueKw if !negated => Ty::Literal(Literal::Bool(true)),
+        SyntaxKind::FalseKw if !negated => Ty::Literal(Literal::Bool(false)),
+        SyntaxKind::NoneKw if !negated => Ty::None,
+        SyntaxKind::IntNumber => {
+            let Ok(Number::Int { radix, digits }) = parse_number(text) else {
+                return None;
+            };
+            let value = Int::from_digits(&digits, radix).ok()?;
+            Ty::Literal(Literal::Int(if negated { value.neg() } else { value }))
+        }
+        _ => return None,
+    })
+}
+
+/// The literal type of a string without interpolations.
+pub(crate) fn string_literal_type(string: &gcsl2_syntax::ast::StringExpr) -> Option<Ty> {
+    if !string.is_closed() || string.tag().is_some_and(|tag| tag.text() != "r") {
+        return None;
+    }
+    let parts: Vec<_> = string.parts().collect();
+    let mut pieces = Vec::new();
+    for part in &parts {
+        match part {
+            gcsl2_syntax::ast::StringPart::Text(token) => pieces.push(Piece::Text(token.text())),
+            gcsl2_syntax::ast::StringPart::Interpolation(_) => return None,
+        }
+    }
+    let text: String = cook(&pieces, string.is_raw())
+        .into_iter()
+        .map(|piece| match piece {
+            Cooked::Text(text) => text,
+            Cooked::Interpolation => unreachable!("there are none"),
+        })
+        .collect();
+    Some(Ty::Literal(Literal::String(text.into())))
+}
