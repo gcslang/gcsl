@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/eval.rs
+expression: "failure(\"1 < 2 < 3\")"
+---
+error: comparisons cannot be chained
+  ╭▸ input:1:7
+  │
+1 │ 1 < 2 < 3
+  │   ┬   ━
+  │   │
+  │   after this comparison
+  │
+  ╰ help: compare the values one pair at a time

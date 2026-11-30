@@ -155,4 +155,6 @@ failures! {
     comparing_a_number_with_a_boolean: "1 == true",
     syntax_and_type_errors_together: "(true + 1) * (2 +",
     errors_are_reported_once: "(1 +) + true",
+    chained_comparison_is_reported_once: "1 < 2 < 3",
+    comparing_a_comparison_in_parentheses: "(1 < 2) < 3",
 }

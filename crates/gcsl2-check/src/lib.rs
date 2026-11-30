@@ -237,6 +237,13 @@ impl Checker {
         };
         let left = self.expr(&lhs);
         let right = self.expr(&rhs);
+        // A chained comparison has been reported by the parser; comparing a
+        // comparison's `Bool` would report it again as a type error.
+        if is_comparison(op)
+            && matches!(&lhs, Expr::Binary(inner) if inner.op().is_some_and(|(op, _)| is_comparison(op)))
+        {
+            return Typed::ERROR;
+        }
         let (Some(left_node), Some(right_node)) = (left.node, right.node) else {
             return Typed::ERROR;
         };
@@ -362,6 +369,13 @@ impl Checker {
         }
         self.diagnostics.push(diagnostic);
     }
+}
+
+fn is_comparison(op: BinaryOp) -> bool {
+    matches!(
+        op,
+        BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+    )
 }
 
 struct Operand {
