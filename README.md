@@ -5,14 +5,18 @@ that pekit and Provium are written in. It is developed beside GCSL until it
 can replace it, and is designed in small sessions interspersed with
 implementation. The design is recorded on Acta task PEI-1807.
 
-So far the language has integers of any size, floats and booleans, with
-arithmetic and comparisons; bindings, which can be made changeable; and
-blocks, which give objects. Values are computed only when something needs
-them.
+So far the language has integers of any size, floats, booleans, strings,
+`none`, lists and ranges; bindings, which can be made changeable and can
+take values apart; blocks, which give objects; `if`, `match`, `for` and
+`while`; and types with unions, literal types and narrowing. Values are
+computed only when something needs them, including in branches and loops
+that change bindings.
 
 ```console
 $ gcsl2 run -e 'width = 3; height = 4; area = width * height'
 { width = 3; height = 4; area = 12 }
+$ gcsl2 run -e 'for name in ["zlib", "curl"] if name != "curl" { "lib{name}.so" }'
+["libzlib.so"]
 ```
 
 ## Layout

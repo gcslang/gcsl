@@ -58,6 +58,11 @@ name = config
 
 Inside `{`, line breaks separate statements again, even within parentheses.
 
+A line that starts with `[` starts a new statement, which makes a list, so
+the `[` of an index must be on the same line as what it indexes. A line
+that starts with `else` is an error: `else` must follow the `}` of its `if`
+on the same line, and the diagnostic offers to join the lines.
+
 ### `+` and `-` at the start of a line
 
 A line that starts with `-` starts a new statement, because `-` can begin
@@ -105,3 +110,12 @@ error: this value is never used
 The last expression of a block that declares no fields is its value, and
 isn't reported. In a block that declares fields, the object of its fields is
 its value, so even its last expression is reported.
+
+An `if`, `match`, `for`, or `while` used as a statement isn't reported if
+it changes a binding from outside it, or holds a `break` or `continue` of
+the loop it is in. That is what it is there for:
+
+```gcsl
+mut jobs = 1
+if true { jobs := 8 }
+```

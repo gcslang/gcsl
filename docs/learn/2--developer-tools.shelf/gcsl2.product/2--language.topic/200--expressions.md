@@ -1,9 +1,9 @@
 ---
 title: Expressions
 type: reference
-description: The literals, names, fields, comments, operators, precedence,
-  comparison chains, and logical operators of GCSL 2's expressions, and the
-  limit on how deeply they nest.
+description: The literals, names, fields, indexes, comments, operators,
+  precedence, comparison chains, and logical operators of GCSL 2's
+  expressions, and the limit on how deeply they nest.
 related:
   - gcsl2/language/numbers
   - gcsl2/language/bindings
@@ -36,6 +36,15 @@ as `1e400`, is an error. One too small rounds to `0.0`.
 
 **Booleans** are `true` and `false`.
 
+**Strings** are written in quotes: `"zlib"`. See
+[Strings](~gcsl2/language/strings).
+
+**`none`** is the single value of the type `None`. See
+[Types](~gcsl2/language/types).
+
+**Lists** are written in brackets: `[1, 2, 3]`. See
+[Lists and Ranges](~gcsl2/language/lists-and-ranges).
+
 In any number, `_` can separate digits to make the number easier to read:
 `1_000_000`. It must sit between two digits, one at a time, or directly
 after a base prefix, as in `0x_FF`. Hexadecimal digits can be written in
@@ -57,6 +66,9 @@ config
     .width
 ```
 
+`[…]` after a list or a string reads an item, or a slice: `names[0]`,
+`names[1..3]`. See [Lists and Ranges](~gcsl2/language/lists-and-ranges).
+
 ## Blocks
 
 Statements in braces form a block, which is an expression. A block that
@@ -69,6 +81,10 @@ last expression:
 ```
 
 [Objects](~gcsl2/language/objects) explains blocks in full.
+
+`if`, `match`, and `for` are expressions too: each gives a value. See
+[If and Match](~gcsl2/language/if-and-match) and
+[Loops](~gcsl2/language/loops).
 
 ## Comments
 
@@ -91,18 +107,25 @@ From the loosest binding to the tightest:
 | `and` | Both are true | Left to right |
 | `not` | Negation of a boolean | |
 | `==` `!=` `<` `<=` `>` `>=` | Comparison | Chains, in one direction |
-| `+` `-` | Addition, subtraction | Left to right |
+| `in` `not in` | Whether a list, string, or object holds a value | None |
+| `is` | Whether a value is in a type | None |
+| `..` `..=` | A range | None |
+| `+` `-` | Addition and joining, subtraction | Left to right |
 | `*` `/` `//` `%` | Multiplication, true division, floor division, remainder | Left to right |
 | `-` before an operand | Negation | |
 | `**` | Power | Right to left |
-| `.` | Field of an object | Left to right |
+| `.` `[…]` | Field of an object, item of a list or string | Left to right |
 
 Every operator between two operands needs a space on each side: write
 `1 + 2`, not `1+2`. A name can contain `-` and `+`, as in `zlib-ng-devel` or
 `build-essentials-c++`, so the spaces are what make `a - b` a subtraction
 and `a-b` a name. An operator without them is an error, whose diagnostic
 offers the spaced form as a fix. A `-` before its operand is negation and
-needs no space: `-x`.
+needs no space: `-x`. A range's `..` needs no spaces either: `0..n`.
+
+`in`, `not in`, and `is` bind as tightly as comparisons, but chain with
+nothing: `a == b in xs` is an error. Add parentheses to say which comes
+first.
 
 Parentheses override the order: `(1 + 2) * 3` is `9`.
 
@@ -117,11 +140,16 @@ Right-to-left grouping means `2 ** 3 ** 2` is `2 ** 9`, which is `512`.
 A comparison gives a `Bool`.
 
 - Numbers of either kind compare with each other by their exact values.
+- Strings compare with strings, by code point. See
+  [Strings](~gcsl2/language/strings).
 - Booleans compare with booleans, for equality only: `==` and `!=`.
-- A number never equals a boolean. Comparing one with the other is an
-  error, not `false`.
-- Objects can't be compared yet. Comparing objects arrives with the design
-  of object types.
+- Lists compare for equality, item by item. See
+  [Lists and Ranges](~gcsl2/language/lists-and-ranges).
+- `none` equals only `none`, and can be compared with any value whose type
+  includes `None`.
+- Two values whose types share no values, such as a number and a boolean,
+  can't be compared: `1 == true` is an error, not `false`.
+- Objects and ranges can't be compared.
 
 Comparisons that point the same way can be chained, which is the natural
 way to check a range:
@@ -157,8 +185,8 @@ false and 1 // 0 == 0    # false
 ## Nesting
 
 An expression can nest at most 512 levels deep. Blocks, parentheses,
-negation, field reads, and each operator in a run of operators count as a
-level. Statements one after another don't nest, so a file can be as long as
-it needs to be. An expression nested
-more deeply is refused with one diagnostic. The limit keeps any expression
-from exhausting the resources needed to check or run it.
+brackets, interpolations, negation, field reads, indexes, and each operator
+in a run of operators count as a level. Statements one after another don't
+nest, so a file can be as long as it needs to be. An expression nested more
+deeply is refused with one diagnostic. The limit keeps any expression from
+exhausting the resources needed to check or run it.

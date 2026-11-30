@@ -47,13 +47,17 @@ let area = {
 A block that declares no fields and doesn't end in an expression gives the
 empty object, `{}`. It's what GCSL 2 has where other languages have a value
 meaning "nothing": an object with no fields carries no information. A value
-that might be missing is a different thing, which GCSL 2 doesn't have yet.
+that might be missing is a different thing, written `none`; see
+[Types](~gcsl2/language/types).
 
 A block that declares fields can't end in an expression as well: its value
 is its object, so the expression would never be used, and that is an
 error.
 
-Read a field with `.`: `window.width`.
+Read a field with `.`: `window.width`. `"width" in window` tells whether
+an object has a field, and `for name, value in window` goes through its
+fields in order; see [Loops](~gcsl2/language/loops). A `let` can take an
+object's fields as locals; see [Bindings](~gcsl2/language/bindings).
 
 ## Names and fields
 

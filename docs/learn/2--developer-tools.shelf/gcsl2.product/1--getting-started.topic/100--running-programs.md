@@ -67,6 +67,17 @@ The value is printed on standard output, and the command exits with status
 0. If the value is the empty object, `{}`, nothing is printed: a program
 that only computes things for its own use has nothing to show.
 
+The value is printed in its debug form, which is how it would be written in
+a program, so a string is printed in quotes, with its escapes:
+
+```sh
+target/debug/gcsl2 run -e '"say \"hi\""'
+```
+
+```text
+"say \"hi\""
+```
+
 If the program has an error, nothing is printed on standard output. The
 diagnostics go to standard error, and the command exits with status 1:
 

@@ -2,8 +2,9 @@
 title: Bindings
 type: reference
 description: How GCSL 2 declares fields and locals, makes them changeable
-  with mut, changes them with := and compound assignment, writes types and
-  names, and resolves the names a program uses.
+  with mut, changes them with := and compound assignment, takes values apart
+  with patterns, writes types and names, and resolves the names a program
+  uses.
 related:
   - gcsl2/language/objects
   - gcsl2/language/statements-and-lines
@@ -45,8 +46,10 @@ an `Int` where a `Float` is written, which is converted:
 let ratio: Float = 1    # 1.0
 ```
 
-The types are `Int`, `Float`, and `Bool`. Without a type, a binding has its
-value's type.
+The types that can be written are `Int`, `Float`, `Bool`, `String`, and
+`None`. Without a type, a binding has its value's type. A `let` keeps the
+exact type of a literal, such as `"debug"`, and a field or a `mut` binding
+widens it, to `String`. See [Types](~gcsl2/language/types).
 
 ## Changing a binding
 
@@ -77,6 +80,44 @@ before * 10 + n    # 15: before is still 1
 
 A field declared with `mut` can change while its block runs. The object
 holds its last value, and never changes afterward.
+
+A branch of an `if` or a `match`, and the body of a loop, can change a
+binding too, and stay as lazy as the rest of the program. See
+[If and Match](~gcsl2/language/if-and-match) and
+[Loops](~gcsl2/language/loops).
+
+## Taking values apart
+
+A pattern after `let` declares several locals at once, from the parts of
+one value.
+
+An object pattern names fields, separated by `;` or line breaks, and
+declares a local for each:
+
+```gcsl
+let package = { name = "zlib"; version = 2 }
+let { name; version } = package
+"{name} {version}"    # "zlib 2"
+```
+
+A list pattern takes items by position. `...` before the last name takes
+the items left, as a list:
+
+```gcsl
+let [first, ...rest] = [1, 2, 3]    # first is 1, rest is [2, 3]
+```
+
+Without `...`, the list must have exactly as many items as the pattern
+names; with it, at least as many. A list that doesn't fit is an error. A
+list pattern can hold other patterns: `let [[a, b], { name }] = pairs`.
+
+Each name is computed only when it is needed, like any binding, so taking
+a value apart computes nothing. A list's length is checked when one of the
+pattern's names is first needed.
+
+A pattern declares locals only: it can't follow a field's place, be `mut`,
+or have a type, and it can't rename a field. `for` takes the same patterns;
+see [Loops](~gcsl2/language/loops).
 
 ## Shadowing
 

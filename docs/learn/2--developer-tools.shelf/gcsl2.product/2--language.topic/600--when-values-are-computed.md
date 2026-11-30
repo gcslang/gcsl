@@ -59,6 +59,23 @@ because it would never be computed. See
 **A value used twice is computed once.** A spread copies the fields of an
 object without computing them, and the copy shares them with the original.
 
+**A list's items are computed one by one.** Each item is computed the first
+time something needs it, so `[1 // 0, 2][1]` gives `2`. Joining, slicing,
+and spreading lists share their items. See
+[Lists and Ranges](~gcsl2/language/lists-and-ranges).
+
+**Only the branch chosen is computed.** An `if` or a `match` computes its
+condition, or the value it matches, then the branch it chooses, and
+nothing else.
+
+**Changing a binding in a branch or a loop computes nothing.** After an
+`if` that changes `x`, the value of `x` depends on the condition, and is
+computed, by computing the condition and then the branch chosen, only when
+`x` is needed. A loop that changes bindings runs only when one of them, or
+the list it collects, is needed, and computes only what decides how far it
+goes. See [If and Match](~gcsl2/language/if-and-match) and
+[Loops](~gcsl2/language/loops).
+
 ## Showing a value
 
 `gcsl2 run` shows the whole of a program's value, so it computes every field
