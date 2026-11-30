@@ -20,7 +20,7 @@ use std::sync::Arc;
 use crate::error::{ArithError, EvalError};
 use crate::float::Float;
 use crate::int::Int;
-use crate::ir::{ArithOp, CmpKind, CmpOp, FieldSource, NodeId, NodeKind, NumKind, Program};
+use crate::ir::{ArithOp, BodyId, CmpKind, CmpOp, FieldSource, NodeId, NodeKind, NumKind, Program};
 use crate::lazy::{Frame, Lazy, State};
 use crate::value::{Object, Value};
 
@@ -70,18 +70,24 @@ struct Machine<'p> {
     program: &'p Program,
     tasks: Vec<Task>,
     values: Vec<Value>,
-    /// The frames of the code being run, the current one last. They live as
-    /// long as the evaluation, which keeps their pending values usable.
+    /// The frames of the code being run, the current one last.
     frames: Vec<Arc<Frame>>,
+    /// Every frame made so far. Frames live as long as the evaluation,
+    /// which keeps their pending values usable.
+    #[allow(dead_code, reason = "it is never read: it only keeps frames alive")]
+    arena: Vec<Arc<Frame>>,
 }
 
 impl<'p> Machine<'p> {
     fn new(program: &'p Program) -> Self {
+        let root = program.body(BodyId::ROOT);
+        let frame = Frame::new(BodyId::ROOT, None, Vec::new(), root.slot_count());
         Self {
             program,
             tasks: vec![Task::Complete, Task::Eval(program.root())],
             values: Vec::new(),
-            frames: vec![Frame::new(program.slot_count())],
+            frames: vec![frame.clone()],
+            arena: vec![frame],
         }
     }
 
@@ -155,7 +161,11 @@ impl<'p> Machine<'p> {
                 let frame = frame
                     .upgrade()
                     .expect("a pending value's frame lives as long as its evaluation");
-                let initializer = self.program.initializer(*slot);
+                let initializer = self
+                    .program
+                    .body(frame.body())
+                    .initializer(*slot)
+                    .expect("an input is given its value, so it is never pending");
                 *state = State::Running;
                 drop(state);
                 self.tasks.push(Task::Fill(lazy.clone()));

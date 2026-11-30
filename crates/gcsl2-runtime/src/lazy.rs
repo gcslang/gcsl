@@ -17,7 +17,7 @@
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
-use crate::ir::Slot;
+use crate::ir::{BodyId, Slot, SlotRef};
 use crate::value::Value;
 
 /// A value that may not be computed yet. Clones share it: computing one
@@ -93,23 +93,49 @@ impl fmt::Debug for Lazy {
 }
 
 /// The bindings of one run of a body of code: a slot for each, holding its
-/// lazy value.
+/// lazy value, and the frame of the code around it.
 pub(crate) struct Frame {
+    body: BodyId,
+    parent: Option<Arc<Frame>>,
     slots: Box<[Lazy]>,
 }
 
 impl Frame {
-    /// A frame of `slots` pending slots.
-    pub(crate) fn new(slots: usize) -> Arc<Self> {
-        Arc::new_cyclic(|frame| Frame {
-            slots: (0..slots)
-                .map(|index| Lazy::pending(frame.clone(), Slot::new(index)))
-                .collect(),
+    /// A frame for a run of `body`, of `slots` slots, inside `parent`. The
+    /// first slots are `inputs`; the rest are pending.
+    pub(crate) fn new(
+        body: BodyId,
+        parent: Option<Arc<Frame>>,
+        inputs: Vec<Lazy>,
+        slots: usize,
+    ) -> Arc<Self> {
+        debug_assert!(inputs.len() <= slots, "more inputs than slots");
+        Arc::new_cyclic(|frame| {
+            let first = inputs.len();
+            let mut all = inputs;
+            all.extend((first..slots).map(|index| Lazy::pending(frame.clone(), Slot::new(index))));
+            Frame {
+                body,
+                parent,
+                slots: all.into_boxed_slice(),
+            }
         })
     }
 
-    /// The lazy value in `slot`.
-    pub(crate) fn slot(&self, slot: Slot) -> &Lazy {
-        &self.slots[slot.index()]
+    /// The body this frame runs.
+    pub(crate) fn body(&self) -> BodyId {
+        self.body
+    }
+
+    /// The lazy value in `slot`, of this frame or one around it.
+    pub(crate) fn slot(&self, slot: SlotRef) -> &Lazy {
+        let mut frame = self;
+        for _ in 0..slot.up {
+            frame = frame
+                .parent
+                .as_deref()
+                .expect("code refers only to the frames around it");
+        }
+        &frame.slots[slot.slot.index()]
     }
 }

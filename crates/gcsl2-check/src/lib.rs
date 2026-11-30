@@ -28,7 +28,7 @@ mod suggest;
 mod ty;
 
 use gcsl2_diagnostics::{Diagnostic, FileId, Span};
-use gcsl2_runtime::ir::{NodeId, NodeKind, Program, ProgramBuilder};
+use gcsl2_runtime::ir::{NodeId, NodeKind, Program, ProgramBuilder, Slot, SlotRef};
 use gcsl2_syntax::SyntaxNode;
 use gcsl2_syntax::ast::Root;
 
@@ -101,6 +101,14 @@ impl Typed {
     }
 }
 
+/// A slot, with the depth of the body it belongs to, counting the root
+/// body as one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct SlotAt {
+    depth: usize,
+    slot: Slot,
+}
+
 pub(crate) struct Checker {
     file: FileId,
     /// The file's syntax tree, for reading the source around a node.
@@ -120,6 +128,33 @@ impl Checker {
 
     fn add(&mut self, kind: NodeKind, span: Span) -> NodeId {
         self.builder.add(kind, span)
+    }
+
+    /// A new slot of the current body, whose value `node` computes.
+    fn slot(&mut self, node: NodeId) -> SlotAt {
+        SlotAt {
+            depth: self.builder.depth(),
+            slot: self.builder.slot(node),
+        }
+    }
+
+    /// `slot` as code in the current body refers to it.
+    fn slot_ref(&self, slot: SlotAt) -> SlotRef {
+        let up = self
+            .builder
+            .depth()
+            .checked_sub(slot.depth)
+            .expect("a slot is read only in its body or one inside it");
+        SlotRef {
+            up: u32::try_from(up).expect("bodies nest fewer than 2 ** 32 deep"),
+            slot: slot.slot,
+        }
+    }
+
+    /// A node that reads `slot`.
+    fn load(&mut self, slot: SlotAt, span: Span) -> NodeId {
+        let slot = self.slot_ref(slot);
+        self.add(NodeKind::Load(slot), span)
     }
 
     fn report(&mut self, diagnostic: Diagnostic) {

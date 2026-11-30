@@ -28,7 +28,7 @@ mod tests {
     use super::*;
     use crate::ir::{
         ArithOp, CmpKind, CmpOp, FieldSource, NodeId, NodeKind, NumKind, ObjectNode, Program,
-        ProgramBuilder,
+        ProgramBuilder, SlotRef,
     };
 
     fn assert_send_sync<T: Send + Sync>() {}
@@ -107,12 +107,12 @@ mod tests {
         let one = int(&mut builder, 1);
         let mut slot = builder.slot(one);
         for _ in 0..200 {
-            let a = builder.add(NodeKind::Load(slot), span(0));
-            let b = builder.add(NodeKind::Load(slot), span(0));
+            let a = builder.add(NodeKind::Load(SlotRef::local(slot)), span(0));
+            let b = builder.add(NodeKind::Load(SlotRef::local(slot)), span(0));
             let sum = builder.add(NodeKind::Arith(ArithOp::Add, NumKind::Int, a, b), span(0));
             slot = builder.slot(sum);
         }
-        let root = builder.add(NodeKind::Load(slot), span(0));
+        let root = builder.add(NodeKind::Load(SlotRef::local(slot)), span(0));
         let value = evaluate(&builder.finish(root)).unwrap();
         assert_eq!(
             value.to_string(),
@@ -140,7 +140,7 @@ mod tests {
         let zero = int(&mut builder, 0);
         let mut slot = builder.slot(zero);
         for _ in 0..1_000_000 {
-            let previous = builder.add(NodeKind::Load(slot), span(0));
+            let previous = builder.add(NodeKind::Load(SlotRef::local(slot)), span(0));
             let one = int(&mut builder, 1);
             let sum = builder.add(
                 NodeKind::Arith(ArithOp::Add, NumKind::Int, previous, one),
@@ -148,7 +148,7 @@ mod tests {
             );
             slot = builder.slot(sum);
         }
-        let root = builder.add(NodeKind::Load(slot), span(0));
+        let root = builder.add(NodeKind::Load(SlotRef::local(slot)), span(0));
         assert_eq!(
             evaluate(&builder.finish(root)).unwrap().to_string(),
             "1000000"
@@ -179,7 +179,7 @@ mod tests {
                 NodeKind::Object(ObjectNode {
                     shape: shape.clone(),
                     spreads: Vec::new(),
-                    fields: vec![FieldSource::Slot(slot)],
+                    fields: vec![FieldSource::Slot(SlotRef::local(slot))],
                 }),
                 span(0),
             );
@@ -209,7 +209,10 @@ mod tests {
             NodeKind::Object(ObjectNode {
                 shape: shape(&["a", "b"]),
                 spreads: Vec::new(),
-                fields: vec![FieldSource::Slot(a), FieldSource::Slot(b)],
+                fields: vec![
+                    FieldSource::Slot(SlotRef::local(a)),
+                    FieldSource::Slot(SlotRef::local(b)),
+                ],
             }),
             span(0),
         );
@@ -224,12 +227,33 @@ mod tests {
                         spread: 0,
                         field: 0,
                     },
-                    FieldSource::Slot(new_b),
+                    FieldSource::Slot(SlotRef::local(new_b)),
                 ],
             }),
             span(0),
         );
         let field = builder.add(NodeKind::Field(copy, 1), span(0));
         assert_eq!(evaluate(&builder.finish(field)).unwrap().to_string(), "3");
+    }
+
+    #[test]
+    fn a_body_reads_the_slots_of_the_bodies_around_it() {
+        let mut builder = ProgramBuilder::new();
+        let one = int(&mut builder, 1);
+        let outer = builder.slot(one);
+        builder.begin_body(1);
+        builder.add(NodeKind::Load(SlotRef { up: 1, slot: outer }), span(0));
+        // The input, which is slot zero of the inner body.
+        builder.add(NodeKind::Load(SlotRef::local(outer)), span(0));
+        builder.end_body();
+    }
+
+    #[test]
+    #[should_panic(expected = "operands must be added first, to the same body")]
+    fn a_node_cannot_use_a_node_of_another_body() {
+        let mut builder = ProgramBuilder::new();
+        let one = int(&mut builder, 1);
+        builder.begin_body(0);
+        builder.add(NodeKind::Neg(NumKind::Int, one), span(0));
     }
 }

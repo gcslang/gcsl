@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gcsl2_diagnostics::{Applicability, Diagnostic, Edit, Span, TextRange};
-use gcsl2_runtime::ir::{FieldSource, NodeKind, ObjectNode, Slot};
+use gcsl2_runtime::ir::{FieldSource, NodeKind, ObjectNode};
 use gcsl2_syntax::ast::{
     AssignOp, Assignment, Binding, Expr, ExprStmt, NameRef, PrefixOp, Spread, Stmt, TypeAnnotation,
 };
@@ -28,7 +28,7 @@ use gcsl2_syntax::{SyntaxKind, SyntaxToken, name};
 use crate::expr::{Operand, Operands, quoted};
 use crate::suggest::{similar, splits};
 use crate::ty::ObjectTy;
-use crate::{Checker, Ty, Typed};
+use crate::{Checker, SlotAt, Ty, Typed};
 
 /// Identifies a binding.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -45,7 +45,7 @@ struct BindingInfo {
     mut_range: Option<TextRange>,
     ty: Ty,
     /// The slot holding its current value; `None` if the value is wrong.
-    slot: Option<Slot>,
+    slot: Option<SlotAt>,
     /// Whether any of its values is used.
     read: bool,
     /// Whether it was ever assigned to.
@@ -79,7 +79,7 @@ struct FieldEntry {
 
 struct SpreadEntry {
     /// The slot holding the spread object; `None` if it is wrong.
-    slot: Option<Slot>,
+    slot: Option<SlotAt>,
     span: Span,
     /// The spread expression's text, if it is short enough to read a
     /// field through, as in `base` or `config.defaults`.
@@ -194,7 +194,9 @@ impl Checker {
         let mut sources = Vec::with_capacity(scope.fields.len());
         for field in &scope.fields {
             sources.push(match field.source {
-                Source::Binding(id) => self.scopes.bindings[id.0].slot.map(FieldSource::Slot),
+                Source::Binding(id) => self.scopes.bindings[id.0]
+                    .slot
+                    .map(|slot| FieldSource::Slot(self.slot_ref(slot))),
                 Source::Spread { spread, field } => {
                     scope.spreads[spread].slot.map(|_| FieldSource::Spread {
                         spread: u32::try_from(spread).expect("fewer than 2 ** 32 spreads"),
@@ -203,7 +205,7 @@ impl Checker {
                 }
             });
         }
-        let spread_slots: Option<Vec<Slot>> =
+        let spread_slots: Option<Vec<SlotAt>> =
             scope.spreads.iter().map(|spread| spread.slot).collect();
         let shape = Arc::new(ty.shape());
         let ty = Ty::Object(Arc::new(ty));
@@ -215,7 +217,7 @@ impl Checker {
         };
         let spreads = spread_slots
             .into_iter()
-            .map(|slot| self.add(NodeKind::Load(slot), span))
+            .map(|slot| self.load(slot, span))
             .collect();
         let node = self.add(
             NodeKind::Object(ObjectNode {
@@ -416,7 +418,7 @@ impl Checker {
             .mut_token()
             .map(|token| with_following_space(&token));
         let id = BindingId(self.scopes.bindings.len());
-        let slot = typed.node.map(|node| self.builder.slot(node));
+        let slot = typed.node.map(|node| self.slot(node));
         self.scopes.bindings.push(BindingInfo {
             name: name.clone(),
             name_span,
@@ -531,7 +533,7 @@ impl Checker {
                     return;
                 };
                 let left = Operand {
-                    node: self.add(NodeKind::Load(slot), target_span),
+                    node: self.load(slot, target_span),
                     ty: ty.clone(),
                     span: target_span,
                 };
@@ -575,7 +577,7 @@ impl Checker {
                     .with_note(format!("{shown} is changed before it is used")),
             );
         }
-        let slot = typed.node.map(|node| self.builder.slot(node));
+        let slot = typed.node.map(|node| self.slot(node));
         let binding = &mut self.scopes.bindings[id.0];
         binding.slot = slot;
         binding.current_read = false;
@@ -609,7 +611,7 @@ impl Checker {
                 return;
             }
         };
-        let slot = typed.node.map(|node| self.builder.slot(node));
+        let slot = typed.node.map(|node| self.slot(node));
         let reference = matches!(value_expr, Expr::Name(_) | Expr::Field(_))
             .then(|| value_expr.syntax().text().to_string());
         let index = self.scopes.current().spreads.len();
@@ -659,10 +661,10 @@ impl Checker {
                 // A declared field: its name follows the new value.
                 Some(id) => {
                     let new_slot = slot.map(|slot| {
-                        let object = self.add(NodeKind::Load(slot), span);
+                        let object = self.load(slot, span);
                         let field = u32::try_from(field_index).expect("fewer than 2 ** 32 fields");
                         let node = self.add(NodeKind::Field(object, field), span);
-                        self.builder.slot(node)
+                        self.slot(node)
                     });
                     let binding = &mut self.scopes.bindings[id.0];
                     binding.slot = new_slot;
@@ -695,7 +697,7 @@ impl Checker {
         binding.current_read = true;
         let ty = binding.ty.clone();
         match binding.slot {
-            Some(slot) => Typed::new(self.add(NodeKind::Load(slot), span), ty),
+            Some(slot) => Typed::new(self.load(slot, span), ty),
             None => Typed { node: None, ty },
         }
     }
