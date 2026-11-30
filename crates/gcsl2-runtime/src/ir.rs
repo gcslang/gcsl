@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use gcsl2_diagnostics::Span;
 
+use crate::error::Sequence;
 use crate::value::{Shape, Value};
 
 /// Identifies a node in a [`Program`].
@@ -129,6 +130,46 @@ pub struct ObjectNode {
     pub spreads: Vec<NodeId>,
     /// Where each field comes from, in the shape's order.
     pub fields: Vec<FieldSource>,
+}
+
+/// Where an item of a new list comes from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ListSource {
+    /// One item: a slot, of the frame the list is made in or one around
+    /// it.
+    Slot(SlotRef),
+    /// Every item of one of the list's spreads, counting them from zero.
+    Spread(u32),
+}
+
+/// How to make a list.
+#[derive(Clone, Debug)]
+pub struct ListNode {
+    /// The lists it spreads, which are computed when it is made. Their
+    /// items are not: the new list shares them.
+    pub spreads: Vec<NodeId>,
+    /// Where its items come from, in order.
+    pub items: Vec<ListSource>,
+}
+
+/// What `+` joins.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum JoinKind {
+    /// Two strings.
+    String,
+    /// Two lists, whose items the new list shares.
+    List,
+}
+
+/// What `in` looks in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ContainsKind {
+    /// A list, for an item equal to the value.
+    Item,
+    /// A string, for the value as a substring.
+    Substring,
+    /// An object, for a field named by the value.
+    Key,
 }
 
 /// A node: what it computes and where it came from.
@@ -252,8 +293,38 @@ pub enum NodeKind {
         /// The values, in order.
         values: Vec<NodeId>,
     },
-    /// Two strings joined.
-    Join(NodeId, NodeId),
+    /// Two strings or two lists joined.
+    Join(JoinKind, NodeId, NodeId),
+    /// A new list.
+    List(ListNode),
+    /// A range from the first integer to the second, which it includes if
+    /// `inclusive` is set. An end can be left out only in a slice.
+    Range {
+        /// The start, if there is one.
+        start: Option<NodeId>,
+        /// The end, if there is one.
+        end: Option<NodeId>,
+        /// Whether it includes its end.
+        inclusive: bool,
+    },
+    /// The item or character of a list or string at an integer index,
+    /// counting from the end if it is negative. A list's item is computed
+    /// if it has not been.
+    Index(Sequence, NodeId, NodeId),
+    /// The items or characters of a list or string in a range.
+    Slice(Sequence, NodeId, NodeId),
+    /// Whether the second value holds the first, or does not if `negate`
+    /// is set.
+    Contains {
+        /// How to look.
+        kind: ContainsKind,
+        /// Whether the answer is negated, as for `not in`.
+        negate: bool,
+        /// What is looked for.
+        needle: NodeId,
+        /// What it is looked for in.
+        haystack: NodeId,
+    },
     /// The value of the first branch if the condition is `true`, otherwise
     /// that of the second. Only the branch chosen is computed.
     If {
@@ -291,7 +362,16 @@ impl NodeKind {
             | NodeKind::Compare(_, _, lhs, rhs)
             | NodeKind::And(lhs, rhs)
             | NodeKind::Or(lhs, rhs)
-            | NodeKind::Join(lhs, rhs) => (Some(*lhs), Some(*rhs), &[]),
+            | NodeKind::Join(_, lhs, rhs)
+            | NodeKind::Index(_, lhs, rhs)
+            | NodeKind::Slice(_, lhs, rhs)
+            | NodeKind::Contains {
+                needle: lhs,
+                haystack: rhs,
+                ..
+            } => (Some(*lhs), Some(*rhs), &[]),
+            NodeKind::Range { start, end, .. } => (*start, *end, &[]),
+            NodeKind::List(list) => (None, None, &list.spreads),
             NodeKind::Chain(operands, _) => (None, None, operands),
             NodeKind::Interpolate { values, .. } => (None, None, values),
         };
@@ -395,6 +475,17 @@ impl ProgramBuilder {
                 "a chain has at least three operands, one more than its comparisons"
             ),
             NodeKind::Load(slot) => self.check_slot(*slot),
+            NodeKind::List(list) => {
+                for source in &list.items {
+                    match *source {
+                        ListSource::Slot(slot) => self.check_slot(slot),
+                        ListSource::Spread(spread) => assert!(
+                            (spread as usize) < list.spreads.len(),
+                            "items come from one of the list's spreads"
+                        ),
+                    }
+                }
+            }
             NodeKind::Interpolate { texts, values } => assert_eq!(
                 texts.len(),
                 values.len() + 1,

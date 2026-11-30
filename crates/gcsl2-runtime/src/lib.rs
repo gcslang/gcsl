@@ -15,11 +15,11 @@ pub mod ir;
 mod lazy;
 mod value;
 
-pub use error::{ArithError, EvalError};
+pub use error::{ArithError, ErrorKind, EvalError, Sequence};
 pub use eval::evaluate;
 pub use float::Float;
 pub use int::{Int, MAX_INT_BITS};
-pub use value::{FieldName, Object, Shape, Value};
+pub use value::{FieldName, List, Object, Range, Shape, Value};
 
 #[cfg(test)]
 mod tests {
@@ -27,8 +27,8 @@ mod tests {
 
     use super::*;
     use crate::ir::{
-        ArithOp, CmpKind, CmpOp, FieldSource, NodeId, NodeKind, NumKind, ObjectNode, Program,
-        ProgramBuilder, SlotRef,
+        ArithOp, CmpKind, CmpOp, FieldSource, ListNode, ListSource, NodeId, NodeKind, NumKind,
+        ObjectNode, Program, ProgramBuilder, SlotRef,
     };
 
     fn assert_send_sync<T: Send + Sync>() {}
@@ -61,7 +61,7 @@ mod tests {
             span(0),
         );
         let error = evaluate(&builder.finish(div)).unwrap_err();
-        assert_eq!(error.kind, ArithError::DivisionByZero);
+        assert_eq!(error.kind, ErrorKind::Arith(ArithError::DivisionByZero));
         assert_eq!(error.span, span(4));
     }
 
@@ -255,5 +255,75 @@ mod tests {
         let one = int(&mut builder, 1);
         builder.begin_body(0);
         builder.add(NodeKind::Neg(NumKind::Int, one), span(0));
+    }
+
+    /// A list of one item, the value `inner` computes, `depth` deep.
+    fn nested_list(builder: &mut ProgramBuilder, depth: usize) -> NodeId {
+        let mut inner = int(builder, 0);
+        for _ in 0..depth {
+            let slot = builder.slot(inner);
+            inner = builder.add(
+                NodeKind::List(ListNode {
+                    spreads: Vec::new(),
+                    items: vec![ListSource::Slot(SlotRef::local(slot))],
+                }),
+                span(0),
+            );
+        }
+        inner
+    }
+
+    #[test]
+    fn deeply_nested_lists_are_computed_shown_and_dropped_without_overflowing() {
+        let mut builder = ProgramBuilder::new();
+        let list = nested_list(&mut builder, 1_000_000);
+        let value = evaluate(&builder.finish(list)).unwrap();
+        let shown = value.to_string();
+        assert!(shown.starts_with("[[[["));
+        assert_eq!(shown.matches('[').count(), 1_000_000);
+        drop(value);
+    }
+
+    #[test]
+    fn deeply_nested_lists_are_compared_without_overflowing() {
+        let mut builder = ProgramBuilder::new();
+        let left = nested_list(&mut builder, 1_000_000);
+        let right = nested_list(&mut builder, 1_000_000);
+        let equal = builder.add(
+            NodeKind::Compare(CmpOp::Eq, CmpKind::Deep, left, right),
+            span(0),
+        );
+        let value = evaluate(&builder.finish(equal)).unwrap();
+        assert!(matches!(value, Value::Bool(true)));
+    }
+
+    #[test]
+    fn lists_and_objects_nested_in_turn_are_dropped_without_overflowing() {
+        // `[{ a = [{ a = … }] }]`, half a million of each.
+        let mut builder = ProgramBuilder::new();
+        let shape = shape(&["a"]);
+        let mut inner = int(&mut builder, 0);
+        for _ in 0..500_000 {
+            let slot = builder.slot(inner);
+            let object = builder.add(
+                NodeKind::Object(ObjectNode {
+                    shape: shape.clone(),
+                    spreads: Vec::new(),
+                    fields: vec![FieldSource::Slot(SlotRef::local(slot))],
+                }),
+                span(0),
+            );
+            let slot = builder.slot(object);
+            inner = builder.add(
+                NodeKind::List(ListNode {
+                    spreads: Vec::new(),
+                    items: vec![ListSource::Slot(SlotRef::local(slot))],
+                }),
+                span(0),
+            );
+        }
+        let value = evaluate(&builder.finish(inner)).unwrap();
+        assert!(value.to_string().starts_with("[{ a = [{ a = "));
+        drop(value);
     }
 }

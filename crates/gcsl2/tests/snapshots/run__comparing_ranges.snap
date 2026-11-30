@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"0..2 == 0..2\")"
+---
+error: ranges cannot be compared
+  ╭▸ input:1:1
+  │
+1 │ 0..2 == 0..2
+  │ ━━━━━━━━━━━━
+  │
+  ╰ note: ranges are for iterating and slicing

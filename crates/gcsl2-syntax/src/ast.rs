@@ -267,6 +267,12 @@ pub enum Expr {
     If(IfExpr),
     /// `x is T`.
     Is(IsExpr),
+    /// `[a, b]`.
+    List(ListExpr),
+    /// `xs[i]`.
+    Index(IndexExpr),
+    /// `a..b`.
+    Range(RangeExpr),
 }
 
 impl Expr {
@@ -284,6 +290,9 @@ impl Expr {
             SyntaxKind::StringExpr => Expr::String(StringExpr(node)),
             SyntaxKind::IfExpr => Expr::If(IfExpr(node)),
             SyntaxKind::IsExpr => Expr::Is(IsExpr(node)),
+            SyntaxKind::ListExpr => Expr::List(ListExpr(node)),
+            SyntaxKind::IndexExpr => Expr::Index(IndexExpr(node)),
+            SyntaxKind::RangeExpr => Expr::Range(RangeExpr(node)),
             _ => return None,
         })
     }
@@ -302,6 +311,9 @@ impl Expr {
             Expr::String(expr) => &expr.0,
             Expr::If(expr) => &expr.0,
             Expr::Is(expr) => &expr.0,
+            Expr::List(expr) => &expr.0,
+            Expr::Index(expr) => &expr.0,
+            Expr::Range(expr) => &expr.0,
         }
     }
 }
@@ -408,6 +420,8 @@ pub enum BinaryOp {
     Pow,
     And,
     Or,
+    In,
+    NotIn,
 }
 
 impl BinaryOp {
@@ -423,6 +437,9 @@ impl BinaryOp {
             K::Star2 => BinaryOp::Pow,
             K::AndKw => BinaryOp::And,
             K::OrKw => BinaryOp::Or,
+            K::InKw => BinaryOp::In,
+            // `not` is only an infix operator as part of `not in`.
+            K::NotKw => BinaryOp::NotIn,
             _ => return None,
         })
     }
@@ -439,6 +456,8 @@ impl BinaryOp {
             BinaryOp::Pow => "**",
             BinaryOp::And => "and",
             BinaryOp::Or => "or",
+            BinaryOp::In => "in",
+            BinaryOp::NotIn => "not in",
         }
     }
 }
@@ -604,6 +623,94 @@ impl Interpolation {
     /// The expression.
     pub fn expr(&self) -> Option<Expr> {
         self.0.children().find_map(Expr::cast)
+    }
+}
+
+/// `[a, b, ...rest]`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ListExpr(SyntaxNode);
+
+/// An item of a list literal.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum ListItem {
+    /// One item.
+    Expr(Expr),
+    /// `...xs`: every item of a list.
+    Spread(Spread),
+}
+
+impl ListExpr {
+    /// The items, in order.
+    pub fn items(&self) -> impl Iterator<Item = ListItem> {
+        self.0.children().filter_map(|node| {
+            if node.kind() == SyntaxKind::Spread {
+                Some(ListItem::Spread(Spread(node)))
+            } else {
+                Expr::cast(node).map(ListItem::Expr)
+            }
+        })
+    }
+}
+
+/// `xs[i]`, or `xs[a..b]`, a slice.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct IndexExpr(SyntaxNode);
+
+impl IndexExpr {
+    fn open(&self) -> Option<SyntaxToken> {
+        token(&self.0, SyntaxKind::LBracket)
+    }
+
+    /// What is indexed.
+    pub fn base(&self) -> Option<Expr> {
+        let open = self.open()?.text_range().start();
+        self.0
+            .children()
+            .filter(|node| node.text_range().end() <= open)
+            .find_map(Expr::cast)
+    }
+
+    /// The index, or the range of a slice.
+    pub fn index(&self) -> Option<Expr> {
+        let open = self.open()?.text_range().end();
+        self.0
+            .children()
+            .filter(|node| node.text_range().start() >= open)
+            .find_map(Expr::cast)
+    }
+}
+
+/// `a..b` or `a..=b`, either end of which can be left out in a slice.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct RangeExpr(SyntaxNode);
+
+impl RangeExpr {
+    /// The operator: `..` or `..=`.
+    pub fn op(&self) -> Option<SyntaxToken> {
+        tokens(&self.0).find(|token| matches!(token.kind(), SyntaxKind::Dot2 | SyntaxKind::Dot2Eq))
+    }
+
+    /// Whether the range includes its end.
+    pub fn is_inclusive(&self) -> bool {
+        self.op().is_some_and(|op| op.kind() == SyntaxKind::Dot2Eq)
+    }
+
+    /// The start, if it is written.
+    pub fn start(&self) -> Option<Expr> {
+        let op = self.op()?.text_range().start();
+        self.0
+            .children()
+            .filter(|node| node.text_range().end() <= op)
+            .find_map(Expr::cast)
+    }
+
+    /// The end, if it is written.
+    pub fn end(&self) -> Option<Expr> {
+        let op = self.op()?.text_range().end();
+        self.0
+            .children()
+            .filter(|node| node.text_range().start() >= op)
+            .find_map(Expr::cast)
     }
 }
 
@@ -811,5 +918,8 @@ syntax_accessors!(
     IfExpr,
     IsExpr,
     LiteralType,
-    UnionType
+    UnionType,
+    ListExpr,
+    IndexExpr,
+    RangeExpr
 );

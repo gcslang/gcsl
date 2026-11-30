@@ -1,0 +1,22 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"[1, x, ...rest,]\")"
+---
+Root@0..16
+  ExprStmt@0..16
+    ListExpr@0..16
+      LBracket@0..1 "["
+      Literal@1..2
+        IntNumber@1..2 "1"
+      Comma@2..3 ","
+      Whitespace@3..4 " "
+      NameRef@4..5
+        Ident@4..5 "x"
+      Comma@5..6 ","
+      Whitespace@6..7 " "
+      Spread@7..14
+        Dot3@7..10 "..."
+        NameRef@10..14
+          Ident@10..14 "rest"
+      Comma@14..15 ","
+      RBracket@15..16 "]"

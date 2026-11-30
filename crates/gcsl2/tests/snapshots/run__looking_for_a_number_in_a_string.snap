@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(r#\"1 in \"1\"\"#)"
+---
+error: `in` cannot look for an `Int` in a string
+  ╭▸ input:1:1
+  │
+1 │ 1 in "1"
+  │ ┯    ─── this is a `String`
+  │ │
+  │ this is an `Int`
+  │
+  ╰ note: `in` looks for a string in a string

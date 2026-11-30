@@ -1,0 +1,18 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"[\\n  1,\\n  2,\\n]\")"
+---
+Root@0..13
+  ExprStmt@0..13
+    ListExpr@0..13
+      LBracket@0..1 "["
+      Whitespace@1..4 "\n  "
+      Literal@4..5
+        IntNumber@4..5 "1"
+      Comma@5..6 ","
+      Whitespace@6..9 "\n  "
+      Literal@9..10
+        IntNumber@9..10 "2"
+      Comma@10..11 ","
+      Whitespace@11..12 "\n"
+      RBracket@12..13 "]"

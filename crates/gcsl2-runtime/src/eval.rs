@@ -9,22 +9,26 @@
 //!
 //! Evaluation is demand-driven: a node's operands are evaluated because the
 //! node needs their values, and `and`, `or` and chains of comparisons only
-//! evaluate a later operand if the result still depends on it. Bindings
-//! and fields are lazier still: each is a [`Lazy`], computed the first time
-//! something needs it and never again, so a value nobody needs is never
-//! computed at all.
+//! evaluate a later operand if the result still depends on it. Bindings,
+//! fields and list items are lazier still: each is a [`Lazy`], computed the
+//! first time something needs it and never again, so a value nobody needs
+//! is never computed at all.
+//!
+//! Comparing lists, and looking for an item in one, compute items only as
+//! far as the answer needs: the first difference decides.
 
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use crate::error::{ArithError, EvalError};
+use crate::error::{ArithError, ErrorKind, EvalError, Sequence};
 use crate::float::Float;
 use crate::int::Int;
 use crate::ir::{
-    ArithOp, BodyId, CmpKind, CmpOp, FieldSource, NodeId, NodeKind, NumKind, Program, TypeTest,
+    ArithOp, BodyId, CmpKind, CmpOp, ContainsKind, FieldSource, JoinKind, ListSource, NodeId,
+    NodeKind, NumKind, Program, TypeTest,
 };
 use crate::lazy::{Frame, Lazy, State};
-use crate::value::{Object, Value};
+use crate::value::{List, Object, Range, Value};
 
 /// Evaluates `program`, and computes its value in full: every field of an
 /// object it gives, however deeply nested, is computed before it returns.
@@ -40,7 +44,8 @@ enum Task {
     /// Compute the value on the top of the value stack in full, leaving it
     /// there.
     Complete,
-    /// Compute every field of a value, if it is an object.
+    /// Compute every field or item of a value, if it is an object or a
+    /// list.
     CompleteValue(Value),
     /// Compute a lazy value in full.
     CompleteLazy(Lazy),
@@ -49,6 +54,8 @@ enum Task {
     CompletePopped,
     /// Record the value on the top of the value stack as a lazy value's.
     Fill(Lazy),
+    /// Push a lazy value, after computing it if it has not been.
+    Force(Lazy),
     /// Return to the frame before the current one.
     LeaveFrame,
     /// Take the object on the top of the value stack and push the value of
@@ -66,6 +73,44 @@ enum Task {
     /// whose values are on the top of the value stack: stop if it is false,
     /// or go on to the next.
     ChainStep(NodeId, usize),
+    /// Take an index and the list under it off the value stack, and push
+    /// the list's item at that index, which node `NodeId` reads.
+    GetItem(NodeId),
+    /// Take two values off the value stack and compare them for equality,
+    /// as node `NodeId` asks.
+    Equality(NodeId),
+    /// Compare the last pair, then the rest, and push whether all are
+    /// equal, or the opposite if negated.
+    Equal(Equal),
+    /// Take the values of the last pair off the value stack and compare
+    /// them, then go on with the rest.
+    EqualStep(Equal),
+    /// Take a list and a value off the value stack and look for the value
+    /// in the list, as node `NodeId` asks.
+    Contains(NodeId),
+    /// Compare the item at `index` with the value looked for, unless there
+    /// are no more.
+    ContainsNext(Contains),
+    /// Take whether the item at `index` equals the value looked for off
+    /// the value stack, and stop or go on.
+    ContainsCheck(Contains),
+}
+
+/// Pairs of values still to compare for equality.
+struct Equal {
+    /// The pairs, the next last.
+    pairs: Vec<(Lazy, Lazy)>,
+    /// Whether to push the opposite of the answer, as for `!=`.
+    negate: bool,
+}
+
+/// A search for a value among a list's items.
+struct Contains {
+    needle: Lazy,
+    items: List,
+    index: usize,
+    /// Whether to push the opposite of the answer, as for `not in`.
+    negate: bool,
 }
 
 struct Machine<'p> {
@@ -109,6 +154,64 @@ impl<'p> Machine<'p> {
                     };
                     self.force(&object.fields()[index as usize]);
                 }
+                Task::GetItem(id) => self.get_item(id)?,
+                Task::Equality(id) => {
+                    let NodeKind::Compare(op, _, _, _) = self.program.node(id).kind else {
+                        unreachable!("only comparisons compare for equality");
+                    };
+                    let right = Lazy::done(self.pop());
+                    let left = Lazy::done(self.pop());
+                    self.tasks.push(Task::Equal(Equal {
+                        pairs: vec![(left, right)],
+                        negate: op == CmpOp::Ne,
+                    }));
+                }
+                Task::Equal(mut equal) => match equal.pairs.pop() {
+                    Some((left, right)) => {
+                        self.tasks.push(Task::EqualStep(equal));
+                        // Forced in order, so the right is on top.
+                        self.force_later(right);
+                        self.force_later(left);
+                    }
+                    None => self.values.push(Value::Bool(!equal.negate)),
+                },
+                Task::EqualStep(equal) => self.equal_step(equal),
+                Task::Contains(id) => {
+                    let NodeKind::Contains { negate, .. } = self.program.node(id).kind else {
+                        unreachable!("only `in` looks in lists");
+                    };
+                    let Value::List(items) = self.pop() else {
+                        unreachable!("the checker guarantees a list");
+                    };
+                    let needle = Lazy::done(self.pop());
+                    self.tasks.push(Task::ContainsNext(Contains {
+                        needle,
+                        items,
+                        index: 0,
+                        negate,
+                    }));
+                }
+                Task::ContainsNext(contains) => {
+                    let Some(item) = contains.items.items().get(contains.index).cloned() else {
+                        self.values.push(Value::Bool(contains.negate));
+                        continue;
+                    };
+                    let pair = (contains.needle.clone(), item);
+                    self.tasks.push(Task::ContainsCheck(contains));
+                    self.tasks.push(Task::Equal(Equal {
+                        pairs: vec![pair],
+                        negate: false,
+                    }));
+                }
+                Task::ContainsCheck(mut contains) => {
+                    if boolean(self.pop()) {
+                        self.values.push(Value::Bool(!contains.negate));
+                    } else {
+                        contains.index += 1;
+                        self.tasks.push(Task::ContainsNext(contains));
+                    }
+                }
+                Task::Force(lazy) => self.force(&lazy),
                 Task::Fill(lazy) => {
                     let value = self.values.last().expect("a value was computed");
                     lazy.fill(value.clone());
@@ -121,16 +224,13 @@ impl<'p> Machine<'p> {
                     self.tasks.push(Task::CompleteValue(value.clone()));
                 }
                 Task::CompleteValue(value) => {
-                    if let Value::Object(object) = value {
-                        self.tasks.extend(
-                            object
-                                .fields()
-                                .iter()
-                                .rev()
-                                .cloned()
-                                .map(Task::CompleteLazy),
-                        );
-                    }
+                    let parts = match &value {
+                        Value::Object(object) => object.fields(),
+                        Value::List(list) => list.items(),
+                        _ => &[],
+                    };
+                    self.tasks
+                        .extend(parts.iter().rev().cloned().map(Task::CompleteLazy));
                 }
                 Task::CompleteLazy(lazy) => {
                     self.tasks.push(Task::CompletePopped);
@@ -148,6 +248,65 @@ impl<'p> Machine<'p> {
 
     fn frame(&self) -> &Arc<Frame> {
         self.frames.last().expect("code runs in a frame")
+    }
+
+    /// Arranges for a lazy value to be pushed once the tasks pushed after
+    /// this have run.
+    fn force_later(&mut self, lazy: Lazy) {
+        self.tasks.push(Task::Force(lazy));
+    }
+
+    /// Compares the values of the pair `equal` last took, which are on the
+    /// top of the value stack, then goes on with the rest.
+    fn equal_step(&mut self, mut equal: Equal) {
+        let right = self.pop();
+        let left = self.pop();
+        let same = match (&left, &right) {
+            (Value::List(left), Value::List(right)) => {
+                if left.len() == right.len() {
+                    // The first items are compared first.
+                    equal.pairs.extend(
+                        left.items()
+                            .iter()
+                            .cloned()
+                            .zip(right.items().iter().cloned())
+                            .rev(),
+                    );
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => self::equal(&left, &right),
+        };
+        if same {
+            self.tasks.push(Task::Equal(equal));
+        } else {
+            self.values.push(Value::Bool(equal.negate));
+        }
+    }
+
+    /// Pushes the item of a list that node `id` indexes.
+    fn get_item(&mut self, id: NodeId) -> Result<(), EvalError> {
+        let NodeKind::Index(_, _, index_node) = self.program.node(id).kind else {
+            unreachable!("only an index gets an item");
+        };
+        let index = int(self.pop());
+        let Value::List(list) = self.pop() else {
+            unreachable!("the checker guarantees a list");
+        };
+        let Some(at) = position(&index, list.len()) else {
+            return Err(EvalError {
+                kind: ErrorKind::IndexOutOfRange {
+                    index,
+                    sequence: Sequence::List,
+                    len: list.len(),
+                },
+                span: self.program.node(index_node).span,
+            });
+        };
+        self.force(&list.items()[at]);
+        Ok(())
     }
 
     /// Pushes a lazy value, after computing it if it has not been.
@@ -203,6 +362,26 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::Eval(*first));
             }
             NodeKind::Unreachable => unreachable!("the checker guarantees nothing needs this"),
+            &NodeKind::Index(Sequence::List, base, index) => {
+                self.tasks.push(Task::GetItem(id));
+                self.tasks.push(Task::Eval(index));
+                self.tasks.push(Task::Eval(base));
+            }
+            &NodeKind::Compare(_, CmpKind::Deep, left, right) => {
+                self.tasks.push(Task::Equality(id));
+                self.tasks.push(Task::Eval(right));
+                self.tasks.push(Task::Eval(left));
+            }
+            &NodeKind::Contains {
+                kind: ContainsKind::Item,
+                needle,
+                haystack,
+                ..
+            } => {
+                self.tasks.push(Task::Contains(id));
+                self.tasks.push(Task::Eval(haystack));
+                self.tasks.push(Task::Eval(needle));
+            }
             NodeKind::Chain(operands, _) => {
                 self.tasks.push(Task::ChainStep(id, 1));
                 self.tasks.push(Task::Eval(operands[1]));
@@ -263,7 +442,7 @@ impl<'p> Machine<'p> {
         let program = self.program;
         let node = program.node(id);
         let fail = |kind: ArithError, at: NodeId| EvalError {
-            kind,
+            kind: kind.into(),
             span: program.node(at).span,
         };
         match &node.kind {
@@ -274,8 +453,113 @@ impl<'p> Machine<'p> {
             | NodeKind::Unreachable
             | NodeKind::Chain(..)
             | NodeKind::Load(_)
-            | NodeKind::Field(..) => {
+            | NodeKind::Field(..)
+            | NodeKind::Index(Sequence::List, ..)
+            | NodeKind::Compare(_, CmpKind::Deep, ..)
+            | NodeKind::Contains {
+                kind: ContainsKind::Item,
+                ..
+            } => {
                 unreachable!("evaluated without `Apply`")
+            }
+            NodeKind::List(list) => {
+                let spreads = self
+                    .values
+                    .split_off(self.values.len() - list.spreads.len());
+                let frame = self.frame();
+                let mut items = Vec::with_capacity(list.items.len());
+                for source in &list.items {
+                    match *source {
+                        ListSource::Slot(slot) => items.push(frame.slot(slot).clone()),
+                        ListSource::Spread(spread) => {
+                            let Value::List(spread) = &spreads[spread as usize] else {
+                                unreachable!("the checker guarantees that spreads are lists");
+                            };
+                            items.extend(spread.items().iter().cloned());
+                        }
+                    }
+                }
+                Ok(Value::List(List::new(items)))
+            }
+            &NodeKind::Range {
+                start,
+                end,
+                inclusive,
+            } => {
+                let end = end.map(|_| int(self.pop()));
+                let start = start.map(|_| int(self.pop()));
+                Ok(Value::Range(Range {
+                    start,
+                    end,
+                    inclusive,
+                }))
+            }
+            &NodeKind::Index(Sequence::String, _, index_node) => {
+                let index = int(self.pop());
+                let text = string(self.pop());
+                let len = text.chars().count();
+                match position(&index, len).and_then(|at| text.chars().nth(at)) {
+                    Some(c) => Ok(Value::String(c.to_string().into())),
+                    None => Err(EvalError {
+                        kind: ErrorKind::IndexOutOfRange {
+                            index,
+                            sequence: Sequence::String,
+                            len,
+                        },
+                        span: program.node(index_node).span,
+                    }),
+                }
+            }
+            &NodeKind::Slice(sequence, _, range_node) => {
+                let Value::Range(range) = self.pop() else {
+                    unreachable!("the checker guarantees a range");
+                };
+                let base = self.pop();
+                let len = match &base {
+                    Value::List(list) => list.len(),
+                    Value::String(text) => text.chars().count(),
+                    _ => unreachable!("the checker guarantees a list or a string"),
+                };
+                let Some((from, to)) = slice_bounds(&range, len) else {
+                    return Err(EvalError {
+                        kind: ErrorKind::SliceOutOfRange {
+                            range,
+                            sequence,
+                            len,
+                        },
+                        span: program.node(range_node).span,
+                    });
+                };
+                Ok(match base {
+                    Value::List(list) => Value::List(List::new(list.items()[from..to].to_vec())),
+                    Value::String(text) => Value::String(
+                        text.chars()
+                            .skip(from)
+                            .take(to - from)
+                            .collect::<String>()
+                            .into(),
+                    ),
+                    _ => unreachable!("checked above"),
+                })
+            }
+            &NodeKind::Contains { kind, negate, .. } => {
+                let haystack = self.pop();
+                let needle = self.pop();
+                let found = match (kind, &haystack) {
+                    (ContainsKind::Substring, Value::String(text)) => {
+                        text.contains(&*string(needle))
+                    }
+                    (ContainsKind::Key, Value::Object(object)) => {
+                        let key = string(needle);
+                        object
+                            .shape()
+                            .fields()
+                            .iter()
+                            .any(|field| field.name == key)
+                    }
+                    _ => unreachable!("the checker guarantees what `in` looks in"),
+                };
+                Ok(Value::Bool(found != negate))
             }
             NodeKind::Is(tests, _) => {
                 let value = self.pop();
@@ -344,10 +628,17 @@ impl<'p> Machine<'p> {
                 }
                 Ok(Value::String(text.into()))
             }
-            NodeKind::Join(..) => {
+            NodeKind::Join(JoinKind::String, ..) => {
                 let right = string(self.pop());
                 let left = string(self.pop());
                 Ok(Value::String(format!("{left}{right}").into()))
+            }
+            NodeKind::Join(JoinKind::List, ..) => {
+                let (Value::List(right), Value::List(left)) = (self.pop(), self.pop()) else {
+                    unreachable!("the checker guarantees lists");
+                };
+                let items: Vec<Lazy> = left.items().iter().chain(right.items()).cloned().collect();
+                Ok(Value::List(List::new(items)))
             }
         }
     }
@@ -365,6 +656,44 @@ fn boolean(value: Value) -> bool {
         Value::Bool(value) => value,
         _ => unreachable!("the checker guarantees a boolean"),
     }
+}
+
+/// Where `index` is in a sequence of `len`, counting from the end if it
+/// is negative; `None` if it is out of range.
+fn position(index: &Int, len: usize) -> Option<usize> {
+    let index = index.to_i64()?;
+    let len = i64::try_from(len).ok()?;
+    let at = if index < 0 { len + index } else { index };
+    (0..len)
+        .contains(&at)
+        .then(|| usize::try_from(at).expect("checked above"))
+}
+
+/// The start and end, exclusive, of the part of a sequence of `len` that
+/// `range` slices; `None` if it reaches past either end or ends before it
+/// starts. Negative ends count from the end.
+fn slice_bounds(range: &Range, len: usize) -> Option<(usize, usize)> {
+    let len = i64::try_from(len).ok()?;
+    let bound = |value: &Int| {
+        let value = value.to_i64()?;
+        Some(if value < 0 { len + value } else { value })
+    };
+    let start = match &range.start {
+        Some(start) => bound(start)?,
+        None => 0,
+    };
+    let end = match &range.end {
+        Some(end) if range.inclusive => bound(end)?.checked_add(1)?,
+        Some(end) => bound(end)?,
+        None => len,
+    };
+    if !(0 <= start && start <= end && end <= len) {
+        return None;
+    }
+    Some((
+        usize::try_from(start).expect("checked above"),
+        usize::try_from(end).expect("checked above"),
+    ))
 }
 
 fn string(value: Value) -> Arc<str> {
@@ -422,14 +751,16 @@ fn passes(test: &TypeTest, value: &Value) -> bool {
         | (TypeTest::Bool, Value::Bool(_))
         | (TypeTest::String, Value::String(_))
         | (TypeTest::None, Value::None)
+        | (TypeTest::List, Value::List(_))
+        | (TypeTest::Range, Value::Range(_))
         | (TypeTest::Object, Value::Object(_)) => true,
         (TypeTest::Literal(literal), value) => equal(literal, value),
         _ => false,
     }
 }
 
-/// Whether two values are equal. An integer equals a float of the same
-/// value; values of different kinds are never equal.
+/// Whether two values other than lists are equal. An integer equals a
+/// float of the same value; values of different kinds are never equal.
 fn equal(left: &Value, right: &Value) -> bool {
     match (left, right) {
         (Value::Int(a), Value::Int(b)) => a == b,
@@ -445,14 +776,6 @@ fn equal(left: &Value, right: &Value) -> bool {
 }
 
 fn compare(op: CmpOp, kind: CmpKind, left: &Value, right: &Value) -> bool {
-    if kind == CmpKind::Deep {
-        let equal = equal(left, right);
-        return match op {
-            CmpOp::Eq => equal,
-            CmpOp::Ne => !equal,
-            _ => unreachable!("values of any kind are compared for equality only"),
-        };
-    }
     let ordering = match (kind, left, right) {
         (CmpKind::Int, Value::Int(a), Value::Int(b)) => a.cmp(b),
         (CmpKind::Float, Value::Float(a), Value::Float(b)) => {

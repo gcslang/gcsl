@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"0.5..2\")"
+---
+error: a range's ends are integers, not a `Float`
+  ╭▸ input:1:1
+  │
+1 │ 0.5..2
+  ╰╴━━━ this is a `Float`

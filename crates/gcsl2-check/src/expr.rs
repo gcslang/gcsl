@@ -1,7 +1,7 @@
 //! Checking expressions.
 
 use gcsl2_diagnostics::{Diagnostic, Span};
-use gcsl2_runtime::ir::{ArithOp, CmpKind, CmpOp, NodeId, NodeKind, NumKind};
+use gcsl2_runtime::ir::{ArithOp, CmpKind, CmpOp, JoinKind, NodeId, NodeKind, NumKind};
 use gcsl2_runtime::{ArithError, Float, Int, MAX_INT_BITS, Value};
 use gcsl2_syntax::SyntaxKind;
 use gcsl2_syntax::ast::{
@@ -10,6 +10,7 @@ use gcsl2_syntax::ast::{
 use gcsl2_syntax::literal::{Number, parse_number};
 use gcsl2_syntax::name;
 
+use crate::list::{has_object, has_range};
 use crate::suggest::similar;
 use crate::ty::Literal as LiteralTy;
 use crate::{Checker, Ty, Typed};
@@ -49,6 +50,9 @@ impl Checker {
             Expr::String(string) => self.string(string),
             Expr::If(expr) => self.if_expr(expr),
             Expr::Is(expr) => self.is_expr(expr),
+            Expr::List(list) => self.list(list),
+            Expr::Index(index) => self.index(index),
+            Expr::Range(range) => self.range(range),
         }
     }
 
@@ -238,10 +242,16 @@ impl Checker {
             BinaryOp::Rem => ArithOp::Rem,
             BinaryOp::Pow => ArithOp::Pow,
             BinaryOp::And | BinaryOp::Or => return self.logical(op, operands, span),
+            BinaryOp::In | BinaryOp::NotIn => return self.contains(op, operands, span),
         };
+        if op == BinaryOp::Add
+            && let Some(joined) = self.join_lists(operands, span)
+        {
+            return joined;
+        }
         if op == BinaryOp::Add && operands.left.ty.is_string() && operands.right.ty.is_string() {
             let node = self.add(
-                NodeKind::Join(operands.left.node, operands.right.node),
+                NodeKind::Join(JoinKind::String, operands.left.node, operands.right.node),
                 span,
             );
             return Typed::new(node, Ty::String);
@@ -360,14 +370,22 @@ impl Checker {
         let (left, right) = (&operands.left, &operands.right);
         let equality = matches!(symbol, "==" | "!=");
 
+        if equality && (has_range(&left.ty) || has_range(&right.ty)) {
+            self.report(
+                Diagnostic::error("ranges cannot be compared", left.span.cover(right.span))
+                    .with_note("ranges are for iterating and slicing"),
+            );
+            return;
+        }
+
         // Two objects: comparing them is not designed yet.
-        if equality && matches!(left.ty, Ty::Object(_)) && matches!(right.ty, Ty::Object(_)) {
+        if equality && has_object(&left.ty) && has_object(&right.ty) {
             self.report(
                 Diagnostic::error(
                     "objects cannot be compared yet",
                     left.span.cover(right.span),
                 )
-                .with_note("comparing objects arrives with the design of object types"),
+                .with_note("objects will be comparable once object types are built"),
             );
             return;
         }
@@ -390,28 +408,37 @@ impl Checker {
             return;
         }
 
-        // `+` and the orderings also work on strings, but not on a string
-        // and a number.
+        // `+` and the orderings also work on strings, and `+` on lists, but
+        // not on one of those and a number.
         let takes_strings = matches!(symbol, "+" | "<" | "<=" | ">" | ">=");
-        let wanted = if takes_strings {
-            "numbers and strings"
-        } else {
-            "numbers"
+        let takes_lists = symbol == "+";
+        let wanted = match (takes_strings, takes_lists) {
+            (_, true) => "numbers, strings and lists",
+            (true, false) => "numbers and strings",
+            (false, false) => "numbers",
         };
-        let fits = |ty: &Ty| ty.num_kind().is_some() || (takes_strings && ty.is_string());
+        let is_list = |ty: &Ty| matches!(ty.widen(), Ty::List(_));
+        let fits = |ty: &Ty| {
+            ty.num_kind().is_some()
+                || (takes_strings && ty.is_string())
+                || (takes_lists && is_list(ty))
+        };
         if takes_strings && fits(&left.ty) && fits(&right.ty) {
             let verb = if symbol == "+" { "join" } else { "compare" };
             let mut diagnostic = Diagnostic::error(
                 format!(
-                    "`{symbol}` cannot {verb} {} and {}",
-                    left.ty.with_article(),
-                    right.ty.with_article()
+                    "`{symbol}` cannot {verb} `{}` and `{}`",
+                    left.ty.widen(),
+                    right.ty.widen()
                 ),
                 left.span.cover(right.span),
             )
             .with_label(left.span, format!("this is {}", left.ty.with_article()))
             .with_label(right.span, format!("this is {}", right.ty.with_article()));
-            if symbol == "+" {
+            let number_and_string = |a: &Ty, b: &Ty| a.num_kind().is_some() && b.is_string();
+            if symbol == "+"
+                && (number_and_string(&left.ty, &right.ty) || number_and_string(&right.ty, &left.ty))
+            {
                 diagnostic = diagnostic.with_help(
                     "to put a value in a string, interpolate it, as in `\"total: {n}\"`",
                 );
@@ -483,11 +510,6 @@ fn cmp_op(op: CompareOp) -> CmpOp {
 fn cmp_kind(op: CmpOp, left: &Ty, right: &Ty) -> Option<CmpKind> {
     let (left, right) = (left.widen(), right.widen());
     let equality = matches!(op, CmpOp::Eq | CmpOp::Ne);
-    let has_object = |ty: &Ty| {
-        ty.members()
-            .iter()
-            .any(|member| matches!(member, Ty::Object(_)))
-    };
     Some(match (&left, &right) {
         (Ty::Int, Ty::Int) => CmpKind::Int,
         (Ty::Float, Ty::Float) => CmpKind::Float,
@@ -495,7 +517,12 @@ fn cmp_kind(op: CmpOp, left: &Ty, right: &Ty) -> Option<CmpKind> {
         (Ty::Float, Ty::Int) => CmpKind::FloatInt,
         (Ty::Bool, Ty::Bool) if matches!(op, CmpOp::Eq | CmpOp::Ne) => CmpKind::Bool,
         (Ty::String, Ty::String) => CmpKind::String,
-        _ if equality && left.may_equal(&right) && !(has_object(&left) && has_object(&right)) => {
+        _ if equality
+            && left.may_equal(&right)
+            && !(has_object(&left) && has_object(&right))
+            && !has_range(&left)
+            && !has_range(&right) =>
+        {
             CmpKind::Deep
         }
         _ => return None,

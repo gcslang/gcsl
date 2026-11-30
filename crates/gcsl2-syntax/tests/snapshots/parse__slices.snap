@@ -1,0 +1,63 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"xs[1..3]; xs[2..]; xs[..2]; xs[..=2]; xs[..]\")"
+---
+Root@0..44
+  ExprStmt@0..8
+    IndexExpr@0..8
+      NameRef@0..2
+        Ident@0..2 "xs"
+      LBracket@2..3 "["
+      RangeExpr@3..7
+        Literal@3..4
+          IntNumber@3..4 "1"
+        Dot2@4..6 ".."
+        Literal@6..7
+          IntNumber@6..7 "3"
+      RBracket@7..8 "]"
+  Semicolon@8..9 ";"
+  Whitespace@9..10 " "
+  ExprStmt@10..17
+    IndexExpr@10..17
+      NameRef@10..12
+        Ident@10..12 "xs"
+      LBracket@12..13 "["
+      RangeExpr@13..16
+        Literal@13..14
+          IntNumber@13..14 "2"
+        Dot2@14..16 ".."
+      RBracket@16..17 "]"
+  Semicolon@17..18 ";"
+  Whitespace@18..19 " "
+  ExprStmt@19..26
+    IndexExpr@19..26
+      NameRef@19..21
+        Ident@19..21 "xs"
+      LBracket@21..22 "["
+      RangeExpr@22..25
+        Dot2@22..24 ".."
+        Literal@24..25
+          IntNumber@24..25 "2"
+      RBracket@25..26 "]"
+  Semicolon@26..27 ";"
+  Whitespace@27..28 " "
+  ExprStmt@28..36
+    IndexExpr@28..36
+      NameRef@28..30
+        Ident@28..30 "xs"
+      LBracket@30..31 "["
+      RangeExpr@31..35
+        Dot2Eq@31..34 "..="
+        Literal@34..35
+          IntNumber@34..35 "2"
+      RBracket@35..36 "]"
+  Semicolon@36..37 ";"
+  Whitespace@37..38 " "
+  ExprStmt@38..44
+    IndexExpr@38..44
+      NameRef@38..40
+        Ident@38..40 "xs"
+      LBracket@40..41 "["
+      RangeExpr@41..43
+        Dot2@41..43 ".."
+      RBracket@43..44 "]"

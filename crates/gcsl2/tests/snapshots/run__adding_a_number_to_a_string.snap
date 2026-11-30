@@ -2,7 +2,7 @@
 source: crates/gcsl2/tests/run.rs
 expression: "failure(r#\"\"total: \" + 1\"#)"
 ---
-error: `+` cannot join a `String` and an `Int`
+error: `+` cannot join `String` and `Int`
   ╭▸ input:1:1
   │
 1 │ "total: " + 1

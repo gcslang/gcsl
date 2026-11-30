@@ -1,0 +1,24 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"1..2..3\")"
+---
+Root@0..7
+  ExprStmt@0..7
+    Error@0..7
+      RangeExpr@0..4
+        Literal@0..1
+          IntNumber@0..1 "1"
+        Dot2@1..3 ".."
+        Literal@3..4
+          IntNumber@3..4 "2"
+      Dot2@4..6 ".."
+      Literal@6..7
+        IntNumber@6..7 "3"
+
+error: a range cannot be the start of another
+  ╭▸ input:1:5
+  │
+1 │ 1..2..3
+  │  ┬─ ━━
+  │  │
+  ╰╴ this range comes first

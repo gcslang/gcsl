@@ -1,0 +1,20 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"x = xs\\n[0]\")"
+---
+Root@0..10
+  Binding@0..6
+    Name@0..1
+      Ident@0..1 "x"
+    Whitespace@1..2 " "
+    Eq@2..3 "="
+    Whitespace@3..4 " "
+    NameRef@4..6
+      Ident@4..6 "xs"
+  Whitespace@6..7 "\n"
+  ExprStmt@7..10
+    ListExpr@7..10
+      LBracket@7..8 "["
+      Literal@8..9
+        IntNumber@8..9 "0"
+      RBracket@9..10 "]"

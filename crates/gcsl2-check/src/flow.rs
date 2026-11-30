@@ -66,11 +66,12 @@ impl Facts {
     }
 }
 
-/// A checked branch: its value, and the versions it leaves the bindings
-/// it changed from outside it with.
+/// A checked branch: its value, the versions it leaves the bindings it
+/// changed from outside it with, and whether it never finishes.
 pub(crate) struct Branch<T> {
     pub(crate) value: T,
     pub(crate) ends: Vec<(BindingId, Version)>,
+    pub(crate) diverges: bool,
 }
 
 /// The types that can be named so far.
@@ -129,10 +130,12 @@ impl Checker {
         let changes_mark = self.changes.len();
         let narrowings_mark = self.narrowings.len();
         let outer_start = std::mem::replace(&mut self.branch_start, self.next_seq);
+        let outer_diverging = std::mem::replace(&mut self.diverging, false);
         self.assume(facts);
         let value = check(self);
         self.narrowings.truncate(narrowings_mark);
         self.branch_start = outer_start;
+        let diverges = std::mem::replace(&mut self.diverging, outer_diverging);
 
         let mut ends: Vec<(BindingId, Version)> = Vec::new();
         let undone = self.changes.split_off(changes_mark);
@@ -148,7 +151,11 @@ impl Checker {
         // In the order the bindings were declared, so that merges are made
         // in a stable order.
         ends.sort_by_key(|(id, _)| *id);
-        Branch { value, ends }
+        Branch {
+            value,
+            ends,
+            diverges,
+        }
     }
 
     /// After branches that ended with `ends`, of which those marked in
@@ -229,7 +236,7 @@ impl Checker {
             None => this.empty_object(span),
         });
 
-        let diverges = [then.value.ty == Ty::Never, otherwise.value.ty == Ty::Never];
+        let diverges = [then.diverges, otherwise.diverges];
         self.merge(
             &[&then.ends, &otherwise.ends],
             &diverges,
@@ -248,10 +255,19 @@ impl Checker {
         match diverges {
             [true, false] => self.assume(&facts.when_false),
             [false, true] => self.assume(&facts.when_true),
-            _ => {}
+            [true, true] => self.diverging = true,
+            [false, false] => {}
         }
 
-        let ty = Ty::union([then.value.ty, otherwise.value.ty]);
+        let ty = Ty::union(
+            [
+                (then.value.ty, then.diverges),
+                (otherwise.value.ty, otherwise.diverges),
+            ]
+            .into_iter()
+            .filter(|(_, diverges)| !diverges)
+            .map(|(ty, _)| ty),
+        );
         let (Some(slot), Some(then), Some(otherwise)) =
             (cond_slot, then.value.node, otherwise.value.node)
         else {

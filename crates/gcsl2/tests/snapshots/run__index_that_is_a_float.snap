@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"[1, 2][0.5]\")"
+---
+error: an index is an `Int`, or a range for a slice, not a `Float`
+  ╭▸ input:1:8
+  │
+1 │ [1, 2][0.5]
+  ╰╴       ━━━ this is a `Float`

@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let n = 1\\nn[0]\")"
+---
+error: `[…]` reads from a list or a string, not an `Int`
+  ╭▸ input:2:1
+  │
+2 │ n[0]
+  │ ┬━━━
+  │ │
+  ╰╴this is an `Int`

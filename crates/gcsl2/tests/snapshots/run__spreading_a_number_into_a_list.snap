@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"[...1]\")"
+---
+error: `...` in a list copies the items of a list, not of an `Int`
+  ╭▸ input:1:5
+  │
+1 │ [...1]
+  ╰╴    ━ this is an `Int`

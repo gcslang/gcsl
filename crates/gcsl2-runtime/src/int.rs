@@ -49,6 +49,15 @@ impl From<i64> for Int {
     reason = "the operations can fail, so they cannot be the operator traits"
 )]
 impl Int {
+    /// The integer, if it fits in an `i64`.
+    pub fn to_i64(&self) -> Option<i64> {
+        match &self.0 {
+            Repr::Small(value) => Some(*value),
+            // `Big` holds only values that do not fit.
+            Repr::Big(_) => None,
+        }
+    }
+
     /// Reads `digits` in `radix`.
     ///
     /// # Errors

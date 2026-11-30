@@ -32,11 +32,13 @@
 //! | `and`                          | left                              |
 //! | `not`                          |                                   |
 //! | `==` `!=` `<` `<=` `>` `>=`    | chains of one direction           |
+//! | `in` `not in` `is`             | none                              |
+//! | `..` `..=`                     | none                              |
 //! | `+` `-`                        | left                              |
 //! | `*` `/` `//` `%`               | left                              |
 //! | unary `-`                      |                                   |
 //! | `**`                           | right                             |
-//! | `.` (field access)             | left                              |
+//! | `.` (field access), `[i]`      | left                              |
 //!
 //! `**` binds tighter than a unary `-` on its left, so `-2 ** 2` is
 //! `-(2 ** 2)`, and its right operand may itself be negated: `2 ** -1`.
@@ -44,7 +46,10 @@
 //!
 //! Comparisons form one node, however many there are: `0 <= i < n` is a
 //! chain of two. Only orderings pointing one way chain; see
-//! [`CompareOp::chains_with`].
+//! [`CompareOp::chains_with`]. `in`, `not in` and `is` chain with nothing.
+//!
+//! A range's `..` needs no spaces, as in `0..n`. Inside an index's
+//! brackets, either end of a range can be left out: `xs[2..]`, `xs[..2]`.
 
 use gcsl2_diagnostics::{Applicability, Diagnostic, Edit, FileId, Span};
 use rowan::{GreenNode, GreenNodeBuilder, TextRange, TextSize};
@@ -74,6 +79,7 @@ pub(crate) fn parse(file: FileId, text: &str, tokens: &[Token]) -> (GreenNode, V
         closer: None,
         lines_matter: true,
         no_block: false,
+        in_index: false,
         too_deep: false,
     };
     parser.check_backslashes();
@@ -105,6 +111,9 @@ struct Parser<'t> {
     /// of the `if`, `for`, `while` or `match` whose condition is being
     /// parsed. Brackets lift this inside them.
     no_block: bool,
+    /// Whether a range can leave out its end, because it is directly inside
+    /// an index's brackets.
+    in_index: bool,
 }
 
 /// An infix operator's binding power on each side.
@@ -114,10 +123,11 @@ fn infix_power(kind: SyntaxKind) -> Option<(u8, u8)> {
         K::OrKw => (1, 2),
         K::AndKw => (3, 4),
         _ if is_comparison(kind) => COMPARISON_POWER,
-        K::Plus | K::Minus => (9, 10),
-        K::Star | K::Slash | K::Slash2 | K::Percent => (11, 12),
-        K::Star2 => (15, 14),
-        K::IsKw => COMPARISON_POWER,
+        K::IsKw | K::InKw => COMPARISON_POWER,
+        K::Dot2 | K::Dot2Eq => RANGE_POWER,
+        K::Plus | K::Minus => (11, 12),
+        K::Star | K::Slash | K::Slash2 | K::Percent => (13, 14),
+        K::Star2 => (17, 16),
         _ => return None,
     })
 }
@@ -147,8 +157,11 @@ const COMPARISON_POWER: (u8, u8) = (7, 8);
 /// How tightly `not` binds its operand: looser than comparisons.
 const NOT_POWER: u8 = 5;
 
+/// How tightly ranges bind their ends: looser than arithmetic.
+const RANGE_POWER: (u8, u8) = (9, 10);
+
 /// How tightly a unary `-` binds its operand: looser than `**`.
-const NEGATION_POWER: u8 = 13;
+const NEGATION_POWER: u8 = 15;
 
 fn is_comparison(kind: SyntaxKind) -> bool {
     CompareOp::from_kind(kind).is_some()
@@ -157,7 +170,11 @@ fn is_comparison(kind: SyntaxKind) -> bool {
 /// Whether `kind` is an operator that binds as tightly as a comparison,
 /// none of which chain with each other except comparisons themselves.
 fn is_comparison_level(kind: SyntaxKind) -> bool {
-    is_comparison(kind) || kind == SyntaxKind::IsKw
+    is_comparison(kind)
+        || matches!(
+            kind,
+            SyntaxKind::IsKw | SyntaxKind::InKw | SyntaxKind::NotKw
+        )
 }
 
 /// Whether `kind` is `:=` or a compound assignment such as `+=`.
@@ -195,6 +212,7 @@ fn starts_expression(kind: SyntaxKind) -> bool {
             | K::StringOpen
             | K::NoneKw
             | K::IfKw
+            | K::LBracket
     )
 }
 
@@ -783,15 +801,21 @@ impl Parser<'_> {
         let checkpoint = self.builder.checkpoint();
         let mut depth = self.operand()?;
         // The comparison-level operator before, if any, which the next
-        // cannot chain with.
-        let mut comparison_before: Option<(SyntaxKind, TextRange)> = None;
+        // cannot chain with, and likewise the range operator before.
+        let mut comparison_before: Option<(&str, TextRange)> = None;
+        let mut range_before: Option<TextRange> = None;
+        // Whether operators that cannot chain were chained, and reported.
+        let mut unchained = false;
 
         loop {
             if self.too_deep {
                 return Some(depth);
             }
             let kind = self.current();
-            let Some((left_power, right_power)) = infix_power(kind) else {
+            let not_in = kind == SyntaxKind::NotKw && self.nth(1) == SyntaxKind::InKw;
+            let Some((left_power, right_power)) =
+                infix_power(kind).or_else(|| not_in.then_some(COMPARISON_POWER))
+            else {
                 break;
             };
             if left_power < min_power {
@@ -806,21 +830,51 @@ impl Parser<'_> {
             }
 
             if is_comparison_level(kind) {
-                if let Some(before) = comparison_before {
+                let described = if not_in { "`not in`" } else { kind.describe() };
+                if let Some((before, before_range)) = comparison_before {
                     self.report(
                         Diagnostic::error(
-                            format!("{} cannot follow {}", kind.describe(), before.0.describe()),
+                            format!("{described} cannot follow {before}"),
                             self.current_span(),
                         )
-                        .with_label(self.span(before.1), "this comes first")
+                        .with_label(self.span(before_range), "this comes first")
                         .with_help("add parentheses to say which is done first"),
                     );
+                    unchained = true;
                 }
-                comparison_before = Some((kind, self.current_range()));
+                comparison_before = Some((described, self.current_range()));
             }
 
             depth = if is_comparison(kind) {
                 self.comparison(checkpoint, depth)
+            } else if matches!(kind, SyntaxKind::Dot2 | SyntaxKind::Dot2Eq) {
+                if let Some(before) = range_before {
+                    self.report(
+                        Diagnostic::error(
+                            "a range cannot be the start of another",
+                            self.current_span(),
+                        )
+                        .with_label(self.span(before), "this range comes first"),
+                    );
+                    // The whole is an error, reported once.
+                    self.start_at(checkpoint, SyntaxKind::Error);
+                    self.bump();
+                    if starts_expression(self.current()) {
+                        self.depth += 1;
+                        self.nested(|parser| parser.expression(right_power));
+                        self.depth -= 1;
+                    }
+                    self.finish();
+                    continue;
+                }
+                range_before = Some(self.current_range());
+                depth.max(self.range_end(checkpoint, right_power)) + 1
+            } else if not_in {
+                self.start_at(checkpoint, SyntaxKind::BinaryExpr);
+                self.bump();
+                let right = self.operator_and_operand(right_power);
+                self.finish();
+                depth.max(right) + 1
             } else if kind == SyntaxKind::IsKw {
                 self.start_at(checkpoint, SyntaxKind::IsExpr);
                 let operator = self.current_range();
@@ -838,6 +892,11 @@ impl Parser<'_> {
             if self.depth + depth > MAX_NESTING {
                 self.refuse_depth();
             }
+        }
+        if unchained {
+            // Reported once already: the whole is an error.
+            self.start_at(checkpoint, SyntaxKind::Error);
+            self.finish();
         }
         Some(depth)
     }
@@ -956,7 +1015,24 @@ impl Parser<'_> {
         self.skip_trivia();
         let checkpoint = self.builder.checkpoint();
         let mut depth = self.primary()?;
-        while self.current() == SyntaxKind::Dot && !self.too_deep {
+        loop {
+            if self.too_deep {
+                break;
+            }
+            // An index's `[` must be on the line of what it indexes: a line
+            // starting with `[` starts a list.
+            if self.current() == SyntaxKind::LBracket
+                && !(self.lines_matter && self.line_break_before())
+            {
+                depth = depth.max(self.index(checkpoint)) + 1;
+                if self.depth + depth > MAX_NESTING {
+                    self.refuse_depth();
+                }
+                continue;
+            }
+            if self.current() != SyntaxKind::Dot {
+                break;
+            }
             self.start_at(checkpoint, SyntaxKind::FieldExpr);
             self.bump();
             match self.current() {
@@ -1015,6 +1091,7 @@ impl Parser<'_> {
             K::LBrace if self.no_block => None,
             K::LBrace => self.block(),
             K::IfKw => Some(self.if_expr()),
+            K::LBracket => Some(self.list()),
             K::Minus => Some(self.prefix(NEGATION_POWER)),
             K::NotKw => Some(self.prefix(NOT_POWER)),
             K::Dollar => {
@@ -1232,6 +1309,145 @@ impl Parser<'_> {
         inner.unwrap_or(0) + 1
     }
 
+    /// The rest of a range whose start, if any, has been parsed since
+    /// `checkpoint`: its operator and its end, which binds at least as
+    /// tightly as `power`. Returns the end's depth.
+    fn range_end(&mut self, checkpoint: rowan::Checkpoint, power: u8) -> u32 {
+        self.start_at(checkpoint, SyntaxKind::RangeExpr);
+        let operator = self.current_range();
+        let inclusive = self.current() == SyntaxKind::Dot2Eq;
+        self.bump();
+        let has_end =
+            starts_expression(self.current()) && !(self.lines_matter && self.line_break_before());
+        let end = if has_end {
+            self.depth += 1;
+            let end = self.nested(|parser| parser.expression(power));
+            self.depth -= 1;
+            end
+        } else {
+            None
+        };
+        if end.is_none() && !self.too_deep {
+            if inclusive {
+                self.report(
+                    Diagnostic::error("`..=` needs an end", self.span(operator))
+                        .with_note("`..=` includes its end, so it must have one"),
+                );
+            } else if !self.in_index {
+                self.expected_operand(operator);
+            }
+        }
+        self.finish();
+        end.unwrap_or(0)
+    }
+
+    /// `[a, b, ...rest]`. Returns its depth.
+    fn list(&mut self) -> u32 {
+        let open = self.current_range();
+        self.start(SyntaxKind::ListExpr);
+        self.bump();
+        let inner = self.bracketed(SyntaxKind::RBracket, false, |parser| {
+            parser.nested(|parser| Some(parser.list_items()))
+        });
+        if !self.too_deep {
+            self.close(open, SyntaxKind::RBracket);
+        }
+        self.finish();
+        inner.unwrap_or(0) + 1
+    }
+
+    /// The items of a list, up to its `]`. Returns the depth of the
+    /// deepest.
+    fn list_items(&mut self) -> u32 {
+        use SyntaxKind as K;
+        let mut deepest = 0;
+        while !self.too_deep {
+            match self.current() {
+                K::Eof | K::RBracket => break,
+                kind if is_closing(kind) => break,
+                K::Comma => {
+                    let span = self.current_span();
+                    self.report(Diagnostic::error("expected an item, found `,`", span));
+                    self.bump_error();
+                    continue;
+                }
+                K::Dot3 => {
+                    self.start(K::Spread);
+                    let dots = self.current_range();
+                    self.bump();
+                    deepest = deepest.max(self.value(dots));
+                    self.finish();
+                }
+                _ => {
+                    let depth = self.expression(0);
+                    deepest = deepest.max(depth.unwrap_or(0));
+                }
+            }
+            match self.current() {
+                K::Comma => self.bump(),
+                K::Eof | K::RBracket => break,
+                kind if is_closing(kind) => break,
+                kind if starts_expression(kind) || kind == K::Dot3 => {
+                    let at = self.span(TextRange::empty(TextSize::new(self.offset)));
+                    self.report(
+                        Diagnostic::error(
+                            format!("expected `,` or `]`, found {}", kind.describe()),
+                            self.current_span(),
+                        )
+                        .with_possible_suggestion(
+                            "to separate the items, add a `,`",
+                            at,
+                            ",",
+                        ),
+                    );
+                }
+                kind => {
+                    let span = self.current_span();
+                    self.report(Diagnostic::error(
+                        format!("expected `,` or `]`, found {}", kind.describe()),
+                        span,
+                    ));
+                    self.bump_error();
+                }
+            }
+        }
+        deepest
+    }
+
+    /// `[i]` or `[a..b]` after what it indexes, which has been parsed since
+    /// `checkpoint`. Returns the index's depth.
+    fn index(&mut self, checkpoint: rowan::Checkpoint) -> u32 {
+        self.start_at(checkpoint, SyntaxKind::IndexExpr);
+        let open = self.current_range();
+        self.bump();
+        let inner = self.bracketed(SyntaxKind::RBracket, false, |parser| {
+            parser.nested(|parser| {
+                parser.in_index = true;
+                if matches!(parser.current(), SyntaxKind::Dot2 | SyntaxKind::Dot2Eq) {
+                    // A range with no start.
+                    let checkpoint = parser.builder.checkpoint();
+                    return Some(parser.range_end(checkpoint, RANGE_POWER.1) + 1);
+                }
+                parser.expression(0)
+            })
+        });
+        if self.too_deep {
+            self.finish();
+            return inner.unwrap_or(0);
+        }
+        if inner.is_none() {
+            let span = self.current_span();
+            let found = self.current().describe();
+            self.report(
+                Diagnostic::error(format!("expected an index, found {found}"), span)
+                    .with_label(self.span(open), "this `[` needs an index after it"),
+            );
+        }
+        self.close(open, SyntaxKind::RBracket);
+        self.finish();
+        inner.unwrap_or(0)
+    }
+
     /// `if c { … }`, with `else { … }` or `else if …` after it if there is
     /// one. Returns its depth.
     fn if_expr(&mut self) -> u32 {
@@ -1405,14 +1621,15 @@ impl Parser<'_> {
         lines_matter: bool,
         parse: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        let outer = (self.closer, self.lines_matter, self.no_block);
+        let outer = (self.closer, self.lines_matter, self.no_block, self.in_index);
         self.closer = Some(closer);
         self.lines_matter = lines_matter;
         self.no_block = false;
+        self.in_index = false;
         self.depth += 1;
         let result = parse(self);
         self.depth -= 1;
-        (self.closer, self.lines_matter, self.no_block) = outer;
+        (self.closer, self.lines_matter, self.no_block, self.in_index) = outer;
         result
     }
 

@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(r#\"[1] + \"a\"\"#)"
+---
+error: `+` cannot join `List<Int>` and `String`
+  ╭▸ input:1:1
+  │
+1 │ [1] + "a"
+  │ ┬──━━━┬──
+  │ │     │
+  │ │     this is a `String`
+  ╰╴this is a list, `List<Int>`

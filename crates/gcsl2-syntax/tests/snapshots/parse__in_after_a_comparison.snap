@@ -1,0 +1,31 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"a == b in xs\")"
+---
+Root@0..12
+  ExprStmt@0..12
+    Error@0..12
+      BinaryExpr@0..12
+        ComparisonExpr@0..6
+          NameRef@0..1
+            Ident@0..1 "a"
+          Whitespace@1..2 " "
+          Eq2@2..4 "=="
+          Whitespace@4..5 " "
+          NameRef@5..6
+            Ident@5..6 "b"
+        Whitespace@6..7 " "
+        InKw@7..9 "in"
+        Whitespace@9..10 " "
+        NameRef@10..12
+          Ident@10..12 "xs"
+
+error: `in` cannot follow `==`
+  ╭▸ input:1:8
+  │
+1 │ a == b in xs
+  │   ┬─   ━━
+  │   │
+  │   this comes first
+  │
+  ╰ help: add parentheses to say which is done first

@@ -20,6 +20,10 @@ pub enum Value {
     String(Arc<str>),
     /// `none`.
     None,
+    /// A list.
+    List(List),
+    /// A range of integers.
+    Range(Range),
     /// An object.
     Object(Object),
 }
@@ -71,20 +75,104 @@ struct ObjectData {
     fields: Box<[Lazy]>,
 }
 
-/// Takes nested objects apart without recursing, so that dropping one
-/// nested however deeply cannot overflow the stack. Each object this one
-/// alone holds has its fields taken out before it is dropped, so that its
-/// own `drop` has nothing to do.
 impl Drop for ObjectData {
     fn drop(&mut self) {
-        let mut fields = std::mem::take(&mut self.fields).into_vec();
-        while let Some(field) = fields.pop() {
-            if let Some(Value::Object(object)) = field.into_unique_value()
-                && let Ok(mut data) = Arc::try_unwrap(object.0)
-            {
-                fields.extend(std::mem::take(&mut data.fields).into_vec());
+        dismantle(std::mem::take(&mut self.fields).into_vec());
+    }
+}
+
+/// Drops `values` without recursing, so that dropping objects and lists
+/// nested however deeply cannot overflow the stack. Each object or list
+/// that only these values hold has its own values taken out before it is
+/// dropped, so that its own `drop` has nothing to do.
+fn dismantle(mut values: Vec<Lazy>) {
+    while let Some(value) = values.pop() {
+        match value.into_unique_value() {
+            Some(Value::Object(object)) => {
+                if let Ok(mut data) = Arc::try_unwrap(object.0) {
+                    values.extend(std::mem::take(&mut data.fields).into_vec());
+                }
             }
+            Some(Value::List(list)) => {
+                if let Ok(mut data) = Arc::try_unwrap(list.0) {
+                    values.extend(std::mem::take(&mut data.items).into_vec());
+                }
+            }
+            _ => {}
         }
+    }
+}
+
+/// A list: items in order, each holding a value that may not be computed
+/// yet.
+///
+/// A list never changes once made. Its length is known without computing
+/// its items, and each item is computed the first time it is needed, and
+/// at most once, however many lists share it: joining or slicing lists
+/// shares their items.
+#[derive(Clone, Debug)]
+pub struct List(Arc<ListData>);
+
+#[derive(Debug)]
+struct ListData {
+    items: Box<[Lazy]>,
+}
+
+impl Drop for ListData {
+    fn drop(&mut self) {
+        dismantle(std::mem::take(&mut self.items).into_vec());
+    }
+}
+
+impl List {
+    pub(crate) fn new(items: impl Into<Box<[Lazy]>>) -> Self {
+        Self(Arc::new(ListData {
+            items: items.into(),
+        }))
+    }
+
+    pub(crate) fn items(&self) -> &[Lazy] {
+        &self.0.items
+    }
+
+    /// How many items it has.
+    pub fn len(&self) -> usize {
+        self.0.items.len()
+    }
+
+    /// Whether it has no items.
+    pub fn is_empty(&self) -> bool {
+        self.0.items.is_empty()
+    }
+
+    /// The value of the item at `index`, if it has been computed.
+    pub fn get(&self, index: usize) -> Option<Value> {
+        self.0.items.get(index)?.value()
+    }
+}
+
+/// A range of integers: from `start`, up to `end`, which it includes if it
+/// is inclusive. A range in a slice can leave out either end.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Range {
+    /// Where it starts, if it says.
+    pub start: Option<Int>,
+    /// Where it ends, if it says.
+    pub end: Option<Int>,
+    /// Whether it includes its end.
+    pub inclusive: bool,
+}
+
+impl fmt::Display for Range {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(start) = &self.start {
+            write!(f, "{start}")?;
+        }
+        f.write_str(if self.inclusive { "..=" } else { ".." })?;
+        if let Some(end) = &self.end {
+            write!(f, "{end}")?;
+        }
+        Ok(())
     }
 }
 
@@ -141,7 +229,7 @@ impl Value {
             Value::Int(value) => Some(value.to_string()),
             Value::Float(value) => Some(value.to_string()),
             Value::Bool(value) => Some(value.to_string()),
-            Value::None | Value::Object(_) => None,
+            Value::None | Value::List(_) | Value::Range(_) | Value::Object(_) => None,
         }
     }
 }
@@ -198,6 +286,22 @@ impl fmt::Display for Value {
                 Value::Bool(value) => write!(f, "{value}")?,
                 Value::String(text) => write_string_literal(f, &text)?,
                 Value::None => f.write_str("none")?,
+                Value::Range(range) => write!(f, "{range}")?,
+                Value::List(list) if list.is_empty() => f.write_str("[]")?,
+                Value::List(list) => {
+                    // Pushed in reverse, so that they are written in order.
+                    pieces.push(Piece::Text("]".to_owned()));
+                    for (index, item) in list.items().iter().enumerate().rev() {
+                        pieces.push(match item.value() {
+                            Some(value) => Piece::Value(value),
+                            None => Piece::Text("…".to_owned()),
+                        });
+                        if index > 0 {
+                            pieces.push(Piece::Text(", ".to_owned()));
+                        }
+                    }
+                    pieces.push(Piece::Text("[".to_owned()));
+                }
                 Value::Object(object) if object.is_empty() => f.write_str("{}")?,
                 Value::Object(object) => {
                     // Pushed in reverse, so that they are written in order.

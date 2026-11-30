@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"[{ a = 1 }] == [{ a = 1 }]\")"
+---
+error: objects cannot be compared yet
+  ╭▸ input:1:1
+  │
+1 │ [{ a = 1 }] == [{ a = 1 }]
+  │ ━━━━━━━━━━━━━━━━━━━━━━━━━━
+  │
+  ╰ note: objects will be comparable once object types are built

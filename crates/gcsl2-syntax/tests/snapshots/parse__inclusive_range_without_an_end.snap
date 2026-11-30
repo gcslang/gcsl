@@ -1,0 +1,23 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"xs[1..=]\")"
+---
+Root@0..8
+  ExprStmt@0..8
+    IndexExpr@0..8
+      NameRef@0..2
+        Ident@0..2 "xs"
+      LBracket@2..3 "["
+      RangeExpr@3..7
+        Literal@3..4
+          IntNumber@3..4 "1"
+        Dot2Eq@4..7 "..="
+      RBracket@7..8 "]"
+
+error: `..=` needs an end
+  ╭▸ input:1:5
+  │
+1 │ xs[1..=]
+  │     ━━━
+  │
+  ╰ note: `..=` includes its end, so it must have one

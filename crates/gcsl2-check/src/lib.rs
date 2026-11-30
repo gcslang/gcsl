@@ -25,6 +25,7 @@
 mod block;
 mod expr;
 mod flow;
+mod list;
 mod string;
 mod suggest;
 mod ty;
@@ -69,6 +70,7 @@ pub fn check(file: FileId, root: &Root) -> Checked {
         next_seq: 0,
         branch_start: 0,
         narrowings: Vec::new(),
+        diverging: false,
     };
     let statements: Vec<_> = root.statements().collect();
     let span = checker.span(root.syntax());
@@ -136,6 +138,9 @@ pub(crate) struct Checker {
     branch_start: u64,
     /// What is known about bindings' types, latest last.
     narrowings: Vec<Narrowing>,
+    /// Whether the code being checked has left its branch for good, by
+    /// `break` or `continue`, so that what follows never runs.
+    diverging: bool,
 }
 
 impl Checker {

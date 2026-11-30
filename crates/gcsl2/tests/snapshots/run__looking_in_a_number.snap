@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"1 in 2\")"
+---
+error: `in` looks in a list, a string or an object, not an `Int`
+  ╭▸ input:1:6
+  │
+1 │ 1 in 2
+  ╰╴     ━ this is an `Int`

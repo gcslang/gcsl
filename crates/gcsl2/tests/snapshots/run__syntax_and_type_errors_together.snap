@@ -2,7 +2,7 @@
 source: crates/gcsl2/tests/run.rs
 expression: "failure(\"(true + 1) * (2 +\")"
 ---
-error: `+` works on numbers and strings, not `Bool`
+error: `+` works on numbers, strings and lists, not `Bool`
   ╭▸ input:1:2
   │
 1 │ (true + 1) * (2 +

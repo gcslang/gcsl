@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let o = { a = 1 }\\no[\\\"a\\\"]\")"
+---
+error: reading a field with `[…]` is not available yet
+  ╭▸ input:2:1
+  │
+2 │ o["a"]
+  │ ┬━━━━━
+  │ │
+  │ this is an object, `{ a: Int }`
+  │
+  ╰ help: read a field by its name, with `.`

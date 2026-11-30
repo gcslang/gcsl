@@ -39,6 +39,11 @@ impl Lazy {
         Self(Arc::new(Mutex::new(State::Pending { frame, slot })))
     }
 
+    /// A value already computed.
+    pub(crate) fn done(value: Value) -> Self {
+        Self(Arc::new(Mutex::new(State::Done(value))))
+    }
+
     /// The state, locked.
     pub(crate) fn lock(&self) -> MutexGuard<'_, State> {
         // A lock is only held to read or replace the state, which cannot

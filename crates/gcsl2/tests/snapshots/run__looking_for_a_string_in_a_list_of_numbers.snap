@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(r#\"\"a\" in [1, 2]\"#)"
+---
+error: `in` cannot look for a `String` in a list of `Int`
+  ╭▸ input:1:1
+  │
+1 │ "a" in [1, 2]
+  │ ┯━━    ────── this is `List<Int>`
+  │ │
+  │ this is a `String`
+  │
+  ╰ note: an item of another type is never equal to it

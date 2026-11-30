@@ -1,0 +1,25 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"[1 2]\")"
+---
+Root@0..5
+  ExprStmt@0..5
+    ListExpr@0..5
+      LBracket@0..1 "["
+      Literal@1..2
+        IntNumber@1..2 "1"
+      Whitespace@2..3 " "
+      Literal@3..4
+        IntNumber@3..4 "2"
+      RBracket@4..5 "]"
+
+error: expected `,` or `]`, found a number
+  ╭▸ input:1:4
+  │
+1 │ [1 2]
+  │    ━
+  ╰╴
+help: to separate the items, add a `,`
+  ╭╴
+1 │ [1, 2]
+  ╰╴  +

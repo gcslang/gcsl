@@ -144,6 +144,22 @@ cases! {
     is_a_union_of_literals: r#"x is "debug" | -1 | none"#,
     is_an_object_type: "x is { a: Int }",
     is_after_a_comparison: "a < b is Bool",
+
+    // Lists and ranges.
+    list: "[1, x, ...rest,]",
+    list_across_lines: "[\n  1,\n  2,\n]",
+    list_missing_a_comma: "[1 2]",
+    list_with_a_semicolon: "[1; 2]",
+    unclosed_list: "[1, 2",
+    index: "xs[0][-1]",
+    slices: "xs[1..3]; xs[2..]; xs[..2]; xs[..=2]; xs[..]",
+    index_on_the_next_line_is_a_list: "x = xs\n[0]",
+    range: "0..n + 1",
+    inclusive_range_without_an_end: "xs[1..=]",
+    open_range_outside_an_index: "x = 1..",
+    range_of_a_range: "1..2..3",
+    in_and_not_in: "a in xs and b not in ys",
+    in_after_a_comparison: "a == b in xs",
 }
 
 #[test]

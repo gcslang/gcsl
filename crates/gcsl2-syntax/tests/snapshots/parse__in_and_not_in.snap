@@ -1,0 +1,28 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"a in xs and b not in ys\")"
+---
+Root@0..23
+  ExprStmt@0..23
+    BinaryExpr@0..23
+      BinaryExpr@0..7
+        NameRef@0..1
+          Ident@0..1 "a"
+        Whitespace@1..2 " "
+        InKw@2..4 "in"
+        Whitespace@4..5 " "
+        NameRef@5..7
+          Ident@5..7 "xs"
+      Whitespace@7..8 " "
+      AndKw@8..11 "and"
+      Whitespace@11..12 " "
+      BinaryExpr@12..23
+        NameRef@12..13
+          Ident@12..13 "b"
+        Whitespace@13..14 " "
+        NotKw@14..17 "not"
+        Whitespace@17..18 " "
+        InKw@18..20 "in"
+        Whitespace@20..21 " "
+        NameRef@21..23
+          Ident@21..23 "ys"

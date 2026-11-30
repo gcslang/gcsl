@@ -2,7 +2,8 @@
 
 use gcsl2_diagnostics::{Diagnostic, Span};
 
-use crate::int::MAX_INT_BITS;
+use crate::int::{Int, MAX_INT_BITS};
+use crate::value::Range;
 
 /// What went wrong in an arithmetic operation.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -23,13 +24,66 @@ pub enum ArithError {
     NegativeToFractionalPower,
 }
 
+/// What kind of thing a sequence is, as errors about it say.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sequence {
+    /// A list, of items.
+    List,
+    /// A string, of characters.
+    String,
+}
+
+impl Sequence {
+    fn describe(self, len: usize) -> String {
+        match (self, len) {
+            (Sequence::List, 1) => "the list has 1 item".to_owned(),
+            (Sequence::List, len) => format!("the list has {len} items"),
+            (Sequence::String, 1) => "the string has 1 character".to_owned(),
+            (Sequence::String, len) => format!("the string has {len} characters"),
+        }
+    }
+}
+
+/// What went wrong while evaluating.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ErrorKind {
+    /// An arithmetic operation failed.
+    Arith(ArithError),
+    /// An index was past either end of a list or string.
+    IndexOutOfRange {
+        /// The index, as written.
+        index: Int,
+        /// What was indexed.
+        sequence: Sequence,
+        /// Its length.
+        len: usize,
+    },
+    /// A slice's range reached past either end of a list or string, or
+    /// ended before it started.
+    SliceOutOfRange {
+        /// The range, as written.
+        range: Range,
+        /// What was sliced.
+        sequence: Sequence,
+        /// Its length.
+        len: usize,
+    },
+}
+
+impl From<ArithError> for ErrorKind {
+    fn from(error: ArithError) -> Self {
+        ErrorKind::Arith(error)
+    }
+}
+
 /// An error raised while evaluating, and where.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct EvalError {
     /// What went wrong.
-    pub kind: ArithError,
+    pub kind: ErrorKind,
     /// The part of the program most responsible: the zero divisor, the
-    /// negative exponent, or the operation whose result did not fit.
+    /// negative exponent, the index out of range, or the operation whose
+    /// result did not fit.
     pub span: Span,
 }
 
@@ -39,7 +93,34 @@ impl EvalError {
         let error = |message: &str, label: &str| {
             Diagnostic::error(message, self.span).with_primary_label(label)
         };
-        match self.kind {
+        let arith = match &self.kind {
+            ErrorKind::Arith(arith) => *arith,
+            ErrorKind::IndexOutOfRange {
+                index,
+                sequence,
+                len,
+            } => {
+                return error(
+                    "this index is out of range",
+                    &format!("this is {index}, but {}", sequence.describe(*len)),
+                )
+                .with_note("a negative index counts from the end, so `-1` is the last");
+            }
+            ErrorKind::SliceOutOfRange {
+                range,
+                sequence,
+                len,
+            } => {
+                return error(
+                    "this slice is out of range",
+                    &format!("this is `{range}`, but {}", sequence.describe(*len)),
+                )
+                .with_note(
+                    "a slice must start and end within what it slices, and not end before it starts",
+                );
+            }
+        };
+        match arith {
             ArithError::DivisionByZero => error("division by zero", "this is zero"),
             ArithError::IntTooLarge => error(
                 "this integer would be too large",

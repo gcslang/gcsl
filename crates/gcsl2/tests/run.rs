@@ -428,6 +428,112 @@ fn conditions_narrow_types() {
 }
 
 #[test]
+fn lists() {
+    programs(&[
+        ("[1, 2, 3]", "[1, 2, 3]"),
+        ("[]", "[]"),
+        ("[1, 2,]", "[1, 2]"),
+        (r#"[1, "a", none, [true]]"#, r#"[1, "a", none, [true]]"#),
+        (
+            "let xs = [1, 2]\n[0, ...xs, 3, ...xs]",
+            "[0, 1, 2, 3, 1, 2]",
+        ),
+        ("[1, 2] + [3] + []", "[1, 2, 3]"),
+        ("[\n  1,\n  2,\n]", "[1, 2]"),
+        ("let xs = [1, 2]\nxs[0] + xs[1]", "3"),
+    ]);
+}
+
+#[test]
+fn indexes_and_slices() {
+    values(&[
+        ("[1, 2, 3][0]", "1"),
+        ("[1, 2, 3][-1]", "3"),
+        ("[1, 2, 3][-3]", "1"),
+        ("[[1, 2], [3]][0][1]", "2"),
+        ("[1, 2, 3, 4][1..3]", "[2, 3]"),
+        ("[1, 2, 3, 4][1..=2]", "[2, 3]"),
+        ("[1, 2, 3, 4][2..]", "[3, 4]"),
+        ("[1, 2, 3, 4][..2]", "[1, 2]"),
+        ("[1, 2, 3, 4][..]", "[1, 2, 3, 4]"),
+        ("[1, 2, 3, 4][-2..]", "[3, 4]"),
+        ("[1, 2, 3, 4][..-1]", "[1, 2, 3]"),
+        ("[1, 2, 3, 4][..=-1]", "[1, 2, 3, 4]"),
+        ("[1, 2][2..]", "[]"),
+        ("[1, 2][1..1]", "[]"),
+        ("let r = 1..3\n[1, 2, 3, 4][r]", "[2, 3]"),
+        // Strings count code points.
+        (r#""héllo"[1]"#, r#""é""#),
+        (r#""héllo"[-1]"#, r#""o""#),
+        (r#""héllo"[1..3]"#, r#""él""#),
+        (r#""héllo"[-3..]"#, r#""llo""#),
+        (r#""😀!"[0]"#, r#""😀""#),
+    ]);
+}
+
+#[test]
+fn ranges() {
+    values(&[
+        ("0..10", "0..10"),
+        ("0..=10", "0..=10"),
+        ("let n = 3\n0..n + 1", "0..4"),
+        ("-2..2", "-2..2"),
+    ]);
+}
+
+#[test]
+fn comparing_lists() {
+    values(&[
+        ("[1, 2] == [1, 2]", "true"),
+        ("[1, 2] == [1, 2.0]", "true"),
+        ("[1, 2] != [1, 3]", "true"),
+        ("[1, 2] == [1, 2, 3]", "false"),
+        ("[] == []", "true"),
+        ("[[1], [2]] == [[1], [2]]", "true"),
+        (r#"[1, "a"] == [1, "a"]"#, "true"),
+        // Lists of different element types can both be empty.
+        (r#"[1] == ["a"]"#, "false"),
+        // The first difference decides, so later items are not computed.
+        ("[1, 1 // 0] == [2, 0]", "false"),
+        ("[1, 1 // 0] == [1, 1, 1]", "false"),
+    ]);
+    assert!(failure("[1 // 0] == [1]").starts_with("error: division by zero"));
+}
+
+#[test]
+fn in_and_not_in() {
+    programs(&[
+        ("2 in [1, 2, 3]", "true"),
+        ("5 in [1, 2, 3]", "false"),
+        ("5 not in [1, 2, 3]", "true"),
+        ("2.0 in [1, 2]", "true"),
+        ("1 in []", "false"),
+        ("[1] in [[0], [1]]", "true"),
+        // Items after the one found are not computed.
+        ("1 in [1, 1 // 0]", "true"),
+        (r#""ell" in "hello""#, "true"),
+        (r#""" in "hello""#, "true"),
+        (r#""x" not in "hello""#, "true"),
+        ("let o = { a = 1 }\n\"a\" in o", "true"),
+        ("let o = { a = 1 }\n\"b\" in o", "false"),
+        ("let o = { a = 1 // 0 }\n\"a\" in o", "true"),
+    ]);
+}
+
+#[test]
+fn list_items_are_lazy() {
+    programs(&[
+        ("[1 // 0, 2][1]", "2"),
+        ("let xs = [1 // 0, 2]\nlet ys = xs + [3]\nys[2]", "3"),
+        ("let xs = [1, 1 // 0]\n[0, ...xs][1]", "1"),
+        ("[1, 1 // 0][..1]", "[1]"),
+        ("let _xs = [1 // 0]\n1", "1"),
+    ]);
+    // An item is computed when the list is shown.
+    assert!(failure("[1, 1 // 0]").starts_with("error: division by zero"));
+}
+
+#[test]
 fn values_nobody_needs_are_never_computed() {
     programs(&[
         ("{ a = 1; b = 1 // 0 }.a", "1"),
@@ -545,6 +651,28 @@ failures! {
     unknown_type_in_is: "1 is Integer",
     interpolated_string_as_a_type: "let a = \"x\"\n\"a\" is \"{a}\"",
     is_after_is: "1 is Int is Bool",
+
+    // Lists and ranges.
+    index_out_of_range: "[1, 2][2]",
+    negative_index_out_of_range: "[1, 2][-3]",
+    index_out_of_range_in_a_string: r#""abc"[3]"#,
+    huge_index: "[1][2 ** 100]",
+    slice_out_of_range: "[1, 2][1..3]",
+    slice_ending_before_it_starts: "[1, 2, 3][2..1]",
+    index_that_is_a_float: "[1, 2][0.5]",
+    index_of_a_number: "let n = 1\nn[0]",
+    index_of_an_object: "let o = { a = 1 }\no[\"a\"]",
+    spreading_a_number_into_a_list: "[...1]",
+    adding_a_number_to_a_list: "[1] + 1",
+    joining_a_list_and_a_string: r#"[1] + "a""#,
+    looking_for_a_string_in_a_list_of_numbers: r#""a" in [1, 2]"#,
+    looking_in_a_number: "1 in 2",
+    looking_for_a_number_in_a_string: r#"1 in "1""#,
+    looking_for_a_number_in_an_object: "let o = { a = 1 }\n1 in o",
+    comparing_ranges: "0..2 == 0..2",
+    range_of_floats: "0.5..2",
+    comparing_lists_of_objects: "[{ a = 1 }] == [{ a = 1 }]",
+    range_of_a_range: "1..2..3",
 }
 
 macro_rules! warnings {

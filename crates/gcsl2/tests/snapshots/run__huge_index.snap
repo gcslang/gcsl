@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"[1][2 ** 100]\")"
+---
+error: this index is out of range
+  ╭▸ input:1:5
+  │
+1 │ [1][2 ** 100]
+  │     ━━━━━━━━ this is 1267650600228229401496703205376, but the list has 1 item
+  │
+  ╰ note: a negative index counts from the end, so `-1` is the last
