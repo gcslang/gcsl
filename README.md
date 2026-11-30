@@ -5,12 +5,14 @@ that pekit and Provium are written in. It is developed beside GCSL until it
 can replace it, and is designed in small sessions interspersed with
 implementation. The design is recorded on Acta task PEI-1807.
 
-So far the language is a calculator: integers of any size, floats and
-booleans, with arithmetic and comparisons.
+So far the language has integers of any size, floats and booleans, with
+arithmetic and comparisons; bindings, which can be made changeable; and
+blocks, which give objects. Values are computed only when something needs
+them.
 
 ```console
-$ gcsl2 eval '2 ** 100 / 3'
-4.2255020007607644e29
+$ gcsl2 run -e 'width = 3; height = 4; area = width * height'
+{ width = 3; height = 4; area = 12 }
 ```
 
 ## Layout
@@ -31,7 +33,8 @@ $ gcsl2 eval '2 ** 100 / 3'
 ## Use
 
 ```sh
-cargo run -p gcsl2-cli -- eval '1 + 2 * 3'
+cargo run -p gcsl2-cli -- run program.gcsl
+cargo run -p gcsl2-cli -- run -e '1 + 2 * 3'
 cargo test
 ```
 

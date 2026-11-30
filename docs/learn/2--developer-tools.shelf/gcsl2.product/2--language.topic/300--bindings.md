@@ -1,0 +1,154 @@
+---
+title: Bindings
+type: reference
+description: How GCSL 2 declares fields and locals, makes them changeable
+  with mut, changes them with := and compound assignment, writes types and
+  names, and resolves the names a program uses.
+related:
+  - gcsl2/language/objects
+  - gcsl2/language/statements-and-lines
+  - gcsl2/language/when-values-are-computed
+---
+
+A binding gives a value a name. GCSL 2 has two kinds: a **field**, which
+becomes part of the object its block gives, and a **local**, which only the
+block's own code can use. [Objects](~gcsl2/language/objects) explains how
+fields make up an object.
+
+## Declarations
+
+| Statement | Declares | Can change |
+|---|---|---|
+| `x = 1` | A field | No |
+| `mut x = 1` | A field | Yes |
+| `let x = 1` | A local | No |
+| `let mut x = 1` | A local | Yes |
+
+```gcsl
+let border = 2
+width = 100 + border * 2
+height = 50 + border * 2
+```
+
+This file declares two fields, `width` and `height`, and a local, `border`,
+which its object doesn't include.
+
+`=` needs a space on each side, like every operator. A name can end in `+`
+or `-`, so `x+= 1` would otherwise read as a declaration of `x+`.
+
+### Types
+
+A type can be written after the name. The value must have that type, or be
+an `Int` where a `Float` is written, which is converted:
+
+```gcsl
+let ratio: Float = 1    # 1.0
+```
+
+The types are `Int`, `Float`, and `Bool`. Without a type, a binding has its
+value's type.
+
+## Changing a binding
+
+A binding declared with `mut` can be changed with `:=`, or with a compound
+assignment, which applies an operator to its value:
+
+```gcsl
+let mut total = 10
+total := total * 2
+total += 1          # total := total + 1
+```
+
+The compound assignments are `+=`, `-=`, `*=`, `/=`, `//=`, `%=`, and `**=`.
+A plain `=` never changes a binding: it always declares one.
+
+A binding keeps its type. An `Int` can't become a `Bool`, or a `Float`, as
+in `total += 1.5`. A `Float` given an `Int` converts it.
+
+Changing a binding changes what its name refers to from then on, and
+nothing else. A binding that used the old value keeps it:
+
+```gcsl
+let mut n = 1
+let before = n
+n := 5
+before    # 1
+```
+
+A field declared with `mut` can change while its block runs. The object
+holds its last value, and never changes afterward.
+
+## Shadowing
+
+Declaring a name that already exists makes a new binding, which hides the
+old one from then on, in the same block or an inner one. A binding's value
+is checked before the binding exists, so the old binding is still visible
+in it:
+
+```gcsl
+let data = 2
+let data = data * 10    # 20
+```
+
+A binding can't use itself, and a name can't be used before it is
+declared.
+
+## Scope
+
+A name can be used from its declaration to the end of the block that
+declares it, including in blocks inside that one. A file is a block, too.
+
+A spread adds fields to its block, but never names. See
+[Objects](~gcsl2/language/objects).
+
+## Names
+
+A name starts with a letter or `_`, and continues with letters, digits,
+`_`, `-`, and `+`, so that package names such as `zlib-ng-devel` and
+`build-essentials-c++` need no quoting. That is why operators need spaces:
+`a-b` is a name, and `a - b` a subtraction.
+
+Any other name can be written in backticks, which allow anything except a
+backtick or a line break:
+
+```gcsl
+`rust-1.83` = 1
+`let` = 2
+```
+
+Backticks change only how a name is written: `` `zlib` `` and `zlib` are the
+same name. A name that is also a keyword, such as `let`, needs them.
+
+`$` is reserved for names computed from values.
+
+### Names that are not defined
+
+Using a name that refers to nothing is an error. When the name contains a
+`+` or `-` and reads as names and numbers joined by them, the diagnostic
+offers the spaced form as a fix:
+
+```text
+error: `i+1` is not defined
+  ╭▸ input.gcsl:2:1
+  │
+2 │ i+1
+  │ ━━━
+  │
+  ╰ note: names can contain `-` and `+`, so `i+1` is one name
+help: to use the operators, add spaces around them
+  ╭╴
+2 - i+1
+2 + i + 1
+  ╰╴
+```
+
+Otherwise, a name spelled like one that exists is suggested instead.
+
+## Warnings
+
+- A local that is never used is reported, because it is never computed.
+  Start its name with `_` to show that this is deliberate, as in `_spare`.
+- A binding declared with `mut` that never changes is reported, with a fix
+  that removes `mut`.
+- A value given to a local that is changed again before it is used is
+  reported.

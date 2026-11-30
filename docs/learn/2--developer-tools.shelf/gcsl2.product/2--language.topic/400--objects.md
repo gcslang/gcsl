@@ -1,0 +1,116 @@
+---
+title: Objects
+type: concept
+description: How GCSL 2's blocks and files give objects, how a block's names
+  differ from its fields, how spreads copy and replace fields, and why the
+  empty object stands for no value.
+related:
+  - gcsl2/language/bindings
+  - gcsl2/language/when-values-are-computed
+  - gcsl2/language/statements-and-lines
+---
+
+An object is a set of named fields. In GCSL 2, objects aren't built by a
+special syntax: every block is a way to make one. A file is a block too, so
+a configuration file, a module, an object, and the result of a block are all
+the same thing.
+
+## Blocks give objects
+
+A block is a sequence of statements, in braces or making up a file. If it
+declares any field, its value is an object of its fields:
+
+```gcsl
+window = {
+    width = 1920
+    height = 1080
+    let border = 4
+    inner-width = width - border * 2
+}
+```
+
+`window` is `{ width = 1920; height = 1080; inner-width = 1912 }`. `border`
+is a local, so it isn't part of the object.
+
+A block that declares no fields gives the value of its last expression:
+
+```gcsl
+let area = {
+    let width = 3
+    let height = 4
+    width * height
+}
+```
+
+`area` is `12`.
+
+A block that declares no fields and doesn't end in an expression gives the
+empty object, `{}`. It's what GCSL 2 has where other languages have a value
+meaning "nothing": an object with no fields carries no information. A value
+that might be missing is a different thing, which GCSL 2 doesn't have yet.
+
+A block that declares fields can't end in an expression as well: its value
+is its object, so the expression would never be used, and that is an
+error.
+
+Read a field with `.`: `window.width`.
+
+## Names and fields
+
+Each block keeps two lists: its **names**, which its code can refer to, and
+its **fields**, which its object holds. Each kind of statement adds to one
+or both:
+
+| Statement | Adds a name | Adds a field |
+|---|---|---|
+| `let x = 1` | Yes | No |
+| `x = 1` | Yes | Yes |
+| `...other` | No | Yes, every field of `other` |
+
+So the fields a block declares are also names in it, as `width` is in
+`inner-width = width - border * 2` above.
+
+## Spreads
+
+`...other` copies every field of the object `other` into the block's
+object:
+
+```gcsl
+let base = { width = 100; height = 50 }
+wide = { ...base; width = 300 }
+```
+
+`wide` is `{ width = 300; height = 50 }`. A field declared after a spread
+replaces the spread's field of the same name. A later spread also replaces
+the fields of an earlier one. A field keeps its type: replacing it with a
+value of another type is an error.
+
+A spread never adds names. In the example, the block can't refer to
+`height` by name, because nothing in it declares `height`. Read it from the
+spread object instead: `base.height`. What a name refers to therefore never
+depends on which fields an object happens to have, so adding a field to
+`base` can't change what any name means where it's spread.
+
+A spread does replace the value of a field declared above it, and the name
+follows, so code after the spread sees the new value. This makes a common
+pattern work: defaults, then overrides, then values derived from both.
+
+```gcsl
+let overrides = { version = 2 }
+package = {
+    version = 1
+    ...overrides
+    revision = version * 100    # 200
+}
+```
+
+A spread changes only fields. A local with the same name as one of the
+spread's fields keeps its own value, and the checker warns when a name
+could be mistaken for a spread's field it isn't.
+
+## Objects are values
+
+An object never changes once its block has finished, and it has no
+identity of its own: it is nothing but its fields. A copy made by a spread
+shares the original's fields, so a field computed for one is computed for
+both. Comparing objects isn't supported yet.

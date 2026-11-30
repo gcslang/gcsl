@@ -1,17 +1,19 @@
 ---
 title: Expressions
 type: reference
-description: The literals, comments, operators, precedence, comparison
-  chains, and logical operators of GCSL 2's expressions, and the limit on how
-  deeply they nest.
+description: The literals, names, fields, comments, operators, precedence,
+  comparison chains, and logical operators of GCSL 2's expressions, and the
+  limit on how deeply they nest.
 related:
   - gcsl2/language/numbers
-  - gcsl2/getting-started/evaluating-expressions
+  - gcsl2/language/bindings
+  - gcsl2/language/objects
 ---
 
-An expression combines literals with operators to compute a value. This page
-lists the forms an expression can take. [Numbers](~gcsl2/language/numbers)
-explains how the arithmetic behaves.
+An expression combines literals, names, and blocks with operators to compute
+a value. This page lists the forms an expression can take.
+[Numbers](~gcsl2/language/numbers) explains how the arithmetic behaves, and
+[Objects](~gcsl2/language/objects) explains blocks.
 
 ## Literals
 
@@ -39,6 +41,35 @@ In any number, `_` can separate digits to make the number easier to read:
 after a base prefix, as in `0x_FF`. Hexadecimal digits can be written in
 either case.
 
+## Names and fields
+
+A name refers to a binding, such as `width`. See
+[Bindings](~gcsl2/language/bindings) for how names are written and what
+they refer to.
+
+`.` reads a field of an object: `config.version`. It binds more tightly than
+any operator, so `-size.width` negates the field, and `a.b.c` reads `c` from
+`a.b`. A field can be read on a new line, which suits a long chain:
+
+```gcsl
+config
+    .window
+    .width
+```
+
+## Blocks
+
+Statements in braces form a block, which is an expression. A block that
+declares fields gives an object of them; otherwise it gives the value of its
+last expression:
+
+```gcsl
+{ width = 3; height = 4 }    # an object
+{ let t = 2; t * t }         # 4
+```
+
+[Objects](~gcsl2/language/objects) explains blocks in full.
+
 ## Comments
 
 A `#` starts a comment, which runs to the end of the line:
@@ -64,6 +95,7 @@ From the loosest binding to the tightest:
 | `*` `/` `//` `%` | Multiplication, true division, floor division, remainder | Left to right |
 | `-` before an operand | Negation | |
 | `**` | Power | Right to left |
+| `.` | Field of an object | Left to right |
 
 Every operator between two operands needs a space on each side: write
 `1 + 2`, not `1+2`. A name can contain `-` and `+`, as in `zlib-ng-devel` or
@@ -88,6 +120,8 @@ A comparison gives a `Bool`.
 - Booleans compare with booleans, for equality only: `==` and `!=`.
 - A number never equals a boolean. Comparing one with the other is an
   error, not `false`.
+- Objects can't be compared yet. Comparing objects arrives with the design
+  of object types.
 
 Comparisons that point the same way can be chained, which is the natural
 way to check a range:
@@ -122,7 +156,9 @@ false and 1 // 0 == 0    # false
 
 ## Nesting
 
-An expression can nest at most 512 levels deep. Parentheses, negation, and
-each operator in a run of operators count as a level. An expression nested
+An expression can nest at most 512 levels deep. Blocks, parentheses,
+negation, field reads, and each operator in a run of operators count as a
+level. Statements one after another don't nest, so a file can be as long as
+it needs to be. An expression nested
 more deeply is refused with one diagnostic. The limit keeps any expression
 from exhausting the resources needed to check or run it.

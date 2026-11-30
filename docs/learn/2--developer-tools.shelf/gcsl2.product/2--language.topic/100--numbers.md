@@ -6,7 +6,7 @@ description: How GCSL 2's integers and floats work, how they mix in
   limit.
 related:
   - gcsl2/language/expressions
-  - gcsl2/getting-started/evaluating-expressions
+  - gcsl2/getting-started/running-programs
 ---
 
 GCSL 2 has two kinds of number: `Int`, an exact integer, and `Float`, a
