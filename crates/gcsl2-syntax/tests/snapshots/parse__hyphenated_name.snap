@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"total-count\")"
+---
+Root@0..11
+  Error@0..11
+    Ident@0..11 "total-count"
+
+error: expected an expression, found a name
+  ╭▸ input:1:1
+  │
+1 │ total-count
+  ╰╴━━━━━━━━━━━

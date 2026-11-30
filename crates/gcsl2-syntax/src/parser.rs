@@ -262,6 +262,7 @@ impl Parser<'_> {
             }
 
             let operator = self.current_range();
+            self.check_spacing(operator);
             if is_comparison(kind) {
                 if let Some(first) = previous_comparison {
                     self.report(
@@ -289,6 +290,41 @@ impl Parser<'_> {
             }
         }
         Some(depth)
+    }
+
+    /// Reports the binary operator at `operator` if it lacks a space on
+    /// either side, with a fix that adds them.
+    ///
+    /// Names can contain `-` and `+`, so `a-b` is a name; requiring spaces
+    /// around every binary operator, not only those, means nothing written
+    /// without them ever quietly parses as something else.
+    fn check_spacing(&mut self, operator: TextRange) {
+        let (index, _) = self.next_significant();
+        let spaced = |token: Option<&Token>| token.is_none_or(|token| token.kind.is_trivia());
+        let before = index
+            .checked_sub(1)
+            .and_then(|before| self.tokens.get(before));
+        let after = self.tokens.get(index + 1);
+        let spaced_before = spaced(before);
+        // An operator followed by something that cannot be its operand is
+        // reported as missing one, not as missing a space.
+        let spaced_after =
+            spaced(after) || !after.is_some_and(|token| starts_expression(token.kind));
+        if spaced_before && spaced_after {
+            return;
+        }
+        let symbol = &self.text[operator];
+        let replacement = format!(
+            "{}{symbol}{}",
+            if spaced_before { "" } else { " " },
+            if spaced_after { "" } else { " " },
+        );
+        let span = self.span(operator);
+        self.report(
+            Diagnostic::error(format!("`{symbol}` needs a space on each side"), span)
+                .with_note("names can contain `-` and `+`, so spaces tell an operator apart")
+                .with_suggestion("add the spaces", span, replacement),
+        );
     }
 
     /// Runs `parse` one level deeper, unless that is too deep.

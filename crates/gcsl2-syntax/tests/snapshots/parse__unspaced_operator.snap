@@ -1,0 +1,23 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"1+2\")"
+---
+Root@0..3
+  BinaryExpr@0..3
+    Literal@0..1
+      IntNumber@0..1 "1"
+    Plus@1..2 "+"
+    Literal@2..3
+      IntNumber@2..3 "2"
+
+error: `+` needs a space on each side
+  ╭▸ input:1:2
+  │
+1 │ 1+2
+  │  ━
+  │
+  ╰ note: names can contain `-` and `+`, so spaces tell an operator apart
+help: add the spaces
+  ╭╴
+1 │ 1 + 2
+  ╰╴  ±

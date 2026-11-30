@@ -61,6 +61,13 @@ From the loosest binding to the tightest:
 | `-` before an operand | Negation | |
 | `**` | Power | Right to left |
 
+Every operator between two operands needs a space on each side: write
+`1 + 2`, not `1+2`. A name can contain `-` and `+`, as in `zlib-ng-devel` or
+`build-essentials-c++`, so the spaces are what make `a - b` a subtraction
+and `a-b` a name. An operator without them is an error, whose diagnostic
+offers the spaced form as a fix. A `-` before its operand is negation and
+needs no space: `-x`.
+
 Parentheses override the order: `(1 + 2) * 3` is `9`.
 
 `**` binds more tightly than a `-` written before it, so `-2 ** 2` is `-4`.

@@ -155,9 +155,14 @@ impl Lexer<'_> {
     }
 
     /// A word whose first character has been taken.
+    ///
+    /// After its first character, a word can contain `-` and `+`, so that
+    /// names such as `zlib-ng-devel` and `build-essentials-c++` need no
+    /// quoting. That is why binary operators need spaces around them: `a-b`
+    /// is a name, and `a - b` a subtraction.
     fn word(&mut self) -> SyntaxKind {
         let start = self.pos - 1;
-        self.eat_while(|c| c.is_ascii_alphanumeric() || c == '_');
+        self.eat_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+'));
         match &self.text[start..self.pos] {
             "true" => SyntaxKind::TrueKw,
             "false" => SyntaxKind::FalseKw,
@@ -268,6 +273,30 @@ mod tests {
         assert_eq!(
             kinds("# [not a property]"),
             [(K::Comment, "# [not a property]")]
+        );
+    }
+
+    #[test]
+    fn names_can_contain_hyphens_and_pluses() {
+        use SyntaxKind as K;
+        assert_eq!(
+            kinds("llvm-18 c++ a-b+c -x"),
+            [
+                (K::Ident, "llvm-18"),
+                (K::Whitespace, " "),
+                (K::Ident, "c++"),
+                (K::Whitespace, " "),
+                (K::Ident, "a-b+c"),
+                (K::Whitespace, " "),
+                (K::Minus, "-"),
+                (K::Ident, "x"),
+            ]
+        );
+        // Numbers cannot start names, so these are operators, which the
+        // parser reports for want of spaces.
+        assert_eq!(
+            kinds("1-2"),
+            [(K::IntNumber, "1"), (K::Minus, "-"), (K::IntNumber, "2")]
         );
     }
 
