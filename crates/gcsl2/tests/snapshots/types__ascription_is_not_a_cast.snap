@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"type Version = distinct String\\n(\\\"1\\\": Version)\")"
+---
+error: this is a `String`, which does not fit `Version`
+  ╭▸ input:2:2
+  │
+2 │ ("1": Version)
+  │  ━━━  ─────── the type it is given
+  │
+  ╰ note: a type written for an expression must be one it fits

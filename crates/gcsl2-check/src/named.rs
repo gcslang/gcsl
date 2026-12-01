@@ -516,6 +516,58 @@ impl Checker {
         Typed { node, ty }
     }
 
+    /// `(expression: Type)`: the expression, given a type it fits, as a
+    /// typed binding gives it. It is never an unchecked cast: an
+    /// expression that does not fit is reported.
+    pub(crate) fn ascribe(&mut self, expr: &gcsl2_syntax::ast::AscribeExpr) -> Typed {
+        let span = self.span(expr.syntax());
+        let written = expr.ty();
+        let ty = written.as_ref().and_then(|ty| self.type_expr(ty, true));
+        let Some(value) = expr.expr() else {
+            return Typed::ERROR;
+        };
+        let typed = match &ty {
+            Some(ty) => self.expr_expecting(&value, ty),
+            None => self.expr(&value),
+        };
+        let (Some(ty), Some(written)) = (ty, written) else {
+            return Typed::ERROR;
+        };
+        let value_span = self.span(value.syntax());
+        let written_span = self.span(written.syntax());
+        let shown = self.written_type(&ty, written_span);
+        if let Expr::Block(block) = &value
+            && self.report_typo_in_block(block, &typed.ty, &ty, &shown)
+        {
+            return Typed { node: None, ty };
+        }
+        if typed.ty == Ty::Error {
+            return Typed { node: None, ty };
+        }
+        match self.convert(typed.clone(), &ty, span) {
+            Some(converted) => Typed {
+                node: converted.node,
+                ty,
+            },
+            None => {
+                let mut diagnostic = Diagnostic::error(
+                    format!(
+                        "this is {}, which does not fit `{shown}`",
+                        typed.ty.with_article()
+                    ),
+                    value_span,
+                )
+                .with_label(written_span, "the type it is given")
+                .with_note("a type written for an expression must be one it fits");
+                if let Some(note) = crate::ty::escaping_note(&typed.ty, &ty) {
+                    diagnostic = diagnostic.with_note(note);
+                }
+                self.report(self.blame(diagnostic, &[value_span]));
+                Typed { node: None, ty }
+            }
+        }
+    }
+
     /// Reports a field that `block`, whose value is of type `value`,
     /// declares and `target` lacks, which is most likely a typo: the value
     /// would lose it. `shown` names the type made. Returns whether it did.
@@ -550,9 +602,12 @@ impl Checker {
                     quoted(name)
                 ),
                 field_span,
-            )
-            .with_note(format!("`{shown}` is `{target}`"))
-            .with_note("the value made would lose the field, so it is reported");
+            );
+            if shown != target.to_string() {
+                diagnostic = diagnostic.with_note(format!("`{shown}` is `{target}`"));
+            }
+            let mut diagnostic =
+                diagnostic.with_note("the value made would lose the field, so it is reported");
             let names = expected.fields().iter().map(|(name, _)| &**name);
             if let Some(similar) = similar(name, names) {
                 diagnostic = diagnostic.with_possible_suggestion(

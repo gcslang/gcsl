@@ -1,0 +1,16 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"({ widht = 1 }: { width: Int })\")"
+---
+error: `widht` is not a field of `{ width: Int }`, so it is most likely a typo
+  ╭▸ input:1:4
+  │
+1 │ ({ widht = 1 }: { width: Int })
+  │    ━━━━━
+  │
+  ╰ note: the value made would lose the field, so it is reported
+help: a field with a similar name exists: `width`
+  ╭╴
+1 - ({ widht = 1 }: { width: Int })
+1 + ({ width = 1 }: { width: Int })
+  ╰╴

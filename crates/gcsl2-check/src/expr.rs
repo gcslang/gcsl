@@ -71,7 +71,7 @@ impl Checker {
             Expr::Construct(expr) => self.construct(expr),
             Expr::TypeValue(expr) => self.not_built(expr.syntax(), "types as values"),
             Expr::Typeof(expr) => self.not_built(expr.syntax(), "`typeof` expressions"),
-            Expr::Ascribe(expr) => self.not_built(expr.syntax(), "type ascriptions"),
+            Expr::Ascribe(expr) => self.ascribe(expr),
         }
     }
 

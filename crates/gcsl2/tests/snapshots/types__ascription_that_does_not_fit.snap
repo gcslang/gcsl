@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"(\\\"a\\\": Int)\")"
+---
+error: this is a `String`, which does not fit `Int`
+  ╭▸ input:1:2
+  │
+1 │ ("a": Int)
+  │  ━━━  ─── the type it is given
+  │
+  ╰ note: a type written for an expression must be one it fits

@@ -296,6 +296,27 @@ failures! {
     distinct_type_of_itself: "type D = distinct D\n1",
 }
 
+#[test]
+fn ascriptions_give_types_expressions_fit() {
+    values(&[
+        // The type written is the expression's: a literal's widens.
+        ("let mut x = (1: Int)\nx := x + 1\nx", "2"),
+        ("let o = { a = 1; b = 2 }\n(o: { a: Int })", "{ a = 1 }"),
+        ("(3: Float)", "3.0"),
+        ("(x => x * 2: (Int): Int)(4)", "8"),
+        (
+            "type Mode = \"debug\" | \"release\"\nlet m = (\"debug\": Mode)\nmatch m { \"debug\" => 1; \"release\" => 2 }",
+            "1",
+        ),
+    ]);
+}
+
+failures! {
+    ascription_that_does_not_fit: "(\"a\": Int)",
+    ascription_is_not_a_cast: "type Version = distinct String\n(\"1\": Version)",
+    likely_typo_in_an_ascribed_object: "({ widht = 1 }: { width: Int })",
+}
+
 failures! {
     generic_bound_not_met: "fn ensureJobs<T: { jobs: Int }>(pkg: T): T { pkg }\nensureJobs({ name = \"x\" })",
     generic_definition_as_a_value: "fn id<T>(x: T): T { x }\nlet g = id\ng(1)",
