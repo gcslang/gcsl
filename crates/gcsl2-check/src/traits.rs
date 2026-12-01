@@ -588,7 +588,10 @@ impl Checker {
     /// that conflict, and the members of enums bounded by traits that do
     /// not implement them.
     pub(crate) fn finish_traits(&mut self) {
-        let ids: Vec<usize> = self.traits.keys().copied().collect();
+        // In the order they are declared, so that what is reported does not
+        // depend on a map's order.
+        let mut ids: Vec<usize> = self.traits.keys().copied().collect();
+        ids.sort_unstable();
         for id in &ids {
             let types: Vec<Ty> = self
                 .impls
