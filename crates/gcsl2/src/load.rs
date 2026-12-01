@@ -275,22 +275,22 @@ impl<'a> Loader<'a> {
             .ask(&Declared(files.iter().map(|file| file.file).collect()))
     }
 
-    /// Gives each unit what it shares, once every unit is loaded, so that
-    /// every file has its identifier before a question looks for it: see
-    /// [`Shared`]. A unit that exports nothing shares what it declares.
+    /// Gives each unit with an `export` what it shares, once every unit is
+    /// loaded, so that every file has its identifier before a question
+    /// looks for it: see [`Shared`]. A unit that exports nothing shares
+    /// what it declares, which the checker has already.
     fn share(&mut self) {
         let ids: Vec<UnitId> = self.modules.units().map(|(id, _)| id).collect();
         for (id, info) in ids.into_iter().zip(&self.info) {
             let unit = self.modules.unit_mut(id);
-            let declarations = unit
+            if unit
                 .declarations
                 .as_ref()
-                .expect("the loader gives each unit what it declares");
-            unit.shared = Some(if declarations.exports() {
-                self.front.ask(&Shared(info.key.clone()))
-            } else {
-                Arc::new(gcsl2_check::Shared::own(declarations))
-            });
+                .expect("the loader gives each unit what it declares")
+                .exports()
+            {
+                unit.shared = Some(self.front.ask(&Shared(info.key.clone())));
+            }
         }
     }
 

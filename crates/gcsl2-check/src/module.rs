@@ -163,8 +163,9 @@ pub struct Unit {
     /// otherwise. See [`declarations`].
     pub declarations: Option<Arc<Declarations>>,
     /// What it shares, with what its `export`s add, if it is known
-    /// already: worked out for every unit at once when the program is
-    /// checked otherwise, unless every unit's is known. See
+    /// already. A unit with no `export` shares what it declares, and needs
+    /// none. If a unit with one has none, what every unit shares is worked
+    /// out at once when the program is checked. See
     /// [`shared`](crate::shared).
     pub shared: Option<Arc<Shared>>,
 }
@@ -943,53 +944,58 @@ impl Checker {
     }
 
     /// Adds to each unit's public names those its `export`s share: given
-    /// with every unit, or, if one is not, worked out for every unit at
-    /// once, from `found`, what each declares. See
+    /// with every unit that has an `export`, or, if one is not, worked out
+    /// for every unit at once, from `found`, what each declares. A unit
+    /// with no `export` shares what it declares. See
     /// [`shared`](crate::shared).
     fn add_exported_names(&mut self, found: &[Arc<Declarations>]) {
         let modules = self.modules.clone();
-        let given: Option<Vec<Arc<Shared>>> = modules
+        let given: Option<Vec<Option<Arc<Shared>>>> = modules
             .units()
-            .map(|(_, unit)| unit.shared.clone())
+            .map(|(id, unit)| match &unit.shared {
+                Some(shared) => Some(Some(shared.clone())),
+                None if !found[id.index()].exports => Some(None),
+                None => None,
+            })
             .collect();
-        let shared: Vec<Arc<Shared>> = match given {
-            Some(given) => given,
-            None => {
-                let exports: Vec<Vec<Export<UnitId>>> = self
-                    .units
-                    .iter()
-                    .map(|state| {
-                        state
-                            .statements
-                            .iter()
-                            .filter_map(|(file, statement)| match statement {
-                                Stmt::Import(import) if import.is_export() => {
-                                    let target = import.path().and_then(|path| {
-                                        modules.target(Span::new(*file, path.syntax().text_range()))
-                                    });
-                                    let target = target
-                                        .map(|target| (target, modules.unit(target).directory));
-                                    Some(crate::shared::export_of(*file, import, target))
-                                }
-                                _ => None,
-                            })
-                            .collect()
-                    })
-                    .collect();
-                let members: Vec<Member<'_, UnitId>> = modules
-                    .units()
-                    .map(|(id, _)| Member {
-                        key: id,
-                        declarations: &found[id.index()],
-                        exports: &exports[id.index()],
-                    })
-                    .collect();
-                crate::shared::share(&members, &std::collections::BTreeMap::new())
-                    .into_iter()
-                    .map(Arc::new)
-                    .collect()
+        if let Some(given) = given {
+            for (state, shared) in self.units.iter_mut().zip(given) {
+                if let Some(shared) = shared {
+                    state.public = shared.public.iter().cloned().collect();
+                }
             }
-        };
+            return;
+        }
+        let exports: Vec<Vec<Export<UnitId>>> = self
+            .units
+            .iter()
+            .map(|state| {
+                state
+                    .statements
+                    .iter()
+                    .filter_map(|(file, statement)| match statement {
+                        Stmt::Import(import) if import.is_export() => {
+                            let target = import.path().and_then(|path| {
+                                modules.target(Span::new(*file, path.syntax().text_range()))
+                            });
+                            let target =
+                                target.map(|target| (target, modules.unit(target).directory));
+                            Some(crate::shared::export_of(*file, import, target))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect();
+        let members: Vec<Member<'_, UnitId>> = modules
+            .units()
+            .map(|(id, _)| Member {
+                key: id,
+                declarations: &found[id.index()],
+                exports: &exports[id.index()],
+            })
+            .collect();
+        let shared = crate::shared::share(&members, &std::collections::BTreeMap::new());
         for (state, shared) in self.units.iter_mut().zip(shared) {
             state.public = shared.public.iter().cloned().collect();
         }

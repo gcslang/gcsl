@@ -46,16 +46,6 @@ pub struct Shared {
     pub(crate) public: Vec<(Arc<str>, Span)>,
 }
 
-impl Shared {
-    /// What a unit whose files declare `declarations`, and that exports
-    /// nothing, shares.
-    pub fn own(declarations: &Declarations) -> Self {
-        let mut public = declarations.public.clone();
-        public.sort_by(|(a, _), (b, _)| a.cmp(b));
-        Self { public }
-    }
-}
-
 /// The `export`s of a unit, whose files are `files`, each with its syntax
 /// tree, in the unit's order, and which declare `declarations`: each
 /// with the file it is in, in the order the unit's statements are
