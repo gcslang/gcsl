@@ -1159,6 +1159,16 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::Eval(*first));
             }
             NodeKind::Unreachable => unreachable!("the checker guarantees nothing needs this"),
+            NodeKind::Fail(kind) => self.tasks.push(Task::Fail(EvalError {
+                kind: kind.clone(),
+                span: program.node(id).span,
+            })),
+            // The value is computed in full, then shown.
+            &NodeKind::DebugString(value) => {
+                self.tasks.push(Task::Apply(id));
+                self.tasks.push(Task::Complete);
+                self.tasks.push(Task::Eval(value));
+            }
             NodeKind::Loop(node) => {
                 self.tasks.push(Task::LoopStart(id));
                 self.tasks.extend(node.iterable.map(Task::Eval));
@@ -1328,6 +1338,7 @@ impl<'p> Machine<'p> {
             | NodeKind::Unreachable
             | NodeKind::Chain(..)
             | NodeKind::Load(_)
+            | NodeKind::Fail(_)
             | NodeKind::Field(..)
             | NodeKind::FieldNamed { .. }
             | NodeKind::Call { .. }
@@ -1635,6 +1646,7 @@ impl<'p> Machine<'p> {
                 Ok(Value::Function(function.with_body(*body)))
             }
             NodeKind::Not(_) => Ok(Value::Bool(!boolean(self.pop()))),
+            NodeKind::DebugString(_) => Ok(Value::String(self.pop().to_string().into())),
             NodeKind::Neg(NumKind::Int, _) => Ok(Value::Int(int(self.pop()).neg())),
             NodeKind::Neg(NumKind::Float, _) => Ok(Value::Float(float(self.pop()).neg())),
             NodeKind::IntToFloat(_) => {

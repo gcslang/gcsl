@@ -81,6 +81,16 @@ pub enum ErrorKind {
         /// The key, as it is written.
         key: Arc<str>,
     },
+    /// A method that takes a value of its own type, `This`, was given one
+    /// of another type: a call found the method while the program ran,
+    /// from the type of the value it was called on, and that value's type
+    /// and the argument's differ.
+    WrongThis {
+        /// The method, as in `Ordered.compare`.
+        method: Arc<str>,
+        /// The type the argument had to be of.
+        expected: Arc<str>,
+    },
     /// A slice's range reached past either end of a list or string, or
     /// ended before it started.
     SliceOutOfRange {
@@ -169,6 +179,15 @@ impl EvalError {
                     );
                 }
                 return diagnostic;
+            }
+            ErrorKind::WrongThis { method, expected } => {
+                return error(
+                    &format!("`{method}` was given a value of another type"),
+                    &format!("this call found the method for `{expected}`, which takes another `{expected}`"),
+                )
+                .with_note(
+                    "a method that takes `This` takes a value of the type of the value it is called on",
+                );
             }
             ErrorKind::SliceOutOfRange {
                 range,

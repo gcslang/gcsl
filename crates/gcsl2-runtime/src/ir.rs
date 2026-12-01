@@ -848,6 +848,11 @@ pub enum NodeKind {
     /// always leaves its loop. The checker guarantees that nothing needs
     /// it.
     Unreachable,
+    /// The debug form of a value, as a string: the value is computed in
+    /// full first, and shown as `gcsl2 run` shows it.
+    DebugString(NodeId),
+    /// A failure, raised when the node is evaluated.
+    Fail(crate::error::ErrorKind),
     /// An operation on a value that never comes: the operands are
     /// evaluated in order, and one of them never gives a value, because it
     /// fails or is in code that never runs. So this never gives one
@@ -870,6 +875,7 @@ impl NodeKind {
             NodeKind::Const(_)
             | NodeKind::Load(_)
             | NodeKind::Unreachable
+            | NodeKind::Fail(_)
             | NodeKind::Closure { .. } => (None, None, &[]),
             NodeKind::Call { callee, .. } | NodeKind::CallInPlace { callee, .. } => {
                 (Some(*callee), None, &[])
@@ -883,6 +889,7 @@ impl NodeKind {
             } => (Some(*scrutinee), None, arms),
             NodeKind::Neg(_, operand)
             | NodeKind::IntToFloat(operand)
+            | NodeKind::DebugString(operand)
             | NodeKind::Not(operand)
             | NodeKind::Is(_, operand)
             | NodeKind::CheckLength { list: operand, .. }
