@@ -80,6 +80,14 @@ integer is converted to the nearest float, and the result is a float:
 An integer too large for any float, such as `2 ** 1024`, can't be converted,
 and using it with a float is an error.
 
+A value of type `Int | Float`, which can be either, is converted the same
+way when it's an integer, so arithmetic on it gives a float:
+
+```gcsl
+let size = if true { 2 } else { 2.5 }
+size * 2    # 4.0
+```
+
 `/` is true division. It always gives a float, even for two integers:
 
 ```gcsl

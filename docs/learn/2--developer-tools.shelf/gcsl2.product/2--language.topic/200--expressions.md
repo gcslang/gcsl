@@ -185,16 +185,19 @@ false and 1 // 0 == 0    # false
 ## Nesting
 
 An expression can nest at most 512 levels deep. Blocks, parentheses,
-brackets, interpolations, negation, field reads, indexes, and each operator
-in a run of operators count as a level. Statements one after another don't
+brackets, interpolations, negation, field reads, and indexes count as a
+level. A run of operators that bind equally and group to the left, such as
+`a + b - c` or `x and y and z`, counts as one level however long it is, as
+generated code can make it. Each `**` and `??` in a run of them counts as
+a level, since they group to the right. Statements one after another don't
 nest, so a file can be as long as it needs to be. An expression nested more
 deeply is refused with one diagnostic. The limit keeps any expression from
 exhausting the resources needed to check or run it.
 
 Checking an expression has a limit of its own, which some expressions
 reach before 512 levels, because they take more to check: about 220
-levels of the simplest expressions, such as parentheses, lists, and runs
-of operators, about 90 of calls or `if`, and about 45 of loops. An
+levels of the simplest expressions, such as parentheses and lists, about
+90 of calls or `if`, and about 45 of loops. An
 expression that reaches it is refused with one diagnostic, which points at
 the expression and suggests splitting it into named bindings or
 definitions. The limit is the same on every machine, so a program that

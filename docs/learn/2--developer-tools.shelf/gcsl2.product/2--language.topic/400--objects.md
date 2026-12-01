@@ -143,7 +143,8 @@ areas = [shape.area(), wide.area()]    # [12, 40]
 
 `this` names the object the function was called on: `this.width` is the
 same as `width` there. A lambda inside the function doesn't change what
-`this` is. `this` can only be used in a function in an object.
+`this` is. `this` can only be used in a function in an object, or in a
+method in an [`impl` block](~gcsl2/language/traits-and-methods).
 
 Because a copy can replace a field, a function in an object sees the
 block's fields at their widened types: in `shape`, `width` is an `Int`,
@@ -166,6 +167,38 @@ values there.
 An object given a type with fewer fields keeps the functions the type
 lists, and they still read the fields they need from the object they came
 from.
+
+## Methods and fields
+
+A type can have [methods](~gcsl2/language/traits-and-methods), which an
+`impl` block gives it. After a dot, a method wins over a field of the same
+name, so `object.name` calls the method if the object's type has one, and
+reads the field otherwise. `object["name"]` and `object.$name` always read
+the field:
+
+```gcsl
+impl { [Any]: Any } { fn describe(): String { "an object" } }
+
+let package = { name = "zlib"; release = 3 }
+[package.describe(), package["name"]]    # ["an object", "zlib"]
+```
+
+A field that shares its name with a method is reported where it's
+declared, since `.` can't read it:
+
+```text
+warning: the field `describe` shares its name with a method
+  ╭▸ input.gcsl:3:7
+  │
+3 │ p = { describe = "zlib" }
+  │       ━━━━━━━━
+  │
+  ├ note: after a dot, the method wins: `x.describe` is the method, and `x["describe"]` reads the field
+  ╰ help: give the field another name
+```
+
+A function in an object is a field like any other, so a method of the same
+name wins over it too.
 
 ## Keys
 

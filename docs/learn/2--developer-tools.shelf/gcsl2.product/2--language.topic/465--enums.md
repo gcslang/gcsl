@@ -7,7 +7,7 @@ description: How a GCSL 2 enum makes an open family of distinct types, how
 related:
   - gcsl2/language/declaring-types
   - gcsl2/language/if-and-match
-  - gcsl2/language/types-as-values
+  - gcsl2/language/traits-and-methods
 ---
 
 An enum is a family of [distinct types](~gcsl2/language/declaring-types),
@@ -36,6 +36,10 @@ every member's payload must fit inside it, so code that takes the enum can
 use what the bound allows. In `describe`, every `Toolchain` has a `root`,
 so `toolchain.root` can be read from any of them. An enum without a bound
 takes members of any type.
+
+The bound can be a trait instead, which every member must implement, so
+code that takes the enum can call the trait's methods. See
+[Enums bounded by a trait](~gcsl2/language/traits-and-methods#enums-bounded-by-a-trait).
 
 A member is declared as a type whose name is the enum's, then `::`, then
 the member's own name: `type Toolchain::C = …`. Each member is a distinct

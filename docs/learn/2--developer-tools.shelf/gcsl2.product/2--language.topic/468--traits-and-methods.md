@@ -1,0 +1,311 @@
+---
+title: Traits and Methods
+type: concept
+description: How GCSL 2 gives types methods with impl blocks, how a trait
+  describes behavior with required and default methods, which impl a value
+  takes its methods from, how a trait is used as a type and a bound, and how
+  an enum is bounded by a trait.
+related:
+  - gcsl2/language/declaring-types
+  - gcsl2/language/enums
+  - gcsl2/language/the-prelude
+---
+
+A method is a function called on a value, with a dot: `version.major()`. An
+`impl` block gives a type methods, and a trait describes behavior that many
+types can share, such as being shown as text. If you have used Rust, both
+will be familiar. In GCSL 2, an `impl` can be written for any type,
+including an object type or a union, and applies to every value of it.
+
+```gcsl
+type Version = distinct String
+
+impl Version {
+    fn text(): String { "{this}" }
+    fn isRelease(): Bool { not ("-" in this.text()) }
+}
+
+let version = Version{ "1.3-beta" }
+[version.text(), version.isRelease()]    # ["1.3-beta", false]
+```
+
+## Methods
+
+`impl Type { … }` holds definitions, written as functions are. Each is a
+method of the type: it's called on a value of the type, which its body
+names `this`. A method is checked once, where it's first used, and its
+parameters and result follow the same rules as a function's.
+
+A method read without being called stays bound to its value, so it can be
+stored and called later:
+
+```gcsl
+impl Int { fn twice(): Int { this * 2 } }
+let double = 21.twice
+double()    # 42
+```
+
+### Static functions
+
+A `static fn` in an `impl` block belongs to the type, and isn't called on a
+value. Call it on the type's name. It has no `this`:
+
+```gcsl
+type Version = distinct String
+
+impl Version {
+    static fn parse(text: String): Version { Version{ text } }
+}
+
+Version.parse("1.3")    # Version{ "1.3" }
+```
+
+### Type parameters
+
+Type parameters go after `impl`, and can be used in the type and the
+methods:
+
+```gcsl
+impl<T> List<T> {
+    fn second(): T { this[1] }
+}
+
+["zlib", "curl"].second()    # "curl"
+```
+
+## Traits
+
+A trait is a type whose members are definitions, written with `fn`. A type
+that implements the trait has a method for each member. A member written
+without a body is required: every implementation must give it. A member
+with a body is a default method, which a type gets without writing it:
+
+```gcsl
+type Ordered = trait {
+    fn compare(other: This): Int
+    fn max(other: This): This { if this.compare(other) > 0 { this } else { other } }
+}
+```
+
+A member's parameters and result must have their types written, since a
+trait describes what its implementations accept and give.
+
+`This` is the type of the value a method is called on. In `Ordered`,
+`compare` takes another value of the same type. A default method is
+checked once, for every type that could implement the trait, so it can use
+only what the trait offers: here, `max` calls `compare`.
+
+## Implementing a trait
+
+`impl Trait for Type { … }` implements a trait for a type. It gives each
+member the trait requires, and can give its own version of a default
+method:
+
+```gcsl
+type Ordered = trait {
+    fn compare(other: This): Int
+    fn max(other: This): This { if this.compare(other) > 0 { this } else { other } }
+}
+
+impl Ordered for Int {
+    fn compare(other: This): Int {
+        if this < other { -1 } else if this > other { 1 } else { 0 }
+    }
+}
+
+[3.compare(5), 3.max(5)]    # [-1, 5]
+```
+
+An `impl` of a trait holds only the trait's members. Other methods go in an
+`impl` of their own. An `impl` that lacks a required member is an error,
+with a fix that adds it:
+
+```text
+error: this `impl` of `Ordered` lacks `compare`
+  ╭▸ input.gcsl:5:1
+  │
+5 │ impl Ordered for String { }
+  │ ━━━━━━━━━━━━━━━━━━━━━━━
+  │
+  ╰ note: `Ordered` has no default for it, so every `impl` must give it
+help: add it
+  ╭╴
+5 ± impl Ordered for String {
+6 +     fn compare(other: This): Int {
+7 +     }
+  ╰╴
+```
+
+A method's type must fit the member's: it takes what the member takes, and
+gives what the member gives. Its parameters can be named differently, as
+in `_other` for one it doesn't use.
+
+## What an impl applies to
+
+An `impl` applies to every value whose type fits inside the type it's
+written for. That type can be any type, such as every object, or any object
+with certain fields:
+
+```gcsl
+impl { width: Float; height: Float } {
+    fn area(): Float { this.width * this.height }
+}
+
+{ width = 2.0; height = 3.0; name = "panel" }.area()    # 6.0
+```
+
+How the type is spelled doesn't matter. An alias names the same values as
+its type, so an `impl` for an alias of `String` gives every string its
+methods. To give methods to some strings only, make the type
+[distinct](~gcsl2/language/declaring-types#distinct-types).
+
+When several `impl` blocks give a value a method of one name, the most
+specific wins: the one whose type fits inside the others'. A distinct
+type's own method beats one written for every object with its fields:
+
+```gcsl
+type Rectangle = distinct { width: Float; height: Float }
+
+impl { width: Float; height: Float } { fn area(): Float { this.width * this.height } }
+impl Rectangle { fn area(): Float { 0.0 } }
+
+[{ width = 2.0; height = 3.0 }.area(), Rectangle{ width = 2.0; height = 3.0 }.area()]    # [6.0, 0.0]
+```
+
+Two methods of one name whose types share values, neither inside the
+other, are an error, since neither is more specific. Two `impl` blocks of
+one trait whose types share values are an error too, unless one is for a
+distinct type or an enum's member inside the other's type, which is then
+the more specific.
+
+The type of the value a method is called on decides which methods it has.
+A `Version` given where a `String` is expected is a `String` there, and has
+a string's methods.
+
+### Where an impl is written
+
+An `impl` is written at the top level of a file. Every `impl` is known
+before any code is checked, so a value has the same methods wherever it's
+used.
+
+## A trait as a type
+
+A trait is a type: the set of every value whose type implements it. A
+function that takes a trait takes any such value, and the method a call
+runs is found when the program runs, from the value's own type:
+
+```gcsl
+type Describe = trait { fn describe(): String }
+
+impl Describe for Int { fn describe(): String { "the number {this}" } }
+impl Describe for { name: String } { fn describe(): String { "the package {this.name}" } }
+
+fn show(item: Describe): String { item.describe() }
+
+[show(3), show({ name = "zlib" })]    # ["the number 3", "the package zlib"]
+```
+
+A type parameter can have a trait as its bound. The function then takes
+any value whose type implements the trait, and gives back the caller's
+exact type, with every field it had:
+
+```gcsl
+type Ordered = trait {
+    fn compare(other: This): Int
+    fn max(other: This): This { if this.compare(other) > 0 { this } else { other } }
+}
+
+impl Ordered for { width: Int; height: Int } {
+    fn compare(other: This): Int { this.width * this.height - other.width * other.height }
+}
+
+fn biggest<T: Ordered>(a: T, b: T): T { a.max(b) }
+
+biggest({ width = 2; height = 3; name = "small" }, { width = 3; height = 3; name = "big" })    # { width = 3; height = 3; name = "big" }
+```
+
+`is` tests whether a value's type implements a trait, for a value of any
+type, including `Any`:
+
+```gcsl
+let value: Any = 3
+if value is ToString { "{value}" } else { "something else" }    # "3"
+```
+
+An `impl` can be written for a trait, and then applies to every type that
+implements it:
+
+```gcsl
+type Describe = trait { fn describe(): String }
+
+impl Describe for ToString { fn describe(): String { "the text {this}" } }
+
+[3.describe(), true.describe()]    # ["the text 3", "the text true"]
+```
+
+### Methods that take `This`
+
+When the method a call runs is found while the program runs, a parameter
+of type `This` must be given a value of the type of the method found. A
+type parameter can stand for a union, so `biggest(1, version)` could ask
+`Int`'s `compare` to compare an integer with a `Version`. The call checks
+the argument, and fails if it is of another type:
+
+```text
+error: `Ordered.max` was given a value of another type
+   ╭▸ input.gcsl:12:41
+   │
+12 │ fn biggest<T: Ordered>(a: T, b: T): T { a.max(b) }
+   │                                         ━━━━━━━━ this call found the method for `Int`, which takes another `Int`
+   │
+   ╰ note: a method that takes `This` takes a value of the type of the value it is called on
+```
+
+## Enums bounded by a trait
+
+An [enum](~gcsl2/language/enums)'s bound can be a trait, written after
+`enum`, or named. Every member must implement it, with an `impl` for the
+member, and a value of the enum has the trait's methods:
+
+```gcsl
+type Shape = enum trait {
+    fn area(): Float
+    fn describe(): String { "a shape of area {this.area()}" }
+}
+
+type Shape::Rectangle = { width: Float; height: Float }
+type Shape::Circle = { radius: Float }
+
+impl Shape for Shape::Rectangle { fn area(): Float { this.width * this.height } }
+impl Shape for Shape::Circle { fn area(): Float { 3.14 * this.radius * this.radius } }
+
+let shapes: List<Shape> = [Shape::Rectangle{ width = 2.0; height = 3.0 }, Shape::Circle{ radius = 1.0 }]
+for shape in shapes { shape.describe() }    # ["a shape of area 6.0", "a shape of area 3.14"]
+```
+
+`impl Shape for …` implements the enum's trait. A member's payload doesn't
+need to fit a trait bound, since the bound says what each member can do,
+not what it holds.
+
+A member without an `impl` of its own takes the trait's default methods, so
+a trait whose methods all have defaults needs no `impl` at all. That makes
+it the bound for an [implicit enum](~gcsl2/language/enums#implicit-enums),
+whose members have no declarations to write an `impl` for:
+
+```gcsl
+type Problem = enum implicit trait {
+    fn message(): String { this.debugString() }
+}
+
+Problem::NoPort{ reason = "unset" }.message()    # "Problem::NoPort{{ reason = \"unset\" }}"
+```
+
+A member of an implicit enum whose trait requires a method with no default
+can't be made without a declaration, and is an error.
+
+## Methods after a dot
+
+After a dot, a method wins over a field of the same name. `object["name"]`
+and `object.$name` always read the field. A field whose name is a method's
+is reported where it's declared. See
+[Objects](~gcsl2/language/objects#methods-and-fields).

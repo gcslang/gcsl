@@ -58,9 +58,29 @@ let jobs = 4
 "building {name} with {jobs * 2} jobs"    # "building zlib with 8 jobs"
 ```
 
-Strings, numbers, and booleans can be interpolated. A number's text is the
-same as its debug form: `1.5`, `2.0`, `1e16`. Interpolating any other value,
-such as an object or a list, is an error.
+A value can be interpolated if its type implements
+[`ToString`](~gcsl2/language/the-prelude#tostring), as strings, numbers,
+and booleans do, and as a type of your own does once you write an `impl` of
+`ToString` for it. The value's text is what its `toString()` gives. A
+number's text is the same as its debug form: `1.5`, `2.0`, `1e16`.
+
+Interpolating a value whose type doesn't implement `ToString`, such as an
+object or a list, is an error, with a fix that shows its debug form
+instead:
+
+```text
+error: this value cannot be interpolated into a string
+  ╭▸ input.gcsl:2:11
+  │
+2 │ "config: {config}"
+  │           ━━━━━━ this is an object, `{ jobs: 4 }`
+  │
+  ╰ note: a value can be interpolated if its type implements `ToString`, as strings, numbers and booleans do
+help: to show its debug form, call `debugString()`
+  ╭╴
+2 │ "config: {config.debugString()}"
+  ╰╴                ++++++++++++++
+```
 
 To write a brace, double it: `"{{"` is a string of one `{`, and `"}}"` a
 string of one `}`. A single `}` in a string is an error, with a fix that

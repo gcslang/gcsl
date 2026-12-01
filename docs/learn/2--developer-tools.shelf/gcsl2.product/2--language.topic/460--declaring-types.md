@@ -19,6 +19,10 @@ let size: Size = { width = 3; height = 4; depth = 5 }
 size    # { width = 3; height = 4 }
 ```
 
+A declaration can also make an [enum](~gcsl2/language/enums), a family of
+distinct types, or a [trait](~gcsl2/language/traits-and-methods), which
+describes behavior that types share.
+
 ## Aliases
 
 A declaration such as `type Size = …` makes an alias: `Size` is the type it

@@ -1,0 +1,84 @@
+---
+title: The Prelude
+type: reference
+description: The traits every GCSL 2 file sees without importing them,
+  ToString and Debug, which values implement each, and how a file's own
+  names hide the prelude's.
+related:
+  - gcsl2/language/traits-and-methods
+  - gcsl2/language/strings
+---
+
+The prelude is GCSL 2 code that every file sees, in a scope around the
+file's own. It holds the traits the language uses for its own behavior, so
+that a type you declare can take part in that behavior the way a built-in
+type does. The prelude holds declarations only: nothing in it is checked or
+run unless a program uses it.
+
+## ToString
+
+`ToString` describes a value that can be shown as plain text, with one
+method:
+
+```gcsl
+type ToString = trait {
+    fn toString(): String
+}
+```
+
+Strings, numbers, and booleans implement it. A value can be
+[interpolated](~gcsl2/language/strings#interpolation) into a string if its
+type implements `ToString`, so a type of your own can be interpolated once
+you write an `impl` for it:
+
+```gcsl
+type Point = { x: Int; y: Int }
+
+impl ToString for Point {
+    fn toString(): String { "({this.x}, {this.y})" }
+}
+
+let corner: Point = { x = 3; y = 4 }
+"the corner is at {corner}"    # "the corner is at (3, 4)"
+```
+
+A distinct type of a string, a number, or a boolean implements `ToString`
+through its payload's type, and is shown as its payload. An `impl` for the
+distinct type itself is more specific, and wins.
+
+Objects and lists don't implement `ToString`, since there's no one plain
+form for them. Show one with `debugString()`.
+
+## Debug
+
+`Debug` describes the debug form every value has, which `gcsl2 run` prints:
+
+```gcsl
+type Debug = trait {
+    fn debugString(): String
+}
+```
+
+The language gives every value its debug form, so `Debug` can't be
+implemented. A string's debug form is in quotes, and an object's lists its
+fields:
+
+```gcsl
+[{ name = "zlib"; jobs = 4 }.debugString(), "zlib".debugString()]    # ["{{ name = \"zlib\"; jobs = 4 }}", "\"zlib\""]
+```
+
+The result is a string, which is shown here in its own debug form, so its
+quotes and braces are escaped.
+
+## Hiding a prelude name
+
+A name a file declares hides the prelude's, as a name declared in a block
+hides one from around it. The prelude's own behavior is unaffected:
+interpolation still goes through the prelude's `ToString`, whatever a file
+names `ToString`.
+
+```gcsl
+type ToString = Int
+let count: ToString = 3
+"{count}"    # "3"
+```

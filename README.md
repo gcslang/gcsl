@@ -12,10 +12,10 @@ take values apart; blocks, which give objects; `if`, `match`, `for` and
 objects; written types with unions, literal types, tuples, object types,
 types for other fields, callable types and narrowing; type declarations,
 generic functions, distinct types, ascriptions, enums and implicit enums;
-types as values; and objects whose keys can be any value that can be
-compared, and which can be compared. Values are computed only when
-something needs them, including in branches, loops and calls that change
-bindings.
+types as values; traits, `impl` blocks and methods, with a prelude written
+in GCSL; and objects whose keys can be any value that can be compared, and
+which can be compared. Values are computed only when something needs them,
+including in branches, loops and calls that change bindings.
 
 ```console
 $ gcsl2 run -e 'width = 3; height = 4; area = width * height'
@@ -24,6 +24,8 @@ $ gcsl2 run -e 'for name in ["zlib", "curl"] if name != "curl" { "lib{name}.so" 
 ["libzlib.so"]
 $ gcsl2 run -e 'fn area(width: Int, height = 2) { width * height }; area(3)'
 6
+$ gcsl2 run -e 'impl Int { fn twice(): Int { this * 2 } }; 21.twice()'
+42
 ```
 
 ## Layout
