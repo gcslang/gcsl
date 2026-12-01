@@ -261,6 +261,10 @@ error: `Ordered.max` was given a value of another type
    ╰ note: a method that takes `This` takes a value of the type of the value it is called on
 ```
 
+A parameter whose type holds `This`, such as `This?`, is checked the same
+way. One that no check can tell, such as `List<This>`, whose items would
+all have to be looked at, is an error at a call that needs the check.
+
 ## Enums bounded by a trait
 
 An [enum](~gcsl2/language/enums)'s bound can be a trait, written after
@@ -285,7 +289,8 @@ for shape in shapes { shape.describe() }    # ["a shape of area 6.0", "a shape o
 
 `impl Shape for …` implements the enum's trait. A member's payload doesn't
 need to fit a trait bound, since the bound says what each member can do,
-not what it holds.
+not what it holds. An enum bounded by a trait is declared at the top level
+of a file, as an `impl` is.
 
 A member without an `impl` of its own takes the trait's default methods, so
 a trait whose methods all have defaults needs no `impl` at all. That makes
