@@ -508,8 +508,8 @@ impl Checker {
         let Ty::Lambda(lambda) = &typed.ty else {
             return typed;
         };
-        let targets: Vec<&Arc<FnTy>> = expected
-            .members()
+        let members = expected.members();
+        let targets: Vec<&Arc<FnTy>> = members
             .iter()
             .filter_map(|member| match member {
                 Ty::Function(function) => Some(function),

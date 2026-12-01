@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"type Box<T: Int> = { v: T }\\nlet _b: Box<String> = { v = \\\"a\\\" }\")"
+---
+error: `T` must fit inside `Int`, but this is `String`
+  ╭▸ input:2:13
+  │
+2 │ let _b: Box<String> = { v = "a" }
+  │             ━━━━━━
+  │
+  ╰ note: it is a type parameter of `Box`

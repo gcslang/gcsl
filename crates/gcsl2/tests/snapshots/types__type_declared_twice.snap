@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"type T = Int\\ntype T = String\\n1\")"
+---
+error: the type `T` is declared twice
+  ╭▸ input:2:6
+  │
+1 │ type T = Int
+  │      ─ first declared here
+2 │ type T = String
+  ╰╴     ━

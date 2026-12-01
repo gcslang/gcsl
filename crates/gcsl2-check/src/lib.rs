@@ -30,6 +30,9 @@
 //! One whose type is written keeps it, and every value it is given must
 //! fit it.
 //!
+//! Types and values share one namespace. A type declaration declares a
+//! name, as a definition does, that can be used anywhere in its block.
+//!
 //! [`ir::Program`]: gcsl2_runtime::ir::Program
 
 mod block;
@@ -40,6 +43,7 @@ mod flow;
 mod function;
 mod generic;
 mod list;
+mod named;
 mod string;
 mod suggest;
 mod test;
@@ -49,7 +53,7 @@ use gcsl2_diagnostics::{Diagnostic, FileId, Span};
 use gcsl2_runtime::ir::{NodeId, NodeKind, Program, ProgramBuilder, Slot, SlotRef};
 use gcsl2_syntax::{Parse, SyntaxNode};
 
-pub use ty::{FnTy, Literal, ObjectTy, ParamTy, Ty};
+pub use ty::{DefKind, FnTy, Literal, NamedTy, ObjectTy, ParamTy, Ty, TypeDef, TypeVar};
 
 use crate::block::{BindingId, Scopes, Version};
 use crate::control::LoopContext;
@@ -108,12 +112,22 @@ pub fn check(file: FileId, parse: &Parse) -> Checked {
         call_only_ok: None,
         generics: std::collections::HashMap::new(),
         instances_checking: 0,
+        type_defs: Vec::new(),
+        recursive_coercions: Vec::new(),
     };
     let statements: Vec<_> = root.statements().collect();
     let span = checker.span(root.syntax());
+    // The built-in types are in a scope around the file's.
+    checker.scopes.push();
+    checker.declare_prelude();
     checker.scopes.push();
     let typed = checker.block(&statements, span, false);
     checker.pop_scope();
+    // A type that refers to itself does so through its declaration, which
+    // its meaning holds: forgetting every meaning breaks those cycles.
+    for def in &checker.type_defs {
+        def.clear();
+    }
     let has_errors = checker.diagnostics.iter().any(Diagnostic::is_error);
     let program = match typed.node {
         Some(node) if !has_errors => Some(checker.builder.finish(node)),
@@ -212,6 +226,12 @@ pub(crate) struct Checker {
     /// How many instances of such lambdas are being checked, one inside
     /// another.
     instances_checking: usize,
+    /// Every type declared, whose meanings are forgotten when checking
+    /// ends.
+    type_defs: Vec<std::sync::Arc<ty::TypeDef>>,
+    /// The conversions made for types that refer to themselves, and where
+    /// each is in the program's table.
+    recursive_coercions: Vec<(Ty, u32)>,
 }
 
 impl Checker {
@@ -306,7 +326,7 @@ impl Checker {
         if !typed.ty.fits_converting(expected) {
             return None;
         }
-        let Some(coercion) = convert::coercion(&typed.ty, expected, strip) else {
+        let Some(coercion) = self.coercion(&typed.ty, expected, strip) else {
             return Some(typed);
         };
         let ty = if strip {

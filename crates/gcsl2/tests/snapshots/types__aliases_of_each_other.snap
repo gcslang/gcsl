@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"type A = B\\ntype B = A\\n1\")"
+---
+error: `A` is defined as itself
+  ╭▸ input:1:6
+  │
+1 │ type A = B
+  │      ━
+  │
+  ╰ note: a type can refer to itself only inside a structure, such as a field, a list's items or a callable's parameters

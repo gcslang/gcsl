@@ -17,10 +17,31 @@
 //!
 //! A tuple type, `[Int, String]`, is a list type with a known length. A
 //! list literal has one, and its items keep their literal types.
+//!
+//! # Named types
+//!
+//! A type declaration makes a [`TypeDef`], and each use of its name is a
+//! [`Ty::Named`]: the definition, the types it is given, and its meaning,
+//! worked out the first time it is needed. So a type can refer to itself,
+//! as a tree whose nodes hold a list of nodes does, and is still shown by
+//! its name. An alias is another name for the type it names, and every
+//! question about it is answered by that type. A distinct type, an enum
+//! and an enum's member are types of their own: their values fit their
+//! payload's type, and only theirs fit them.
+//!
+//! A type that refers to itself makes a cycle of references, through its
+//! definition, which the checker breaks when it ends by clearing every
+//! definition's meaning. A type it returns can then be shown, but not
+//! checked further.
+//!
+//! A type parameter is a [`Ty::Var`]. Only its own values fit it, and it
+//! fits wherever its bound does.
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use gcsl2_runtime::ir::{CallShape, NumKind, ParamShape, TypeTest};
 use gcsl2_runtime::{FieldName, Int, Shape, Value};
@@ -62,6 +83,15 @@ pub enum Ty {
     /// Every value. A value of type `Any` can be held and passed on, and
     /// nothing else until its type is checked.
     Any,
+    /// A type declared with a name: an alias, a distinct type, an enum or
+    /// an enum's member, given its type arguments.
+    Named(Arc<NamedTy>),
+    /// A type parameter.
+    Var(Arc<TypeVar>),
+    /// `Type<X>`: every type that fits inside `X`, as values.
+    Type(Arc<Ty>),
+    /// The one type `X`, as a value: the type of the value `X`.
+    Exact(Arc<Ty>),
     /// No values: the type of an expression that never gives one, such as
     /// `break`, and of the elements of an empty list.
     Never,
@@ -97,6 +127,244 @@ impl Literal {
             Literal::String(text) => Value::String(text.clone()),
             Literal::Bool(value) => Value::Bool(*value),
         }
+    }
+}
+
+/// What a type declaration declares.
+#[derive(Clone, Debug)]
+pub enum DefKind {
+    /// Another name for a type.
+    Alias,
+    /// A type of its own, whose values are marked.
+    Distinct,
+    /// An open family of distinct types, whose meaning is its bound.
+    Enum {
+        /// Whether constructing a member creates it.
+        implicit: bool,
+    },
+    /// A member of an enum.
+    Member {
+        /// The enum.
+        family: Arc<TypeDef>,
+    },
+}
+
+/// A type declaration: its name, its type parameters, what kind of type
+/// it is, and its meaning: what an alias names, a distinct type's or a
+/// member's payload, or an enum's bound.
+pub struct TypeDef {
+    id: usize,
+    /// Its name as written, as in `Toolchain::C`.
+    pub name: Arc<str>,
+    /// Its type parameters.
+    pub params: Vec<Arc<TypeVar>>,
+    /// What kind of type it is.
+    pub kind: DefKind,
+    /// Its meaning, once it is known.
+    target: Mutex<Option<Ty>>,
+    /// Whether its meaning refers to itself.
+    recursive: AtomicBool,
+}
+
+static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+
+fn next_id() -> usize {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+impl TypeDef {
+    /// A declaration named `name`, with `params`, of `kind`, whose meaning
+    /// is set later.
+    pub(crate) fn new(name: Arc<str>, params: Vec<Arc<TypeVar>>, kind: DefKind) -> Self {
+        Self {
+            id: next_id(),
+            name,
+            params,
+            kind,
+            target: Mutex::new(None),
+            recursive: AtomicBool::new(false),
+        }
+    }
+
+    /// Which declaration it is.
+    pub fn id(&self) -> usize {
+        self.id
+    }
+
+    /// Its meaning, with its parameters as they are: `Any` if it is not
+    /// known, as once checking has ended.
+    pub fn target(&self) -> Ty {
+        self.target
+            .lock()
+            .expect("a type's meaning is never poisoned")
+            .clone()
+            .unwrap_or(Ty::Any)
+    }
+
+    /// Whether its meaning is known yet.
+    pub(crate) fn is_resolved(&self) -> bool {
+        self.target
+            .lock()
+            .expect("a type's meaning is never poisoned")
+            .is_some()
+    }
+
+    /// Sets its meaning.
+    pub(crate) fn set_target(&self, ty: Ty) {
+        *self
+            .target
+            .lock()
+            .expect("a type's meaning is never poisoned") = Some(ty);
+    }
+
+    /// Forgets its meaning, which breaks the cycle a type that refers to
+    /// itself makes.
+    pub(crate) fn clear(&self) {
+        *self
+            .target
+            .lock()
+            .expect("a type's meaning is never poisoned") = None;
+    }
+
+    /// Whether its meaning refers to itself.
+    pub fn is_recursive(&self) -> bool {
+        self.recursive.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_recursive(&self) {
+        self.recursive.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether it is an alias: another name for a type.
+    pub fn is_alias(&self) -> bool {
+        matches!(self.kind, DefKind::Alias)
+    }
+
+    /// The enum it is a member of, if it is one.
+    pub fn family(&self) -> Option<&Arc<TypeDef>> {
+        match &self.kind {
+            DefKind::Member { family } => Some(family),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Debug for TypeDef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "TypeDef({} #{})", self.name, self.id)
+    }
+}
+
+/// A use of a declared type: the declaration and the types it is given.
+pub struct NamedTy {
+    /// The declaration.
+    pub def: Arc<TypeDef>,
+    /// The types it is given, one for each of its parameters.
+    pub args: Vec<Ty>,
+    /// Its meaning with those types, worked out once.
+    expanded: OnceLock<Ty>,
+}
+
+impl NamedTy {
+    /// `def`, given `args`.
+    pub fn new(def: Arc<TypeDef>, args: Vec<Ty>) -> Self {
+        Self {
+            def,
+            args,
+            expanded: OnceLock::new(),
+        }
+    }
+
+    /// Its meaning: what an alias names, a distinct type's or a member's
+    /// payload, or an enum's bound, with its type arguments in place of its
+    /// parameters.
+    pub fn payload(&self) -> &Ty {
+        // While the declarations of a block are being worked out, one may
+        // be used before its meaning is known: it is an error until then,
+        // which fits anything, and is not remembered.
+        const UNKNOWN: &Ty = &Ty::Error;
+        if self.expanded.get().is_none() && !self.def.is_resolved() {
+            return UNKNOWN;
+        }
+        self.expanded.get_or_init(|| {
+            let target = self.def.target();
+            if self.def.params.is_empty() {
+                return target;
+            }
+            let map: HashMap<usize, Ty> = self
+                .def
+                .params
+                .iter()
+                .zip(&self.args)
+                .map(|(param, arg)| (param.id, arg.clone()))
+                .collect();
+            target.substitute(&map)
+        })
+    }
+}
+
+impl PartialEq for NamedTy {
+    fn eq(&self, other: &Self) -> bool {
+        self.def.id == other.def.id && self.args == other.args
+    }
+}
+
+impl Eq for NamedTy {}
+
+impl fmt::Debug for NamedTy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Named({}", self.def.name)?;
+        for arg in &self.args {
+            write!(f, ", {arg:?}")?;
+        }
+        f.write_str(")")
+    }
+}
+
+/// A type parameter: its name and the type it fits inside.
+pub struct TypeVar {
+    id: usize,
+    /// Its name.
+    pub name: Arc<str>,
+    bound: OnceLock<Ty>,
+}
+
+impl TypeVar {
+    /// A parameter named `name`, whose bound is set later.
+    pub(crate) fn new(name: Arc<str>) -> Self {
+        Self {
+            id: next_id(),
+            name,
+            bound: OnceLock::new(),
+        }
+    }
+
+    /// Which parameter it is.
+    pub fn id(&self) -> usize {
+        self.id
+    }
+
+    /// The type it fits inside: `Any` unless one is written.
+    pub fn bound(&self) -> &Ty {
+        self.bound.get().unwrap_or(&Ty::Any)
+    }
+
+    pub(crate) fn set_bound(&self, bound: Ty) {
+        let _ = self.bound.set(bound);
+    }
+}
+
+impl PartialEq for TypeVar {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for TypeVar {}
+
+impl fmt::Debug for TypeVar {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Var({} #{})", self.name, self.id)
     }
 }
 
@@ -214,33 +482,7 @@ impl FnTy {
     /// argument the other takes must fit this one's parameter. This one
     /// may have more parameters, if they have defaults.
     pub(crate) fn fits(&self, other: &FnTy) -> bool {
-        if !self.pure && other.pure {
-            return false;
-        }
-        if self.params.len() < other.params.len() {
-            return false;
-        }
-        let params_fit =
-            self.params
-                .iter()
-                .enumerate()
-                .all(|(index, mine)| match other.params.get(index) {
-                    Some(theirs) => {
-                        mine.rest == theirs.rest
-                            && mine.escaping == theirs.escaping
-                            && (theirs.name.is_none() || theirs.name == mine.name)
-                            && (!theirs.default || mine.default)
-                            && theirs.ty.fits(&mine.ty)
-                    }
-                    // An extra parameter must have a default, and must not
-                    // take a state that a call through the other type
-                    // would not give.
-                    None => {
-                        mine.default
-                            && !(matches!(mine.ty, Ty::Function(_)) && !mine.escaping && !mine.rest)
-                    }
-                });
-        params_fit && self.result.fits(&other.result)
+        function_fits(self, other, &mut |a, b| a.fits(b))
     }
 
     /// How a callable of this type is called, as a test of its type can
@@ -272,6 +514,40 @@ impl FnTy {
     }
 }
 
+/// Whether a callable of type `mine` can be used where one of type
+/// `theirs` is expected, with `fits` telling whether one type fits
+/// another. Parameters fit the other way round: every argument the other
+/// takes must fit this one's parameter. This one may have more
+/// parameters, if they have defaults.
+fn function_fits(mine: &FnTy, theirs: &FnTy, fits: &mut dyn FnMut(&Ty, &Ty) -> bool) -> bool {
+    if !mine.pure && theirs.pure {
+        return false;
+    }
+    if mine.params.len() < theirs.params.len() {
+        return false;
+    }
+    let params_fit =
+        mine.params
+            .iter()
+            .enumerate()
+            .all(|(index, mine)| match theirs.params.get(index) {
+                Some(theirs) => {
+                    mine.rest == theirs.rest
+                        && mine.escaping == theirs.escaping
+                        && (theirs.name.is_none() || theirs.name == mine.name)
+                        && (!theirs.default || mine.default)
+                        && fits(&theirs.ty, &mine.ty)
+                }
+                // An extra parameter must have a default, and must not take a
+                // state that a call through the other type would not give.
+                None => {
+                    mine.default
+                        && !(matches!(mine.ty, Ty::Function(_)) && !mine.escaping && !mine.rest)
+                }
+            });
+    params_fit && fits(&mine.result, &theirs.result)
+}
+
 /// A note on why a callable of type `value` does not fit `expected`, if
 /// it is because a callable parameter of one is `escaping` and the other's
 /// is call-only, or because it is a lambda checked at each call.
@@ -286,7 +562,7 @@ pub(crate) fn escaping_note(value: &Ty, expected: &Ty) -> Option<&'static str> {
             "it holds a lambda whose body does not decide its parameters' types, which can only be given a callable type by itself, not inside another value",
         );
     }
-    let (Ty::Function(value), Ty::Function(expected)) = (value, expected) else {
+    let (Ty::Function(value), Ty::Function(expected)) = (value.unfold(), expected.unfold()) else {
         return None;
     };
     value
@@ -302,7 +578,7 @@ pub(crate) fn escaping_note(value: &Ty, expected: &Ty) -> Option<&'static str> {
 /// Whether a value of type `ty` can be, or hold, a lambda checked at each
 /// call.
 pub(crate) fn has_lambda(ty: &Ty) -> bool {
-    match ty {
+    match ty.unfold() {
         Ty::Lambda(_) => true,
         Ty::Union(members) | Ty::Tuple(members) => members.iter().any(has_lambda),
         Ty::List(element) => has_lambda(element),
@@ -410,12 +686,90 @@ impl Ty {
     }
 
     /// The type's members: those of a union, or the type itself. `Never`
-    /// has none.
-    pub fn members(&self) -> &[Ty] {
+    /// has none. An alias's are those of the type it names, and a member
+    /// of a union that is an alias is replaced by its own members.
+    pub fn members(&self) -> Cow<'_, [Ty]> {
+        match self.unfold() {
+            Ty::Union(members) => {
+                let aliased = members
+                    .iter()
+                    .any(|member| matches!(member, Ty::Named(named) if named.def.is_alias()));
+                if !aliased {
+                    return Cow::Borrowed(members);
+                }
+                let mut flat = Vec::with_capacity(members.len());
+                for member in members.iter() {
+                    flat.extend(member.members().iter().cloned());
+                }
+                Cow::Owned(flat)
+            }
+            Ty::Never => Cow::Borrowed(&[]),
+            other => Cow::Borrowed(std::slice::from_ref(other)),
+        }
+    }
+
+    /// The type an alias names, however many aliases lead to it; any
+    /// other type, itself.
+    pub fn unfold(&self) -> &Ty {
+        let mut ty = self;
+        // An alias that names itself is reported where it is declared, and
+        // means an error from then on, so this ends.
+        while let Ty::Named(named) = ty
+            && named.def.is_alias()
+        {
+            ty = named.payload();
+        }
+        ty
+    }
+
+    /// The type as operations on its values see it: an alias as the type
+    /// it names, a distinct type or a member as its payload, an enum as
+    /// its bound, and a type parameter as its bound. A `Version` is a
+    /// `String` to `+`.
+    pub fn operational(&self) -> Ty {
+        match self.unfold() {
+            Ty::Named(named) => named.payload().operational(),
+            Ty::Var(var) => var.bound().operational(),
+            Ty::Union(members) => Ty::union(members.iter().map(Ty::operational)),
+            other => other.clone(),
+        }
+    }
+
+    /// The type with each type parameter in `map`, by its identity,
+    /// replaced by the type it maps to.
+    pub fn substitute(&self, map: &HashMap<usize, Ty>) -> Ty {
+        let each = |ty: &Ty| ty.substitute(map);
         match self {
-            Ty::Union(members) => members,
-            Ty::Never => &[],
-            other => std::slice::from_ref(other),
+            Ty::Var(var) => map.get(&var.id).cloned().unwrap_or_else(|| self.clone()),
+            Ty::List(element) => Ty::List(Arc::new(each(element))),
+            Ty::Tuple(items) => Ty::Tuple(items.iter().map(each).collect()),
+            Ty::Object(object) => Ty::Object(Arc::new(ObjectTy::new(
+                object
+                    .fields
+                    .iter()
+                    .map(|(name, ty)| (name.clone(), each(ty)))
+                    .collect(),
+            ))),
+            Ty::Function(function) => Ty::Function(Arc::new(FnTy {
+                params: function
+                    .params
+                    .iter()
+                    .map(|param| ParamTy {
+                        ty: each(&param.ty),
+                        ..param.clone()
+                    })
+                    .collect(),
+                result: each(&function.result),
+                pure: function.pure,
+            })),
+            Ty::Union(members) => Ty::written_union(members.iter().map(each)),
+            Ty::Named(named) if !named.args.is_empty() => Ty::Named(Arc::new(NamedTy::new(
+                named.def.clone(),
+                named.args.iter().map(each).collect(),
+            ))),
+            Ty::Type(inner) => Ty::Type(Arc::new(each(inner))),
+            Ty::Exact(inner) => Ty::Exact(Arc::new(each(inner))),
+            _ => self.clone(),
         }
     }
 
@@ -439,32 +793,18 @@ impl Ty {
         self.fits_in(other, true, false)
     }
 
+    /// Whether this type and `other` have the same values.
+    pub fn same_as(&self, other: &Ty) -> bool {
+        self.fits(other) && other.fits(self)
+    }
+
     fn fits_in(&self, other: &Ty, strict: bool, convert: bool) -> bool {
-        let fits = |a: &Ty, b: &Ty| a.fits_in(b, strict, convert);
-        match (self, other) {
-            (Ty::Error, _) | (_, Ty::Error) | (Ty::Never, _) => true,
-            // Its parameters' types are known only at each call, so it can
-            // be held only as itself: see `Ty::Lambda`.
-            (Ty::Lambda(_), Ty::Any) => false,
-            (_, Ty::Any) => true,
-            (Ty::Union(members), _) => members.iter().all(|member| fits(member, other)),
-            (_, Ty::Union(members)) => members.iter().any(|member| fits(self, member)),
-            (Ty::Literal(literal), _) if literal.base() == *other => true,
-            (Ty::Int | Ty::Literal(Literal::Int(_)), Ty::Float) => convert,
-            (Ty::List(a), Ty::List(b)) => fits(a, b),
-            (Ty::Tuple(a), Ty::Tuple(b)) => {
-                a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| fits(a, b))
-            }
-            (Ty::Tuple(a), Ty::List(b)) => a.iter().all(|item| fits(item, b)),
-            (Ty::Object(a), Ty::Object(b)) => {
-                (!strict || a.fields.len() == b.fields.len())
-                    && b.fields
-                        .iter()
-                        .all(|(name, b_ty)| a.field(name).is_some_and(|(_, a_ty)| fits(a_ty, b_ty)))
-            }
-            (Ty::Function(a), Ty::Function(b)) => a.fits(b),
-            _ => self == other,
+        Fitting {
+            strict,
+            convert,
+            assumed: Vec::new(),
         }
+        .fits(self, other)
     }
 
     /// The type with its literal types widened to their bases, as a value
@@ -472,6 +812,21 @@ impl Ty {
     /// becomes `{ kind: String }`, and a tuple becomes a list.
     pub fn widen(&self) -> Ty {
         match self {
+            // An alias keeps its name unless what it names widens. One that
+            // refers to itself is kept as it is.
+            Ty::Named(named) if named.def.is_alias() => {
+                if named.def.is_recursive() {
+                    return self.clone();
+                }
+                let payload = named.payload();
+                let widened = payload.widen();
+                if widened == *payload {
+                    self.clone()
+                } else {
+                    widened
+                }
+            }
+            Ty::Exact(inner) => Ty::Type(inner.clone()),
             Ty::Literal(literal) => literal.base(),
             Ty::List(element) => Ty::List(Arc::new(element.widen())),
             Ty::Tuple(items) => Ty::List(Arc::new(Ty::union(items.iter().map(Ty::widen)))),
@@ -496,7 +851,8 @@ impl Ty {
     /// The type of every item of a list of this type, if it is a list
     /// type or a tuple type: for a tuple, the union of its items' types.
     pub fn element(&self) -> Option<Ty> {
-        match self {
+        match self.unfold() {
+            Ty::Named(_) | Ty::Var(_) => self.operational().element(),
             Ty::List(element) => Some((**element).clone()),
             Ty::Tuple(items) => Some(Ty::union(items.iter().cloned())),
             _ => None,
@@ -507,7 +863,8 @@ impl Ty {
     /// element type is the union of the members' items. A tuple's literal
     /// types are kept.
     pub fn as_list(&self) -> Option<Ty> {
-        let elements: Option<Vec<Ty>> = self.members().iter().map(Ty::element).collect();
+        let operational = self.operational();
+        let elements: Option<Vec<Ty>> = operational.members().iter().map(Ty::element).collect();
         let elements = elements?;
         (!elements.is_empty()).then(|| Ty::union(elements))
     }
@@ -519,7 +876,8 @@ impl Ty {
     /// has a field `kind` of type `"git" | "tar"`, at the same place in
     /// either object.
     pub fn as_object(&self) -> Option<Arc<ObjectTy>> {
-        match self {
+        match self.unfold() {
+            Ty::Named(_) | Ty::Var(_) => self.operational().as_object(),
             Ty::Object(object) => Some(object.clone()),
             Ty::Union(members) => {
                 let objects: Vec<&ObjectTy> = members
@@ -559,8 +917,9 @@ impl Ty {
 
     /// Whether every value of this type is an object.
     pub fn is_object(&self) -> bool {
-        !self.members().is_empty()
-            && self
+        let operational = self.operational();
+        !operational.members().is_empty()
+            && operational
                 .members()
                 .iter()
                 .all(|member| matches!(member, Ty::Object(_)))
@@ -573,7 +932,8 @@ impl Ty {
         if !self.is_object() {
             return None;
         }
-        let types: Option<Vec<Ty>> = self
+        let operational = self.operational();
+        let types: Option<Vec<Ty>> = operational
             .members()
             .iter()
             .map(|member| match member {
@@ -590,8 +950,8 @@ impl Ty {
             return Ty::Error;
         }
         let mut kept = Vec::new();
-        for member in self.members() {
-            for part in pattern.members() {
+        for member in self.members().iter() {
+            for part in pattern.members().iter() {
                 kept.push(intersect_member(member, part));
             }
         }
@@ -607,7 +967,7 @@ impl Ty {
             return Ty::Error;
         }
         let mut kept = Vec::new();
-        for member in self.members() {
+        for member in self.members().iter() {
             let expanded: Vec<Ty> = match member {
                 Ty::Bool => vec![
                     Ty::Literal(Literal::Bool(true)),
@@ -633,7 +993,8 @@ impl Ty {
     /// `None`: an `Int` that equals `1` is `1`, but a `Float` that equals
     /// `1` is still a `Float`.
     pub fn narrow_equal(&self, literal: &Ty) -> Ty {
-        let kept = self.members().iter().filter_map(|member| {
+        let members = self.members();
+        let kept = members.iter().filter_map(|member| {
             if member.fits(literal) {
                 Some(member.clone())
             } else if literal.fits(member) {
@@ -652,18 +1013,15 @@ impl Ty {
     /// Whether some value is of both types, as far as `==` is concerned:
     /// literal types are widened, and an `Int` can equal a `Float`.
     pub fn may_equal(&self, other: &Ty) -> bool {
-        let numeric = |ty: &Ty| ty.widen().num_kind().is_some();
-        self.widen().members().iter().any(|a| {
-            other.widen().members().iter().any(|b| {
-                (numeric(a) && numeric(b)) || a.fits(b) || b.fits(a) || lists_may_equal(a, b)
-            })
-        })
+        let (mine, theirs) = (self.members(), other.members());
+        mine.iter()
+            .any(|a| theirs.iter().any(|b| members_may_equal(a, b)))
     }
 
     /// The kind of number every value of this type is, if they are all
     /// numbers of one kind.
     pub(crate) fn num_kind(&self) -> Option<NumKind> {
-        match self.widen() {
+        match self.operational().widen() {
             Ty::Int => Some(NumKind::Int),
             Ty::Float => Some(NumKind::Float),
             _ => None,
@@ -672,12 +1030,12 @@ impl Ty {
 
     /// Whether every value of this type is a string.
     pub(crate) fn is_string(&self) -> bool {
-        self.widen() == Ty::String
+        self.operational().widen() == Ty::String
     }
 
     /// Whether every value of this type is a boolean.
     pub(crate) fn is_bool(&self) -> bool {
-        self.widen() == Ty::Bool
+        self.operational().widen() == Ty::Bool
     }
 
     /// The runtime tests that tell whether a value is of this type, by its
@@ -685,7 +1043,7 @@ impl Ty {
     /// value passes.
     pub(crate) fn tests(&self) -> Option<Vec<TypeTest>> {
         let mut tests = Vec::new();
-        for member in self.members() {
+        for member in self.members().iter() {
             tests.push(match member {
                 Ty::Int => TypeTest::Int,
                 Ty::Float => TypeTest::Float,
@@ -698,6 +1056,16 @@ impl Ty {
                 Ty::Object(_) => TypeTest::Object,
                 Ty::Function(function) => TypeTest::Callable(Arc::new(function.shape())),
                 Ty::Lambda(lambda) => TypeTest::Callable(lambda.shape.clone()),
+                Ty::Named(named) => match named.payload().tests() {
+                    Some(payload) => {
+                        tests.extend(payload);
+                        continue;
+                    }
+                    None => return None,
+                },
+                // Reported before a test is made: see
+                // `Checker::report_indistinct`.
+                Ty::Var(_) | Ty::Type(_) | Ty::Exact(_) => return None,
                 Ty::Any => return None,
                 Ty::Union(_) | Ty::Never | Ty::Error => {
                     unreachable!("a union's members are none of these")
@@ -729,6 +1097,155 @@ impl Ty {
             Ty::Any => "`Any`".to_owned(),
             Ty::Never => "`Never`".to_owned(),
             Ty::Error => "an error".to_owned(),
+            Ty::Named(_) | Ty::Var(_) => {
+                let shown = self.to_string();
+                format!("{} `{shown}`", article(&shown))
+            }
+            Ty::Type(_) => format!("a type, `{self}`"),
+            Ty::Exact(inner) => format!("the type `{inner}`"),
+        }
+    }
+}
+
+/// Working out whether one type fits another.
+struct Fitting {
+    /// Whether an object only fits an object type with the same fields.
+    strict: bool,
+    /// Whether an integer fits where a float is expected.
+    convert: bool,
+    /// The pairs of types that refer to themselves being compared, which
+    /// are taken to fit while they are: two such types fit if nothing
+    /// tells them apart.
+    assumed: Vec<(Ty, Ty)>,
+}
+
+impl Fitting {
+    fn fits(&mut self, a: &Ty, b: &Ty) -> bool {
+        match (a, b) {
+            (Ty::Error, _) | (_, Ty::Error) | (Ty::Never, _) => return true,
+            // Its parameters' types are known only at each call, so it can
+            // be held only as itself: see `Ty::Lambda`.
+            (Ty::Lambda(_), Ty::Any) => return false,
+            (_, Ty::Any) => return true,
+            _ => {}
+        }
+        if a == b {
+            return true;
+        }
+        // A type that refers to itself is compared by unfolding it, which
+        // could go on without end: a comparison already under way is taken
+        // to hold.
+        let recursive = |ty: &Ty| matches!(ty, Ty::Named(named) if named.def.is_recursive());
+        if recursive(a) || recursive(b) {
+            let pair = (a.clone(), b.clone());
+            if self.assumed.contains(&pair) {
+                return true;
+            }
+            self.assumed.push(pair);
+        }
+        match (a, b) {
+            (Ty::Named(named), _) if named.def.is_alias() => {
+                let payload = named.payload().clone();
+                self.fits(&payload, b)
+            }
+            (_, Ty::Named(named)) if named.def.is_alias() => {
+                let payload = named.payload().clone();
+                self.fits(a, &payload)
+            }
+            (Ty::Union(members), _) => members.iter().all(|member| self.fits(member, b)),
+            (_, Ty::Union(members)) => members.iter().any(|member| self.fits(a, member)),
+            // A named type fits itself, given types that fit, since values
+            // never change. A member fits its enum.
+            (Ty::Named(mine), Ty::Named(theirs))
+                if mine.def.id == theirs.def.id
+                    || mine
+                        .def
+                        .family()
+                        .is_some_and(|family| family.id == theirs.def.id) =>
+            {
+                mine.def.id != theirs.def.id
+                    || mine
+                        .args
+                        .iter()
+                        .zip(&theirs.args)
+                        .all(|(mine, theirs)| self.fits(mine, theirs))
+            }
+            // Its values are values of its payload, or of its bound.
+            (Ty::Named(named), _) => {
+                let payload = named.payload().clone();
+                self.fits(&payload, b)
+            }
+            // Only its own values fit a distinct type, an enum or a member.
+            (_, Ty::Named(_)) => false,
+            (Ty::Var(mine), Ty::Var(theirs)) if mine.id == theirs.id => true,
+            (Ty::Var(var), _) => {
+                let bound = var.bound().clone();
+                self.fits(&bound, b)
+            }
+            (_, Ty::Var(_)) => false,
+            (Ty::Exact(mine), Ty::Exact(theirs)) => {
+                let (mine, theirs) = ((**mine).clone(), (**theirs).clone());
+                self.fits(&mine, &theirs) && self.fits(&theirs, &mine)
+            }
+            (Ty::Exact(mine) | Ty::Type(mine), Ty::Type(theirs)) => {
+                let (mine, theirs) = ((**mine).clone(), (**theirs).clone());
+                self.fits(&mine, &theirs)
+            }
+            (Ty::Literal(literal), _) if literal.base() == *b => true,
+            (Ty::Int | Ty::Literal(Literal::Int(_)), Ty::Float) => self.convert,
+            (Ty::List(mine), Ty::List(theirs)) => {
+                let (mine, theirs) = ((**mine).clone(), (**theirs).clone());
+                self.fits(&mine, &theirs)
+            }
+            (Ty::Tuple(mine), Ty::Tuple(theirs)) => {
+                mine.len() == theirs.len()
+                    && mine
+                        .iter()
+                        .zip(theirs.iter())
+                        .all(|(mine, theirs)| self.fits(mine, theirs))
+            }
+            (Ty::Tuple(items), Ty::List(element)) => {
+                items.iter().all(|item| self.fits(item, element))
+            }
+            (Ty::Object(mine), Ty::Object(theirs)) => {
+                (!self.strict || mine.fields.len() == theirs.fields.len())
+                    && theirs.fields.iter().all(|(name, theirs)| {
+                        mine.field(name)
+                            .is_some_and(|(_, mine)| self.fits(&mine.clone(), theirs))
+                    })
+            }
+            (Ty::Function(mine), Ty::Function(theirs)) => {
+                function_fits(mine, theirs, &mut |a, b| self.fits(a, b))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The article for `word`: "an" before a vowel, otherwise "a".
+fn article(word: &str) -> &'static str {
+    match word.chars().next() {
+        Some('A' | 'E' | 'I' | 'O' | 'U' | 'a' | 'e' | 'i' | 'o' | 'u') => "an",
+        _ => "a",
+    }
+}
+
+/// Whether some value is of both `a` and `b`, neither of which is a union,
+/// as far as `==` is concerned: literal types are widened, and an `Int`
+/// can equal a `Float`. A distinct type's values are marked, so they are
+/// never equal to a plain literal: `Version{ "1" } == "1"` cannot hold.
+fn members_may_equal(a: &Ty, b: &Ty) -> bool {
+    let nominal = |ty: &Ty| matches!(ty, Ty::Named(named) if !named.def.is_alias());
+    match (a, b) {
+        (Ty::Var(var), _) => var.bound().may_equal(b),
+        (_, Ty::Var(var)) => a.may_equal(var.bound()),
+        // Any two types can be equal.
+        (Ty::Type(_) | Ty::Exact(_), Ty::Type(_) | Ty::Exact(_)) => true,
+        _ if nominal(a) || nominal(b) => a.fits(b) || b.fits(a) || a.intersect(b) != Ty::Never,
+        _ => {
+            let (a, b) = (a.widen(), b.widen());
+            let numeric = |ty: &Ty| ty.num_kind().is_some();
+            (numeric(&a) && numeric(&b)) || a.fits(&b) || b.fits(&a) || lists_may_equal(&a, &b)
         }
     }
 }
@@ -741,6 +1258,31 @@ fn intersect_member(member: &Ty, part: &Ty) -> Ty {
     }
     if part.fits(member) {
         return part.clone();
+    }
+    let nominal = |ty: &Ty| matches!(ty, Ty::Named(named) if !named.def.is_alias());
+    match (member, part) {
+        // A type parameter's values that are also `part`'s are among its
+        // bound's.
+        (Ty::Var(var), _) => return var.bound().intersect(part),
+        (_, Ty::Var(var)) => return member.intersect(var.bound()),
+        // A named type's values are told apart by their mark, so the
+        // values of one that are also `part`'s are taken to be all of it,
+        // if its payload has any in common.
+        (Ty::Named(named), _) if nominal(member) => {
+            return if named.payload().intersect(part) == Ty::Never {
+                Ty::Never
+            } else {
+                member.clone()
+            };
+        }
+        (_, Ty::Named(named)) if nominal(part) => {
+            return if member.intersect(named.payload()) == Ty::Never {
+                Ty::Never
+            } else {
+                part.clone()
+            };
+        }
+        _ => {}
     }
     match (member, part) {
         (Ty::Bool, Ty::Bool) => Ty::Bool,
@@ -856,6 +1398,14 @@ impl fmt::Display for Ty {
             Ty::Function(function) => write!(f, "{function}"),
             Ty::Lambda(lambda) => f.write_str(&lambda.shown),
             Ty::Any => f.write_str("Any"),
+            Ty::Named(named) => {
+                f.write_str(&name::display(&named.def.name))?;
+                write_args(f, &named.args)
+            }
+            Ty::Var(var) => f.write_str(&name::display(&var.name)),
+            Ty::Type(inner) if **inner == Ty::Any => f.write_str("Type"),
+            Ty::Type(inner) => write!(f, "Type<{inner}>"),
+            Ty::Exact(inner) => write!(f, "typeof {inner}"),
             Ty::Range => f.write_str("Range"),
             Ty::Never => f.write_str("Never"),
             Ty::Error => f.write_str("{error}"),
@@ -886,6 +1436,22 @@ impl fmt::Display for Ty {
             }
         }
     }
+}
+
+/// Writes `args`, the types a named type is given, in angle brackets, if
+/// there are any.
+fn write_args(f: &mut fmt::Formatter<'_>, args: &[Ty]) -> fmt::Result {
+    if args.is_empty() {
+        return Ok(());
+    }
+    f.write_str("<")?;
+    for (index, arg) in args.iter().enumerate() {
+        if index > 0 {
+            f.write_str(", ")?;
+        }
+        write!(f, "{arg}")?;
+    }
+    f.write_str(">")
 }
 
 impl fmt::Display for FnTy {

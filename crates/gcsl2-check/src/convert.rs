@@ -14,119 +14,214 @@ use std::sync::Arc;
 
 use gcsl2_runtime::ir::Coercion;
 
-use crate::Ty;
+use crate::{Checker, Ty};
 
-/// How to convert a value of type `source`, which fits `target` once
-/// integers are converted to floats, to exactly `target`; `None` if it
-/// needs no converting. If `strip` is not set, objects keep their fields,
-/// and only integers are converted.
-pub(crate) fn coercion(source: &Ty, target: &Ty, strip: bool) -> Option<Coercion> {
-    match target {
-        Ty::Float => source
-            .members()
-            .iter()
-            .any(|member| matches!(member, Ty::Int | Ty::Literal(crate::Literal::Int(_))))
-            .then_some(Coercion::Float),
-        Ty::Object(target_object) => {
-            let objects: Vec<&crate::ObjectTy> = source
+impl Checker {
+    /// How to convert a value of type `source`, which fits `target` once
+    /// integers are converted to floats, to exactly `target`; `None` if it
+    /// needs no converting. If `strip` is not set, objects keep their
+    /// fields, and only integers are converted.
+    pub(crate) fn coercion(&mut self, source: &Ty, target: &Ty, strip: bool) -> Option<Coercion> {
+        // A type that refers to itself is converted by a conversion that
+        // refers to itself, whatever the value's own type, unless it is
+        // that type already.
+        let recursive = |ty: &Ty| {
+            ty.members()
+                .iter()
+                .any(|member| matches!(member, Ty::Named(named) if named.def.is_recursive()))
+        };
+        if recursive(source) || recursive(target) {
+            return if strip && source != target {
+                self.full_coercion(target)
+            } else {
+                None
+            };
+        }
+        // A distinct type's value, or a type parameter's, converts as its
+        // payload or its bound does, and a value given another type loses
+        // its mark with the fields it loses.
+        let source = &source.operational();
+        match target.unfold() {
+            Ty::Float => source
                 .members()
                 .iter()
-                .filter_map(|member| match member {
-                    Ty::Object(object) => Some(&**object),
-                    _ => None,
-                })
-                .collect();
-            let fields: Vec<Option<Arc<Coercion>>> = target_object
-                .fields()
-                .iter()
-                .map(|(name, field_target)| {
+                .any(|member| matches!(member, Ty::Int | Ty::Literal(crate::Literal::Int(_))))
+                .then_some(Coercion::Float),
+            Ty::Object(target_object) => {
+                let members = source.members();
+                let objects: Vec<&crate::ObjectTy> = members
+                    .iter()
+                    .filter_map(|member| match member {
+                        Ty::Object(object) => Some(&**object),
+                        _ => None,
+                    })
+                    .collect();
+                let mut fields: Vec<Option<Arc<Coercion>>> = Vec::new();
+                for (name, field_target) in target_object.fields() {
                     let field_source = Ty::union(
                         objects
                             .iter()
                             .filter_map(|object| object.field(name).map(|(_, ty)| ty.clone())),
                     );
-                    coercion(&field_source, field_target, strip).map(Arc::new)
-                })
-                .collect();
-            // Every object it can be already has exactly these fields.
-            let exact = objects.iter().all(|object| {
-                object.fields().len() == target_object.fields().len()
-                    && target_object
-                        .fields()
-                        .iter()
-                        .all(|(name, _)| object.field(name).is_some())
-            });
-            if strip {
-                if exact && fields.iter().all(Option::is_none) {
-                    return None;
+                    fields.push(
+                        self.coercion(&field_source, field_target, strip)
+                            .map(Arc::new),
+                    );
                 }
-                return Some(Coercion::Object {
-                    shape: Arc::new(target_object.shape()),
-                    fields,
+                // Every object it can be already has exactly these fields.
+                let exact = objects.iter().all(|object| {
+                    object.fields().len() == target_object.fields().len()
+                        && target_object
+                            .fields()
+                            .iter()
+                            .all(|(name, _)| object.field(name).is_some())
                 });
+                if strip {
+                    if exact && fields.iter().all(Option::is_none) {
+                        return None;
+                    }
+                    return Some(Coercion::Object {
+                        shape: Arc::new(target_object.shape()),
+                        fields,
+                    });
+                }
+                // Without stripping, the object keeps its fields, and those
+                // that need it are converted. That needs one shape to keep.
+                let [object] = objects[..] else {
+                    return None;
+                };
+                let mut fields: Vec<Option<Arc<Coercion>>> = Vec::new();
+                for (name, ty) in object.fields() {
+                    fields.push(match target_object.field(name) {
+                        Some((_, target)) => self.coercion(ty, target, strip).map(Arc::new),
+                        None => None,
+                    });
+                }
+                fields
+                    .iter()
+                    .any(Option::is_some)
+                    .then(|| Coercion::Object {
+                        shape: Arc::new(object.shape()),
+                        fields,
+                    })
             }
-            // Without stripping, the object keeps its fields, and those that
-            // need it are converted. That needs one shape to keep.
-            let [object] = objects[..] else {
-                return None;
-            };
-            let fields: Vec<Option<Arc<Coercion>>> = object
-                .fields()
-                .iter()
-                .map(|(name, ty)| {
-                    let (_, target) = target_object.field(name)?;
-                    coercion(ty, target, strip).map(Arc::new)
-                })
-                .collect();
-            fields
-                .iter()
-                .any(Option::is_some)
-                .then(|| Coercion::Object {
+            // A function in an object that loses fields keeps reading the
+            // object it is taken from.
+            Ty::Function(_) if strip => Some(Coercion::Method),
+            Ty::List(target_element) => {
+                let element = source.as_list()?;
+                self.coercion(&element, target_element, strip)
+                    .map(|item| Coercion::List(Arc::new(item)))
+            }
+            Ty::Tuple(target_items) => {
+                let mut items: Vec<Option<Arc<Coercion>>> = Vec::new();
+                match source {
+                    Ty::Tuple(source_items) if source_items.len() == target_items.len() => {
+                        for (item, target) in source_items.iter().zip(target_items.iter()) {
+                            items.push(self.coercion(item, target, strip).map(Arc::new));
+                        }
+                    }
+                    _ => {
+                        let element = source.as_list()?;
+                        for target in target_items.iter() {
+                            items.push(self.coercion(&element, target, strip).map(Arc::new));
+                        }
+                    }
+                }
+                items
+                    .iter()
+                    .any(Option::is_some)
+                    .then_some(Coercion::Tuple(items))
+            }
+            Ty::Union(members) => {
+                // An integer stays one where the union takes integers.
+                let takes_ints = Ty::Int.fits(target);
+                let mut coercions: Vec<Coercion> = Vec::new();
+                for member in members.iter() {
+                    if takes_ints && member.unfold() == &Ty::Float {
+                        continue;
+                    }
+                    coercions.extend(self.coercion(source, member, strip));
+                }
+                match coercions.len() {
+                    0 => None,
+                    1 => coercions.pop(),
+                    _ => Some(Coercion::Union(coercions)),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// How to convert any value that fits `ty` to exactly `ty`, whatever
+    /// its own type: `None` if no value ever needs converting, because `ty`
+    /// holds no floats and no objects.
+    pub(crate) fn full_coercion(&mut self, ty: &Ty) -> Option<Coercion> {
+        match ty {
+            // A type that refers to itself has a conversion that refers to
+            // itself, through the program's table.
+            Ty::Named(named) if named.def.is_alias() && named.def.is_recursive() => {
+                if let Some((_, index)) =
+                    self.recursive_coercions.iter().find(|(made, _)| made == ty)
+                {
+                    return Some(Coercion::Recursive(*index));
+                }
+                let index = self.builder.reserve_coercion();
+                self.recursive_coercions.push((ty.clone(), index));
+                let payload = named.payload().clone();
+                if let Some(coercion) = self.full_coercion(&payload) {
+                    self.builder.set_coercion(index, coercion);
+                }
+                Some(Coercion::Recursive(index))
+            }
+            Ty::Named(named) if named.def.is_alias() => {
+                let payload = named.payload().clone();
+                self.full_coercion(&payload)
+            }
+            Ty::Float => Some(Coercion::Float),
+            Ty::Function(_) => Some(Coercion::Method),
+            Ty::Object(object) => {
+                let mut fields = Vec::new();
+                for (_, field) in object.fields() {
+                    fields.push(self.full_coercion(field).map(Arc::new));
+                }
+                Some(Coercion::Object {
                     shape: Arc::new(object.shape()),
                     fields,
                 })
-        }
-        // A function in an object that loses fields keeps reading the
-        // object it is taken from.
-        Ty::Function(_) if strip => Some(Coercion::Method),
-        Ty::List(target_element) => {
-            let element = source.as_list()?;
-            coercion(&element, target_element, strip).map(|item| Coercion::List(Arc::new(item)))
-        }
-        Ty::Tuple(target_items) => {
-            let items: Vec<Option<Arc<Coercion>>> = match source {
-                Ty::Tuple(items) if items.len() == target_items.len() => items
-                    .iter()
-                    .zip(target_items.iter())
-                    .map(|(item, target)| coercion(item, target, strip).map(Arc::new))
-                    .collect(),
-                _ => {
-                    let element = source.as_list()?;
-                    target_items
-                        .iter()
-                        .map(|target| coercion(&element, target, strip).map(Arc::new))
-                        .collect()
-                }
-            };
-            items
-                .iter()
-                .any(Option::is_some)
-                .then_some(Coercion::Tuple(items))
-        }
-        Ty::Union(members) => {
-            // An integer stays one where the union takes integers.
-            let takes_ints = Ty::Int.fits(target);
-            let mut coercions: Vec<Coercion> = members
-                .iter()
-                .filter(|member| !(takes_ints && **member == Ty::Float))
-                .filter_map(|member| coercion(source, member, strip))
-                .collect();
-            match coercions.len() {
-                0 => None,
-                1 => coercions.pop(),
-                _ => Some(Coercion::Union(coercions)),
             }
+            Ty::List(element) => self
+                .full_coercion(element)
+                .map(|item| Coercion::List(Arc::new(item))),
+            Ty::Tuple(items) => {
+                let mut converted: Vec<Option<Arc<Coercion>>> = Vec::new();
+                for item in items.iter() {
+                    converted.push(self.full_coercion(item).map(Arc::new));
+                }
+                converted
+                    .iter()
+                    .any(Option::is_some)
+                    .then_some(Coercion::Tuple(converted))
+            }
+            Ty::Union(members) => {
+                let takes_ints = Ty::Int.fits(ty);
+                let mut coercions: Vec<Coercion> = Vec::new();
+                for member in members.iter() {
+                    if takes_ints && member.unfold() == &Ty::Float {
+                        continue;
+                    }
+                    coercions.extend(self.full_coercion(member));
+                }
+                match coercions.len() {
+                    0 => None,
+                    1 => coercions.pop(),
+                    _ => Some(Coercion::Union(coercions)),
+                }
+            }
+            // A distinct type's values, a member's and a type parameter's
+            // stay as they are: only values of the type itself are given
+            // it.
+            _ => None,
         }
-        _ => None,
     }
 }

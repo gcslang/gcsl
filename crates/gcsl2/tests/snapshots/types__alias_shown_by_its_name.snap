@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"type Size = { width: Int }\\nfn f(s: Size) { s }\\nf(1)\")"
+---
+error: this is an `Int`, but the parameter `s` is `Size`
+  ╭▸ input:3:3
+  │
+3 │ f(1)
+  ╰╴  ━ this is an `Int`

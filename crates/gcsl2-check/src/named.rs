@@ -1,0 +1,514 @@
+//! Type declarations, and the names of types.
+//!
+//! Types and values share one namespace: a type's name is a binding like
+//! any other, found by the same rules. The built-in types, such as `Int`
+//! and `List`, are bindings of a scope around the file's.
+//!
+//! A block's type declarations, like its definitions, can be used anywhere
+//! in it, before or after they are declared. When a block begins, each is
+//! declared, and then what each means is worked out, in the block's scope,
+//! so that they can refer to each other and to themselves. A type can
+//! refer to itself only through a structure, such as a field or a list's
+//! items: `type Tree = { children: List<Tree> }` holds trees, but `type A
+//! = A | Int` names nothing, and is reported.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use gcsl2_diagnostics::{Diagnostic, Span};
+use gcsl2_syntax::ast::{NameRef, Stmt, TypeDecl, TypeExpr, TypeParamList};
+use gcsl2_syntax::name;
+
+use crate::block::{BindingId, BindingInfo};
+use crate::expr::quoted;
+use crate::suggest::similar;
+use crate::ty::{DefKind, NamedTy, TypeDef, TypeVar};
+use crate::{Checker, Ty};
+
+/// What a binding that names a type names.
+#[derive(Clone, Debug)]
+pub(crate) enum TypeBinding {
+    /// A type that takes no types, such as `Int`, or a type parameter.
+    Plain(Ty),
+    /// `List`, which takes the type of its items.
+    List,
+    /// `Type`, which can take the type its values fit inside.
+    Type,
+    /// A declared type.
+    Decl(Arc<TypeDef>),
+}
+
+/// The built-in types, by name.
+const BUILTINS: [&str; 10] = [
+    "Int", "Float", "Bool", "String", "None", "Any", "Never", "List", "Type", "Range",
+];
+
+impl Checker {
+    /// Declares the built-in types, in the scope that is open, which is the
+    /// one around the file's.
+    pub(crate) fn declare_prelude(&mut self) {
+        for name in BUILTINS {
+            let binding = match name {
+                "Int" => TypeBinding::Plain(Ty::Int),
+                "Float" => TypeBinding::Plain(Ty::Float),
+                "Bool" => TypeBinding::Plain(Ty::Bool),
+                "String" => TypeBinding::Plain(Ty::String),
+                "None" => TypeBinding::Plain(Ty::None),
+                "Any" => TypeBinding::Plain(Ty::Any),
+                "Never" => TypeBinding::Plain(Ty::Never),
+                "Range" => TypeBinding::Plain(Ty::Range),
+                "List" => TypeBinding::List,
+                _ => TypeBinding::Type,
+            };
+            let span = Span::new(self.file, gcsl2_diagnostics::TextRange::default());
+            self.declare_type_binding(name.into(), span, binding);
+        }
+    }
+
+    /// Declares `name`, at `span`, as naming a type, in the current scope,
+    /// without its being reported if it is never used.
+    fn declare_type_binding(
+        &mut self,
+        name: Arc<str>,
+        span: Span,
+        binding: TypeBinding,
+    ) -> BindingId {
+        let id = BindingId(self.scopes.bindings.len());
+        let ty = match &binding {
+            TypeBinding::Plain(ty) => Ty::Exact(Arc::new(ty.clone())),
+            TypeBinding::Decl(def) if def.params.is_empty() => Ty::Exact(Arc::new(Ty::Named(
+                Arc::new(NamedTy::new(def.clone(), Vec::new())),
+            ))),
+            TypeBinding::List | TypeBinding::Type | TypeBinding::Decl(_) => Ty::Error,
+        };
+        let current = self.version(None, ty.clone(), span);
+        self.scopes.bindings.push(BindingInfo {
+            name: name.clone(),
+            name_span: span,
+            local: true,
+            mut_range: None,
+            written: None,
+            declared: ty,
+            current,
+            read: false,
+            assigned: false,
+            def: None,
+            call_only: None,
+            ty_binding: Some(binding),
+        });
+        self.scopes.current().names.insert(name, id);
+        id
+    }
+
+    /// Declares the type declarations among a block's `statements`, so that
+    /// they can be used anywhere in it, then works out what each means.
+    pub(crate) fn declare_types(&mut self, statements: &[Stmt]) {
+        let mut declared: Vec<(Arc<TypeDef>, TypeDecl)> = Vec::new();
+        let mut seen: HashMap<Arc<str>, Span> = HashMap::new();
+        for statement in statements {
+            let Stmt::TypeDecl(decl) = statement else {
+                continue;
+            };
+            let names = decl.names();
+            let [name_node] = &names[..] else {
+                if let Some(first) = names.first() {
+                    self.not_built(first.syntax(), "enum members");
+                }
+                continue;
+            };
+            let Some(name) = name_node.text() else {
+                continue;
+            };
+            let name: Arc<str> = name.into();
+            let span = self.span(name_node.syntax());
+            for word in ["distinct", "enum"] {
+                if let Some(token) = decl.word(word) {
+                    let what = if word == "enum" {
+                        "enums"
+                    } else {
+                        "distinct types"
+                    };
+                    self.report(Diagnostic::error(
+                        format!("{what} are not available yet"),
+                        Span::new(self.file, token.text_range()),
+                    ));
+                }
+            }
+            if let Some(first) = seen.get(&name) {
+                self.report(
+                    Diagnostic::error(
+                        format!("the type {} is declared twice", quoted(&name)),
+                        span,
+                    )
+                    .with_label(*first, "first declared here"),
+                );
+                continue;
+            }
+            seen.insert(name.clone(), span);
+            let params = self.type_vars(decl.type_params().as_ref());
+            let def = Arc::new(TypeDef::new(name.clone(), params, DefKind::Alias));
+            self.type_defs.push(def.clone());
+            self.declare_type_binding(name, span, TypeBinding::Decl(def.clone()));
+            declared.push((def, decl.clone()));
+        }
+
+        // What each means, now that every name is declared.
+        for (def, decl) in &declared {
+            self.scopes.push();
+            self.declare_type_params(&def.params, decl.type_params().as_ref());
+            let target = match decl.ty() {
+                Some(ty) => self.type_expr(&ty, true).unwrap_or(Ty::Error),
+                None => Ty::Error,
+            };
+            self.scopes.scopes.pop();
+            def.set_target(target);
+        }
+        for (def, decl) in &declared {
+            if unguarded(&def.target(), &mut vec![def.id()]) {
+                let span = decl
+                    .names()
+                    .first()
+                    .map_or_else(|| self.span(decl.syntax()), |name| self.span(name.syntax()));
+                self.report(
+                    Diagnostic::error(
+                        format!("{} is defined as itself", quoted(&def.name)),
+                        span,
+                    )
+                    .with_note(
+                        "a type can refer to itself only inside a structure, such as a field, a list's items or a callable's parameters",
+                    ),
+                );
+                def.set_target(Ty::Error);
+            }
+        }
+        for (def, _) in &declared {
+            if refers_to(&def.target(), def.id(), &mut Vec::new()) {
+                def.set_recursive();
+            }
+        }
+    }
+
+    /// A type parameter for each that `list` declares.
+    pub(crate) fn type_vars(&mut self, list: Option<&TypeParamList>) -> Vec<Arc<TypeVar>> {
+        let Some(list) = list else {
+            return Vec::new();
+        };
+        let mut vars: Vec<Arc<TypeVar>> = Vec::new();
+        for param in list.params() {
+            let Some(name) = param.name().and_then(|name| name.text()) else {
+                continue;
+            };
+            let name: Arc<str> = name.into();
+            if vars.iter().any(|var| var.name == name) {
+                let span = param.name().map_or_else(
+                    || self.span(param.syntax()),
+                    |name| self.span(name.syntax()),
+                );
+                self.report(Diagnostic::error(
+                    format!("the type parameter {} is declared twice", quoted(&name)),
+                    span,
+                ));
+                continue;
+            }
+            vars.push(Arc::new(TypeVar::new(name)));
+        }
+        vars
+    }
+
+    /// Declares `vars`, the type parameters `list` declares, in the current
+    /// scope, and works out their bounds.
+    pub(crate) fn declare_type_params(
+        &mut self,
+        vars: &[Arc<TypeVar>],
+        list: Option<&TypeParamList>,
+    ) {
+        let Some(list) = list else {
+            return;
+        };
+        let mut declared = Vec::new();
+        for param in list.params() {
+            let Some(name_node) = param.name() else {
+                continue;
+            };
+            let Some(name) = name_node.text() else {
+                continue;
+            };
+            let Some(var) = vars.iter().find(|var| *var.name == *name) else {
+                continue;
+            };
+            if declared.contains(&var.id()) {
+                continue;
+            }
+            declared.push(var.id());
+            let span = self.span(name_node.syntax());
+            self.declare_type_binding(name.into(), span, TypeBinding::Plain(Ty::Var(var.clone())));
+        }
+        // Bounds, once every parameter is declared, since one can use
+        // another.
+        for param in list.params() {
+            let Some(name) = param.name().and_then(|name| name.text()) else {
+                continue;
+            };
+            let Some(var) = vars.iter().find(|var| *var.name == *name) else {
+                continue;
+            };
+            if let Some(bound) = param.bound() {
+                let bound = self.type_expr(&bound, true).unwrap_or(Ty::Error);
+                var.set_bound(bound);
+            }
+        }
+    }
+
+    /// The type `name` names; `None` if it names none, which is reported if
+    /// `report` is set.
+    pub(crate) fn type_name(&mut self, name: &NameRef, report: bool) -> Option<Ty> {
+        let text = name.text()?;
+        let span = self.span(name.syntax());
+        let Some((id, _)) = self.scopes.lookup(&text) else {
+            if report {
+                self.unknown_type(&text, span);
+            }
+            return None;
+        };
+        self.scopes.bindings[id.0].read = true;
+        match self.scopes.bindings[id.0].ty_binding.clone() {
+            Some(TypeBinding::Plain(ty)) => Some(ty),
+            Some(TypeBinding::List) => {
+                if report {
+                    self.report(
+                        Diagnostic::error("`List` needs the type of its items", span)
+                            .with_suggestion(
+                                "for a list of anything, write `List<Any>`",
+                                span,
+                                "List<Any>",
+                            ),
+                    );
+                }
+                None
+            }
+            Some(TypeBinding::Type) => Some(Ty::Type(Arc::new(Ty::Any))),
+            Some(TypeBinding::Decl(def)) if def.params.is_empty() => {
+                Some(Ty::Named(Arc::new(NamedTy::new(def, Vec::new()))))
+            }
+            Some(TypeBinding::Decl(def)) => {
+                if report {
+                    let count = def.params.len();
+                    let names: Vec<&str> = def.params.iter().map(|param| &*param.name).collect();
+                    self.report(
+                        Diagnostic::error(
+                            format!(
+                                "{} needs {}",
+                                quoted(&def.name),
+                                if count == 1 {
+                                    "a type".to_owned()
+                                } else {
+                                    format!("{count} types")
+                                }
+                            ),
+                            span,
+                        )
+                        .with_help(format!(
+                            "give it its types after its name, as in `{}<{}>`",
+                            name::display(&def.name),
+                            names.join(", ")
+                        )),
+                    );
+                }
+                None
+            }
+            None => {
+                // A binding whose value is a type known before the program
+                // runs names that type.
+                let ty = self.narrowed(id);
+                if let Ty::Exact(inner) = ty {
+                    return Some((*inner).clone());
+                }
+                if report && ty != Ty::Error {
+                    self.report(
+                        Diagnostic::error(format!("{} is not a type", quoted(&text)), span)
+                            .with_label(
+                                self.scopes.bindings[id.0].name_span,
+                                format!("{} is declared here", quoted(&text)),
+                            )
+                            .with_note(format!("it is {}", ty.with_article())),
+                    );
+                }
+                None
+            }
+        }
+    }
+
+    /// `name<args>`, a type given types, where the types are `args` and
+    /// the whole is at `span`.
+    pub(crate) fn applied_type(
+        &mut self,
+        name: &NameRef,
+        args: &[TypeExpr],
+        span: Span,
+        report: bool,
+    ) -> Option<Ty> {
+        let text = name.text()?;
+        let name_span = self.span(name.syntax());
+        let Some((id, _)) = self.scopes.lookup(&text) else {
+            if report {
+                self.unknown_type(&text, name_span);
+            }
+            return None;
+        };
+        self.scopes.bindings[id.0].read = true;
+        let binding = self.scopes.bindings[id.0].ty_binding.clone();
+        let wanted = match &binding {
+            Some(TypeBinding::List | TypeBinding::Type) => 1,
+            Some(TypeBinding::Decl(def)) if !def.params.is_empty() => def.params.len(),
+            _ => {
+                if report {
+                    let message = if binding.is_some() {
+                        format!("{} takes no types", quoted(&text))
+                    } else {
+                        format!("{} is not a type that takes types", quoted(&text))
+                    };
+                    self.report(Diagnostic::error(message, name_span));
+                }
+                return None;
+            }
+        };
+        if args.len() != wanted {
+            if report {
+                let mut diagnostic = Diagnostic::error(
+                    format!(
+                        "{} takes {}, not {}",
+                        quoted(&text),
+                        if wanted == 1 {
+                            "one type".to_owned()
+                        } else {
+                            format!("{wanted} types")
+                        },
+                        args.len()
+                    ),
+                    span,
+                );
+                if text == "List" {
+                    diagnostic = diagnostic.with_help(
+                        "for a list of several types, use a union: `List<Int | String>`",
+                    );
+                }
+                self.report(diagnostic);
+            }
+            return None;
+        }
+        let checked: Vec<Option<Ty>> = args.iter().map(|arg| self.type_expr(arg, report)).collect();
+        let checked: Vec<Ty> = checked.into_iter().collect::<Option<_>>()?;
+        match binding {
+            Some(TypeBinding::List) => Some(Ty::List(Arc::new(checked[0].clone()))),
+            Some(TypeBinding::Type) => Some(Ty::Type(Arc::new(checked[0].clone()))),
+            Some(TypeBinding::Decl(def)) => {
+                let map: HashMap<usize, Ty> = def
+                    .params
+                    .iter()
+                    .zip(&checked)
+                    .map(|(param, arg)| (param.id(), arg.clone()))
+                    .collect();
+                let mut ok = true;
+                for ((param, arg), written) in def.params.iter().zip(&checked).zip(args) {
+                    let bound = param.bound().substitute(&map);
+                    if !arg.fits(&bound) {
+                        if report {
+                            self.report(
+                                Diagnostic::error(
+                                    format!(
+                                        "{} must fit inside `{bound}`, but this is `{arg}`",
+                                        quoted(&param.name)
+                                    ),
+                                    self.span(written.syntax()),
+                                )
+                                .with_note(format!(
+                                    "it is a type parameter of {}",
+                                    quoted(&def.name)
+                                )),
+                            );
+                        }
+                        ok = false;
+                    }
+                }
+                ok.then(|| Ty::Named(Arc::new(NamedTy::new(def, checked))))
+            }
+            _ => unreachable!("only types that take types get here"),
+        }
+    }
+
+    /// Reports `name`, at `span`, which names no type.
+    fn unknown_type(&mut self, name: &str, span: Span) {
+        let mut diagnostic = Diagnostic::error(format!("there is no type {}", quoted(name)), span)
+            .with_note(
+                "the built-in types are `Int`, `Float`, `Bool`, `String`, `None`, `Any`, `Never`, `Range`, `List<T>` and `Type<T>`",
+            );
+        let names: Vec<String> = self
+            .scopes
+            .scopes
+            .iter()
+            .flat_map(|scope| scope.names.iter())
+            .filter(|(_, id)| self.scopes.bindings[id.0].ty_binding.is_some())
+            .map(|(name, _)| name.to_string())
+            .collect();
+        if let Some(similar) = similar(name, names.iter().map(String::as_str)) {
+            diagnostic = diagnostic.with_possible_suggestion(
+                format!("a type with a similar name exists: {}", quoted(similar)),
+                span,
+                name::display(similar),
+            );
+        }
+        self.report(diagnostic);
+    }
+}
+
+/// Whether `ty` refers, outside any structure, to a declaration on `path`,
+/// the declarations it was reached through: whether unfolding it would
+/// never end.
+fn unguarded(ty: &Ty, path: &mut Vec<usize>) -> bool {
+    match ty {
+        Ty::Union(members) => members.iter().any(|member| unguarded(member, path)),
+        Ty::Named(named) => {
+            if path.contains(&named.def.id()) {
+                return true;
+            }
+            if !named.def.is_resolved() {
+                return false;
+            }
+            path.push(named.def.id());
+            let found = unguarded(named.payload(), path);
+            path.pop();
+            found
+        }
+        _ => false,
+    }
+}
+
+/// Whether `ty` refers to the declaration `id` anywhere, through the
+/// declarations it names, none of which is on `path` twice.
+fn refers_to(ty: &Ty, id: usize, path: &mut Vec<usize>) -> bool {
+    let mut each = |ty: &Ty| refers_to(ty, id, path);
+    match ty {
+        Ty::Named(named) => {
+            if named.def.id() == id {
+                return true;
+            }
+            if named.args.iter().any(&mut each) {
+                return true;
+            }
+            if path.contains(&named.def.id()) || !named.def.is_resolved() {
+                return false;
+            }
+            path.push(named.def.id());
+            let found = refers_to(&named.def.target(), id, path);
+            path.pop();
+            found
+        }
+        Ty::List(element) | Ty::Type(element) | Ty::Exact(element) => each(element),
+        Ty::Tuple(items) | Ty::Union(items) => items.iter().any(each),
+        Ty::Object(object) => object.fields().iter().any(|(_, ty)| each(ty)),
+        Ty::Function(function) => {
+            function.params.iter().any(|param| each(&param.ty)) || each(&function.result)
+        }
+        _ => false,
+    }
+}

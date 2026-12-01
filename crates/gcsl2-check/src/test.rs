@@ -153,7 +153,19 @@ impl Checker {
     /// type `scrutinee` can be, because only the types of a list's items or
     /// a callable's parameters differ. Returns whether it did.
     pub(crate) fn report_indistinct(&mut self, scrutinee: &Ty, pattern: &Ty, span: Span) -> bool {
-        for part in pattern.members() {
+        if endless(pattern, &mut Vec::new()) {
+            self.report(
+                Diagnostic::error(
+                    format!("a value cannot be tested against `{pattern}` yet"),
+                    span,
+                )
+                .with_note(
+                    "the type refers to itself through its fields, and such a test is not built yet",
+                ),
+            );
+            return true;
+        }
+        for part in pattern.members().iter() {
             if let Ty::Function(function) = part {
                 if self.report_undecided_callable(scrutinee, function, span) {
                     return true;
@@ -166,7 +178,8 @@ impl Checker {
             if **element == Ty::Any {
                 continue;
             }
-            let confused = scrutinee.members().iter().find(|member| {
+            let members = scrutinee.members();
+            let confused = members.iter().find(|member| {
                 matches!(member, Ty::List(_) | Ty::Tuple(_) | Ty::Any)
                     && !member.fits(part)
                     && member.intersect(part) != Ty::Never
@@ -208,7 +221,7 @@ impl Checker {
         span: Span,
     ) -> bool {
         let shape = pattern.shape();
-        for member in scrutinee.members() {
+        for member in scrutinee.members().iter() {
             let undecided = match member {
                 Ty::Function(function) => !function.fits(pattern) && function.shape().fits(&shape),
                 // Its parameters' types are known only at each call, so no
@@ -249,6 +262,37 @@ impl Checker {
             return true;
         }
         false
+    }
+}
+
+/// Whether a test against `ty` would go on without end, because the type
+/// refers to itself through what a test looks at: an object's fields or a
+/// tuple's items. `path` holds the types that refer to themselves that it
+/// was reached through.
+fn endless(ty: &Ty, path: &mut Vec<usize>) -> bool {
+    match ty {
+        Ty::Named(named) => {
+            let id = named.def.id();
+            if named.def.is_recursive() {
+                if path.contains(&id) {
+                    return true;
+                }
+                path.push(id);
+            }
+            let found = endless(named.payload(), path);
+            if named.def.is_recursive() {
+                path.pop();
+            }
+            found
+        }
+        Ty::Union(members) | Ty::Tuple(members) => {
+            members.iter().any(|member| endless(member, path))
+        }
+        Ty::Object(object) => object
+            .fields()
+            .iter()
+            .any(|(_, field)| endless(field, path)),
+        _ => false,
     }
 }
 

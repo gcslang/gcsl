@@ -221,9 +221,8 @@ impl Checker {
         span: Span,
     ) -> Option<Typed> {
         let name_span = self.span(name_ref.syntax());
-        let not_object = object
-            .ty
-            .members()
+        let members = object.ty.members();
+        let not_object = members
             .iter()
             .find(|member| !matches!(member, Ty::Object(_) | Ty::Error));
         if let Some(member) = not_object.or(match object.ty {
@@ -277,7 +276,7 @@ impl Checker {
             return None;
         }
         let Some(ty) = object.ty.field(name) else {
-            let lacking = object.ty.members().iter().find(|member| match member {
+            let lacking = members.iter().find(|member| match member {
                 Ty::Object(object) => object.field(name).is_none(),
                 _ => false,
             });
@@ -311,7 +310,7 @@ impl Checker {
             };
             if !some_have {
                 let mut names: Vec<&str> = Vec::new();
-                for member in object.ty.members() {
+                for member in members.iter() {
                     if let Ty::Object(object) = member {
                         names.extend(object.fields().iter().map(|(name, _)| &**name));
                     }

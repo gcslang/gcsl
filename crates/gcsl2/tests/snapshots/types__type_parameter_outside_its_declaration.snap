@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"type Box<T> = { v: T }\\nlet _x: T = 1\")"
+---
+error: there is no type `T`
+  ╭▸ input:2:9
+  │
+2 │ let _x: T = 1
+  │         ━
+  │
+  ╰ note: the built-in types are `Int`, `Float`, `Bool`, `String`, `None`, `Any`, `Never`, `Range`, `List<T>` and `Type<T>`

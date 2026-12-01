@@ -106,6 +106,8 @@ pub(crate) struct BindingInfo {
     /// If it is a call-only parameter, the hidden binding that holds the
     /// state its calls take and leave.
     pub(crate) call_only: Option<BindingId>,
+    /// The type it names, if it names one.
+    pub(crate) ty_binding: Option<crate::named::TypeBinding>,
 }
 
 /// Where a field of a block's object comes from.
@@ -218,6 +220,7 @@ impl Checker {
     /// `control` is set, the block is where `break` and `continue` can be
     /// used: a loop's body, or a block in one.
     pub(crate) fn block(&mut self, statements: &[Stmt], span: Span, control: bool) -> Typed {
+        self.declare_types(statements);
         self.declare_definitions(statements);
         let diverging_before = self.diverging;
         let mut unreachable_reported = false;
@@ -245,9 +248,8 @@ impl Checker {
                 Stmt::Assignment(assignment) => self.assignment(assignment),
                 Stmt::Spread(spread) => self.spread(spread),
                 Stmt::FnDef(def) => self.fn_def_statement(def),
-                Stmt::TypeDecl(decl) => {
-                    self.not_built(decl.syntax(), "type declarations");
-                }
+                // Declared where its block begins.
+                Stmt::TypeDecl(_) => {}
                 Stmt::Expr(stmt) => {
                     let bindings_before = self.scopes.bindings.len();
                     let changes_before = self.changes.len();
@@ -658,6 +660,7 @@ impl Checker {
             assigned: false,
             def: None,
             call_only: None,
+            ty_binding: None,
         });
         let scope = self.scopes.current();
         scope.names.insert(name.clone(), id);
@@ -889,7 +892,8 @@ impl Checker {
             Diagnostic::error(format!("this object has no field {}", quoted(name)), span)
                 .with_note(format!("the object is `{ty}`"));
         let mut names: Vec<&str> = Vec::new();
-        for member in ty.members() {
+        let members = ty.members();
+        for member in members.iter() {
             if let Ty::Object(object) = member {
                 names.extend(object.fields().iter().map(|(name, _)| &**name));
             }
@@ -979,6 +983,7 @@ impl Checker {
             assigned: false,
             def: None,
             call_only: None,
+            ty_binding: None,
         });
         let scope = self.scopes.current();
         scope.names.insert(name, id);
@@ -1278,6 +1283,10 @@ impl Checker {
             return Typed::ERROR;
         };
         self.warn_if_spread_differs(&name, id, found, span);
+        if self.scopes.bindings[id.0].ty_binding.is_some() {
+            self.scopes.bindings[id.0].read = true;
+            return self.not_built(name_ref.syntax(), "types as values");
+        }
         if let Some(def) = self.scopes.bindings[id.0].def {
             self.scopes.bindings[id.0].read = true;
             return self.def_ref(def, span);

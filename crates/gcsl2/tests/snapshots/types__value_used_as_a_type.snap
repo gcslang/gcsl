@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"let n = 3\\nlet _x: n = 1\")"
+---
+error: `n` is not a type
+  ╭▸ input:2:9
+  │
+1 │ let n = 3
+  │     ─ `n` is declared here
+2 │ let _x: n = 1
+  │         ━
+  │
+  ╰ note: it is an `Int`

@@ -335,7 +335,7 @@ impl<'p> Machine<'p> {
                 }
                 Task::Convert(coercion, span) => {
                     let value = self.pop();
-                    let value = convert(&coercion, value, span)?;
+                    let value = convert(self.program, &coercion, value, span)?;
                     self.values.push(value);
                 }
                 Task::MatchGuard(id, arm, value) => {
@@ -1173,7 +1173,7 @@ impl<'p> Machine<'p> {
             }
             NodeKind::Coerce(_, coercion) => {
                 let value = self.pop();
-                convert(coercion, value, node.span)
+                convert(program, coercion, value, node.span)
             }
             NodeKind::Specialize { body, .. } => {
                 let Value::Function(function) = self.pop() else {
@@ -1304,8 +1304,18 @@ fn pair(result: Lazy, state: Lazy) -> Value {
 
 /// `value` converted with `coercion`, which leaves a value it does not
 /// apply to as it is. A failure is reported at `span`.
-fn convert(coercion: &Coercion, value: Value, span: Span) -> Result<Value, EvalError> {
+fn convert(
+    program: &Program,
+    coercion: &Coercion,
+    value: Value,
+    span: Span,
+) -> Result<Value, EvalError> {
     Ok(match (coercion, value) {
+        // Converting the value takes one step of the conversion; what it
+        // holds is converted when it is first needed.
+        (Coercion::Recursive(index), value) => {
+            return convert(program, program.coercion(*index), value, span);
+        }
         (Coercion::Float, Value::Int(value)) => {
             let value = value.to_f64().map_err(|kind| EvalError {
                 kind: kind.into(),
@@ -1355,32 +1365,43 @@ fn convert(coercion: &Coercion, value: Value, span: Span) -> Result<Value, EvalE
                     .collect::<Vec<_>>(),
             ))
         }
-        (Coercion::Union(members), value) => match choose_coercion(members, &value) {
-            Some(member) => return convert(member, value, span),
-            None => value,
-        },
+        (Coercion::Union(members), value) => {
+            // A member for a type that refers to itself is chosen by what it
+            // converts to.
+            let members: Vec<&Coercion> = members
+                .iter()
+                .map(|member| match member {
+                    Coercion::Recursive(index) => program.coercion(*index),
+                    member => member,
+                })
+                .collect();
+            match choose_coercion(&members, &value) {
+                Some(member) => return convert(program, member, value, span),
+                None => value,
+            }
+        }
         (_, value) => value,
     })
 }
 
 /// Which of a union's conversions applies to `value`, if any.
-fn choose_coercion<'c>(members: &'c [Coercion], value: &Value) -> Option<&'c Coercion> {
+fn choose_coercion<'c>(members: &[&'c Coercion], value: &Value) -> Option<&'c Coercion> {
+    let members = members.iter().copied();
     match value {
         Value::Int(_) => members
-            .iter()
+            .clone()
             .find(|member| matches!(member, Coercion::Float)),
         Value::List(list) => members
-            .iter()
+            .clone()
             .find(|member| matches!(member, Coercion::Tuple(items) if items.len() == list.len()))
             .or_else(|| {
                 members
-                    .iter()
+                    .clone()
                     .find(|member| matches!(member, Coercion::List(_)))
             }),
         // The first of those with the most fields: reversed, since
         // `max_by_key` keeps the last.
         Value::Object(object) => members
-            .iter()
             .rev()
             .filter(|member| match member {
                 Coercion::Object { shape, .. } => shape

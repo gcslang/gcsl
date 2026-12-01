@@ -52,7 +52,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gcsl2_diagnostics::{Diagnostic, Span, TextRange};
-use gcsl2_runtime::ir::{BodyId, Coercion, ExitKind, ListNode, ListSource, NodeKind};
+use gcsl2_runtime::ir::{BodyId, ExitKind, ListNode, ListSource, NodeKind};
 use gcsl2_runtime::{Int, Sequence, Value};
 use gcsl2_syntax::ast::{
     Arg, Assignment, BlockExpr, CallExpr, Expr, FnDef, LambdaExpr, ParamList, Pattern, ReturnExpr,
@@ -313,6 +313,7 @@ impl Checker {
                 assigned: false,
                 def: Some(DefId(self.defs.len())),
                 call_only: None,
+                ty_binding: None,
             });
             self.def_at
                 .insert(def.syntax().text_range(), DefId(self.defs.len()));
@@ -892,7 +893,7 @@ impl Checker {
                 };
                 // The argument becomes exactly the parameter's type.
                 let value = this.load(input, span);
-                let value = match full_coercion(&value_ty) {
+                let value = match this.full_coercion(&value_ty) {
                     Some(coercion) => this.add(NodeKind::Coerce(value, Arc::new(coercion)), span),
                     None => value,
                 };
@@ -1057,7 +1058,7 @@ impl Checker {
         // and of their values, as one object: see `NodeKind::CallInPlace`.
         let coercion = written
             .as_ref()
-            .and_then(|(written, _)| full_coercion(written))
+            .and_then(|(written, _)| self.full_coercion(written))
             .map(Arc::new);
         let wrapped = stateful || states > 0;
         let span = spec.span;
@@ -1247,6 +1248,7 @@ impl Checker {
             assigned: true,
             def: None,
             call_only: None,
+            ty_binding: None,
         });
         self.scopes.bindings[param.0].call_only = Some(id);
         id
@@ -2486,51 +2488,5 @@ fn join_names(names: &[String]) -> String {
         [] => String::new(),
         [only] => only.clone(),
         [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-    }
-}
-
-/// How to convert any value that fits `ty` to exactly `ty`, whatever its
-/// own type: `None` if no value ever needs converting, because `ty` holds
-/// no floats and no objects.
-pub(crate) fn full_coercion(ty: &Ty) -> Option<Coercion> {
-    match ty {
-        Ty::Float => Some(Coercion::Float),
-        Ty::Function(_) => Some(Coercion::Method),
-        Ty::Object(object) => {
-            let fields = object
-                .fields()
-                .iter()
-                .map(|(_, field)| full_coercion(field).map(Arc::new))
-                .collect();
-            Some(Coercion::Object {
-                shape: Arc::new(object.shape()),
-                fields,
-            })
-        }
-        Ty::List(element) => full_coercion(element).map(|item| Coercion::List(Arc::new(item))),
-        Ty::Tuple(items) => {
-            let items: Vec<Option<Arc<Coercion>>> = items
-                .iter()
-                .map(|item| full_coercion(item).map(Arc::new))
-                .collect();
-            items
-                .iter()
-                .any(Option::is_some)
-                .then_some(Coercion::Tuple(items))
-        }
-        Ty::Union(members) => {
-            let takes_ints = Ty::Int.fits(ty);
-            let mut coercions: Vec<Coercion> = members
-                .iter()
-                .filter(|member| !(takes_ints && **member == Ty::Float))
-                .filter_map(full_coercion)
-                .collect();
-            match coercions.len() {
-                0 => None,
-                1 => coercions.pop(),
-                _ => Some(Coercion::Union(coercions)),
-            }
-        }
-        _ => None,
     }
 }

@@ -543,6 +543,10 @@ pub enum Coercion {
     /// list, a `Tuple` of its length, otherwise a `List`; for an object, the
     /// `Object` with the most fields that the object has every one of.
     Union(Vec<Coercion>),
+    /// The conversion numbered `u32` in the program's table, for a type
+    /// that refers to itself, whose conversion does too: see
+    /// [`ProgramBuilder::reserve_coercion`].
+    Recursive(u32),
 }
 
 /// How an arm of a `match` decides whether it takes a value.
@@ -831,6 +835,7 @@ pub struct Program {
     nodes: Vec<Node>,
     bodies: Vec<Body>,
     root: NodeId,
+    coercions: Vec<Coercion>,
 }
 
 impl Program {
@@ -848,6 +853,12 @@ impl Program {
     /// The body `id` identifies.
     pub fn body(&self, id: BodyId) -> &Body {
         &self.bodies[id.index()]
+    }
+
+    /// The conversion numbered `index` in the table, which
+    /// [`Coercion::Recursive`] refers to.
+    pub fn coercion(&self, index: u32) -> &Coercion {
+        &self.coercions[index as usize]
     }
 }
 
@@ -877,6 +888,8 @@ pub struct ProgramBuilder {
     bodies: Vec<Body>,
     /// The bodies being built, innermost last.
     open: Vec<BodyId>,
+    /// The conversions [`Coercion::Recursive`] refers to.
+    coercions: Vec<Coercion>,
 }
 
 impl Default for ProgramBuilder {
@@ -886,6 +899,7 @@ impl Default for ProgramBuilder {
             node_bodies: Vec::new(),
             bodies: vec![Body::default()],
             open: vec![BodyId::ROOT],
+            coercions: Vec::new(),
         }
     }
 }
@@ -1209,6 +1223,20 @@ impl ProgramBuilder {
         self.open = bodies;
     }
 
+    /// A place in the table of conversions, which converts nothing until
+    /// [`set_coercion`](Self::set_coercion) fills it: for the conversion of
+    /// a type that refers to itself, which refers to this place.
+    pub fn reserve_coercion(&mut self) -> u32 {
+        let index = u32::try_from(self.coercions.len()).expect("fewer than 2 ** 32 conversions");
+        self.coercions.push(Coercion::Union(Vec::new()));
+        index
+    }
+
+    /// Fills place `index` in the table of conversions.
+    pub fn set_coercion(&mut self, index: u32, coercion: Coercion) {
+        self.coercions[index as usize] = coercion;
+    }
+
     /// How many bodies there are.
     pub fn body_count(&self) -> usize {
         self.bodies.len()
@@ -1282,6 +1310,7 @@ impl ProgramBuilder {
             nodes: self.nodes,
             bodies: self.bodies,
             root,
+            coercions: self.coercions,
         }
     }
 
