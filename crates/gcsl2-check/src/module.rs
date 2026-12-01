@@ -254,6 +254,22 @@ pub(crate) struct UnitState {
     /// Its statements, each with the file it is in, in the order they are
     /// checked.
     pub(crate) statements: Vec<(FileId, Stmt)>,
+    /// The guards at its top level, which run before its object is given,
+    /// once it is checked.
+    pub(crate) guards: Vec<SlotAt>,
+    /// The bindings its `export`s made, which are fields of its object
+    /// whose values are found when the object is made: a directory that
+    /// exports one below it, which reads its names, is checked while that
+    /// one is.
+    pub(crate) exports: Vec<BindingId>,
+}
+
+/// What the unit log records, to undo when checking on trial is undone.
+pub(crate) enum Logged {
+    /// A unit was begun, and had this scope before.
+    Begun(UnitId, Scope),
+    /// A unit's object was made.
+    Made(UnitId),
 }
 
 /// The position on the stack of scopes of the first unit of a chain: the
@@ -603,7 +619,7 @@ impl Checker {
                 .clone()
                 .expect("a unit's scope is kept while it is not on the stack"),
         };
-        self.unit_log.push((id, scope));
+        self.unit_log.push(Logged::Begun(id, scope));
         let suspended = self.suspend();
         let entered = self.enter_chain(id);
         self.file_scope = self.scopes.scopes.len() - 1;
@@ -615,13 +631,11 @@ impl Checker {
             .iter()
             .map(|file| file.file)
             .collect();
-        // A unit's object is shown at its first file.
-        let span = all.first().map_or(self.prelude_span, |file| {
-            Span::new(*file, self.sources[file].text_range())
-        });
-        let (typed, files) = self.unit_block(&statements, &all, span);
+        let span = self.unit_span(id);
+        // Only the file run gives its own value.
+        let values = all.contains(&self.entry_file);
+        let (guards, files) = self.unit_block(&statements, &all, span, values);
         self.units[id.index()].statements = statements;
-        let object = typed.node.map(|node| (self.slot(node), typed.ty));
         for (file, value) in files {
             self.file_values.insert(file, value);
         }
@@ -629,7 +643,53 @@ impl Checker {
         self.resume(suspended);
         let state = &mut self.units[id.index()];
         state.progress = Progress::Checked;
-        state.object = object;
+        state.guards = guards;
+    }
+
+    /// Where unit `id`'s object is shown: at its first file.
+    fn unit_span(&self, id: UnitId) -> Span {
+        self.modules
+            .unit(id)
+            .files
+            .first()
+            .map_or(self.prelude_span, |file| {
+                Span::new(file.file, self.sources[&file.file].text_range())
+            })
+    }
+
+    /// Makes unit `id`'s object, which must be checked, from its scope:
+    /// the first time something needs it as a value.
+    fn make_unit_object(&mut self, id: UnitId) {
+        let suspended = self.suspend();
+        let entered = self.enter_chain(id);
+        let exports = self.units[id.index()].exports.clone();
+        self.resolve_exports(&exports);
+        let span = self.unit_span(id);
+        let object = self.unit_object(span);
+        let guards = self.units[id.index()].guards.clone();
+        let object = self.guarded(object, &guards, span);
+        let made = object.node.map(|node| (self.slot(node), object.ty));
+        self.leave_chain(entered);
+        self.resume(suspended);
+        self.unit_log.push(Logged::Made(id));
+        self.units[id.index()].object = made;
+    }
+
+    /// Gives each of `exports`, the bindings an `export` made, the value of
+    /// what it refers to, which its field holds.
+    pub(crate) fn resolve_exports(&mut self, exports: &[BindingId]) {
+        for &id in exports {
+            let Some(imported) = self.imported.get(&id).cloned() else {
+                continue;
+            };
+            let span = self.scopes.bindings[id.0].name_span;
+            let typed = self.imported_value(imported, span);
+            let slot = typed.node.map(|node| self.slot(node));
+            let version = self.version(slot, typed.ty.clone(), span);
+            let binding = &mut self.scopes.bindings[id.0];
+            binding.current = version;
+            binding.declared = typed.ty;
+        }
     }
 
     /// The binding `name` refers to where checking is, and the position
@@ -713,6 +773,8 @@ impl Checker {
                 object: None,
                 public,
                 statements: order(&files),
+                guards: Vec::new(),
+                exports: Vec::new(),
             });
         }
         self.add_exported_names();
@@ -1054,6 +1116,11 @@ impl Checker {
     /// Unit `unit`'s object, of its fields, read at `span`.
     pub(crate) fn unit_value(&mut self, unit: UnitId, span: Span) -> Typed {
         self.check_unit(unit);
+        if self.units[unit.index()].progress == Progress::Checked
+            && self.units[unit.index()].object.is_none()
+        {
+            self.make_unit_object(unit);
+        }
         let state = &self.units[unit.index()];
         match &state.object {
             Some((slot, ty)) => {
@@ -1079,23 +1146,23 @@ impl Checker {
     }
 
     /// Makes each of `bound`, the bindings an `export` made, a field of the
-    /// current block, holding what it refers to.
-    pub(crate) fn export_fields(&mut self, bound: &[BindingId]) {
+    /// current block, holding what it refers to. At a unit's top level,
+    /// `deferred` is set, and what each holds is found when the unit's
+    /// object, or its file's value, is made: see [`UnitState::exports`].
+    pub(crate) fn export_fields(&mut self, bound: &[BindingId], deferred: bool) {
         for &id in bound {
-            let Some(imported) = self.imported.get(&id).cloned() else {
+            if !self.imported.contains_key(&id) {
                 continue;
-            };
+            }
+            self.scopes.bindings[id.0].read = true;
             let (name, span) = {
                 let binding = &self.scopes.bindings[id.0];
                 (binding.name.clone(), binding.name_span)
             };
-            let typed = self.imported_value(imported, span);
-            let slot = typed.node.map(|node| self.slot(node));
-            let version = self.version(slot, typed.ty.clone(), span);
-            let binding = &mut self.scopes.bindings[id.0];
-            binding.current = version;
-            binding.declared = typed.ty;
-            binding.read = true;
+            match self.unit_stack.last().copied().filter(|_| deferred) {
+                Some(unit) => self.units[unit.index()].exports.push(id),
+                None => self.resolve_exports(&[id]),
+            }
             self.add_field(name, id, span);
         }
     }
@@ -1130,10 +1197,18 @@ impl Checker {
     /// long: they were checked on trial.
     pub(crate) fn restore_units(&mut self, len: usize) {
         while self.unit_log.len() > len {
-            let (id, scope) = self.unit_log.pop().expect("longer than `len`");
+            let (id, scope) = match self.unit_log.pop().expect("longer than `len`") {
+                Logged::Made(id) => {
+                    self.units[id.index()].object = None;
+                    continue;
+                }
+                Logged::Begun(id, scope) => (id, scope),
+            };
             let state = &mut self.units[id.index()];
             state.progress = Progress::Unchecked;
             state.object = None;
+            state.guards.clear();
+            state.exports.clear();
             match self.unit_stack.iter().position(|unit| *unit == id) {
                 Some(at) => self.scopes.scopes[CHAIN_START + at] = scope,
                 None => self.units[id.index()].scope = Some(scope),

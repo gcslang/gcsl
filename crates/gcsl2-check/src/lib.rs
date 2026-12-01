@@ -183,6 +183,7 @@ pub fn check_program(
         sources,
         file_values: std::collections::HashMap::new(),
         unit_log: Vec::new(),
+        entry_file: file,
         imported: std::collections::HashMap::new(),
         unit_imports: std::collections::HashMap::new(),
         type_units: std::collections::HashMap::new(),
@@ -329,9 +330,11 @@ pub(crate) struct Checker {
     sources: std::collections::HashMap<FileId, SyntaxNode>,
     /// The value of each file of each unit checked.
     file_values: std::collections::HashMap<FileId, Typed>,
-    /// The units begun, in order, with their scopes before, so that
-    /// checking one on trial can be undone.
-    unit_log: Vec<(UnitId, block::Scope)>,
+    /// The units begun, with their scopes before, and the units' objects
+    /// made, in order, so that checking them on trial can be undone.
+    unit_log: Vec<module::Logged>,
+    /// The file run, whose value is the program's.
+    entry_file: FileId,
     /// What each binding an import made refers to.
     imported: std::collections::HashMap<block::BindingId, module::Imported>,
     /// The bindings each import at a unit's top level made, by where the

@@ -283,6 +283,29 @@ fn an_export_shares_what_it_imports() {
 }
 
 #[test]
+fn a_directory_exports_those_below_it_that_read_its_names() {
+    let files = [
+        (
+            "/proj/mod.gcsl",
+            "version = \"1.0\"\nexport pkgs/zlib\nexport pkgs/curl",
+        ),
+        ("/proj/pkgs/zlib/a.gcsl", "label = \"zlib-{version}\""),
+        (
+            "/proj/pkgs/curl/a.gcsl",
+            "label = \"curl-{version}\"\nneeds = zlib.label",
+        ),
+        ("/proj/app/run.gcsl", "[zlib.label, curl.needs]"),
+        ("/other/mod.gcsl", ""),
+        ("/other/use.gcsl", "import \"../proj\"\nproj.curl.label"),
+    ];
+    assert_eq!(
+        value(&files, "/proj/app/run.gcsl"),
+        "[\"zlib-1.0\", \"zlib-1.0\"]"
+    );
+    assert_eq!(value(&files, "/other/use.gcsl"), "\"curl-1.0\"");
+}
+
+#[test]
 fn quoted_paths() {
     let host_files = [
         ("/proj/mod.gcsl", ""),

@@ -390,30 +390,45 @@ impl Checker {
         statements: &[(gcsl2_diagnostics::FileId, Stmt)],
         all: &[gcsl2_diagnostics::FileId],
         span: Span,
-    ) -> (Typed, Vec<(gcsl2_diagnostics::FileId, Typed)>) {
+        values: bool,
+    ) -> (Vec<SlotAt>, Vec<(gcsl2_diagnostics::FileId, Typed)>) {
         let (files, statements): (Vec<_>, Vec<_>) = statements.iter().cloned().unzip();
-        let (object, mut values) = self.block_with(&statements, Some(&files), span, false);
-        // A file with no statements gives the empty object.
-        for file in all {
-            if !values.iter().any(|(other, _)| other == file) {
-                let range = self.sources[file].text_range();
-                let value = self.fields_object(Span::new(*file, range), Some(*file));
-                values.push((*file, value));
+        let (_, mut file_values, guards) =
+            self.block_with(&statements, Some((&files, values)), span, false);
+        if values {
+            // A file with no statements gives the empty object.
+            for file in all {
+                if !file_values.iter().any(|(other, _)| other == file) {
+                    let range = self.sources[file].text_range();
+                    let value = self.fields_object(Span::new(*file, range), Some(*file));
+                    file_values.push((*file, value));
+                }
             }
         }
-        (object, values)
+        (guards, file_values)
+    }
+
+    /// A unit's object, of every field its files declare, whose scope is
+    /// the current one.
+    pub(crate) fn unit_object(&mut self, span: Span) -> Typed {
+        let object = self.fields_object(span, None);
+        self.warn_fields_named_as_methods(&object.ty);
+        object
     }
 
     /// Checks a block's statements, or, if `files` is given, a unit's,
     /// each in the file `files` pairs with it. Returns the block's value,
-    /// and, for a unit, each file's.
+    /// and, for a unit, each file's value, if they are wanted, and its
+    /// guards, which its object is made with later: see
+    /// [`crate::module`].
     fn block_with(
         &mut self,
         statements: &[Stmt],
-        files: Option<&[gcsl2_diagnostics::FileId]>,
+        unit: Option<(&[gcsl2_diagnostics::FileId], bool)>,
         span: Span,
         control: bool,
-    ) -> (Typed, Vec<(gcsl2_diagnostics::FileId, Typed)>) {
+    ) -> (Typed, Vec<(gcsl2_diagnostics::FileId, Typed)>, Vec<SlotAt>) {
+        let files = unit.map(|(files, _)| files);
         if files.is_none() {
             self.declare_types(statements);
             self.declare_definitions(statements);
@@ -507,7 +522,7 @@ impl Checker {
                         None => self.bind_import(import),
                     };
                     if import.is_export() {
-                        self.export_fields(&bound);
+                        self.export_fields(&bound, files.is_some());
                     }
                 }
                 Stmt::Expr(stmt) => {
@@ -610,7 +625,13 @@ impl Checker {
         }
 
         if files.is_some() {
-            return self.unit_values(span, guards, file_ends, file_values);
+            let values = unit.is_some_and(|(_, values)| values);
+            let file_values = if values {
+                self.unit_values(&guards, file_ends, file_values)
+            } else {
+                Vec::new()
+            };
+            return (Typed::ERROR, file_values, guards);
         }
         let typed = if exports {
             let object = self.object(span);
@@ -634,11 +655,11 @@ impl Checker {
                 self.narrowings.drain(start..start + count);
             }
         }
-        (typed, Vec::new())
+        (typed, Vec::new(), Vec::new())
     }
 
     /// `typed`, given once each of `guards` has run.
-    fn guarded(&mut self, mut typed: Typed, guards: &[SlotAt], span: Span) -> Typed {
+    pub(crate) fn guarded(&mut self, mut typed: Typed, guards: &[SlotAt], span: Span) -> Typed {
         if !guards.is_empty()
             && let Some(node) = typed.node
         {
@@ -656,14 +677,16 @@ impl Checker {
     /// given once the unit's guards have run.
     fn unit_values(
         &mut self,
-        span: Span,
-        guards: Vec<SlotAt>,
+        guards: &[SlotAt],
         file_ends: HashMap<gcsl2_diagnostics::FileId, (usize, bool)>,
         mut file_values: Vec<(gcsl2_diagnostics::FileId, Typed)>,
-    ) -> (Typed, Vec<(gcsl2_diagnostics::FileId, Typed)>) {
-        let object = self.fields_object(span, None);
-        self.warn_fields_named_as_methods(&object.ty);
-        let object = self.guarded(object, &guards, span);
+    ) -> Vec<(gcsl2_diagnostics::FileId, Typed)> {
+        // What the unit exports is found first, for the fields that hold
+        // it.
+        if let Some(unit) = self.unit_stack.last().copied() {
+            let exports = self.units[unit.index()].exports.clone();
+            self.resolve_exports(&exports);
+        }
         let mut files: Vec<_> = file_ends.into_iter().collect();
         files.sort_by_key(|(_, (end, _))| *end);
         let mut values = Vec::new();
@@ -679,10 +702,10 @@ impl Checker {
                 Some(value) => value,
                 None => self.fields_object(file_span, Some(file)),
             };
-            let value = self.guarded(value, &guards, file_span);
+            let value = self.guarded(value, guards, file_span);
             values.push((file, value));
         }
-        (object, values)
+        values
     }
 
     /// The type of `field`, a field of the current block, now. A declared
