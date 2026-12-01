@@ -79,8 +79,14 @@
 //!
 //! Each file has a value of its own, which running it gives: an object of
 //! the fields it declares, or, if it declares none, its last expression.
-//! A unit's value, which importing it gives, is an object of every field
-//! its files declare.
+//! Only the file run's is made. A unit's value, which importing it gives,
+//! is an object of every field its files declare. It is made the first
+//! time something needs it as a value, not when the unit is checked, with
+//! the fields its `export`s share: a directory that exports one below it,
+//! whose files read its names, is checked while that one is, and neither
+//! object can be made until both are checked. A name read through an
+//! import, as in `helpers.join`, is read from the unit's scope, which
+//! needs no object.
 //!
 //! # Where the rules for effects will go
 //!
@@ -267,7 +273,7 @@ pub(crate) struct UnitState {
 /// What the unit log records, to undo when checking on trial is undone.
 pub(crate) enum Logged {
     /// A unit was begun, and had this scope before.
-    Begun(UnitId, Scope),
+    Begun(UnitId, Box<Scope>),
     /// A unit's object was made.
     Made(UnitId),
 }
@@ -619,7 +625,7 @@ impl Checker {
                 .clone()
                 .expect("a unit's scope is kept while it is not on the stack"),
         };
-        self.unit_log.push(Logged::Begun(id, scope));
+        self.unit_log.push(Logged::Begun(id, Box::new(scope)));
         let suspended = self.suspend();
         let entered = self.enter_chain(id);
         self.file_scope = self.scopes.scopes.len() - 1;
@@ -1202,7 +1208,7 @@ impl Checker {
                     self.units[id.index()].object = None;
                     continue;
                 }
-                Logged::Begun(id, scope) => (id, scope),
+                Logged::Begun(id, scope) => (id, *scope),
             };
             let state = &mut self.units[id.index()];
             state.progress = Progress::Unchecked;
