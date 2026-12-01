@@ -1,0 +1,16 @@
+---
+source: crates/gcsl2/tests/failure.rs
+expression: "failure(\"fn a(n: Int): Int { if n > 0 { throw Error::Bad{ code = n } }; 1 }\\nfn b(n: Int): Int { if n > 0 { throw Error::Bad{ reason = \\\"x\\\" } }; 1 }\\nx = try [a(1), b(1)] catch err { Error::Bad => 0 }\")"
+---
+error: two members `Error::Bad` with different fields meet here
+  ╭▸ input:3:5
+  │
+1 │ fn a(n: Int): Int { if n > 0 { throw Error::Bad{ code = n } }; 1 }
+  │                                      ────────────────────── `Error::Bad` is made here
+2 │ fn b(n: Int): Int { if n > 0 { throw Error::Bad{ reason = "x" } }; 1 }
+  │                                      ────────────────────────── `Error::Bad` is made here
+3 │ x = try [a(1), b(1)] catch err { Error::Bad => 0 }
+  │     ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  │
+  ├ note: one is `{ code: Int }`, the other `{ reason: "x" }`
+  ╰ note: a member of an implicit enum is its name and its fields, so two of one name must have fields of the same names where they meet

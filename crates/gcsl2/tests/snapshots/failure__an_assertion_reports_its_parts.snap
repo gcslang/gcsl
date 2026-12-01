@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/failure.rs
+expression: "failure(\"let vm = { status = \\\"stopped\\\"; cpus = 2 }\\nassert vm.cpus == 4, \\\"the VM has the wrong number of CPUs\\\"\\nx = 1\")"
+---
+error: assertion failed: vm.cpus == 4
+         the VM has the wrong number of CPUs
+         vm.cpus is 2
+         vm is { status = "stopped"; cpus = 2 }
+  ╭▸ input:2:1
+  │
+2 │ assert vm.cpus == 4, "the VM has the wrong number of CPUs"
+  ╰╴━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ this was thrown, and nothing caught it

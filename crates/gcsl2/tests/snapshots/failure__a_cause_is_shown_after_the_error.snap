@@ -1,0 +1,20 @@
+---
+source: crates/gcsl2/tests/failure.rs
+expression: "failure(\"type Error::NotFound = { path: String }\\nimpl Error for Error::NotFound { fn message(): String { \\\"{this.path} was not found\\\" } }\\nfn load(path: String): Int { throw Error::NotFound{ path = path } }\\nfn config(): Int { try load(\\\"a.conf\\\") catch err { else => throw \\\"could not load the config\\\" from err } }\\nc = config()\")"
+---
+error: could not load the config
+  ╭▸ input:4:59
+  │
+4 │ fn config(): Int { try load("a.conf") catch err { else => throw "could not load the config" from err } }
+  │                                                           ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ this was thrown, and nothing caught it
+  ╰╴
+note: in this call
+  ╭▸ input:5:5
+  │
+5 │ c = config()
+  ╰╴    ────────
+note: it was thrown from this error: a.conf was not found
+  ╭▸ input:3:30
+  │
+3 │ fn load(path: String): Int { throw Error::NotFound{ path = path } }
+  ╰╴                             ────────────────────────────────────

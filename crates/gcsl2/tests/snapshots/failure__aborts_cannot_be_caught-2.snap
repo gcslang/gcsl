@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/failure.rs
+expression: "failure(\"x = try 2 ** (2 ** 21) catch 1\")"
+---
+error: this integer would be too large
+  ╭▸ input:1:9
+  │
+1 │ x = try 2 ** (2 ** 21) catch 1
+  │         ━━━━━━━━━━━━━━ the result would have more than 1048576 bits
+  │
+  ╰ note: integers are limited in size, so that one operation cannot exhaust memory

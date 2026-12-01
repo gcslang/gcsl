@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/failure.rs
+expression: "failure(&with_xs(\"fn f(): Int { xs[10]; 1 }\\nf()\"))"
+---
+error: this value is never used
+  ╭▸ input:2:15
+  │
+2 │ fn f(): Int { xs[10]; 1 }
+  │               ━━━━━━
+  │
+  ╰ note: it has no effect, so it would never be computed

@@ -1,0 +1,15 @@
+---
+source: crates/gcsl2/tests/failure.rs
+expression: "failure(\"fn port(text: String): Int { if text == \\\"\\\" { throw \\\"no port set\\\" }; 80 }\\np = port(\\\"\\\")\")"
+---
+error: no port set
+  ╭▸ input:1:46
+  │
+1 │ fn port(text: String): Int { if text == "" { throw "no port set" }; 80 }
+  │                                              ━━━━━━━━━━━━━━━━━━━ this was thrown, and nothing caught it
+  ╰╴
+note: in this call
+  ╭▸ input:2:5
+  │
+2 │ p = port("")
+  ╰╴    ────────

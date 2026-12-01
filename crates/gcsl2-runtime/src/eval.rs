@@ -1684,6 +1684,26 @@ impl<'p> Machine<'p> {
             NodeKind::Diverge(_) => {
                 unreachable!("the checker guarantees that an operand never gives a value")
             }
+            NodeKind::Report(report) => {
+                let shown: Vec<String> = self
+                    .values
+                    .split_off(self.values.len() - report.shown.len())
+                    .into_iter()
+                    .map(string)
+                    .map(|text| text.to_string())
+                    .collect();
+                let message = report.message.map(|_| string(self.pop()));
+                Ok(Value::String(
+                    crate::report::report(
+                        &report.condition,
+                        &report.texts,
+                        &shown,
+                        report.compares,
+                        message.as_deref(),
+                    )
+                    .into(),
+                ))
+            }
             // The guards' values are not used.
             NodeKind::Guarded(nodes) => {
                 let value = self.pop();

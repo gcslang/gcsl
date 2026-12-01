@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/failure.rs
+expression: "warned(\"try 1 // 0 catch err { Error::DivisionByZero => 0; Error::IndexOutOfRange => 1 }\")"
+---
+warning: this error cannot happen here
+  ╭▸ input:1:52
+  │
+1 │ try 1 // 0 catch err { Error::DivisionByZero => 0; Error::IndexOutOfRange => 1 }
+  ╰╴                                                   ━━━━━━━━━━━━━━━━━━━━━━ nothing in the `try` can throw `Error::IndexOutOfRange`
+
+value: 0

@@ -106,7 +106,7 @@ impl Checker {
             Expr::Ascribe(expr) => self.ascribe(expr),
             Expr::Throw(expr) => self.throw_expr(expr),
             Expr::Try(expr) => self.try_expr(expr),
-            Expr::Assert(expr) => self.not_built(expr.syntax(), "`assert` statements"),
+            Expr::Assert(expr) => self.assert_expr(expr),
         }
     }
 

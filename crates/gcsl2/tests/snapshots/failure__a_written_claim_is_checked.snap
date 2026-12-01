@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/failure.rs
+expression: "failure(\"fn f(n: Int): Int throws Error::Message { n // 0 }\\ng = f\")"
+---
+error: this definition can also throw `Error::DivisionByZero`
+  ╭▸ input:1:26
+  │
+1 │ fn f(n: Int): Int throws Error::Message { n // 0 }
+  │                          ━━━━━━━━━━━━━━ it is written to throw `Error::Message`
+  │
+  ╰ help: add `Error::DivisionByZero` to what it is written to throw, or catch it in the body

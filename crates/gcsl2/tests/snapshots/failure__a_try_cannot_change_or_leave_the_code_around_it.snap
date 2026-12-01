@@ -1,0 +1,30 @@
+---
+source: crates/gcsl2/tests/failure.rs
+expression: "failure(\"mut x = 1\\ny = try { x := 2 } catch {}\\nfn f(): Int { try { return 1 } catch 2 }\")"
+---
+warning: this `try` is around code that cannot fail
+  ╭▸ input:2:5
+  │
+2 │ y = try { x := 2 } catch {}
+  │     ━━━
+  │
+  ╰ note: nothing in it can throw, so its `catch` never runs
+
+error: a `try` cannot change `x`, which is declared outside it
+  ╭▸ input:2:11
+  │
+1 │ mut x = 1
+  │     ─ declared here
+2 │ y = try { x := 2 } catch {}
+  │           ━
+  │
+  ├ note: if the `try` failed part of the way through, the change would be half made
+  ╰ help: give the `try`'s value to the binding instead, as in `x := try … catch …`
+
+error: `return` cannot leave a `try` or a `catch`
+  ╭▸ input:3:21
+  │
+3 │ fn f(): Int { try { return 1 } catch 2 }
+  │                     ━━━━━━━━
+  │
+  ╰ note: a `try` gives a value of its own: return it after the `try`

@@ -1,0 +1,21 @@
+---
+source: crates/gcsl2/tests/failure.rs
+expression: "failure(&with_xs(\"fn get(i: Int): Int { xs[i] }\\nfn wrapped(): Int { try get(5) catch err { else => throw err } }\\nw = wrapped()\"))"
+---
+error: this index is out of range
+  ╭▸ input:2:26
+  │
+2 │ fn get(i: Int): Int { xs[i] }
+  │                          ━ this is 5, but the list has 2 items
+  │
+  ╰ note: a negative index counts from the end, so `-1` is the last
+note: in this call
+  ╭▸ input:3:25
+  │
+3 │ fn wrapped(): Int { try get(5) catch err { else => throw err } }
+  ╰╴                        ──────
+note: in this call
+  ╭▸ input:4:5
+  │
+4 │ w = wrapped()
+  ╰╴    ─────────

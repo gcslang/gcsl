@@ -84,6 +84,10 @@ fn nothing_is_kept_once_the_value_is_dropped() {
         // what they are bound to.
         "impl Int { fn next(): Int { this + 1 } }\nlet mut t = 0\nfor _i in 0..1000 { t := t.next() }\nt",
         "let mut t = \"\"\nfor i in 0..1000 { let x: ToString = i\nt := x.toString() }\nt",
+        // A `try` frees what its body made, whichever side it gives, and
+        // so does a failure, which values it abandons remember.
+        "let xs: List<Int> = [1, 2]\nlet mut t = 0\nfor i in 0..1000 { t += try xs[i % 3] catch err { Error::IndexOutOfRange => 0 } }\nt",
+        "let xs: List<Int> = [1, 2]\nx = for i in 0..1000 { try { { a = xs[i % 3]; b = i } } catch { { a = 0; b = 0 } } }",
     ] {
         let (_, left) = measure(program);
         assert_eq!(left, 0, "`{program}` left {left} values alive");
@@ -164,6 +168,22 @@ fn calls_keep_only_what_is_still_needed() {
     // Each call's run of its body is let go once its result is computed.
     let program = |n: usize| {
         format!("fn step(x: Int) {{ x + 1 }}\nlet mut n = 0\nwhile n < {n} {{ n := step(n) }}\nn")
+    };
+    let (small, _) = measure(&program(100));
+    let (large, _) = measure(&program(100_000));
+    assert!(
+        large <= small,
+        "100 iterations kept {small} values at once, but 100,000 kept {large}"
+    );
+}
+
+#[test]
+fn a_try_in_a_loop_keeps_only_what_is_still_needed() {
+    // Every third iteration's `try` fails and gives its `catch`'s value.
+    let program = |n: usize| {
+        format!(
+            "let xs: List<Int> = [1, 2]\nlet mut n = 0\nwhile n < {n} {{ n := try xs[n % 3] + n catch n + 1 }}\nn"
+        )
     };
     let (small, _) = measure(&program(100));
     let (large, _) = measure(&program(100_000));

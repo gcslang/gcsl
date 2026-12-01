@@ -1,0 +1,332 @@
+//! `assert`, and explaining a condition by its parts.
+//!
+//! `assert condition` throws `Error::Assertion` if the condition is false.
+//! The error carries the condition as written and the value of each of its
+//! parts: the operands of its outermost operator, and the names inside
+//! them. Its message is a report of them, made while the program runs:
+//! see [`ReportNode`].
+//!
+//! The parts are found by [`condition_parts`], from the condition's syntax
+//! alone, and are checked a second time where the condition is false, so
+//! that the report is computed only then. Pure code gives the same value
+//! each time, so this shows the values the condition saw. A part is
+//! checked again rather than shared with the condition so that what the
+//! condition narrows, as in `x != none and x > 0`, narrows it in the same
+//! way. `inspect.explain` can use the same parts once it exists.
+//!
+//! [`ReportNode`]: gcsl2_runtime::ir::ReportNode
+
+use std::sync::Arc;
+
+use gcsl2_diagnostics::{Diagnostic, Span};
+use gcsl2_runtime::ir::{
+    FieldSource, ListNode, ListSource, NodeId, NodeKind, ObjectNode, ReportNode,
+};
+use gcsl2_runtime::{Shape, Value};
+use gcsl2_syntax::ast::{Arg, AssertExpr, CompareOp, Expr};
+use gcsl2_syntax::{SyntaxKind, SyntaxNode};
+
+use crate::function::unparenthesized;
+use crate::{Checker, SlotAt, Ty, Typed};
+
+/// The parts of a condition a report shows, in order: the operands of its
+/// outermost operator, then the names inside them that are not operands
+/// themselves, each once. Also whether the condition compares its first
+/// two parts for equality.
+pub(crate) fn condition_parts(condition: &Expr) -> (Vec<Expr>, bool) {
+    let condition = unparenthesized(condition);
+    let mut compares = false;
+    let operands: Vec<Expr> = match &condition {
+        Expr::Comparison(comparison) => {
+            let ops: Vec<CompareOp> = comparison.operators().map(|(op, _)| op).collect();
+            compares = matches!(ops[..], [CompareOp::Eq | CompareOp::Ne]);
+            comparison.operands().collect()
+        }
+        Expr::Binary(binary) => {
+            let (first, steps) = binary.chain();
+            first
+                .into_iter()
+                .chain(steps.into_iter().filter_map(|(_, _, operand)| operand))
+                .collect()
+        }
+        Expr::Prefix(prefix) => prefix.operand().into_iter().collect(),
+        Expr::Is(is) => is.operand().into_iter().collect(),
+        Expr::Field(field) => field.object().into_iter().collect(),
+        Expr::Call(call) => call
+            .args()
+            .map(|list| {
+                list.args()
+                    .filter_map(|arg| match arg {
+                        Arg::Positional(expr) => Some(expr),
+                        Arg::Named(named) => named.value(),
+                        Arg::Spread(_) => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let mut parts = operands.clone();
+    let mut seen: Vec<String> = operands
+        .iter()
+        .map(|operand| operand.syntax().text().to_string())
+        .collect();
+    for operand in &operands {
+        for name in names_in(operand.syntax()) {
+            let text = name.syntax().text().to_string();
+            if !seen.contains(&text) {
+                seen.push(text);
+                parts.push(name);
+            }
+        }
+    }
+    (parts, compares)
+}
+
+/// The names read as values in `node`, in order: not the names of fields
+/// after a dot, of callees, or in types, and none inside a lambda, whose
+/// parameters are its own.
+fn names_in(node: &SyntaxNode) -> Vec<Expr> {
+    let mut names = Vec::new();
+    let mut stack = vec![node.clone()];
+    while let Some(node) = stack.pop() {
+        if node.kind() == SyntaxKind::LambdaExpr {
+            continue;
+        }
+        if node.kind() == SyntaxKind::NameRef && is_value_name(&node) {
+            names.extend(Expr::cast(node.clone()));
+            continue;
+        }
+        // In reverse, so that they come out in order.
+        let children: Vec<SyntaxNode> = node.children().collect();
+        stack.extend(children.into_iter().rev());
+    }
+    names
+}
+
+/// Whether `name`, a name, is read as a value where it is.
+fn is_value_name(name: &SyntaxNode) -> bool {
+    let Some(parent) = name.parent() else {
+        return true;
+    };
+    let first_child = parent.children().next().as_ref() == Some(name);
+    match parent.kind() {
+        // `object.field`: only the object.
+        SyntaxKind::FieldExpr | SyntaxKind::CallExpr | SyntaxKind::IsExpr => first_child,
+        SyntaxKind::UnionType
+        | SyntaxKind::OptionalType
+        | SyntaxKind::GenericType
+        | SyntaxKind::GenericExpr
+        | SyntaxKind::TupleType
+        | SyntaxKind::ObjectType
+        | SyntaxKind::ObjectTypeField
+        | SyntaxKind::CallableType
+        | SyntaxKind::TypeList
+        | SyntaxKind::Path
+        | SyntaxKind::ConstructExpr => false,
+        _ => true,
+    }
+}
+
+impl Checker {
+    /// `assert condition`, perhaps with a message, or an error to throw in
+    /// place of `Error::Assertion`, after a comma.
+    pub(crate) fn assert_expr(&mut self, expr: &AssertExpr) -> Typed {
+        let span = self.span(expr.syntax());
+        let Some(condition_expr) = expr.condition() else {
+            return Typed::ERROR;
+        };
+        let condition_span = self.span(condition_expr.syntax());
+        let condition = self.expr(&condition_expr);
+        let facts = self.facts(&condition_expr);
+        let message = expr.message().map(|message| {
+            let span = self.span(message.syntax());
+            (span, self.expr(&message))
+        });
+        let ok = match &condition.ty {
+            Ty::Error | Ty::Never => false,
+            ty if ty.is_bool() => true,
+            ty => {
+                self.report(
+                    Diagnostic::error(
+                        format!("`assert` checks a `Bool`, not {}", ty.with_article()),
+                        condition_span,
+                    )
+                    .with_primary_label(format!("this is {}", ty.with_article())),
+                );
+                false
+            }
+        };
+        let error_ty = self.error_ty();
+        // A message is a `String` added to the report, or an error thrown
+        // in place of `Error::Assertion`.
+        let thrown_instead = match &message {
+            Some((message_span, typed)) => match &error_ty {
+                _ if typed.ty == Ty::Error => return Typed::ERROR,
+                Some(error) if typed.ty.fits(error) && typed.ty != Ty::Never => {
+                    self.report_implicit_conflicts(&typed.ty, *message_span);
+                    self.throws(&typed.ty);
+                    Some(typed.node)
+                }
+                _ if typed.ty.fits(&Ty::String) => None,
+                _ => {
+                    self.report(
+                        Diagnostic::error(
+                            format!(
+                                "after `assert`'s comma comes a message or an error, not {}",
+                                typed.ty.with_article()
+                            ),
+                            *message_span,
+                        )
+                        .with_help("write a message, as in `assert x > 0, \"x must be positive\"`, or an error, as in `assert x > 0, Error::BadX{ x = x }`"),
+                    );
+                    return Typed::ERROR;
+                }
+            },
+            None => None,
+        };
+        let (Some(condition_node), true, Some(_)) = (condition.node, ok, error_ty) else {
+            return Typed::ERROR;
+        };
+        // Where the condition is false, what made it false holds.
+        let narrowings = self.narrowings.len();
+        self.assume(&facts.when_false);
+        let error = match thrown_instead {
+            Some(node) => node,
+            None => {
+                let detail = message.and_then(|(_, typed)| typed.node);
+                self.assertion(&condition_expr, detail, span)
+            }
+        };
+        self.narrowings.truncate(narrowings);
+        let (Some(error), true) = (error, ok) else {
+            return Typed::ERROR;
+        };
+        let throw = self.add(NodeKind::Throw(error, None), span);
+        let fine = self.empty_object(span);
+        let node = self.add(
+            NodeKind::If {
+                condition: condition_node,
+                branches: [fine.node.expect("an object has a node"), throw],
+            },
+            span,
+        );
+        // After it, what made it true holds, once it has run, which it has
+        // if it is a guard: see `block`.
+        self.guard_facts = Some(facts.when_true.clone());
+        Typed::new(node, Ty::empty_object())
+    }
+
+    /// The `Error::Assertion` of `condition`, a condition that is false,
+    /// with `detail`, the message written for it, if any: its text, its
+    /// parts, each with its text and value, and the report. `None` if the
+    /// prelude has no `Error::Assertion`.
+    fn assertion(
+        &mut self,
+        condition: &Expr,
+        detail: Option<NodeId>,
+        span: Span,
+    ) -> Option<NodeId> {
+        let Some(Ty::Named(member)) = self.prelude_member_ty("Assertion") else {
+            return None;
+        };
+        self.throws(&Ty::Named(member.clone()));
+        let (parts, compares) = condition_parts(condition);
+        // Each part is checked again, without reporting what checking it
+        // the first time reported already.
+        let reported = self.diagnostics.len();
+        let mut checked: Vec<(Arc<str>, SlotAt)> = Vec::new();
+        for part in &parts {
+            let typed = self.expr(part);
+            if let Some(node) = typed.node {
+                let text: Arc<str> = part.syntax().text().to_string().into();
+                checked.push((text, self.slot(node)));
+            }
+        }
+        self.diagnostics.truncate(reported);
+        let condition_text: Arc<str> = condition.syntax().text().to_string().into();
+        let text = |this: &mut Self, text: &Arc<str>| {
+            let node = this.add(NodeKind::Const(Value::String(text.clone())), span);
+            this.slot(node)
+        };
+        // The parts, as a list of `{ text; value }`.
+        let items: Vec<ListSource> = checked
+            .iter()
+            .map(|(part, slot)| {
+                let text = text(self, part);
+                let object = self.object_of(&[("text", text), ("value", *slot)], span);
+                let object = self.slot(object);
+                ListSource::Slot(self.slot_ref(object))
+            })
+            .collect();
+        let list = self.add(
+            NodeKind::List(ListNode {
+                spreads: Vec::new(),
+                items,
+            }),
+            span,
+        );
+        let list = self.slot(list);
+        // The report, from the parts' debug forms.
+        let shown: Vec<NodeId> = checked
+            .iter()
+            .map(|(_, slot)| {
+                let load = self.load(*slot, span);
+                self.add(NodeKind::DebugString(load), span)
+            })
+            .collect();
+        let detail_slot = detail.map(|node| self.slot(node));
+        let message = detail_slot.map(|slot| self.load(slot, span));
+        let report = self.add(
+            NodeKind::Report(Box::new(ReportNode {
+                condition: condition_text.clone(),
+                texts: checked.iter().map(|(text, _)| text.clone()).collect(),
+                shown,
+                compares,
+                message,
+            })),
+            span,
+        );
+        let report = self.slot(report);
+        let condition_slot = text(self, &condition_text);
+        let detail = match detail_slot {
+            Some(slot) => slot,
+            None => {
+                let none = self.add(NodeKind::Const(Value::None), span);
+                self.slot(none)
+            }
+        };
+        let payload = self.object_of(
+            &[
+                ("condition", condition_slot),
+                ("parts", list),
+                ("detail", detail),
+                ("report", report),
+            ],
+            span,
+        );
+        Some(self.add(NodeKind::Mark(payload, Arc::new(member.mark())), span))
+    }
+
+    /// An object of `fields`, each named and held in a slot, in order.
+    fn object_of(&mut self, fields: &[(&str, SlotAt)], span: Span) -> NodeId {
+        let names: Vec<gcsl2_runtime::FieldName> = fields
+            .iter()
+            .map(|(name, _)| crate::ty::field_name(&Arc::from(*name)))
+            .collect();
+        let sources = fields
+            .iter()
+            .map(|(_, slot)| FieldSource::Slot(self.slot_ref(*slot)))
+            .collect();
+        self.add(
+            NodeKind::Object(ObjectNode {
+                keys: Vec::new(),
+                dynamic: Vec::new(),
+                shape: Arc::new(Shape::new(names)),
+                spreads: Vec::new(),
+                fields: sources,
+            }),
+            span,
+        )
+    }
+}

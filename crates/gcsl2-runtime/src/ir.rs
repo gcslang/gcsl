@@ -438,6 +438,28 @@ pub struct LoopNode {
     pub keys: Option<Arc<KeyFilter>>,
 }
 
+/// How to report a condition that does not hold, as `assert` does.
+///
+/// Its operands are strings: the debug form of each part of the condition,
+/// in order, then the message written for it, if there is one. The report
+/// says the condition, then each part's text and value, leaving out a part
+/// whose text is its value, as a literal's is. When the condition compares
+/// its first two parts for equality, and their values are long, it shows
+/// where they differ.
+#[derive(Clone, Debug)]
+pub struct ReportNode {
+    /// The condition, as written.
+    pub condition: Arc<str>,
+    /// Each part, as written.
+    pub texts: Vec<Arc<str>>,
+    /// The debug forms of the parts' values, in order.
+    pub shown: Vec<NodeId>,
+    /// Whether the condition compares the first two parts for equality.
+    pub compares: bool,
+    /// The message written for the condition, if there is one.
+    pub message: Option<NodeId>,
+}
+
 /// How to run a `try`.
 ///
 /// Its body is run, with no inputs, when the `try`'s value is first
@@ -902,6 +924,9 @@ pub enum NodeKind {
     /// needed, with the parts of it that can fail computed too, or, if
     /// anything the body runs fails, the error's: see [`TryNode`].
     Try(Box<TryNode>),
+    /// The report of a condition that does not hold, as a string, made from
+    /// the debug forms of its parts: see [`ReportNode`].
+    Report(Box<ReportNode>),
     /// The value of the last node, once each node before it, a guard, has
     /// been computed, in order: a statement written for the check it
     /// makes, which runs before its block gives its value. There are at
@@ -986,6 +1011,7 @@ impl NodeKind {
             NodeKind::Chain(operands, _)
             | NodeKind::Diverge(operands)
             | NodeKind::Guarded(operands) => (None, None, operands),
+            NodeKind::Report(report) => (None, report.message, &report.shown),
             NodeKind::Interpolate { values, .. } => (None, None, values),
         };
         first

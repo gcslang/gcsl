@@ -361,7 +361,19 @@ impl Checker {
             },
         );
         // After a branch that never finishes, what chose the other holds,
-        // unless the other changed the binding it is about.
+        // unless the other changed the binding it is about. A branch that
+        // always throws never finishes either.
+        let throws = [
+            then.value.ty == Ty::Never && then.value.node.is_some(),
+            otherwise.value.ty == Ty::Never && otherwise.value.node.is_some(),
+        ];
+        // That holds only once the `if` has run, which it has if it is a
+        // guard: see `block`.
+        match [diverges[0] || throws[0], diverges[1] || throws[1]] {
+            [true, false] if !diverges[0] => self.guard_facts = Some(facts.when_false.clone()),
+            [false, true] if !diverges[1] => self.guard_facts = Some(facts.when_true.clone()),
+            _ => {}
+        }
         match diverges {
             [true, false] => self.assume(&facts.when_false),
             [false, true] => self.assume(&facts.when_true),

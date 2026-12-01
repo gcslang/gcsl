@@ -14,6 +14,7 @@ mod int;
 pub mod ir;
 mod key;
 mod lazy;
+mod report;
 pub mod types;
 mod value;
 

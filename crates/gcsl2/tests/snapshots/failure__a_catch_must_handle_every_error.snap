@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/failure.rs
+expression: "failure(&with_xs(\"x = try xs[5] // xs[0] catch err { Error::DivisionByZero => 0 }\"))"
+---
+error: this `catch` does not handle every error
+  ╭▸ input:2:30
+  │
+2 │ x = try xs[5] // xs[0] catch err { Error::DivisionByZero => 0 }
+  │                              ━━━ this can also be `Error::IndexOutOfRange`
+  │
+  ╰ help: add an arm for what is missing, or an `else` arm, as in `else => throw err`

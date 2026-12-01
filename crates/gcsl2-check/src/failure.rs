@@ -123,6 +123,11 @@ impl Checker {
     }
 
     /// The member of the prelude's `Error` named `name`, which it declares.
+    pub(crate) fn prelude_member_ty(&self, name: &str) -> Option<Ty> {
+        self.prelude_member(name)
+    }
+
+    /// The member of the prelude's `Error` named `name`, which it declares.
     fn prelude_member(&self, name: &str) -> Option<Ty> {
         let def = self.prelude.members.get(name)?;
         Some(Ty::Named(Arc::new(NamedTy::new(def.clone(), Vec::new()))))
@@ -808,4 +813,5 @@ pub(crate) const LANGUAGE_MEMBERS: &[&str] = &[
     "DuplicateKey",
     "WrongThis",
     "DependsOnItself",
+    "Assertion",
 ];

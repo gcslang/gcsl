@@ -121,3 +121,17 @@ type Error::DependsOnItself = {}
 impl Error for Error::DependsOnItself {
     fn message(): String { "a value depends on itself" }
 }
+
+# A condition that `assert` found false: the condition as written, each of
+# its parts with its value, the message written for it, if any, and a
+# report of them.
+type Error::Assertion = {
+    condition: String
+    parts: List<{ text: String; value: Any }>
+    detail: String?
+    report: String
+}
+
+impl Error for Error::Assertion {
+    fn message(): String { this.report }
+}

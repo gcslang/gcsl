@@ -350,7 +350,9 @@ impl Checker {
                     let exits_before = self.exit_count();
                     self.control = control;
                     self.begin_errors();
+                    self.guard_facts = None;
                     let typed = stmt.expr().map_or(Typed::ERROR, |expr| self.expr(&expr));
+                    let guard_facts = self.guard_facts.take();
                     let errors = self.end_errors();
                     self.control = false;
                     let throws = errors.can_throw();
@@ -380,6 +382,9 @@ impl Checker {
                         let slot = self.slot(node);
                         if !self.plan_guard(control, slot) {
                             guards.push(slot);
+                        }
+                        if let Some(facts) = guard_facts {
+                            self.assume(&facts);
                         }
                     }
                     exprs.push((index, stmt.clone(), typed, purposeful));

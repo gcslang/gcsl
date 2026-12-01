@@ -174,10 +174,24 @@ impl Checker {
                 } else {
                     format!("the arms above take every `{pattern}`")
                 };
-                self.report(
+                let can_happen = |error: &Ty| {
+                    error.fits(&scrutinee.ty)
+                        || scrutinee
+                            .ty
+                            .members()
+                            .iter()
+                            .any(|caught| caught.fits(error))
+                };
+                let diagnostic = if subject.what == "catch"
+                    && !pattern.members().iter().any(can_happen)
+                {
+                    Diagnostic::warning("this error cannot happen here", pattern_span)
+                        .with_primary_label(format!("nothing in the `try` can throw `{pattern}`"))
+                } else {
                     Diagnostic::warning("this arm never runs", pattern_span)
-                        .with_primary_label(label),
-                );
+                        .with_primary_label(label)
+                };
+                self.report(diagnostic);
             }
             let facts: Vec<_> = name
                 .iter()

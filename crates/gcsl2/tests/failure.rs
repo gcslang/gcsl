@@ -136,3 +136,155 @@ fn errors_flow_through_callables() {
 fn a_try_around_code_that_cannot_fail_is_warned_about() {
     insta::assert_snapshot!(warned("try 1 + 1 catch 0"));
 }
+
+#[test]
+fn a_guard_runs_before_its_block_gives_its_value() {
+    // Reading a field declared above a guard still runs the guard first.
+    insta::assert_snapshot!(failure(
+        "o = { a = 1; if a == 1 { throw \"guarded\" }; b = 2 }\nx = o.a"
+    ));
+    // A guard is as lazy as the call it is in: writing the call runs
+    // nothing.
+    assert_eq!(
+        value(
+            "fn check(n: Int): Int { if n < 0 { throw \"negative\" }; n }\nlet _unused = check(-1)\n1"
+        ),
+        "1"
+    );
+    // A `let` is never a guard.
+    assert_eq!(
+        value(&with_xs("fn f(): Int { let _y = xs[10]; 1 }\nf()")),
+        "1"
+    );
+}
+
+#[test]
+fn a_plain_value_that_can_throw_is_still_never_used() {
+    insta::assert_snapshot!(failure(&with_xs("fn f(): Int { xs[10]; 1 }\nf()")));
+}
+
+#[test]
+fn assert() {
+    values(&[
+        (
+            "fn half(n: Int): Int {\n    assert n % 2 == 0\n    n // 2\n}\nhalf(10)",
+            "5",
+        ),
+        (
+            "fn half(n: Int): Int {\n    assert n % 2 == 0\n    n // 2\n}\ntry half(3) catch err { Error::Assertion => err.condition }",
+            "\"n % 2 == 0\"",
+        ),
+        // An error after the comma is thrown in its place.
+        (
+            "let port = 0\nfn check(): {} { assert port > 0, Error::BadPort{ port = port } }\ntry check() catch err { Error::BadPort => err.port }",
+            "0",
+        ),
+        // `assert` narrows for the rest of the block.
+        (
+            "fn f(x: Int?): Int {\n    assert x != none\n    x + 1\n}\nf(1)",
+            "2",
+        ),
+    ]);
+}
+
+#[test]
+fn an_assertion_reports_its_parts() {
+    insta::assert_snapshot!(failure(
+        "let vm = { status = \"stopped\"; cpus = 2 }\nassert vm.cpus == 4, \"the VM has the wrong number of CPUs\"\nx = 1"
+    ));
+    // Long values are shown as a difference.
+    insta::assert_snapshot!(failure(
+        "let a = \"the quick brown fox jumps over the lazy dog and runs\"\nlet b = \"the quick brown fox jumps over the lazy cat and runs\"\nassert a == b\nx = 1"
+    ));
+}
+
+#[test]
+fn a_throwing_branch_narrows_what_follows_it() {
+    assert_eq!(
+        value(
+            "fn f(x: Int?): Int { if x == none { throw \"no x\" }; x + 1 }\n[f(1), try f(none) catch -1]"
+        ),
+        "[2, -1]"
+    );
+}
+
+#[test]
+fn throwing_a_caught_error_again_keeps_its_trace() {
+    insta::assert_snapshot!(failure(&with_xs(
+        "fn get(i: Int): Int { xs[i] }\nfn wrapped(): Int { try get(5) catch err { else => throw err } }\nw = wrapped()"
+    )));
+}
+
+#[test]
+fn a_cause_is_shown_after_the_error() {
+    insta::assert_snapshot!(failure(
+        "type Error::NotFound = { path: String }\nimpl Error for Error::NotFound { fn message(): String { \"{this.path} was not found\" } }\nfn load(path: String): Int { throw Error::NotFound{ path = path } }\nfn config(): Int { try load(\"a.conf\") catch err { else => throw \"could not load the config\" from err } }\nc = config()"
+    ));
+}
+
+#[test]
+fn aborts_cannot_be_caught() {
+    insta::assert_snapshot!(failure(
+        "fn f(n: Int): Int { f(n + 1) }\nx = try f(0) catch 1"
+    ));
+    insta::assert_snapshot!(failure("x = try 2 ** (2 ** 21) catch 1"));
+}
+
+#[test]
+fn a_try_leaves_alone_what_cannot_fail() {
+    // An endless stream, which a `try` that computed it would never
+    // finish.
+    assert_eq!(
+        warned(
+            "type Stream = { head: Int; tail: Stream }\nfn nat(n: Int): Stream { { head = n; tail = nat(n + 1) } }\nlet s = try nat(0) catch { head = -1; tail = nat(0) }\ns.tail.tail.head"
+        )
+        .rsplit("value: ")
+        .next(),
+        Some("2")
+    );
+}
+
+#[test]
+fn implicit_members_that_meet_must_agree() {
+    insta::assert_snapshot!(failure(
+        "fn a(n: Int): Int { if n > 0 { throw Error::Bad{ code = n } }; 1 }\nfn b(n: Int): Int { if n > 0 { throw Error::Bad{ reason = \"x\" } }; 1 }\nx = try [a(1), b(1)] catch err { Error::Bad => 0 }"
+    ));
+}
+
+#[test]
+fn a_catch_must_handle_every_error() {
+    insta::assert_snapshot!(failure(&with_xs(
+        "x = try xs[5] // xs[0] catch err { Error::DivisionByZero => 0 }"
+    )));
+    // An arm for an error that cannot happen is warned about.
+    insta::assert_snapshot!(warned(
+        "try 1 // 0 catch err { Error::DivisionByZero => 0; Error::IndexOutOfRange => 1 }"
+    ));
+}
+
+#[test]
+fn a_written_claim_is_checked() {
+    insta::assert_snapshot!(failure(
+        "fn f(n: Int): Int throws Error::Message { n // 0 }\ng = f"
+    ));
+    assert_eq!(
+        value(
+            "fn f(n: Int): Int throws Error::DivisionByZero { 10 // n }\ntry f(0) catch err { Error::DivisionByZero => -1 }"
+        ),
+        "-1"
+    );
+}
+
+#[test]
+fn a_try_cannot_change_or_leave_the_code_around_it() {
+    insta::assert_snapshot!(failure(
+        "mut x = 1\ny = try { x := 2 } catch {}\nfn f(): Int { try { return 1 } catch 2 }"
+    ));
+}
+
+#[test]
+fn an_uncaught_message_is_its_message() {
+    insta::assert_snapshot!(failure(
+        "fn port(text: String): Int { if text == \"\" { throw \"no port set\" }; 80 }\np = port(\"\")"
+    ));
+}

@@ -47,6 +47,7 @@
 mod block;
 mod control;
 mod convert;
+mod explain;
 mod expr;
 mod failure;
 mod flow;
@@ -166,6 +167,7 @@ pub fn check(file: FileId, parse: &Parse, prelude: Option<(FileId, &Parse)>) -> 
         throwing: vec![failure::Errors::none()],
         trying: false,
         last_given: None,
+        guard_facts: None,
         callee_binding: None,
         body_kinds: std::collections::HashMap::new(),
         body_fails: std::collections::HashMap::new(),
@@ -366,6 +368,9 @@ pub(crate) struct Checker {
     /// What the argument last given to a parameter was, as far as what a
     /// call throws is concerned.
     last_given: Option<failure::GivenArg>,
+    /// What the statement just checked tells about types after it, once it
+    /// has run: so, if it is a guard.
+    guard_facts: Option<Vec<flow::Fact>>,
     /// The binding a call's callee names, if it is a name.
     callee_binding: Option<block::BindingId>,
     /// What each body that is not a function's is.

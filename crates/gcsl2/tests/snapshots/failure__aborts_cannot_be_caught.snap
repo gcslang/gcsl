@@ -1,0 +1,24 @@
+---
+source: crates/gcsl2/tests/failure.rs
+expression: "failure(\"fn f(n: Int): Int { f(n + 1) }\\nx = try f(0) catch 1\")"
+---
+warning: this `try` is around code that cannot fail
+  ╭▸ input:2:5
+  │
+2 │ x = try f(0) catch 1
+  │     ━━━
+  │
+  ╰ note: nothing in it can throw, so its `catch` never runs
+
+error: calls are nested too deeply
+  ╭▸ input:1:21
+  │
+1 │ fn f(n: Int): Int { f(n + 1) }
+  │                     ━━━━━━━━ this call is 100000 calls deep
+  │
+  ╰ note: a function that calls itself must stop calling itself at some point
+note: in this call
+  ╭▸ input:2:9
+  │
+2 │ x = try f(0) catch 1
+  ╰╴        ────
