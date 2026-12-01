@@ -1,0 +1,36 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"f(1, name = 2, ...xs)(3)\")"
+---
+Root@0..24
+  ExprStmt@0..24
+    CallExpr@0..24
+      CallExpr@0..21
+        NameRef@0..1
+          Ident@0..1 "f"
+        ArgList@1..21
+          LParen@1..2 "("
+          Literal@2..3
+            IntNumber@2..3 "1"
+          Comma@3..4 ","
+          Whitespace@4..5 " "
+          NamedArg@5..13
+            Name@5..9
+              Ident@5..9 "name"
+            Whitespace@9..10 " "
+            Eq@10..11 "="
+            Whitespace@11..12 " "
+            Literal@12..13
+              IntNumber@12..13 "2"
+          Comma@13..14 ","
+          Whitespace@14..15 " "
+          Spread@15..20
+            Dot3@15..18 "..."
+            NameRef@18..20
+              Ident@18..20 "xs"
+          RParen@20..21 ")"
+      ArgList@21..24
+        LParen@21..22 "("
+        Literal@22..23
+          IntNumber@22..23 "3"
+        RParen@23..24 ")"

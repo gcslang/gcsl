@@ -8,4 +8,4 @@ error: objects cannot be compared yet
 1 │ {} == {}
   │ ━━━━━━━━
   │
-  ╰ note: objects will be comparable once object types are built
+  ╰ note: comparing objects is not built yet

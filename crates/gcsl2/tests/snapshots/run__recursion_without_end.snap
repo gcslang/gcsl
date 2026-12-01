@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"fn f(n: Int): Int { f(n + 1) }\\nf(0)\")"
+---
+error: calls are nested too deeply
+  ╭▸ input:1:21
+  │
+1 │ fn f(n: Int): Int { f(n + 1) }
+  │                     ━━━━━━━━ this call is 100000 calls deep
+  │
+  ╰ note: a function that calls itself must stop calling itself at some point

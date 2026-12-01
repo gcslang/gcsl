@@ -47,6 +47,11 @@ impl Sequence {
 /// What went wrong while evaluating.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ErrorKind {
+    /// A value needed itself to be computed.
+    DependsOnItself,
+    /// Calls nested deeper than [`MAX_CALL_DEPTH`](crate::MAX_CALL_DEPTH)
+    /// allows, as a function that calls itself without end does.
+    CallTooDeep,
     /// An arithmetic operation failed.
     Arith(ArithError),
     /// An index was past either end of a list or string.
@@ -105,6 +110,22 @@ impl EvalError {
         };
         let arith = match &self.kind {
             ErrorKind::Arith(arith) => *arith,
+            ErrorKind::DependsOnItself => {
+                return error(
+                    "this value depends on itself",
+                    "computing this needs this value",
+                )
+                .with_note(
+                    "a function that reads a binding can be called while that binding is computed",
+                );
+            }
+            ErrorKind::CallTooDeep => {
+                return error(
+                    "calls are nested too deeply",
+                    &format!("this call is {} calls deep", crate::eval::MAX_CALL_DEPTH),
+                )
+                .with_note("a function that calls itself must stop calling itself at some point");
+            }
             ErrorKind::IndexOutOfRange {
                 index,
                 sequence,

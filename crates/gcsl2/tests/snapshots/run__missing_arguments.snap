@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"fn g(x: Int, y: Int) { x + y }\\ng()\")"
+---
+error: this call is missing the parameters `x` and `y`
+  ╭▸ input:2:1
+  │
+2 │ g()
+  │ ━━━
+  │
+  ╰ note: it calls `(x: Int, y: Int): Int`

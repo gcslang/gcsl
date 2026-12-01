@@ -1,0 +1,26 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"if f(x) { 1 }\")"
+---
+Root@0..13
+  ExprStmt@0..13
+    IfExpr@0..13
+      IfKw@0..2 "if"
+      Whitespace@2..3 " "
+      CallExpr@3..7
+        NameRef@3..4
+          Ident@3..4 "f"
+        ArgList@4..7
+          LParen@4..5 "("
+          NameRef@5..6
+            Ident@5..6 "x"
+          RParen@6..7 ")"
+      Whitespace@7..8 " "
+      BlockExpr@8..13
+        LBrace@8..9 "{"
+        Whitespace@9..10 " "
+        ExprStmt@10..11
+          Literal@10..11
+            IntNumber@10..11 "1"
+        Whitespace@11..12 " "
+        RBrace@12..13 "}"

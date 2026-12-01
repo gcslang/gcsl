@@ -9,19 +9,29 @@
 //!
 //! # Bodies and runs
 //!
-//! A program's code is divided into [`Body`]s: the file is one, and so is
-//! the body of each loop, which runs once per iteration. Each run of a body
+//! A program's code is divided into [`Body`]s: the file is one, so is the
+//! body of each loop, which runs once per iteration, and so is the body of
+//! each function, which runs once per call. Each run of a body
 //! has a slot for each of the body's bindings. Code reads a slot of the run
 //! it is in, or of a run of a body around it, by counting how many bodies
 //! out it is: see [`SlotRef`]. Every node belongs to one body.
 //!
-//! A body's code runs from its entry node, the program's root or a loop's
-//! control, and from its slots' initializers. For each of these, the
+//! A body's code runs from its entry node, the program's root, a loop's
+//! control or a function's result, and from its slots' initializers. For each of these, the
 //! program lists the slots it can read, its captures: those its nodes load,
 //! or put in an object or list, and those a loop in it gives its body or
 //! its body reads from outside. A run of code holds only those slots' lazy
 //! values, so a slot nothing can read any more is freed, and a loop's
 //! iterations do not keep each other alive.
+//!
+//! # Functions
+//!
+//! A function's value captures the slots its body reads from around it.
+//! A reference to a function, including one from its own body or another
+//! function's, makes the value anew from the slots of the code it is in.
+//! So a function never captures itself, and functions that call each other
+//! read what each of them needs: the slots a body reads are found by
+//! repeating the search until nothing more is found.
 
 use std::sync::Arc;
 
@@ -92,6 +102,15 @@ impl SlotRef {
 pub struct Body {
     inputs: u32,
     initializers: Vec<NodeId>,
+    /// The node a function's body gives its result from; see
+    /// [`ProgramBuilder::set_entry`].
+    entry_node: Option<NodeId>,
+    /// For each input that can be left out, the slot whose value it takes
+    /// then, as a parameter with a default does.
+    defaults: Vec<(u32, Slot)>,
+    /// Whether the body is a function in an object, whose first input is
+    /// the object it is called on.
+    method: bool,
     /// The slots each initializer can read, in order, sorted. Filled in by
     /// [`ProgramBuilder::finish`].
     captures: Vec<Box<[SlotRef]>>,
@@ -139,6 +158,25 @@ impl Body {
     /// body is given their values when it starts.
     pub fn outer_captures(&self) -> &[SlotRef] {
         &self.outer
+    }
+
+    /// The node a function's body gives its result from.
+    pub fn entry_node(&self) -> Option<NodeId> {
+        self.entry_node
+    }
+
+    /// The slot whose value input `input` takes if it is left out.
+    pub fn default_for(&self, input: usize) -> Option<Slot> {
+        self.defaults
+            .iter()
+            .find(|(index, _)| *index as usize == input)
+            .map(|(_, slot)| *slot)
+    }
+
+    /// Whether the body is a function in an object, whose first input is
+    /// the object it is called on.
+    pub fn is_method(&self) -> bool {
+        self.method
     }
 }
 
@@ -549,6 +587,30 @@ pub enum NodeKind {
     },
     /// A value converted to the type it is given; see [`Coercion`].
     Coerce(NodeId, Arc<Coercion>),
+    /// A function: the body `body`, with the slots its body reads from
+    /// around it, which are those of the body `up` bodies out from this
+    /// node's, as that body's code refers to them. If `this` is given, the
+    /// function is bound to the object in that slot.
+    Closure {
+        /// The function's body.
+        body: BodyId,
+        /// How many bodies out the function's body was defined in.
+        up: u32,
+        /// The function's name.
+        name: Arc<str>,
+        /// The object it is bound to, if any.
+        this: Option<SlotRef>,
+    },
+    /// A call of the function `callee` gives, with an argument for each of
+    /// its parameters in order: a slot holding it, or `None` for one left
+    /// out, whose default the function computes. Arguments are not
+    /// computed by the call: the function computes those it needs.
+    Call {
+        /// The function.
+        callee: NodeId,
+        /// The arguments.
+        args: Vec<Option<SlotRef>>,
+    },
     /// Whether a list has `len` items.
     HasLength {
         /// The list.
@@ -578,7 +640,11 @@ impl NodeKind {
             _ => &[],
         };
         let (first, second, rest): (_, _, &[NodeId]) = match self {
-            NodeKind::Const(_) | NodeKind::Load(_) | NodeKind::Unreachable => (None, None, &[]),
+            NodeKind::Const(_)
+            | NodeKind::Load(_)
+            | NodeKind::Unreachable
+            | NodeKind::Closure { .. } => (None, None, &[]),
+            NodeKind::Call { callee, .. } => (Some(*callee), None, &[]),
             NodeKind::If {
                 condition,
                 branches,
@@ -742,6 +808,14 @@ impl ProgramBuilder {
                 }
             }
             NodeKind::Loop(node) => self.check_loop(node),
+            NodeKind::Call { args, .. } => {
+                for slot in args.iter().flatten() {
+                    self.check_slot(*slot);
+                }
+            }
+            NodeKind::Closure {
+                this: Some(this), ..
+            } => self.check_slot(*this),
             NodeKind::Match {
                 tests,
                 arms,
@@ -923,6 +997,75 @@ impl ProgramBuilder {
         Slot::new(index)
     }
 
+    /// Makes `node`, a node of `body`, the node a function's body gives its
+    /// result from.
+    ///
+    /// # Panics
+    ///
+    /// If `node` is not a node of `body`.
+    pub fn set_entry(&mut self, body: BodyId, node: NodeId) {
+        assert!(
+            (node.0 as usize) < self.nodes.len() && self.node_bodies[node.0 as usize] == body,
+            "a body's entry is one of its nodes"
+        );
+        self.bodies[body.index()].entry_node = Some(node);
+    }
+
+    /// Makes input `input` of the current body one that can be left out,
+    /// taking the value of `slot` then. A default is computed in the run it
+    /// is needed in, so it can read the inputs before it.
+    ///
+    /// # Panics
+    ///
+    /// If the current body has no such input or slot.
+    pub fn set_default(&mut self, input: usize, slot: Slot) {
+        let current = self.current_body();
+        let body = &mut self.bodies[current.index()];
+        assert!(input < body.input_count(), "no such input");
+        assert!(
+            slot.index() >= body.input_count() && slot.index() < body.slot_count(),
+            "a default is a slot with an initializer"
+        );
+        body.defaults.push((
+            u32::try_from(input).expect("fewer than 2 ** 32 inputs"),
+            slot,
+        ));
+    }
+
+    /// Makes the current body a function in an object, whose first input is
+    /// the object it is called on.
+    pub fn set_method(&mut self) {
+        let body = self.current_body();
+        self.bodies[body.index()].method = true;
+    }
+
+    /// The bodies open inside body `body`, innermost last, closed so that
+    /// nodes are added to `body` until [`reopen`](Self::reopen) opens them
+    /// again. A function's body is built in the body it is defined in, even
+    /// when the checker first meets it deeper inside.
+    ///
+    /// # Panics
+    ///
+    /// If `body` is not open.
+    pub fn suspend_to(&mut self, body: BodyId) -> Vec<BodyId> {
+        let at = self
+            .open
+            .iter()
+            .position(|open| *open == body)
+            .expect("the body is open");
+        self.open.split_off(at + 1)
+    }
+
+    /// Opens again the bodies [`suspend_to`](Self::suspend_to) closed.
+    pub fn reopen(&mut self, bodies: Vec<BodyId>) {
+        self.open.extend(bodies);
+    }
+
+    /// The bodies open, outermost first.
+    pub fn open_bodies(&self) -> &[BodyId] {
+        &self.open
+    }
+
     /// Ends the current body, so that nodes are added to the one around it
     /// again, and returns it.
     ///
@@ -956,53 +1099,70 @@ impl ProgramBuilder {
 
     /// Lists the slots each part of each body's code can read.
     ///
-    /// A loop in a body reads what its body reads from outside, so a body
-    /// is done before the body around it. A body is begun after the body
-    /// around it, so going through the bodies from the last begun to the
-    /// first does that.
+    /// A loop in a body reads what its body reads from outside, and so does
+    /// a reference to a function, so a body is done after the bodies inside
+    /// it. A body is begun after the body around it, so going through the
+    /// bodies from the last begun to the first does that. Functions can
+    /// refer to each other in any order, so the search is repeated until
+    /// it finds nothing more: the slots found only grow, so it ends.
     fn find_captures(&mut self, root: NodeId) {
         let mut entries = vec![None; self.bodies.len()];
         entries[BodyId::ROOT.index()] = Some(root);
+        let mut functions = false;
         for node in &self.nodes {
-            if let NodeKind::Loop(node) = &node.kind {
-                entries[node.body.index()] = Some(node.control);
+            match &node.kind {
+                NodeKind::Loop(node) => entries[node.body.index()] = Some(node.control),
+                NodeKind::Closure { .. } => functions = true,
+                _ => {}
+            }
+        }
+        for (index, body) in self.bodies.iter().enumerate() {
+            if let Some(entry) = body.entry_node {
+                entries[index] = Some(entry);
             }
         }
         // When each node was last visited, to visit each once per walk:
         // code is a graph, in which a node can have several users.
         let mut visited = vec![0_u32; self.nodes.len()];
         let mut walk = 0;
-        for index in (0..self.bodies.len()).rev() {
-            let mut captures = Vec::with_capacity(self.bodies[index].initializers.len());
-            for initializer in self.bodies[index].initializers.clone() {
-                walk += 1;
-                captures.push(self.reads(initializer, walk, &mut visited));
-            }
-            let entry = match entries[index] {
-                Some(entry) => {
+        loop {
+            let mut changed = false;
+            for index in (0..self.bodies.len()).rev() {
+                let mut captures = Vec::with_capacity(self.bodies[index].initializers.len());
+                for initializer in self.bodies[index].initializers.clone() {
                     walk += 1;
-                    self.reads(entry, walk, &mut visited)
+                    captures.push(self.reads(initializer, walk, &mut visited));
                 }
-                // A body whose loop was not kept, which never runs.
-                None => Box::default(),
-            };
-            let mut outer: Vec<SlotRef> = captures
-                .iter()
-                .chain(std::iter::once(&entry))
-                .flat_map(|captures| captures.iter())
-                .filter_map(|slot| {
-                    Some(SlotRef {
-                        up: slot.up.checked_sub(1)?,
-                        slot: slot.slot,
+                let entry = match entries[index] {
+                    Some(entry) => {
+                        walk += 1;
+                        self.reads(entry, walk, &mut visited)
+                    }
+                    // A body whose loop was not kept, which never runs.
+                    None => Box::default(),
+                };
+                let mut outer: Vec<SlotRef> = captures
+                    .iter()
+                    .chain(std::iter::once(&entry))
+                    .flat_map(|captures| captures.iter())
+                    .filter_map(|slot| {
+                        Some(SlotRef {
+                            up: slot.up.checked_sub(1)?,
+                            slot: slot.slot,
+                        })
                     })
-                })
-                .collect();
-            outer.sort_unstable();
-            outer.dedup();
-            let body = &mut self.bodies[index];
-            body.captures = captures;
-            body.entry = entry;
-            body.outer = outer.into();
+                    .collect();
+                outer.sort_unstable();
+                outer.dedup();
+                let body = &mut self.bodies[index];
+                changed |= *body.outer != *outer;
+                body.captures = captures;
+                body.entry = entry;
+                body.outer = outer.into();
+            }
+            if !functions || !changed {
+                break;
+            }
         }
     }
 
@@ -1037,6 +1197,14 @@ impl ProgramBuilder {
                     slots.extend(&node.initial);
                     slots.extend(&self.bodies[node.body.index()].outer);
                 }
+                NodeKind::Closure { body, up, this, .. } => {
+                    slots.extend(self.bodies[body.index()].outer.iter().map(|slot| SlotRef {
+                        up: slot.up + up,
+                        slot: slot.slot,
+                    }));
+                    slots.extend(this);
+                }
+                NodeKind::Call { args, .. } => slots.extend(args.iter().flatten()),
                 _ => {}
             }
             stack.extend(kind.operands());

@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let mut n = 1\\nlet a = f()\\nn := 2\\nfn f() { n }\\na + n\")"
+---
+error: `f` is used before it is declared, and `n` changes between them
+  ╭▸ input:4:4
+  │
+4 │ fn f() { n }
+  │    ━     ─ `f` reads `n` here
+  │
+  ├ note: a definition reads the bindings above it as they are where it is declared, so they must be the same where it is first used
+  ╰ help: declare `f` before its first use

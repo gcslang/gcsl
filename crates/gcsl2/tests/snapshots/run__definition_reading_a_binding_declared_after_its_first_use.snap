@@ -1,0 +1,14 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let a = f()\\nlet y = 2\\nfn f() { y }\\na\")"
+---
+error: `y` is not defined
+  ╭▸ input:3:10
+  │
+2 │ let y = 2
+  │     ─ `y` is declared here
+3 │ fn f() { y }
+  │          ━
+  │
+  ├ note: `f` is used before `y` is declared, so it cannot read it
+  ╰ help: declare `y` before the first use of `f`

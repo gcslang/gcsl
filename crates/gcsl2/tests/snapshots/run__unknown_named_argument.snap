@@ -1,0 +1,16 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"fn g(count: Int) { count }\\ng(cuont = 1)\")"
+---
+error: this function has no parameter `cuont`
+  ╭▸ input:2:3
+  │
+2 │ g(cuont = 1)
+  │   ━━━━━
+  │
+  ╰ note: it is `(count: Int): Int`
+help: a parameter with a similar name exists: `count`
+  ╭╴
+2 - g(cuont = 1)
+2 + g(count = 1)
+  ╰╴

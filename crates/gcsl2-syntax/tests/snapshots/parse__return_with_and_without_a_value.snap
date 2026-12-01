@@ -1,0 +1,43 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"fn f() { return\\n}\\nfn g() { return 1 }\")"
+---
+Root@0..37
+  FnDef@0..17
+    FnKw@0..2 "fn"
+    Whitespace@2..3 " "
+    Name@3..4
+      Ident@3..4 "f"
+    ParamList@4..6
+      LParen@4..5 "("
+      RParen@5..6 ")"
+    Whitespace@6..7 " "
+    BlockExpr@7..17
+      LBrace@7..8 "{"
+      Whitespace@8..9 " "
+      ExprStmt@9..15
+        ReturnExpr@9..15
+          ReturnKw@9..15 "return"
+      Whitespace@15..16 "\n"
+      RBrace@16..17 "}"
+  Whitespace@17..18 "\n"
+  FnDef@18..37
+    FnKw@18..20 "fn"
+    Whitespace@20..21 " "
+    Name@21..22
+      Ident@21..22 "g"
+    ParamList@22..24
+      LParen@22..23 "("
+      RParen@23..24 ")"
+    Whitespace@24..25 " "
+    BlockExpr@25..37
+      LBrace@25..26 "{"
+      Whitespace@26..27 " "
+      ExprStmt@27..35
+        ReturnExpr@27..35
+          ReturnKw@27..33 "return"
+          Whitespace@33..34 " "
+          Literal@34..35
+            IntNumber@34..35 "1"
+      Whitespace@35..36 " "
+      RBrace@36..37 "}"

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use crate::float::Float;
 use crate::int::Int;
+use crate::ir::BodyId;
 use crate::lazy::{Lazy, dismantle};
 
 /// A value a program computes.
@@ -26,6 +27,90 @@ pub enum Value {
     Range(Range),
     /// An object.
     Object(Object),
+    /// A callable: a function or a lambda, with the values it captured.
+    Function(Function),
+}
+
+/// A callable value: the body of code it runs, and the values of the
+/// bindings around it that the body reads, captured when it was made.
+///
+/// A function defined in an object is bound to an object when it is read
+/// from one, and reads that object's fields; see [`Function::this`].
+#[derive(Clone, Debug)]
+pub struct Function(Arc<FunctionData>);
+
+#[derive(Debug)]
+struct FunctionData {
+    /// Its name, as diagnostics and its debug form show it.
+    name: Arc<str>,
+    body: BodyId,
+    /// The values its body reads from around it, as the body's outer
+    /// captures list them.
+    outer: Box<[Lazy]>,
+    /// The object it is bound to, if it is a function in an object that
+    /// was read from one.
+    this: Option<Lazy>,
+}
+
+impl Drop for FunctionData {
+    fn drop(&mut self) {
+        let mut parts = std::mem::take(&mut self.outer).into_vec();
+        parts.extend(self.this.take());
+        dismantle(parts);
+    }
+}
+
+impl Function {
+    pub(crate) fn new(
+        name: Arc<str>,
+        body: BodyId,
+        outer: Box<[Lazy]>,
+        this: Option<Lazy>,
+    ) -> Self {
+        Self(Arc::new(FunctionData {
+            name,
+            body,
+            outer,
+            this,
+        }))
+    }
+
+    /// Its name.
+    pub fn name(&self) -> &str {
+        &self.0.name
+    }
+
+    pub(crate) fn body(&self) -> BodyId {
+        self.0.body
+    }
+
+    pub(crate) fn outer(&self) -> &[Lazy] {
+        &self.0.outer
+    }
+
+    /// The object it is bound to, if any.
+    pub(crate) fn this(&self) -> Option<&Lazy> {
+        self.0.this.as_ref()
+    }
+
+    /// Whether two callables are the same: the same code, with the same
+    /// captured values.
+    pub(crate) fn same(&self, other: &Function) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+            || (self.0.body == other.0.body
+                && self.0.outer.len() == other.0.outer.len()
+                && self
+                    .0
+                    .outer
+                    .iter()
+                    .zip(other.0.outer.iter())
+                    .all(|(a, b)| a.same(b))
+                && match (&self.0.this, &other.0.this) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => a.same(b),
+                    _ => false,
+                })
+    }
 }
 
 /// A field's name.
@@ -92,6 +177,13 @@ impl Value {
                 .unwrap_or_default(),
             Value::List(list) => Arc::try_unwrap(list.0)
                 .map(|mut data| std::mem::take(&mut data.items).into_vec())
+                .unwrap_or_default(),
+            Value::Function(function) => Arc::try_unwrap(function.0)
+                .map(|mut data| {
+                    let mut parts = std::mem::take(&mut data.outer).into_vec();
+                    parts.extend(data.this.take());
+                    parts
+                })
                 .unwrap_or_default(),
             _ => Vec::new(),
         }
@@ -224,7 +316,11 @@ impl Value {
             Value::Int(value) => Some(value.to_string()),
             Value::Float(value) => Some(value.to_string()),
             Value::Bool(value) => Some(value.to_string()),
-            Value::None | Value::List(_) | Value::Range(_) | Value::Object(_) => None,
+            Value::None
+            | Value::List(_)
+            | Value::Range(_)
+            | Value::Object(_)
+            | Value::Function(_) => None,
         }
     }
 }
@@ -282,6 +378,7 @@ impl fmt::Display for Value {
                 Value::String(text) => write_string_literal(f, &text)?,
                 Value::None => f.write_str("none")?,
                 Value::Range(range) => write!(f, "{range}")?,
+                Value::Function(function) => write!(f, "<fn {}>", function.name())?,
                 Value::List(list) if list.is_empty() => f.write_str("[]")?,
                 Value::List(list) => {
                     // Pushed in reverse, so that they are written in order.

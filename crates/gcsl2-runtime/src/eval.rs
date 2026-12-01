@@ -27,10 +27,10 @@ use crate::float::Float;
 use crate::int::Int;
 use crate::ir::{
     ArithOp, ArmTest, BodyId, CmpKind, CmpOp, Coercion, ContainsKind, ExitKind, FieldSource,
-    Iterate, JoinKind, ListSource, NodeId, NodeKind, NumKind, Program, Slot, TypeTest,
+    Iterate, JoinKind, ListSource, NodeId, NodeKind, NumKind, Program, Slot, SlotRef, TypeTest,
 };
 use crate::lazy::{Env, Lazy, State, capture};
-use crate::value::{FieldName, List, Object, Range, Shape, Value};
+use crate::value::{FieldName, Function, List, Object, Range, Shape, Value};
 
 /// Evaluates `program`, and computes its value in full: every field of an
 /// object it gives, however deeply nested, is computed before it returns.
@@ -115,6 +115,13 @@ enum Task {
     /// Take the value on the top of the value stack and push it converted,
     /// reporting a failure at the span.
     Convert(Arc<Coercion>, Span),
+    /// Fail with this error.
+    Fail(EvalError),
+    /// Take the function on the top of the value stack and call it, as
+    /// call node `NodeId` asks.
+    Call(NodeId),
+    /// Return from a call to the code that made it.
+    Return,
 }
 
 /// A loop being run.
@@ -234,12 +241,18 @@ struct Contains {
     negate: bool,
 }
 
+/// How many calls can be under way at once. A program that recurses
+/// deeper fails, rather than using all the memory there is.
+pub const MAX_CALL_DEPTH: usize = 100_000;
+
 struct Machine<'p> {
     program: &'p Program,
     tasks: Vec<Task>,
     values: Vec<Value>,
     /// The slots the code being run can read, the current code's last.
     envs: Vec<Env<'p>>,
+    /// How many calls are under way.
+    calls: usize,
 }
 
 impl<'p> Machine<'p> {
@@ -252,6 +265,7 @@ impl<'p> Machine<'p> {
             tasks: vec![Task::Complete, Task::Eval(program.root())],
             values: Vec::new(),
             envs: vec![env],
+            calls: 0,
         }
     }
 
@@ -286,6 +300,12 @@ impl<'p> Machine<'p> {
                     self.force(&lazy);
                 }
                 Task::MatchFrom(id, from, value) => self.match_from(id, from, value),
+                Task::Fail(error) => return Err(error),
+                Task::Call(id) => self.call(id)?,
+                Task::Return => {
+                    self.envs.pop();
+                    self.calls -= 1;
+                }
                 Task::Convert(coercion, span) => {
                     let value = self.pop();
                     let value = convert(&coercion, value, span)?;
@@ -436,6 +456,44 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// Calls the function on the top of the value stack, as call node `id`
+    /// asks: starts a run of its body with the arguments, and evaluates
+    /// its result.
+    fn call(&mut self, id: NodeId) -> Result<(), EvalError> {
+        let program = self.program;
+        let node = program.node(id);
+        let NodeKind::Call { args, .. } = &node.kind else {
+            unreachable!("only a call calls");
+        };
+        let Value::Function(function) = self.pop() else {
+            unreachable!("the checker guarantees a function");
+        };
+        if self.calls == MAX_CALL_DEPTH {
+            return Err(EvalError {
+                kind: ErrorKind::CallTooDeep,
+                span: node.span,
+            });
+        }
+        let body = program.body(function.body());
+        let env = self.env();
+        let mut inputs: Vec<Option<Lazy>> = Vec::with_capacity(body.input_count());
+        if body.is_method() {
+            inputs.push(function.this().cloned());
+        }
+        inputs.extend(
+            args.iter()
+                .map(|arg| arg.map(|slot| env.slot(slot).clone())),
+        );
+        let (_, env) = run(program, function.body(), inputs, function.outer());
+        self.calls += 1;
+        self.tasks.push(Task::Return);
+        self.tasks.push(Task::Eval(
+            body.entry_node().expect("a function's body has an entry"),
+        ));
+        self.envs.push(env);
+        Ok(())
+    }
+
     /// Starts the loop node `id`.
     fn loop_start(&mut self, id: NodeId) {
         let NodeKind::Loop(node) = &self.program.node(id).kind else {
@@ -492,6 +550,7 @@ impl<'p> Machine<'p> {
             return;
         };
         inputs.extend(looping.carried.iter().cloned());
+        let inputs = inputs.into_iter().map(Some).collect();
         let (slots, env) = run(program, node.body, inputs, &looping.outer);
         // The iteration's slots are kept until its exit says which of them
         // the loop goes on with; then only what refers to them keeps them.
@@ -591,7 +650,7 @@ impl<'p> Machine<'p> {
                     .expect("an input is given its value, so it is never pending");
                 // The environment goes to the code that computes the value,
                 // and is let go of once it has.
-                *state = State::Running;
+                *state = State::Running(self.program.node(initializer).span);
                 drop(state);
                 self.tasks.push(Task::Fill(lazy.clone()));
                 self.tasks.push(Task::Leave);
@@ -610,14 +669,21 @@ impl<'p> Machine<'p> {
                     .take()
                     .expect("a value being converted has its source");
                 let (coercion, span) = (coercion.clone(), *span);
-                *state = State::Running;
+                *state = State::Running(span);
                 drop(state);
                 self.tasks.push(Task::Fill(lazy.clone()));
                 self.tasks.push(Task::Convert(coercion, span));
                 self.force(&source);
             }
-            State::Running => {
-                unreachable!("a value never depends on itself: bindings refer only to earlier ones")
+            // A value computed from itself, as a function can do through a
+            // binding that calls it. It fails, once the tasks run.
+            State::Running(span) => {
+                let span = *span;
+                drop(state);
+                self.tasks.push(Task::Fail(EvalError {
+                    kind: ErrorKind::DependsOnItself,
+                    span,
+                }));
             }
         }
     }
@@ -638,6 +704,10 @@ impl<'p> Machine<'p> {
             NodeKind::FieldNamed { object, .. } => {
                 self.tasks.push(Task::GetFieldNamed(id));
                 self.tasks.push(Task::Eval(*object));
+            }
+            NodeKind::Call { callee, .. } => {
+                self.tasks.push(Task::Call(id));
+                self.tasks.push(Task::Eval(*callee));
             }
             NodeKind::And(first, _)
             | NodeKind::Or(first, _)
@@ -789,6 +859,7 @@ impl<'p> Machine<'p> {
             | NodeKind::Load(_)
             | NodeKind::Field(..)
             | NodeKind::FieldNamed { .. }
+            | NodeKind::Call { .. }
             | NodeKind::Index(Sequence::List, ..)
             | NodeKind::Compare(_, CmpKind::Deep, ..)
             | NodeKind::Contains {
@@ -962,6 +1033,33 @@ impl<'p> Machine<'p> {
                     .collect();
                 Ok(Value::Object(Object::new(object.shape.clone(), fields)))
             }
+            NodeKind::Closure {
+                body,
+                up,
+                name,
+                this,
+            } => {
+                let env = self.env();
+                let outer = program
+                    .body(*body)
+                    .outer_captures()
+                    .iter()
+                    .map(|slot| {
+                        env.slot(SlotRef {
+                            up: slot.up + up,
+                            slot: slot.slot,
+                        })
+                        .clone()
+                    })
+                    .collect();
+                let this = this.map(|slot| env.slot(slot).clone());
+                Ok(Value::Function(Function::new(
+                    name.clone(),
+                    *body,
+                    outer,
+                    this,
+                )))
+            }
             NodeKind::Coerce(_, coercion) => {
                 let value = self.pop();
                 convert(coercion, value, node.span)
@@ -1023,23 +1121,42 @@ impl<'p> Machine<'p> {
 
 /// Starts a run of `body`, given `inputs` for its first slots and `outer`,
 /// the values of the slots around it that its code can read, as its outer
-/// captures list them. Returns its slots, each pending one holding what its
-/// initializer can read, and what its entry node can read.
+/// captures list them. An input left out, `None`, takes the value of its
+/// default slot, which is made before the slots that can read it. Returns
+/// its slots, each pending one holding what its initializer can read, and
+/// what its entry node can read.
 fn run<'p>(
     program: &'p Program,
     body: BodyId,
-    inputs: Vec<Lazy>,
+    inputs: Vec<Option<Lazy>>,
     outer: &[Lazy],
 ) -> (Box<[Lazy]>, Env<'p>) {
     let code = program.body(body);
     debug_assert_eq!(inputs.len(), code.input_count(), "an input for each");
     let outer_captures = code.outer_captures();
-    let mut slots = inputs;
-    slots.reserve(code.slot_count() - slots.len());
+    let mut slots: Vec<Lazy> = Vec::with_capacity(code.slot_count());
+    // An input left out holds a placeholder until its default is made.
+    let mut missing: Vec<(usize, Slot)> = Vec::new();
+    for (index, input) in inputs.into_iter().enumerate() {
+        match input {
+            Some(input) => slots.push(input),
+            None => {
+                let default = code
+                    .default_for(index)
+                    .expect("the checker gives every input left out a default");
+                missing.push((index, default));
+                slots.push(Lazy::placeholder());
+            }
+        }
+    }
     for index in code.input_count()..code.slot_count() {
         let slot = Slot::new(index);
         let env = capture(code.captures(slot), &slots, outer_captures, outer);
-        slots.push(Lazy::pending(body, slot, env));
+        let lazy = Lazy::pending(body, slot, env);
+        for (input, _) in missing.iter().filter(|(_, default)| *default == slot) {
+            slots[*input] = lazy.clone();
+        }
+        slots.push(lazy);
     }
     let captures = code.entry_captures();
     let env = Env {
@@ -1258,7 +1375,8 @@ fn passes(test: &TypeTest, value: &Value) -> bool {
         | (TypeTest::None, Value::None)
         | (TypeTest::List, Value::List(_))
         | (TypeTest::Range, Value::Range(_))
-        | (TypeTest::Object, Value::Object(_)) => true,
+        | (TypeTest::Object, Value::Object(_))
+        | (TypeTest::Function, Value::Function(_)) => true,
         // Only a value of the literal's own kind: `1` is not `1.0`.
         (TypeTest::Literal(literal), value) => {
             std::mem::discriminant(literal) == std::mem::discriminant(value)
@@ -1280,6 +1398,7 @@ fn equal(left: &Value, right: &Value) -> bool {
         (Value::Bool(a), Value::Bool(b)) => a == b,
         (Value::String(a), Value::String(b)) => a == b,
         (Value::None, Value::None) => true,
+        (Value::Function(a), Value::Function(b)) => a.same(b),
         _ => false,
     }
 }

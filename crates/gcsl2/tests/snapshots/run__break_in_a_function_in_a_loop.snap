@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"for _i in [1] { fn g() { break } }\")"
+---
+error: `break` can only be used in a loop
+  ╭▸ input:1:26
+  │
+1 │ for _i in [1] { fn g() { break } }
+  ╰╴                         ━━━━━

@@ -37,6 +37,7 @@ mod control;
 mod convert;
 mod expr;
 mod flow;
+mod function;
 mod list;
 mod string;
 mod suggest;
@@ -88,6 +89,11 @@ pub fn check(file: FileId, root: &Root) -> Checked {
         loops: Vec::new(),
         control: false,
         reads: std::collections::HashMap::new(),
+        defs: Vec::new(),
+        def_at: std::collections::HashMap::new(),
+        on_demand: Vec::new(),
+        callables: Vec::new(),
+        excused: std::collections::HashSet::new(),
     };
     let statements: Vec<_> = root.statements().collect();
     let span = checker.span(root.syntax());
@@ -167,6 +173,18 @@ pub(crate) struct Checker {
     control: bool,
     /// What each name checked read, by the name's place in the source.
     reads: std::collections::HashMap<gcsl2_diagnostics::TextRange, Read>,
+    /// Every definition declared so far.
+    defs: Vec<function::Def>,
+    /// The definition declared by each `fn`, by its place in the source.
+    def_at: std::collections::HashMap<gcsl2_diagnostics::TextRange, function::DefId>,
+    /// The definitions being checked before their declarations, innermost
+    /// last.
+    on_demand: Vec<function::DefId>,
+    /// The callables whose bodies are being checked, innermost last.
+    callables: Vec<function::Callable>,
+    /// The names of bindings that are not to be reported unused, where
+    /// they are declared, because a use of them was reported already.
+    excused: std::collections::HashSet<gcsl2_diagnostics::TextRange>,
 }
 
 impl Checker {

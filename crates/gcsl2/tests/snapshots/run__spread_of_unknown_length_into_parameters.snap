@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let xs: List<Int> = [1, 2]\\nfn add(a: Int, b: Int) { a + b }\\nadd(...xs)\")"
+---
+error: this list's length is not known before the program runs, so it can only give the arguments a `...rest` parameter takes
+  ╭▸ input:3:5
+  │
+3 │ add(...xs)
+  │     ━━━━━
+  │
+  ╰ note: it is given to `(a: Int, b: Int): Int`

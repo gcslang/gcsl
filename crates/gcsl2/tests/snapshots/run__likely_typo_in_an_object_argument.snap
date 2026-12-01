@@ -1,0 +1,17 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"fn g(x: { name: String }) { x }\\ng({ nmae = \\\"a\\\" })\")"
+---
+error: `nmae` is not a field of the parameter `x`, so it is most likely a typo
+  ╭▸ input:2:5
+  │
+2 │ g({ nmae = "a" })
+  │     ━━━━
+  │
+  ├ note: the parameter `x` is `{ name: String }`
+  ╰ note: an object written out in a call would lose the field, so it is reported
+help: a field with a similar name exists: `name`
+  ╭╴
+2 - g({ nmae = "a" })
+2 + g({ name = "a" })
+  ╰╴

@@ -16,12 +16,12 @@ mod lazy;
 mod value;
 
 pub use error::{ArithError, ErrorKind, EvalError, Sequence};
-pub use eval::evaluate;
+pub use eval::{MAX_CALL_DEPTH, evaluate};
 pub use float::Float;
 pub use int::{Int, MAX_INT_BITS};
 #[cfg(feature = "count-cells")]
 pub use lazy::count;
-pub use value::{FieldName, List, Object, Range, Shape, Value};
+pub use value::{FieldName, Function, List, Object, Range, Shape, Value};
 
 #[cfg(test)]
 mod tests {

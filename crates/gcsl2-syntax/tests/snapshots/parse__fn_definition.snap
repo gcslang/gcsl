@@ -1,0 +1,55 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"fn area(width: Int, height: Int = 2): Int { width * height }\")"
+---
+Root@0..60
+  FnDef@0..60
+    FnKw@0..2 "fn"
+    Whitespace@2..3 " "
+    Name@3..7
+      Ident@3..7 "area"
+    ParamList@7..36
+      LParen@7..8 "("
+      Param@8..18
+        Name@8..13
+          Ident@8..13 "width"
+        TypeAnnotation@13..18
+          Colon@13..14 ":"
+          Whitespace@14..15 " "
+          NameRef@15..18
+            Ident@15..18 "Int"
+      Comma@18..19 ","
+      Whitespace@19..20 " "
+      Param@20..35
+        Name@20..26
+          Ident@20..26 "height"
+        TypeAnnotation@26..31
+          Colon@26..27 ":"
+          Whitespace@27..28 " "
+          NameRef@28..31
+            Ident@28..31 "Int"
+        Whitespace@31..32 " "
+        Eq@32..33 "="
+        Whitespace@33..34 " "
+        Literal@34..35
+          IntNumber@34..35 "2"
+      RParen@35..36 ")"
+    Colon@36..37 ":"
+    Whitespace@37..38 " "
+    NameRef@38..41
+      Ident@38..41 "Int"
+    Whitespace@41..42 " "
+    BlockExpr@42..60
+      LBrace@42..43 "{"
+      Whitespace@43..44 " "
+      ExprStmt@44..58
+        BinaryExpr@44..58
+          NameRef@44..49
+            Ident@44..49 "width"
+          Whitespace@49..50 " "
+          Star@50..51 "*"
+          Whitespace@51..52 " "
+          NameRef@52..58
+            Ident@52..58 "height"
+      Whitespace@58..59 " "
+      RBrace@59..60 "}"

@@ -8,6 +8,6 @@ warning: this code never runs
 1 │ for x in [1, 2] { break; x }
   │                          ━
   │
-  ╰ note: it comes after a `break` or `continue` that always runs
+  ╰ note: it comes after a `break`, `continue` or `return` that always runs
 
 value: []

@@ -63,8 +63,8 @@ pub(crate) enum State {
         coercion: Arc<Coercion>,
         span: Span,
     },
-    /// Being computed.
-    Running,
+    /// Being computed, by the code at the span.
+    Running(Span),
     /// Computed.
     Done(Value),
 }
@@ -74,7 +74,7 @@ impl Drop for State {
         match self {
             State::Pending { env, .. } => dismantle(std::mem::take(env).into_vec()),
             State::Coerce { source, .. } => dismantle(source.take().into_iter().collect()),
-            State::Running | State::Done(_) => {}
+            State::Running(_) | State::Done(_) => {}
         }
     }
 }
@@ -91,6 +91,12 @@ impl Lazy {
     /// A value that slot `slot` of a run of `body` computes, reading `env`.
     pub(crate) fn pending(body: BodyId, slot: Slot, env: Box<[Lazy]>) -> Self {
         Self::new(State::Pending { body, slot, env })
+    }
+
+    /// A value that stands in for an argument left out, until the default
+    /// that replaces it is made. It is never read.
+    pub(crate) fn placeholder() -> Self {
+        Self::done(Value::None)
     }
 
     /// A value already computed.
@@ -117,11 +123,16 @@ impl Lazy {
             .expect("a lazy value's lock is never poisoned")
     }
 
+    /// Whether two lazy values are the same one.
+    pub(crate) fn same(&self, other: &Lazy) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// The value, if it has been computed.
     pub(crate) fn value(&self) -> Option<Value> {
         match &*self.lock() {
             State::Done(value) => Some(value.clone()),
-            State::Pending { .. } | State::Coerce { .. } | State::Running => None,
+            State::Pending { .. } | State::Coerce { .. } | State::Running(_) => None,
         }
     }
 
@@ -129,7 +140,7 @@ impl Lazy {
     pub(crate) fn fill(&self, value: Value) {
         let mut state = self.lock();
         debug_assert!(
-            matches!(*state, State::Running),
+            matches!(*state, State::Running(_)),
             "only a value being computed is filled"
         );
         *state = State::Done(value);
@@ -149,7 +160,7 @@ impl fmt::Debug for Lazy {
             Ok(State::Done(value)) => write!(f, "Lazy({value:?})"),
             Ok(State::Pending { slot, .. }) => write!(f, "Lazy(pending {slot:?})"),
             Ok(State::Coerce { .. }) => f.write_str("Lazy(converting)"),
-            Ok(State::Running) => f.write_str("Lazy(running)"),
+            Ok(State::Running(_)) => f.write_str("Lazy(running)"),
             Err(_) => f.write_str("Lazy(locked)"),
         }
     }
@@ -176,7 +187,7 @@ pub(crate) fn dismantle(mut values: Vec<Lazy>) {
             State::Done(value) => {
                 values.extend(std::mem::replace(value, Value::None).into_parts());
             }
-            State::Running => {}
+            State::Running(_) => {}
         }
     }
 }

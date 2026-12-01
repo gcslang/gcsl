@@ -62,6 +62,16 @@ impl Checker {
             Expr::While(expr) => self.while_expr(expr),
             Expr::Break(expr) => self.leave(expr.syntax(), ExitKind::Stop, control),
             Expr::Continue(expr) => self.leave(expr.syntax(), ExitKind::Skip, control),
+            Expr::Call(call) => self.call(call),
+            Expr::Lambda(lambda) => self.lambda(lambda, None),
+            Expr::Return(expr) => self.return_expr(expr, control),
+            Expr::This(expr) => {
+                self.report(Diagnostic::error(
+                    "`this` can only be used in a definition in an object",
+                    self.span(expr.syntax()),
+                ));
+                Typed::ERROR
+            }
         }
     }
 
@@ -622,7 +632,7 @@ impl Checker {
                     "objects cannot be compared yet",
                     left.span.cover(right.span),
                 )
-                .with_note("objects will be comparable once object types are built"),
+                .with_note("comparing objects is not built yet"),
             );
             return;
         }

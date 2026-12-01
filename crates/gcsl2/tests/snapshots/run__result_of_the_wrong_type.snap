@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"fn f(): Int { \\\"a\\\" }\")"
+---
+error: this is a `String`, but the result is declared as `Int`
+  ╭▸ input:1:13
+  │
+1 │ fn f(): Int { "a" }
+  │         ┬── ━━━━━━━
+  │         │
+  ╰╴        the result's type is written here

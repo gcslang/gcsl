@@ -1,0 +1,91 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"fn f() -> { 1 }\\nfn g() -> Int { 1 }\\nfn h() -> { a: Int } { { a = 1 } }\")"
+---
+Root@0..70
+  FnDef@0..15
+    FnKw@0..2 "fn"
+    Whitespace@2..3 " "
+    Name@3..4
+      Ident@3..4 "f"
+    ParamList@4..6
+      LParen@4..5 "("
+      RParen@5..6 ")"
+    Whitespace@6..7 " "
+    Arrow@7..9 "->"
+    Whitespace@9..10 " "
+    BlockExpr@10..15
+      LBrace@10..11 "{"
+      Whitespace@11..12 " "
+      ExprStmt@12..13
+        Literal@12..13
+          IntNumber@12..13 "1"
+      Whitespace@13..14 " "
+      RBrace@14..15 "}"
+  Whitespace@15..16 "\n"
+  FnDef@16..35
+    FnKw@16..18 "fn"
+    Whitespace@18..19 " "
+    Name@19..20
+      Ident@19..20 "g"
+    ParamList@20..22
+      LParen@20..21 "("
+      RParen@21..22 ")"
+    Whitespace@22..23 " "
+    Arrow@23..25 "->"
+    Whitespace@25..26 " "
+    NameRef@26..29
+      Ident@26..29 "Int"
+    Whitespace@29..30 " "
+    BlockExpr@30..35
+      LBrace@30..31 "{"
+      Whitespace@31..32 " "
+      ExprStmt@32..33
+        Literal@32..33
+          IntNumber@32..33 "1"
+      Whitespace@33..34 " "
+      RBrace@34..35 "}"
+  Whitespace@35..36 "\n"
+  FnDef@36..70
+    FnKw@36..38 "fn"
+    Whitespace@38..39 " "
+    Name@39..40
+      Ident@39..40 "h"
+    ParamList@40..42
+      LParen@40..41 "("
+      RParen@41..42 ")"
+    Whitespace@42..43 " "
+    Arrow@43..45 "->"
+    Whitespace@45..46 " "
+    ObjectType@46..56
+      LBrace@46..47 "{"
+      Whitespace@47..48 " "
+      ObjectTypeField@48..54
+        Name@48..49
+          Ident@48..49 "a"
+        Colon@49..50 ":"
+        Whitespace@50..51 " "
+        NameRef@51..54
+          Ident@51..54 "Int"
+      Whitespace@54..55 " "
+      RBrace@55..56 "}"
+    Whitespace@56..57 " "
+    BlockExpr@57..70
+      LBrace@57..58 "{"
+      Whitespace@58..59 " "
+      ExprStmt@59..68
+        BlockExpr@59..68
+          LBrace@59..60 "{"
+          Whitespace@60..61 " "
+          Binding@61..66
+            Name@61..62
+              Ident@61..62 "a"
+            Whitespace@62..63 " "
+            Eq@63..64 "="
+            Whitespace@64..65 " "
+            Literal@65..66
+              IntNumber@65..66 "1"
+          Whitespace@66..67 " "
+          RBrace@67..68 "}"
+      Whitespace@68..69 " "
+      RBrace@69..70 "}"

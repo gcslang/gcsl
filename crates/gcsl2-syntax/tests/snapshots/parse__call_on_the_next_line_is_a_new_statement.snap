@@ -1,0 +1,15 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"f\\n(1)\")"
+---
+Root@0..5
+  ExprStmt@0..1
+    NameRef@0..1
+      Ident@0..1 "f"
+  Whitespace@1..2 "\n"
+  ExprStmt@2..5
+    ParenExpr@2..5
+      LParen@2..3 "("
+      Literal@3..4
+        IntNumber@3..4 "1"
+      RParen@4..5 ")"

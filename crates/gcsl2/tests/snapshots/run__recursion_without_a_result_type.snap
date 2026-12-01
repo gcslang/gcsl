@@ -1,0 +1,14 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"fn f(n: Int) { f(n + 1) }\\nf(0)\")"
+---
+error: `f` is used while its own result is worked out
+  ╭▸ input:1:16
+  │
+1 │ fn f(n: Int) { f(n + 1) }
+  │    ┬           ━
+  │    │
+  │    `f` is declared here
+  │
+  ├ note: `f` calls itself, or calls something that calls it, so its result's type cannot be inferred
+  ╰ help: write the type of `f`'s result, as in `fn f(…): Int { … }`

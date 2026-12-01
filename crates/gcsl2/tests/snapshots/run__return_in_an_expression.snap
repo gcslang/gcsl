@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"fn f() { let x = return 1\\nx }\")"
+---
+error: `return` can only be used as a statement
+  ╭▸ input:1:18
+  │
+1 │ fn f() { let x = return 1
+  │                  ━━━━━━━━
+  │
+  ╰ note: `return` can stand on its own in a body, or in a branch of an `if` or a `match` that does

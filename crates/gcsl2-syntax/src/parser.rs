@@ -219,6 +219,8 @@ fn starts_expression(kind: SyntaxKind) -> bool {
             | K::WhileKw
             | K::BreakKw
             | K::ContinueKw
+            | K::ReturnKw
+            | K::ThisKw
             | K::LBracket
     )
 }
@@ -587,6 +589,7 @@ impl Parser<'_> {
         use SyntaxKind as K;
         match self.current() {
             K::LetKw | K::MutKw => self.binding(),
+            K::FnKw => self.fn_def(),
             K::Dot3 => self.spread(),
             kind if kind.is_name() && matches!(self.nth(1), K::Eq | K::Colon) => self.binding(),
             kind if kind.is_name() && is_assignment_operator(self.nth(1)) => self.assignment(),
@@ -1045,6 +1048,17 @@ impl Parser<'_> {
                 }
                 continue;
             }
+            // A call's `(` must be on the line of what it calls, as an
+            // index's `[` must.
+            if self.current() == SyntaxKind::LParen
+                && !(self.lines_matter && self.line_break_before())
+            {
+                depth = depth.max(self.call(checkpoint)) + 1;
+                if self.depth + depth > MAX_NESTING {
+                    self.refuse_depth();
+                }
+                continue;
+            }
             if !matches!(self.current(), SyntaxKind::Dot | SyntaxKind::QuestionDot) {
                 break;
             }
@@ -1067,6 +1081,389 @@ impl Parser<'_> {
             }
         }
         Some(depth)
+    }
+
+    /// `fn name(params): Type { … }`, with `-> Type` or `->` for a callable
+    /// that may have effects, and the result's type left out if it is
+    /// inferred. Returns its depth.
+    fn fn_def(&mut self) -> u32 {
+        use SyntaxKind as K;
+        self.start(K::FnDef);
+        let keyword = self.current_range();
+        self.bump();
+        if self.current().is_name() {
+            self.start(K::Name);
+            self.name_token();
+            self.finish();
+        } else {
+            let span = self.current_span();
+            let found = self.current().describe();
+            self.report(
+                Diagnostic::error(format!("expected a name, found {found}"), span)
+                    .with_label(self.span(keyword), "`fn` names the function it defines"),
+            );
+        }
+        let mut depth = 0;
+        if self.current() == K::LParen {
+            depth = self.param_list();
+        } else if !self.too_deep {
+            let span = self.current_span();
+            let found = self.current().describe();
+            self.report(
+                Diagnostic::error(format!("expected `(`, found {found}"), span)
+                    .with_note("a function's parameters are in parentheses, even if it has none"),
+            );
+        }
+        match self.current() {
+            K::Colon => {
+                let colon = self.current_range();
+                self.bump();
+                depth = depth.max(self.nested_type(colon));
+            }
+            K::Arrow => {
+                let arrow = self.current_range();
+                self.check_spacing(arrow);
+                self.bump();
+                // `-> {` starts the body, unless another `{` follows the
+                // matching `}`: then the first is an object type.
+                if self.current() != K::LBrace || self.brace_is_type() {
+                    depth = depth.max(self.nested_type(arrow));
+                }
+            }
+            _ => {}
+        }
+        if self.too_deep {
+            self.finish();
+            return depth + 1;
+        }
+        if self.current() == K::LBrace {
+            depth = depth.max(self.block().unwrap_or(0));
+        } else {
+            let span = self.current_span();
+            let found = self.current().describe();
+            self.report(
+                Diagnostic::error(format!("expected `{{`, found {found}"), span)
+                    .with_label(self.span(keyword), "`fn` needs a body in braces"),
+            );
+        }
+        self.finish();
+        depth + 1
+    }
+
+    /// A type after the token at `after`, one level deeper. Returns its
+    /// depth.
+    fn nested_type(&mut self, after: TextRange) -> u32 {
+        self.depth += 1;
+        let depth = self
+            .nested(|parser| Some(parser.type_expr(Some(after))))
+            .unwrap_or(0);
+        self.depth -= 1;
+        depth
+    }
+
+    /// Whether the `{` that is next starts an object type: whether the
+    /// token after its matching `}` is another `{` on the same line.
+    fn brace_is_type(&self) -> bool {
+        let (mut index, _) = self.next_significant();
+        let mut nesting = 0u32;
+        while let Some(token) = self.tokens.get(index) {
+            match token.kind {
+                SyntaxKind::LBrace => nesting += 1,
+                SyntaxKind::RBrace => {
+                    nesting -= 1;
+                    if nesting == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        let mut offset: usize = self.tokens[..=index.min(self.tokens.len() - 1)]
+            .iter()
+            .map(|token| token.len as usize)
+            .sum();
+        for token in self.tokens.iter().skip(index + 1) {
+            let text = &self.text[offset..offset + token.len as usize];
+            offset += token.len as usize;
+            match token.kind {
+                SyntaxKind::Whitespace if line_breaks(text) > 0 => return false,
+                kind if kind.is_trivia() => {}
+                kind => return kind == SyntaxKind::LBrace,
+            }
+        }
+        false
+    }
+
+    /// `(a: Int, b = 1, ...rest: Int)`: parameters, each a pattern, perhaps
+    /// with a type and a default, and perhaps `escaping` or `...`. Returns
+    /// its depth.
+    fn param_list(&mut self) -> u32 {
+        use SyntaxKind as K;
+        let open = self.current_range();
+        self.start(K::ParamList);
+        self.bump();
+        let inner = self.bracketed(K::RParen, false, |parser| {
+            parser.nested(|parser| {
+                let mut deepest = 0;
+                while !parser.too_deep {
+                    match parser.current() {
+                        K::Eof | K::RParen => break,
+                        kind if is_closing(kind) => break,
+                        _ => {}
+                    }
+                    let before = parser.index;
+                    deepest = deepest.max(parser.param());
+                    if parser.index == before {
+                        parser.bump_error();
+                    }
+                    match parser.current() {
+                        K::Comma => parser.bump(),
+                        K::Eof | K::RParen => break,
+                        kind if is_closing(kind) => break,
+                        kind => {
+                            let span = parser.current_span();
+                            parser.report(Diagnostic::error(
+                                format!("expected `,` or `)`, found {}", kind.describe()),
+                                span,
+                            ));
+                            parser.bump_error();
+                        }
+                    }
+                }
+                Some(deepest)
+            })
+        });
+        if !self.too_deep {
+            self.close(open, K::RParen);
+        }
+        self.finish();
+        inner.unwrap_or(0) + 1
+    }
+
+    /// One parameter: `escaping`, `...`, a pattern, `: Type` and `=
+    /// default`, each but the pattern only if written. Returns its depth.
+    fn param(&mut self) -> u32 {
+        use SyntaxKind as K;
+        self.start(K::Param);
+        // `escaping` is a word only here, before a parameter's name.
+        if self.current() == K::Ident
+            && self.current_text() == "escaping"
+            && (self.nth(1).is_name() || self.nth(1) == K::Dot3)
+        {
+            self.bump();
+        }
+        if self.current() == K::Dot3 {
+            self.bump();
+        }
+        let mut depth = self.pattern();
+        if self.current() == K::Colon {
+            depth = depth.max(self.type_annotation());
+        }
+        if self.current() == K::Eq {
+            let eq = self.current_range();
+            self.check_spacing(eq);
+            self.bump();
+            depth = depth.max(self.value(eq));
+        }
+        self.finish();
+        depth
+    }
+
+    /// Whether the `(` that is next starts a lambda's parameters: whether
+    /// the token after its matching `)` is `=>`.
+    fn parenthesized_params(&self) -> bool {
+        let (mut index, _) = self.next_significant();
+        let mut nesting = 0u32;
+        while let Some(token) = self.tokens.get(index) {
+            match token.kind {
+                kind if is_opening(kind) => nesting += 1,
+                kind if is_closing(kind) => {
+                    nesting = nesting.saturating_sub(1);
+                    if nesting == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        self.tokens
+            .iter()
+            .skip(index + 1)
+            .find(|token| !token.kind.is_trivia())
+            .is_some_and(|token| token.kind == SyntaxKind::FatArrow)
+    }
+
+    /// `x => body` or `(a, b) => body`, where the body is an expression or
+    /// a block. Returns its depth.
+    fn lambda(&mut self) -> u32 {
+        use SyntaxKind as K;
+        self.start(K::LambdaExpr);
+        let mut depth = if self.current() == K::LParen {
+            self.param_list()
+        } else {
+            // One parameter, without parentheses.
+            self.start(K::ParamList);
+            self.start(K::Param);
+            self.start(K::Name);
+            self.name_token();
+            self.finish();
+            self.finish();
+            self.finish();
+            1
+        };
+        let arrow = self.current_range();
+        self.check_spacing(arrow);
+        self.bump();
+        self.depth += 1;
+        let body = self.nested(|parser| parser.expression(0));
+        self.depth -= 1;
+        if body.is_none() && !self.too_deep {
+            self.expected_operand(arrow);
+        }
+        depth = depth.max(body.unwrap_or(0));
+        self.finish();
+        depth + 1
+    }
+
+    /// `return` and the value it gives, if one follows on its line.
+    /// Returns its depth.
+    fn return_expr(&mut self) -> u32 {
+        self.start(SyntaxKind::ReturnExpr);
+        self.bump();
+        let mut depth = 1;
+        if starts_expression(self.current())
+            && !self.line_break_before()
+            && Some(self.current()) != self.closer
+        {
+            self.depth += 1;
+            depth += self.nested(|parser| parser.expression(0)).unwrap_or(0);
+            self.depth -= 1;
+        }
+        self.finish();
+        depth
+    }
+
+    /// The arguments of a call of what has been parsed since `checkpoint`,
+    /// and a block after them on the same line, if there is one. Returns
+    /// the depth of the arguments.
+    fn call(&mut self, checkpoint: rowan::Checkpoint) -> u32 {
+        use SyntaxKind as K;
+        self.start_at(checkpoint, K::CallExpr);
+        let open = self.current_range();
+        self.start(K::ArgList);
+        self.bump();
+        let inner = self.bracketed(K::RParen, false, |parser| {
+            parser.nested(|parser| Some(parser.args()))
+        });
+        if !self.too_deep {
+            self.close(open, K::RParen);
+        }
+        self.finish();
+        let mut depth = inner.unwrap_or(0) + 1;
+        // A trailing block, which is never the body of an `if` or a loop.
+        if self.current() == K::LBrace
+            && !self.no_block
+            && !self.line_break_before()
+            && !self.too_deep
+        {
+            depth = depth.max(self.trailing_block());
+        }
+        self.finish();
+        depth
+    }
+
+    /// A call's arguments, up to its `)`: values, `name = value`, and
+    /// `...list`. Returns the depth of the deepest.
+    fn args(&mut self) -> u32 {
+        use SyntaxKind as K;
+        let mut deepest = 0;
+        while !self.too_deep {
+            match self.current() {
+                K::Eof | K::RParen => break,
+                kind if is_closing(kind) => break,
+                K::Dot3 => {
+                    self.start(K::Spread);
+                    let dots = self.current_range();
+                    self.bump();
+                    deepest = deepest.max(self.value(dots));
+                    self.finish();
+                }
+                kind if kind.is_name() && self.nth(1) == K::Eq => {
+                    self.start(K::NamedArg);
+                    self.start(K::Name);
+                    self.name_token();
+                    self.finish();
+                    let eq = self.current_range();
+                    self.check_spacing(eq);
+                    self.bump();
+                    deepest = deepest.max(self.value(eq));
+                    self.finish();
+                }
+                _ => {
+                    let before = self.index;
+                    deepest = deepest.max(self.expression(0).unwrap_or(0));
+                    if self.index == before {
+                        self.bump_error();
+                    }
+                }
+            }
+            match self.current() {
+                K::Comma => self.bump(),
+                K::Eof | K::RParen => break,
+                kind if is_closing(kind) => break,
+                kind => {
+                    let span = self.current_span();
+                    self.report(Diagnostic::error(
+                        format!("expected `,` or `)`, found {}", kind.describe()),
+                        span,
+                    ));
+                    self.bump_error();
+                }
+            }
+        }
+        deepest
+    }
+
+    /// A block after a call's parentheses, which can start by declaring
+    /// parameters as a lambda does: `{ x => … }` or `{ (a, b) => … }`.
+    /// Returns its depth.
+    fn trailing_block(&mut self) -> u32 {
+        use SyntaxKind as K;
+        let open = self.current_range();
+        self.start(K::BlockExpr);
+        self.bump();
+        let inner = self.bracketed(K::RBrace, true, |parser| {
+            parser.nested(|parser| {
+                let mut depth = 0;
+                let params = (parser.current().is_name() && parser.nth(1) == K::FatArrow)
+                    || (parser.current() == K::LParen && parser.parenthesized_params());
+                if params {
+                    depth = if parser.current() == K::LParen {
+                        parser.param_list()
+                    } else {
+                        parser.start(K::ParamList);
+                        parser.start(K::Param);
+                        parser.start(K::Name);
+                        parser.name_token();
+                        parser.finish();
+                        parser.finish();
+                        parser.finish();
+                        1
+                    };
+                    let arrow = parser.current_range();
+                    parser.check_spacing(arrow);
+                    parser.bump();
+                }
+                Some(depth.max(parser.statements()))
+            })
+        });
+        if !self.too_deep {
+            self.close(open, K::RBrace);
+        }
+        self.finish();
+        inner.unwrap_or(0) + 1
     }
 
     /// Reports that `found` follows `dot`, a `.` or `?.`, where a field's
@@ -1106,6 +1503,7 @@ impl Parser<'_> {
                 self.finish();
                 Some(1)
             }
+            kind if kind.is_name() && self.nth(1) == K::FatArrow => Some(self.lambda()),
             kind if kind.is_name() => {
                 self.start(K::NameRef);
                 self.name_token();
@@ -1113,7 +1511,15 @@ impl Parser<'_> {
                 Some(1)
             }
             K::StringTag | K::StringOpen => Some(self.string()),
+            K::LParen if self.parenthesized_params() => Some(self.lambda()),
             K::LParen => self.parenthesized(),
+            K::ReturnKw => Some(self.return_expr()),
+            K::ThisKw => {
+                self.start(K::ThisExpr);
+                self.bump();
+                self.finish();
+                Some(1)
+            }
             K::LBrace if self.no_block => None,
             K::LBrace => self.block(),
             K::IfKw => Some(self.if_expr()),

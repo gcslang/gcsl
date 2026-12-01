@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let mut t = 0\\nfn f() { t += 1 }\\nf()\")"
+---
+error: a function cannot change `t`, which is declared outside it
+  ╭▸ input:2:10
+  │
+1 │ let mut t = 0
+  │         ─ declared here
+2 │ fn f() { t += 1 }
+  │          ━
+  │
+  ╰ note: a function's body runs when it is called, not where it is written, so it cannot change the bindings around it

@@ -236,24 +236,43 @@ fn arm_value(checker: &mut Checker, arm: &MatchArm, control: bool) -> Typed {
     })
 }
 
-/// A loop being checked.
+/// A loop being checked, or the body of a callable, whose `return`s end
+/// it as `break` ends an iteration.
 pub(crate) struct LoopContext {
+    /// Whether it is a callable's body rather than a loop's.
+    pub(crate) callable: bool,
     /// The bindings it carries, with the input slots that hold their
     /// values at the start of each iteration.
     carried: Vec<(BindingId, SlotAt)>,
     /// The ways its iterations can end.
-    exits: Vec<ExitPlan>,
+    pub(crate) exits: Vec<ExitPlan>,
     /// The control plan: the sequences being recorded, innermost last.
-    plan: Vec<Vec<PlanItem>>,
+    pub(crate) plan: Vec<Vec<PlanItem>>,
+}
+
+impl LoopContext {
+    /// The context of a callable's body.
+    pub(crate) fn callable() -> Self {
+        Self {
+            callable: true,
+            carried: Vec::new(),
+            exits: Vec::new(),
+            plan: vec![Vec::new()],
+        }
+    }
 }
 
 /// One way an iteration can end, as the checker records it.
-struct ExitPlan {
+pub(crate) struct ExitPlan {
     kind: ExitKind,
     /// The carried bindings' versions there.
     carried: Vec<Version>,
     /// The value collected there, if any; inner `None` if it is wrong.
-    value: Option<Option<SlotAt>>,
+    pub(crate) value: Option<Option<SlotAt>>,
+    /// The type of that value.
+    pub(crate) ty: Ty,
+    /// Where the value is given.
+    pub(crate) span: Span,
 }
 
 /// A step of a loop's control plan: how an iteration decides which way it
@@ -301,6 +320,7 @@ struct Checkpoint {
     diagnostics: usize,
     bindings: usize,
     warned: Vec<HashSet<Arc<str>>>,
+    defs: crate::function::DefsCheckpoint,
 }
 
 /// What a loop is, beyond its body.
@@ -378,8 +398,15 @@ impl Checker {
     }
 
     /// Records an exit of the innermost loop, with the carried bindings'
-    /// current values, and adds it to the plan.
-    fn exit(&mut self, kind: ExitKind, value: Option<Option<SlotAt>>) {
+    /// current values and the value it gives, of type `ty`, at `span`, and
+    /// adds it to the plan.
+    pub(crate) fn exit(
+        &mut self,
+        kind: ExitKind,
+        value: Option<Option<SlotAt>>,
+        ty: Ty,
+        span: Span,
+    ) {
         let carried = self.snapshot();
         let context = self.loops.last_mut().expect("a loop is being checked");
         let index = context.exits.len();
@@ -387,6 +414,8 @@ impl Checker {
             kind,
             carried,
             value,
+            ty,
+            span,
         });
         context
             .plan
@@ -404,7 +433,7 @@ impl Checker {
             "continue"
         };
         let span = self.span(node);
-        if self.loops.is_empty() {
+        if self.loops.last().is_none_or(|context| context.callable) {
             self.report(Diagnostic::error(
                 format!("`{word}` can only be used in a loop"),
                 span,
@@ -420,7 +449,7 @@ impl Checker {
             );
             return Typed::ERROR;
         }
-        self.exit(kind, None);
+        self.exit(kind, None, Ty::Never, span);
         self.diverging = true;
         Typed::new(self.add(NodeKind::Unreachable, span), Ty::Never)
     }
@@ -775,6 +804,7 @@ impl Checker {
             .collect();
         let branch = self.branch(&[], |this| {
             this.loops.push(LoopContext {
+                callable: false,
                 carried: inputs.clone(),
                 exits: Vec::new(),
                 plan: vec![Vec::new()],
@@ -832,8 +862,8 @@ impl Checker {
             // and gives `{}` too.
             let collect = collect && value.ty != Ty::empty_object();
             if !this.diverging {
-                let value = collect.then(|| value.node.map(|node| this.slot(node)));
-                this.exit(ExitKind::Next, value);
+                let collected = collect.then(|| value.node.map(|node| this.slot(node)));
+                this.exit(ExitKind::Next, collected, value.ty.clone(), span);
             }
 
             if let Some((slot, _, after_gate)) = gate {
@@ -850,6 +880,8 @@ impl Checker {
                     kind,
                     carried: after_gate,
                     value: None,
+                    ty: Ty::Never,
+                    span,
                 });
                 let selector = slot.map(Selector::If);
                 this.plan_branch(true, selector, vec![then, vec![PlanItem::Exit(index)]]);
@@ -885,6 +917,7 @@ impl Checker {
             diagnostics: self.diagnostics.len(),
             bindings: self.scopes.bindings.len(),
             warned: self.scopes.warned(),
+            defs: self.defs_checkpoint(),
         }
     }
 
@@ -897,6 +930,7 @@ impl Checker {
         self.diagnostics.truncate(checkpoint.diagnostics);
         self.scopes.bindings.truncate(checkpoint.bindings);
         self.scopes.restore_warned(checkpoint.warned);
+        self.restore_defs(checkpoint.defs);
     }
 
     /// The loop node, unless a part of it is wrong.
@@ -958,23 +992,29 @@ impl Checker {
     /// the parser bounds.
     fn control_node(&mut self, plan: &[PlanItem], span: Span) -> Option<NodeId> {
         let end = self.add(NodeKind::Unreachable, span);
-        self.plan_node(plan, end, span)
+        self.plan_node(plan, end, span, &mut |this, index| {
+            let index = i64::try_from(index).expect("fewer than 2 ** 63 exits");
+            Some(this.add(NodeKind::Const(Value::Int(Int::from(index))), span))
+        })
     }
 
     /// The node that follows `plan`, then `next` if the plan does not end
-    /// the iteration.
-    fn plan_node(&mut self, plan: &[PlanItem], next: NodeId, span: Span) -> Option<NodeId> {
+    /// the iteration. An exit gives the node `leaf` makes from its index.
+    pub(crate) fn plan_node(
+        &mut self,
+        plan: &[PlanItem],
+        next: NodeId,
+        span: Span,
+        leaf: &mut dyn FnMut(&mut Self, usize) -> Option<NodeId>,
+    ) -> Option<NodeId> {
         let mut node = next;
         for item in plan.iter().rev() {
             node = match item {
-                PlanItem::Exit(index) => {
-                    let index = i64::try_from(*index).expect("fewer than 2 ** 63 exits");
-                    self.add(NodeKind::Const(Value::Int(Int::from(index))), span)
-                }
+                PlanItem::Exit(index) => leaf(self, *index)?,
                 PlanItem::Branch(selector, arms) => {
                     let arms: Option<Vec<NodeId>> = arms
                         .iter()
-                        .map(|arm| self.plan_node(arm, node, span))
+                        .map(|arm| self.plan_node(arm, node, span, leaf))
                         .collect();
                     let arms = arms?;
                     match selector {

@@ -85,9 +85,9 @@ pub(crate) fn join_assigned<'a>(
 pub(crate) struct BindingInfo {
     pub(crate) name: Arc<str>,
     /// Where the name is declared.
-    name_span: Span,
+    pub(crate) name_span: Span,
     /// Whether it is a local, declared with `let`, rather than a field.
-    local: bool,
+    pub(crate) local: bool,
     /// The `mut` that lets it change, and the space after it, if any.
     pub(crate) mut_range: Option<TextRange>,
     /// The type written for it, and where, if one was. A written type pins
@@ -98,9 +98,11 @@ pub(crate) struct BindingInfo {
     /// Its current value.
     pub(crate) current: Version,
     /// Whether any of its values is used.
-    read: bool,
+    pub(crate) read: bool,
     /// Whether it was ever assigned to.
-    assigned: bool,
+    pub(crate) assigned: bool,
+    /// The definition it names, if it is one.
+    pub(crate) def: Option<crate::function::DefId>,
 }
 
 /// Where a field of a block's object comes from.
@@ -137,9 +139,12 @@ struct SpreadEntry {
 
 /// A block's names and fields.
 #[derive(Default)]
-struct Scope {
-    names: HashMap<Arc<str>, BindingId>,
+pub(crate) struct Scope {
+    pub(crate) names: HashMap<Arc<str>, BindingId>,
     declared: Vec<BindingId>,
+    /// Whether the block is an object block: one that declares or spreads
+    /// fields, whose definitions are fields too.
+    pub(crate) object: bool,
     fields: Vec<FieldEntry>,
     spreads: Vec<SpreadEntry>,
     /// Names already warned to differ from a spread's field.
@@ -156,7 +161,7 @@ impl Scope {
 /// last.
 #[derive(Default)]
 pub(crate) struct Scopes {
-    scopes: Vec<Scope>,
+    pub(crate) scopes: Vec<Scope>,
     pub(crate) bindings: Vec<BindingInfo>,
 }
 
@@ -165,7 +170,7 @@ impl Scopes {
         self.scopes.push(Scope::default());
     }
 
-    fn current(&mut self) -> &mut Scope {
+    pub(crate) fn current(&mut self) -> &mut Scope {
         self.scopes.last_mut().expect("a block is being checked")
     }
 
@@ -207,6 +212,7 @@ impl Checker {
     /// `control` is set, the block is where `break` and `continue` can be
     /// used: a loop's body, or a block in one.
     pub(crate) fn block(&mut self, statements: &[Stmt], span: Span, control: bool) -> Typed {
+        self.declare_definitions(statements);
         let diverging_before = self.diverging;
         let mut unreachable_reported = false;
         let mut exprs = Vec::new();
@@ -224,7 +230,7 @@ impl Checker {
                         "this code never runs",
                         Span::new(self.file, TextRange::new(start, end)),
                     )
-                    .with_note("it comes after a `break` or `continue` that always runs"),
+                    .with_note("it comes after a `break`, `continue` or `return` that always runs"),
                 );
                 unreachable_reported = true;
             }
@@ -232,6 +238,7 @@ impl Checker {
                 Stmt::Binding(binding) => self.binding(binding),
                 Stmt::Assignment(assignment) => self.assignment(assignment),
                 Stmt::Spread(spread) => self.spread(spread),
+                Stmt::FnDef(def) => self.fn_def_statement(def),
                 Stmt::Expr(stmt) => {
                     let bindings_before = self.scopes.bindings.len();
                     let changes_before = self.changes.len();
@@ -292,6 +299,24 @@ impl Checker {
         match field.binding {
             Some(id) => self.scopes.bindings[id.0].current.ty.clone(),
             None => field.ty.clone(),
+        }
+    }
+
+    /// Makes binding `id`, a definition named `name` declared at `span`, a
+    /// field of the current block.
+    pub(crate) fn add_field(&mut self, name: Arc<str>, id: BindingId, span: Span) {
+        let scope = self.scopes.current();
+        let entry = FieldEntry {
+            name: name.clone(),
+            ty: Ty::Error,
+            source: Source::Binding(id),
+            binding: Some(id),
+            declared: Some(span),
+            spread: None,
+        };
+        match scope.field(&name) {
+            Some(index) => scope.fields[index] = entry,
+            None => scope.fields.push(entry),
         }
     }
 
@@ -560,6 +585,8 @@ impl Checker {
         let id = BindingId(self.scopes.bindings.len());
         let slot = typed.node.map(|node| self.slot(node));
         let current = self.version(slot, ty.clone(), value_span);
+        // A binding a definition read too early has been reported already.
+        let read = self.excused.contains(&name_span.range);
         self.scopes.bindings.push(BindingInfo {
             name: name.clone(),
             name_span,
@@ -568,8 +595,9 @@ impl Checker {
             written,
             declared: ty.clone(),
             current,
-            read: false,
+            read,
             assigned: false,
+            def: None,
         });
         let scope = self.scopes.current();
         scope.names.insert(name.clone(), id);
@@ -888,6 +916,7 @@ impl Checker {
             current,
             read: false,
             assigned: false,
+            def: None,
         });
         let scope = self.scopes.current();
         scope.names.insert(name, id);
@@ -915,10 +944,28 @@ impl Checker {
             return;
         };
         let target_span = self.span(target.syntax());
-        let Some((id, _)) = self.scopes.lookup(&name) else {
+        let Some((id, found)) = self.scopes.lookup(&name) else {
             self.unknown_name(&target, &name);
             return;
         };
+        if self.outside_callable(found) {
+            let shown = quoted(&name);
+            self.report(
+                Diagnostic::error(
+                    format!("a function cannot change {shown}, which is declared outside it"),
+                    target_span,
+                )
+                .with_label(self.scopes.bindings[id.0].name_span, "declared here")
+                .with_note(
+                    "a function's body runs when it is called, not where it is written, so it cannot change the bindings around it",
+                ),
+            );
+            let binding = &mut self.scopes.bindings[id.0];
+            binding.assigned = true;
+            binding.read = true;
+            binding.current.read = true;
+            return;
+        }
 
         let binding = &self.scopes.bindings[id.0];
         if binding.mut_range.is_none() {
@@ -1164,6 +1211,14 @@ impl Checker {
             return Typed::ERROR;
         };
         self.warn_if_spread_differs(&name, id, found, span);
+        if let Some(def) = self.scopes.bindings[id.0].def {
+            self.scopes.bindings[id.0].read = true;
+            // A definition read as a field, once declared, is its value.
+            if self.scopes.bindings[id.0].current.slot.is_none() {
+                return self.def_ref(def, span);
+            }
+        }
+        self.note_outer_read(&name, id, found, span);
         let ty = self.narrowed(id);
         let read = Read::of(&self.scopes.bindings[id.0].current, id, ty.clone());
         self.reads.insert(name_ref.syntax().text_range(), read);
@@ -1278,6 +1333,7 @@ impl Checker {
                 );
             }
         }
+        diagnostic = self.explain_undeclared(name, diagnostic);
         if self.declaring.as_deref() == Some(name) {
             diagnostic = diagnostic.with_note(format!(
                 "a binding cannot use itself: {} is only defined after its value",

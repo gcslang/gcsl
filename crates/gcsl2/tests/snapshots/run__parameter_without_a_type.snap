@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"fn f(x) { x }\")"
+---
+error: the parameter `x` needs a type
+  ╭▸ input:1:6
+  │
+1 │ fn f(x) { x }
+  │      ━
+  │
+  ├ note: a definition's parameter needs a written type, unless its default gives one
+  ╰ help: write its type after its name, as in `count: Int`

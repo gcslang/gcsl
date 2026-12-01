@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"fn f() { 1 }\\nfn f() { 2 }\\nf()\")"
+---
+error: `f` is defined twice
+  ╭▸ input:2:4
+  │
+1 │ fn f() { 1 }
+  │    ─ first defined here
+2 │ fn f() { 2 }
+  ╰╴   ━

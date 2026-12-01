@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"fn g(x: Int) { x }\\ng(1, 2)\")"
+---
+error: this function takes 1 argument by position
+  ╭▸ input:2:6
+  │
+2 │ g(1, 2)
+  │      ━
+  │
+  ╰ note: it is `(x: Int): Int`

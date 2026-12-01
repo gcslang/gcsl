@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"this.width\")"
+---
+Root@0..10
+  ExprStmt@0..10
+    FieldExpr@0..10
+      ThisExpr@0..4
+        ThisKw@0..4 "this"
+      Dot@4..5 "."
+      NameRef@5..10
+        Ident@5..10 "width"

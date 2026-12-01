@@ -671,6 +671,99 @@ fn optional_values() {
 }
 
 #[test]
+fn definitions() {
+    programs(&[
+        ("fn double(x: Int) { x * 2 }\ndouble(21)", "42"),
+        // A body gives an object of its fields, otherwise its last
+        // expression.
+        ("fn point() { x = 1; y = 2 }\npoint().y", "2"),
+        // A definition can be used before it is declared.
+        ("let n = twice(4)\nfn twice(x: Int) { x * 2 }\nn", "8"),
+        (
+            "fn fact(n: Int): Int { if n <= 1 { 1 } else { n * fact(n - 1) } }\nfact(20)",
+            "2432902008176640000",
+        ),
+        (
+            "fn even(n: Int): Bool { if n == 0 { true } else { odd(n - 1) } }\nfn odd(n: Int): Bool { if n == 0 { false } else { even(n - 1) } }\n[even(10), odd(7), even(3)]",
+            "[true, true, false]",
+        ),
+        // A definition is a value.
+        ("fn double(x: Int) { x * 2 }\nlet f = double\nf(4)", "8"),
+        // A definition reads bindings as they are where it is declared.
+        ("let mut n = 1\nfn f() { n }\nn := 2\n[f(), n]", "[1, 2]"),
+        // A definition in a loop's body.
+        (
+            "for i in 0..3 { fn square(n: Int) { n * n }; square(i) }",
+            "[0, 1, 4]",
+        ),
+        (
+            "let mut total = 0\nfor i in 0..4 { total += twice(i) }\nfn twice(n: Int) { n * 2 }\ntotal",
+            "12",
+        ),
+        // A definition in an object block is a field of its object.
+        ("{ x = 1; fn get() { 5 } }.get()", "5"),
+        // A block whose only declarations are definitions gives its last
+        // expression.
+        ("fn f() { 1 }\nf() + 1", "2"),
+    ]);
+}
+
+#[test]
+fn parameters() {
+    programs(&[
+        (
+            "fn area(width: Int, height: Int = 2) { width * height }\n[area(3), area(3, height = 5), area(width = 4)]",
+            "[6, 15, 8]",
+        ),
+        // A parameter without a default can be given by name.
+        ("fn sub(a: Int, b: Int) { a - b }\nsub(b = 1, a = 5)", "4"),
+        // A default can read the parameters before it.
+        (
+            "fn f(a: Int, b = a * 2) { a + b }\n[f(3), f(3, b = 1)]",
+            "[9, 4]",
+        ),
+        (
+            "fn sum(...xs: Int) { let mut t = 0\nfor x in xs { t += x }\nt }\n[sum(), sum(1, 2, 3), sum(1, ...[2, 3])]",
+            "[0, 6, 6]",
+        ),
+        // A list of known length fills parameters one by one.
+        ("fn add(a: Int, b: Int) { a + b }\nadd(...[1, 2])", "3"),
+        // An argument becomes exactly its parameter's type.
+        ("fn half(x: Float) { x / 2 }\nhalf(3)", "1.5"),
+        (
+            "fn name(p: { name: String }) { p }\nlet full = { name = \"zlib\"; version = \"1\" }\nname(full)",
+            "{ name = \"zlib\" }",
+        ),
+    ]);
+}
+
+#[test]
+fn results() {
+    programs(&[
+        (
+            "fn sign(x: Int) { if x < 0 { return -1 }\nif x == 0 { return 0 }\n1 }\n[sign(-5), sign(0), sign(9)]",
+            "[-1, 0, 1]",
+        ),
+        ("fn f() { return }\n[f()]", "[{}]"),
+        // A declared result is exactly its type.
+        ("fn f(): { a: Int } { { a = 1; b = 2 } }\nf()", "{ a = 1 }"),
+        ("fn f(): Float { 1 }\nf()", "1.0"),
+    ]);
+}
+
+#[test]
+fn calls_are_lazy() {
+    programs(&[
+        // An argument the function never needs is never computed.
+        ("fn first(a: Int, _b: Int) { a }\nfirst(1, 1 // 0)", "1"),
+        // Nor is a field of the result that nothing reads.
+        ("fn f() { { a = 1; b = 1 // 0 } }\nf().a", "1"),
+        // A call nothing needs never runs.
+        ("fn f(): Int { 1 // 0 }\nlet _x = f()\n2", "2"),
+    ]);
+}
+
+#[test]
 fn conditions_narrow_types() {
     programs(&[
         (
@@ -1177,6 +1270,27 @@ macro_rules! failures {
 }
 
 failures! {
+    recursion_without_a_result_type: "fn f(n: Int) { f(n + 1) }\nf(0)",
+    recursion_without_end: "fn f(n: Int): Int { f(n + 1) }\nf(0)",
+    argument_of_the_wrong_type: "fn g(x: Int) { x }\ng(\"a\")",
+    too_many_arguments: "fn g(x: Int) { x }\ng(1, 2)",
+    missing_arguments: "fn g(x: Int, y: Int) { x + y }\ng()",
+    unknown_named_argument: "fn g(count: Int) { count }\ng(cuont = 1)",
+    positional_after_named_argument: "fn g(x: Int, y: Int) { x + y }\ng(x = 1, 2)",
+    default_given_by_position: "fn g(x: Int, y = 2) { x + y }\ng(1, 2)",
+    likely_typo_in_an_object_argument: "fn g(x: { name: String }) { x }\ng({ nmae = \"a\" })",
+    spread_of_unknown_length_into_parameters: "let xs: List<Int> = [1, 2]\nfn add(a: Int, b: Int) { a + b }\nadd(...xs)",
+    definition_reading_a_binding_changed_after_its_first_use: "let mut n = 1\nlet a = f()\nn := 2\nfn f() { n }\na + n",
+    definition_reading_a_binding_declared_after_its_first_use: "let a = f()\nlet y = 2\nfn f() { y }\na",
+    definition_changing_an_outer_binding: "let mut t = 0\nfn f() { t += 1 }\nf()",
+    parameter_without_a_type: "fn f(x) { x }",
+    result_of_the_wrong_type: "fn f(): Int { \"a\" }",
+    return_outside_a_function: "let x = return 1",
+    return_in_an_expression: "fn f() { let x = return 1\nx }",
+    return_in_a_loop: "fn f() { for x in [1] { return x }\n0 }",
+    break_in_a_function_in_a_loop: "for _i in [1] { fn g() { break } }",
+    calling_a_number: "1(2)",
+    definition_declared_twice: "fn f() { 1 }\nfn f() { 2 }\nf()",
     match_on_objects_missing_an_arm: "let s = if true { { kind = \"git\"; url = \"u\" } } else { { kind = \"tar\"; path = \"p\" } }\nmatch s { { kind: \"git\" } => 1 }",
     field_that_not_every_member_has: "let s = if true { { kind = \"git\"; url = \"u\" } } else { { kind = \"tar\"; path = \"p\" } }\ns.url",
     field_of_a_value_that_can_be_none: "let x = if true { { a = 1 } } else { none }\nx.a",

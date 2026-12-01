@@ -31,6 +31,8 @@ pub enum Stmt {
     Assignment(Assignment),
     /// `...base`.
     Spread(Spread),
+    /// `fn name(params) { … }`.
+    FnDef(FnDef),
     /// An expression used as a statement.
     Expr(ExprStmt),
 }
@@ -42,6 +44,7 @@ impl Stmt {
             SyntaxKind::Binding => Stmt::Binding(Binding(node)),
             SyntaxKind::Assignment => Stmt::Assignment(Assignment(node)),
             SyntaxKind::Spread => Stmt::Spread(Spread(node)),
+            SyntaxKind::FnDef => Stmt::FnDef(FnDef(node)),
             SyntaxKind::ExprStmt => Stmt::Expr(ExprStmt(node)),
             _ => return None,
         })
@@ -53,6 +56,7 @@ impl Stmt {
             Stmt::Binding(stmt) => &stmt.0,
             Stmt::Assignment(stmt) => &stmt.0,
             Stmt::Spread(stmt) => &stmt.0,
+            Stmt::FnDef(stmt) => &stmt.0,
             Stmt::Expr(stmt) => &stmt.0,
         }
     }
@@ -293,6 +297,14 @@ pub enum Expr {
     Break(BreakExpr),
     /// `continue`.
     Continue(ContinueExpr),
+    /// `f(a, b)`.
+    Call(CallExpr),
+    /// `x => x * 2`.
+    Lambda(LambdaExpr),
+    /// `return value`.
+    Return(ReturnExpr),
+    /// `this`.
+    This(ThisExpr),
 }
 
 impl Expr {
@@ -318,6 +330,10 @@ impl Expr {
             SyntaxKind::WhileExpr => Expr::While(WhileExpr(node)),
             SyntaxKind::BreakExpr => Expr::Break(BreakExpr(node)),
             SyntaxKind::ContinueExpr => Expr::Continue(ContinueExpr(node)),
+            SyntaxKind::CallExpr => Expr::Call(CallExpr(node)),
+            SyntaxKind::LambdaExpr => Expr::Lambda(LambdaExpr(node)),
+            SyntaxKind::ReturnExpr => Expr::Return(ReturnExpr(node)),
+            SyntaxKind::ThisExpr => Expr::This(ThisExpr(node)),
             _ => return None,
         })
     }
@@ -344,6 +360,10 @@ impl Expr {
             Expr::While(expr) => &expr.0,
             Expr::Break(expr) => &expr.0,
             Expr::Continue(expr) => &expr.0,
+            Expr::Call(expr) => &expr.0,
+            Expr::Lambda(expr) => &expr.0,
+            Expr::Return(expr) => &expr.0,
+            Expr::This(expr) => &expr.0,
         }
     }
 }
@@ -379,6 +399,12 @@ impl ParenExpr {
 pub struct BlockExpr(SyntaxNode);
 
 impl BlockExpr {
+    /// The parameters it declares, if it is a call's trailing block that
+    /// declares them: `{ x => … }`.
+    pub fn params(&self) -> Option<ParamList> {
+        self.0.children().find_map(ParamList::cast)
+    }
+
     /// The block's statements, in order.
     pub fn statements(&self) -> impl Iterator<Item = Stmt> {
         self.0.children().filter_map(Stmt::cast)
@@ -1053,6 +1079,208 @@ impl MatchArm {
     }
 }
 
+/// `fn name(params): Type { … }`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct FnDef(SyntaxNode);
+
+impl FnDef {
+    /// The name it defines.
+    pub fn name(&self) -> Option<Name> {
+        self.0.children().find_map(Name::cast)
+    }
+
+    /// Its parameters.
+    pub fn params(&self) -> Option<ParamList> {
+        self.0.children().find_map(ParamList::cast)
+    }
+
+    /// The type written for its result, if any.
+    pub fn result(&self) -> Option<TypeExpr> {
+        self.0.children().find_map(TypeExpr::cast)
+    }
+
+    /// The `->` that marks it as one that may have effects, if any.
+    pub fn arrow(&self) -> Option<SyntaxToken> {
+        token(&self.0, SyntaxKind::Arrow)
+    }
+
+    /// Its body.
+    pub fn body(&self) -> Option<BlockExpr> {
+        self.0.children().find_map(|node| match Expr::cast(node)? {
+            Expr::Block(block) => Some(block),
+            _ => None,
+        })
+    }
+}
+
+/// `(a: Int, b = 1)`: the parameters of a definition, a lambda or a
+/// trailing block.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ParamList(SyntaxNode);
+
+impl ParamList {
+    fn cast(node: SyntaxNode) -> Option<Self> {
+        (node.kind() == SyntaxKind::ParamList).then_some(Self(node))
+    }
+
+    /// The parameters, in order.
+    pub fn params(&self) -> impl Iterator<Item = Param> {
+        self.0
+            .children()
+            .filter(|node| node.kind() == SyntaxKind::Param)
+            .map(Param)
+    }
+}
+
+/// One parameter: a pattern, perhaps with a type and a default.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct Param(SyntaxNode);
+
+impl Param {
+    /// The pattern that names what it is given.
+    pub fn pattern(&self) -> Option<Pattern> {
+        self.0.children().find_map(Pattern::cast)
+    }
+
+    /// The type written for it, if any.
+    pub fn ty(&self) -> Option<TypeAnnotation> {
+        self.0.children().find_map(TypeAnnotation::cast)
+    }
+
+    /// Its default, if it has one.
+    pub fn default(&self) -> Option<Expr> {
+        self.0.children().find_map(Expr::cast)
+    }
+
+    /// The `...` that makes it take the arguments left, if any.
+    pub fn rest(&self) -> Option<SyntaxToken> {
+        token(&self.0, SyntaxKind::Dot3)
+    }
+
+    /// The `escaping` that lets a callable it is given be stored, if any.
+    pub fn escaping(&self) -> Option<SyntaxToken> {
+        tokens(&self.0)
+            .find(|token| token.kind() == SyntaxKind::Ident && token.text() == "escaping")
+    }
+}
+
+/// `f(a, name = b, ...rest)`, with a trailing block if there is one.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct CallExpr(SyntaxNode);
+
+impl CallExpr {
+    /// What is called.
+    pub fn callee(&self) -> Option<Expr> {
+        self.0
+            .children()
+            .take_while(|node| node.kind() != SyntaxKind::ArgList)
+            .find_map(Expr::cast)
+    }
+
+    /// The arguments in parentheses.
+    pub fn args(&self) -> Option<ArgList> {
+        self.0
+            .children()
+            .find(|node| node.kind() == SyntaxKind::ArgList)
+            .map(ArgList)
+    }
+
+    /// The block after the parentheses, if any.
+    pub fn trailing(&self) -> Option<BlockExpr> {
+        self.0
+            .children()
+            .skip_while(|node| node.kind() != SyntaxKind::ArgList)
+            .find_map(|node| match Expr::cast(node)? {
+                Expr::Block(block) => Some(block),
+                _ => None,
+            })
+    }
+}
+
+/// A call's arguments.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ArgList(SyntaxNode);
+
+/// One argument of a call.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum Arg {
+    /// A value, given by position.
+    Positional(Expr),
+    /// `name = value`.
+    Named(NamedArg),
+    /// `...list`: a list's items, given by position.
+    Spread(Spread),
+}
+
+impl ArgList {
+    /// The arguments, in order.
+    pub fn args(&self) -> impl Iterator<Item = Arg> {
+        self.0.children().filter_map(|node| match node.kind() {
+            SyntaxKind::NamedArg => Some(Arg::Named(NamedArg(node))),
+            SyntaxKind::Spread => Some(Arg::Spread(Spread(node))),
+            _ => Expr::cast(node).map(Arg::Positional),
+        })
+    }
+}
+
+impl Arg {
+    /// The underlying node.
+    pub fn syntax(&self) -> &SyntaxNode {
+        match self {
+            Arg::Positional(expr) => expr.syntax(),
+            Arg::Named(arg) => &arg.0,
+            Arg::Spread(arg) => &arg.0,
+        }
+    }
+}
+
+/// `name = value` among a call's arguments.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct NamedArg(SyntaxNode);
+
+impl NamedArg {
+    /// The parameter's name.
+    pub fn name(&self) -> Option<Name> {
+        self.0.children().find_map(Name::cast)
+    }
+
+    /// The value.
+    pub fn value(&self) -> Option<Expr> {
+        self.0.children().find_map(Expr::cast)
+    }
+}
+
+/// `x => x * 2` or `(a, b) => { … }`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct LambdaExpr(SyntaxNode);
+
+impl LambdaExpr {
+    /// Its parameters.
+    pub fn params(&self) -> Option<ParamList> {
+        self.0.children().find_map(ParamList::cast)
+    }
+
+    /// Its body.
+    pub fn body(&self) -> Option<Expr> {
+        self.0.children().find_map(Expr::cast)
+    }
+}
+
+/// `return`, with the value it gives, if any.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ReturnExpr(SyntaxNode);
+
+impl ReturnExpr {
+    /// The value given, if any.
+    pub fn value(&self) -> Option<Expr> {
+        self.0.children().find_map(Expr::cast)
+    }
+}
+
+/// `this`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ThisExpr(SyntaxNode);
+
 /// `x is T`.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct IsExpr(SyntaxNode);
@@ -1351,5 +1579,14 @@ syntax_accessors!(
     ContinueExpr,
     ObjectPattern,
     ListPattern,
-    RestPattern
+    RestPattern,
+    FnDef,
+    ParamList,
+    Param,
+    CallExpr,
+    ArgList,
+    NamedArg,
+    LambdaExpr,
+    ReturnExpr,
+    ThisExpr
 );

@@ -1,0 +1,27 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"retry(3) { fetch() }\")"
+---
+Root@0..20
+  ExprStmt@0..20
+    CallExpr@0..20
+      NameRef@0..5
+        Ident@0..5 "retry"
+      ArgList@5..8
+        LParen@5..6 "("
+        Literal@6..7
+          IntNumber@6..7 "3"
+        RParen@7..8 ")"
+      Whitespace@8..9 " "
+      BlockExpr@9..20
+        LBrace@9..10 "{"
+        Whitespace@10..11 " "
+        ExprStmt@11..18
+          CallExpr@11..18
+            NameRef@11..16
+              Ident@11..16 "fetch"
+            ArgList@16..18
+              LParen@16..17 "("
+              RParen@17..18 ")"
+        Whitespace@18..19 " "
+        RBrace@19..20 "}"

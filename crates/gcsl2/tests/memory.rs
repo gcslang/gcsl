@@ -65,6 +65,11 @@ fn nothing_is_kept_once_the_value_is_dropped() {
         // Values nobody needs are never computed, and still freed.
         "let mut total = 0\nlet mut n = 0\nfor i in 0..1000 { total += i; n += 1 }\nn",
         "o = { a = 1; b = [1, 2, { c = 3 }] }\nx = for k, v in o { [k, v] }",
+        // Functions capture values, never themselves, so all are freed.
+        "fn double(x: Int) { x * 2 }\nlet mut t = 0\nfor i in 0..1000 { t += double(i) }\nt",
+        "let mut t = 0\nfor i in 0..1000 { fn add(x: Int) { x + i }\nt := add(t) }\nt",
+        "fn even(n: Int): Bool { if n == 0 { true } else { odd(n - 1) } }\nfn odd(n: Int): Bool { if n == 0 { false } else { even(n - 1) } }\neven(1000)",
+        "fn f(n: Int): Int { if n == 0 { 0 } else { 1 + f(n - 1) } }\nf(10000)",
         // Converted values share the originals', and are freed with them.
         "let xs: List<{ a: Float }> = for i in 0..1000 { { a = i; b = i * 2 } }\nxs",
     ] {
@@ -92,4 +97,18 @@ fn a_long_chain_of_values_nobody_computes_is_freed_without_recursing() {
     assert!(!outcome.succeeded(), "the condition divides by zero");
     drop(outcome);
     assert_eq!(count::live(), before);
+}
+
+#[test]
+fn calls_keep_only_what_is_still_needed() {
+    // Each call's run of its body is let go once its result is computed.
+    let program = |n: usize| {
+        format!("fn step(x: Int) {{ x + 1 }}\nlet mut n = 0\nwhile n < {n} {{ n := step(n) }}\nn")
+    };
+    let (small, _) = measure(&program(100));
+    let (large, _) = measure(&program(100_000));
+    assert!(
+        large <= small,
+        "100 iterations kept {small} values at once, but 100,000 kept {large}"
+    );
 }
