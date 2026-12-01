@@ -642,7 +642,7 @@ impl Checker {
             .collect();
         let span = self.unit_span(id);
         // Only the file run gives its own value.
-        let values = all.contains(&self.entry_file);
+        let values = self.entry_file.is_some_and(|file| all.contains(&file));
         let (guards, files) = self.unit_block(&statements, &all, span, values);
         self.units[id.index()].statements = statements;
         for (file, value) in files {

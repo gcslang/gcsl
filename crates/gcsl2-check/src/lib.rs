@@ -133,137 +133,7 @@ pub fn check_program(
     file: FileId,
     prelude: Option<(FileId, &Parse)>,
 ) -> Checked {
-    let modules = std::sync::Arc::new(modules);
-    let mut sources = std::collections::HashMap::new();
-    let mut syntax_errors = Vec::new();
-    let mut too_deep = false;
-    for (_, unit) in modules.units() {
-        for unit_file in &unit.files {
-            sources.insert(unit_file.file, unit_file.parse.syntax());
-            syntax_errors.extend(
-                unit_file
-                    .parse
-                    .diagnostics()
-                    .iter()
-                    .filter(|diagnostic| diagnostic.is_error())
-                    .map(|diagnostic| diagnostic.primary.span),
-            );
-            too_deep |= unit_file.parse.nested_too_deeply();
-        }
-    }
-    if let Some((prelude_file, prelude)) = prelude {
-        sources.insert(prelude_file, prelude.syntax());
-    }
-    let mut file_imports: std::collections::HashMap<FileId, std::collections::HashSet<UnitId>> =
-        std::collections::HashMap::new();
-    for (path, target) in modules.targets() {
-        file_imports.entry(path.file).or_default().insert(target);
-    }
-    // A host's prelude is as good as imported by each file that sees it.
-    let mut file_preludes = std::collections::HashMap::new();
-    for (_, unit) in modules.units() {
-        for unit_file in &unit.files {
-            if let Some(prelude) = unit_file.prelude {
-                file_preludes.insert(unit_file.file, prelude);
-                file_imports
-                    .entry(unit_file.file)
-                    .or_default()
-                    .insert(prelude);
-            }
-        }
-    }
-    let source = sources[&file].clone();
-    let mut checker = Checker {
-        file,
-        source,
-        syntax_errors,
-        modules: modules.clone(),
-        units: Vec::new(),
-        unit_stack: Vec::new(),
-        sources,
-        file_values: std::collections::HashMap::new(),
-        unit_log: Vec::new(),
-        entry_file: file,
-        imported: std::collections::BTreeMap::new(),
-        unit_imports: std::collections::HashMap::new(),
-        type_units: std::collections::HashMap::new(),
-        file_imports,
-        sealed: std::collections::HashMap::new(),
-        file_preludes,
-        builder: ProgramBuilder::new(),
-        diagnostics: Vec::new(),
-        scopes: Scopes::default(),
-        declaring: None,
-        changes: Vec::new(),
-        next_seq: 0,
-        branch_start: 0,
-        narrowings: Vec::new(),
-        diverging: false,
-        loops: Vec::new(),
-        control: false,
-        reads: std::collections::HashMap::new(),
-        defs: Vec::new(),
-        def_at: std::collections::HashMap::new(),
-        def_log: Vec::new(),
-        trials: 0,
-        on_demand: Vec::new(),
-        callables: Vec::new(),
-        excused: std::collections::HashSet::new(),
-        probe: None,
-        call_only_ok: None,
-        generics: std::collections::HashMap::new(),
-        generic_log: Vec::new(),
-        instances_checking: 0,
-        type_defs: Vec::new(),
-        recursive_coercions: Vec::new(),
-        prechecked: Vec::new(),
-        generic_ok: None,
-        implicit_scope: None,
-        reported_clashes: Vec::new(),
-        rt_defs: std::collections::HashMap::new(),
-        coercing: Vec::new(),
-        depth: 0,
-        // Input the parser found nested too deeply was reported once, by
-        // it.
-        too_deep,
-        traits: std::collections::HashMap::new(),
-        impls: Vec::new(),
-        methods: std::collections::HashMap::new(),
-        enum_traits: std::collections::HashMap::new(),
-        traits_ready: false,
-        members_to_check: Vec::new(),
-        prelude: traits::Prelude::default(),
-        in_prelude: false,
-        file_scope: 0,
-        root_depth: 0,
-        native_bodies: std::collections::HashMap::new(),
-        dispatches: std::collections::HashMap::new(),
-        prelude_span: Span::new(file, gcsl2_diagnostics::TextRange::default()),
-        method_callee: None,
-        pending_bounds: Vec::new(),
-        throwing: vec![failure::Errors::none()],
-        trying: false,
-        last_given: None,
-        def_calls: Vec::new(),
-        def_call_set: std::collections::HashSet::new(),
-        calls_of: std::collections::HashMap::new(),
-        next_call: 0,
-        changed_defs: Vec::new(),
-        guard_facts: None,
-        callee_binding: None,
-        body_kinds: Vec::new(),
-        body_fails: Vec::new(),
-    };
-    checker.scopes.file = Some(file);
-    checker.root_depth = checker.builder.depth();
-    // The built-in types are in a scope around the prelude's, which is
-    // around each unit's chain.
-    checker.scopes.push();
-    checker.declare_prelude();
-    if let Some((prelude_file, prelude)) = prelude {
-        checker.load_prelude(prelude_file, prelude);
-    }
-    checker.declare_units();
+    let mut checker = Checker::start(modules, file, Some(file), prelude);
     checker.check_unit(entry);
     let typed = checker
         .file_values
@@ -274,11 +144,7 @@ pub fn check_program(
     if !checker.diagnostics.iter().any(Diagnostic::is_error) {
         checker.message_body();
     }
-    // A type that refers to itself does so through its declaration, which
-    // its meaning holds: forgetting every meaning breaks those cycles.
-    for def in &checker.type_defs {
-        def.clear();
-    }
+    checker.forget_meanings();
     let has_errors = checker.diagnostics.iter().any(Diagnostic::is_error);
     let program = match typed.node {
         Some(node) if !has_errors => Some(checker.builder.finish(node)),
@@ -288,6 +154,189 @@ pub fn check_program(
         program,
         ty: typed.ty,
         diagnostics: checker.diagnostics,
+    }
+}
+
+/// Checks every unit of `units`, of a program of many files, `modules`,
+/// as one program, and gives the problems found: for checking a whole
+/// module, which no one file runs. `prelude` is as for
+/// [`check_program`]. No file's own value is made.
+///
+/// The units are checked in the order given, each, as for a file run, with
+/// the units it reads checked where it first reads them, so the
+/// diagnostics are those of one program that reads every unit given.
+pub fn check_units(
+    modules: Modules,
+    units: &[UnitId],
+    prelude: Option<(FileId, &Parse)>,
+) -> Vec<Diagnostic> {
+    let Some(file) = units
+        .iter()
+        .find_map(|unit| modules.unit(*unit).files.first())
+        .map(|file| file.file)
+    else {
+        return Vec::new();
+    };
+    let mut checker = Checker::start(modules, file, None, prelude);
+    for unit in units {
+        checker.check_unit(*unit);
+    }
+    checker.finish_units();
+    checker.forget_meanings();
+    checker.diagnostics
+}
+
+impl Checker {
+    /// A checker of `modules`, with the prelude and every unit declared,
+    /// which starts in `file`. `entry`, the file run, if there is one, is
+    /// the one file whose own value is made.
+    fn start(
+        modules: Modules,
+        file: FileId,
+        entry: Option<FileId>,
+        prelude: Option<(FileId, &Parse)>,
+    ) -> Self {
+        let modules = std::sync::Arc::new(modules);
+        let mut sources = std::collections::HashMap::new();
+        let mut syntax_errors = Vec::new();
+        let mut too_deep = false;
+        for (_, unit) in modules.units() {
+            for unit_file in &unit.files {
+                sources.insert(unit_file.file, unit_file.parse.syntax());
+                syntax_errors.extend(
+                    unit_file
+                        .parse
+                        .diagnostics()
+                        .iter()
+                        .filter(|diagnostic| diagnostic.is_error())
+                        .map(|diagnostic| diagnostic.primary.span),
+                );
+                too_deep |= unit_file.parse.nested_too_deeply();
+            }
+        }
+        if let Some((prelude_file, prelude)) = prelude {
+            sources.insert(prelude_file, prelude.syntax());
+        }
+        let mut file_imports: std::collections::HashMap<FileId, std::collections::HashSet<UnitId>> =
+            std::collections::HashMap::new();
+        for (path, target) in modules.targets() {
+            file_imports.entry(path.file).or_default().insert(target);
+        }
+        // A host's prelude is as good as imported by each file that sees it.
+        let mut file_preludes = std::collections::HashMap::new();
+        for (_, unit) in modules.units() {
+            for unit_file in &unit.files {
+                if let Some(prelude) = unit_file.prelude {
+                    file_preludes.insert(unit_file.file, prelude);
+                    file_imports
+                        .entry(unit_file.file)
+                        .or_default()
+                        .insert(prelude);
+                }
+            }
+        }
+        let source = sources[&file].clone();
+        let mut checker = Checker {
+            file,
+            source,
+            syntax_errors,
+            modules: modules.clone(),
+            units: Vec::new(),
+            unit_stack: Vec::new(),
+            sources,
+            file_values: std::collections::HashMap::new(),
+            unit_log: Vec::new(),
+            entry_file: entry,
+            imported: std::collections::BTreeMap::new(),
+            unit_imports: std::collections::HashMap::new(),
+            type_units: std::collections::HashMap::new(),
+            file_imports,
+            sealed: std::collections::HashMap::new(),
+            file_preludes,
+            builder: ProgramBuilder::new(),
+            diagnostics: Vec::new(),
+            scopes: Scopes::default(),
+            declaring: None,
+            changes: Vec::new(),
+            next_seq: 0,
+            branch_start: 0,
+            narrowings: Vec::new(),
+            diverging: false,
+            loops: Vec::new(),
+            control: false,
+            reads: std::collections::HashMap::new(),
+            defs: Vec::new(),
+            def_at: std::collections::HashMap::new(),
+            def_log: Vec::new(),
+            trials: 0,
+            on_demand: Vec::new(),
+            callables: Vec::new(),
+            excused: std::collections::HashSet::new(),
+            probe: None,
+            call_only_ok: None,
+            generics: std::collections::HashMap::new(),
+            generic_log: Vec::new(),
+            instances_checking: 0,
+            type_defs: Vec::new(),
+            recursive_coercions: Vec::new(),
+            prechecked: Vec::new(),
+            generic_ok: None,
+            implicit_scope: None,
+            reported_clashes: Vec::new(),
+            rt_defs: std::collections::HashMap::new(),
+            coercing: Vec::new(),
+            depth: 0,
+            // Input the parser found nested too deeply was reported once, by
+            // it.
+            too_deep,
+            traits: std::collections::HashMap::new(),
+            impls: Vec::new(),
+            methods: std::collections::HashMap::new(),
+            enum_traits: std::collections::HashMap::new(),
+            traits_ready: false,
+            members_to_check: Vec::new(),
+            prelude: traits::Prelude::default(),
+            in_prelude: false,
+            file_scope: 0,
+            root_depth: 0,
+            native_bodies: std::collections::HashMap::new(),
+            dispatches: std::collections::HashMap::new(),
+            prelude_span: Span::new(file, gcsl2_diagnostics::TextRange::default()),
+            method_callee: None,
+            pending_bounds: Vec::new(),
+            throwing: vec![failure::Errors::none()],
+            trying: false,
+            last_given: None,
+            def_calls: Vec::new(),
+            def_call_set: std::collections::HashSet::new(),
+            calls_of: std::collections::HashMap::new(),
+            next_call: 0,
+            changed_defs: Vec::new(),
+            guard_facts: None,
+            callee_binding: None,
+            body_kinds: Vec::new(),
+            body_fails: Vec::new(),
+        };
+        checker.scopes.file = Some(file);
+        checker.root_depth = checker.builder.depth();
+        // The built-in types are in a scope around the prelude's, which is
+        // around each unit's chain.
+        checker.scopes.push();
+        checker.declare_prelude();
+        if let Some((prelude_file, prelude)) = prelude {
+            checker.load_prelude(prelude_file, prelude);
+        }
+        checker.declare_units();
+        checker
+    }
+
+    /// Forgets the meaning of every type declared, once checking is done.
+    /// A type that refers to itself does so through its declaration, which
+    /// its meaning holds: forgetting every meaning breaks those cycles.
+    fn forget_meanings(&self) {
+        for def in &self.type_defs {
+            def.clear();
+        }
     }
 }
 
@@ -340,8 +389,8 @@ pub(crate) struct Checker {
     /// The units begun, with their scopes before, and the units' objects
     /// made, in order, so that checking them on trial can be undone.
     unit_log: Vec<module::Logged>,
-    /// The file run, whose value is the program's.
-    entry_file: FileId,
+    /// The file run, whose value is the program's, if there is one.
+    entry_file: Option<FileId>,
     /// What each binding an import made refers to, in the order of the
     /// bindings, so that those made on trial can be forgotten at once.
     imported: std::collections::BTreeMap<block::BindingId, module::Imported>,
