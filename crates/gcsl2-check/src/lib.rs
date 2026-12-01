@@ -150,7 +150,6 @@ pub fn check_program(
     if !checker.diagnostics.iter().any(Diagnostic::is_error) {
         checker.message_body();
     }
-    checker.forget_meanings();
     let has_errors = checker.diagnostics.iter().any(Diagnostic::is_error);
     let program = match typed.node {
         Some(node) if !has_errors => Some(checker.builder.finish(node)),
@@ -188,7 +187,6 @@ pub fn check_units(
         checker.check_unit(*unit);
     }
     checker.finish_units();
-    checker.forget_meanings();
     checker.diagnostics
 }
 
@@ -285,7 +283,7 @@ impl Checker {
             generics: std::collections::HashMap::new(),
             generic_log: Vec::new(),
             instances_checking: 0,
-            type_defs: Vec::new(),
+            type_defs: ty::Meanings::default(),
             declared_at: std::collections::HashMap::new(),
             implicit_members: std::collections::HashMap::new(),
             recursive_coercions: Vec::new(),
@@ -341,15 +339,6 @@ impl Checker {
         }
         checker.declare_units();
         checker
-    }
-
-    /// Forgets the meaning of every type declared, once checking is done.
-    /// A type that refers to itself does so through its declaration, which
-    /// its meaning holds: forgetting every meaning breaks those cycles.
-    fn forget_meanings(&self) {
-        for def in &self.type_defs {
-            def.clear();
-        }
     }
 }
 
@@ -497,9 +486,9 @@ pub(crate) struct Checker {
     /// How many instances of such lambdas are being checked, one inside
     /// another.
     instances_checking: usize,
-    /// Every type declared, whose meanings are forgotten when checking
-    /// ends.
-    type_defs: Vec<std::sync::Arc<ty::TypeDef>>,
+    /// Every type declared, whose meanings are forgotten when the checker
+    /// is dropped.
+    type_defs: ty::Meanings,
     /// Each type declared, and each type parameter, by where it is
     /// written, so that one written once is one type however many times
     /// it is checked, as the body of a loop is: see

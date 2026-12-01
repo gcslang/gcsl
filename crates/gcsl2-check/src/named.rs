@@ -74,7 +74,7 @@ impl Checker {
             return (def.clone(), false);
         }
         let def = Arc::new(make(id.clone()));
-        self.type_defs.push(def.clone());
+        self.type_defs.own(def.clone());
         self.declared_at.insert(id, Declared::Type(def.clone()));
         (def, true)
     }

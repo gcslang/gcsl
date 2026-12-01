@@ -36,9 +36,9 @@
 //! members', are numbered from it too: see [`TypeDef::mark_number`].
 //!
 //! A type that refers to itself makes a cycle of references, through its
-//! definition, which the checker breaks when it ends by clearing every
-//! definition's meaning. A type it returns can then be shown, but not
-//! checked further.
+//! definition, which is broken by clearing every definition's meaning when
+//! what declared it is dropped: see [`Meanings`]. A type the checker returns
+//! can then be shown, but not checked further.
 //!
 //! A type parameter is a [`Ty::Var`]. Only its own values fit it, and it
 //! fits wherever its bound does.
@@ -359,6 +359,36 @@ impl TypeDef {
         match &self.kind {
             DefKind::Member { family, .. } => Some(family),
             _ => None,
+        }
+    }
+}
+
+/// Type declarations whose meanings are kept by whatever made them: when it
+/// is dropped, their meanings are forgotten. A type that refers to itself
+/// does so through its declaration, which its meaning holds, so forgetting
+/// every meaning breaks those cycles of references; and nothing that uses
+/// the types outlives what made them, so nothing forgets a meaning still in
+/// use. A type kept after that can be shown, but not checked further.
+///
+/// It does not break every cycle: a use of a type that refers to itself
+/// keeps its meaning, worked out once, in [`NamedTy`], and that meaning can
+/// hold the same use, which forgetting the declaration's meaning does not
+/// reach. Such a type is not freed. See "Memory" in
+/// `docs/design/checker-on-the-engine.md`.
+#[derive(Default)]
+pub(crate) struct Meanings(Vec<Arc<TypeDef>>);
+
+impl Meanings {
+    /// Keeps `def`'s meaning, until this is dropped.
+    pub(crate) fn own(&mut self, def: Arc<TypeDef>) {
+        self.0.push(def);
+    }
+}
+
+impl Drop for Meanings {
+    fn drop(&mut self) {
+        for def in &self.0 {
+            def.clear();
         }
     }
 }
