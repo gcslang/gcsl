@@ -13,9 +13,12 @@ objects; written types with unions, literal types, tuples, object types,
 types for other fields, callable types and narrowing; type declarations,
 generic functions, distinct types, ascriptions, enums and implicit enums;
 types as values; traits, `impl` blocks and methods, with a prelude written
-in GCSL; and objects whose keys can be any value that can be compared, and
-which can be compared. Values are computed only when something needs them,
-including in branches, loops and calls that change bindings.
+in GCSL; objects whose keys can be any value that can be compared, and
+which can be compared; and failure, with `throw`, `try` and `catch`,
+`assert`, and the errors each definition can throw inferred. Values are
+computed only when something needs them, including in branches, loops and
+calls that change bindings, and a failure is still handled where its code
+is written.
 
 ```console
 $ gcsl2 run -e 'width = 3; height = 4; area = width * height'
@@ -26,6 +29,8 @@ $ gcsl2 run -e 'fn area(width: Int, height = 2) { width * height }; area(3)'
 6
 $ gcsl2 run -e 'impl Int { fn twice(): Int { this * 2 } }; 21.twice()'
 42
+$ gcsl2 run -e 'let xs: List<Int> = [1, 2]; try xs[5] catch err { Error::IndexOutOfRange => 0 }'
+0
 ```
 
 ## Layout

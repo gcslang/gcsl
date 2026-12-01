@@ -41,7 +41,8 @@ give an integer. Raise a float instead: `2.0 ** -1` is `0.5`.
 ## The size limit
 
 An integer can have at most 1,048,576 bits, which is about 315,000 decimal
-digits. An operation whose result would be larger is an error. The limit
+digits. An operation whose result would be larger is an abort, which no
+`catch` can catch: see [Errors](~gcsl2/language/errors#aborts). The limit
 keeps a single operation, such as `2 ** 10 ** 9`, from taking all of the
 memory and time a program has. At the limit, every operation, including
 printing the value, still finishes in a fraction of a second.
@@ -56,7 +57,8 @@ floating-point number, it holds most decimal fractions only approximately:
 ```
 
 A float is always finite. Arithmetic that would give infinity or an
-undefined result is an error instead:
+undefined result throws an [error](~gcsl2/language/errors) instead,
+`Error::NotFinite`, or `Error::DivisionByZero` for a division:
 
 - a result too large to represent, such as `1e308 * 10`
 - division, floor division, or remainder by zero
@@ -100,7 +102,14 @@ large the integers are.
 
 Comparisons are exact and never convert. An integer and a float compare by
 their true values, so `2 ** 53 + 1 > 9007199254740992.0` is `true`, though
-converting the integer would round it to the float it is compared with.
+converting the integer would round it to the float it is compared with. A
+value of type `Int | Float` compares the same way, whichever it is, and
+`-` negates it without converting it:
+
+```gcsl
+let size = if true { 2 } else { 2.5 }
+[size < 2.5, -size]    # [true, -2]
+```
 
 ## How floats are shown
 

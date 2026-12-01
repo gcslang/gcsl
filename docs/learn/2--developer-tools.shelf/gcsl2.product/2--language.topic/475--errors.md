@@ -1,0 +1,291 @@
+---
+title: Errors
+type: reference
+description: How GCSL 2 code fails and recovers, covering the Error enum and
+  its members, throw, try and catch, the errors each definition can throw,
+  throws clauses, what a callable type throws, aborts, and how a failure
+  that nothing catches is reported.
+related:
+  - gcsl2/language/failure-and-laziness
+  - gcsl2/language/assertions-and-guards
+  - gcsl2/language/enums
+---
+
+Code fails by throwing an error. There is one way to fail and one way to
+recover: a failure unwinds to the nearest `catch` that handles it, and a
+failure nothing handles ends the program. A function whose caller must deal
+with a case can instead give a union, such as `Int | Error::NotFound`,
+which is an ordinary value.
+
+## Error
+
+Every error is a member of `Error`, an [implicit
+enum](~gcsl2/language/enums#implicit-enums) in [the
+prelude](~gcsl2/language/the-prelude). A member is its data, and its
+message is its debug form unless an `impl` gives a better one:
+
+```gcsl
+type Error::NotFound = { path: String }
+
+impl Error for Error::NotFound {
+    fn message(): String { "{this.path} was not found" }
+}
+
+Error::NotFound{ path = "a.conf" }.message()    # "a.conf was not found"
+```
+
+A member can also be created by throwing it, with no declaration. Declare a
+member to document it, to give it a message, or to keep an interface
+stable.
+
+The language's own failures are members too. Each has a message:
+
+| Member | Thrown by | Fields |
+|---|---|---|
+| `Error::IndexOutOfRange` | An index past either end of a list or string | `index`, `length`, `sequence` |
+| `Error::SliceOutOfRange` | A slice that reaches past either end | `range`, `length`, `sequence` |
+| `Error::DivisionByZero` | `/`, `//`, or `%` by zero | None |
+| `Error::NegativeExponent` | An `Int` raised to a negative power | None |
+| `Error::NotFinite` | A float result that would be infinite or undefined, or an `Int` too large to convert to a float | `reason` |
+| `Error::PatternLength` | A [list pattern](~gcsl2/language/bindings) given a list of the wrong length | `wanted`, `atLeast`, `length` |
+| `Error::DuplicateKey` | An object given two fields with one computed key | `key` |
+| `Error::WrongThis` | A method found while the program runs, given a value of another type | `method`, `expected` |
+| `Error::DependsOnItself` | A value whose computation needs itself | None |
+| `Error::Assertion` | A false [`assert`](~gcsl2/language/assertions-and-guards) | `condition`, `parts`, `detail`, `report` |
+| `Error::Message` | `throw "text"` | Its payload is the text |
+
+## `throw`
+
+`throw` throws an error. It is an expression of type `Never`, so it can
+stand wherever a value is expected:
+
+```gcsl
+fn port(config: { port: Int? }): Int { config.port ?? throw "no port set" }
+
+port({ port = 8080 })    # 8080
+```
+
+`throw "text"` is short for `throw Error::Message{ "text" }`. Any other
+value thrown must be a member of `Error`.
+
+`from` records the error that caused this one. A failure that nothing
+catches shows its causes after it:
+
+```gcsl
+fn load(path: String): Int { throw Error::NotFound{ path = path } }
+
+fn config(): Int {
+    try load("a.conf") catch err { else => throw "could not load the config" from err }
+}
+```
+
+Throwing is not an effect. Pure code can throw and catch.
+
+## `try` and `catch`
+
+`try` takes any expression, including a block, and gives its value, or what
+its `catch` gives if it fails:
+
+```gcsl
+fn parse(text: String): Int {
+    if text == "" { throw "nothing to parse" }
+    1
+}
+
+port = try parse("") catch 80    # 80
+```
+
+`catch` followed by an expression handles every error the `try` can throw,
+and gives the expression's value.
+
+`catch` followed by a name and braces takes `match` arms on the error. The
+name is the error, narrowed in each arm. The arms must cover every error the
+`try` can throw; `else` covers the rest, and `else => throw err` passes it
+on:
+
+```gcsl
+let xs: List<Int> = [1, 2]
+
+fn pick(i: Int, d: Int): Int {
+    try xs[i] // d catch err {
+        Error::DivisionByZero => 0
+        Error::IndexOutOfRange => -1
+    }
+}
+
+[pick(0, 1), pick(0, 0), pick(5, 1)]    # [1, 0, -1]
+```
+
+Throwing a caught error again keeps the trace it was first thrown with, so
+the report of a failure that nothing catches still points at where it
+began.
+
+A `try` with no `catch` gives its value or the error, as a union. Its type
+is the value's type and the errors it can throw:
+
+```gcsl
+fn half(n: Int): Int {
+    if n % 2 != 0 { throw "odd" }
+    n // 2
+}
+
+[try half(4), try half(3)]    # [2, Error::Message{ "odd" }]
+```
+
+### Writing them
+
+Both sides extend as far as they can: `try a + b catch c + d` is
+`try (a + b) catch (c + d)`. A line that starts with `catch` continues the
+`try` above it. After `catch`, a name and a `{` on the same line always
+start the arms; to give a typed value or a call with a trailing block
+there, put it in parentheses.
+
+### Scope
+
+A `try` has a scope of its own, and declares nothing in the block around
+it. It can read the bindings around it, but can't change them, since a
+`try` that failed part of the way through would leave a change half made.
+Give the `try`'s value to the binding instead:
+
+```gcsl
+let xs: List<Int> = [1, 2]
+mut total = 0
+total := try total + xs[5] catch total
+```
+
+For the same reason, `return`, `break`, and `continue` can't leave a `try`
+or a `catch`.
+
+## The errors code can throw
+
+The checker works out which errors each definition, lambda, and `try` can
+throw, so that a `catch` knows what it must handle:
+
+- An operation that can fail, such as an index or a division, can throw its
+  member, unless it can't fail: dividing by a constant other than zero
+  can't.
+- A call throws what its callee throws, and what any callable given to it
+  throws, if the callee calls it.
+- Reading a binding throws nothing: the binding's own value can throw
+  where it is written. See [Failure and
+  Laziness](~gcsl2/language/failure-and-laziness).
+
+So the arms of this `catch` need no `else`, because the checker knows what
+`apply` can throw when it is given this lambda:
+
+```gcsl
+fn apply(f: (Int): Int, x: Int): Int { f(x) }
+
+try apply(n => n // 0, 1) catch err { Error::DivisionByZero => 0 }    # 0
+```
+
+Where the checker can't know, the errors are `Error`, meaning any member,
+and a `catch` with arms needs an `else`. That is the case for a call
+through a trait, and for a callable whose type doesn't say what it throws,
+other than a callable parameter.
+
+A local that nothing uses never runs, but its errors still count.
+
+### Warnings
+
+The checker warns about a `try` around code that can't fail, and about a
+`catch` arm for an error that can't happen:
+
+```text
+warning: this error cannot happen here
+  ╭▸ input.gcsl:1:52
+  │
+1 │ try 1 // 0 catch err { Error::DivisionByZero => 0; Error::IndexOutOfRange => 1 }
+  ╰╴                                                   ━━━━━━━━━━━━━━━━━━━━━━ nothing in the `try` can throw `Error::IndexOutOfRange`
+```
+
+### Members that meet
+
+A member that is created by throwing it, rather than declared, is its name
+and its fields. Two of one name that reach the same `try`, or the same
+definition's errors, must have fields of the same names; the type of each
+field is the union of theirs. Different field names are an error that
+points at both `throw`s.
+
+### `throws`
+
+A definition can say what it throws, after its result. The claim is
+checked: what the body can throw must fit it. It is never required,
+including for a definition that calls itself:
+
+```gcsl
+fn ratio(a: Int, b: Int): Float throws Error::DivisionByZero { a / b }
+
+try ratio(1, 0) catch err { Error::DivisionByZero => 0.0 }    # 0.0
+```
+
+### Callable types
+
+A callable type can say what a call of it throws: `(Int): Int throws
+Error::Parse`. A callable fits such a type only if it throws no more than
+that. A callable type that doesn't say accepts a callable that throws
+anything. A call of a callable parameter whose type doesn't say throws what
+its argument throws; a call of any other callable whose type doesn't say
+can throw anything.
+
+## Aborts
+
+An abort stops an evaluation, and no `catch` can catch it. These are
+aborts:
+
+- An `Int` whose result would pass its [size
+  limit](~gcsl2/language/numbers).
+- Calls nested more than 100,000 deep, as a function that calls itself
+  without end makes them.
+
+A value that depends on itself is an ordinary error, and can be caught.
+
+## A failure nothing catches
+
+A failure that nothing catches ends the program. `gcsl2 run` reports it at
+the `throw`, or at the operation that failed, with the error's message from
+its `message()` method. Notes after it trace what needed the value that
+failed, from the failure outward, and then the errors it was thrown from.
+This program fails:
+
+```gcsl
+type Error::NotFound = { path: String }
+
+impl Error for Error::NotFound {
+    fn message(): String { "{this.path} was not found" }
+}
+
+fn load(path: String): Int { throw Error::NotFound{ path = path } }
+
+fn config(): Int {
+    try load("a.conf") catch err { else => throw "could not load the config" from err }
+}
+
+port = config()
+```
+
+The report looks like this:
+
+```text
+error: could not load the config
+   ╭▸ input.gcsl:10:44
+   │
+10 │     try load("a.conf") catch err { else => throw "could not load the config" from err }
+   │                                            ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ this was thrown, and nothing caught it
+   ╰╴
+note: in this call
+   ╭▸ input.gcsl:13:8
+   │
+13 │ port = config()
+   ╰╴       ────────
+note: it was thrown from this error: a.conf was not found
+   ╭▸ input.gcsl:7:30
+   │
+ 7 │ fn load(path: String): Int { throw Error::NotFound{ path = path } }
+   ╰╴                             ────────────────────────────────────
+```
+
+The trace is the chain of what needed the failed value, not a list of
+calls in progress, because values are computed when they are needed: see
+[Failure and Laziness](~gcsl2/language/failure-and-laziness). Each step is
+a use of a value, "needed by this", or a call, "in this call".

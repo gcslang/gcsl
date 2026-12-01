@@ -87,7 +87,10 @@ them.
 
 `xs[i]` reads the item at position `i`, counting from zero. A negative
 position counts from the end, so `xs[-1]` is the last item. A position past
-either end is an error.
+either end throws `Error::IndexOutOfRange`, an
+[error](~gcsl2/language/errors) a `try` can catch. When the checker knows
+the list's length and the position, as for a list written out, it reports
+the mistake before the program runs instead.
 
 | Expression | Value |
 |---|---|
@@ -113,8 +116,8 @@ or go to the end:
 | `[1, 2, 3, 4][..]` | `[1, 2, 3, 4]` |
 
 A negative end counts from the end, as an index does. A slice that reaches
-past either end of the list, or that ends before it starts, is an error.
-An empty slice, such as `xs[2..2]`, is not.
+past either end of the list, or that ends before it starts, throws
+`Error::SliceOutOfRange`. An empty slice, such as `xs[2..2]`, is fine.
 
 Strings slice the same way, by code point; see
 [Strings](~gcsl2/language/strings).

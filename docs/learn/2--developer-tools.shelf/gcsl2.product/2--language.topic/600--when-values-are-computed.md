@@ -7,6 +7,7 @@ description: Why GCSL 2 computes a binding or field only when something
 related:
   - gcsl2/language/bindings
   - gcsl2/language/objects
+  - gcsl2/language/failure-and-laziness
 ---
 
 GCSL 2 computes a value only when something needs it. A binding or a field
@@ -38,7 +39,8 @@ sizes.small
 The checker still reports every mistake it can find before the program
 runs, such as a wrong type, whether or not the value is used. Only errors
 that depend on the values themselves, such as dividing by zero, wait until
-the value is computed.
+the value is computed. How such a failure meets `try` and `catch` is on
+[Failure and Laziness](~gcsl2/language/failure-and-laziness).
 
 **A binding nobody uses is a warning**, because it does nothing:
 
@@ -53,7 +55,8 @@ warning: `x` is never used
 ```
 
 **An expression on its own is an error** unless it is its block's value,
-because it would never be computed. See
+or a [guard](~gcsl2/language/assertions-and-guards#guards), because it
+would never be computed. See
 [Statements and Lines](~gcsl2/language/statements-and-lines).
 
 **A value used twice is computed once.** A spread copies the fields of an

@@ -40,7 +40,7 @@ That is the case when any of these holds:
 | Where | What |
 |---|---|
 | The line ends with | an operator, `=`, `:=`, a compound assignment, `not`, or `\` |
-| The next line starts with | `*`, `/`, `//`, `%`, `**`, a comparison, `and`, `or`, `.`, `else`, or a closing bracket |
+| The next line starts with | `*`, `/`, `//`, `%`, `**`, a comparison, `and`, `or`, `.`, `else`, `catch`, or a closing bracket |
 | The line break is inside | `(` or `[` |
 
 A declaration's `=` or `:` can also start the line after its name, as in
@@ -60,7 +60,8 @@ Inside `{`, line breaks separate statements again, even within parentheses.
 
 A line that starts with `[` starts a new statement, which makes a list, so
 the `[` of an index must be on the same line as what it indexes. A line
-that starts with `else` continues the `if` above it.
+that starts with `else` continues the `if` above it, and one that starts
+with `catch` continues the `try` above it.
 
 ### `+` and `-` at the start of a line
 
@@ -118,3 +119,18 @@ the loop it is in. That is what it is there for:
 mut jobs = 1
 if true { jobs := 8 }
 ```
+
+A statement that can throw, and gives `{}` or is an `if`, `for`, `while`,
+or `match`, isn't reported either. It is a guard: it is there for the check
+it makes, and it runs before its block gives its value. An `assert` is one:
+
+```gcsl
+fn half(n: Int): Int {
+    assert n % 2 == 0
+    n // 2
+}
+
+half(10)    # 5
+```
+
+See [Assertions and Guards](~gcsl2/language/assertions-and-guards).

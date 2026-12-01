@@ -33,10 +33,11 @@ number to a boolean are found without running anything.
 | `{ [String]: Int }` | Objects whose fields have string keys and `Int` values. See [Object types](#object-types). |
 | `(Int): Int` | Pure functions of an `Int` giving an `Int`. See [Functions](~gcsl2/language/functions). |
 | `(Int) -> Int` | Functions of an `Int` giving an `Int` that can have effects |
+| `(Int): Int throws Error::Parse` | Pure functions of an `Int` giving an `Int` that can throw `Error::Parse` and nothing else. See [Errors](~gcsl2/language/errors#callable-types). |
 | `A \| B` | The values of `A` and those of `B`. See [Unions](#unions). |
 | `T?` | `T` or `none`. See [Optional values](#optional-values). |
 | `Any` | Every value |
-| `Never` | No values |
+| `Never` | No values: the type of `throw`, `return`, `break`, and `continue` |
 | `Type`, `Type<T>` | Types, or the types that fit inside `T`. See [Types as Values](~gcsl2/language/types-as-values). |
 
 A literal, such as `"debug"` or `3`, is a type too. See

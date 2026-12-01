@@ -1,9 +1,9 @@
 ---
 title: The Prelude
 type: reference
-description: The traits every GCSL 2 file sees without importing them,
-  ToString and Debug, which values implement each, and how a file's own
-  names hide the prelude's.
+description: What every GCSL 2 file sees without importing it, the traits
+  ToString and Debug and the enum Error, which values implement each trait,
+  and how a file's own names hide the prelude's.
 related:
   - gcsl2/language/traits-and-methods
   - gcsl2/language/strings
@@ -12,8 +12,9 @@ related:
 The prelude is GCSL 2 code that every file sees, in a scope around the
 file's own. It holds the traits the language uses for its own behavior, so
 that a type you declare can take part in that behavior the way a built-in
-type does. The prelude holds declarations only: nothing in it is checked or
-run unless a program uses it.
+type does. It also holds `Error`, what a failure throws. The prelude holds
+declarations only: nothing in it is checked or run unless a program uses
+it.
 
 ## ToString
 
@@ -69,6 +70,22 @@ fields:
 
 The result is a string, which is shown here in its own debug form, so its
 quotes and braces are escaped.
+
+## Error
+
+`Error` is what a failure throws: an implicit enum whose bound is a trait
+with a default method, so every member has a message without an `impl`:
+
+```gcsl
+type Error = enum implicit trait {
+    fn message(): String { this.debugString() }
+}
+```
+
+The prelude declares a member for each of the language's own failures,
+such as `Error::IndexOutOfRange`, with an `impl` that gives it a better
+message, and `Error::Message`, which `throw "text"` throws. See
+[Errors](~gcsl2/language/errors).
 
 ## Hiding a prelude name
 

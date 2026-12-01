@@ -164,7 +164,18 @@ factorial(10)    # 3628800
 ```
 
 Calls can nest 100,000 deep. A function that calls itself without end
-stops there with an error.
+stops there with an abort, which no `catch` can catch.
+
+The errors a function can throw are worked out from its body, and can be
+written after its result, as a claim the checker checks:
+
+```gcsl
+fn ratio(a: Int, b: Int): Float throws Error::DivisionByZero { a / b }
+try ratio(1, 0) catch err { Error::DivisionByZero => 0.0 }    # 0.0
+```
+
+A call throws what its function throws, and what any callable given to it
+throws. See [Errors](~gcsl2/language/errors#the-errors-code-can-throw).
 
 ## Pure functions and effects
 
