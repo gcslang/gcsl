@@ -1,0 +1,14 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"type Version = distinct String\\nVersion{ \\\"1\\\" } == \\\"1\\\"\")"
+---
+error: `==` cannot compare `Version` with `String`
+  ╭▸ input:2:19
+  │
+2 │ Version{ "1" } == "1"
+  │ ┬─────────────    ━━━ this is a `String`
+  │ │
+  │ this is a `Version`
+  │
+  ├ note: a value of `Version` carries the mark of its type, so it is never equal to a value without it
+  ╰ help: to compare with a `Version`, make one, as in `Version{ … }`

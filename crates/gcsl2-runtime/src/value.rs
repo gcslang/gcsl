@@ -29,6 +29,81 @@ pub enum Value {
     Object(Object),
     /// A callable: a function or a lambda, with the values it captured.
     Function(Function),
+    /// A value of a distinct type or an enum's member: its payload, with a
+    /// mark that says which type it is of. Everything but a test of its
+    /// type, equality and its debug form sees the payload.
+    Marked(Arc<Marked>),
+}
+
+/// A value of a distinct type or an enum's member.
+#[derive(Clone, Debug)]
+pub struct Marked {
+    /// Which type it is of.
+    pub mark: Mark,
+    /// Its payload, which may be marked itself, for a distinct type of a
+    /// distinct type.
+    pub value: Value,
+}
+
+/// The mark of a distinct type or an enum's member: which type it is, and
+/// its name, as the value's debug form shows it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Mark {
+    /// Which type it is.
+    pub id: MarkId,
+    /// The type's name, as in `Version` or `Toolchain::C`.
+    pub shown: Arc<str>,
+}
+
+/// Which type a mark is of.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum MarkId {
+    /// A distinct type, by its declaration's number.
+    Distinct(u64),
+    /// A member of an enum: the enum, by its declaration's number, and the
+    /// member's name. A member created by constructing it has no
+    /// declaration, so members are known by their names.
+    Member {
+        /// The enum.
+        family: u64,
+        /// The member's name.
+        name: Arc<str>,
+    },
+}
+
+impl Value {
+    /// The value with its marks taken off: what an operation on it sees.
+    pub fn plain(self) -> Value {
+        let mut value = self;
+        while let Value::Marked(marked) = value {
+            value = match Arc::try_unwrap(marked) {
+                Ok(marked) => marked.value,
+                Err(shared) => shared.value.clone(),
+            };
+        }
+        value
+    }
+
+    /// The value under its marks.
+    pub fn plain_ref(&self) -> &Value {
+        let mut value = self;
+        while let Value::Marked(marked) = value {
+            value = &marked.value;
+        }
+        value
+    }
+
+    /// The marks the value carries, outermost first.
+    pub fn marks(&self) -> impl Iterator<Item = &Mark> {
+        let mut value = self;
+        std::iter::from_fn(move || match value {
+            Value::Marked(marked) => {
+                value = &marked.value;
+                Some(&marked.mark)
+            }
+            _ => None,
+        })
+    }
 }
 
 /// A callable value: the body of code it runs, and the values of the
@@ -218,6 +293,9 @@ impl Value {
                     parts
                 })
                 .unwrap_or_default(),
+            Value::Marked(marked) => Arc::try_unwrap(marked)
+                .map(|marked| marked.value.into_parts())
+                .unwrap_or_default(),
             _ => Vec::new(),
         }
     }
@@ -344,7 +422,7 @@ impl Value {
     /// if it has one: a string's own text, or a number or boolean as it is
     /// written.
     pub fn to_text(&self) -> Option<String> {
-        match self {
+        match self.plain_ref() {
             Value::String(text) => Some(text.to_string()),
             Value::Int(value) => Some(value.to_string()),
             Value::Float(value) => Some(value.to_string()),
@@ -353,7 +431,8 @@ impl Value {
             | Value::List(_)
             | Value::Range(_)
             | Value::Object(_)
-            | Value::Function(_) => None,
+            | Value::Function(_)
+            | Value::Marked(_) => None,
         }
     }
 }
@@ -412,6 +491,19 @@ impl fmt::Display for Value {
                 Value::None => f.write_str("none")?,
                 Value::Range(range) => write!(f, "{range}")?,
                 Value::Function(function) => write!(f, "<fn {}>", function.name())?,
+                // As it is made: `Version{ "1.3" }`, `Rectangle{ width = 3 }`.
+                Value::Marked(marked) => {
+                    f.write_str(&marked.mark.shown)?;
+                    match &marked.value {
+                        Value::Object(object) if object.is_empty() => f.write_str("{}")?,
+                        Value::Object(_) => pieces.push(Piece::Value(marked.value.clone())),
+                        inner => {
+                            pieces.push(Piece::Text(" }".to_owned()));
+                            pieces.push(Piece::Value(inner.clone()));
+                            pieces.push(Piece::Text("{ ".to_owned()));
+                        }
+                    }
+                }
                 Value::List(list) if list.is_empty() => f.write_str("[]")?,
                 Value::List(list) => {
                     // Pushed in reverse, so that they are written in order.

@@ -68,7 +68,7 @@ impl Checker {
             Expr::This(expr) => self.this_expr(self.span(expr.syntax())),
             Expr::Path(expr) => self.not_built(expr.syntax(), "enum members"),
             Expr::Generic(expr) => self.generic_expr(expr),
-            Expr::Construct(expr) => self.not_built(expr.syntax(), "typed values"),
+            Expr::Construct(expr) => self.construct(expr),
             Expr::TypeValue(expr) => self.not_built(expr.syntax(), "types as values"),
             Expr::Typeof(expr) => self.not_built(expr.syntax(), "`typeof` expressions"),
             Expr::Ascribe(expr) => self.not_built(expr.syntax(), "type ascriptions"),
@@ -742,6 +742,13 @@ impl Checker {
         // `==` between values that are never equal: the mismatch is the
         // problem.
         if equality {
+            let nominal = |ty: &Ty| {
+                ty.members().iter().find_map(|member| match member {
+                    Ty::Named(named) if !named.def.is_alias() => Some(member.clone()),
+                    _ => None,
+                })
+            };
+            let marked = nominal(&left.ty).or_else(|| nominal(&right.ty));
             let diagnostic = Diagnostic::error(
                 format!(
                     "`{symbol}` cannot compare `{}` with `{}`",
@@ -752,6 +759,14 @@ impl Checker {
             )
             .with_primary_label(format!("this is {}", right.ty.with_article()))
             .with_label(left.span, format!("this is {}", left.ty.with_article()));
+            let diagnostic = match marked {
+                Some(marked) => diagnostic
+                    .with_note(format!(
+                        "a value of `{marked}` carries the mark of its type, so it is never equal to a value without it"
+                    ))
+                    .with_help(format!("to compare with a `{marked}`, make one, as in `{marked}{{ … }}`")),
+                None => diagnostic,
+            };
             self.report(self.blame(diagnostic, &[left.span, right.span]));
             return;
         }
@@ -864,8 +879,18 @@ fn cmp_op(op: CompareOp) -> CmpOp {
 /// `none`, compare for equality by their contents, unless they may be
 /// objects, which cannot be compared yet.
 fn cmp_kind(op: CmpOp, left: &Ty, right: &Ty) -> Option<CmpKind> {
-    let (left, right) = (left.widen(), right.widen());
     let equality = matches!(op, CmpOp::Eq | CmpOp::Ne);
+    // A distinct type's values carry a mark, which equality compares; an
+    // ordering compares their payloads.
+    let nominal = |ty: &Ty| {
+        ty.members()
+            .iter()
+            .any(|member| matches!(member, Ty::Named(named) if !named.def.is_alias()))
+    };
+    if equality && (nominal(left) || nominal(right)) {
+        return left.may_equal(right).then_some(CmpKind::Deep);
+    }
+    let (left, right) = (left.operational().widen(), right.operational().widen());
     Some(match (&left, &right) {
         (Ty::Int, Ty::Int) => CmpKind::Int,
         (Ty::Float, Ty::Float) => CmpKind::Float,

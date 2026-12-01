@@ -1,0 +1,17 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"type Rectangle = distinct { width: Int; height: Int }\\nRectangle{ widht = 3; height = 4 }\")"
+---
+error: `widht` is not a field of `Rectangle`, so it is most likely a typo
+  ╭▸ input:2:12
+  │
+2 │ Rectangle{ widht = 3; height = 4 }
+  │            ━━━━━
+  │
+  ├ note: `Rectangle` is `{ width: Int; height: Int }`
+  ╰ note: the value made would lose the field, so it is reported
+help: a field with a similar name exists: `width`
+  ╭╴
+2 - Rectangle{ widht = 3; height = 4 }
+2 + Rectangle{ width = 3; height = 4 }
+  ╰╴

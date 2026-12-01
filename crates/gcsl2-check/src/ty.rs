@@ -44,7 +44,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gcsl2_runtime::ir::{CallShape, NumKind, ParamShape, TypeTest};
-use gcsl2_runtime::{FieldName, Int, Shape, Value};
+use gcsl2_runtime::{FieldName, Int, Mark, MarkId, Shape, Value};
 use gcsl2_syntax::name;
 
 /// A type.
@@ -240,6 +240,20 @@ impl TypeDef {
         matches!(self.kind, DefKind::Alias)
     }
 
+    /// The mark of the member of `family` this declares, which is known by
+    /// its name, since a member created by constructing it has no
+    /// declaration.
+    pub(crate) fn member_mark(&self, family: &TypeDef) -> MarkId {
+        let name = self
+            .name
+            .rsplit_once("::")
+            .map_or(&*self.name, |(_, name)| name);
+        MarkId::Member {
+            family: family.id as u64,
+            name: name.into(),
+        }
+    }
+
     /// The enum it is a member of, if it is one.
     pub fn family(&self) -> Option<&Arc<TypeDef>> {
         match &self.kind {
@@ -300,6 +314,32 @@ impl NamedTy {
                 .collect();
             target.substitute(&map)
         })
+    }
+}
+
+impl NamedTy {
+    /// The test of whether a value is of this type, which is not an alias:
+    /// whether it carries its mark, or, for an enum, a member's.
+    pub(crate) fn mark_test(&self) -> TypeTest {
+        match self.def.family() {
+            Some(family) => TypeTest::Mark(self.def.member_mark(family)),
+            None if matches!(self.def.kind, DefKind::Enum { .. }) => {
+                TypeTest::Family(self.def.id as u64)
+            }
+            None => TypeTest::Mark(MarkId::Distinct(self.def.id as u64)),
+        }
+    }
+
+    /// The mark a value of this type carries, which is not an alias.
+    pub(crate) fn mark(&self) -> Mark {
+        let id = match self.def.family() {
+            Some(family) => self.def.member_mark(family),
+            None => MarkId::Distinct(self.def.id as u64),
+        };
+        Mark {
+            id,
+            shown: self.def.name.clone(),
+        }
     }
 }
 
@@ -1126,13 +1166,7 @@ impl Ty {
                 Ty::Object(_) => TypeTest::Object,
                 Ty::Function(function) => TypeTest::Callable(Arc::new(function.shape())),
                 Ty::Lambda(lambda) => TypeTest::Callable(lambda.shape.clone()),
-                Ty::Named(named) => match named.payload().tests() {
-                    Some(payload) => {
-                        tests.extend(payload);
-                        continue;
-                    }
-                    None => return None,
-                },
+                Ty::Named(named) => named.mark_test(),
                 // Reported before a test is made: see
                 // `Checker::report_indistinct`.
                 Ty::Var(_) | Ty::Type(_) | Ty::Exact(_) => return None,
@@ -1369,7 +1403,9 @@ fn members_may_equal(a: &Ty, b: &Ty) -> bool {
         (_, Ty::Var(var)) => a.may_equal(var.bound()),
         // Any two types can be equal.
         (Ty::Type(_) | Ty::Exact(_), Ty::Type(_) | Ty::Exact(_)) => true,
-        _ if nominal(a) || nominal(b) => a.fits(b) || b.fits(a) || a.intersect(b) != Ty::Never,
+        // Every value of a distinct type, an enum or a member is marked, so
+        // it shares values only with a type it fits, or that fits it.
+        _ if nominal(a) || nominal(b) => a.fits(b) || b.fits(a),
         _ => {
             let (a, b) = (a.widen(), b.widen());
             let numeric = |ty: &Ty| ty.num_kind().is_some();

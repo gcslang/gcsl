@@ -36,7 +36,7 @@ use crate::ir::{
     Iterate, JoinKind, ListSource, NodeId, NodeKind, NumKind, Program, Slot, SlotRef, TypeTest,
 };
 use crate::lazy::{Env, Lazy, State, capture};
-use crate::value::{FieldName, Function, List, Object, Range, Shape, Value};
+use crate::value::{FieldName, Function, List, Marked, Object, Range, Shape, Value};
 
 /// Evaluates `program`, and computes its value in full: every field of an
 /// object it gives, however deeply nested, is computed before it returns.
@@ -291,7 +291,7 @@ impl<'p> Machine<'p> {
                 Task::Choose(id) => self.choose(id),
                 Task::ChainStep(id, index) => self.chain_step(id, index),
                 Task::GetField(index) => {
-                    let Value::Object(object) = self.pop() else {
+                    let Value::Object(object) = self.pop().plain() else {
                         unreachable!("the checker guarantees an object");
                     };
                     self.force(&object.fields()[index as usize]);
@@ -304,7 +304,7 @@ impl<'p> Machine<'p> {
                     else {
                         unreachable!("only `FieldNamed` reads a field by name");
                     };
-                    let Value::Object(object) = self.pop() else {
+                    let Value::Object(object) = self.pop().plain() else {
                         unreachable!("the checker guarantees an object");
                     };
                     let index = field_index(&object, name, *hint)
@@ -373,7 +373,7 @@ impl<'p> Machine<'p> {
                     let NodeKind::Contains { negate, .. } = self.program.node(id).kind else {
                         unreachable!("only `in` looks in lists");
                     };
-                    let Value::List(items) = self.pop() else {
+                    let Value::List(items) = self.pop().plain() else {
                         unreachable!("the checker guarantees a list");
                     };
                     let needle = Lazy::done(self.pop());
@@ -420,7 +420,7 @@ impl<'p> Machine<'p> {
                     self.tasks.push(Task::CompleteValue(value.clone()));
                 }
                 Task::CompleteValue(value) => {
-                    let parts = match &value {
+                    let parts = match value.plain_ref() {
                         Value::Object(object) => object.fields(),
                         Value::List(list) => list.items(),
                         _ => &[],
@@ -459,6 +459,20 @@ impl<'p> Machine<'p> {
         let right = self.pop();
         let left = self.pop();
         let same = match (&left, &right) {
+            // Marked values are equal when they are of the same type and
+            // their payloads are equal.
+            (Value::Marked(left), Value::Marked(right)) => {
+                if left.mark.id == right.mark.id {
+                    equal.pairs.push((
+                        Lazy::done(left.value.clone()),
+                        Lazy::done(right.value.clone()),
+                    ));
+                    true
+                } else {
+                    false
+                }
+            }
+            (Value::Marked(_), _) | (_, Value::Marked(_)) => false,
             (Value::List(left), Value::List(right)) => {
                 if left.len() == right.len() {
                     // The first items are compared first.
@@ -489,7 +503,7 @@ impl<'p> Machine<'p> {
     fn call(&mut self, id: NodeId) -> Result<(), EvalError> {
         let program = self.program;
         let node = program.node(id);
-        let Value::Function(function) = self.pop() else {
+        let Value::Function(function) = self.pop().plain() else {
             unreachable!("the checker guarantees a function");
         };
         let env = self.env();
@@ -569,7 +583,7 @@ impl<'p> Machine<'p> {
         };
         let items = match node.iterate {
             Iterate::Nothing => Items::Nothing,
-            iterate => match (iterate, self.pop()) {
+            iterate => match (iterate, self.pop().plain()) {
                 (Iterate::List { positions }, Value::List(list)) => Items::List {
                     list,
                     next: 0,
@@ -694,7 +708,7 @@ impl<'p> Machine<'p> {
             unreachable!("only an index gets an item");
         };
         let index = int(self.pop());
-        let Value::List(list) = self.pop() else {
+        let Value::List(list) = self.pop().plain() else {
             unreachable!("the checker guarantees a list");
         };
         let Some(at) = position(&index, list.len()) else {
@@ -988,7 +1002,7 @@ impl<'p> Machine<'p> {
                     match *source {
                         ListSource::Slot(slot) => items.push(env.slot(slot).clone()),
                         ListSource::Spread(spread) => {
-                            let Value::List(spread) = &spreads[spread as usize] else {
+                            let Value::List(spread) = spreads[spread as usize].plain_ref() else {
                                 unreachable!("the checker guarantees that spreads are lists");
                             };
                             items.extend(spread.items().iter().cloned());
@@ -1027,10 +1041,10 @@ impl<'p> Machine<'p> {
                 }
             }
             &NodeKind::Slice(sequence, _, range_node) => {
-                let Value::Range(range) = self.pop() else {
+                let Value::Range(range) = self.pop().plain() else {
                     unreachable!("the checker guarantees a range");
                 };
-                let base = self.pop();
+                let base = self.pop().plain();
                 let len = match &base {
                     Value::List(list) => list.len(),
                     Value::String(text) => text.chars().count(),
@@ -1059,7 +1073,7 @@ impl<'p> Machine<'p> {
                 })
             }
             &NodeKind::Contains { kind, negate, .. } => {
-                let haystack = self.pop();
+                let haystack = self.pop().plain();
                 let needle = self.pop();
                 let found = match (kind, &haystack) {
                     (ContainsKind::Substring, Value::String(text)) => {
@@ -1078,13 +1092,13 @@ impl<'p> Machine<'p> {
                 Ok(Value::Bool(found != negate))
             }
             &NodeKind::HasLength { len, .. } => {
-                let Value::List(list) = self.pop() else {
+                let Value::List(list) = self.pop().plain() else {
                     unreachable!("the checker guarantees a list");
                 };
                 Ok(Value::Bool(list.len() == len))
             }
             &NodeKind::CheckLength { count, rest, .. } => {
-                let Value::List(list) = self.pop() else {
+                let Value::List(list) = self.pop().plain() else {
                     unreachable!("the checker guarantees a list");
                 };
                 let fits = if rest {
@@ -1117,7 +1131,7 @@ impl<'p> Machine<'p> {
                     .split_off(self.values.len() - object.spreads.len());
                 let spreads: Vec<Object> = spread_values
                     .into_iter()
-                    .map(|value| match value {
+                    .map(|value| match value.plain() {
                         Value::Object(object) => object,
                         _ => unreachable!("the checker guarantees that spreads are objects"),
                     })
@@ -1213,8 +1227,15 @@ impl<'p> Machine<'p> {
                 let value = self.pop();
                 convert(program, coercion, value, node.span)
             }
+            NodeKind::Mark(_, mark) => {
+                let value = self.pop();
+                Ok(Value::Marked(Arc::new(Marked {
+                    mark: (**mark).clone(),
+                    value,
+                })))
+            }
             NodeKind::Specialize { body, .. } => {
-                let Value::Function(function) = self.pop() else {
+                let Value::Function(function) = self.pop().plain() else {
                     unreachable!("the checker guarantees a function");
                 };
                 Ok(Value::Function(function.with_body(*body)))
@@ -1264,7 +1285,9 @@ impl<'p> Machine<'p> {
                 Ok(Value::String(format!("{left}{right}").into()))
             }
             NodeKind::Join(JoinKind::List, ..) => {
-                let (Value::List(right), Value::List(left)) = (self.pop(), self.pop()) else {
+                let (Value::List(right), Value::List(left)) =
+                    (self.pop().plain(), self.pop().plain())
+                else {
                     unreachable!("the checker guarantees lists");
                 };
                 let items: Vec<Lazy> = left.items().iter().chain(right.items()).cloned().collect();
@@ -1348,6 +1371,12 @@ fn convert(
     value: Value,
     span: Span,
 ) -> Result<Value, EvalError> {
+    // A value given a type it fits loses the mark of its own type, with the
+    // fields it loses.
+    let value = match (coercion, value) {
+        (Coercion::Recursive(_) | Coercion::Union(_), value) => value,
+        (_, value) => value.plain(),
+    };
     Ok(match (coercion, value) {
         // Converting the value takes one step of the conversion; what it
         // holds is converted when it is first needed.
@@ -1446,7 +1475,7 @@ fn convert(
 /// Which of a union's conversions applies to `value`, if any.
 fn choose_coercion<'c>(members: &[&'c Coercion], value: &Value) -> Option<&'c Coercion> {
     let members = members.iter().copied();
-    match value {
+    match value.plain_ref() {
         Value::Int(_) => members
             .clone()
             .find(|member| matches!(member, Coercion::Float)),
@@ -1488,14 +1517,14 @@ fn field_index(object: &Object, name: &str, hint: u32) -> Option<usize> {
 }
 
 fn int(value: Value) -> Int {
-    match value {
+    match value.plain() {
         Value::Int(value) => value,
         _ => unreachable!("the checker guarantees an integer"),
     }
 }
 
 fn boolean(value: Value) -> bool {
-    match value {
+    match value.plain() {
         Value::Bool(value) => value,
         _ => unreachable!("the checker guarantees a boolean"),
     }
@@ -1540,14 +1569,14 @@ fn slice_bounds(range: &Range, len: usize) -> Option<(usize, usize)> {
 }
 
 fn string(value: Value) -> Arc<str> {
-    match value {
+    match value.plain() {
         Value::String(text) => text,
         _ => unreachable!("the checker guarantees a string"),
     }
 }
 
 fn float(value: Value) -> Float {
-    match value {
+    match value.plain() {
         Value::Float(value) => value,
         _ => unreachable!("the checker guarantees a float"),
     }
@@ -1588,7 +1617,18 @@ fn arith(op: ArithOp, kind: NumKind, left: Value, right: Value) -> Result<Value,
 
 /// Whether `value`, a value of `program`, passes `test`.
 fn passes(program: &Program, test: &TypeTest, value: &Value) -> bool {
-    match (test, value) {
+    match test {
+        TypeTest::Mark(id) => return value.marks().any(|mark| mark.id == *id),
+        TypeTest::Family(family) => {
+            return value.marks().any(|mark| {
+                matches!(&mark.id, crate::value::MarkId::Member { family: of, .. } if of == family)
+            });
+        }
+        // A literal type holds plain values only.
+        TypeTest::Literal(_) if matches!(value, Value::Marked(_)) => return false,
+        _ => {}
+    }
+    match (test, value.plain_ref()) {
         (TypeTest::Callable(shape), Value::Function(function)) => program
             .body(function.body())
             .shape()
@@ -1628,7 +1668,7 @@ fn equal(left: &Value, right: &Value) -> bool {
 }
 
 fn compare(op: CmpOp, kind: CmpKind, left: &Value, right: &Value) -> bool {
-    let ordering = match (kind, left, right) {
+    let ordering = match (kind, left.plain_ref(), right.plain_ref()) {
         (CmpKind::Int, Value::Int(a), Value::Int(b)) => a.cmp(b),
         (CmpKind::Float, Value::Float(a), Value::Float(b)) => {
             a.get().partial_cmp(&b.get()).expect("floats are finite")

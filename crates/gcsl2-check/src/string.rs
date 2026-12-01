@@ -80,7 +80,8 @@ impl Checker {
         let has_text = |ty: &Ty| matches!(ty.widen(), Ty::String | Ty::Int | Ty::Float | Ty::Bool);
         match typed.ty {
             // A value that never comes has no text, but needs none.
-            ty if ty.members().iter().all(has_text) => typed.node,
+            // A distinct type's value has its payload's text.
+            ty if ty.operational().members().iter().all(has_text) => typed.node,
             Ty::Error => None,
             other => {
                 let span = self.span(expr.syntax());

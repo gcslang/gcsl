@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"type Version = distinct String\\nVersion{ 3 }\")"
+---
+error: `Version{ … }` needs a `String`, but this block is an `Int`
+  ╭▸ input:2:8
+  │
+2 │ Version{ 3 }
+  │        ━━━━━
+  │
+  ╰ note: `Version` is a distinct type of `String`

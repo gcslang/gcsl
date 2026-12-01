@@ -214,6 +214,88 @@ fn types_fit_without_variance_annotations() {
     ]);
 }
 
+const SHAPES: &str = "type Version = distinct String\ntype Rectangle = distinct { width: Int; height: Int }\ntype Port = distinct Int\n";
+
+#[test]
+fn distinct_types_are_their_own() {
+    let cases: Vec<(&str, &str)> = vec![
+        // The debug form shows the type, as the value is made.
+        (
+            "[Version{ \"1.3\" }, Rectangle{ width = 3; height = 4 }]",
+            "[Version{ \"1.3\" }, Rectangle{ width = 3; height = 4 }]",
+        ),
+        // An alias's value is the plain value.
+        (
+            "type Size = { width: Int }\nSize{ width = 1 }",
+            "{ width = 1 }",
+        ),
+        // A distinct value fits where its payload's type does, and is its
+        // payload to operations.
+        (
+            "fn twice(s: String) { s + s }\ntwice(Version{ \"1\" })",
+            "\"11\"",
+        ),
+        (
+            "let p = Port{ 8080 }\n[p + 1, p > Port{ 80 }, \"port {p}\"]",
+            "[8081, true, \"port 8080\"]",
+        ),
+        (
+            "let r = Rectangle{ width = 3; height = 4 }\nr.width * r.height",
+            "12",
+        ),
+        (
+            "let v = Version{ \"1.3\" }\n[v < Version{ \"2.0\" }, v == Version{ \"1.3\" }, v != Version{ \"1.4\" }]",
+            "[true, true, true]",
+        ),
+        // `is` tells them apart from plain values.
+        (
+            "fn describe(x: Version | String) { if x is Version { \"version {x}\" } else { \"string {x}\" } }\n[describe(Version{ \"1\" }), describe(\"1\")]",
+            "[\"version 1\", \"string 1\"]",
+        ),
+        (
+            "let x: Any = Version{ \"1\" }\n[x is String, x is Version, x is \"1\"]",
+            "[true, true, false]",
+        ),
+        (
+            "let xs: List<Version | String> = [Version{ \"a\" }, \"b\"]\nfor x in xs { match x { Version => 1; String => 2 } }",
+            "[1, 2]",
+        ),
+        // A value given a type it fits loses its mark with the fields it
+        // loses, and a spread gives the plain fields.
+        (
+            "let o: { width: Int } = Rectangle{ width = 3; height = 4 }\no",
+            "{ width = 3 }",
+        ),
+        (
+            "let r = Rectangle{ width = 3; height = 4 }\n{ ...r; depth = 1 }",
+            "{ width = 3; height = 4; depth = 1 }",
+        ),
+        // A distinct type of a distinct type carries both marks.
+        (
+            "type Stable = distinct Version\nlet s = Stable{ Version{ \"2\" } }\n[s, s is Version, s is Stable]",
+            "[Stable{ Version{ \"2\" } }, true, true]",
+        ),
+        // A generic returns the value with its mark.
+        ("fn id<T>(x: T): T { x }\nid(Port{ 1 })", "Port{ 1 }"),
+        (
+            "type Names = distinct List<String>\nfor name in (Names{ [\"a\", \"b\"] }) { name + \"!\" }",
+            "[\"a!\", \"b!\"]",
+        ),
+    ];
+    for (text, expected) in cases {
+        let text = format!("{SHAPES}{text}");
+        assert_eq!(value(&text), expected, "`{text}`");
+    }
+}
+
+failures! {
+    plain_value_given_a_distinct_type: "type Version = distinct String\nlet v: Version = \"1.3\"\nv",
+    distinct_value_made_from_the_wrong_payload: "type Version = distinct String\nVersion{ 3 }",
+    distinct_value_compared_with_a_plain_one: "type Version = distinct String\nVersion{ \"1\" } == \"1\"",
+    likely_typo_in_a_typed_value: "type Rectangle = distinct { width: Int; height: Int }\nRectangle{ widht = 3; height = 4 }",
+    distinct_type_of_itself: "type D = distinct D\n1",
+}
+
 failures! {
     generic_bound_not_met: "fn ensureJobs<T: { jobs: Int }>(pkg: T): T { pkg }\nensureJobs({ name = \"x\" })",
     generic_definition_as_a_value: "fn id<T>(x: T): T { x }\nlet g = id\ng(1)",

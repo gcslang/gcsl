@@ -44,7 +44,7 @@ use std::sync::Arc;
 use gcsl2_diagnostics::Span;
 
 use crate::error::Sequence;
-use crate::value::{Shape, Value};
+use crate::value::{Mark, MarkId, Shape, Value};
 
 /// Identifies a node in a [`Program`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -460,8 +460,13 @@ pub enum TypeTest {
     /// A callable that can be called as this shape says: see
     /// [`CallShape::fits`].
     Callable(Arc<CallShape>),
-    /// One value: an integer, a string or a boolean.
+    /// One value: an integer, a string or a boolean, without a mark.
     Literal(Value),
+    /// A value of the distinct type or the enum's member that carries this
+    /// mark.
+    Mark(MarkId),
+    /// A value of any member of the enum declared with this number.
+    Family(u64),
 }
 
 /// How a callable is called, as far as a test of its type can tell while
@@ -701,6 +706,9 @@ pub enum NodeKind {
     },
     /// A value converted to the type it is given; see [`Coercion`].
     Coerce(NodeId, Arc<Coercion>),
+    /// A value of a distinct type or an enum's member, made from its
+    /// payload.
+    Mark(NodeId, Arc<Mark>),
     /// The function `function` gives, a lambda checked at each call, with
     /// its body for one call's types of arguments: `body`, one of the
     /// lambda's instances. It keeps its captured values, which are those
@@ -802,6 +810,7 @@ impl NodeKind {
             | NodeKind::CheckLength { list: operand, .. }
             | NodeKind::HasLength { list: operand, .. }
             | NodeKind::Coerce(operand, _)
+            | NodeKind::Mark(operand, _)
             | NodeKind::Specialize {
                 function: operand, ..
             }

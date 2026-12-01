@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"type D = distinct D\\n1\")"
+---
+error: `D` is defined as itself
+  ╭▸ input:1:6
+  │
+1 │ type D = distinct D
+  │      ━
+  │
+  ╰ note: a type can refer to itself only inside a structure, such as a field, a list's items or a callable's parameters

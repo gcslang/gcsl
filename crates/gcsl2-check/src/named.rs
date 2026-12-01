@@ -16,14 +16,17 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gcsl2_diagnostics::{Diagnostic, Span};
-use gcsl2_syntax::ast::{NameRef, Stmt, TypeDecl, TypeExpr, TypeParamList};
+use gcsl2_runtime::ir::NodeKind;
+use gcsl2_syntax::ast::{
+    BlockExpr, ConstructExpr, Expr, NameRef, Stmt, TypeDecl, TypeExpr, TypeParamList,
+};
 use gcsl2_syntax::name;
 
 use crate::block::{BindingId, BindingInfo};
 use crate::expr::quoted;
 use crate::suggest::similar;
 use crate::ty::{DefKind, NamedTy, TypeDef, TypeVar};
-use crate::{Checker, Ty};
+use crate::{Checker, Ty, Typed};
 
 /// What a binding that names a type names.
 #[derive(Clone, Debug)]
@@ -121,19 +124,17 @@ impl Checker {
             };
             let name: Arc<str> = name.into();
             let span = self.span(name_node.syntax());
-            for word in ["distinct", "enum"] {
-                if let Some(token) = decl.word(word) {
-                    let what = if word == "enum" {
-                        "enums"
-                    } else {
-                        "distinct types"
-                    };
-                    self.report(Diagnostic::error(
-                        format!("{what} are not available yet"),
-                        Span::new(self.file, token.text_range()),
-                    ));
-                }
+            if let Some(token) = decl.word("enum") {
+                self.report(Diagnostic::error(
+                    "enums are not available yet",
+                    Span::new(self.file, token.text_range()),
+                ));
             }
+            let kind = if decl.word("distinct").is_some() {
+                DefKind::Distinct
+            } else {
+                DefKind::Alias
+            };
             if let Some(first) = seen.get(&name) {
                 self.report(
                     Diagnostic::error(
@@ -146,7 +147,7 @@ impl Checker {
             }
             seen.insert(name.clone(), span);
             let params = self.type_vars(decl.type_params().as_ref());
-            let def = Arc::new(TypeDef::new(name.clone(), params, DefKind::Alias));
+            let def = Arc::new(TypeDef::new(name.clone(), params, kind));
             self.type_defs.push(def.clone());
             self.declare_type_binding(name, span, TypeBinding::Decl(def.clone()));
             declared.push((def, decl.clone()));
@@ -434,6 +435,136 @@ impl Checker {
             }
             _ => unreachable!("only types that take types get here"),
         }
+    }
+
+    /// `Version{ "1.3" }`: a value of a type, made from a block. The block
+    /// is checked against the type, or, for a distinct type, against its
+    /// payload, and its value is then marked as the distinct type's.
+    pub(crate) fn construct(&mut self, expr: &ConstructExpr) -> Typed {
+        let span = self.span(expr.syntax());
+        let ty = match expr.target() {
+            Some(Expr::Name(name)) => self.type_name(&name, true),
+            Some(Expr::Generic(generic)) => match generic.target() {
+                Some(Expr::Name(name)) => {
+                    let at = self.span(generic.syntax());
+                    self.applied_type(&name, &generic.args(), at, true)
+                }
+                Some(other) => {
+                    self.not_built(other.syntax(), "types given to this");
+                    None
+                }
+                None => None,
+            },
+            Some(Expr::Path(path)) => {
+                self.not_built(path.syntax(), "enum members");
+                None
+            }
+            _ => None,
+        };
+        let Some(block) = expr.block() else {
+            return Typed::ERROR;
+        };
+        let block_span = self.span(block.syntax());
+        let typed = self.expr(&Expr::Block(block.clone()));
+        let Some(ty) = ty else {
+            return Typed::ERROR;
+        };
+        let shown = expr.target().map_or_else(
+            || ty.to_string(),
+            |target| target.syntax().text().to_string(),
+        );
+        let (target, mark) = match ty.unfold() {
+            Ty::Named(named) if matches!(named.def.kind, DefKind::Enum { .. }) => {
+                self.report(
+                    Diagnostic::error(
+                        format!("an enum is not made itself: one of its members is, as in `{shown}::Member{{ … }}`"),
+                        span,
+                    )
+                    .with_note(format!("`{shown}` means any of its members")),
+                );
+                return Typed { node: None, ty };
+            }
+            Ty::Named(named) => (named.payload().clone(), Some(named.mark())),
+            _ => (ty.clone(), None),
+        };
+        if typed.ty == Ty::Error {
+            return Typed { node: None, ty };
+        }
+        if self.report_typo_in_block(&block, &typed.ty, &target, &shown) {
+            return Typed { node: None, ty };
+        }
+        let Some(converted) = self.convert(typed.clone(), &target, block_span) else {
+            let mut diagnostic = Diagnostic::error(
+                format!(
+                    "`{shown}{{ … }}` needs {}, but this block is {}",
+                    target.with_article(),
+                    typed.ty.with_article()
+                ),
+                block_span,
+            );
+            if mark.is_some() {
+                diagnostic =
+                    diagnostic.with_note(format!("`{shown}` is a distinct type of `{target}`"));
+            }
+            self.report(diagnostic);
+            return Typed { node: None, ty };
+        };
+        let node = converted.node.map(|node| match mark {
+            Some(mark) => self.add(NodeKind::Mark(node, Arc::new(mark)), span),
+            None => node,
+        });
+        Typed { node, ty }
+    }
+
+    /// Reports a field that `block`, whose value is of type `value`,
+    /// declares and `target` lacks, which is most likely a typo: the value
+    /// would lose it. `shown` names the type made. Returns whether it did.
+    fn report_typo_in_block(
+        &mut self,
+        block: &BlockExpr,
+        value: &Ty,
+        target: &Ty,
+        shown: &str,
+    ) -> bool {
+        let (Ty::Object(written), Some(expected)) = (value, target.operational().as_object())
+        else {
+            return false;
+        };
+        for (name, _) in written.fields() {
+            if expected.lookup(name).is_some() {
+                continue;
+            }
+            let field_span = block
+                .statements()
+                .find_map(|statement| match statement {
+                    Stmt::Binding(binding) => {
+                        let found = binding.name()?;
+                        (found.text()?.as_str() == &**name).then(|| self.span(found.syntax()))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| self.span(block.syntax()));
+            let mut diagnostic = Diagnostic::error(
+                format!(
+                    "{} is not a field of `{shown}`, so it is most likely a typo",
+                    quoted(name)
+                ),
+                field_span,
+            )
+            .with_note(format!("`{shown}` is `{target}`"))
+            .with_note("the value made would lose the field, so it is reported");
+            let names = expected.fields().iter().map(|(name, _)| &**name);
+            if let Some(similar) = similar(name, names) {
+                diagnostic = diagnostic.with_possible_suggestion(
+                    format!("a field with a similar name exists: {}", quoted(similar)),
+                    field_span,
+                    name::display(similar),
+                );
+            }
+            self.report(diagnostic);
+            return true;
+        }
+        false
     }
 
     /// Reports `name`, at `span`, which names no type.
