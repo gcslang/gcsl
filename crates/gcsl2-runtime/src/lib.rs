@@ -19,6 +19,8 @@ pub use error::{ArithError, ErrorKind, EvalError, Sequence};
 pub use eval::evaluate;
 pub use float::Float;
 pub use int::{Int, MAX_INT_BITS};
+#[cfg(feature = "count-cells")]
+pub use lazy::count;
 pub use value::{FieldName, List, Object, Range, Shape, Value};
 
 #[cfg(test)]

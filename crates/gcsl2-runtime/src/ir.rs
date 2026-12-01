@@ -7,15 +7,21 @@
 //! A program holds no syntax tree, only spans into the source, so it can be
 //! shared between threads.
 //!
-//! # Bodies and frames
+//! # Bodies and runs
 //!
 //! A program's code is divided into [`Body`]s: the file is one, and so is
 //! the body of each loop, which runs once per iteration. Each run of a body
-//! gets a frame of its own, holding a slot for each of the body's bindings.
-//! A body's frame knows the frame of the body around it, so code reads a
-//! slot of an enclosing body by counting how many bodies out it is: see
-//! [`SlotRef`]. Every node belongs to one body and runs in that body's
-//! frames.
+//! has a slot for each of the body's bindings. Code reads a slot of the run
+//! it is in, or of a run of a body around it, by counting how many bodies
+//! out it is: see [`SlotRef`]. Every node belongs to one body.
+//!
+//! A body's code runs from its entry node, the program's root or a loop's
+//! control, and from its slots' initializers. For each of these, the
+//! program lists the slots it can read, its captures: those its nodes load,
+//! or put in an object or list, and those a loop in it gives its body or
+//! its body reads from outside. A run of code holds only those slots' lazy
+//! values, so a slot nothing can read any more is freed, and a loop's
+//! iterations do not keep each other alive.
 
 use std::sync::Arc;
 
@@ -49,7 +55,7 @@ impl BodyId {
 /// not change a slot; it gives the binding a new one. A body's first slots
 /// can be inputs instead, which have no initializer: whatever runs the body
 /// gives them their values, as a loop gives each iteration its item.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Slot(u32);
 
 impl Slot {
@@ -64,7 +70,7 @@ impl Slot {
 
 /// A slot as code refers to it: a slot of the body `up` bodies out from the
 /// one the code is in, which is its own body when `up` is zero.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct SlotRef {
     /// How many bodies out.
     pub up: u32,
@@ -80,11 +86,20 @@ impl SlotRef {
 }
 
 /// A body of code: its slots, of which the first `inputs` are inputs, and
-/// the initializer of each other slot.
+/// the initializer of each other slot, with the slots each part of its code
+/// can read.
 #[derive(Clone, Debug, Default)]
 pub struct Body {
     inputs: u32,
     initializers: Vec<NodeId>,
+    /// The slots each initializer can read, in order, sorted. Filled in by
+    /// [`ProgramBuilder::finish`].
+    captures: Vec<Box<[SlotRef]>>,
+    /// The slots the entry node can read, sorted.
+    entry: Box<[SlotRef]>,
+    /// The slots of the bodies around this one that its code can read, as
+    /// the code of the body around it refers to them, sorted.
+    outer: Box<[SlotRef]>,
 }
 
 impl Body {
@@ -103,12 +118,34 @@ impl Body {
         let index = slot.index().checked_sub(self.inputs as usize)?;
         Some(self.initializers[index])
     }
+
+    /// The slots `slot`'s initializer can read, sorted; empty for an
+    /// input. Slots of this body are always earlier than `slot`.
+    pub fn captures(&self, slot: Slot) -> &[SlotRef] {
+        match slot.index().checked_sub(self.inputs as usize) {
+            Some(index) => &self.captures[index],
+            None => &[],
+        }
+    }
+
+    /// The slots the body's entry node can read, sorted: the program's
+    /// root for the root body, and a loop's control for a loop's body.
+    pub fn entry_captures(&self) -> &[SlotRef] {
+        &self.entry
+    }
+
+    /// The slots of the bodies around this one that its code can read, as
+    /// code in the body around it refers to them, sorted. A run of the
+    /// body is given their values when it starts.
+    pub fn outer_captures(&self) -> &[SlotRef] {
+        &self.outer
+    }
 }
 
 /// Where a field of a new object comes from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FieldSource {
-    /// A slot, of the frame the object is made in or one around it.
+    /// A slot, of the run the object is made in or one around it.
     Slot(SlotRef),
     /// Field `field` of spread `spread`, counting the object's spreads from
     /// zero.
@@ -135,7 +172,7 @@ pub struct ObjectNode {
 /// Where an item of a new list comes from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ListSource {
-    /// One item: a slot, of the frame the list is made in or one around
+    /// One item: a slot, of the run the list is made in or one around
     /// it.
     Slot(SlotRef),
     /// Every item of one of the list's spreads, counting them from zero.
@@ -231,8 +268,8 @@ pub struct Exit {
 
 /// How to run a loop.
 ///
-/// Each iteration runs the loop's body in a frame of its own, whose inputs
-/// are the item, if the loop iterates something, then the values of the
+/// Each iteration is a run of the loop's body, with slots of its own,
+/// whose inputs are the item, if the loop iterates something, then the values of the
 /// carried bindings: the bindings from outside the loop that it changes.
 /// The first iteration is given their values from before the loop, and
 /// each later one those the iteration before it ended with. The body's
@@ -251,7 +288,7 @@ pub struct LoopNode {
     pub iterable: Option<NodeId>,
     /// The body run for each iteration.
     pub body: BodyId,
-    /// The carried bindings' values before the loop: slots of the frame
+    /// The carried bindings' values before the loop: slots of the run
     /// the loop runs in or one around it.
     pub initial: Vec<SlotRef>,
     /// A node of the body that gives the index of the exit an iteration
@@ -774,7 +811,7 @@ impl ProgramBuilder {
         let id = BodyId(u32::try_from(self.bodies.len()).expect("too many bodies"));
         self.bodies.push(Body {
             inputs: u32::try_from(inputs).expect("too many inputs"),
-            initializers: Vec::new(),
+            ..Body::default()
         });
         self.open.push(id);
         id
@@ -807,17 +844,110 @@ impl ProgramBuilder {
     /// # Panics
     ///
     /// If `root` is not a node of the root body, or a body is still open.
-    pub fn finish(self, root: NodeId) -> Program {
+    pub fn finish(mut self, root: NodeId) -> Program {
         assert_eq!(self.open.len(), 1, "every body must be ended");
         assert!(
             (root.0 as usize) < self.nodes.len()
                 && self.node_bodies[root.0 as usize] == BodyId::ROOT,
             "root must be a node of the root body"
         );
+        self.find_captures(root);
         Program {
             nodes: self.nodes,
             bodies: self.bodies,
             root,
         }
+    }
+
+    /// Lists the slots each part of each body's code can read.
+    ///
+    /// A loop in a body reads what its body reads from outside, so a body
+    /// is done before the body around it. A body is begun after the body
+    /// around it, so going through the bodies from the last begun to the
+    /// first does that.
+    fn find_captures(&mut self, root: NodeId) {
+        let mut entries = vec![None; self.bodies.len()];
+        entries[BodyId::ROOT.index()] = Some(root);
+        for node in &self.nodes {
+            if let NodeKind::Loop(node) = &node.kind {
+                entries[node.body.index()] = Some(node.control);
+            }
+        }
+        // When each node was last visited, to visit each once per walk:
+        // code is a graph, in which a node can have several users.
+        let mut visited = vec![0_u32; self.nodes.len()];
+        let mut walk = 0;
+        for index in (0..self.bodies.len()).rev() {
+            let mut captures = Vec::with_capacity(self.bodies[index].initializers.len());
+            for initializer in self.bodies[index].initializers.clone() {
+                walk += 1;
+                captures.push(self.reads(initializer, walk, &mut visited));
+            }
+            let entry = match entries[index] {
+                Some(entry) => {
+                    walk += 1;
+                    self.reads(entry, walk, &mut visited)
+                }
+                // A body whose loop was not kept, which never runs.
+                None => Box::default(),
+            };
+            let mut outer: Vec<SlotRef> = captures
+                .iter()
+                .chain(std::iter::once(&entry))
+                .flat_map(|captures| captures.iter())
+                .filter_map(|slot| {
+                    Some(SlotRef {
+                        up: slot.up.checked_sub(1)?,
+                        slot: slot.slot,
+                    })
+                })
+                .collect();
+            outer.sort_unstable();
+            outer.dedup();
+            let body = &mut self.bodies[index];
+            body.captures = captures;
+            body.entry = entry;
+            body.outer = outer.into();
+        }
+    }
+
+    /// The slots the code from `node` can read, sorted. Every body inside
+    /// `node`'s has had its captures found. `walk` numbers this walk, and
+    /// `visited` records the walk each node was last visited in.
+    fn reads(&self, node: NodeId, walk: u32, visited: &mut [u32]) -> Box<[SlotRef]> {
+        let mut slots = Vec::new();
+        let mut stack = vec![node];
+        while let Some(node) = stack.pop() {
+            let seen = &mut visited[node.0 as usize];
+            if *seen == walk {
+                continue;
+            }
+            *seen = walk;
+            let kind = &self.nodes[node.0 as usize].kind;
+            match kind {
+                NodeKind::Load(slot) => slots.push(*slot),
+                NodeKind::Object(object) => {
+                    slots.extend(object.fields.iter().filter_map(|source| match source {
+                        FieldSource::Slot(slot) => Some(*slot),
+                        FieldSource::Spread { .. } => None,
+                    }));
+                }
+                NodeKind::List(list) => {
+                    slots.extend(list.items.iter().filter_map(|source| match source {
+                        ListSource::Slot(slot) => Some(*slot),
+                        ListSource::Spread(_) => None,
+                    }));
+                }
+                NodeKind::Loop(node) => {
+                    slots.extend(&node.initial);
+                    slots.extend(&self.bodies[node.body.index()].outer);
+                }
+                _ => {}
+            }
+            stack.extend(kind.operands());
+        }
+        slots.sort_unstable();
+        slots.dedup();
+        slots.into()
     }
 }

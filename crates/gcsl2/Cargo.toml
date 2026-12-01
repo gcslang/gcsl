@@ -14,6 +14,7 @@ gcsl2-runtime = { path = "../gcsl2-runtime" }
 gcsl2-syntax = { path = "../gcsl2-syntax" }
 
 [dev-dependencies]
+gcsl2-runtime = { path = "../gcsl2-runtime", features = ["count-cells"] }
 insta = "1.49"
 
 [lints]

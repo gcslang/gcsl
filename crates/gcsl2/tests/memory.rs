@@ -1,0 +1,93 @@
+//! How many lazy values an evaluation keeps alive.
+//!
+//! Every binding, field and list item is a lazy value, so counting them
+//! measures what an evaluation holds on to. The counts are per thread, and
+//! each test runs on a thread of its own.
+
+use gcsl2::{SourceMap, run};
+use gcsl2_runtime::count;
+
+/// The most lazy values alive at once while `text` ran, and how many were
+/// left alive once its value was dropped. The program must run without any
+/// diagnostic.
+fn measure(text: &str) -> (usize, usize) {
+    let before = count::live();
+    count::reset_peak();
+    let mut sources = SourceMap::new();
+    let outcome = run(&mut sources, "input", text);
+    assert!(
+        outcome.succeeded() && outcome.diagnostics.is_empty(),
+        "`{text}` failed or warned: {:?}",
+        outcome.diagnostics
+    );
+    let peak = count::peak() - before;
+    drop(outcome);
+    (peak, count::live() - before)
+}
+
+#[test]
+fn a_loop_keeps_only_what_is_still_needed() {
+    // Each iteration's condition computes the value the one before left,
+    // so nothing needs an iteration once the next has started.
+    let program = |n: usize| format!("let mut n = 0\nwhile n < {n} {{ n += 1 }}\nn");
+    let (small, _) = measure(&program(100));
+    let (large, _) = measure(&program(100_000));
+    assert!(
+        large <= small,
+        "100 iterations kept {small} values at once, but 100,000 kept {large}"
+    );
+}
+
+#[test]
+fn an_iteration_frees_what_its_collected_values_do_not_need() {
+    // Each item keeps only the slots its value reads: `{ v = b }` needs `b`,
+    // which needs `a` and `i`, but not `unused`.
+    let program = |n: usize| {
+        format!(
+            "let xs = for i in 0..{n} {{ let a = i * 10; let _unused = [a, a, a, a]; let b = a + 1; {{ v = b }} }}\nxs[-1].v"
+        )
+    };
+    let (small, _) = measure(&program(1_000));
+    let (large, _) = measure(&program(2_000));
+    let per_iteration = (large - small) / 1_000;
+    assert!(
+        per_iteration <= 6,
+        "each iteration kept {per_iteration} values"
+    );
+}
+
+#[test]
+fn nothing_is_kept_once_the_value_is_dropped() {
+    for program in [
+        "let mut n = 0\nwhile n < 1000 { n += 1 }\nn",
+        "let mut total = 0\nfor i in 0..1000 { total += i }\ntotal",
+        "let xs = for i in 0..1000 { { a = i; b = i * 2 } }\nxs",
+        // Values nobody needs are never computed, and still freed.
+        "let mut total = 0\nlet mut n = 0\nfor i in 0..1000 { total += i; n += 1 }\nn",
+        "o = { a = 1; b = [1, 2, { c = 3 }] }\nx = for k, v in o { [k, v] }",
+    ] {
+        let (_, left) = measure(program);
+        assert_eq!(left, 0, "`{program}` left {left} values alive");
+    }
+}
+
+#[test]
+fn a_long_chain_of_values_nobody_computes_is_freed_without_recursing() {
+    // `total` is never needed, so its 200,000 values are dropped still
+    // pending, each holding the one before: once through the loop's value,
+    // and once straight from the loop, when its condition fails.
+    let (_, left) =
+        measure("let mut total = 0\nlet mut n = 0\nfor i in 0..200000 { total += i; n += 1 }\nn");
+    assert_eq!(left, 0);
+
+    let before = count::live();
+    let mut sources = SourceMap::new();
+    let outcome = run(
+        &mut sources,
+        "input",
+        "let mut total = 0\nlet mut n = 0\nwhile 1 // (200000 - n) >= 0 { total += n; n += 1 }\nn",
+    );
+    assert!(!outcome.succeeded(), "the condition divides by zero");
+    drop(outcome);
+    assert_eq!(count::live(), before);
+}

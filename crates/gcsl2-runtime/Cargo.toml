@@ -14,5 +14,10 @@ num-integer = "0.1.46"
 num-rational = { version = "0.4.2", default-features = false, features = ["num-bigint", "std"] }
 num-traits = "0.2.19"
 
+[features]
+# Counts the lazy values alive on each thread, for tests that measure how
+# much an evaluation keeps. See `count`.
+count-cells = []
+
 [lints]
 workspace = true

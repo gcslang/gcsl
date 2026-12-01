@@ -25,9 +25,9 @@ use crate::float::Float;
 use crate::int::Int;
 use crate::ir::{
     ArithOp, BodyId, CmpKind, CmpOp, ContainsKind, ExitKind, FieldSource, Iterate, JoinKind,
-    ListSource, NodeId, NodeKind, NumKind, Program, SlotRef, TypeTest,
+    ListSource, NodeId, NodeKind, NumKind, Program, Slot, TypeTest,
 };
-use crate::lazy::{Frame, Lazy, State};
+use crate::lazy::{Env, Lazy, State, capture};
 use crate::value::{FieldName, List, Object, Range, Shape, Value};
 
 /// Evaluates `program`, and computes its value in full: every field of an
@@ -56,8 +56,8 @@ enum Task {
     Fill(Lazy),
     /// Push a lazy value, after computing it if it has not been.
     Force(Lazy),
-    /// Return to the frame before the current one.
-    LeaveFrame,
+    /// Return to the code that ran before the current code.
+    Leave,
     /// Take the object on the top of the value stack and push the value of
     /// its field at an index.
     GetField(u32),
@@ -99,17 +99,18 @@ enum Task {
     LoopStart(NodeId),
     /// Run a loop's next iteration, or finish it if there are none.
     LoopNext(Box<Looping>),
-    /// Take the exit the iteration in the frame took off the value stack,
-    /// and go on as it says.
-    LoopExit(Box<Looping>, Arc<Frame>),
+    /// Take the exit the iteration with these slots took off the value
+    /// stack, and go on as it says.
+    LoopExit(Box<Looping>, Box<[Lazy]>),
 }
 
 /// A loop being run.
 struct Looping {
     /// The loop node.
     id: NodeId,
-    /// The frame the loop runs in, which each iteration's frame is inside.
-    parent: Arc<Frame>,
+    /// The values of the slots around the loop that its body can read, as
+    /// its body's outer captures list them.
+    outer: Box<[Lazy]>,
     /// What is left to iterate.
     items: Items,
     /// The values of the carried bindings the next iteration is given.
@@ -224,23 +225,20 @@ struct Machine<'p> {
     program: &'p Program,
     tasks: Vec<Task>,
     values: Vec<Value>,
-    /// The frames of the code being run, the current one last.
-    frames: Vec<Arc<Frame>>,
-    /// Every frame made so far. Frames live as long as the evaluation,
-    /// which keeps their pending values usable.
-    arena: Vec<Arc<Frame>>,
+    /// The slots the code being run can read, the current code's last.
+    envs: Vec<Env<'p>>,
 }
 
 impl<'p> Machine<'p> {
     fn new(program: &'p Program) -> Self {
-        let root = program.body(BodyId::ROOT);
-        let frame = Frame::new(BodyId::ROOT, None, Vec::new(), root.slot_count());
+        let (slots, env) = run(program, BodyId::ROOT, Vec::new(), &[]);
+        // The root's own slots are kept by what reads them.
+        drop(slots);
         Self {
             program,
             tasks: vec![Task::Complete, Task::Eval(program.root())],
             values: Vec::new(),
-            frames: vec![frame.clone()],
-            arena: vec![frame],
+            envs: vec![env],
         }
     }
 
@@ -311,7 +309,7 @@ impl<'p> Machine<'p> {
                 }
                 Task::LoopStart(id) => self.loop_start(id),
                 Task::LoopNext(looping) => self.loop_next(looping),
-                Task::LoopExit(looping, frame) => self.loop_exit(looping, &frame),
+                Task::LoopExit(looping, slots) => self.loop_exit(looping, &slots),
                 Task::ContainsCheck(mut contains) => {
                     if boolean(self.pop()) {
                         self.values.push(Value::Bool(!contains.negate));
@@ -325,8 +323,8 @@ impl<'p> Machine<'p> {
                     let value = self.values.last().expect("a value was computed");
                     lazy.fill(value.clone());
                 }
-                Task::LeaveFrame => {
-                    self.frames.pop();
+                Task::Leave => {
+                    self.envs.pop();
                 }
                 Task::Complete => {
                     let value = self.values.last().expect("a value was computed");
@@ -355,8 +353,9 @@ impl<'p> Machine<'p> {
         Ok(self.values.pop().expect("a program computes a value"))
     }
 
-    fn frame(&self) -> &Arc<Frame> {
-        self.frames.last().expect("code runs in a frame")
+    /// The slots the current code can read.
+    fn env(&self) -> &Env<'p> {
+        self.envs.last().expect("code is running")
     }
 
     /// Arranges for a lazy value to be pushed once the tasks pushed after
@@ -418,15 +417,22 @@ impl<'p> Machine<'p> {
                 _ => unreachable!("the checker guarantees what a loop iterates"),
             },
         };
-        let parent = self.frame().clone();
+        let env = self.env();
         let carried = node
             .initial
             .iter()
-            .map(|slot| parent.slot(*slot).clone())
+            .map(|slot| env.slot(*slot).clone())
+            .collect();
+        let outer = self
+            .program
+            .body(node.body)
+            .outer_captures()
+            .iter()
+            .map(|slot| env.slot(*slot).clone())
             .collect();
         self.tasks.push(Task::LoopNext(Box::new(Looping {
             id,
-            parent,
+            outer,
             items,
             carried,
             collected: Vec::new(),
@@ -444,18 +450,18 @@ impl<'p> Machine<'p> {
             return;
         };
         inputs.extend(looping.carried.iter().cloned());
-        let slots = program.body(node.body).slot_count();
-        let frame = Frame::new(node.body, Some(looping.parent.clone()), inputs, slots);
-        self.arena.push(frame.clone());
-        self.tasks.push(Task::LoopExit(looping, frame.clone()));
-        self.tasks.push(Task::LeaveFrame);
+        let (slots, env) = run(program, node.body, inputs, &looping.outer);
+        // The iteration's slots are kept until its exit says which of them
+        // the loop goes on with; then only what refers to them keeps them.
+        self.tasks.push(Task::LoopExit(looping, slots));
+        self.tasks.push(Task::Leave);
         self.tasks.push(Task::Eval(node.control));
-        self.frames.push(frame);
+        self.envs.push(env);
     }
 
-    /// Goes on after an iteration that ran in `frame`, whose exit is on
-    /// the top of the value stack.
-    fn loop_exit(&mut self, mut looping: Box<Looping>, frame: &Frame) {
+    /// Goes on after an iteration whose slots are `slots`, and whose exit
+    /// is on the top of the value stack.
+    fn loop_exit(&mut self, mut looping: Box<Looping>, slots: &[Lazy]) {
         let NodeKind::Loop(node) = &self.program.node(looping.id).kind else {
             unreachable!("only a loop runs iterations");
         };
@@ -467,12 +473,10 @@ impl<'p> Machine<'p> {
         looping.carried = exit
             .carried
             .iter()
-            .map(|slot| frame.slot(SlotRef::local(*slot)).clone())
+            .map(|slot| slots[slot.index()].clone())
             .collect();
         if let Some(value) = exit.value {
-            looping
-                .collected
-                .push(frame.slot(SlotRef::local(value)).clone());
+            looping.collected.push(slots[value.index()].clone());
         }
         match exit.kind {
             ExitKind::Next | ExitKind::Skip => self.tasks.push(Task::LoopNext(looping)),
@@ -531,27 +535,29 @@ impl<'p> Machine<'p> {
     /// Pushes a lazy value, after computing it if it has not been.
     fn force(&mut self, lazy: &Lazy) {
         let mut state = lazy.lock();
-        match &*state {
+        match &mut *state {
             State::Done(value) => {
                 let value = value.clone();
                 drop(state);
                 self.values.push(value);
             }
-            State::Pending { frame, slot } => {
-                let frame = frame
-                    .upgrade()
-                    .expect("a pending value's frame lives as long as its evaluation");
-                let initializer = self
-                    .program
-                    .body(frame.body())
-                    .initializer(*slot)
+            State::Pending { body, slot, env } => {
+                let body = self.program.body(*body);
+                let (slot, values) = (*slot, std::mem::take(env));
+                let initializer = body
+                    .initializer(slot)
                     .expect("an input is given its value, so it is never pending");
+                // The environment goes to the code that computes the value,
+                // and is let go of once it has.
                 *state = State::Running;
                 drop(state);
                 self.tasks.push(Task::Fill(lazy.clone()));
-                self.tasks.push(Task::LeaveFrame);
+                self.tasks.push(Task::Leave);
                 self.tasks.push(Task::Eval(initializer));
-                self.frames.push(frame);
+                self.envs.push(Env {
+                    captures: body.captures(slot),
+                    values,
+                });
             }
             State::Running => {
                 unreachable!("a value never depends on itself: bindings refer only to earlier ones")
@@ -565,7 +571,7 @@ impl<'p> Machine<'p> {
         match kind {
             NodeKind::Const(value) => self.values.push(value.clone()),
             NodeKind::Load(slot) => {
-                let lazy = self.frame().slot(*slot).clone();
+                let lazy = self.env().slot(*slot).clone();
                 self.force(&lazy);
             }
             NodeKind::Field(object, index) => {
@@ -710,11 +716,11 @@ impl<'p> Machine<'p> {
                 let spreads = self
                     .values
                     .split_off(self.values.len() - list.spreads.len());
-                let frame = self.frame();
+                let env = self.env();
                 let mut items = Vec::with_capacity(list.items.len());
                 for source in &list.items {
                     match *source {
-                        ListSource::Slot(slot) => items.push(frame.slot(slot).clone()),
+                        ListSource::Slot(slot) => items.push(env.slot(slot).clone()),
                         ListSource::Spread(spread) => {
                             let Value::List(spread) = &spreads[spread as usize] else {
                                 unreachable!("the checker guarantees that spreads are lists");
@@ -842,12 +848,12 @@ impl<'p> Machine<'p> {
                         _ => unreachable!("the checker guarantees that spreads are objects"),
                     })
                     .collect();
-                let frame = self.frame();
+                let env = self.env();
                 let fields = object
                     .fields
                     .iter()
                     .map(|source| match *source {
-                        FieldSource::Slot(slot) => frame.slot(slot).clone(),
+                        FieldSource::Slot(slot) => env.slot(slot).clone(),
                         FieldSource::Spread { spread, field } => {
                             spreads[spread as usize].fields()[field as usize].clone()
                         }
@@ -908,6 +914,34 @@ impl<'p> Machine<'p> {
             }
         }
     }
+}
+
+/// Starts a run of `body`, given `inputs` for its first slots and `outer`,
+/// the values of the slots around it that its code can read, as its outer
+/// captures list them. Returns its slots, each pending one holding what its
+/// initializer can read, and what its entry node can read.
+fn run<'p>(
+    program: &'p Program,
+    body: BodyId,
+    inputs: Vec<Lazy>,
+    outer: &[Lazy],
+) -> (Box<[Lazy]>, Env<'p>) {
+    let code = program.body(body);
+    debug_assert_eq!(inputs.len(), code.input_count(), "an input for each");
+    let outer_captures = code.outer_captures();
+    let mut slots = inputs;
+    slots.reserve(code.slot_count() - slots.len());
+    for index in code.input_count()..code.slot_count() {
+        let slot = Slot::new(index);
+        let env = capture(code.captures(slot), &slots, outer_captures, outer);
+        slots.push(Lazy::pending(body, slot, env));
+    }
+    let captures = code.entry_captures();
+    let env = Env {
+        captures,
+        values: capture(captures, &slots, outer_captures, outer),
+    };
+    (slots.into_boxed_slice(), env)
 }
 
 fn int(value: Value) -> Int {

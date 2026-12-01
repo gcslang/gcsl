@@ -3,7 +3,7 @@
 //! # Loops
 //!
 //! A loop's body is a body of the program of its own, run once for each
-//! iteration in a frame of its own. A loop carries the bindings from
+//! iteration in a run of its own, with slots of its own. A loop carries the bindings from
 //! outside it that it assigns to: each iteration is given their values
 //! from the iteration before as inputs, and the loop gives their values
 //! after its last. A carried binding that the loop does not in fact change

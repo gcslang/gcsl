@@ -5,17 +5,31 @@
 //! kind of future. Pure code is lazy, so a value nobody needs is never
 //! computed, and a value needed many times is computed once.
 //!
-//! A pending lazy value refers to the [`Frame`] whose slot it fills, but
-//! does not keep it alive: frames hold lazy values, and lazy values holding
-//! frames would form cycles that are never freed. An evaluation keeps its
-//! frames alive while it runs, and computes its result in full before it
-//! returns, so no lazy value that escapes it is still pending. Futures that
-//! outlive their evaluation, such as those a host is handed, will need more
-//! than this; see the effect contract's open question on values crossing
-//! the boundary.
+//! # What a pending value keeps
+//!
+//! A pending lazy value fills a slot of a run of a body, and its slot's
+//! initializer computes it. The initializer reads other slots: earlier ones
+//! of the same run, and those of the runs around it. A pending value holds
+//! exactly those slots' lazy values, its environment, and nothing else: not
+//! the run's other slots, and no frame. The program lists, for each slot,
+//! which slots its initializer can read; see [`Body::captures`].
+//!
+//! So lazy values never form a cycle. A slot's initializer reads only
+//! slots made before it, and a computed value holds only lazy values that
+//! existed when it was computed, so every lazy value refers only to older
+//! ones. Reference counting therefore frees each lazy value as soon as
+//! nothing can still need it, however long the program runs: a loop's
+//! iteration leaves behind only the values something still refers to, and
+//! a value, once computed, lets go of its environment.
+//!
+//! Lazy values can still form long chains, as a loop's carried values do,
+//! each holding the one before. Dropping one takes the chain apart without
+//! recursing; see [`dismantle`].
+//!
+//! [`Body::captures`]: crate::ir::Body::captures
 
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::ir::{BodyId, Slot, SlotRef};
 use crate::value::Value;
@@ -23,25 +37,53 @@ use crate::value::Value;
 /// A value that may not be computed yet. Clones share it: computing one
 /// computes them all.
 #[derive(Clone)]
-pub(crate) struct Lazy(Arc<Mutex<State>>);
+pub(crate) struct Lazy(Arc<Cell>);
+
+/// What a [`Lazy`] shares.
+struct Cell {
+    state: Mutex<State>,
+}
 
 pub(crate) enum State {
-    /// Not computed: the slot of `frame` whose initializer computes it.
-    Pending { frame: Weak<Frame>, slot: Slot },
+    /// Not computed: slot `slot` of a run of body `body`, whose initializer
+    /// computes it reading `env`, the lazy values of the slots the
+    /// initializer can read, in the order the body's captures list them.
+    Pending {
+        body: BodyId,
+        slot: Slot,
+        env: Box<[Lazy]>,
+    },
     /// Being computed.
     Running,
     /// Computed.
     Done(Value),
 }
 
+impl Drop for State {
+    fn drop(&mut self) {
+        if let State::Pending { env, .. } = self {
+            dismantle(std::mem::take(env).into_vec());
+        }
+    }
+}
+
 impl Lazy {
-    fn pending(frame: Weak<Frame>, slot: Slot) -> Self {
-        Self(Arc::new(Mutex::new(State::Pending { frame, slot })))
+    fn new(state: State) -> Self {
+        #[cfg(any(test, feature = "count-cells"))]
+        count::made();
+        Self(Arc::new(Cell {
+            state: Mutex::new(state),
+        }))
+    }
+
+    /// A value that slot `slot` of a run of `body` computes, reading `env`.
+    pub(crate) fn pending(body: BodyId, slot: Slot, env: Box<[Lazy]>) -> Self {
+        Self::new(State::Pending { body, slot, env })
     }
 
     /// A value already computed.
     pub(crate) fn done(value: Value) -> Self {
-        Self(Arc::new(Mutex::new(State::Done(value))))
+        Self::new(State::Done(value))
     }
 
     /// The state, locked.
@@ -49,6 +91,7 @@ impl Lazy {
         // A lock is only held to read or replace the state, which cannot
         // panic, so it is never poisoned.
         self.0
+            .state
             .lock()
             .expect("a lazy value's lock is never poisoned")
     }
@@ -57,20 +100,6 @@ impl Lazy {
     pub(crate) fn value(&self) -> Option<Value> {
         match &*self.lock() {
             State::Done(value) => Some(value.clone()),
-            State::Pending { .. } | State::Running => None,
-        }
-    }
-
-    /// The value, if this is the last reference to it and it has been
-    /// computed. Dropping deeply nested values uses this to take them apart
-    /// without recursing.
-    pub(crate) fn into_unique_value(self) -> Option<Value> {
-        let state = Arc::try_unwrap(self.0).ok()?;
-        match state
-            .into_inner()
-            .expect("a lazy value's lock is never poisoned")
-        {
-            State::Done(value) => Some(value),
             State::Pending { .. } | State::Running => None,
         }
     }
@@ -86,9 +115,16 @@ impl Lazy {
     }
 }
 
+#[cfg(any(test, feature = "count-cells"))]
+impl Drop for Cell {
+    fn drop(&mut self) {
+        count::freed();
+    }
+}
+
 impl fmt::Debug for Lazy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0.try_lock().as_deref() {
+        match self.0.state.try_lock().as_deref() {
             Ok(State::Done(value)) => write!(f, "Lazy({value:?})"),
             Ok(State::Pending { slot, .. }) => write!(f, "Lazy(pending {slot:?})"),
             Ok(State::Running) => f.write_str("Lazy(running)"),
@@ -97,50 +133,118 @@ impl fmt::Debug for Lazy {
     }
 }
 
-/// The bindings of one run of a body of code: a slot for each, holding its
-/// lazy value, and the frame of the code around it.
-pub(crate) struct Frame {
-    body: BodyId,
-    parent: Option<Arc<Frame>>,
-    slots: Box<[Lazy]>,
+/// Drops `values` without recursing, so that dropping objects and lists
+/// nested however deeply, or a chain of pending values however long,
+/// cannot overflow the stack. Each lazy value that only these hold has what
+/// it holds taken out before it is dropped, so that its own `drop` has
+/// nothing to do: a computed object's fields, a computed list's items, or
+/// a pending value's environment.
+pub(crate) fn dismantle(mut values: Vec<Lazy>) {
+    while let Some(value) = values.pop() {
+        let Ok(mut cell) = Arc::try_unwrap(value.0) else {
+            continue;
+        };
+        let state = cell
+            .state
+            .get_mut()
+            .expect("a lazy value's lock is never poisoned");
+        match state {
+            State::Pending { env, .. } => values.extend(std::mem::take(env).into_vec()),
+            State::Done(value) => {
+                values.extend(std::mem::replace(value, Value::None).into_parts());
+            }
+            State::Running => {}
+        }
+    }
 }
 
-impl Frame {
-    /// A frame for a run of `body`, of `slots` slots, inside `parent`. The
-    /// first slots are `inputs`; the rest are pending.
-    pub(crate) fn new(
-        body: BodyId,
-        parent: Option<Arc<Frame>>,
-        inputs: Vec<Lazy>,
-        slots: usize,
-    ) -> Arc<Self> {
-        debug_assert!(inputs.len() <= slots, "more inputs than slots");
-        Arc::new_cyclic(|frame| {
-            let first = inputs.len();
-            let mut all = inputs;
-            all.extend((first..slots).map(|index| Lazy::pending(frame.clone(), Slot::new(index))));
-            Frame {
-                body,
-                parent,
-                slots: all.into_boxed_slice(),
-            }
-        })
-    }
+/// The slots code can read while it runs: the lazy values of the slots
+/// `captures` lists, in the same order.
+pub(crate) struct Env<'p> {
+    pub(crate) captures: &'p [SlotRef],
+    pub(crate) values: Box<[Lazy]>,
+}
 
-    /// The body this frame runs.
-    pub(crate) fn body(&self) -> BodyId {
-        self.body
-    }
-
-    /// The lazy value in `slot`, of this frame or one around it.
+impl Env<'_> {
+    /// The lazy value in `slot`, which must be one the code can read.
     pub(crate) fn slot(&self, slot: SlotRef) -> &Lazy {
-        let mut frame = self;
-        for _ in 0..slot.up {
-            frame = frame
-                .parent
-                .as_deref()
-                .expect("code refers only to the frames around it");
-        }
-        &frame.slots[slot.slot.index()]
+        lookup(self.captures, &self.values, slot)
+    }
+}
+
+/// The lazy value in `slot`, among `values`, the lazy values of the slots
+/// `captures` lists. `slot` must be one of them.
+pub(crate) fn lookup<'a>(captures: &[SlotRef], values: &'a [Lazy], slot: SlotRef) -> &'a Lazy {
+    let index = captures
+        .binary_search(&slot)
+        .expect("code reads only the slots its captures list");
+    &values[index]
+}
+
+/// The lazy values of `captures`, slots as code in a run of a body refers
+/// to them. Slots of the run itself come from `own`, which holds its slots
+/// made so far. Slots of the runs around it come from `outer`, the lazy
+/// values of the slots `outer_captures` lists, as code in the body around
+/// it refers to them.
+pub(crate) fn capture(
+    captures: &[SlotRef],
+    own: &[Lazy],
+    outer_captures: &[SlotRef],
+    outer: &[Lazy],
+) -> Box<[Lazy]> {
+    captures
+        .iter()
+        .map(|slot| match slot.up.checked_sub(1) {
+            None => own[slot.slot.index()].clone(),
+            Some(up) => lookup(
+                outer_captures,
+                outer,
+                SlotRef {
+                    up,
+                    slot: slot.slot,
+                },
+            )
+            .clone(),
+        })
+        .collect()
+}
+
+/// Counts of lazy values on this thread, for measuring how much an
+/// evaluation keeps.
+#[cfg(any(test, feature = "count-cells"))]
+pub mod count {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LIVE: Cell<usize> = const { Cell::new(0) };
+        static PEAK: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn made() {
+        LIVE.with(|live| {
+            let now = live.get() + 1;
+            live.set(now);
+            PEAK.with(|peak| peak.set(peak.get().max(now)));
+        });
+    }
+
+    pub(super) fn freed() {
+        LIVE.with(|live| live.set(live.get() - 1));
+    }
+
+    /// How many lazy values made on this thread are alive.
+    pub fn live() -> usize {
+        LIVE.with(Cell::get)
+    }
+
+    /// The most lazy values made on this thread that were alive at once
+    /// since [`reset_peak`].
+    pub fn peak() -> usize {
+        PEAK.with(Cell::get)
+    }
+
+    /// Starts measuring [`peak`] again from now.
+    pub fn reset_peak() {
+        PEAK.with(|peak| peak.set(live()));
     }
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::float::Float;
 use crate::int::Int;
-use crate::lazy::Lazy;
+use crate::lazy::{Lazy, dismantle};
 
 /// A value a program computes.
 #[derive(Clone, Debug)]
@@ -81,24 +81,19 @@ impl Drop for ObjectData {
     }
 }
 
-/// Drops `values` without recursing, so that dropping objects and lists
-/// nested however deeply cannot overflow the stack. Each object or list
-/// that only these values hold has its own values taken out before it is
-/// dropped, so that its own `drop` has nothing to do.
-fn dismantle(mut values: Vec<Lazy>) {
-    while let Some(value) = values.pop() {
-        match value.into_unique_value() {
-            Some(Value::Object(object)) => {
-                if let Ok(mut data) = Arc::try_unwrap(object.0) {
-                    values.extend(std::mem::take(&mut data.fields).into_vec());
-                }
-            }
-            Some(Value::List(list)) => {
-                if let Ok(mut data) = Arc::try_unwrap(list.0) {
-                    values.extend(std::mem::take(&mut data.items).into_vec());
-                }
-            }
-            _ => {}
+impl Value {
+    /// The lazy values this value holds, if nothing else holds them through
+    /// it: an object's fields or a list's items, taken out, so that
+    /// dropping it has nothing left to do. See [`dismantle`].
+    pub(crate) fn into_parts(self) -> Vec<Lazy> {
+        match self {
+            Value::Object(object) => Arc::try_unwrap(object.0)
+                .map(|mut data| std::mem::take(&mut data.fields).into_vec())
+                .unwrap_or_default(),
+            Value::List(list) => Arc::try_unwrap(list.0)
+                .map(|mut data| std::mem::take(&mut data.items).into_vec())
+                .unwrap_or_default(),
+            _ => Vec::new(),
         }
     }
 }
