@@ -484,6 +484,216 @@ fn a_value_changes_only_in_its_own_file() {
     insta::assert_snapshot!(failure(&files, "/proj/main.gcsl"));
 }
 
+/// The rendered warnings for running the file at `path` of `files`, which
+/// must run.
+fn warnings(files: &[(&str, &str)], path: &str) -> String {
+    let mut sources = SourceMap::new();
+    let outcome = run_file(&mut sources, &host(files), &Options::new(), path.as_ref())
+        .expect("the file can be read");
+    let rendered = render(&outcome.diagnostics, &sources, Color::Never);
+    assert!(
+        outcome.value.is_some(),
+        "running `{path}` should succeed:\n{rendered}"
+    );
+    rendered
+}
+
+#[test]
+fn an_impl_elsewhere_is_found_where_its_directory_is_in_scope() {
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        (
+            "/proj/ext/a.gcsl",
+            "impl Int { fn twice(): Int { this * 2 } }",
+        ),
+        // Below the extension's directory, and where it is imported, the
+        // method is found.
+        ("/proj/ext/sub/b.gcsl", "3.twice()"),
+        ("/proj/main.gcsl", "import ext\n4.twice()"),
+        // Elsewhere it is not.
+        ("/proj/other.gcsl", "import ext\nx = 1"),
+        ("/proj/elsewhere/c.gcsl", "5.twice()"),
+    ];
+    assert_eq!(value(&files, "/proj/ext/sub/b.gcsl"), "6");
+    assert_eq!(value(&files, "/proj/main.gcsl"), "8");
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        (
+            "/proj/ext/a.gcsl",
+            "impl Int { fn twice(): Int { this * 2 } }",
+        ),
+        (
+            "/proj/elsewhere/c.gcsl",
+            "import \"../ext\" as unused\n5.twice()",
+        ),
+        ("/proj/elsewhere/d.gcsl", "x = 1"),
+    ];
+    // `d` does not import `ext`, but its directory's file `c` does: the
+    // method is found only in `c`.
+    assert_eq!(value(&files, "/proj/elsewhere/c.gcsl"), "10");
+    insta::assert_snapshot!(failure(
+        &[
+            ("/proj/mod.gcsl", ""),
+            (
+                "/proj/ext/a.gcsl",
+                "impl Int { fn twice(): Int { this * 2 } }"
+            ),
+            ("/proj/elsewhere/c.gcsl", "import ext\nx = 1"),
+            ("/proj/elsewhere/d.gcsl", "5.twice()"),
+        ],
+        "/proj/elsewhere/d.gcsl"
+    ));
+}
+
+#[test]
+fn an_impl_with_its_type_is_found_everywhere() {
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        (
+            "/proj/types/a.gcsl",
+            "type Version = distinct String\nimpl Version { fn major(): String { \"{this}\" } }\nv = Version{ \"2\" }",
+        ),
+        // `main` imports `types`, but `pass` is given a version without it.
+        (
+            "/proj/main.gcsl",
+            "import types\nimport pass from other\npass(types.v)",
+        ),
+        ("/proj/other/b.gcsl", "fn pass(v: Any): Any { v }"),
+        ("/proj/main2.gcsl", "import v from types\nv.major()"),
+    ];
+    assert_eq!(value(&files, "/proj/main2.gcsl"), "\"2\"");
+}
+
+#[test]
+fn a_types_own_method_wins_over_an_extension() {
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        (
+            "/proj/types/a.gcsl",
+            "type Version = distinct String\nimpl Version { fn label(): String { \"own\" } }\nv = Version{ \"2\" }",
+        ),
+        (
+            "/proj/ext/b.gcsl",
+            "import types\nimpl types.Version { fn label(): String { \"extension\" } }",
+        ),
+        (
+            "/proj/main.gcsl",
+            "import types\nimport ext\ntypes.v.label()",
+        ),
+    ];
+    insta::assert_snapshot!(warnings(&files, "/proj/main.gcsl"));
+    assert!(warnings(&files, "/proj/main.gcsl").contains("hidden"));
+}
+
+#[test]
+fn two_extensions_in_scope_clash_at_the_call() {
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        (
+            "/proj/a/a.gcsl",
+            "impl Int { fn twice(): Int { this * 2 } }",
+        ),
+        (
+            "/proj/b/b.gcsl",
+            "impl Int { fn twice(): Int { this + this } }",
+        ),
+        ("/proj/one/a.gcsl", "import a\n1.twice()"),
+        ("/proj/both/a.gcsl", "import a\nimport b\n1.twice()"),
+    ];
+    assert_eq!(value(&files, "/proj/one/a.gcsl"), "2");
+    insta::assert_snapshot!(failure(&files, "/proj/both/a.gcsl"));
+}
+
+#[test]
+fn an_enum_member_elsewhere_is_found_where_its_directory_is_imported() {
+    let files = [
+        ("/proj/mod.gcsl", "type Shape = enum { [String]: Any }"),
+        ("/proj/shapes/a.gcsl", "type Shape::Square = { side: Int }"),
+        (
+            "/proj/main.gcsl",
+            "import shapes\nlet s: Shape::Square = Shape::Square{ side = 2 }\ns.side",
+        ),
+        ("/proj/other/a.gcsl", "x = Shape::Square{ side = 2 }"),
+    ];
+    assert_eq!(value(&files, "/proj/main.gcsl"), "2");
+    insta::assert_snapshot!(failure(&files, "/proj/other/a.gcsl"));
+}
+
+#[test]
+fn a_sealed_type_is_made_only_in_its_directory() {
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        (
+            "/proj/types/a.gcsl",
+            "type Version = sealed distinct String\nfn Version(text: String): Version {\n    assert text != \"\", \"a version cannot be empty\"\n    Version{ text }\n}",
+        ),
+        (
+            "/proj/main.gcsl",
+            "import types\nlet v = types.Version(\"1.3\")\nv",
+        ),
+        ("/proj/bad/a.gcsl", "import types\ntypes.Version{ \"1.3\" }"),
+    ];
+    assert_eq!(value(&files, "/proj/main.gcsl"), "Version{ \"1.3\" }");
+    insta::assert_snapshot!(failure(&files, "/proj/bad/a.gcsl"));
+    insta::assert_snapshot!(gcsl2_failure("type Size = sealed Int"));
+}
+
+#[test]
+fn a_function_of_a_types_name_elsewhere_hides_it() {
+    let files = [
+        ("/proj/mod.gcsl", "type Version = distinct String"),
+        (
+            "/proj/sub/a.gcsl",
+            "fn Version(text: String): String { text }\nVersion(\"1\")",
+        ),
+    ];
+    insta::assert_snapshot!(warnings(&files, "/proj/sub/a.gcsl"));
+}
+
+#[test]
+fn a_hosts_extension_has_its_own_prelude_and_marker() {
+    let jig = Options::new().with_extension(gcsl2::Extension {
+        name: "jig".into(),
+        prelude: Some(
+            "fn step(name: String): String { \"step {name}\" }\nimpl Int { fn jobs(): Int { this * 2 } }".into(),
+        ),
+        member: true,
+    });
+    let files = [
+        ("/proj/MOD.jig", "name = \"proj\""),
+        ("/proj/build.jig", "[step(name), 4.jobs()]"),
+        // A `.gcsl` file beside it does not get the host's prelude.
+        ("/proj/plain/a.gcsl", "x = step(\"a\")"),
+    ];
+    let mut sources = SourceMap::new();
+    let outcome = run_file(&mut sources, &host(&files), &jig, "/proj/build.jig".as_ref())
+        .expect("the file can be read");
+    assert!(
+        outcome.diagnostics.is_empty(),
+        "{}",
+        render(&outcome.diagnostics, &sources, Color::Never)
+    );
+    assert_eq!(
+        outcome.value.map(|value| value.to_string()),
+        Some("[\"step proj\", 8]".to_owned())
+    );
+    let mut sources = SourceMap::new();
+    let outcome = run_file(&mut sources, &host(&files), &jig, "/proj/plain/a.gcsl".as_ref())
+        .expect("the file can be read");
+    insta::assert_snapshot!(render(&outcome.diagnostics, &sources, Color::Never));
+    // Without the host, `MOD.jig` is no marker, and a `.jig` file stands
+    // alone.
+    let mut sources = SourceMap::new();
+    let outcome = run_file(
+        &mut sources,
+        &host(&files),
+        &Options::new(),
+        "/proj/build.jig".as_ref(),
+    )
+    .expect("the file can be read");
+    assert!(outcome.value.is_none());
+}
+
 /// The value of `text`, run on its own.
 fn gcsl2_value(text: &str) -> String {
     let mut sources = SourceMap::new();

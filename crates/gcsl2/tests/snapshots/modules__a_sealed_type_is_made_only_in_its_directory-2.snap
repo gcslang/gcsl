@@ -1,0 +1,16 @@
+---
+source: crates/gcsl2/tests/modules.rs
+expression: "gcsl2_failure(\"type Size = sealed Int\")"
+---
+error: only a distinct type or an enum's member can be sealed
+  ╭▸ input:1:13
+  │
+1 │ type Size = sealed Int
+  │             ━━━━━━
+  │
+  ╰ note: `sealed` limits who can make a value of a type, and any value of an alias's type is one already
+help: remove `sealed`
+  ╭╴
+1 - type Size = sealed Int
+1 + type Size = Int
+  ╰╴

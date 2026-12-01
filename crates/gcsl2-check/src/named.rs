@@ -133,6 +133,43 @@ impl Checker {
         id
     }
 
+    /// Records that `def` is declared in the unit whose top level is being
+    /// declared, if it is: an `impl` written there is found everywhere.
+    fn note_type_unit(&mut self, def: &Arc<TypeDef>) {
+        if let Some(unit) = self.unit_at(self.scopes.scopes.len() - 1) {
+            self.type_units.insert(def.id(), unit);
+        }
+    }
+
+    /// Records that `def`, declared by `decl`, is sealed, if it is written
+    /// so: only the directory it is declared in, or the file, if it is in
+    /// none, can make one with `Type{ … }`. Only a distinct type or an
+    /// enum's member, which `distinct` says it is, can be.
+    fn note_sealed(&mut self, decl: &TypeDecl, def: &Arc<TypeDef>, distinct: bool) {
+        let Some(word) = decl.word("sealed") else {
+            return;
+        };
+        if !distinct {
+            let span = Span::new(self.file, word.text_range());
+            let removed = match word.next_token() {
+                Some(space) if space.kind() == gcsl2_syntax::SyntaxKind::Whitespace => {
+                    Span::new(self.file, word.text_range().cover(space.text_range()))
+                }
+                _ => span,
+            };
+            self.report(
+                Diagnostic::error("only a distinct type or an enum's member can be sealed", span)
+                    .with_note("`sealed` limits who can make a value of a type, and any value of an alias's type is one already")
+                    .with_suggestion("remove `sealed`", removed, ""),
+            );
+            return;
+        }
+        // Where it can be made: its unit, or, inside a block that is not a
+        // unit's top level, the unit around it.
+        let unit = self.unit_stack.last().copied();
+        self.sealed.insert(def.id(), unit);
+    }
+
     /// Declares the type declarations among a block's `statements`, so that
     /// they can be used anywhere in it, then works out what each means.
     pub(crate) fn declare_types(&mut self, statements: &[Stmt]) {
@@ -236,14 +273,18 @@ impl Checker {
                 self.type_vars(decl.type_params().as_ref())
             };
             let is_enum = matches!(kind, DefKind::Enum { .. });
+            let distinct = matches!(kind, DefKind::Distinct);
             let def = Arc::new(TypeDef::new(name.clone(), params, kind));
             self.type_defs.push(def.clone());
+            self.note_type_unit(&def);
+            self.note_sealed(decl, &def, distinct);
             if let Some(list) = &trait_members {
                 if is_enum {
                     // A trait written as an enum's bound, which the enum's
                     // name stands for in an `impl`.
                     let bound = Arc::new(TypeDef::new(name.clone(), Vec::new(), DefKind::Trait));
                     self.type_defs.push(bound.clone());
+                    self.note_type_unit(&bound);
                     self.declare_trait(&bound, list, span);
                     inline_traits.insert(def.id(), bound);
                 } else {
@@ -331,6 +372,8 @@ impl Checker {
                 },
             ));
             self.type_defs.push(def.clone());
+            self.note_type_unit(&def);
+            self.note_sealed(&decl, &def, true);
             self.declare_type_binding(name, span, TypeBinding::Decl(def.clone()));
             declared.push((def, decl.clone(), self.file));
         }
@@ -569,7 +612,8 @@ impl Checker {
     pub(crate) fn type_name(&mut self, name: &NameRef, report: bool) -> Option<Ty> {
         let text = name.text()?;
         let span = self.span(name.syntax());
-        let Some((id, _)) = self.scopes.lookup(&text) else {
+        let found = self.scopes.lookup(&text);
+        let Some((id, _)) = self.host_prelude_lookup(&text, found, false) else {
             if report {
                 self.unknown_type(&text, span);
             }
@@ -791,7 +835,8 @@ impl Checker {
     ) -> Option<Ty> {
         let text = name.text()?;
         let name_span = self.span(name.syntax());
-        let Some((id, _)) = self.scopes.lookup(&text) else {
+        let found = self.scopes.lookup(&text);
+        let Some((id, _)) = self.host_prelude_lookup(&text, found, false) else {
             if report {
                 self.unknown_type(&text, name_span);
             }
@@ -908,9 +953,8 @@ impl Checker {
     /// names none.
     fn enum_named(&mut self, name: &str, span: Span) -> Option<Arc<TypeDef>> {
         let found = self
-            .scopes
-            .lookup(name)
-            .map(|(id, _)| (id, self.scopes.bindings[id.0].ty_binding.clone()));
+            .type_lookup(name)
+            .map(|id| (id, self.scopes.bindings[id.0].ty_binding.clone()));
         match found {
             Some((id, Some(TypeBinding::Decl(def))))
                 if matches!(def.kind, DefKind::Enum { .. }) =>
@@ -930,6 +974,53 @@ impl Checker {
                 None
             }
         }
+    }
+
+    /// The binding `name` refers to as a type, following an import of a
+    /// name to what it imports.
+    fn type_lookup(&mut self, name: &str) -> Option<BindingId> {
+        let found = self.scopes.lookup(name);
+        let (id, _) = self.host_prelude_lookup(name, found, false)?;
+        match self.imported.get(&id).cloned() {
+            Some(crate::module::Imported::Name(unit, imported)) => {
+                self.scopes.bindings[id.0].read = true;
+                self.unit_binding(unit, &imported, false)
+            }
+            Some(_) => None,
+            None => Some(id),
+        }
+    }
+
+    /// The binding of the member `full`, as in `Toolchain::C`, of enum
+    /// `family`: where the code being checked sees it, in the directory
+    /// the enum is declared in, or in a directory the current file
+    /// imports, where a member declared outside its enum's directory is
+    /// visible.
+    fn member_lookup(&mut self, full: &str, family: &Arc<TypeDef>) -> Option<BindingId> {
+        let is_member = |this: &Self, id: BindingId| {
+            matches!(&this.scopes.bindings[id.0].ty_binding,
+                Some(TypeBinding::Decl(member)) if member.family().is_some_and(|of| of.id() == family.id()))
+        };
+        if let Some((id, _)) = self.scopes.lookup(full)
+            && is_member(self, id)
+        {
+            return Some(id);
+        }
+        let mut units: Vec<crate::module::UnitId> = self
+            .type_units
+            .get(&family.id())
+            .copied()
+            .into_iter()
+            .collect();
+        if let Some(imports) = self.file_imports.get(&self.file) {
+            let mut imports: Vec<_> = imports.iter().copied().collect();
+            imports.sort();
+            units.extend(imports);
+        }
+        units
+            .into_iter()
+            .filter_map(|unit| self.unit_scope(unit).names.get(full).copied())
+            .find(|id| is_member(self, *id))
     }
 
     /// The type `path`, a member of an enum such as `Toolchain::C`, names;
@@ -956,7 +1047,7 @@ impl Checker {
         let def = if report {
             self.enum_named(&family_name, family_span)?
         } else {
-            let (id, _) = self.scopes.lookup(&family_name)?;
+            let id = self.type_lookup(&family_name)?;
             match &self.scopes.bindings[id.0].ty_binding {
                 Some(TypeBinding::Decl(def)) if matches!(def.kind, DefKind::Enum { .. }) => {
                     def.clone()
@@ -965,13 +1056,9 @@ impl Checker {
             }
         };
         let full = format!("{family_name}::{member_name}");
-        let found = self.scopes.lookup(&full).and_then(|(id, _)| {
+        let found = self.member_lookup(&full, &def).and_then(|id| {
             match &self.scopes.bindings[id.0].ty_binding {
-                Some(TypeBinding::Decl(member))
-                    if member.family().is_some_and(|of| of.id() == def.id()) =>
-                {
-                    Some((id, member.clone()))
-                }
+                Some(TypeBinding::Decl(member)) => Some((id, member.clone())),
                 _ => None,
             }
         });
@@ -1089,6 +1176,41 @@ impl Checker {
             );
             return Typed { node: None, ty };
         }
+        // A sealed type is made only where it is declared.
+        if let Ty::Named(named) = ty.unfold()
+            && let Some(home) = self.sealed.get(&named.def.id()).copied()
+            && home != self.unit_stack.last().copied()
+        {
+            let at = expr
+                .target()
+                .map_or(span, |target| self.span(target.syntax()));
+            let name = named.def.name.clone();
+            let constructor = self
+                .type_units
+                .get(&named.def.id())
+                .copied()
+                .and_then(|unit| self.unit_scope(unit).names.get(&name).copied())
+                .or_else(|| self.type_lookup(&name))
+                .and_then(|id| self.scopes.bindings[id.0].attached)
+                .is_some();
+            let mut diagnostic = Diagnostic::error(
+                format!(
+                    "`{shown}` is sealed, so only its own directory can make one with `{shown}{{ … }}`"
+                ),
+                at,
+            );
+            diagnostic = if constructor {
+                diagnostic.with_help(format!(
+                    "call `{shown}(…)`, which its directory declares to make one"
+                ))
+            } else {
+                diagnostic.with_note(
+                    "its directory declares no function of its name to make one, so it cannot be made here",
+                )
+            };
+            self.report(diagnostic);
+            return Typed { node: None, ty };
+        }
         let (target, mark) = match ty.unfold() {
             Ty::Named(named) if matches!(named.def.kind, DefKind::Enum { .. }) => {
                 self.report(
@@ -1191,8 +1313,11 @@ impl Checker {
         let [family, member] = &segments[..] else {
             return None;
         };
+        if !path.prefix().is_empty() {
+            return None;
+        }
         let (family_name, member_name) = (family.text()?, member.text()?);
-        let (id, _) = self.scopes.lookup(&family_name)?;
+        let id = self.type_lookup(&family_name)?;
         let def = match &self.scopes.bindings[id.0].ty_binding {
             Some(TypeBinding::Decl(def))
                 if matches!(def.kind, DefKind::Enum { implicit: true }) =>
@@ -1202,11 +1327,7 @@ impl Checker {
             _ => return None,
         };
         let full = format!("{family_name}::{member_name}");
-        let declared = self.scopes.lookup(&full).is_some_and(|(id, _)| {
-            matches!(&self.scopes.bindings[id.0].ty_binding,
-                Some(TypeBinding::Decl(member)) if member.family().is_some_and(|of| of.id() == def.id()))
-        });
-        if declared {
+        if self.member_lookup(&full, &def).is_some() {
             return None;
         }
         self.scopes.bindings[id.0].read = true;

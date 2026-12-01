@@ -474,6 +474,24 @@ impl Checker {
                 });
             if let Some(type_binding) = type_binding {
                 self.scopes.bindings[type_binding.0].attached = Some(DefId(self.defs.len()));
+            } else if files.is_some()
+                && let Some((outer, index)) = self.scopes.lookup(&name)
+                && index >= crate::module::CHAIN_START
+                && matches!(
+                    self.scopes.bindings[outer.0].ty_binding,
+                    Some(crate::named::TypeBinding::Decl(_))
+                )
+            {
+                // A type of a directory above, which this hides.
+                let declared = self.scopes.bindings[outer.0].name_span;
+                let shown = quoted(&name);
+                self.report(
+                    Diagnostic::warning(format!("this hides the type {shown}"), name_span)
+                        .with_label(declared, format!("the type {shown} is declared here, in another directory"))
+                        .with_note(format!(
+                            "a function of a type's name is attached to the type only in the directory the type is declared in; elsewhere it is an ordinary function, and {shown} names it there"
+                        )),
+                );
             }
             let binding = BindingId(self.scopes.bindings.len());
             let current = self.version(None, Ty::Error, name_span);

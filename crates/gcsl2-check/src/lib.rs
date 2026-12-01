@@ -154,6 +154,24 @@ pub fn check_program(
     if let Some((prelude_file, prelude)) = prelude {
         sources.insert(prelude_file, prelude.syntax());
     }
+    let mut file_imports: std::collections::HashMap<FileId, std::collections::HashSet<UnitId>> =
+        std::collections::HashMap::new();
+    for (path, target) in modules.targets() {
+        file_imports.entry(path.file).or_default().insert(target);
+    }
+    // A host's prelude is as good as imported by each file that sees it.
+    let mut file_preludes = std::collections::HashMap::new();
+    for (_, unit) in modules.units() {
+        for unit_file in &unit.files {
+            if let Some(prelude) = unit_file.prelude {
+                file_preludes.insert(unit_file.file, prelude);
+                file_imports
+                    .entry(unit_file.file)
+                    .or_default()
+                    .insert(prelude);
+            }
+        }
+    }
     let source = sources[&file].clone();
     let mut checker = Checker {
         file,
@@ -167,6 +185,10 @@ pub fn check_program(
         unit_log: Vec::new(),
         imported: std::collections::HashMap::new(),
         unit_imports: std::collections::HashMap::new(),
+        type_units: std::collections::HashMap::new(),
+        file_imports,
+        sealed: std::collections::HashMap::new(),
+        file_preludes,
         builder: ProgramBuilder::new(),
         diagnostics: Vec::new(),
         scopes: Scopes::default(),
@@ -315,6 +337,17 @@ pub(crate) struct Checker {
     /// The bindings each import at a unit's top level made, by where the
     /// import is, which are made before the unit is checked.
     unit_imports: std::collections::HashMap<Span, Vec<block::BindingId>>,
+    /// The unit each type declared at a unit's top level is declared in,
+    /// by its declaration's identity.
+    type_units: std::collections::HashMap<usize, UnitId>,
+    /// The units each file imports, anywhere in it: their extensions'
+    /// `impl`s, and their enums' members, are in scope there.
+    file_imports: std::collections::HashMap<FileId, std::collections::HashSet<UnitId>>,
+    /// The sealed types, by their declarations' identities, with the unit
+    /// that can make their values.
+    sealed: std::collections::HashMap<usize, Option<UnitId>>,
+    /// The unit of each file's host prelude, if its host gives it one.
+    file_preludes: std::collections::HashMap<FileId, UnitId>,
     builder: ProgramBuilder,
     diagnostics: Vec<Diagnostic>,
     scopes: Scopes,

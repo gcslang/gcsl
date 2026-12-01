@@ -386,6 +386,12 @@ impl Checker {
                     diagnostic.with_help(
                         "a value of type `Any` can only be passed on until `is` tells its type, as in `if x is { name: String } { … }`",
                     )
+                } else if let Some(unit) = self.hidden_extension(member, name) {
+                    diagnostic.with_help(format!(
+                        "an `impl` in `{}` gives it a method {}, which is found only where that directory is in scope: import it",
+                        self.modules.unit(unit).name,
+                        quoted(name)
+                    ))
                 } else {
                     diagnostic
                 }

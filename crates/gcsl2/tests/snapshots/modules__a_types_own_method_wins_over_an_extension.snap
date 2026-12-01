@@ -1,0 +1,16 @@
+---
+source: crates/gcsl2/tests/modules.rs
+expression: "warnings(&files, \"/proj/main.gcsl\")"
+---
+warning: this method `label` is hidden by `Version`'s own
+  ╭▸ /proj/ext/b.gcsl:2:25
+  │
+2 │ impl types.Version { fn label(): String { "extension" } }
+  │                         ━━━━━
+  │
+  ⸬  /proj/types/a.gcsl:2:19
+  │
+2 │ impl Version { fn label(): String { "own" } }
+  │                   ───── this one, written where the type is declared, wins
+  │
+  ╰ note: a type's own methods win over those an `impl` elsewhere adds

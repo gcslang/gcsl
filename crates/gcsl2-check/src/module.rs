@@ -199,6 +199,11 @@ impl Modules {
         self.targets.get(&path).copied()
     }
 
+    /// Every import path that leads to a unit, with the unit.
+    pub fn targets(&self) -> impl Iterator<Item = (Span, UnitId)> {
+        self.targets.iter().map(|(path, target)| (*path, *target))
+    }
+
     /// The units above `id`, its module's top first, then it.
     pub(crate) fn chain(&self, id: UnitId) -> Vec<UnitId> {
         let mut chain = vec![id];
@@ -649,7 +654,31 @@ impl Checker {
                     continue 'search;
                 }
             }
+            return self.host_prelude_lookup(name, found, true);
+        }
+    }
+
+    /// `found`, what `name` refers to in the scopes, unless it is a
+    /// built-in or the language's prelude's and the current file's host
+    /// prelude declares it: a host's prelude is around the file's chain,
+    /// inside the language's. If `check` is set, the prelude's unit is
+    /// checked first, so that its fields are declared.
+    pub(crate) fn host_prelude_lookup(
+        &mut self,
+        name: &str,
+        found: Option<(BindingId, usize)>,
+        check: bool,
+    ) -> Option<(BindingId, usize)> {
+        if found.is_some_and(|(_, index)| index >= CHAIN_START) {
             return found;
+        }
+        let Some(prelude) = self.file_preludes.get(&self.file).copied() else {
+            return found;
+        };
+        match self.unit_binding(prelude, name, check) {
+            // As if in the language's prelude's scope.
+            Some(id) => Some((id, CHAIN_START - 1)),
+            None => found,
         }
     }
 

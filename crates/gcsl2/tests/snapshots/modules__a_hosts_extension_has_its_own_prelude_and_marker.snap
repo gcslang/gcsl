@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/modules.rs
+expression: "render(&outcome.diagnostics, &sources, Color::Never)"
+---
+error: `step` is not defined
+  ╭▸ /proj/plain/a.gcsl:1:5
+  │
+1 │ x = step("a")
+  ╰╴    ━━━━

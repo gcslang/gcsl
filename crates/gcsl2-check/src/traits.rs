@@ -131,6 +131,13 @@ pub(crate) struct ImplInfo {
     pub(crate) broken: bool,
     /// Whether it is the prelude's.
     pub(crate) prelude: bool,
+    /// Whether it is found everywhere: it is the prelude's, or written in
+    /// the directory of its type or of its trait. Any other is an
+    /// extension, found only where it is in scope: see
+    /// [`Checker::visible`].
+    pub(crate) global: bool,
+    /// The unit it is written in, if it is written in one.
+    pub(crate) unit: Option<crate::module::UnitId>,
 }
 
 /// A method of an `impl` block.
@@ -418,6 +425,8 @@ impl Checker {
             kind: ImplKind::Defaults,
             broken: false,
             prelude: self.in_prelude,
+            global: true,
+            unit: None,
         });
     }
 
@@ -551,6 +560,19 @@ impl Checker {
         let this = Arc::new(TypeVar::new("This".into()));
         this.set_bound(ty.clone());
         let index = self.impls.len();
+        // Found everywhere if it is written where its type or its trait is
+        // declared.
+        let unit = self.unit_at(self.scopes.scopes.len() - 1);
+        let declared_here =
+            |def: &Arc<TypeDef>| unit.is_some() && self.type_units.get(&def.id()).copied() == unit;
+        let own_type = match &ty {
+            Ty::Named(named) => declared_here(&named.def),
+            _ => false,
+        };
+        let global = self.in_prelude
+            || unit.is_none()
+            || own_type
+            || trait_def.as_ref().is_some_and(declared_here);
         self.impls.push(ImplInfo {
             trait_def,
             ty,
@@ -563,6 +585,8 @@ impl Checker {
             kind: ImplKind::Written,
             broken: false,
             prelude: self.in_prelude,
+            global,
+            unit,
         });
         let mut methods: Vec<ImplMethod> = Vec::new();
         for syntax in decl.members().iter().flat_map(MemberList::members) {
@@ -609,6 +633,8 @@ impl Checker {
             kind: ImplKind::Native,
             broken: false,
             prelude: true,
+            global: true,
+            unit: None,
         });
     }
 
@@ -772,6 +798,21 @@ impl Checker {
                         let comparable = a.bounded.fits(&b.bounded) || b.bounded.fits(&a.bounded);
                         let identical = a.bounded.same_as(&b.bounded);
                         if same.is_empty() || (comparable && !identical) {
+                            continue;
+                        }
+                        // Extensions in different directories clash only
+                        // where both are in scope, at a call.
+                        if !a.global && !b.global && a.unit != b.unit {
+                            continue;
+                        }
+                        // The type's own method wins over an extension's.
+                        if identical && a.global != b.global {
+                            let (own, extension) = if a.global {
+                                (earlier, later)
+                            } else {
+                                (later, earlier)
+                            };
+                            self.warn_hidden_extension(own, extension, &same);
                             continue;
                         }
                         let (a_ty, b_ty) = (a.ty.clone(), b.ty.clone());
@@ -1160,20 +1201,34 @@ impl Checker {
     // Finding methods.
 
     /// Whether `info`, an `impl`, is visible to the code being checked,
-    /// so that its methods are found.
+    /// so that its methods are found on a value of a type it names.
     ///
-    /// Where an `impl` is visible depends on modules, which are not built:
-    /// one in the file of its type or its trait is visible everywhere, and
-    /// any other only in its own file and the files that import it. Until
-    /// modules are built, every program is one file and the prelude, so
-    /// every `impl` is visible. The rules go here, and every search for a
-    /// method asks this.
-    fn visible(&self, _info: &ImplInfo) -> bool {
-        true
+    /// One written in the directory of its type or of its trait, or in the
+    /// prelude, is visible everywhere. Any other, an extension, is visible
+    /// where its directory's names are: in its directory, the directories
+    /// below it, which see the names above them, and the files that import
+    /// its directory.
+    pub(crate) fn visible(&self, info: &ImplInfo) -> bool {
+        if info.global {
+            return true;
+        }
+        let Some(unit) = info.unit else {
+            return true;
+        };
+        self.unit_stack.contains(&unit)
+            || self
+                .file_imports
+                .get(&self.file)
+                .is_some_and(|imports| imports.contains(&unit))
     }
 
     /// The methods called `name` that values of type `ty` have, from the
     /// `impl`s `allowed` lets through.
+    ///
+    /// A value whose type is a trait, a type parameter, an enum or `Any`
+    /// finds its method by what it is while the program runs, among every
+    /// `impl`: one visible where the value was given that type made it
+    /// fit. Any other finds its method among the `impl`s visible here.
     pub(crate) fn find_methods(
         &self,
         ty: &Ty,
@@ -1183,12 +1238,13 @@ impl Checker {
         let Some(all) = self.methods.get(name) else {
             return Lookup::None;
         };
+        let restrict = !found_by_value(ty);
         let all: Vec<Candidate> = all
             .iter()
             .copied()
             .filter(|candidate| {
                 let info = &self.impls[candidate.index];
-                !info.broken && self.visible(info) && allowed(info)
+                !info.broken && (!restrict || self.visible(info)) && allowed(info)
             })
             .collect();
         if all.is_empty() {
@@ -1246,6 +1302,45 @@ impl Checker {
         Lookup::Found(self.by_specificity(unique))
     }
 
+    /// The unit of an extension's `impl` that gives values of type `ty` a
+    /// method called `name`, but is not visible here, if there is one.
+    pub(crate) fn hidden_extension(&self, ty: &Ty, name: &str) -> Option<crate::module::UnitId> {
+        self.methods.get(name)?.iter().find_map(|candidate| {
+            let info = &self.impls[candidate.index];
+            (!info.broken && !self.visible(info) && ty.fits(&info.bounded))
+                .then_some(info.unit)
+                .flatten()
+        })
+    }
+
+    /// Warns that the methods of `extension`, an extension's `impl`, named
+    /// in `same`, are hidden by those of `own`, the `impl` its type's own
+    /// directory writes for the same type.
+    fn warn_hidden_extension(&mut self, own: usize, extension: usize, same: &[(Arc<str>, Span)]) {
+        for (name, _) in same {
+            let span_of = |index: usize| {
+                self.impls[index]
+                    .methods
+                    .iter()
+                    .find(|method| method.name == *name)
+                    .map_or(self.impls[index].span, |method| method.span)
+            };
+            let (own_span, extension_span) = (span_of(own), span_of(extension));
+            let ty = self.impls[own].ty.clone();
+            self.report(
+                Diagnostic::warning(
+                    format!("this method {} is hidden by `{ty}`'s own", quoted(name)),
+                    extension_span,
+                )
+                .with_label(
+                    own_span,
+                    "this one, written where the type is declared, wins",
+                )
+                .with_note("a type's own methods win over those an `impl` elsewhere adds"),
+            );
+        }
+    }
+
     /// Whether every value of `member`, an enum, has a method called
     /// `name`: its enum is bounded by a trait with that member, which each
     /// member implements.
@@ -1283,15 +1378,23 @@ impl Checker {
             [] => Ok(None),
             [one] => Ok(Some(*one)),
             [first, rest @ ..] => {
-                // Two methods of one type are reported where they are
-                // declared: the first is taken.
                 let first_ty = &self.impls[first.index].bounded;
-                match rest
+                if let Some(other) = rest
                     .iter()
                     .find(|other| !self.impls[other.index].bounded.same_as(first_ty))
                 {
-                    Some(other) => Err((*first, *other)),
-                    None => Ok(Some(*first)),
+                    return Err((*first, *other));
+                }
+                // Methods of one type: the type's own wins over an
+                // extension's, which is warned about where it is declared.
+                // Two of its own are reported there, and the first taken.
+                // Two extensions in scope are an error here.
+                let own = best
+                    .iter()
+                    .find(|candidate| self.impls[candidate.index].global);
+                match own {
+                    Some(own) => Ok(Some(*own)),
+                    None => Err((*first, rest[0])),
                 }
             }
         }
@@ -2040,6 +2143,17 @@ fn this_type(receiver: &Ty) -> Ty {
 /// `function` with the type parameters in `map` replaced.
 fn substitute_fn(function: &Arc<FnTy>, map: &HashMap<usize, Ty>) -> Ty {
     Ty::Function(function.clone()).substitute(map)
+}
+
+/// Whether a value of type `ty` can find its method by what it is while
+/// the program runs, among `impl`s not visible where the call is: its
+/// type is, or holds, a trait, a type parameter, an enum or `Any`.
+fn found_by_value(ty: &Ty) -> bool {
+    ty.members().iter().any(|member| match member {
+        Ty::Any | Ty::Var(_) => true,
+        Ty::Named(named) => named.def.is_trait() || matches!(named.def.kind, DefKind::Enum { .. }),
+        _ => false,
+    })
 }
 
 /// The members of `ty` a method is found for: those of a union, with

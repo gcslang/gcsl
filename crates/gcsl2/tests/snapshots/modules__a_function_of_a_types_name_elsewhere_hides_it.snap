@@ -1,0 +1,16 @@
+---
+source: crates/gcsl2/tests/modules.rs
+expression: "warnings(&files, \"/proj/sub/a.gcsl\")"
+---
+warning: this hides the type `Version`
+  ╭▸ /proj/sub/a.gcsl:1:4
+  │
+1 │ fn Version(text: String): String { text }
+  │    ━━━━━━━
+  │
+  ⸬  /proj/mod.gcsl:1:6
+  │
+1 │ type Version = distinct String
+  │      ─────── the type `Version` is declared here, in another directory
+  │
+  ╰ note: a function of a type's name is attached to the type only in the directory the type is declared in; elsewhere it is an ordinary function, and `Version` names it there

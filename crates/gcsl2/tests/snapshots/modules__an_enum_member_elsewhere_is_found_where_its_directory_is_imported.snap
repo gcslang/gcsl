@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/modules.rs
+expression: "failure(&files, \"/proj/other/a.gcsl\")"
+---
+error: `Shape` has no member `Square`
+  ╭▸ /proj/other/a.gcsl:1:12
+  │
+1 │ x = Shape::Square{ side = 2 }
+  ╰╴           ━━━━━━

@@ -472,14 +472,6 @@ impl Checker {
                 );
                 unreachable_reported = true;
             }
-            let unbuilt = match statement {
-                Stmt::TypeDecl(decl) if decl.word("sealed").is_some() => Some("sealed types"),
-                _ => None,
-            };
-            if let Some(what) = unbuilt {
-                self.not_built(statement.syntax(), what);
-                continue;
-            }
             // A part of a dotted declaration.
             if !dotted_groups.is_empty() && self.dotted_part(statement).is_some() {
                 self.dotted_statement(statement, index, &mut dotted_groups);

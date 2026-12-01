@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/modules.rs
+expression: "failure(&files, \"/proj/bad/a.gcsl\")"
+---
+error: `types.Version` is sealed, so only its own directory can make one with `types.Version{ … }`
+  ╭▸ /proj/bad/a.gcsl:2:1
+  │
+2 │ types.Version{ "1.3" }
+  │ ━━━━━━━━━━━━━
+  │
+  ╰ help: call `types.Version(…)`, which its directory declares to make one

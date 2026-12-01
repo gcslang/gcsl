@@ -1,0 +1,21 @@
+---
+source: crates/gcsl2/tests/modules.rs
+expression: "failure(&files, \"/proj/both/a.gcsl\")"
+---
+error: `twice` could be either of two methods
+  ╭▸ /proj/both/a.gcsl:3:1
+  │
+3 │ 1.twice()
+  │ ━━━━━━━
+  │
+  ⸬  /proj/a/a.gcsl:1:1
+  │
+1 │ impl Int { fn twice(): Int { this * 2 } }
+  │ ──────── one is in `impl Int`
+  │
+  ⸬  /proj/b/b.gcsl:1:1
+  │
+1 │ impl Int { fn twice(): Int { this + this } }
+  │ ──────── one is in `impl Int`
+  │
+  ╰ note: a value of type `1` has both, and neither `impl`'s type fits inside the other's
