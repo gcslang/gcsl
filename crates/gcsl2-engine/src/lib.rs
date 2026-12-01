@@ -68,7 +68,8 @@
 //! the old one changed in, so that what depends on it is not computed again
 //! either: an edit that changes a file's text without changing its
 //! declarations need not recheck the files that import it. This is the
-//! scheme rust-analyzer's `salsa` calls "red-green".
+//! scheme rustc's incremental compilation calls "red-green", which `salsa`
+//! uses too.
 //!
 //! An input read from the host has no dependencies, so once read it stays
 //! right until it is replaced or invalidated.
