@@ -75,7 +75,7 @@ use crate::{Checker, SlotAt, Ty, Typed};
 pub(crate) const MAX_NESTED_DEFINITIONS: usize = 64;
 
 /// Identifies a definition.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub(crate) struct DefId(usize);
 
 /// A definition, `fn name(…) { … }`.
@@ -321,6 +321,15 @@ pub(crate) struct DefsCheckpoint {
     calls: usize,
 }
 
+/// A call that one definition's body makes of another.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(crate) struct DefCall {
+    /// When it was found: calls are visited in this order.
+    seq: u64,
+    caller: DefId,
+    callee: DefId,
+}
+
 /// A definition's state as it was before a change made on trial.
 pub(crate) struct DefLogged {
     id: DefId,
@@ -357,21 +366,32 @@ impl Checker {
             if let Some(def) = self.defs.get_mut(logged.id.0) {
                 def.state = logged.state;
                 def.reads = logged.reads;
+                self.changed_defs.push(logged.id);
             }
         }
         // A call of a definition made since was found since.
         for call in self.def_calls.split_off(checkpoint.calls) {
-            if call.0.0 < count && call.1.0 < count {
+            if call.caller.0 < count && call.callee.0 < count {
                 self.def_calls.push(call);
-            } else {
-                self.def_call_set.remove(&call);
+                continue;
+            }
+            self.def_call_set.remove(&(call.caller, call.callee));
+            for end in [call.caller, call.callee] {
+                let Some(calls) = self.calls_of.get_mut(&end) else {
+                    continue;
+                };
+                if let Some(at) = calls.iter().rposition(|made| *made == call) {
+                    calls.remove(at);
+                }
             }
         }
     }
 
-    /// Records definition `id`'s state, which is about to change, if code
-    /// is being checked on trial, so that the change can be undone.
+    /// Records that definition `id`'s state is about to change: for
+    /// [`propagate_throws`](Self::propagate_throws), and, if code is being
+    /// checked on trial, so that the change can be undone.
     fn log_def(&mut self, id: DefId) {
+        self.changed_defs.push(id);
         if self.trials > 0 {
             let def = &self.defs[id.0];
             self.def_log.push(DefLogged {
@@ -903,7 +923,17 @@ impl Checker {
             && caller != callee
             && self.def_call_set.insert((caller, callee))
         {
-            self.def_calls.push((caller, callee));
+            let call = DefCall {
+                seq: self.next_call,
+                caller,
+                callee,
+            };
+            self.next_call += 1;
+            self.def_calls.push(call);
+            for end in [caller, callee] {
+                self.calls_of.entry(end).or_default().push(call);
+                self.changed_defs.push(end);
+            }
         }
     }
 
@@ -912,52 +942,87 @@ impl Checker {
     /// mutual recursion, saw only part of what that one throws: this is
     /// the rest of the fixed point. A definition whose errors are written
     /// keeps them.
+    ///
+    /// The calls are visited in the order they were found, again and again
+    /// until a pass over them changes nothing, which decides the order of
+    /// the members of the unions made. Once that is done no call can add
+    /// anything, and a call can again only once its caller or callee
+    /// changes. So each pass visits, in that order, only the calls of the
+    /// definitions that have changed since: those changed before this
+    /// one, and, for the calls after one that adds to its caller, its
+    /// caller. Each definition is checked once, so this costs as much as
+    /// the calls of the definitions that change, not every call each time.
     fn propagate_throws(&mut self) {
+        let mut pass = std::collections::BTreeSet::new();
+        for id in std::mem::take(&mut self.changed_defs) {
+            if let Some(calls) = self.calls_of.get(&id) {
+                pass.extend(calls.iter().copied());
+            }
+        }
         loop {
+            let mut next = std::collections::BTreeSet::new();
             let mut changed = false;
-            for (caller, callee) in self.def_calls.clone() {
-                let (
-                    DefState::Checked { ty: callee_ty, .. },
-                    DefState::Checked {
-                        ty: caller_ty,
-                        body,
-                    },
-                ) = (&self.defs[callee.0].state, &self.defs[caller.0].state)
-                else {
-                    continue;
-                };
-                if self.defs[caller.0].syntax.throws().is_some() {
+            while let Some(call) = pass.pop_first() {
+                if !self.propagate_call(call.caller, call.callee) {
                     continue;
                 }
-                let (Some(extra), Some(own)) = (&callee_ty.throws, &caller_ty.throws) else {
-                    continue;
-                };
-                if extra.errors.fits(&own.errors) {
-                    continue;
-                }
-                let throws = Arc::new(Throws {
-                    errors: Ty::union([own.errors.clone(), extra.errors.clone()]),
-                    params: own.params.clone(),
-                });
-                let ty = Arc::new(FnTy {
-                    throws: Some(throws),
-                    ..(**caller_ty).clone()
-                });
-                let body = *body;
-                self.log_def(caller);
-                self.defs[caller.0].state = DefState::Checked {
-                    body,
-                    ty: ty.clone(),
-                };
-                let binding = self.defs[caller.0].binding;
-                self.scopes.bindings[binding.0].declared = Ty::Function(ty.clone());
-                self.scopes.bindings[binding.0].current.ty = Ty::Function(ty);
                 changed = true;
+                for made in &self.calls_of[&call.caller] {
+                    if made.seq > call.seq {
+                        pass.insert(*made);
+                    } else {
+                        next.insert(*made);
+                    }
+                }
             }
             if !changed {
                 break;
             }
+            pass = next;
         }
+        self.changed_defs.clear();
+    }
+
+    /// Adds to `caller` what `callee` throws, if it is not there yet;
+    /// whether it was not.
+    fn propagate_call(&mut self, caller: DefId, callee: DefId) -> bool {
+        let (
+            DefState::Checked { ty: callee_ty, .. },
+            DefState::Checked {
+                ty: caller_ty,
+                body,
+            },
+        ) = (&self.defs[callee.0].state, &self.defs[caller.0].state)
+        else {
+            return false;
+        };
+        if self.defs[caller.0].syntax.throws().is_some() {
+            return false;
+        }
+        let (Some(extra), Some(own)) = (&callee_ty.throws, &caller_ty.throws) else {
+            return false;
+        };
+        if extra.errors.fits(&own.errors) {
+            return false;
+        }
+        let throws = Arc::new(Throws {
+            errors: Ty::union([own.errors.clone(), extra.errors.clone()]),
+            params: own.params.clone(),
+        });
+        let ty = Arc::new(FnTy {
+            throws: Some(throws),
+            ..(**caller_ty).clone()
+        });
+        let body = *body;
+        self.log_def(caller);
+        self.defs[caller.0].state = DefState::Checked {
+            body,
+            ty: ty.clone(),
+        };
+        let binding = self.defs[caller.0].binding;
+        self.scopes.bindings[binding.0].declared = Ty::Function(ty.clone());
+        self.scopes.bindings[binding.0].current.ty = Ty::Function(ty);
+        true
     }
 
     /// Declares `syntax`, a method of `owner`, in the current block: a

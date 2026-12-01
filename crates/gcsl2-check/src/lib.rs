@@ -246,6 +246,9 @@ pub fn check_program(
         last_given: None,
         def_calls: Vec::new(),
         def_call_set: std::collections::HashSet::new(),
+        calls_of: std::collections::HashMap::new(),
+        next_call: 0,
+        changed_defs: Vec::new(),
         guard_facts: None,
         callee_binding: None,
         body_kinds: Vec::new(),
@@ -496,9 +499,16 @@ pub(crate) struct Checker {
     last_given: Option<failure::GivenArg>,
     /// Which definitions call which, as caller and callee: see
     /// [`Checker::propagate_throws`].
-    def_calls: Vec<(function::DefId, function::DefId)>,
-    /// The same calls, to find one quickly.
+    def_calls: Vec<function::DefCall>,
+    /// The same calls, as caller and callee, to find one quickly.
     def_call_set: std::collections::HashSet<(function::DefId, function::DefId)>,
+    /// The calls each definition makes or is the callee of.
+    calls_of: std::collections::HashMap<function::DefId, Vec<function::DefCall>>,
+    /// The number the next call found gets, which orders calls.
+    next_call: u64,
+    /// The definitions whose states have changed since what each throws
+    /// was last propagated: see [`Checker::propagate_throws`].
+    changed_defs: Vec<function::DefId>,
     /// What the statement just checked tells about types after it, once it
     /// has run: so, if it is a guard.
     guard_facts: Option<Vec<flow::Fact>>,
