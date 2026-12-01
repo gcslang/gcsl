@@ -1632,6 +1632,7 @@ failures! {
     lambda_whose_types_keep_growing: "let grow = (g, x) => g(g, [x])\ngrow(grow, 1)",
     one_of_two_lambdas_checked_at_each_call: "let add = (a, b) => a + b\nlet mul = (a, b) => a * b\nlet f = if true { add } else { mul }\nf(1, 2)",
     lambda_checked_at_each_call_inside_an_object_given_a_type: "let add = (a, b) => a + b\nlet o: { f: (Int, Int): Int } = { f = add }\no.f(1, 2)",
+    lambda_checked_at_each_call_changed_in_a_loop: "let mut f = (a, b) => a + b\nfor _i in 0..3 { f := (a, b) => a * b }\nf(2, 3)",
     lambda_given_to_itself: "let f = (g, n) => g(g, n)\nf(f, 1)",
     mistake_in_a_lambda_checked_at_each_call: "let f = (a, b) => a + c\nf(1, 2)",
     lambda_given_the_wrong_type: "let f = x => x * 2\nf(\"a\")",

@@ -445,7 +445,7 @@ impl Ty {
             (Ty::Error, _) | (_, Ty::Error) | (Ty::Never, _) => true,
             // Its parameters' types are known only at each call, so it can
             // be held only as itself: see `Ty::Lambda`.
-            (Ty::Lambda(_), _) => self == other,
+            (Ty::Lambda(_), Ty::Any) => false,
             (_, Ty::Any) => true,
             (Ty::Union(members), _) => members.iter().all(|member| fits(member, other)),
             (_, Ty::Union(members)) => members.iter().any(|member| fits(self, member)),
