@@ -1344,6 +1344,9 @@ pub struct Checkpoint {
     open: Vec<(BodyId, usize)>,
 }
 
+/// How many nodes a [`ProgramBuilder`] keeps in each chunk.
+const CHUNK: usize = 4096;
+
 /// A global, while a program is built: a slot of a fragment's root body,
 /// and, if it holds a function made to be read from other fragments, the
 /// function's body.
@@ -1371,11 +1374,10 @@ struct BuiltGlobal {
 /// root is [`BodyId::ROOT`], open at first.
 #[derive(Debug)]
 pub struct ProgramBuilder {
-    /// The nodes of each fragment, by its place in `roots`, kept apart so
-    /// that [`finish`](Self::finish) need not copy them.
+    /// The nodes, in chunks of [`CHUNK`], so that
+    /// [`finish`](Self::finish) can move them to their fragments a chunk
+    /// at a time, letting each go, rather than hold every node twice.
     nodes: Vec<Vec<Node>>,
-    /// Each node's place among its fragment's nodes.
-    local: Vec<u32>,
     /// The body each node belongs to.
     node_bodies: Vec<BodyId>,
     bodies: Vec<Body>,
@@ -1411,8 +1413,7 @@ pub struct ProgramBuilder {
 impl Default for ProgramBuilder {
     fn default() -> Self {
         Self {
-            nodes: vec![Vec::new()],
-            local: Vec::new(),
+            nodes: Vec::new(),
             node_bodies: Vec::new(),
             bodies: vec![Body::default()],
             fragments: vec![0],
@@ -1558,10 +1559,13 @@ impl ProgramBuilder {
             _ => {}
         }
         let id = NodeId(u32::try_from(len).expect("too many nodes"));
-        let nodes = &mut self.nodes[self.fragments[body.index()] as usize];
-        self.local
-            .push(u32::try_from(nodes.len()).expect("too many nodes"));
-        nodes.push(Node { kind, span });
+        if self.nodes.last().is_none_or(|chunk| chunk.len() == CHUNK) {
+            self.nodes.push(Vec::with_capacity(CHUNK));
+        }
+        self.nodes
+            .last_mut()
+            .expect("made above")
+            .push(Node { kind, span });
         self.node_bodies.push(body);
         self.fails.push(false);
         id
@@ -1569,8 +1573,8 @@ impl ProgramBuilder {
 
     /// Node `id`.
     fn node(&self, id: NodeId) -> &Node {
-        let fragment = self.fragments[self.node_bodies[id.0 as usize].index()];
-        &self.nodes[fragment as usize][self.local[id.0 as usize] as usize]
+        let index = id.0 as usize;
+        &self.nodes[index / CHUNK][index % CHUNK]
     }
 
     /// Records whether node `id`'s value, computed in full, can fail. A
@@ -1722,16 +1726,16 @@ impl ProgramBuilder {
                 .eq(checkpoint.open.iter().map(|(body, _)| body)),
             "the same bodies are open"
         );
-        // Each fragment's last nodes are those added since.
-        for body in self.node_bodies.drain(checkpoint.nodes..) {
-            self.nodes[self.fragments[body.index()] as usize].pop();
+        let chunks = checkpoint.nodes.div_ceil(CHUNK);
+        self.nodes.truncate(chunks);
+        if let Some(chunk) = self.nodes.last_mut() {
+            chunk.truncate(checkpoint.nodes - (chunks - 1) * CHUNK);
         }
-        self.local.truncate(checkpoint.nodes);
+        self.node_bodies.truncate(checkpoint.nodes);
         self.fails.truncate(checkpoint.nodes);
         self.bodies.truncate(checkpoint.bodies);
         self.fragments.truncate(checkpoint.bodies);
         self.roots.retain(|root| root.index() < checkpoint.bodies);
-        self.nodes.truncate(self.roots.len());
         // The earliest record of each body opened since is the one that
         // counts, so they are undone from the last.
         for (body, initializers) in self.switches.drain(checkpoint.switches..).rev() {
@@ -1791,7 +1795,6 @@ impl ProgramBuilder {
         self.fragments
             .push(u32::try_from(self.roots.len()).expect("fewer than 2 ** 32 fragments"));
         self.roots.push(id);
-        self.nodes.push(Vec::new());
         id
     }
 
@@ -2100,41 +2103,55 @@ impl ProgramBuilder {
                 .map(|node| self.fails[node.0 as usize])
                 .collect();
         }
-        // Each body's number in its fragment; each node's is kept already.
-        let mut counts = vec![0_u32; self.roots.len()];
+        // Each node's and body's number in its fragment.
+        let mut counts = vec![(0_u32, 0_u32); self.roots.len()];
         let local_bodies: Vec<u32> = self
             .fragments
             .iter()
             .map(|fragment| {
-                let count = &mut counts[*fragment as usize];
+                let count = &mut counts[*fragment as usize].1;
                 *count += 1;
                 *count - 1
             })
             .collect();
-        let local = &self.local;
-        let node = |id: NodeId| NodeId(local[id.0 as usize]);
-        let body = |id: BodyId| BodyId(local_bodies[id.index()]);
-        let fragment_of = |id: BodyId| FragmentId(self.fragments[id.index()]);
-        let mut fragments: Vec<Fragment> = self
-            .nodes
-            .into_iter()
-            .zip(&counts)
-            .map(|(mut nodes, bodies)| {
-                for made in &mut nodes {
-                    made.kind.renumber(&node, &body);
-                }
-                Fragment {
-                    fails: Vec::with_capacity(nodes.len()),
-                    nodes,
-                    bodies: Vec::with_capacity(*bodies as usize),
-                    globals: Vec::new(),
-                }
+        let local_nodes: Vec<u32> = self
+            .node_bodies
+            .iter()
+            .map(|body| {
+                let count = &mut counts[self.fragments[body.index()] as usize].0;
+                *count += 1;
+                *count - 1
             })
             .collect();
-        for (owner, fails) in self.node_bodies.iter().zip(self.fails) {
-            fragments[fragment_of(*owner).index()].fails.push(fails);
+        let node = |id: NodeId| NodeId(local_nodes[id.0 as usize]);
+        let body = |id: BodyId| BodyId(local_bodies[id.index()]);
+        let fragment_of = |id: BodyId| FragmentId(self.fragments[id.index()]);
+        let mut fragments: Vec<Fragment> = counts
+            .iter()
+            .map(|(_, bodies)| Fragment {
+                nodes: Vec::new(),
+                bodies: Vec::with_capacity(*bodies as usize),
+                fails: Vec::new(),
+                globals: Vec::new(),
+            })
+            .collect();
+        // A chunk at a time, each let go once its nodes are moved; each
+        // fragment's nodes are made room for when the first is moved, so
+        // that the room can be what chunks before it let go.
+        let owners = self.node_bodies.iter().zip(self.fails);
+        for (mut made, (owner, fails)) in self.nodes.into_iter().flatten().zip(owners) {
+            made.kind.renumber(&node, &body);
+            let fragment = fragment_of(*owner).index();
+            let into = &mut fragments[fragment];
+            if into.nodes.capacity() == 0 {
+                let count = counts[fragment].0 as usize;
+                into.nodes.reserve_exact(count);
+                into.fails.reserve_exact(count);
+            }
+            into.nodes.push(made);
+            into.fails.push(fails);
         }
-        for (index, mut made) in self.bodies.into_iter().enumerate() {
+        for made in &mut self.bodies {
             for initializer in &mut made.initializers {
                 *initializer = node(*initializer);
             }
@@ -2143,8 +2160,21 @@ impl ProgramBuilder {
             for instance in &mut made.instances {
                 *instance = body(*instance);
             }
+        }
+        let (root, message) = (
+            node(root),
+            self.message
+                .map(|message| (fragment_of(message), body(message))),
+        );
+        // What each node was is no longer needed: let it go before the
+        // bodies are moved, so as not to hold both.
+        drop(local_bodies);
+        drop(local_nodes);
+        drop(self.node_bodies);
+        for (index, made) in self.bodies.into_iter().enumerate() {
             fragments[self.fragments[index] as usize].bodies.push(made);
         }
+        let fragment_of = |id: BodyId| FragmentId(self.fragments[id.index()]);
         let globals: Vec<Global> = self
             .globals
             .iter()
@@ -2164,14 +2194,12 @@ impl ProgramBuilder {
         Program {
             fragments,
             entry: fragment_of(root_body),
-            root: node(root),
+            root,
             globals,
             coercions: self.coercions,
             types: self.types,
             error_family: self.error_family,
-            message: self
-                .message
-                .map(|message| (fragment_of(message), body(message))),
+            message,
         }
     }
 
