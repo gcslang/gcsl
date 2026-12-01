@@ -1,0 +1,34 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"type Size = { width: Int; height: Int }\")"
+---
+Root@0..39
+  TypeDecl@0..39
+    Ident@0..4 "type"
+    Whitespace@4..5 " "
+    Name@5..9
+      Ident@5..9 "Size"
+    Whitespace@9..10 " "
+    Eq@10..11 "="
+    Whitespace@11..12 " "
+    ObjectType@12..39
+      LBrace@12..13 "{"
+      Whitespace@13..14 " "
+      ObjectTypeField@14..24
+        Name@14..19
+          Ident@14..19 "width"
+        Colon@19..20 ":"
+        Whitespace@20..21 " "
+        NameRef@21..24
+          Ident@21..24 "Int"
+      Semicolon@24..25 ";"
+      Whitespace@25..26 " "
+      ObjectTypeField@26..37
+        Name@26..32
+          Ident@26..32 "height"
+        Colon@32..33 ":"
+        Whitespace@33..34 " "
+        NameRef@34..37
+          Ident@34..37 "Int"
+      Whitespace@37..38 " "
+      RBrace@38..39 "}"

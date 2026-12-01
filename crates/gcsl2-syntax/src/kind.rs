@@ -48,6 +48,7 @@ kinds! {
     FnKw,
     ReturnKw,
     ThisKw,
+    TypeofKw,
     Ident,
     /// A name in backticks, such as `` `rust-1.83` ``.
     QuotedIdent,
@@ -80,6 +81,7 @@ kinds! {
     Gt,
     GtEq,
     ColonEq,
+    ColonColon,
     PlusEq,
     MinusEq,
     StarEq,
@@ -215,6 +217,33 @@ kinds! {
     ReturnExpr,
     /// `this`.
     ThisExpr,
+    /// `type Size = …`, perhaps after `let`.
+    TypeDecl,
+    /// `<A, B: Bound>`, after a type's or a definition's name.
+    TypeParamList,
+    TypeParam,
+    /// `Toolchain::C`.
+    Path,
+    /// `List<Int>` or `f<Int>` as an expression.
+    GenericExpr,
+    /// `Version{ "1.3" }`.
+    ConstructExpr,
+    /// `type { width: Int }` as an expression.
+    TypeValue,
+    /// `typeof x` as an expression.
+    TypeofExpr,
+    /// `typeof x` as a type.
+    TypeofType,
+    /// `(x: Int)`.
+    AscribeExpr,
+    /// `[String]: Int` in an object type.
+    ObjectTypeRest,
+    /// `...T` in an object type.
+    ObjectTypeSpread,
+    /// `[80]`, a field's key in a declaration.
+    KeyName,
+    /// `$name`, a field's name computed from a string.
+    ComputedName,
     /// Source the parser could not make sense of.
     Error,
 
@@ -264,6 +293,7 @@ impl SyntaxKind {
             K::FnKw => "`fn`",
             K::ReturnKw => "`return`",
             K::ThisKw => "`this`",
+            K::TypeofKw => "`typeof`",
             K::Ident | K::QuotedIdent => "a name",
             K::StringTag => "a string's tag",
             K::StringOpen | K::StringContent => "a string",
@@ -285,6 +315,7 @@ impl SyntaxKind {
             K::Gt => "`>`",
             K::GtEq => "`>=`",
             K::ColonEq => "`:=`",
+            K::ColonColon => "`::`",
             K::PlusEq => "`+=`",
             K::MinusEq => "`-=`",
             K::StarEq => "`*=`",
@@ -347,6 +378,14 @@ impl SyntaxKind {
             | K::LambdaExpr
             | K::ReturnExpr
             | K::ThisExpr
+            | K::Path
+            | K::GenericExpr
+            | K::ConstructExpr
+            | K::TypeValue
+            | K::TypeofExpr
+            | K::AscribeExpr
+            | K::KeyName
+            | K::ComputedName
             | K::Error => "an expression",
             K::UnionType
             | K::LiteralType
@@ -358,7 +397,12 @@ impl SyntaxKind {
             | K::CallableType
             | K::ParenType
             | K::EscapingType
-            | K::TypeList => "a type",
+            | K::TypeList
+            | K::TypeofType
+            | K::ObjectTypeRest
+            | K::ObjectTypeSpread => "a type",
+            K::TypeDecl => "a type declaration",
+            K::TypeParamList | K::TypeParam => "type parameters",
             K::ObjectPattern | K::ListPattern | K::RestPattern => "a pattern",
             K::ArgList | K::NamedArg => "arguments",
             K::ParamList | K::Param => "parameters",

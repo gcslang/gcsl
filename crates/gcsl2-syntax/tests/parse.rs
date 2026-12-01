@@ -210,6 +210,29 @@ cases! {
     rest_before_the_end: "let [...rest, last] = xs",
     two_rests: "let [...a, ...b] = xs",
     patterns_in_for: "for [a, b] in pairs { a }; for i, { name } in pkgs { name }",
+
+    // Named types.
+    type_alias: "type Size = { width: Int; height: Int }",
+    type_with_parameters: "type Pair<A, B: Int> = { first: A; second: B }",
+    private_type: "let type Size = Int",
+    type_as_an_ordinary_name: "type = \"git\"\nx = type + 1\ny = type[0]",
+    distinct_type: "type Version = distinct String",
+    enum_and_member: "type Toolchain = enum { [String]: Int }\ntype Toolchain::C = { root: Int }",
+    implicit_enum_without_a_bound: "type Problem = enum implicit\nx = 1",
+    sealed_type: "type Version = sealed distinct String",
+    enum_bound_by_a_trait: "type Shape = enum trait { fn area(): Float }\nx = 1",
+    generic_definition: "fn ensure<T: { jobs: Int }, U>(pkg: T): T { pkg }",
+    type_arguments: "f<Int>(x)\nList<Int | String>",
+    comparison_without_spaces_is_not_type_arguments: "a<b",
+    typed_values: "Version{ \"1.3\" }\nToolchain::C{ root = 1 }\nPair<Int, Int>{ first = 1; second = 2 }",
+    types_as_values: "f(type { width: Int })\ng(type [Int, Int])\nh(Int | String)",
+    typeof_in_an_expression_and_a_type: "let copy: typeof config = config\ntypeof config.jobs == typeof x",
+    ascription: "(x: Int)\n(f: (Int): Int)",
+    catch_all_and_spread_in_object_types: "let t: { best: Int; [String]: Int; ...T } = x",
+    keyed_and_computed_fields: "[80] = \"http\"\n$name = 1\nx = ports[80]\ny = obj.$key",
+    list_pattern_without_let_is_not_a_key: "[a, b] = pair",
+    computed_definition_name: "fn $name() { 1 }",
+    member_in_a_match: "match t { Toolchain::C => 1; else => 2 }",
 }
 
 #[test]

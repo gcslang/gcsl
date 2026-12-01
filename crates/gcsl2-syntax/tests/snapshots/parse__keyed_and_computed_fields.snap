@@ -1,0 +1,58 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"[80] = \\\"http\\\"\\n$name = 1\\nx = ports[80]\\ny = obj.$key\")"
+---
+Root@0..50
+  Binding@0..13
+    KeyName@0..4
+      LBracket@0..1 "["
+      Literal@1..3
+        IntNumber@1..3 "80"
+      RBracket@3..4 "]"
+    Whitespace@4..5 " "
+    Eq@5..6 "="
+    Whitespace@6..7 " "
+    StringExpr@7..13
+      StringOpen@7..8 "\""
+      StringContent@8..12 "http"
+      StringClose@12..13 "\""
+  Whitespace@13..14 "\n"
+  Binding@14..23
+    ComputedName@14..19
+      Dollar@14..15 "$"
+      NameRef@15..19
+        Ident@15..19 "name"
+    Whitespace@19..20 " "
+    Eq@20..21 "="
+    Whitespace@21..22 " "
+    Literal@22..23
+      IntNumber@22..23 "1"
+  Whitespace@23..24 "\n"
+  Binding@24..37
+    Name@24..25
+      Ident@24..25 "x"
+    Whitespace@25..26 " "
+    Eq@26..27 "="
+    Whitespace@27..28 " "
+    IndexExpr@28..37
+      NameRef@28..33
+        Ident@28..33 "ports"
+      LBracket@33..34 "["
+      Literal@34..36
+        IntNumber@34..36 "80"
+      RBracket@36..37 "]"
+  Whitespace@37..38 "\n"
+  Binding@38..50
+    Name@38..39
+      Ident@38..39 "y"
+    Whitespace@39..40 " "
+    Eq@40..41 "="
+    Whitespace@41..42 " "
+    FieldExpr@42..50
+      NameRef@42..45
+        Ident@42..45 "obj"
+      Dot@45..46 "."
+      ComputedName@46..50
+        Dollar@46..47 "$"
+        NameRef@47..50
+          Ident@47..50 "key"

@@ -13,10 +13,10 @@ Root@0..6
       Dollar@4..5 "$"
       Ident@5..6 "y"
 
-error: computed names are not available yet
+error: a computed name can only name a field
   ╭▸ input:1:5
   │
 1 │ x = $y
   │     ━
   │
-  ╰ note: `$` is reserved for names computed from values, as in `fn $name()`
+  ╰ note: `$` computes a field's name from a string, where a field is read, as in `obj.$key`, or declared, as in `$key = 1`

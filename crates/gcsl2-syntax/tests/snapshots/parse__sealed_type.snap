@@ -1,0 +1,32 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"type Version = sealed distinct String\")"
+---
+Root@0..37
+  TypeDecl@0..37
+    Ident@0..4 "type"
+    Whitespace@4..5 " "
+    Name@5..12
+      Ident@5..12 "Version"
+    Whitespace@12..13 " "
+    Eq@13..14 "="
+    Whitespace@14..15 " "
+    Ident@15..21 "sealed"
+    Whitespace@21..22 " "
+    Ident@22..30 "distinct"
+    Whitespace@30..31 " "
+    NameRef@31..37
+      Ident@31..37 "String"
+
+error: `sealed` is not available yet
+  ╭▸ input:1:16
+  │
+1 │ type Version = sealed distinct String
+  │                ━━━━━━
+  │
+  ╰ note: `sealed` limits making a value of a type to the type's own module, and modules are not built yet
+help: remove `sealed`
+  ╭╴
+1 - type Version = sealed distinct String
+1 + type Version = distinct String
+  ╰╴

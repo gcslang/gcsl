@@ -1,0 +1,47 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"type Shape = enum trait { fn area(): Float }\\nx = 1\")"
+---
+Root@0..50
+  TypeDecl@0..44
+    Ident@0..4 "type"
+    Whitespace@4..5 " "
+    Name@5..10
+      Ident@5..10 "Shape"
+    Whitespace@10..11 " "
+    Eq@11..12 "="
+    Whitespace@12..13 " "
+    Ident@13..17 "enum"
+    Whitespace@17..18 " "
+    Error@18..44
+      Ident@18..23 "trait"
+      Whitespace@23..24 " "
+      LBrace@24..25 "{"
+      Whitespace@25..26 " "
+      FnKw@26..28 "fn"
+      Whitespace@28..29 " "
+      Ident@29..33 "area"
+      LParen@33..34 "("
+      RParen@34..35 ")"
+      Colon@35..36 ":"
+      Whitespace@36..37 " "
+      Ident@37..42 "Float"
+      Whitespace@42..43 " "
+      RBrace@43..44 "}"
+  Whitespace@44..45 "\n"
+  Binding@45..50
+    Name@45..46
+      Ident@45..46 "x"
+    Whitespace@46..47 " "
+    Eq@47..48 "="
+    Whitespace@48..49 " "
+    Literal@49..50
+      IntNumber@49..50 "1"
+
+error: traits are not available yet
+  ╭▸ input:1:19
+  │
+1 │ type Shape = enum trait { fn area(): Float }
+  │                   ━━━━━
+  │
+  ╰ note: a trait describes behavior, and traits and `impl` are not built yet

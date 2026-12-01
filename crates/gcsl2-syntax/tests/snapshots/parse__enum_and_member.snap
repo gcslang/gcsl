@@ -1,0 +1,53 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"type Toolchain = enum { [String]: Int }\\ntype Toolchain::C = { root: Int }\")"
+---
+Root@0..73
+  TypeDecl@0..39
+    Ident@0..4 "type"
+    Whitespace@4..5 " "
+    Name@5..14
+      Ident@5..14 "Toolchain"
+    Whitespace@14..15 " "
+    Eq@15..16 "="
+    Whitespace@16..17 " "
+    Ident@17..21 "enum"
+    Whitespace@21..22 " "
+    ObjectType@22..39
+      LBrace@22..23 "{"
+      Whitespace@23..24 " "
+      ObjectTypeRest@24..37
+        LBracket@24..25 "["
+        NameRef@25..31
+          Ident@25..31 "String"
+        RBracket@31..32 "]"
+        Colon@32..33 ":"
+        Whitespace@33..34 " "
+        NameRef@34..37
+          Ident@34..37 "Int"
+      Whitespace@37..38 " "
+      RBrace@38..39 "}"
+  Whitespace@39..40 "\n"
+  TypeDecl@40..73
+    Ident@40..44 "type"
+    Whitespace@44..45 " "
+    Name@45..54
+      Ident@45..54 "Toolchain"
+    ColonColon@54..56 "::"
+    Name@56..57
+      Ident@56..57 "C"
+    Whitespace@57..58 " "
+    Eq@58..59 "="
+    Whitespace@59..60 " "
+    ObjectType@60..73
+      LBrace@60..61 "{"
+      Whitespace@61..62 " "
+      ObjectTypeField@62..71
+        Name@62..66
+          Ident@62..66 "root"
+        Colon@66..67 ":"
+        Whitespace@67..68 " "
+        NameRef@68..71
+          Ident@68..71 "Int"
+      Whitespace@71..72 " "
+      RBrace@72..73 "}"

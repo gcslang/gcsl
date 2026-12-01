@@ -1,0 +1,43 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"let copy: typeof config = config\\ntypeof config.jobs == typeof x\")"
+---
+Root@0..63
+  Binding@0..32
+    LetKw@0..3 "let"
+    Whitespace@3..4 " "
+    Name@4..8
+      Ident@4..8 "copy"
+    TypeAnnotation@8..23
+      Colon@8..9 ":"
+      Whitespace@9..10 " "
+      TypeofType@10..23
+        TypeofKw@10..16 "typeof"
+        Whitespace@16..17 " "
+        NameRef@17..23
+          Ident@17..23 "config"
+    Whitespace@23..24 " "
+    Eq@24..25 "="
+    Whitespace@25..26 " "
+    NameRef@26..32
+      Ident@26..32 "config"
+  Whitespace@32..33 "\n"
+  ExprStmt@33..63
+    ComparisonExpr@33..63
+      TypeofExpr@33..51
+        TypeofKw@33..39 "typeof"
+        Whitespace@39..40 " "
+        FieldExpr@40..51
+          NameRef@40..46
+            Ident@40..46 "config"
+          Dot@46..47 "."
+          NameRef@47..51
+            Ident@47..51 "jobs"
+      Whitespace@51..52 " "
+      Eq2@52..54 "=="
+      Whitespace@54..55 " "
+      TypeofExpr@55..63
+        TypeofKw@55..61 "typeof"
+        Whitespace@61..62 " "
+        NameRef@62..63
+          Ident@62..63 "x"

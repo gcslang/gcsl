@@ -33,6 +33,8 @@ pub enum Stmt {
     Spread(Spread),
     /// `fn name(params) { … }`.
     FnDef(FnDef),
+    /// `type Size = …`.
+    TypeDecl(TypeDecl),
     /// An expression used as a statement.
     Expr(ExprStmt),
 }
@@ -45,6 +47,7 @@ impl Stmt {
             SyntaxKind::Assignment => Stmt::Assignment(Assignment(node)),
             SyntaxKind::Spread => Stmt::Spread(Spread(node)),
             SyntaxKind::FnDef => Stmt::FnDef(FnDef(node)),
+            SyntaxKind::TypeDecl => Stmt::TypeDecl(TypeDecl(node)),
             SyntaxKind::ExprStmt => Stmt::Expr(ExprStmt(node)),
             _ => return None,
         })
@@ -57,6 +60,7 @@ impl Stmt {
             Stmt::Assignment(stmt) => &stmt.0,
             Stmt::Spread(stmt) => &stmt.0,
             Stmt::FnDef(stmt) => &stmt.0,
+            Stmt::TypeDecl(stmt) => &stmt.0,
             Stmt::Expr(stmt) => &stmt.0,
         }
     }
@@ -77,9 +81,22 @@ impl Binding {
         token(&self.0, SyntaxKind::MutKw)
     }
 
-    /// The name declared, unless a pattern is.
+    /// The name declared, unless a pattern or a key is.
     pub fn name(&self) -> Option<Name> {
         self.0.children().find_map(Name::cast)
+    }
+
+    /// The key of the field declared, if it is written `[key]`.
+    pub fn key(&self) -> Option<KeyName> {
+        self.0
+            .children()
+            .find(|node| node.kind() == SyntaxKind::KeyName)
+            .map(KeyName)
+    }
+
+    /// The name of the field declared, if it is computed, as in `$name`.
+    pub fn computed(&self) -> Option<ComputedName> {
+        self.0.children().find_map(ComputedName::cast)
     }
 
     /// The pattern declared, if it is not a name.
@@ -305,6 +322,18 @@ pub enum Expr {
     Return(ReturnExpr),
     /// `this`.
     This(ThisExpr),
+    /// `Toolchain::C`.
+    Path(Path),
+    /// `List<Int>` or `f<Int>`: a name given types.
+    Generic(GenericExpr),
+    /// `Version{ "1.3" }`: a value of a named type.
+    Construct(ConstructExpr),
+    /// `type { width: Int }`: a type written as a value.
+    TypeValue(TypeValue),
+    /// `typeof x`.
+    Typeof(TypeofExpr),
+    /// `(x: Int)`.
+    Ascribe(AscribeExpr),
 }
 
 impl Expr {
@@ -334,6 +363,12 @@ impl Expr {
             SyntaxKind::LambdaExpr => Expr::Lambda(LambdaExpr(node)),
             SyntaxKind::ReturnExpr => Expr::Return(ReturnExpr(node)),
             SyntaxKind::ThisExpr => Expr::This(ThisExpr(node)),
+            SyntaxKind::Path => Expr::Path(Path(node)),
+            SyntaxKind::GenericExpr => Expr::Generic(GenericExpr(node)),
+            SyntaxKind::ConstructExpr => Expr::Construct(ConstructExpr(node)),
+            SyntaxKind::TypeValue => Expr::TypeValue(TypeValue(node)),
+            SyntaxKind::TypeofExpr => Expr::Typeof(TypeofExpr(node)),
+            SyntaxKind::AscribeExpr => Expr::Ascribe(AscribeExpr(node)),
             _ => return None,
         })
     }
@@ -364,6 +399,12 @@ impl Expr {
             Expr::Lambda(expr) => &expr.0,
             Expr::Return(expr) => &expr.0,
             Expr::This(expr) => &expr.0,
+            Expr::Path(expr) => &expr.0,
+            Expr::Generic(expr) => &expr.0,
+            Expr::Construct(expr) => &expr.0,
+            Expr::TypeValue(expr) => &expr.0,
+            Expr::Typeof(expr) => &expr.0,
+            Expr::Ascribe(expr) => &expr.0,
         }
     }
 }
@@ -434,6 +475,11 @@ impl FieldExpr {
 }
 
 impl FieldExpr {
+    /// The field's name, if it is computed, as in `obj.$key`.
+    pub fn computed(&self) -> Option<ComputedName> {
+        self.0.children().find_map(ComputedName::cast)
+    }
+
     /// The `?.` that reads the field only if the object is not `none`, if
     /// it is written so.
     pub fn question_dot(&self) -> Option<SyntaxToken> {
@@ -489,6 +535,8 @@ pub enum BinaryOp {
     NotIn,
     /// `??`: the left operand, unless it is `none`.
     Coalesce,
+    /// `|`: the union of two types written as values.
+    Union,
 }
 
 impl BinaryOp {
@@ -508,6 +556,7 @@ impl BinaryOp {
             // `not` is only an infix operator as part of `not in`.
             K::NotKw => BinaryOp::NotIn,
             K::Question2 => BinaryOp::Coalesce,
+            K::Pipe => BinaryOp::Union,
             _ => return None,
         })
     }
@@ -527,6 +576,7 @@ impl BinaryOp {
             BinaryOp::In => "in",
             BinaryOp::NotIn => "not in",
             BinaryOp::Coalesce => "??",
+            BinaryOp::Union => "|",
         }
     }
 }
@@ -1094,6 +1144,16 @@ impl FnDef {
         self.0.children().find_map(ParamList::cast)
     }
 
+    /// Its type parameters, if it has any.
+    pub fn type_params(&self) -> Option<TypeParamList> {
+        self.0.children().find_map(TypeParamList::cast)
+    }
+
+    /// Its name, if it is computed, as in `fn $name()`.
+    pub fn computed(&self) -> Option<ComputedName> {
+        self.0.children().find_map(ComputedName::cast)
+    }
+
     /// The type written for its result, if any.
     pub fn result(&self) -> Option<TypeExpr> {
         self.0.children().find_map(TypeExpr::cast)
@@ -1336,6 +1396,10 @@ pub enum TypeExpr {
     Paren(ParenType),
     /// `escaping T`, which only a callable type's parameter can be.
     Escaping(EscapingType),
+    /// `Toolchain::C`.
+    Path(Path),
+    /// `typeof x`.
+    Typeof(TypeofType),
 }
 
 impl TypeExpr {
@@ -1352,6 +1416,8 @@ impl TypeExpr {
             SyntaxKind::CallableType => TypeExpr::Callable(CallableType(node)),
             SyntaxKind::ParenType => TypeExpr::Paren(ParenType(node)),
             SyntaxKind::EscapingType => TypeExpr::Escaping(EscapingType(node)),
+            SyntaxKind::Path => TypeExpr::Path(Path(node)),
+            SyntaxKind::TypeofType => TypeExpr::Typeof(TypeofType(node)),
             _ => return None,
         })
     }
@@ -1369,6 +1435,8 @@ impl TypeExpr {
             TypeExpr::Callable(ty) => &ty.0,
             TypeExpr::Paren(ty) => &ty.0,
             TypeExpr::Escaping(ty) => &ty.0,
+            TypeExpr::Path(ty) => &ty.0,
+            TypeExpr::Typeof(ty) => &ty.0,
         }
     }
 }
@@ -1389,9 +1457,17 @@ impl OptionalType {
 pub struct GenericType(SyntaxNode);
 
 impl GenericType {
-    /// The type's name.
+    /// The type's name, unless it is a path.
     pub fn name(&self) -> Option<NameRef> {
         self.0.children().find_map(NameRef::cast)
+    }
+
+    /// The type's path, if it is one, as in `Result::Ok<Int>`.
+    pub fn path(&self) -> Option<Path> {
+        self.0
+            .children()
+            .find(|node| node.kind() == SyntaxKind::Path)
+            .map(Path)
     }
 
     /// The types it is given, in order.
@@ -1422,6 +1498,56 @@ impl ObjectType {
             .children()
             .filter(|node| node.kind() == SyntaxKind::ObjectTypeField)
             .map(ObjectTypeField)
+    }
+
+    /// What it lists, in order: fields, types for other fields, and
+    /// spreads.
+    pub fn items(&self) -> impl Iterator<Item = ObjectTypeItem> {
+        self.0.children().filter_map(|node| match node.kind() {
+            SyntaxKind::ObjectTypeField => Some(ObjectTypeItem::Field(ObjectTypeField(node))),
+            SyntaxKind::ObjectTypeRest => Some(ObjectTypeItem::Rest(ObjectTypeRest(node))),
+            SyntaxKind::ObjectTypeSpread => Some(ObjectTypeItem::Spread(ObjectTypeSpread(node))),
+            _ => None,
+        })
+    }
+}
+
+/// What an object type lists.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum ObjectTypeItem {
+    /// `name: T`.
+    Field(ObjectTypeField),
+    /// `[K]: V`.
+    Rest(ObjectTypeRest),
+    /// `...T`.
+    Spread(ObjectTypeSpread),
+}
+
+/// `[K]: V` in an object type: the type of every other field whose key is
+/// a `K`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ObjectTypeRest(SyntaxNode);
+
+impl ObjectTypeRest {
+    /// The keys' type.
+    pub fn key(&self) -> Option<TypeExpr> {
+        self.0.children().find_map(TypeExpr::cast)
+    }
+
+    /// The fields' type.
+    pub fn ty(&self) -> Option<TypeExpr> {
+        self.0.children().filter_map(TypeExpr::cast).nth(1)
+    }
+}
+
+/// `...T` in an object type: every field of `T`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ObjectTypeSpread(SyntaxNode);
+
+impl ObjectTypeSpread {
+    /// `T`.
+    pub fn ty(&self) -> Option<TypeExpr> {
+        self.0.children().find_map(TypeExpr::cast)
     }
 }
 
@@ -1540,6 +1666,204 @@ impl UnionType {
     }
 }
 
+/// `type Size = …`: a type declaration.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct TypeDecl(SyntaxNode);
+
+impl TypeDecl {
+    /// The `let` that makes it private to its file, if there is one.
+    pub fn let_token(&self) -> Option<SyntaxToken> {
+        token(&self.0, SyntaxKind::LetKw)
+    }
+
+    /// The name declared: one name, or an enum's and a member's, as in
+    /// `Toolchain::C`.
+    pub fn names(&self) -> Vec<Name> {
+        self.0.children().filter_map(Name::cast).collect()
+    }
+
+    /// Its type parameters, if it has any.
+    pub fn type_params(&self) -> Option<TypeParamList> {
+        self.0.children().find_map(TypeParamList::cast)
+    }
+
+    /// The word, before the type, that says what kind of type it is, if
+    /// it is written: `distinct`, `enum` or `implicit`.
+    pub fn word(&self, word: &str) -> Option<SyntaxToken> {
+        let eq = token(&self.0, SyntaxKind::Eq)?.text_range().end();
+        tokens(&self.0)
+            .filter(|token| token.text_range().start() >= eq)
+            .find(|token| token.kind() == SyntaxKind::Ident && token.text() == word)
+    }
+
+    /// The type written, if any.
+    pub fn ty(&self) -> Option<TypeExpr> {
+        self.0.children().find_map(TypeExpr::cast)
+    }
+}
+
+/// `<A, B: Bound>`: type parameters.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct TypeParamList(SyntaxNode);
+
+impl TypeParamList {
+    fn cast(node: SyntaxNode) -> Option<Self> {
+        (node.kind() == SyntaxKind::TypeParamList).then_some(Self(node))
+    }
+
+    /// The parameters, in order.
+    pub fn params(&self) -> impl Iterator<Item = TypeParam> {
+        self.0
+            .children()
+            .filter(|node| node.kind() == SyntaxKind::TypeParam)
+            .map(TypeParam)
+    }
+}
+
+/// `T` or `T: Bound`: a type parameter.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct TypeParam(SyntaxNode);
+
+impl TypeParam {
+    /// Its name.
+    pub fn name(&self) -> Option<Name> {
+        self.0.children().find_map(Name::cast)
+    }
+
+    /// The type it must fit inside, if it is written.
+    pub fn bound(&self) -> Option<TypeExpr> {
+        self.0.children().find_map(TypeExpr::cast)
+    }
+}
+
+/// `Toolchain::C`: a member of an enum.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct Path(SyntaxNode);
+
+impl Path {
+    /// The names, in order.
+    pub fn segments(&self) -> Vec<NameRef> {
+        self.0.children().filter_map(NameRef::cast).collect()
+    }
+}
+
+/// `List<Int>` or `f<Int>`: a name given types.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct GenericExpr(SyntaxNode);
+
+impl GenericExpr {
+    /// What is given types: a name or a path.
+    pub fn target(&self) -> Option<Expr> {
+        self.0.children().find_map(Expr::cast)
+    }
+
+    /// The types given, in order.
+    pub fn args(&self) -> Vec<TypeExpr> {
+        type_list(&self.0)
+    }
+}
+
+/// `Version{ "1.3" }`: a value of a named type, made from a block.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ConstructExpr(SyntaxNode);
+
+impl ConstructExpr {
+    /// The type: a name, a path, or a name given types.
+    pub fn target(&self) -> Option<Expr> {
+        self.0.children().find_map(|node| match Expr::cast(node)? {
+            Expr::Block(_) => None,
+            expr => Some(expr),
+        })
+    }
+
+    /// The block.
+    pub fn block(&self) -> Option<BlockExpr> {
+        self.0.children().find_map(|node| match Expr::cast(node)? {
+            Expr::Block(block) => Some(block),
+            _ => None,
+        })
+    }
+}
+
+/// `type T`: a type written as a value.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct TypeValue(SyntaxNode);
+
+impl TypeValue {
+    /// The type.
+    pub fn ty(&self) -> Option<TypeExpr> {
+        self.0.children().find_map(TypeExpr::cast)
+    }
+}
+
+/// `typeof x`, as an expression.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct TypeofExpr(SyntaxNode);
+
+impl TypeofExpr {
+    /// The expression whose type it is.
+    pub fn operand(&self) -> Option<Expr> {
+        self.0.children().find_map(Expr::cast)
+    }
+}
+
+/// `typeof x`, as a type.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct TypeofType(SyntaxNode);
+
+impl TypeofType {
+    /// The expression whose type it is.
+    pub fn operand(&self) -> Option<Expr> {
+        self.0.children().find_map(Expr::cast)
+    }
+}
+
+/// `(x: Int)`: an expression given a type it fits.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct AscribeExpr(SyntaxNode);
+
+impl AscribeExpr {
+    /// The expression.
+    pub fn expr(&self) -> Option<Expr> {
+        self.0.children().find_map(Expr::cast)
+    }
+
+    /// The type.
+    pub fn ty(&self) -> Option<TypeExpr> {
+        let colon = token(&self.0, SyntaxKind::Colon)?.text_range().end();
+        self.0
+            .children()
+            .filter(|node| node.text_range().start() >= colon)
+            .find_map(TypeExpr::cast)
+    }
+}
+
+/// `[80]`: the key of a field declared with one.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct KeyName(SyntaxNode);
+
+impl KeyName {
+    /// The key.
+    pub fn expr(&self) -> Option<Expr> {
+        self.0.children().find_map(Expr::cast)
+    }
+}
+
+/// `$name` or `$(expression)`: a field's name computed from a string.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ComputedName(SyntaxNode);
+
+impl ComputedName {
+    fn cast(node: SyntaxNode) -> Option<Self> {
+        (node.kind() == SyntaxKind::ComputedName).then_some(Self(node))
+    }
+
+    /// The string: a name, or an expression in parentheses.
+    pub fn expr(&self) -> Option<Expr> {
+        self.0.children().find_map(Expr::cast)
+    }
+}
+
 /// The node's own tokens, not those of its children.
 fn tokens(node: &SyntaxNode) -> impl Iterator<Item = SyntaxToken> {
     node.children_with_tokens()
@@ -1616,5 +1940,19 @@ syntax_accessors!(
     NamedArg,
     LambdaExpr,
     ReturnExpr,
-    ThisExpr
+    ThisExpr,
+    TypeDecl,
+    TypeParamList,
+    TypeParam,
+    Path,
+    GenericExpr,
+    ConstructExpr,
+    TypeValue,
+    TypeofExpr,
+    TypeofType,
+    AscribeExpr,
+    ObjectTypeRest,
+    ObjectTypeSpread,
+    KeyName,
+    ComputedName
 );

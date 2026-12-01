@@ -1,0 +1,20 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"[a, b] = pair\")"
+---
+Root@0..13
+  Binding@0..13
+    ListPattern@0..6
+      LBracket@0..1 "["
+      Name@1..2
+        Ident@1..2 "a"
+      Comma@2..3 ","
+      Whitespace@3..4 " "
+      Name@4..5
+        Ident@4..5 "b"
+      RBracket@5..6 "]"
+    Whitespace@6..7 " "
+    Eq@7..8 "="
+    Whitespace@8..9 " "
+    NameRef@9..13
+      Ident@9..13 "pair"

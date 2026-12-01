@@ -245,6 +245,9 @@ impl Checker {
                 Stmt::Assignment(assignment) => self.assignment(assignment),
                 Stmt::Spread(spread) => self.spread(spread),
                 Stmt::FnDef(def) => self.fn_def_statement(def),
+                Stmt::TypeDecl(decl) => {
+                    self.not_built(decl.syntax(), "type declarations");
+                }
                 Stmt::Expr(stmt) => {
                     let bindings_before = self.scopes.bindings.len();
                     let changes_before = self.changes.len();
@@ -506,6 +509,10 @@ impl Checker {
 
     /// `x = 1`, `let x = 1`, and their `mut` forms.
     fn binding(&mut self, binding: &Binding) {
+        if binding.key().is_some() || binding.computed().is_some() {
+            self.not_built(binding.syntax(), "fields with computed keys");
+            return;
+        }
         if let Some(pattern) = binding.pattern() {
             self.destructure(binding, &pattern);
             return;

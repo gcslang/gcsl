@@ -1,0 +1,47 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"let t: { best: Int; [String]: Int; ...T } = x\")"
+---
+Root@0..45
+  Binding@0..45
+    LetKw@0..3 "let"
+    Whitespace@3..4 " "
+    Name@4..5
+      Ident@4..5 "t"
+    TypeAnnotation@5..41
+      Colon@5..6 ":"
+      Whitespace@6..7 " "
+      ObjectType@7..41
+        LBrace@7..8 "{"
+        Whitespace@8..9 " "
+        ObjectTypeField@9..18
+          Name@9..13
+            Ident@9..13 "best"
+          Colon@13..14 ":"
+          Whitespace@14..15 " "
+          NameRef@15..18
+            Ident@15..18 "Int"
+        Semicolon@18..19 ";"
+        Whitespace@19..20 " "
+        ObjectTypeRest@20..33
+          LBracket@20..21 "["
+          NameRef@21..27
+            Ident@21..27 "String"
+          RBracket@27..28 "]"
+          Colon@28..29 ":"
+          Whitespace@29..30 " "
+          NameRef@30..33
+            Ident@30..33 "Int"
+        Semicolon@33..34 ";"
+        Whitespace@34..35 " "
+        ObjectTypeSpread@35..39
+          Dot3@35..38 "..."
+          NameRef@38..39
+            Ident@38..39 "T"
+        Whitespace@39..40 " "
+        RBrace@40..41 "}"
+    Whitespace@41..42 " "
+    Eq@42..43 "="
+    Whitespace@43..44 " "
+    NameRef@44..45
+      Ident@44..45 "x"

@@ -749,6 +749,18 @@ impl Checker {
                 }
                 None
             }
+            TypeExpr::Path(path) => {
+                if report {
+                    self.not_built(path.syntax(), "enum members");
+                }
+                None
+            }
+            TypeExpr::Typeof(typeof_type) => {
+                if report {
+                    self.not_built(typeof_type.syntax(), "`typeof` types");
+                }
+                None
+            }
             TypeExpr::Literal(literal) => {
                 if let Some(string) = literal.string() {
                     let ty = string_literal_type(&string);

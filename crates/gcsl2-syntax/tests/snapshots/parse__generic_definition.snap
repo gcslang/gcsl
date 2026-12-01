@@ -1,0 +1,59 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"fn ensure<T: { jobs: Int }, U>(pkg: T): T { pkg }\")"
+---
+Root@0..49
+  FnDef@0..49
+    FnKw@0..2 "fn"
+    Whitespace@2..3 " "
+    Name@3..9
+      Ident@3..9 "ensure"
+    TypeParamList@9..30
+      Lt@9..10 "<"
+      TypeParam@10..26
+        Name@10..11
+          Ident@10..11 "T"
+        Colon@11..12 ":"
+        Whitespace@12..13 " "
+        ObjectType@13..26
+          LBrace@13..14 "{"
+          Whitespace@14..15 " "
+          ObjectTypeField@15..24
+            Name@15..19
+              Ident@15..19 "jobs"
+            Colon@19..20 ":"
+            Whitespace@20..21 " "
+            NameRef@21..24
+              Ident@21..24 "Int"
+          Whitespace@24..25 " "
+          RBrace@25..26 "}"
+      Comma@26..27 ","
+      Whitespace@27..28 " "
+      TypeParam@28..29
+        Name@28..29
+          Ident@28..29 "U"
+      Gt@29..30 ">"
+    ParamList@30..38
+      LParen@30..31 "("
+      Param@31..37
+        Name@31..34
+          Ident@31..34 "pkg"
+        TypeAnnotation@34..37
+          Colon@34..35 ":"
+          Whitespace@35..36 " "
+          NameRef@36..37
+            Ident@36..37 "T"
+      RParen@37..38 ")"
+    Colon@38..39 ":"
+    Whitespace@39..40 " "
+    NameRef@40..41
+      Ident@40..41 "T"
+    Whitespace@41..42 " "
+    BlockExpr@42..49
+      LBrace@42..43 "{"
+      Whitespace@43..44 " "
+      ExprStmt@44..47
+        NameRef@44..47
+          Ident@44..47 "pkg"
+      Whitespace@47..48 " "
+      RBrace@48..49 "}"

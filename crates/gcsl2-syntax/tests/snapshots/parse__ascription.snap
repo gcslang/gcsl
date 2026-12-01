@@ -1,0 +1,35 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"(x: Int)\\n(f: (Int): Int)\")"
+---
+Root@0..24
+  ExprStmt@0..8
+    AscribeExpr@0..8
+      LParen@0..1 "("
+      NameRef@1..2
+        Ident@1..2 "x"
+      Colon@2..3 ":"
+      Whitespace@3..4 " "
+      NameRef@4..7
+        Ident@4..7 "Int"
+      RParen@7..8 ")"
+  Whitespace@8..9 "\n"
+  ExprStmt@9..24
+    AscribeExpr@9..24
+      LParen@9..10 "("
+      NameRef@10..11
+        Ident@10..11 "f"
+      Colon@11..12 ":"
+      Whitespace@12..13 " "
+      CallableType@13..23
+        ParenType@13..18
+          LParen@13..14 "("
+          TypeList@14..17
+            NameRef@14..17
+              Ident@14..17 "Int"
+          RParen@17..18 ")"
+        Colon@18..19 ":"
+        Whitespace@19..20 " "
+        NameRef@20..23
+          Ident@20..23 "Int"
+      RParen@23..24 ")"

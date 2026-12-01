@@ -1,0 +1,49 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"type Pair<A, B: Int> = { first: A; second: B }\")"
+---
+Root@0..46
+  TypeDecl@0..46
+    Ident@0..4 "type"
+    Whitespace@4..5 " "
+    Name@5..9
+      Ident@5..9 "Pair"
+    TypeParamList@9..20
+      Lt@9..10 "<"
+      TypeParam@10..11
+        Name@10..11
+          Ident@10..11 "A"
+      Comma@11..12 ","
+      Whitespace@12..13 " "
+      TypeParam@13..19
+        Name@13..14
+          Ident@13..14 "B"
+        Colon@14..15 ":"
+        Whitespace@15..16 " "
+        NameRef@16..19
+          Ident@16..19 "Int"
+      Gt@19..20 ">"
+    Whitespace@20..21 " "
+    Eq@21..22 "="
+    Whitespace@22..23 " "
+    ObjectType@23..46
+      LBrace@23..24 "{"
+      Whitespace@24..25 " "
+      ObjectTypeField@25..33
+        Name@25..30
+          Ident@25..30 "first"
+        Colon@30..31 ":"
+        Whitespace@31..32 " "
+        NameRef@32..33
+          Ident@32..33 "A"
+      Semicolon@33..34 ";"
+      Whitespace@34..35 " "
+      ObjectTypeField@35..44
+        Name@35..41
+          Ident@35..41 "second"
+        Colon@41..42 ":"
+        Whitespace@42..43 " "
+        NameRef@43..44
+          Ident@43..44 "B"
+      Whitespace@44..45 " "
+      RBrace@45..46 "}"

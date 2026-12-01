@@ -33,6 +33,7 @@
 //! | `not`                          |                                   |
 //! | `==` `!=` `<` `<=` `>` `>=`    | chains of one direction           |
 //! | `in` `not in` `is`             | none                              |
+//! | `|`, between types as values   | left                              |
 //! | `??`                           | right                             |
 //! | `..` `..=`                     | none                              |
 //! | `+` `-`                        | left                              |
@@ -48,6 +49,12 @@
 //! Comparisons form one node, however many there are: `0 <= i < n` is a
 //! chain of two. Only orderings pointing one way chain; see
 //! [`CompareOp::chains_with`]. `in`, `not in` and `is` chain with nothing.
+//!
+//! A `<` that touches a name, with a `>` that closes it on the same line,
+//! gives the name types: `List<Int>`, `f<Int>(x)`. A binary operator needs
+//! spaces, so this never takes a comparison's place. A name, a path such as
+//! `Toolchain::C`, or a name given types, followed on its line by a block,
+//! makes a value of that type: `Version{ "1.3" }`.
 //!
 //! A range's `..` needs no spaces, as in `0..n`. Inside an index's
 //! brackets, either end of a range can be left out: `xs[2..]`, `xs[..2]`.
@@ -125,6 +132,7 @@ fn infix_power(kind: SyntaxKind) -> Option<(u8, u8)> {
         K::AndKw => (3, 4),
         _ if is_comparison(kind) => COMPARISON_POWER,
         K::IsKw | K::InKw => COMPARISON_POWER,
+        K::Pipe => (8, 9),
         K::Question2 => (10, 9),
         K::Dot2 | K::Dot2Eq => RANGE_POWER,
         K::Plus | K::Minus => (13, 14),
@@ -221,8 +229,30 @@ fn starts_expression(kind: SyntaxKind) -> bool {
             | K::ContinueKw
             | K::ReturnKw
             | K::ThisKw
+            | K::TypeofKw
             | K::LBracket
     )
+}
+
+/// Whether `kind` can start a type.
+fn starts_type(kind: SyntaxKind) -> bool {
+    use SyntaxKind as K;
+    kind.is_name()
+        || matches!(
+            kind,
+            K::IntNumber
+                | K::FloatNumber
+                | K::TrueKw
+                | K::FalseKw
+                | K::NoneKw
+                | K::StringTag
+                | K::StringOpen
+                | K::Minus
+                | K::LBracket
+                | K::LBrace
+                | K::LParen
+                | K::TypeofKw
+        )
 }
 
 fn is_opening(kind: SyntaxKind) -> bool {
@@ -588,9 +618,13 @@ impl Parser<'_> {
     fn statement(&mut self, previous_end: Option<TextSize>) -> u32 {
         use SyntaxKind as K;
         match self.current() {
+            K::LetKw if self.type_decl_follows(1) => self.type_decl(),
+            K::Ident if self.type_decl_follows(0) => self.type_decl(),
             K::LetKw | K::MutKw => self.binding(),
             K::FnKw => self.fn_def(),
             K::Dot3 => self.spread(),
+            K::LBracket if self.bracket_then_eq() => self.binding(),
+            K::Dollar if self.computed_entry_follows() => self.binding(),
             kind if kind.is_name() && matches!(self.nth(1), K::Eq | K::Colon) => self.binding(),
             kind if kind.is_name() && is_assignment_operator(self.nth(1)) => self.assignment(),
             K::Plus => self.plus_statement(previous_end),
@@ -603,13 +637,17 @@ impl Parser<'_> {
         }
     }
 
-    /// `x = 1`, `let x = 1`, `mut x: Int = 1` and `let mut x = 1`.
+    /// `x = 1`, `let x = 1`, `mut x: Int = 1` and `let mut x = 1`, and a
+    /// field whose key is computed: `[80] = "http"` or `$name = 1`.
     fn binding(&mut self) -> u32 {
         self.start(SyntaxKind::Binding);
+        let mut plain = true;
         if self.current() == SyntaxKind::LetKw {
+            plain = false;
             self.bump();
         }
         if self.current() == SyntaxKind::MutKw {
+            plain = false;
             self.bump();
         }
         let name = self.current_range();
@@ -618,6 +656,11 @@ impl Parser<'_> {
             self.start(SyntaxKind::Name);
             self.name_token();
             self.finish();
+        } else if plain && self.current() == SyntaxKind::LBracket && self.keyed_entry_follows() {
+            pattern_depth = self.key_name();
+        } else if self.current() == SyntaxKind::Dollar {
+            self.computed_name();
+            pattern_depth = 1;
         } else if matches!(self.current(), SyntaxKind::LBrace | SyntaxKind::LBracket) {
             pattern_depth = self.pattern();
         } else {
@@ -711,6 +754,403 @@ impl Parser<'_> {
             ),
         );
         true
+    }
+
+    /// The text of the significant token `n` after the next one.
+    fn nth_text(&self, n: usize) -> &str {
+        let (mut index, mut offset) = self.next_significant();
+        let mut left = n;
+        while index < self.tokens.len() {
+            let token = self.tokens[index];
+            if !token.kind.is_trivia() {
+                if left == 0 {
+                    return &self.text[offset as usize..(offset + token.len) as usize];
+                }
+                left -= 1;
+            }
+            offset += token.len;
+            index += 1;
+        }
+        ""
+    }
+
+    /// Whether significant token `at` is the word `type` starting a type
+    /// declaration: followed by a name, then `=`, `<` or `::`. Anywhere
+    /// else, `type` is an ordinary name, as in `type = "git"`.
+    fn type_decl_follows(&self, at: usize) -> bool {
+        self.nth(at) == SyntaxKind::Ident
+            && self.nth_text(at) == "type"
+            && self.nth(at + 1).is_name()
+            && matches!(
+                self.nth(at + 2),
+                SyntaxKind::Eq | SyntaxKind::Lt | SyntaxKind::ColonColon
+            )
+    }
+
+    /// `type Size = { … }`, `type Pair<A, B> = …`, `type Version = distinct
+    /// String`, `type Toolchain = enum { … }` or `type Toolchain::C = …`,
+    /// perhaps after `let`. Returns its depth.
+    fn type_decl(&mut self) -> u32 {
+        use SyntaxKind as K;
+        self.start(K::TypeDecl);
+        if self.current() == K::LetKw {
+            self.bump();
+        }
+        // The word `type`.
+        self.bump();
+        self.start(K::Name);
+        self.name_token();
+        self.finish();
+        while self.current() == K::ColonColon && !self.too_deep {
+            self.bump();
+            if self.current().is_name() {
+                self.start(K::Name);
+                self.name_token();
+                self.finish();
+            } else {
+                let span = self.current_span();
+                let found = self.current().describe();
+                self.report(Diagnostic::error(
+                    format!("expected a member's name after `::`, found {found}"),
+                    span,
+                ));
+                break;
+            }
+        }
+        let mut depth = 1;
+        if self.current() == K::Lt {
+            depth = depth.max(self.type_param_list());
+        }
+        if self.current() != K::Eq {
+            let span = self.current_span();
+            let found = self.current().describe();
+            self.report(Diagnostic::error(
+                format!("expected `=`, found {found}"),
+                span,
+            ));
+            self.finish();
+            return depth;
+        }
+        let eq = self.current_range();
+        self.check_spacing(eq);
+        self.bump();
+        let mut after = eq;
+        // The words that say what kind of type it is, each an ordinary name
+        // anywhere else: `distinct` only before a type, and `enum` with its
+        // type, if any, after it.
+        let mut is_enum = false;
+        while self.current() == K::Ident && !self.too_deep {
+            let word = self.current_range();
+            match self.current_text() {
+                "sealed" => {
+                    let span = self.current_span();
+                    let (index, _) = self.next_significant();
+                    let space = self
+                        .tokens
+                        .get(index + 1)
+                        .filter(|token| token.kind == K::Whitespace)
+                        .map_or(0, |token| token.len);
+                    let removed = self.span(TextRange::at(
+                        span.range.start(),
+                        span.range.len() + TextSize::new(space),
+                    ));
+                    self.report(
+                        Diagnostic::error("`sealed` is not available yet", span)
+                            .with_note(
+                                "`sealed` limits making a value of a type to the type's own module, and modules are not built yet",
+                            )
+                            .with_suggestion("remove `sealed`", removed, ""),
+                    );
+                }
+                "distinct" if !is_enum && starts_type(self.nth(1)) => {}
+                "enum" if !is_enum => is_enum = true,
+                "implicit" if is_enum => {}
+                "trait" => {
+                    let span = self.current_span();
+                    self.report(
+                        Diagnostic::error("traits are not available yet", span).with_note(
+                            "a trait describes behavior, and traits and `impl` are not built yet",
+                        ),
+                    );
+                    self.skip_rest_of_statement();
+                    self.finish();
+                    return depth;
+                }
+                _ => break,
+            }
+            self.bump();
+            after = word;
+        }
+        // An enum's bound can be left out.
+        let ends = matches!(self.current(), K::Eof | K::Semicolon)
+            || Some(self.current()) == self.closer
+            || self.line_break_before();
+        if !(ends && is_enum) {
+            self.depth += 1;
+            let ty = self.nested(|parser| Some(parser.type_expr(Some(after))));
+            self.depth -= 1;
+            depth = depth.max(ty.unwrap_or(0) + 1);
+        }
+        self.finish();
+        depth
+    }
+
+    /// `<A, B: Bound>`: the type parameters of a type or a definition.
+    /// Returns its depth.
+    fn type_param_list(&mut self) -> u32 {
+        use SyntaxKind as K;
+        let open = self.current_range();
+        self.start(K::TypeParamList);
+        self.bump();
+        let inner = self.bracketed(K::Gt, false, |parser| {
+            parser.nested(|parser| {
+                let mut deepest = 0;
+                while !parser.too_deep {
+                    match parser.current() {
+                        K::Eof | K::Gt => break,
+                        kind if is_closing(kind) => break,
+                        _ => {}
+                    }
+                    parser.start(K::TypeParam);
+                    if parser.current().is_name() {
+                        parser.start(K::Name);
+                        parser.name_token();
+                        parser.finish();
+                    } else {
+                        let span = parser.current_span();
+                        let found = parser.current().describe();
+                        parser.report(Diagnostic::error(
+                            format!("expected a type parameter's name, found {found}"),
+                            span,
+                        ));
+                        parser.bump_error();
+                    }
+                    if parser.current() == K::Colon {
+                        let colon = parser.current_range();
+                        parser.bump();
+                        deepest = deepest.max(parser.type_expr(Some(colon)));
+                    }
+                    parser.finish();
+                    match parser.current() {
+                        K::Comma => parser.bump(),
+                        K::Eof | K::Gt => break,
+                        kind if is_closing(kind) => break,
+                        kind => {
+                            let span = parser.current_span();
+                            parser.report(Diagnostic::error(
+                                format!("expected `,` or `>`, found {}", kind.describe()),
+                                span,
+                            ));
+                            parser.bump_error();
+                        }
+                    }
+                }
+                Some(deepest)
+            })
+        });
+        if !self.too_deep {
+            self.close(open, K::Gt);
+        }
+        self.finish();
+        inner.unwrap_or(0) + 1
+    }
+
+    /// The index of the token that closes the bracket at significant token
+    /// index `index`, if it is closed.
+    fn matching_close(&self, index: usize) -> Option<usize> {
+        let mut nesting = 0u32;
+        for (at, token) in self.tokens.iter().enumerate().skip(index) {
+            if is_opening(token.kind) {
+                nesting += 1;
+            } else if is_closing(token.kind) {
+                nesting = nesting.checked_sub(1)?;
+                if nesting == 0 {
+                    return Some(at);
+                }
+            }
+        }
+        None
+    }
+
+    /// The kind of the first significant token after token index `index`.
+    fn significant_after(&self, index: usize) -> SyntaxKind {
+        self.tokens
+            .iter()
+            .skip(index + 1)
+            .find(|token| !token.kind.is_trivia())
+            .map_or(SyntaxKind::Eof, |token| token.kind)
+    }
+
+    /// Whether the brackets that are next are followed by `=` or `:`, as
+    /// a field's key or a list pattern is.
+    fn bracket_then_eq(&self) -> bool {
+        let (index, _) = self.next_significant();
+        self.matching_close(index).is_some_and(|close| {
+            matches!(
+                self.significant_after(close),
+                SyntaxKind::Eq | SyntaxKind::Colon
+            )
+        })
+    }
+
+    /// Whether the `[` that is next starts a field whose key is computed,
+    /// as in `[80] = "http"`: one expression in brackets, then `=`.
+    fn keyed_entry_follows(&self) -> bool {
+        let (index, _) = self.next_significant();
+        let Some(close) = self.matching_close(index) else {
+            return false;
+        };
+        // A `,` directly inside makes it a list pattern.
+        let mut nesting = 0u32;
+        for token in &self.tokens[index + 1..close] {
+            if is_opening(token.kind) {
+                nesting += 1;
+            } else if is_closing(token.kind) {
+                nesting = nesting.saturating_sub(1);
+            } else if token.kind == SyntaxKind::Comma && nesting == 0 {
+                return false;
+            }
+        }
+        matches!(
+            self.significant_after(close),
+            SyntaxKind::Eq | SyntaxKind::Colon
+        )
+    }
+
+    /// Whether the `$` that is next starts a field whose name is computed,
+    /// as in `$name = 1`.
+    fn computed_entry_follows(&self) -> bool {
+        match self.nth(1) {
+            kind if kind.is_name() => matches!(self.nth(2), SyntaxKind::Eq | SyntaxKind::Colon),
+            SyntaxKind::LParen => {
+                let (index, _) = self.next_significant();
+                let open = self.tokens[index + 1..]
+                    .iter()
+                    .position(|token| token.kind == SyntaxKind::LParen)
+                    .map(|at| at + index + 1);
+                open.and_then(|open| self.matching_close(open))
+                    .is_some_and(|close| {
+                        matches!(
+                            self.significant_after(close),
+                            SyntaxKind::Eq | SyntaxKind::Colon
+                        )
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    /// `[key]`, the key of a field that is not a name. Returns its depth.
+    fn key_name(&mut self) -> u32 {
+        let open = self.current_range();
+        self.start(SyntaxKind::KeyName);
+        self.bump();
+        let inner = self.bracketed(SyntaxKind::RBracket, false, |parser| {
+            parser.nested(|parser| parser.expression(0))
+        });
+        if !self.too_deep {
+            if inner.is_none() {
+                let span = self.current_span();
+                let found = self.current().describe();
+                self.report(Diagnostic::error(
+                    format!("expected a key, found {found}"),
+                    span,
+                ));
+            }
+            self.close(open, SyntaxKind::RBracket);
+        }
+        self.finish();
+        inner.unwrap_or(0) + 1
+    }
+
+    /// `$name` or `$(expression)`: a name computed from a string.
+    fn computed_name(&mut self) {
+        self.start(SyntaxKind::ComputedName);
+        let dollar = self.current_range();
+        self.bump();
+        match self.current() {
+            kind if kind.is_name() => {
+                self.start(SyntaxKind::NameRef);
+                self.name_token();
+                self.finish();
+            }
+            SyntaxKind::LParen => {
+                self.depth += 1;
+                self.nested(|parser| parser.parenthesized());
+                self.depth -= 1;
+            }
+            _ => {
+                let span = self.current_span();
+                let found = self.current().describe();
+                self.report(
+                    Diagnostic::error(
+                        format!("expected a name or `(` after `$`, found {found}"),
+                        span,
+                    )
+                    .with_label(self.span(dollar), "`$` computes a name from a string"),
+                );
+            }
+        }
+        self.finish();
+    }
+
+    /// Whether the `<` that is next gives the name just before it types,
+    /// as in `List<Int>` or `f<Int>(x)`: it touches the name, and a `>`
+    /// closes it on the same line with only what a type holds between. A
+    /// binary operator needs spaces, so `a<b` is never a comparison.
+    fn type_args_follow(&self) -> bool {
+        use SyntaxKind as K;
+        let (index, mut offset) = self.next_significant();
+        if index != self.index
+            || index == 0
+            || self
+                .tokens
+                .get(index)
+                .is_none_or(|token| token.kind != K::Lt)
+        {
+            return false;
+        }
+        let mut nesting = 0u32;
+        for token in &self.tokens[index..] {
+            let text = &self.text[offset as usize..(offset + token.len) as usize];
+            offset += token.len;
+            match token.kind {
+                K::Lt | K::LParen | K::LBracket | K::LBrace => nesting += 1,
+                K::Gt | K::RParen | K::RBracket | K::RBrace => {
+                    nesting = match nesting.checked_sub(1) {
+                        Some(nesting) => nesting,
+                        None => return false,
+                    };
+                    if nesting == 0 {
+                        return token.kind == K::Gt;
+                    }
+                }
+                K::Whitespace if line_breaks(text) > 0 => return false,
+                kind if kind.is_trivia() => {}
+                kind if kind.is_name() => {}
+                K::Comma
+                | K::Pipe
+                | K::Question
+                | K::Colon
+                | K::Semicolon
+                | K::Arrow
+                | K::IntNumber
+                | K::FloatNumber
+                | K::TrueKw
+                | K::FalseKw
+                | K::NoneKw
+                | K::StringTag
+                | K::StringOpen
+                | K::StringContent
+                | K::StringClose
+                | K::Minus
+                | K::ColonColon
+                | K::Dot3
+                | K::TypeofKw => {}
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// `x := 1` and compound assignments such as `x += 1`.
@@ -1032,11 +1472,46 @@ impl Parser<'_> {
     fn operand(&mut self) -> Option<u32> {
         self.skip_trivia();
         let checkpoint = self.builder.checkpoint();
+        // A name, or a path such as `Toolchain::C`, can name a type, which
+        // can be given types, as in `List<Int>`, and then a block, as in
+        // `Version{ "1.3" }`.
+        let mut names_type = self.current().is_name() && self.nth(1) != SyntaxKind::FatArrow;
+        let mut typed = false;
         let mut depth = self.primary()?;
         loop {
             if self.too_deep {
                 break;
             }
+            if names_type && !typed && self.type_args_follow() {
+                typed = true;
+                self.start_at(checkpoint, SyntaxKind::GenericExpr);
+                let open = self.current_range();
+                self.bump();
+                let inner = self.bracketed(SyntaxKind::Gt, false, |parser| {
+                    parser.nested(|parser| Some(parser.type_list(open)))
+                });
+                if !self.too_deep {
+                    self.close(open, SyntaxKind::Gt);
+                }
+                self.finish();
+                depth = depth.max(inner.unwrap_or(0)) + 1;
+                continue;
+            }
+            if names_type
+                && self.current() == SyntaxKind::LBrace
+                && !self.no_block
+                && !self.line_break_before()
+            {
+                names_type = false;
+                self.start_at(checkpoint, SyntaxKind::ConstructExpr);
+                depth = depth.max(self.block().unwrap_or(0)) + 1;
+                self.finish();
+                if self.depth + depth > MAX_NESTING {
+                    self.refuse_depth();
+                }
+                continue;
+            }
+            names_type = false;
             // An index's `[` must be on the line of what it indexes: a line
             // starting with `[` starts a list.
             if self.current() == SyntaxKind::LBracket
@@ -1071,7 +1546,7 @@ impl Parser<'_> {
                     self.name_token();
                     self.finish();
                 }
-                SyntaxKind::Dollar => self.dollar(),
+                SyntaxKind::Dollar => self.computed_name(),
                 kind => self.missing_field_name(dot_kind, kind),
             }
             self.finish();
@@ -1095,6 +1570,8 @@ impl Parser<'_> {
             self.start(K::Name);
             self.name_token();
             self.finish();
+        } else if self.current() == K::Dollar {
+            self.computed_name();
         } else {
             let span = self.current_span();
             let found = self.current().describe();
@@ -1104,8 +1581,11 @@ impl Parser<'_> {
             );
         }
         let mut depth = 0;
+        if self.current() == K::Lt {
+            depth = self.type_param_list();
+        }
         if self.current() == K::LParen {
-            depth = self.param_list();
+            depth = depth.max(self.param_list());
         } else if !self.too_deep {
             let span = self.current_span();
             let found = self.current().describe();
@@ -1509,6 +1989,23 @@ impl Parser<'_> {
                 Some(1)
             }
             kind if kind.is_name() && self.nth(1) == K::FatArrow => Some(self.lambda()),
+            K::Ident if self.current_text() == "type" && self.type_value_follows() => {
+                Some(self.type_value())
+            }
+            kind if kind.is_name() && self.nth(1) == K::ColonColon => Some(self.path()),
+            K::TypeofKw => {
+                self.start(K::TypeofExpr);
+                let keyword = self.current_range();
+                self.bump();
+                self.depth += 1;
+                let operand = self.nested(|parser| parser.operand());
+                self.depth -= 1;
+                if operand.is_none() && !self.too_deep {
+                    self.expected_operand(keyword);
+                }
+                self.finish();
+                Some(operand.unwrap_or(0) + 1)
+            }
             kind if kind.is_name() => {
                 self.start(K::NameRef);
                 self.name_token();
@@ -1555,13 +2052,16 @@ impl Parser<'_> {
         }
     }
 
-    /// Reports `$`, which is reserved, and takes it with the name or
-    /// parenthesized expression after it.
+    /// Reports `$` where an expression belongs, and takes it with the
+    /// name or parenthesized expression after it: a computed name names a
+    /// field, never a binding.
     fn dollar(&mut self) {
         let span = self.current_span();
         self.report(
-            Diagnostic::error("computed names are not available yet", span)
-                .with_note("`$` is reserved for names computed from values, as in `fn $name()`"),
+            Diagnostic::error("a computed name can only name a field", span)
+                .with_note(
+                    "`$` computes a field's name from a string, where a field is read, as in `obj.$key`, or declared, as in `$key = 1`",
+                ),
         );
         self.start(SyntaxKind::Error);
         self.bump();
@@ -1573,6 +2073,72 @@ impl Parser<'_> {
             _ => {}
         }
         self.finish();
+    }
+
+    /// `A::B`: a member of an enum, named by its enum's name and its own.
+    /// Returns its depth.
+    fn path(&mut self) -> u32 {
+        self.start(SyntaxKind::Path);
+        self.start(SyntaxKind::NameRef);
+        self.name_token();
+        self.finish();
+        while self.current() == SyntaxKind::ColonColon {
+            self.bump();
+            if self.current().is_name() {
+                self.start(SyntaxKind::NameRef);
+                self.name_token();
+                self.finish();
+            } else {
+                let span = self.current_span();
+                let found = self.current().describe();
+                self.report(Diagnostic::error(
+                    format!("expected a member's name after `::`, found {found}"),
+                    span,
+                ));
+                break;
+            }
+        }
+        self.finish();
+        1
+    }
+
+    /// Whether the word `type` that is next writes a type as a value, as
+    /// in `f(type { width: Int })`: what follows it on its line starts a
+    /// type, and a bracket is set apart by a space, since `type[0]` and
+    /// `type(x)` use a binding named `type`.
+    fn type_value_follows(&self) -> bool {
+        use SyntaxKind as K;
+        let (index, _) = self.next_significant();
+        let Some(next) = self.tokens.get(index + 1) else {
+            return false;
+        };
+        if !next.kind.is_trivia() {
+            return false;
+        }
+        let mut offset: u32 = self.current_range().end().into();
+        for token in &self.tokens[index + 1..] {
+            let text = &self.text[offset as usize..(offset + token.len) as usize];
+            offset += token.len;
+            match token.kind {
+                K::Whitespace if line_breaks(text) > 0 => return false,
+                kind if kind.is_trivia() => {}
+                K::Minus => return false,
+                kind => return starts_type(kind),
+            }
+        }
+        false
+    }
+
+    /// `type T`: a type written as a value. Returns its depth.
+    fn type_value(&mut self) -> u32 {
+        self.start(SyntaxKind::TypeValue);
+        let keyword = self.current_range();
+        self.bump();
+        self.depth += 1;
+        let ty = self.nested(|parser| Some(parser.type_expr(Some(keyword))));
+        self.depth -= 1;
+        self.finish();
+        ty.unwrap_or(0) + 1
     }
 
     /// A prefix operator and its operand, which binds at least as tightly as
@@ -2334,10 +2900,29 @@ impl Parser<'_> {
         self.skip_trivia();
         let checkpoint = self.builder.checkpoint();
         let depth = match self.current() {
-            kind if kind.is_name() => {
-                self.start(K::NameRef);
-                self.name_token();
+            K::TypeofKw => {
+                self.start(K::TypeofType);
+                let keyword = self.current_range();
+                self.bump();
+                let saved = std::mem::replace(&mut self.no_block, true);
+                self.depth += 1;
+                let operand = self.nested(|parser| parser.operand());
+                self.depth -= 1;
+                self.no_block = saved;
+                if operand.is_none() && !self.too_deep {
+                    self.expected_operand(keyword);
+                }
                 self.finish();
+                operand.unwrap_or(0) + 1
+            }
+            kind if kind.is_name() => {
+                if self.nth(1) == K::ColonColon {
+                    self.path();
+                } else {
+                    self.start(K::NameRef);
+                    self.name_token();
+                    self.finish();
+                }
                 if self.current() != K::Lt {
                     return Some(1);
                 }
@@ -2480,6 +3065,18 @@ impl Parser<'_> {
                     match parser.current() {
                         K::Eof | K::RBrace => break,
                         K::Semicolon => parser.bump(),
+                        K::LBracket => {
+                            deepest = deepest.max(parser.object_type_rest());
+                            parser.end_of_statement();
+                        }
+                        K::Dot3 => {
+                            parser.start(K::ObjectTypeSpread);
+                            let dots = parser.current_range();
+                            parser.bump();
+                            deepest = deepest.max(parser.type_expr(Some(dots)));
+                            parser.finish();
+                            parser.end_of_statement();
+                        }
                         K::Comma => {
                             let span = parser.current_span();
                             parser.report(
@@ -2534,6 +3131,37 @@ impl Parser<'_> {
         }
         self.finish();
         inner.unwrap_or(0) + 1
+    }
+
+    /// `[K]: V` in an object type: the type of every other field whose key
+    /// is a `K`. Returns its depth.
+    fn object_type_rest(&mut self) -> u32 {
+        use SyntaxKind as K;
+        self.start(K::ObjectTypeRest);
+        let open = self.current_range();
+        self.bump();
+        let key = self.bracketed(K::RBracket, false, |parser| {
+            parser.nested(|parser| Some(parser.type_expr(Some(open))))
+        });
+        let mut depth = key.unwrap_or(0);
+        if !self.too_deep {
+            self.close(open, K::RBracket);
+            if self.current() == K::Colon {
+                let colon = self.current_range();
+                self.bump();
+                depth = depth.max(self.type_expr(Some(colon)));
+            } else {
+                let span = self.current_span();
+                let found = self.current().describe();
+                self.report(
+                    Diagnostic::error(format!("expected `:`, found {found}"), span).with_note(
+                        "a type for other fields is written `[Key]: Type`, as in `[String]: Int`",
+                    ),
+                );
+            }
+        }
+        self.finish();
+        depth + 1
     }
 
     /// `(T)`, a type in parentheses, or a callable type: `(A, B): R` or
@@ -2602,13 +3230,33 @@ impl Parser<'_> {
         result
     }
 
+    /// `(expression)`, or `(expression: Type)`, which gives the expression
+    /// a type it fits.
     fn parenthesized(&mut self) -> Option<u32> {
         let open = self.current_range();
-        self.start(SyntaxKind::ParenExpr);
+        self.skip_trivia();
+        let checkpoint = self.builder.checkpoint();
         self.bump();
+        let mut ascribed = false;
         let inner = self.bracketed(SyntaxKind::RParen, false, |parser| {
-            parser.nested(|parser| parser.expression(0))
+            parser.nested(|parser| {
+                let inner = parser.expression(0);
+                if inner.is_some() && parser.current() == SyntaxKind::Colon {
+                    ascribed = true;
+                    let colon = parser.current_range();
+                    parser.bump();
+                    let ty = parser.type_expr(Some(colon));
+                    return inner.map(|inner| inner.max(ty));
+                }
+                inner
+            })
         });
+        let kind = if ascribed {
+            SyntaxKind::AscribeExpr
+        } else {
+            SyntaxKind::ParenExpr
+        };
+        self.start_at(checkpoint, kind);
 
         if self.too_deep {
             self.finish();

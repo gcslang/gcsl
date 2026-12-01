@@ -151,6 +151,7 @@ impl Lexer<'_> {
             '>' if self.eat('=') => K::GtEq,
             '>' => K::Gt,
             ':' if self.eat('=') => K::ColonEq,
+            ':' if self.eat(':') => K::ColonColon,
             ':' => K::Colon,
             '.' if self.peek(0) == Some('.') && self.peek(1) == Some('.') => {
                 self.bump();
@@ -284,6 +285,7 @@ impl Lexer<'_> {
             "fn" => K::FnKw,
             "return" => K::ReturnKw,
             "this" => K::ThisKw,
+            "typeof" => K::TypeofKw,
             _ => K::Ident,
         };
         if kind == K::Ident && self.peek(0) == Some('"') {
@@ -516,6 +518,34 @@ mod tests {
         );
         // A name can contain `-`, so `a->` is the name `a-` and `>`.
         assert_eq!(kinds("a->"), [(K::Ident, "a-"), (K::Gt, ">")]);
+    }
+
+    #[test]
+    fn type_words() {
+        use SyntaxKind as K;
+        // Only `typeof` is a keyword: `type`, `distinct` and `enum` are
+        // names the parser reads as words where a declaration needs them.
+        assert_eq!(
+            kinds("typeof type A::B"),
+            [
+                (K::TypeofKw, "typeof"),
+                (K::Whitespace, " "),
+                (K::Ident, "type"),
+                (K::Whitespace, " "),
+                (K::Ident, "A"),
+                (K::ColonColon, "::"),
+                (K::Ident, "B"),
+            ]
+        );
+        assert_eq!(
+            kinds("a: :="),
+            [
+                (K::Ident, "a"),
+                (K::Colon, ":"),
+                (K::Whitespace, " "),
+                (K::ColonEq, ":=")
+            ]
+        );
     }
 
     #[test]

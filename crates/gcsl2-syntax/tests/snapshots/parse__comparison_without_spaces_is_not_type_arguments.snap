@@ -1,0 +1,24 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"a<b\")"
+---
+Root@0..3
+  ExprStmt@0..3
+    ComparisonExpr@0..3
+      NameRef@0..1
+        Ident@0..1 "a"
+      Lt@1..2 "<"
+      NameRef@2..3
+        Ident@2..3 "b"
+
+error: `<` needs a space on each side
+  ╭▸ input:1:2
+  │
+1 │ a<b
+  │  ━
+  │
+  ╰ note: names can contain `-` and `+`, so spaces tell an operator apart
+help: add the spaces
+  ╭╴
+1 │ a < b
+  ╰╴  ±

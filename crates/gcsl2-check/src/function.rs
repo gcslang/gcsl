@@ -276,6 +276,13 @@ impl Checker {
             let Stmt::FnDef(def) = statement else {
                 continue;
             };
+            if let Some(computed) = def.computed() {
+                self.not_built(computed.syntax(), "computed definition names");
+                continue;
+            }
+            if let Some(params) = def.type_params() {
+                self.not_built(params.syntax(), "type parameters");
+            }
             let Some(name_node) = def.name() else {
                 continue;
             };

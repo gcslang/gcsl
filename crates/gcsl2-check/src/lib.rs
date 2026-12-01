@@ -254,6 +254,16 @@ impl Checker {
         self.diagnostics.push(diagnostic);
     }
 
+    /// Reports `node`, written with `what`, which is not built yet.
+    fn not_built(&mut self, node: &SyntaxNode, what: &str) -> Typed {
+        let span = self.span(node);
+        self.report(Diagnostic::error(
+            format!("{what} are not available yet"),
+            span,
+        ));
+        Typed::ERROR
+    }
+
     /// The source text in `range`.
     fn text(&self, range: gcsl2_diagnostics::TextRange) -> String {
         self.source.text().slice(range).to_string()

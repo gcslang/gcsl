@@ -1,0 +1,64 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"f(type { width: Int })\\ng(type [Int, Int])\\nh(Int | String)\")"
+---
+Root@0..57
+  ExprStmt@0..22
+    CallExpr@0..22
+      NameRef@0..1
+        Ident@0..1 "f"
+      ArgList@1..22
+        LParen@1..2 "("
+        TypeValue@2..21
+          Ident@2..6 "type"
+          Whitespace@6..7 " "
+          ObjectType@7..21
+            LBrace@7..8 "{"
+            Whitespace@8..9 " "
+            ObjectTypeField@9..19
+              Name@9..14
+                Ident@9..14 "width"
+              Colon@14..15 ":"
+              Whitespace@15..16 " "
+              NameRef@16..19
+                Ident@16..19 "Int"
+            Whitespace@19..20 " "
+            RBrace@20..21 "}"
+        RParen@21..22 ")"
+  Whitespace@22..23 "\n"
+  ExprStmt@23..41
+    CallExpr@23..41
+      NameRef@23..24
+        Ident@23..24 "g"
+      ArgList@24..41
+        LParen@24..25 "("
+        TypeValue@25..40
+          Ident@25..29 "type"
+          Whitespace@29..30 " "
+          TupleType@30..40
+            LBracket@30..31 "["
+            TypeList@31..39
+              NameRef@31..34
+                Ident@31..34 "Int"
+              Comma@34..35 ","
+              Whitespace@35..36 " "
+              NameRef@36..39
+                Ident@36..39 "Int"
+            RBracket@39..40 "]"
+        RParen@40..41 ")"
+  Whitespace@41..42 "\n"
+  ExprStmt@42..57
+    CallExpr@42..57
+      NameRef@42..43
+        Ident@42..43 "h"
+      ArgList@43..57
+        LParen@43..44 "("
+        BinaryExpr@44..56
+          NameRef@44..47
+            Ident@44..47 "Int"
+          Whitespace@47..48 " "
+          Pipe@48..49 "|"
+          Whitespace@49..50 " "
+          NameRef@50..56
+            Ident@50..56 "String"
+        RParen@56..57 ")"

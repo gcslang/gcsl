@@ -1,0 +1,36 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"f<Int>(x)\\nList<Int | String>\")"
+---
+Root@0..28
+  ExprStmt@0..9
+    CallExpr@0..9
+      GenericExpr@0..6
+        NameRef@0..1
+          Ident@0..1 "f"
+        Lt@1..2 "<"
+        TypeList@2..5
+          NameRef@2..5
+            Ident@2..5 "Int"
+        Gt@5..6 ">"
+      ArgList@6..9
+        LParen@6..7 "("
+        NameRef@7..8
+          Ident@7..8 "x"
+        RParen@8..9 ")"
+  Whitespace@9..10 "\n"
+  ExprStmt@10..28
+    GenericExpr@10..28
+      NameRef@10..14
+        Ident@10..14 "List"
+      Lt@14..15 "<"
+      TypeList@15..27
+        UnionType@15..27
+          NameRef@15..18
+            Ident@15..18 "Int"
+          Whitespace@18..19 " "
+          Pipe@19..20 "|"
+          Whitespace@20..21 " "
+          NameRef@21..27
+            Ident@21..27 "String"
+      Gt@27..28 ">"

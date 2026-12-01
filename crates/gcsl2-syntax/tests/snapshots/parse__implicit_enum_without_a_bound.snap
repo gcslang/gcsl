@@ -1,0 +1,25 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"type Problem = enum implicit\\nx = 1\")"
+---
+Root@0..34
+  TypeDecl@0..28
+    Ident@0..4 "type"
+    Whitespace@4..5 " "
+    Name@5..12
+      Ident@5..12 "Problem"
+    Whitespace@12..13 " "
+    Eq@13..14 "="
+    Whitespace@14..15 " "
+    Ident@15..19 "enum"
+    Whitespace@19..20 " "
+    Ident@20..28 "implicit"
+  Whitespace@28..29 "\n"
+  Binding@29..34
+    Name@29..30
+      Ident@29..30 "x"
+    Whitespace@30..31 " "
+    Eq@31..32 "="
+    Whitespace@32..33 " "
+    Literal@33..34
+      IntNumber@33..34 "1"

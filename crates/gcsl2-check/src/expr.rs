@@ -66,6 +66,12 @@ impl Checker {
             Expr::Lambda(lambda) => self.lambda(lambda, None),
             Expr::Return(expr) => self.return_expr(expr, control),
             Expr::This(expr) => self.this_expr(self.span(expr.syntax())),
+            Expr::Path(expr) => self.not_built(expr.syntax(), "enum members"),
+            Expr::Generic(expr) => self.not_built(expr.syntax(), "type arguments"),
+            Expr::Construct(expr) => self.not_built(expr.syntax(), "typed values"),
+            Expr::TypeValue(expr) => self.not_built(expr.syntax(), "types as values"),
+            Expr::Typeof(expr) => self.not_built(expr.syntax(), "`typeof` expressions"),
+            Expr::Ascribe(expr) => self.not_built(expr.syntax(), "type ascriptions"),
         }
     }
 
@@ -140,6 +146,12 @@ impl Checker {
     /// object narrowed from `Any`. A field every member of a union of
     /// objects has can be read, and has the union of their types for it.
     fn field(&mut self, field: &FieldExpr) -> Typed {
+        if let Some(computed) = field.computed() {
+            if let Some(object) = field.object() {
+                self.expr(&object);
+            }
+            return self.not_built(computed.syntax(), "computed field names");
+        }
         let (Some(object), Some(name_ref)) = (field.object(), field.field()) else {
             if let Some(object) = field.object() {
                 self.expr(&object);
@@ -464,6 +476,13 @@ impl Checker {
             BinaryOp::And | BinaryOp::Or => return self.logical(op, operands, span),
             BinaryOp::In | BinaryOp::NotIn => return self.contains(op, operands, span),
             BinaryOp::Coalesce => return self.coalesce(operands, span),
+            BinaryOp::Union => {
+                self.report(Diagnostic::error(
+                    "unions of types as values are not available yet",
+                    span,
+                ));
+                return Typed::ERROR;
+            }
         };
         if op == BinaryOp::Add
             && let Some(joined) = self.join_lists(operands, span)

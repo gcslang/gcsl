@@ -1,0 +1,17 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"type Version = distinct String\")"
+---
+Root@0..30
+  TypeDecl@0..30
+    Ident@0..4 "type"
+    Whitespace@4..5 " "
+    Name@5..12
+      Ident@5..12 "Version"
+    Whitespace@12..13 " "
+    Eq@13..14 "="
+    Whitespace@14..15 " "
+    Ident@15..23 "distinct"
+    Whitespace@23..24 " "
+    NameRef@24..30
+      Ident@24..30 "String"
