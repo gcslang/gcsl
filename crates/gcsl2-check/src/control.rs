@@ -263,9 +263,19 @@ impl Checker {
         );
         self.report_implicit_conflicts(&ty, span);
         let arms: Option<Vec<_>> = branches.iter().map(|branch| branch.value.node).collect();
-        let (true, Some(slot), Some(arms)) = (ok, slot, arms) else {
+        let (true, Some(slot), Some(mut arms)) = (ok, slot, arms) else {
             return Typed { node: None, ty };
         };
+        let mut tests = tests;
+        // A `catch` without `else` passes on any error its arms do not
+        // take, as `else => throw err` would. The checker makes them cover
+        // every error it knows the `try` can throw, but a value that needs
+        // itself can fail anywhere.
+        if subject.what == "catch" && !has_else {
+            let error = self.load(slot, span);
+            arms.push(self.add(NodeKind::Throw(error, None), span));
+            tests.push(ArmTest::Any);
+        }
         let scrutinee = self.load(slot, span);
         let node = self.add(
             NodeKind::Match {

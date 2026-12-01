@@ -167,6 +167,7 @@ pub fn check(file: FileId, parse: &Parse, prelude: Option<(FileId, &Parse)>) -> 
         throwing: vec![failure::Errors::none()],
         trying: false,
         last_given: None,
+        def_calls: Vec::new(),
         guard_facts: None,
         callee_binding: None,
         body_kinds: std::collections::HashMap::new(),
@@ -368,6 +369,9 @@ pub(crate) struct Checker {
     /// What the argument last given to a parameter was, as far as what a
     /// call throws is concerned.
     last_given: Option<failure::GivenArg>,
+    /// Which definitions call which, as caller and callee: see
+    /// [`Checker::propagate_throws`].
+    def_calls: Vec<(function::DefId, function::DefId)>,
     /// What the statement just checked tells about types after it, once it
     /// has run: so, if it is a guard.
     guard_facts: Option<Vec<flow::Fact>>,

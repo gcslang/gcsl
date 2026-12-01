@@ -302,3 +302,19 @@ fn a_callable_type_says_what_it_throws() {
         "fn g(n: Int): Int { 10 // n }\nlet f: (Int): Int throws Error::Message = g\nx = f(1)"
     ));
 }
+
+#[test]
+fn definitions_that_call_each_other_throw_what_each_throws() {
+    // `odd` is checked while `even` is, so it sees all that `even` throws
+    // only once `even` is done.
+    let program = "fn even(n: Int): Bool { if n == 0 { throw Error::A{} } else { odd(n - 1) } }\nfn odd(n: Int): Bool { if n == 0 { throw \"x\" } else { even(n - 1) } }\na = try even(3) catch err { Error::Message => false; Error::A => true }\n";
+    assert_eq!(
+        value(&format!(
+            "{program}b = try odd(1) catch err {{ Error::Message => false; Error::A => true }}"
+        )),
+        "{ even = <fn even>; odd = <fn odd>; a = false; b = true }"
+    );
+    insta::assert_snapshot!(failure(&format!(
+        "{program}b = try odd(1) catch err {{ Error::Message => false }}"
+    )));
+}

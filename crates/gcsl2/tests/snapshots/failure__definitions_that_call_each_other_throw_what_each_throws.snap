@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/failure.rs
+expression: "failure(&format!(\"{program}b = try odd(1) catch err {{ Error::Message => false }}\"))"
+---
+error: this `catch` does not handle every error
+  ╭▸ input:4:22
+  │
+4 │ b = try odd(1) catch err { Error::Message => false }
+  │                      ━━━ this can also be `Error::A`
+  │
+  ╰ help: add an arm for what is missing, or an `else` arm, as in `else => throw err`

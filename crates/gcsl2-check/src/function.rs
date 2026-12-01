@@ -172,6 +172,8 @@ pub(crate) struct Callable {
     /// the hidden states of its call-only ones: a call of one throws what
     /// its argument throws.
     pub(crate) params: Vec<(BindingId, usize)>,
+    /// The definition it is, if it is one.
+    pub(crate) def_id: Option<DefId>,
 }
 
 impl Callable {
@@ -188,6 +190,7 @@ impl Callable {
             static_fn: false,
             barrier: true,
             params: Vec::new(),
+            def_id: None,
         }
     }
 }
@@ -330,6 +333,8 @@ impl Checker {
         }
         let count = checkpoint.count;
         self.def_at.retain(|_, id| id.0 < count);
+        self.def_calls
+            .retain(|(caller, callee)| caller.0 < count && callee.0 < count);
     }
 
     /// Declares the definitions among a block's `statements`, so that they
@@ -671,7 +676,80 @@ impl Checker {
         let binding = def.binding;
         self.scopes.bindings[binding.0].declared = ty.clone();
         self.scopes.bindings[binding.0].current.ty = ty;
+        self.propagate_throws();
+        let checked = match &self.defs[id.0].state {
+            DefState::Checked { body, ty } => Ok((*body, ty.clone())),
+            _ => checked,
+        };
         checked.ok()
+    }
+
+    /// Records that the definition being checked, if any, calls `callee`,
+    /// so that what `callee` throws, once it is known, it throws too.
+    pub(crate) fn note_def_call(&mut self, callee: DefId) {
+        let caller = self
+            .callables
+            .iter()
+            .rev()
+            .find_map(|callable| callable.def_id);
+        if let Some(caller) = caller
+            && caller != callee
+            && !self.def_calls.contains(&(caller, callee))
+        {
+            self.def_calls.push((caller, callee));
+        }
+    }
+
+    /// Adds to each definition that calls another what the other throws.
+    /// A definition checked while one it calls was being checked, as in
+    /// mutual recursion, saw only part of what that one throws: this is
+    /// the rest of the fixed point. A definition whose errors are written
+    /// keeps them.
+    fn propagate_throws(&mut self) {
+        loop {
+            let mut changed = false;
+            for (caller, callee) in self.def_calls.clone() {
+                let (
+                    DefState::Checked { ty: callee_ty, .. },
+                    DefState::Checked {
+                        ty: caller_ty,
+                        body,
+                    },
+                ) = (&self.defs[callee.0].state, &self.defs[caller.0].state)
+                else {
+                    continue;
+                };
+                if self.defs[caller.0].syntax.throws().is_some() {
+                    continue;
+                }
+                let (Some(extra), Some(own)) = (&callee_ty.throws, &caller_ty.throws) else {
+                    continue;
+                };
+                if extra.errors.fits(&own.errors) {
+                    continue;
+                }
+                let throws = Arc::new(Throws {
+                    errors: Ty::union([own.errors.clone(), extra.errors.clone()]),
+                    params: own.params.clone(),
+                });
+                let ty = Arc::new(FnTy {
+                    throws: Some(throws),
+                    ..(**caller_ty).clone()
+                });
+                let body = *body;
+                self.defs[caller.0].state = DefState::Checked {
+                    body,
+                    ty: ty.clone(),
+                };
+                let binding = self.defs[caller.0].binding;
+                self.scopes.bindings[binding.0].declared = Ty::Function(ty.clone());
+                self.scopes.bindings[binding.0].current.ty = Ty::Function(ty);
+                changed = true;
+            }
+            if !changed {
+                break;
+            }
+        }
     }
 
     /// Declares `syntax`, a method of `owner`, in the current block: a
@@ -1036,6 +1114,7 @@ impl Checker {
             static_fn: spec.static_fn,
             barrier: false,
             params: Vec::new(),
+            def_id: spec.def,
         });
         let outer_loops =
             std::mem::replace(&mut self.loops, vec![LoopContext::callable(Vec::new())]);
@@ -2056,6 +2135,9 @@ impl Checker {
         span: Span,
     ) -> Typed {
         let callee_binding = self.callee_binding.take();
+        if let Some(def) = callee_binding.and_then(|binding| self.scopes.bindings[binding.0].def) {
+            self.note_def_call(def);
+        }
         let function = match callee.ty.unfold() {
             Ty::Function(function) => function.clone(),
             Ty::Lambda(lambda) => {
