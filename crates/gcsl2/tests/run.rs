@@ -118,6 +118,27 @@ fn arithmetic_on_an_int_or_a_float() {
 }
 
 #[test]
+fn comparing_and_negating_an_int_or_a_float() {
+    // Compared exactly, whichever each is; negated, it stays what it is.
+    values(&[
+        (
+            "let x: Int | Float = 1\n[x < 2, x == 1.0, x > 0.5]",
+            "[true, true, true]",
+        ),
+        (
+            "let x: Int | Float = 2.5\nlet y: Int | Float = 2\n[x > y, y <= x, 0 < y < x]",
+            "[true, true, true]",
+        ),
+        (
+            "let x: Int | Float = 9007199254740993\nx == 9007199254740992.0",
+            "false",
+        ),
+        ("let x: Int | Float = 1\n-x", "-1"),
+        ("let x: Int | Float = 2.5\n-x", "-2.5"),
+    ]);
+}
+
+#[test]
 fn logical_operators() {
     values(&[
         ("true and false", "false"),
@@ -1754,6 +1775,14 @@ fn long_chains_of_operators_do_not_nest() {
     // A hundred thousand terms take no more of the stack.
     let long = vec!["1"; 100_000].join(" + ");
     assert_eq!(value(&long), "100000");
+    // Nor do chains of the operators that group to the right.
+    let power = vec!["1"; 100_000].join(" ** ");
+    assert_eq!(value(&power), "1");
+    let defaults = format!(
+        "let x: Int? = none\n{} ?? 7",
+        vec!["x"; 100_000].join(" ?? ")
+    );
+    assert_eq!(value(&defaults), "7");
 }
 
 #[test]

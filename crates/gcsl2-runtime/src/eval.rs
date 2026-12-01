@@ -2016,8 +2016,12 @@ impl<'p> Machine<'p> {
             }
             NodeKind::Not(_) => Ok(Value::Bool(!boolean(self.pop()))),
             NodeKind::DebugString(_) => Ok(Value::String(self.pop().to_string().into())),
-            NodeKind::Neg(NumKind::Int, _) => Ok(Value::Int(int(self.pop()).neg())),
-            NodeKind::Neg(NumKind::Float, _) => Ok(Value::Float(float(self.pop()).neg())),
+            // An `Int | Float` is negated as whichever it is.
+            NodeKind::Neg(_, _) => Ok(match self.pop().plain() {
+                Value::Int(value) => Value::Int(value.neg()),
+                Value::Float(value) => Value::Float(value.neg()),
+                _ => unreachable!("the checker guarantees a number"),
+            }),
             NodeKind::IntToFloat(_) => {
                 let value = int(self.pop()).to_f64().map_err(|kind| fail(kind, id))?;
                 Ok(Value::Float(
@@ -2623,7 +2627,14 @@ fn compare(op: CmpOp, kind: CmpKind, left: &Value, right: &Value) -> bool {
             a.get().partial_cmp(&b.get()).expect("floats are finite")
         }
         (CmpKind::IntFloat, Value::Int(a), Value::Float(b)) => a.cmp_f64(b.get()),
-        (CmpKind::FloatInt, Value::Float(a), Value::Int(b)) => b.cmp_f64(a.get()).reverse(),
+        (CmpKind::FloatInt | CmpKind::Number, Value::Float(a), Value::Int(b)) => {
+            b.cmp_f64(a.get()).reverse()
+        }
+        (CmpKind::Number, Value::Int(a), Value::Int(b)) => a.cmp(b),
+        (CmpKind::Number, Value::Float(a), Value::Float(b)) => {
+            a.get().partial_cmp(&b.get()).expect("floats are finite")
+        }
+        (CmpKind::Number, Value::Int(a), Value::Float(b)) => a.cmp_f64(b.get()),
         (CmpKind::Bool, Value::Bool(a), Value::Bool(b)) => {
             debug_assert!(
                 matches!(op, CmpOp::Eq | CmpOp::Ne),

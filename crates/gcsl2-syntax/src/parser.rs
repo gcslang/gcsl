@@ -1376,19 +1376,28 @@ impl Parser<'_> {
 
     /// A binary operation whose left operand has been parsed since
     /// `checkpoint` and is `depth` deep, and whose operator, of binding
-    /// `power`, is next. Operators that group to the left and bind equally,
-    /// as in `a + b - c`, make one node, which holds each operand: so a
-    /// chain however long nests one level, and no stage recurses along it.
-    /// Returns the depth of the whole.
+    /// `power`, is next. Operators that bind equally, as in `a + b - c`,
+    /// make one node, which holds each operand: so a chain however long
+    /// nests one level, and no stage recurses along it. That includes the
+    /// operators that group to the right, `**` and `??`. Returns the depth
+    /// of the whole.
     fn binary_chain(&mut self, checkpoint: rowan::Checkpoint, depth: u32, power: (u8, u8)) -> u32 {
         use SyntaxKind as K;
         let (left_power, right_power) = power;
         self.start_at(checkpoint, K::BinaryExpr);
         let mut deepest = depth;
+        // An operator that groups to the right, as `**` and `??` do, takes
+        // as its right operand only what binds more tightly than itself,
+        // so that the rest of the chain is part of this node too, and does
+        // not nest: the checker groups it to the right.
+        let operand_power = if right_power < left_power {
+            left_power + 1
+        } else {
+            right_power
+        };
         loop {
-            deepest = deepest.max(self.operator_and_operand(right_power));
-            // An operator that groups to the right nests instead.
-            if self.too_deep || right_power < left_power {
+            deepest = deepest.max(self.operator_and_operand(operand_power));
+            if self.too_deep {
                 break;
             }
             let kind = self.current();

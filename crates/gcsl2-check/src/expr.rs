@@ -344,6 +344,19 @@ impl Checker {
                     );
                 }
                 diagnostic
+            } else if *member == Ty::Any && self.method_callee == Some(span) {
+                // A method's call: about methods, not fields.
+                Diagnostic::error(
+                    format!(
+                        "a value of type `Any` has no methods to call, such as {}",
+                        quoted(name)
+                    ),
+                    name_span,
+                )
+                .with_label(object.span, "this is `Any`")
+                .with_help(
+                    "a value of type `Any` can only be passed on until `is` tells its type, as in `if x is Int { x.toString() }`",
+                )
             } else {
                 let what = if object.ty.members().len() > 1 {
                     format!("this can be {}", member.with_article())
@@ -469,6 +482,11 @@ impl Checker {
                 };
                 Typed::new(self.add(NodeKind::Neg(kind, operand.node), span), ty)
             }
+            // An `Int | Float` stays one.
+            (PrefixOp::Neg, None) if number_kind(&operand.ty) == Some(None) => Typed::new(
+                self.add(NodeKind::Neg(NumKind::Float, operand.node), span),
+                operand.ty.operational().widen(),
+            ),
             (PrefixOp::Not, _) if operand.ty.is_bool() => {
                 Typed::new(self.add(NodeKind::Not(operand.node), span), Ty::Bool)
             }
@@ -489,6 +507,11 @@ impl Checker {
     /// checking it takes the stack of one operation.
     fn binary(&mut self, binary: &BinaryExpr) -> Typed {
         let (first, steps) = binary.chain();
+        if let Some((op, _, _)) = steps.first()
+            && matches!(op, BinaryOp::Pow | BinaryOp::Coalesce)
+        {
+            return self.right_chain(first, steps);
+        }
         let start = binary.syntax().text_range().start();
         let mut left = match &first {
             Some(first) => self.expr(first),
@@ -548,6 +571,56 @@ impl Checker {
             left_span = span;
         }
         left
+    }
+
+    /// A chain of an operator that groups to the right, `**` or `??`, as in
+    /// `a ** b ** c`, which is `a ** (b ** c)`. Its operands are checked in
+    /// order, then joined from the last, without recursing however long
+    /// the chain is.
+    fn right_chain(
+        &mut self,
+        first: Option<Expr>,
+        steps: Vec<gcsl2_syntax::ast::BinaryStep>,
+    ) -> Typed {
+        let mut operands: Vec<(Option<Operand>, Span)> = Vec::with_capacity(steps.len() + 1);
+        let mut ops = Vec::with_capacity(steps.len());
+        let mut missing = false;
+        for expr in first
+            .into_iter()
+            .chain(steps.iter().filter_map(|(_, _, operand)| operand.clone()))
+        {
+            let span = self.span(expr.syntax());
+            operands.push((self.operand(&expr), span));
+        }
+        for (op, _, operand) in &steps {
+            ops.push(*op);
+            missing |= operand.is_none();
+        }
+        // A missing operand has been reported by the parser.
+        if missing || operands.len() != ops.len() + 1 {
+            return Typed::ERROR;
+        }
+        let (last, end_span) = operands.pop().expect("there are operands");
+        let mut right = last;
+        let end = end_span.range.end();
+        while let (Some((left, left_span)), Some(op)) = (operands.pop(), ops.pop()) {
+            let span = Span::new(
+                self.file,
+                gcsl2_diagnostics::TextRange::new(left_span.range.start(), end),
+            );
+            right = match (left, right) {
+                (Some(left), Some(right)) => {
+                    let typed = self.binary_op(op, &Operands { left, right }, span);
+                    typed.node.map(|node| Operand {
+                        node,
+                        ty: typed.ty,
+                        span,
+                    })
+                }
+                _ => None,
+            };
+        }
+        right.map_or(Typed::ERROR, |operand| Typed::new(operand.node, operand.ty))
     }
 
     /// An operation at `span` on `operands`, of which one has the type
@@ -999,6 +1072,13 @@ fn cmp_kind(op: CmpOp, left: &Ty, right: &Ty) -> Option<CmpKind> {
     };
     if equality && (nominal(left) || nominal(right)) {
         return left.may_equal(right).then_some(CmpKind::Deep);
+    }
+    // A number of either kind is compared exactly with any other number.
+    if number_kind(left).is_some() && number_kind(right).is_some() {
+        let mixed = number_kind(left) == Some(None) || number_kind(right) == Some(None);
+        if mixed {
+            return Some(CmpKind::Number);
+        }
     }
     let (left, right) = (left.operational().widen(), right.operational().widen());
     Some(match (&left, &right) {

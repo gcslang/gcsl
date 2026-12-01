@@ -294,9 +294,13 @@ fn long_operator_chains_are_one_node() {
 }
 
 #[test]
-fn long_right_grouping_chains_are_refused_without_overflowing() {
-    let text = vec!["2"; 100_000].join(" ** ");
-    assert_eq!(nesting_errors(&parse_text(&text)), 1);
+fn long_right_grouping_chains_do_not_nest() {
+    // `**` and `??` group to the right, and a chain of either is one node,
+    // as a chain of `+` is.
+    for op in [" ** ", " ?? "] {
+        let text = vec!["2"; 100_000].join(op);
+        assert!(parse_text(&text).diagnostics().is_empty(), "{op}");
+    }
 }
 
 #[test]

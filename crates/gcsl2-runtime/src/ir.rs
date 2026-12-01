@@ -532,6 +532,9 @@ pub enum CmpKind {
     Float,
     IntFloat,
     FloatInt,
+    /// Numbers of either kind, as for a value of type `Int | Float`, told
+    /// apart while the program runs and compared exactly.
+    Number,
     /// Booleans, for `==` and `!=` only.
     Bool,
     /// Strings, by their code points.
@@ -702,7 +705,8 @@ pub enum ArmTest {
 pub enum NodeKind {
     /// A constant.
     Const(Value),
-    /// The negation of a number.
+    /// The negation of a number: of the kind it names, or, for a value of
+    /// type `Int | Float`, whichever it is.
     Neg(NumKind, NodeId),
     /// An integer converted to the nearest float.
     IntToFloat(NodeId),
