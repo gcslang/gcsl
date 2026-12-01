@@ -40,7 +40,9 @@
 //!
 //! What each directory's unit is, and where each import's path leads, are
 //! questions too: see [`units`](crate::units). Loading follows their
-//! answers, giving each unit and file it reaches the next identifier.
+//! answers, giving each unit and file it reaches the next identifier. It
+//! records the order in which it found the files, which is the order
+//! diagnostics are shown in.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -61,6 +63,9 @@ pub(crate) struct Loaded {
     pub(crate) entry: UnitId,
     pub(crate) file: FileId,
     pub(crate) diagnostics: Vec<Diagnostic>,
+    /// Every file loaded, in the order the loader found them, which is the
+    /// order of the source as a reader of the program meets it.
+    pub(crate) order: Vec<FileId>,
 }
 
 /// What the loader keeps about a unit, to follow its imports.
@@ -89,6 +94,8 @@ struct Loader<'a> {
     info: Vec<UnitInfo>,
     /// The units whose imports are still to be followed.
     pending: Vec<UnitId>,
+    /// Every file loaded, in the order found.
+    order: Vec<FileId>,
 }
 
 /// Loads the program whose file run is at `path`, asking `front` for its
@@ -116,6 +123,7 @@ pub(crate) fn load(front: &Front, jobs: &dyn Jobs, path: &Path) -> std::io::Resu
         preludes: HashMap::new(),
         info: Vec::new(),
         pending: Vec::new(),
+        order: Vec::new(),
     };
     let name = file_name(&path);
     // A file the language has no extension for runs as a `.gcsl` file.
@@ -143,6 +151,7 @@ pub(crate) fn load(front: &Front, jobs: &dyn Jobs, path: &Path) -> std::io::Resu
         entry,
         file,
         diagnostics: loader.diagnostics,
+        order: loader.order,
     })
 }
 
@@ -170,6 +179,7 @@ impl Loader<'_> {
                 continue;
             }
             let file = self.front.env().file(&Source::Path(path.clone()));
+            self.order.push(file);
             let prelude = kind.extension.and_then(|index| self.prelude(index));
             found.push((file, prelude, path.clone()));
         }
@@ -199,6 +209,7 @@ impl Loader<'_> {
         extension.prelude.as_ref()?;
         let name = format!("<prelude of .{}>", extension.name);
         let file = self.front.env().file(&Source::Prelude(index));
+        self.order.push(file);
         let parse = self.front.ask(&Parsed(file));
         let unit = self.modules.add(Unit {
             name,

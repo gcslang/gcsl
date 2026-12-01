@@ -62,7 +62,7 @@ pub fn run(sources: &mut SourceMap, name: &str, text: &str) -> Outcome {
     let checked = gcsl2_check::check(file, &parse, Some((prelude_file, &prelude)));
     let mut diagnostics = parse.diagnostics().to_vec();
     diagnostics.extend(checked.diagnostics);
-    finish(diagnostics, checked.program)
+    finish(diagnostics, &[prelude_file, file], checked.program)
 }
 
 /// Runs the file at `path`, which `host` supplies with the module it is
@@ -120,16 +120,20 @@ pub fn run_file_with(
         Some((prelude_file, &prelude)),
     );
     diagnostics.extend(checked.diagnostics);
-    Ok(finish(diagnostics, checked.program))
+    let mut order = loaded.order;
+    order.push(prelude_file);
+    Ok(finish(diagnostics, &order, checked.program))
 }
 
 /// Runs `program`, unless `diagnostics`, the problems found before it
-/// runs, include an error.
+/// runs, include an error. `order` is the order of the files the program
+/// is in, as the request found them, which diagnostics are shown in.
 fn finish(
     mut diagnostics: Vec<Diagnostic>,
+    order: &[FileId],
     program: Option<gcsl2_runtime::ir::Program>,
 ) -> Outcome {
-    sort_diagnostics(&mut diagnostics);
+    sort_diagnostics(&mut diagnostics, order);
     let program = match program {
         Some(program) if !diagnostics.iter().any(Diagnostic::is_error) => program,
         _ => {
@@ -245,7 +249,8 @@ pub fn parse_module(
         .iter()
         .flat_map(|parse| parse.diagnostics().iter().cloned())
         .collect();
-    sort_diagnostics(&mut diagnostics);
+    let order: Vec<FileId> = found.iter().map(|(_, file)| *file).collect();
+    sort_diagnostics(&mut diagnostics, &order);
     let files = found
         .into_iter()
         .zip(parses)
@@ -263,11 +268,23 @@ pub fn parse_module(
 }
 
 /// Puts `diagnostics` in the order of the source, so that they read from
-/// top to bottom, file by file.
-fn sort_diagnostics(diagnostics: &mut [Diagnostic]) {
+/// top to bottom, file by file: the files in `order`, which the request
+/// that found them gives, each where it is first, and any other after
+/// them. Diagnostics at one place keep the order they were found in.
+///
+/// The order is the request's, not that of the files' identifiers, since
+/// a file's identifier is given by whichever request first finds it.
+fn sort_diagnostics(diagnostics: &mut [Diagnostic], order: &[FileId]) {
+    let mut rank = std::collections::HashMap::new();
+    for file in order {
+        let next = rank.len();
+        rank.entry(*file).or_insert(next);
+    }
     diagnostics.sort_by_key(|diagnostic| {
+        let file = diagnostic.primary.span.file;
         (
-            diagnostic.primary.span.file,
+            rank.get(&file).copied().unwrap_or(usize::MAX),
+            file,
             diagnostic.primary.span.range.start(),
         )
     });
