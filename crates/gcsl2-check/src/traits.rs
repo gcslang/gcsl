@@ -1096,8 +1096,15 @@ impl Checker {
                 );
             Some((Span::new(self.file, TextRange::empty(line_start)), stubs))
         } else {
+            // The space before the `}`, if any, is replaced, so that no line
+            // ends in one.
+            let start = before
+                .filter(|token| token.kind() == gcsl2_syntax::SyntaxKind::Whitespace)
+                .map_or(close.text_range().start(), |token| {
+                    token.text_range().start()
+                });
             Some((
-                Span::new(self.file, TextRange::empty(close.text_range().start())),
+                Span::new(self.file, TextRange::new(start, close.text_range().start())),
                 format!("\n{stubs}"),
             ))
         }
@@ -1277,6 +1284,11 @@ impl Checker {
         {
             return Some(typed);
         }
+        // A value whose type is a trait, or a type parameter or an enum
+        // bounded by one, has the trait's members, whatever its `impl`s.
+        if let Some((trait_def, ty)) = self.trait_member(&object.ty, name) {
+            return self.trait_method_value(object, name, &trait_def, ty, span);
+        }
         match self.find_methods(&object.ty, name, &|_| true) {
             Lookup::None => self.read_field(object, name, name_ref, span),
             Lookup::Found(candidates) => self.method_value(object, name, &candidates, span),
@@ -1297,6 +1309,63 @@ impl Checker {
             Lookup::Ambiguous(member, a, b) => {
                 self.report_ambiguous(&member, name, a, b, span);
                 None
+            }
+        }
+    }
+
+    /// The trait a value of type `ty` has the member `name` of, because
+    /// `ty` is the trait, or a type parameter or an enum bounded by it, and
+    /// that member's type, called on such a value.
+    fn trait_member(&self, ty: &Ty, name: &str) -> Option<(Arc<TypeDef>, Arc<FnTy>)> {
+        let mut bound = ty;
+        let trait_def = loop {
+            match bound {
+                Ty::Var(var) => bound = var.bound(),
+                Ty::Named(named) if named.def.is_trait() => break named.def.clone(),
+                Ty::Named(named) => break self.enum_traits.get(&named.def.id())?.clone(),
+                _ => return None,
+            }
+        };
+        let info = self.traits.get(&trait_def.id())?;
+        let member = info.members.iter().find(|member| &*member.name == name)?;
+        let member_ty = member.ty.clone()?;
+        let mut map = HashMap::new();
+        map.insert(info.this.id(), this_type(ty));
+        match substitute_fn(&member_ty, &map) {
+            Ty::Function(function) => Some((trait_def, function)),
+            _ => None,
+        }
+    }
+
+    /// The method `name` of `object`, whose type gives it the member of
+    /// `trait_def` of that name, whose type is `ty`, read at `span`: the
+    /// method of the `impl` of the trait the object's value takes, found
+    /// while the program runs if there is more than one.
+    fn trait_method_value(
+        &mut self,
+        object: &Operand,
+        name: &str,
+        trait_def: &Arc<TypeDef>,
+        ty: Arc<FnTy>,
+        span: Span,
+    ) -> Option<Typed> {
+        let id = trait_def.id();
+        let lookup = self.find_methods(&object.ty, name, &|info| {
+            info.trait_def.as_ref().is_some_and(|def| def.id() == id)
+        });
+        match lookup {
+            Lookup::Found(candidates) => {
+                self.method_value_typed(object, name, &candidates, Some(ty), span)
+            }
+            Lookup::Ambiguous(member, a, b) => {
+                self.report_ambiguous(&member, name, a, b, span);
+                None
+            }
+            // No value has the type yet: with no `impl` of the trait, no
+            // call of the method is ever made.
+            Lookup::None | Lookup::Partial(_) => {
+                let node = self.add(NodeKind::Unreachable, span);
+                Some(Typed::new(node, Ty::Function(ty)))
             }
         }
     }
@@ -1400,11 +1469,34 @@ impl Checker {
         candidates: &[Candidate],
         span: Span,
     ) -> Option<Typed> {
+        self.method_value_typed(object, name, candidates, None, span)
+    }
+
+    /// The value of method `name` of `object`, as
+    /// [`method_value`](Self::method_value) gives it, but of type `ty`, if
+    /// it is given: the type of the trait's member a value of the object's
+    /// type has.
+    fn method_value_typed(
+        &mut self,
+        object: &Operand,
+        name: &str,
+        candidates: &[Candidate],
+        ty: Option<Arc<FnTy>>,
+        span: Span,
+    ) -> Option<Typed> {
         let receiver = self.slot(object.node);
-        let ty = if let [only] = candidates {
-            self.candidate_type(*only, &object.ty, span)?
-        } else {
-            self.dispatched_type(candidates, &object.ty, name, span)?
+        let ty = match ty {
+            Some(ty) => {
+                // Each method must be checked, for its own errors.
+                for candidate in candidates {
+                    self.candidate_type(*candidate, &object.ty, span)?;
+                }
+                ty
+            }
+            None if candidates.len() == 1 => {
+                self.candidate_type(candidates[0], &object.ty, span)?
+            }
+            None => self.dispatched_type(candidates, &object.ty, name, span)?,
         };
         if let [only] = candidates {
             let node = self.candidate_node(*only, receiver, span)?;
