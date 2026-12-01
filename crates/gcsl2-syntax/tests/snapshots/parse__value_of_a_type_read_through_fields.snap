@@ -1,0 +1,77 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"a = util.Version{ \\\"1\\\" }\\nb = util.Toolchain::C\\nc = obj.field\\nif x.y { 1 }\")"
+---
+Root@0..72
+  Binding@0..23
+    Name@0..1
+      Ident@0..1 "a"
+    Whitespace@1..2 " "
+    Eq@2..3 "="
+    Whitespace@3..4 " "
+    ConstructExpr@4..23
+      Path@4..16
+        NameRef@4..8
+          Ident@4..8 "util"
+        Dot@8..9 "."
+        NameRef@9..16
+          Ident@9..16 "Version"
+      BlockExpr@16..23
+        LBrace@16..17 "{"
+        Whitespace@17..18 " "
+        ExprStmt@18..21
+          StringExpr@18..21
+            StringOpen@18..19 "\""
+            StringContent@19..20 "1"
+            StringClose@20..21 "\""
+        Whitespace@21..22 " "
+        RBrace@22..23 "}"
+  Whitespace@23..24 "\n"
+  Binding@24..45
+    Name@24..25
+      Ident@24..25 "b"
+    Whitespace@25..26 " "
+    Eq@26..27 "="
+    Whitespace@27..28 " "
+    Path@28..45
+      NameRef@28..32
+        Ident@28..32 "util"
+      Dot@32..33 "."
+      NameRef@33..42
+        Ident@33..42 "Toolchain"
+      ColonColon@42..44 "::"
+      NameRef@44..45
+        Ident@44..45 "C"
+  Whitespace@45..46 "\n"
+  Binding@46..59
+    Name@46..47
+      Ident@46..47 "c"
+    Whitespace@47..48 " "
+    Eq@48..49 "="
+    Whitespace@49..50 " "
+    FieldExpr@50..59
+      NameRef@50..53
+        Ident@50..53 "obj"
+      Dot@53..54 "."
+      NameRef@54..59
+        Ident@54..59 "field"
+  Whitespace@59..60 "\n"
+  ExprStmt@60..72
+    IfExpr@60..72
+      IfKw@60..62 "if"
+      Whitespace@62..63 " "
+      FieldExpr@63..66
+        NameRef@63..64
+          Ident@63..64 "x"
+        Dot@64..65 "."
+        NameRef@65..66
+          Ident@65..66 "y"
+      Whitespace@66..67 " "
+      BlockExpr@67..72
+        LBrace@67..68 "{"
+        Whitespace@68..69 " "
+        ExprStmt@69..70
+          Literal@69..70
+            IntNumber@69..70 "1"
+        Whitespace@70..71 " "
+        RBrace@71..72 "}"

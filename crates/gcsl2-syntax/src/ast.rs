@@ -2085,6 +2085,11 @@ impl Path {
 pub struct Import(SyntaxNode);
 
 impl Import {
+    /// `node` as an import, if it is one.
+    pub fn cast(node: SyntaxNode) -> Option<Self> {
+        (node.kind() == SyntaxKind::Import).then_some(Self(node))
+    }
+
     /// The word `import` or `export` that starts it.
     ///
     /// # Panics

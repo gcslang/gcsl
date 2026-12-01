@@ -792,6 +792,52 @@ impl Parser<'_> {
         self.dotted_name_follows(at, &[SyntaxKind::Eq, SyntaxKind::Colon])
     }
 
+    /// Whether the name that is next starts a type read through fields:
+    /// names joined by dots, with nothing between them, then `::`, as in
+    /// `util.Toolchain::C`, or a block on the same line, as in
+    /// `util.Version{ … }`. Without them, `a.b` reads a field.
+    fn qualified_path_follows(&self) -> bool {
+        use SyntaxKind as K;
+        let mut at = 0;
+        while self.nth(at + 1) == K::Dot
+            && self.glued(at + 1)
+            && self.nth(at + 2).is_name()
+            && self.glued(at + 2)
+        {
+            at += 2;
+        }
+        at > 0
+            && match self.nth(at + 1) {
+                K::ColonColon => self.glued(at + 1),
+                K::LBrace => !self.no_block && self.same_line(at + 1),
+                _ => false,
+            }
+    }
+
+    /// Whether significant token `n` after the next one is on the line of
+    /// the one before it.
+    fn same_line(&self, n: usize) -> bool {
+        let (mut index, mut offset) = self.next_significant();
+        let mut left = n;
+        let mut broken = false;
+        while index < self.tokens.len() {
+            let token = self.tokens[index];
+            if token.kind.is_trivia() {
+                let text = &self.text[offset as usize..(offset + token.len) as usize];
+                broken |= token.kind == SyntaxKind::Whitespace && line_breaks(text) > 0;
+            } else {
+                if left == 0 {
+                    return !broken;
+                }
+                left -= 1;
+                broken = false;
+            }
+            offset += token.len;
+            index += 1;
+        }
+        false
+    }
+
     /// Whether significant token `n` after the next one directly follows
     /// the one before it, with nothing between them.
     fn glued(&self, n: usize) -> bool {
@@ -1620,7 +1666,13 @@ impl Parser<'_> {
         // `Version{ "1.3" }`.
         let mut names_type = self.current().is_name() && self.nth(1) != SyntaxKind::FatArrow;
         let mut typed = false;
-        let mut depth = self.primary()?;
+        // A type read through fields, as in `util.Version{ … }` or
+        // `util.Toolchain::C`, is a path.
+        let mut depth = if self.current().is_name() && self.qualified_path_follows() {
+            self.path(true)
+        } else {
+            self.primary()?
+        };
         loop {
             if self.too_deep {
                 break;

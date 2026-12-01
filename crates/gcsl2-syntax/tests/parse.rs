@@ -244,6 +244,7 @@ cases! {
     import_without_from: "import join split",
     dotted_declarations: "dev.peios.installerd = \"hello\"\nlet dev.peios.kernel: String = \"there\"\nfn dev.peios.build() { 1 }\ntype dev.peios.Version = String",
     dotted_type: "x: util.Version = y\nf: (util.Toolchain::C) -> Int = g",
+    value_of_a_type_read_through_fields: "a = util.Version{ \"1\" }\nb = util.Toolchain::C\nc = obj.field\nif x.y { 1 }",
     private_definition: "let fn helper() { 1 }",
     impl_of_a_trait: "impl ToString for Version {\n    fn toString(): String { \"v\" }\n}",
     impl_with_type_parameters_and_a_static_fn: "impl<T> List<T> {\n    static fn empty(): List<T> { [] }\n    fn first(): T { this[0] }\n}",
