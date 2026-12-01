@@ -181,8 +181,8 @@ let ports = { [80] = "http"; [443] = "https"; ["80"] = "text" }
 `80` and `"80"` are different keys, as they are different values. A float
 that is an integer is the same key as that integer, as `1.0 == 1`. Numbers,
 strings, booleans, `none`, and lists and objects of them can be keys.
-Callables and types can't, and a key declared twice in one block is an
-error.
+Ranges, callables, and types can't, and a key declared twice in one block
+is an error.
 
 A string key is a name: `["two words"] = 1` declares the same field as
 `` `two words` = 1 ``, and the object shows it as a name.

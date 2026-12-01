@@ -33,8 +33,8 @@ describe(Toolchain::C{ root = "/usr"; compiler = "cc" })    # "C with cc"
 
 `type Name = enum` declares an enum. A type after `enum` is its bound:
 every member's payload must fit inside it, so code that takes the enum can
-use what the bound allows. Above, every `Toolchain` has a `root`, so
-`toolchain.root` can be read from any of them. An enum without a bound
+use what the bound allows. In `describe`, every `Toolchain` has a `root`,
+so `toolchain.root` can be read from any of them. An enum without a bound
 takes members of any type.
 
 A member is declared as a type whose name is the enum's, then `::`, then

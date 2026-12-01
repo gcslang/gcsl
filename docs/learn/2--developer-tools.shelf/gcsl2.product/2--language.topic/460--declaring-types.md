@@ -136,9 +136,11 @@ still in its payload's type: `Version{ "1.3" } is String` is `true`.
 a distinct value with a plain one is an error, because they are never
 equal.
 
-A value given its payload's type, or a type with fewer fields, becomes a
-plain value of that type. A spread copies the payload's fields, so
-`{ ...window; depth = 1 }` is a plain object.
+A value given its payload's type keeps its type, because nothing about it
+changes: a `Version` held as a `String` is still a `Version`, and still
+shows as one. A value given a type with fewer fields loses its type with
+the fields, and becomes a plain object. A spread copies the payload's
+fields, so `{ ...window; depth = 1 }` is a plain object.
 
 A distinct type's payload can itself be a distinct type, and its values
 then carry both: `Stable{ Version{ "2" } }` is a `Stable` and a `Version`.
