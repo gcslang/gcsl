@@ -9,8 +9,11 @@ So far the language has integers of any size, floats, booleans, strings,
 `none`, lists and ranges; bindings, which can be made changeable and can
 take values apart; blocks, which give objects; `if`, `match`, `for` and
 `while`; functions, lambdas and trailing blocks, including functions in
-objects; and written types with unions, literal types, tuples, object
-types, callable types and narrowing. Values are computed only when
+objects; written types with unions, literal types, tuples, object types,
+types for other fields, callable types and narrowing; type declarations,
+generic functions, distinct types, ascriptions, enums and implicit enums;
+types as values; and objects whose keys can be any value that can be
+compared, and which can be compared. Values are computed only when
 something needs them, including in branches, loops and calls that change
 bindings.
 
