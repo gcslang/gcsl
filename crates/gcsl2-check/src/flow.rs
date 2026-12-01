@@ -350,6 +350,7 @@ impl Checker {
             .filter(|(_, diverges)| !diverges)
             .map(|(ty, _)| ty),
         );
+        self.report_implicit_conflicts(&ty, span);
         let (Some(slot), Some(then), Some(otherwise)) =
             (cond_slot, then.value.node, otherwise.value.node)
         else {
@@ -407,7 +408,9 @@ impl Checker {
         let operand = expr
             .operand()
             .map_or(Typed::ERROR, |operand| self.expr(&operand));
+        let outer = self.implicit_scope.replace(operand.ty.clone());
         let pattern = expr.ty().and_then(|ty| self.type_expr(&ty, true));
+        self.implicit_scope = outer;
         let (Some(node), Some(pattern)) = (operand.node, pattern) else {
             return Typed {
                 node: None,
@@ -474,8 +477,15 @@ impl Checker {
                 let Some((name, path)) = field_path(&operand) else {
                     return Facts::default();
                 };
-                let (Some(read), Some(pattern)) = (self.read_of(&name), self.type_expr(&ty, false))
-                else {
+                let Some(read) = self.read_of(&name) else {
+                    return Facts::default();
+                };
+                let outer = self
+                    .implicit_scope
+                    .replace(narrow_path(&read.ty, &path, &|ty| ty.clone()));
+                let pattern = self.type_expr(&ty, false);
+                self.implicit_scope = outer;
+                let Some(pattern) = pattern else {
                     return Facts::default();
                 };
                 Facts {

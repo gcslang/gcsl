@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"type Problem = enum implicit\\ntype Problem::Declared = { code: Int }\\nProblem::Declared{ code = \\\"x\\\" }\")"
+---
+error: `Problem::Declared{ … }` needs an object, `{ code: Int }`, but this block is an object, `{ code: "x" }`
+  ╭▸ input:3:18
+  │
+3 │ Problem::Declared{ code = "x" }
+  │                  ━━━━━━━━━━━━━━
+  │
+  ╰ note: `Problem::Declared` is a distinct type of `{ code: Int }`

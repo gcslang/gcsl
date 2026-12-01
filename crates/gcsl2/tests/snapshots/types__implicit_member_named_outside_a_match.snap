@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"type Problem = enum implicit\\nlet p: Problem::NoPort = Problem::NoPort{ reason = \\\"x\\\" }\\np\")"
+---
+error: `Problem` has no member `NoPort`
+  ╭▸ input:2:17
+  │
+2 │ let p: Problem::NoPort = Problem::NoPort{ reason = "x" }
+  │                 ━━━━━━
+  │
+  ├ note: a member of an implicit enum that is not declared is created by making one, as in `Problem::NoPort{ … }`
+  ╰ note: it can be named only where a value's type holds it: in an arm of a `match` on the value, or after `is`

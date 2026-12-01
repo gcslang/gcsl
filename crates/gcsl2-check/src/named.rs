@@ -213,7 +213,10 @@ impl Checker {
             let def = Arc::new(TypeDef::new(
                 name.clone(),
                 Vec::new(),
-                DefKind::Member { family },
+                DefKind::Member {
+                    family,
+                    implicit: false,
+                },
             ));
             self.type_defs.push(def.clone());
             self.declare_type_binding(name, span, TypeBinding::Decl(def.clone()));
@@ -600,6 +603,23 @@ impl Checker {
             self.scopes.bindings[id.0].read = true;
             return Some(Ty::Named(Arc::new(NamedTy::new(member, Vec::new()))));
         }
+        // A member of an implicit enum that is not declared is found in the
+        // type of the value a `match` or `is` tests.
+        if matches!(def.kind, DefKind::Enum { implicit: true })
+            && let Some(scope) = &self.implicit_scope
+        {
+            let found: Vec<Ty> = implicit_members(scope)
+                .into_iter()
+                .filter(|named| {
+                    named.def.family().is_some_and(|of| of.id() == def.id())
+                        && named.def.member_name() == member_name
+                })
+                .map(Ty::Named)
+                .collect();
+            if !found.is_empty() {
+                return Some(Ty::union(found));
+            }
+        }
         if report {
             let span = self.span(member.syntax());
             let mut diagnostic = Diagnostic::error(
@@ -626,9 +646,13 @@ impl Checker {
                 );
             }
             if matches!(def.kind, DefKind::Enum { implicit: true }) {
-                diagnostic = diagnostic.with_note(
-                    "a member of an implicit enum is created only by making one, as in `Problem::NoPort{ … }`",
-                );
+                diagnostic = diagnostic
+                    .with_note(
+                        "a member of an implicit enum that is not declared is created by making one, as in `Problem::NoPort{ … }`",
+                    )
+                    .with_note(
+                        "it can be named only where a value's type holds it: in an arm of a `match` on the value, or after `is`",
+                    );
             }
             self.report(diagnostic);
         }
@@ -653,7 +677,16 @@ impl Checker {
                 }
                 None => None,
             },
-            Some(Expr::Path(path)) => self.path_type(&path, true),
+            Some(Expr::Path(path)) => match self.implicit_target(&path) {
+                Some(family) => {
+                    // Creating a member of an implicit enum by making one.
+                    let Some(block) = expr.block() else {
+                        return Typed::ERROR;
+                    };
+                    return self.make_implicit(&path, family, &block, span);
+                }
+                None => self.path_type(&path, true),
+            },
             _ => None,
         };
         let Some(block) = expr.block() else {
@@ -763,6 +796,121 @@ impl Checker {
         }
     }
 
+    /// The implicit enum whose member `path` names, if it names one that is
+    /// not declared, which making one creates.
+    fn implicit_target(&mut self, path: &Path) -> Option<Arc<TypeDef>> {
+        let segments = path.segments();
+        let [family, member] = &segments[..] else {
+            return None;
+        };
+        let (family_name, member_name) = (family.text()?, member.text()?);
+        let (id, _) = self.scopes.lookup(&family_name)?;
+        let def = match &self.scopes.bindings[id.0].ty_binding {
+            Some(TypeBinding::Decl(def))
+                if matches!(def.kind, DefKind::Enum { implicit: true }) =>
+            {
+                def.clone()
+            }
+            _ => return None,
+        };
+        let full = format!("{family_name}::{member_name}");
+        let declared = self.scopes.lookup(&full).is_some_and(|(id, _)| {
+            matches!(&self.scopes.bindings[id.0].ty_binding,
+                Some(TypeBinding::Decl(member)) if member.family().is_some_and(|of| of.id() == def.id()))
+        });
+        if declared {
+            return None;
+        }
+        self.scopes.bindings[id.0].read = true;
+        Some(def)
+    }
+
+    /// `Family::Member{ … }`, at `span`, which creates the member `path`
+    /// names of `family`, an implicit enum: its type is its name and the
+    /// type of the block, whose fields keep their literal types.
+    fn make_implicit(
+        &mut self,
+        path: &Path,
+        family: Arc<TypeDef>,
+        block: &BlockExpr,
+        span: Span,
+    ) -> Typed {
+        let typed = self.expr(&Expr::Block(block.clone()));
+        let member = path
+            .segments()
+            .get(1)
+            .and_then(|member| member.text())
+            .unwrap_or_default();
+        if typed.ty == Ty::Error {
+            return Typed::ERROR;
+        }
+        let bound = family.target();
+        if !typed.ty.fits(&bound) {
+            self.report(
+                Diagnostic::error(
+                    format!(
+                        "a member of `{}` must fit inside `{bound}`, but this is {}",
+                        shown_name(&family.name),
+                        typed.ty.with_article()
+                    ),
+                    self.span(block.syntax()),
+                )
+                .with_note("the type after `enum` is the bound every member must fit"),
+            );
+            return Typed::ERROR;
+        }
+        let def = TypeDef::implicit_member(family, &member, typed.ty.clone(), Some(span));
+        let named = NamedTy::new(def, Vec::new());
+        let mark = named.mark();
+        let node = typed
+            .node
+            .map(|node| self.add(NodeKind::Mark(node, Arc::new(mark)), span));
+        Typed {
+            node,
+            ty: Ty::Named(Arc::new(named)),
+        }
+    }
+
+    /// Reports two members of an implicit enum of one name whose fields
+    /// have different names, which meet in `ty`, the type of the value at
+    /// `span`.
+    pub(crate) fn report_implicit_conflicts(&mut self, ty: &Ty, span: Span) {
+        let members = implicit_members(ty);
+        for (index, first) in members.iter().enumerate() {
+            let clash = members[index + 1..].iter().find(|other| {
+                crate::ty::same_member(&first.def, &other.def)
+                    && !crate::ty::same_fields(first.payload(), other.payload())
+            });
+            let Some(other) = clash else {
+                continue;
+            };
+            // Each clash is reported once, where it first meets.
+            let pair = (first.def.origin, other.def.origin);
+            if self.reported_clashes.contains(&pair) {
+                return;
+            }
+            self.reported_clashes.push(pair);
+            let name = shown_name(&first.def.name);
+            let mut diagnostic = Diagnostic::error(
+                format!("two members `{name}` with different fields meet here"),
+                span,
+            )
+            .with_note(format!(
+                "one is `{}`, the other `{}`",
+                first.payload(),
+                other.payload()
+            ))
+            .with_note(
+                "a member of an implicit enum is its name and its fields, so two of one name must have fields of the same names where they meet",
+            );
+            for origin in [first.def.origin, other.def.origin].into_iter().flatten() {
+                diagnostic = diagnostic.with_label(origin, format!("`{name}` is made here"));
+            }
+            self.report(diagnostic);
+            return;
+        }
+    }
+
     /// Reports a field that `block`, whose value is of type `value`,
     /// declares and `target` lacks, which is most likely a typo: the value
     /// would lose it. `shown` names the type made. Returns whether it did.
@@ -840,6 +988,18 @@ impl Checker {
         }
         self.report(diagnostic);
     }
+}
+
+/// The members of implicit enums that `ty` can be, looking into unions and
+/// aliases.
+fn implicit_members(ty: &Ty) -> Vec<Arc<NamedTy>> {
+    ty.members()
+        .iter()
+        .filter_map(|member| match member {
+            Ty::Named(named) if named.def.is_implicit() => Some(named.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// `name`, a type's name, as it is written: a member's as its enum's name

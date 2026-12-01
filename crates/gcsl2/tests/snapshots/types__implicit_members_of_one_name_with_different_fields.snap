@@ -1,0 +1,15 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"type Problem = enum implicit\\nfn f(c: Bool) { if c { Problem::A{ x = 1 } } else { Problem::A{ y = 2 } } }\\nf(true)\")"
+---
+error: two members `Problem::A` with different fields meet here
+  ╭▸ input:2:17
+  │
+2 │ fn f(c: Bool) { if c { Problem::A{ x = 1 } } else { Problem::A{ y = 2 } } }
+  │                 ━━━━━━━┬──────────────────━━━━━━━━━━┬──────────────────━━
+  │                        │                            │
+  │                        │                            `Problem::A` is made here
+  │                        `Problem::A` is made here
+  │
+  ├ note: one is `{ x: 1 }`, the other `{ y: 2 }`
+  ╰ note: a member of an implicit enum is its name and its fields, so two of one name must have fields of the same names where they meet

@@ -1055,7 +1055,11 @@ impl Checker {
                 }
                 written.clone()
             }
-            None => Ty::union(exits.iter().map(|exit| exit.ty.clone())),
+            None => {
+                let result = Ty::union(exits.iter().map(|exit| exit.ty.clone()));
+                self.report_implicit_conflicts(&result, spec.span);
+                result
+            }
         };
         let ty = Arc::new(FnTy {
             type_params: type_vars,

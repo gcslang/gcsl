@@ -83,8 +83,12 @@ impl Checker {
                 has_else = true;
                 Some(remaining.clone())
             } else {
-                arm.pattern()
-                    .and_then(|pattern| self.type_expr(&pattern, true))
+                let outer = self.implicit_scope.replace(scrutinee.ty.clone());
+                let pattern = arm
+                    .pattern()
+                    .and_then(|pattern| self.type_expr(&pattern, true));
+                self.implicit_scope = outer;
+                pattern
             };
             let pattern = pattern.filter(|pattern| {
                 is_else
@@ -213,6 +217,7 @@ impl Checker {
                 .filter(|branch| !branch.diverges)
                 .map(|branch| branch.value.ty.clone()),
         );
+        self.report_implicit_conflicts(&ty, span);
         let arms: Option<Vec<_>> = branches.iter().map(|branch| branch.value.node).collect();
         let (true, Some(slot), Some(arms)) = (ok, slot, arms) else {
             return Typed { node: None, ty };
@@ -335,6 +340,7 @@ pub(crate) struct Checkpoint {
     warned: Vec<HashSet<Arc<str>>>,
     defs: crate::function::DefsCheckpoint,
     bodies: usize,
+    clashes: usize,
 }
 
 /// What a loop is, beyond its body.
@@ -1032,6 +1038,7 @@ impl Checker {
             warned: self.scopes.warned(),
             defs: self.defs_checkpoint(),
             bodies: self.builder.body_count(),
+            clashes: self.reported_clashes.len(),
         }
     }
 
@@ -1046,6 +1053,7 @@ impl Checker {
         self.scopes.restore_warned(checkpoint.warned);
         self.restore_defs(checkpoint.defs);
         self.restore_generics(checkpoint.bodies);
+        self.reported_clashes.truncate(checkpoint.clashes);
     }
 
     /// The loop node, unless a part of it is wrong.

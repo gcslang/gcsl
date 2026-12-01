@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"type Problem = enum implicit { reason: String }\\nProblem::Bad{ code = 1 }\")"
+---
+error: a member of `Problem` must fit inside `{ reason: String }`, but this is an object, `{ code: 1 }`
+  ╭▸ input:2:13
+  │
+2 │ Problem::Bad{ code = 1 }
+  │             ━━━━━━━━━━━━
+  │
+  ╰ note: the type after `enum` is the bound every member must fit

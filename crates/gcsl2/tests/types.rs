@@ -477,6 +477,75 @@ fn enums_are_open_families_of_distinct_types() {
     )]);
 }
 
+const PROBLEMS: &str = "type Problem = enum implicit { reason: String }
+fn check(port: Int?, name: String) {
+    if port == none { Problem::NoPort{ reason = \"unset\" } }
+    else if name == \"\" { Problem::NoName{ reason = \"empty\" } }
+    else if port == 0 { Problem::NoPort{ reason = \"zero\" } }
+    else { none }
+}
+";
+
+#[test]
+fn implicit_enums_create_members_by_making_them() {
+    let cases: Vec<(&str, &str)> = vec![
+        (
+            "check(none, \"a\")",
+            "Problem::NoPort{ reason = \"unset\" }",
+        ),
+        // A member is named in a `match` on a value whose type holds it,
+        // and its fields keep their literal types, joined where two of one
+        // name meet.
+        (
+            "fn explain(p: Int?, n: String): String {
+    let result = check(p, n)
+    match result {
+        Problem::NoPort => \"no port: {result.reason}\"
+        Problem::NoName => \"no name\"
+        None => \"fine\"
+    }
+}
+[explain(none, \"a\"), explain(0, \"a\"), explain(1, \"\"), explain(1, \"x\")]",
+            "[\"no port: unset\", \"no port: zero\", \"no name\", \"fine\"]",
+        ),
+        // And after `is`.
+        (
+            "let r = check(0, \"a\")\n[r is Problem::NoPort, r is Problem::NoName, r is Problem]",
+            "[true, false, true]",
+        ),
+        (
+            "let r = check(0, \"a\")\nif r is Problem::NoPort { match r.reason { \"unset\" => 1; \"zero\" => 2 } } else { 0 }",
+            "2",
+        ),
+        // Two of one name are equal when their fields are.
+        (
+            "Problem::A{ reason = \"x\" } == Problem::A{ reason = \"x\" }",
+            "true",
+        ),
+        (
+            "let a = Problem::A{ reason = \"x\" }\nlet b = Problem::A{ reason = \"y\" }\na == b",
+            "false",
+        ),
+    ];
+    for (text, expected) in cases {
+        let text = format!("{PROBLEMS}{text}");
+        assert_eq!(value(&text), expected, "`{text}`");
+    }
+    // A declared member takes precedence.
+    values(&[(
+        "type Problem = enum implicit\ntype Problem::Code = { code: Int }\nlet p = Problem::Code{ code = 3 }\nlet c: Problem::Code = p\nc.code",
+        "3",
+    )]);
+}
+
+failures! {
+    implicit_members_of_one_name_with_different_fields: "type Problem = enum implicit\nfn f(c: Bool) { if c { Problem::A{ x = 1 } } else { Problem::A{ y = 2 } } }\nf(true)",
+    implicit_member_named_outside_a_match: "type Problem = enum implicit\nlet p: Problem::NoPort = Problem::NoPort{ reason = \"x\" }\np",
+    declared_member_made_from_the_wrong_fields: "type Problem = enum implicit\ntype Problem::Declared = { code: Int }\nProblem::Declared{ code = \"x\" }",
+    implicit_member_outside_the_bound: "type Problem = enum implicit { reason: String }\nProblem::Bad{ code = 1 }",
+    implicit_member_the_value_cannot_be: "type Problem = enum implicit\nlet p = Problem::A{ x = 1 }\np is Problem::B",
+}
+
 failures! {
     match_over_an_open_enum_without_else: "type Toolchain = enum { root: Int }\ntype Toolchain::C = { root: Int; cc: Bool }\nfn f(t: Toolchain) { match t { Toolchain::C => 1 } }\nf(Toolchain::C{ root = 1; cc = true })",
     member_outside_the_bound: "type Toolchain = enum { root: Int }\ntype Toolchain::C = { cc: Bool }\n1",

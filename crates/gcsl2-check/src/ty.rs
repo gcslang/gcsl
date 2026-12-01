@@ -146,6 +146,10 @@ pub enum DefKind {
     Member {
         /// The enum.
         family: Arc<TypeDef>,
+        /// Whether it was created by making a value of it, rather than
+        /// declared: a member of an implicit enum, which is its name and
+        /// the fields it was made with.
+        implicit: bool,
     },
 }
 
@@ -164,6 +168,8 @@ pub struct TypeDef {
     target: Mutex<Option<Ty>>,
     /// Whether its meaning refers to itself.
     recursive: AtomicBool,
+    /// For a member created by making a value of it, where it was made.
+    pub origin: Option<gcsl2_diagnostics::Span>,
 }
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
@@ -183,7 +189,43 @@ impl TypeDef {
             kind,
             target: Mutex::new(None),
             recursive: AtomicBool::new(false),
+            origin: None,
         }
+    }
+
+    /// The member `name` of the implicit enum `family`, made at `origin`
+    /// with a value of type `payload`: it has no declaration, and is its
+    /// name and its fields.
+    pub(crate) fn implicit_member(
+        family: Arc<TypeDef>,
+        name: &str,
+        payload: Ty,
+        origin: Option<gcsl2_diagnostics::Span>,
+    ) -> Arc<TypeDef> {
+        let full = format!("{}::{name}", family.name);
+        let mut def = TypeDef::new(
+            full.into(),
+            Vec::new(),
+            DefKind::Member {
+                family,
+                implicit: true,
+            },
+        );
+        def.origin = origin;
+        def.set_target(payload);
+        Arc::new(def)
+    }
+
+    /// Whether it is a member created by making a value of it.
+    pub fn is_implicit(&self) -> bool {
+        matches!(self.kind, DefKind::Member { implicit: true, .. })
+    }
+
+    /// The member's own name, after its enum's.
+    pub fn member_name(&self) -> &str {
+        self.name
+            .rsplit_once("::")
+            .map_or(&*self.name, |(_, name)| name)
     }
 
     /// Which declaration it is.
@@ -257,7 +299,7 @@ impl TypeDef {
     /// The enum it is a member of, if it is one.
     pub fn family(&self) -> Option<&Arc<TypeDef>> {
         match &self.kind {
-            DefKind::Member { family } => Some(family),
+            DefKind::Member { family, .. } => Some(family),
             _ => None,
         }
     }
@@ -777,6 +819,7 @@ impl Ty {
                 other => flat.push(other),
             }
         }
+        let flat = join_implicit(flat);
         // Literals once each; other members compared with each other.
         let mut literals: Vec<(usize, Ty)> = Vec::new();
         let mut seen: HashSet<Literal> = HashSet::new();
@@ -1408,6 +1451,16 @@ impl Fitting {
             }
             (Ty::Union(members), _) => members.iter().all(|member| self.fits(member, b)),
             (_, Ty::Union(members)) => members.iter().any(|member| self.fits(a, member)),
+            // Members of an implicit enum are their names and their
+            // fields: one fits another of the same name whose fields its
+            // own fit.
+            (Ty::Named(mine), Ty::Named(theirs))
+                if (mine.def.is_implicit() || theirs.def.is_implicit())
+                    && same_member(&mine.def, &theirs.def) =>
+            {
+                let (mine, theirs) = (mine.payload().clone(), theirs.payload().clone());
+                self.fits(&mine, &theirs)
+            }
             // A named type fits itself, given types that fit, since values
             // never change. A member fits its enum.
             (Ty::Named(mine), Ty::Named(theirs))
@@ -1583,12 +1636,103 @@ fn members_may_equal(a: &Ty, b: &Ty) -> bool {
         }),
         // Every value of a distinct type, an enum or a member is marked, so
         // it shares values only with a type it fits, or that fits it.
+        // Two members of an implicit enum of one name can be equal if their
+        // fields can.
+        (Ty::Named(mine), Ty::Named(theirs))
+            if (mine.def.is_implicit() || theirs.def.is_implicit())
+                && same_member(&mine.def, &theirs.def) =>
+        {
+            mine.payload().may_equal(theirs.payload())
+        }
         _ if nominal(a) || nominal(b) => a.fits(b) || b.fits(a),
         _ => {
             let (a, b) = (a.widen(), b.widen());
             let numeric = |ty: &Ty| ty.num_kind().is_some();
             (numeric(&a) && numeric(&b)) || a.fits(&b) || b.fits(&a) || lists_may_equal(&a, &b)
         }
+    }
+}
+
+/// Whether `a` and `b` declare the same member of the same enum, by its
+/// name.
+pub(crate) fn same_member(a: &TypeDef, b: &TypeDef) -> bool {
+    match (a.family(), b.family()) {
+        (Some(mine), Some(theirs)) => mine.id == theirs.id && a.member_name() == b.member_name(),
+        _ => false,
+    }
+}
+
+/// `members`, a union's members, with the members of implicit enums that
+/// share a name joined into one, whose fields take the union of their
+/// types: where two meet, as the branches of an `if` do, they are one
+/// member. Those whose fields have different names are kept apart, and
+/// reported where they meet.
+fn join_implicit(members: Vec<Ty>) -> Vec<Ty> {
+    if !members
+        .iter()
+        .any(|member| matches!(member, Ty::Named(named) if named.def.is_implicit()))
+    {
+        return members;
+    }
+    let mut joined: Vec<Ty> = Vec::with_capacity(members.len());
+    for member in members {
+        let Ty::Named(named) = &member else {
+            joined.push(member);
+            continue;
+        };
+        if !named.def.is_implicit() {
+            joined.push(member);
+            continue;
+        }
+        let found = joined.iter().position(|other| {
+            matches!(other, Ty::Named(other) if other.def.is_implicit()
+                && same_member(&other.def, &named.def)
+                && same_fields(other.payload(), named.payload()))
+        });
+        let Some(index) = found else {
+            joined.push(member);
+            continue;
+        };
+        let Ty::Named(other) = &joined[index] else {
+            unreachable!("found above");
+        };
+        let payload = join_payloads(other.payload(), named.payload());
+        let family = other.def.family().expect("a member has an enum").clone();
+        let def =
+            TypeDef::implicit_member(family, other.def.member_name(), payload, other.def.origin);
+        joined[index] = Ty::Named(Arc::new(NamedTy::new(def, Vec::new())));
+    }
+    joined
+}
+
+/// Whether two payloads of members of an implicit enum can be joined: two
+/// objects with fields of the same names, or two values that are not
+/// objects.
+pub(crate) fn same_fields(a: &Ty, b: &Ty) -> bool {
+    match (a, b) {
+        (Ty::Object(a), Ty::Object(b)) => {
+            a.fields.len() == b.fields.len()
+                && a.fields.iter().all(|(name, _)| b.field(name).is_some())
+        }
+        (Ty::Object(_), _) | (_, Ty::Object(_)) => false,
+        _ => true,
+    }
+}
+
+/// Two payloads that [`same_fields`] joins: each field with the union of
+/// its types.
+fn join_payloads(a: &Ty, b: &Ty) -> Ty {
+    match (a, b) {
+        (Ty::Object(a), Ty::Object(b)) => Ty::Object(Arc::new(ObjectTy::new(
+            a.fields
+                .iter()
+                .map(|(name, ty)| {
+                    let other = b.field(name).map_or(Ty::Never, |(_, ty)| ty.clone());
+                    (name.clone(), Ty::union([ty.clone(), other]))
+                })
+                .collect(),
+        ))),
+        _ => Ty::union([a.clone(), b.clone()]),
     }
 }
 

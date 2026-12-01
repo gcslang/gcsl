@@ -118,6 +118,8 @@ pub fn check(file: FileId, parse: &Parse) -> Checked {
         recursive_coercions: Vec::new(),
         prechecked: Vec::new(),
         generic_ok: None,
+        implicit_scope: None,
+        reported_clashes: Vec::new(),
     };
     let statements: Vec<_> = root.statements().collect();
     let span = checker.span(root.syntax());
@@ -243,6 +245,13 @@ pub(crate) struct Checker {
     /// Where a generic definition is named where it may be: as what a call
     /// calls, or given its type arguments.
     generic_ok: Option<gcsl2_diagnostics::TextRange>,
+    /// The type of the value a `match` or `is` tests, while its types are
+    /// worked out: where a member of an implicit enum that is not declared
+    /// is found.
+    implicit_scope: Option<Ty>,
+    /// The members of implicit enums whose clashes have been reported, by
+    /// where each was made.
+    reported_clashes: Vec<(Option<Span>, Option<Span>)>,
 }
 
 impl Checker {
