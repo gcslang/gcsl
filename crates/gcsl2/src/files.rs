@@ -5,14 +5,19 @@
 //! its answer, which is then remembered and shared between threads:
 //!
 //! - [`Text`]: a file's text, as the host reads it, or as an extension's
-//!   prelude is given. It is an input, so it can be replaced, as an
-//!   editor's unsaved text is, or read again.
+//!   prelude is given, or the language's prelude. It is an input, so it
+//!   can be replaced, as an editor's unsaved text is, or read again.
 //! - [`Entries`]: what a directory holds, as the host lists it. An input
 //!   too.
 //! - [`Listing`]: a directory's files, by what each is to the language:
 //!   its marker files and its member files.
 //! - [`Parsed`]: a file's syntax tree. Each file parses alone, so files
 //!   can be parsed on several threads at once.
+//!
+//! The language's prelude is a file too, [`Source::Language`], so an
+//! engine parses it once however many requests it serves:
+//! [`language_prelude`]. Declaring it is still each request's: see plan
+//! step 6 in `docs/design/checker-on-the-engine.md`.
 //!
 //! [`module_files`] lists every file of a module, a level of directories
 //! at a time, each level as a set of jobs, for parsing a whole module.
@@ -42,6 +47,9 @@ pub(crate) enum Source {
     Path(PathBuf),
     /// The prelude of the extension at this place in the options.
     Prelude(usize),
+    /// The language's prelude, [`gcsl2_check::PRELUDE`], which every file
+    /// sees: parsed once for each engine, however many requests it serves.
+    Language,
 }
 
 /// What the front end's questions are asked in: the host, the options,
@@ -99,6 +107,7 @@ impl Env {
             Source::Prelude(index) => {
                 format!("<prelude of .{}>", self.options.extensions[*index].name)
             }
+            Source::Language => "<prelude>".to_owned(),
         };
         files.found.push((source.clone(), name));
         files.ids.insert(source.clone(), id);
@@ -138,6 +147,13 @@ pub(crate) fn add_files(front: &Front, sources: &mut SourceMap) {
     }
 }
 
+/// The language's prelude, parsed, and its file: asked for once a request
+/// has found its own files, so that its identifier follows theirs.
+pub(crate) fn language_prelude(front: &Front) -> (FileId, Arc<Parse>) {
+    let file = front.env().file(&Source::Language);
+    (file, front.ask(&Parsed(file)))
+}
+
 /// The text of a file: an input.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct Text(pub(crate) Source);
@@ -161,6 +177,7 @@ impl Question<Env> for Text {
                 .as_deref()
                 .unwrap_or_default()
                 .into()),
+            Source::Language => Ok(gcsl2_check::PRELUDE.into()),
         })
     }
 
@@ -325,4 +342,27 @@ pub(crate) fn module_dirs(front: &Front, jobs: &dyn Jobs, top: &Path) -> Vec<Pat
         level = next;
     }
     dirs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::MemoryHost;
+
+    /// The language's prelude is parsed once for each engine, however
+    /// many requests ask for it.
+    #[test]
+    fn the_prelude_is_parsed_once_for_each_engine() {
+        let sources = SourceMap::new();
+        let front = Front::new(Env::new(
+            Arc::new(MemoryHost::new()),
+            Options::new(),
+            &sources,
+        ));
+        let (first_file, first) = language_prelude(&front);
+        let (second_file, second) = language_prelude(&front);
+        assert_eq!(first_file, second_file);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(first.diagnostics().is_empty());
+    }
 }

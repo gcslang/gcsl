@@ -104,11 +104,15 @@ pub fn run_file_with(
     path: &Path,
 ) -> std::io::Result<Outcome> {
     let front = files::Front::new(files::Env::new(host, options.clone(), sources));
-    let loaded = load::load(&front, jobs, path);
+    let loaded = match load::load(&front, jobs, path) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            files::add_files(&front, sources);
+            return Err(error);
+        }
+    };
+    let (prelude_file, prelude) = files::language_prelude(&front);
     files::add_files(&front, sources);
-    let loaded = loaded?;
-    let prelude_file = sources.add("<prelude>", gcsl2_check::PRELUDE);
-    let prelude = gcsl2_syntax::parse(prelude_file, gcsl2_check::PRELUDE);
     let mut diagnostics = loaded.diagnostics;
     for (_, unit) in loaded.modules.units() {
         for file in &unit.files {
@@ -317,9 +321,8 @@ pub fn check_module(
     let front = files::Front::new(files::Env::new(host, options.clone(), sources));
     let top = module_top(&front, path)?;
     let loaded = load::load_module(&front, jobs, &top);
+    let (prelude_file, prelude) = files::language_prelude(&front);
     files::add_files(&front, sources);
-    let prelude_file = sources.add("<prelude>", gcsl2_check::PRELUDE);
-    let prelude = gcsl2_syntax::parse(prelude_file, gcsl2_check::PRELUDE);
     let mut diagnostics = loaded.diagnostics;
     for (_, unit) in loaded.modules.units() {
         for file in &unit.files {
