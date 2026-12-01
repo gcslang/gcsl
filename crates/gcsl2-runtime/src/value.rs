@@ -6,6 +6,7 @@ use std::sync::Arc;
 use crate::float::Float;
 use crate::int::Int;
 use crate::ir::BodyId;
+use crate::key::Key;
 use crate::lazy::{Lazy, dismantle};
 
 /// A value a program computes.
@@ -221,19 +222,35 @@ impl Function {
     }
 }
 
-/// A field's name.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+/// A field's key, and how it is written.
+#[derive(Clone, Debug)]
 pub struct FieldName {
-    /// The name itself.
-    pub name: Arc<str>,
-    /// The name as it is written in source: in backticks if it must be.
-    /// The runtime knows nothing of syntax, so the checker supplies it.
+    /// The key: a name, or any other value that can be compared.
+    pub key: Key,
+    /// The key as it is written in source: a name, in backticks if it
+    /// must be, or another key in brackets, as in `[80]`.
     pub written: Arc<str>,
 }
 
-/// The names of an object's fields, in order. Objects of one type share
-/// one shape.
-#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
+impl FieldName {
+    /// The field named `name`, written as `written`.
+    pub fn named(name: Arc<str>, written: Arc<str>) -> Self {
+        Self {
+            key: Key::Name(name),
+            written,
+        }
+    }
+
+    /// The field whose key is `key`.
+    pub fn keyed(key: Key) -> Self {
+        let written = key.written();
+        Self { key, written }
+    }
+}
+
+/// The keys of an object's fields, in order. Objects of one type share one
+/// shape.
+#[derive(Clone, Debug, Default)]
 pub struct Shape {
     fields: Box<[FieldName]>,
 }
@@ -246,14 +263,19 @@ impl Shape {
         }
     }
 
-    /// The fields' names, in order.
+    /// The fields' keys, in order.
     pub fn fields(&self) -> &[FieldName] {
         &self.fields
     }
+
+    /// Where the field whose key is `key` is.
+    pub fn position(&self, key: &Key) -> Option<usize> {
+        self.fields.iter().position(|field| field.key.same(key))
+    }
 }
 
-/// An object: named fields, each holding a value that may not be computed
-/// yet.
+/// An object: fields, each with a key, which is a name or any other value
+/// that can be compared, holding a value that may not be computed yet.
 ///
 /// An object never changes once made, and has no identity of its own. Its
 /// fields are computed the first time they are needed, and at most once,
@@ -401,7 +423,7 @@ impl Object {
             .shape()
             .fields()
             .iter()
-            .position(|field| &*field.name == name)?;
+            .position(|field| field.key.is(name))?;
         self.field(index)
     }
 

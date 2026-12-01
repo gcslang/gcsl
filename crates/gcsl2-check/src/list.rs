@@ -176,17 +176,15 @@ impl Checker {
             _ => None,
         };
         let list_element = base.ty.as_list();
-        let (sequence, element) = match (list_element, base.ty.widen()) {
+        let (sequence, element) = match (list_element, base.ty.operational().widen()) {
             (Some(element), _) => (Sequence::List, element),
             (None, Ty::String) => (Sequence::String, Ty::String),
             (None, Ty::Error) => return Typed::ERROR,
-            (None, Ty::Object(_)) => {
-                self.report(
-                    Diagnostic::error("reading a field with `[…]` is not available yet", span)
-                        .with_label(base.span, format!("this is {}", base.ty.with_article()))
-                        .with_help("read a field by its name, with `.`"),
-                );
-                return Typed::ERROR;
+            (None, _) if base.ty.is_object() => {
+                let Some(index_expr) = index_expr else {
+                    return Typed::ERROR;
+                };
+                return self.index_object(&base, &index, &index_expr, span);
             }
             (None, other) => {
                 let diagnostic = Diagnostic::error(
@@ -281,7 +279,10 @@ impl Checker {
         let (needle, haystack) = (&operands.left, &operands.right);
         let symbol = op.symbol();
         let kind = match haystack.ty.as_list().map_or_else(
-            || haystack.ty.widen(),
+            || match haystack.ty.as_object() {
+                Some(object) => Ty::Object(object),
+                None => haystack.ty.operational().widen(),
+            },
             |element| Ty::List(Arc::new(element)),
         ) {
             Ty::List(element) => {
@@ -300,13 +301,6 @@ impl Checker {
                     self.report(self.blame(diagnostic, &[needle.span, haystack.span]));
                     return Typed::ERROR;
                 }
-                if has_object(&needle.ty) && has_object(&element) {
-                    self.report(
-                        Diagnostic::error("objects cannot be compared yet", span)
-                            .with_note("`in` compares the value with each item"),
-                    );
-                    return Typed::ERROR;
-                }
                 ContainsKind::Item
             }
             Ty::String => {
@@ -317,8 +311,16 @@ impl Checker {
                 ContainsKind::Substring
             }
             Ty::Object(_) => {
-                if !needle.ty.is_string() {
-                    self.wrong_needle(symbol, "an object", needle, haystack);
+                if let Some(member) = crate::keys::not_a_key(&needle.ty) {
+                    let diagnostic = Diagnostic::error(
+                        format!(
+                            "`{symbol}` looks for a key in an object, and a key is a value that can be compared, not {}",
+                            member.with_article()
+                        ),
+                        needle.span,
+                    )
+                    .with_primary_label(format!("this is {}", needle.ty.with_article()));
+                    self.report(self.blame(diagnostic, &[needle.span]));
                     return Typed::ERROR;
                 }
                 ContainsKind::Key
@@ -392,17 +394,6 @@ fn present(end: Option<Option<NodeId>>) -> Option<Option<NodeId>> {
         None => Some(None),
         Some(node) => node.map(Some),
     }
-}
-
-/// Whether a value of type `ty` may be, or hold, an object, which cannot be
-/// compared yet.
-pub(crate) fn has_object(ty: &Ty) -> bool {
-    ty.members().iter().any(|member| match member {
-        Ty::Object(_) => true,
-        Ty::List(element) => has_object(element),
-        Ty::Tuple(items) => items.iter().any(has_object),
-        _ => false,
-    })
 }
 
 /// Whether a value of type `ty` may be, or hold, a range, which cannot be

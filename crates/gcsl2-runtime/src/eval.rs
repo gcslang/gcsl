@@ -32,9 +32,11 @@ use crate::error::{ArithError, ErrorKind, EvalError, Sequence};
 use crate::float::Float;
 use crate::int::Int;
 use crate::ir::{
-    ArithOp, ArmTest, BodyId, CmpKind, CmpOp, Coercion, ContainsKind, ExitKind, FieldSource,
-    Iterate, JoinKind, ListSource, NodeId, NodeKind, NumKind, Program, Slot, SlotRef, TypeTest,
+    ArithOp, ArmTest, BodyId, CmpKind, CmpOp, Coercion, ContainsKind, Dynamic, ExitKind,
+    FieldSource, Iterate, JoinKind, ListSource, NodeId, NodeKind, NumKind, Program, Slot, SlotRef,
+    TypeTest,
 };
+use crate::key::{Key, KeyFilter};
 use crate::lazy::{Env, Lazy, State, capture};
 use crate::value::{FieldName, Function, List, Marked, Object, Range, Shape, Value};
 
@@ -118,6 +120,10 @@ enum Task {
     /// Take the object on the top of the value stack and push the value of
     /// the field that node `NodeId`, a `FieldNamed`, reads.
     GetFieldNamed(NodeId),
+    /// Take a key and the object under it off the value stack, and push
+    /// the value of the object's field with that key that node `NodeId`, a
+    /// `Lookup`, finds, or `none`.
+    Lookup(NodeId),
     /// Take the value on the top of the value stack and push it converted,
     /// reporting a failure at the span.
     Convert(Arc<Coercion>, Span),
@@ -172,13 +178,15 @@ enum Items {
     Object {
         object: Object,
         next: usize,
+        /// The keys the loop takes.
+        keys: Option<Arc<KeyFilter>>,
     },
 }
 
 impl Items {
     /// The inputs the next iteration is given for its item, if there is a
     /// next iteration.
-    fn next(&mut self) -> Option<Vec<Lazy>> {
+    fn next(&mut self, program: &Program) -> Option<Vec<Lazy>> {
         match self {
             Items::Nothing => Some(Vec::new()),
             Items::List {
@@ -225,12 +233,14 @@ impl Items {
                 *offset += c.len_utf8();
                 Some(vec![Lazy::done(Value::String(c.to_string().into()))])
             }
-            Items::Object { object, next } => {
+            Items::Object { object, next, keys } => loop {
                 let field = object.fields().get(*next)?.clone();
-                let name = object.shape().fields()[*next].name.clone();
+                let key = &object.shape().fields()[*next].key;
                 *next += 1;
-                Some(vec![Lazy::done(Value::String(name)), field])
-            }
+                if keys.as_ref().is_none_or(|keys| finds(program, keys, key)) {
+                    break Some(vec![Lazy::done(key.to_value()), field]);
+                }
+            },
         }
     }
 }
@@ -315,6 +325,22 @@ impl<'p> Machine<'p> {
                             .push(Task::Bind(Lazy::done(Value::Object(object))));
                     }
                     self.force(&lazy);
+                }
+                Task::Lookup(id) => {
+                    let NodeKind::Lookup { filter, .. } = &self.program.node(id).kind else {
+                        unreachable!("only `Lookup` looks up a key");
+                    };
+                    let key = Key::from_value(self.pop());
+                    let Value::Object(object) = self.pop().plain() else {
+                        unreachable!("the checker guarantees an object");
+                    };
+                    match object.shape().position(&key) {
+                        Some(at) if finds(self.program, filter, &key) => {
+                            let lazy = object.fields()[at].clone();
+                            self.force(&lazy);
+                        }
+                        _ => self.values.push(Value::None),
+                    }
                 }
                 Task::Bind(object) => {
                     let value = self.pop();
@@ -473,6 +499,28 @@ impl<'p> Machine<'p> {
                 }
             }
             (Value::Marked(_), _) | (_, Value::Marked(_)) => false,
+            // Objects are equal when they have the same keys, in any order,
+            // with equal values.
+            (Value::Object(left), Value::Object(right)) => {
+                if left.fields().len() == right.fields().len() {
+                    let mut pairs = Vec::with_capacity(left.fields().len());
+                    let mut same = true;
+                    for (name, value) in left.shape().fields().iter().zip(left.fields()) {
+                        match right.shape().position(&name.key) {
+                            Some(at) => pairs.push((value.clone(), right.fields()[at].clone())),
+                            None => {
+                                same = false;
+                                break;
+                            }
+                        }
+                    }
+                    // The first fields are compared first.
+                    equal.pairs.extend(pairs.into_iter().rev());
+                    same
+                } else {
+                    false
+                }
+            }
             (Value::List(left), Value::List(right)) => {
                 if left.len() == right.len() {
                     // The first items are compared first.
@@ -595,7 +643,11 @@ impl<'p> Machine<'p> {
                     inclusive: range.inclusive,
                 },
                 (Iterate::String, Value::String(text)) => Items::String { text, offset: 0 },
-                (Iterate::Object, Value::Object(object)) => Items::Object { object, next: 0 },
+                (Iterate::Object, Value::Object(object)) => Items::Object {
+                    object,
+                    next: 0,
+                    keys: node.keys.clone(),
+                },
                 _ => unreachable!("the checker guarantees what a loop iterates"),
             },
         };
@@ -628,7 +680,7 @@ impl<'p> Machine<'p> {
         let NodeKind::Loop(node) = &program.node(looping.id).kind else {
             unreachable!("only a loop runs iterations");
         };
-        let Some(mut inputs) = looping.items.next() else {
+        let Some(mut inputs) = looping.items.next(program) else {
             self.loop_finish(*looping);
             return;
         };
@@ -691,10 +743,7 @@ impl<'p> Machine<'p> {
         let names: Vec<FieldName> = (0..fields.len())
             .map(|index| {
                 let name: Arc<str> = index.to_string().into();
-                FieldName {
-                    name: name.clone(),
-                    written: name,
-                }
+                FieldName::named(name.clone(), name)
             })
             .collect();
         let shape = Arc::new(Shape::new(names));
@@ -865,6 +914,34 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::Eval(haystack));
                 self.tasks.push(Task::Eval(needle));
             }
+            // Its keys are computed in full before it is made.
+            NodeKind::Object(object) if !object.keys.is_empty() => {
+                self.tasks.push(Task::Apply(id));
+                for key in object.keys.iter().rev() {
+                    self.tasks.push(Task::Complete);
+                    self.tasks.push(Task::Eval(*key));
+                }
+                self.tasks
+                    .extend(object.spreads.iter().rev().copied().map(Task::Eval));
+            }
+            &NodeKind::Lookup { object, key, .. } => {
+                self.tasks.push(Task::Lookup(id));
+                self.tasks.push(Task::Complete);
+                self.tasks.push(Task::Eval(key));
+                self.tasks.push(Task::Eval(object));
+            }
+            // A key looked for in an object is computed in full.
+            &NodeKind::Contains {
+                kind: ContainsKind::Key,
+                needle,
+                haystack,
+                ..
+            } => {
+                self.tasks.push(Task::Apply(id));
+                self.tasks.push(Task::Eval(haystack));
+                self.tasks.push(Task::Complete);
+                self.tasks.push(Task::Eval(needle));
+            }
             NodeKind::Chain(operands, _) => {
                 self.tasks.push(Task::ChainStep(id, 1));
                 self.tasks.push(Task::Eval(operands[1]));
@@ -983,6 +1060,7 @@ impl<'p> Machine<'p> {
             | NodeKind::CallInPlace { .. }
             | NodeKind::Index(Sequence::List, ..)
             | NodeKind::Compare(_, CmpKind::Deep, ..)
+            | NodeKind::Lookup { .. }
             | NodeKind::Contains {
                 kind: ContainsKind::Item,
                 ..
@@ -1080,12 +1158,7 @@ impl<'p> Machine<'p> {
                         text.contains(&*string(needle))
                     }
                     (ContainsKind::Key, Value::Object(object)) => {
-                        let key = string(needle);
-                        object
-                            .shape()
-                            .fields()
-                            .iter()
-                            .any(|field| field.name == key)
+                        object.shape().position(&Key::from_value(needle)).is_some()
                     }
                     _ => unreachable!("the checker guarantees what `in` looks in"),
                 };
@@ -1126,6 +1199,7 @@ impl<'p> Machine<'p> {
                 ))
             }
             NodeKind::Object(object) => {
+                let keys = self.values.split_off(self.values.len() - object.keys.len());
                 let spread_values = self
                     .values
                     .split_off(self.values.len() - object.spreads.len());
@@ -1143,52 +1217,88 @@ impl<'p> Machine<'p> {
                     .iter()
                     .zip(names)
                     .map(|(source, name)| match *source {
-                        // By name: an object of the spread's type can hold
+                        // By key: an object of the spread's type can hold
                         // its fields in another order.
                         FieldSource::Spread { spread, field } => {
                             let spread = &spreads[spread as usize];
-                            let index = field_index(spread, &name.name, field)
+                            let index = field_index(spread, &name.key, field)
                                 .expect("the checker guarantees the field");
                             spread.fields()[index].clone()
                         }
                         FieldSource::Slot(slot) => env.slot(slot).clone(),
                     })
                     .collect();
-                if object.open.is_empty() {
+                if object.dynamic.is_empty() {
                     return Ok(Value::Object(Object::new(
                         object.shape.clone(),
                         fields.into_boxed_slice(),
                     )));
                 }
-                // Fields the checker does not know, in order: each replaces
-                // one of the same name before it.
-                let mut made: Vec<(FieldName, Lazy)> = Vec::new();
-                let mut put = |name: &FieldName, value: Lazy| match made
-                    .iter_mut()
-                    .find(|(made, _)| made.name == name.name)
-                {
-                    Some(entry) => entry.1 = value,
-                    None => made.push((name.clone(), value)),
-                };
-                let mut open = object.open.iter().peekable();
-                for (position, (name, value)) in names.iter().zip(fields).enumerate() {
-                    while let Some((spread, _)) =
-                        open.next_if(|(_, before)| *before as usize <= position)
+                // The fields in order: each replaces one with the same key
+                // before it, unless both are declared in the block.
+                let mut made: Vec<(FieldName, Lazy, bool)> = Vec::new();
+                let mut put = |name: FieldName, value: Lazy, declared: bool, at: Option<NodeId>| {
+                    match made
+                        .iter_mut()
+                        .find(|(made, _, _)| made.key.same(&name.key))
                     {
-                        let spread = &spreads[*spread as usize];
-                        for (name, value) in spread.shape().fields().iter().zip(spread.fields()) {
-                            put(name, value.clone());
+                        Some(entry) => {
+                            if let (Some(at), true) = (at, entry.2) {
+                                return Err(EvalError {
+                                    kind: ErrorKind::DuplicateKey {
+                                        key: name.written.clone(),
+                                    },
+                                    span: program.node(at).span,
+                                });
+                            }
+                            *entry = (name, value, declared || entry.2);
+                        }
+                        None => made.push((name, value, declared)),
+                    }
+                    Ok(())
+                };
+                let mut dynamic = object.dynamic.iter().peekable();
+                let declared_fields = object
+                    .fields
+                    .iter()
+                    .map(|source| matches!(source, FieldSource::Slot(_)));
+                let mut statics = names.iter().zip(fields).zip(declared_fields).enumerate();
+                loop {
+                    let next = statics.next();
+                    let position = next.as_ref().map_or(usize::MAX, |(position, _)| *position);
+                    while let Some(item) = dynamic.next_if(|item| {
+                        let (Dynamic::Spread { before, .. } | Dynamic::Entry { before, .. }) = item;
+                        *before as usize <= position
+                    }) {
+                        match *item {
+                            Dynamic::Spread { spread, .. } => {
+                                let spread = &spreads[spread as usize];
+                                let fields = spread.shape().fields().iter().zip(spread.fields());
+                                for (name, value) in fields {
+                                    put(name.clone(), value.clone(), false, None)?;
+                                }
+                            }
+                            Dynamic::Entry { key, value, .. } => {
+                                let name =
+                                    FieldName::keyed(Key::from_value(keys[key as usize].clone()));
+                                put(
+                                    name,
+                                    env.slot(value).clone(),
+                                    true,
+                                    Some(object.keys[key as usize]),
+                                )?;
+                            }
                         }
                     }
-                    put(name, value);
+                    let Some((_, ((name, value), declared))) = next else {
+                        break;
+                    };
+                    put(name.clone(), value, declared, None)?;
                 }
-                for (spread, _) in open {
-                    let spread = &spreads[*spread as usize];
-                    for (name, value) in spread.shape().fields().iter().zip(spread.fields()) {
-                        put(name, value.clone());
-                    }
-                }
-                let (names, fields): (Vec<FieldName>, Vec<Lazy>) = made.into_iter().unzip();
+                let (names, fields): (Vec<FieldName>, Vec<Lazy>) = made
+                    .into_iter()
+                    .map(|(name, value, _)| (name, value))
+                    .unzip();
                 Ok(Value::Object(Object::new(
                     Arc::new(Shape::new(names)),
                     fields.into_boxed_slice(),
@@ -1351,10 +1461,7 @@ fn pair(result: Lazy, state: Lazy) -> Value {
         .into_iter()
         .map(|name| {
             let name: Arc<str> = name.into();
-            FieldName {
-                name: name.clone(),
-                written: name,
-            }
+            FieldName::named(name.clone(), name)
         })
         .collect();
     Value::Object(Object::new(
@@ -1390,15 +1497,22 @@ fn convert(
             })?;
             Value::Float(Float::new(value).expect("conversion gives a finite float"))
         }
-        (Coercion::Object { shape, fields }, Value::Object(object)) => {
-            let lazies: Vec<Lazy> = shape
+        (
+            Coercion::Object {
+                shape,
+                fields,
+                rests,
+            },
+            Value::Object(object),
+        ) => {
+            let mut lazies: Vec<Lazy> = shape
                 .fields()
                 .iter()
                 .zip(fields)
                 .enumerate()
                 .map(|(hint, (name, field))| {
                     let hint = u32::try_from(hint).expect("fewer than 2 ** 32 fields");
-                    let index = field_index(&object, &name.name, hint)
+                    let index = field_index(&object, &name.key, hint)
                         .expect("the checker guarantees the field");
                     let lazy = object.fields()[index].clone();
                     match field {
@@ -1412,7 +1526,40 @@ fn convert(
                     }
                 })
                 .collect();
-            Value::Object(Object::new(shape.clone(), lazies.into_boxed_slice()))
+            if rests.is_empty() {
+                return Ok(Value::Object(Object::new(
+                    shape.clone(),
+                    lazies.into_boxed_slice(),
+                )));
+            }
+            // The other fields its type for them takes.
+            let mut names = shape.fields().to_vec();
+            for (name, lazy) in object.shape().fields().iter().zip(object.fields()) {
+                if shape.position(&name.key).is_some() {
+                    continue;
+                }
+                let value = name.key.to_value();
+                let takes = |tests: &Option<Vec<TypeTest>>| {
+                    tests
+                        .as_ref()
+                        .is_none_or(|tests| tests.iter().any(|test| passes(program, test, &value)))
+                };
+                let Some(rest) = rests
+                    .iter()
+                    .find(|rest| takes(&rest.keys) && takes(&rest.within))
+                else {
+                    continue;
+                };
+                names.push(name.clone());
+                lazies.push(match &rest.coercion {
+                    Some(coercion) => Lazy::coerce(lazy.clone(), coercion.clone(), span),
+                    None => lazy.clone(),
+                });
+            }
+            Value::Object(Object::new(
+                Arc::new(Shape::new(names)),
+                lazies.into_boxed_slice(),
+            ))
         }
         (Coercion::Keep(converted), Value::Object(object)) => {
             let fields: Vec<Lazy> = object
@@ -1423,7 +1570,7 @@ fn convert(
                 .map(|(name, lazy)| {
                     match converted
                         .iter()
-                        .find(|(converted, _)| *converted == name.name)
+                        .find(|(converted, _)| name.key.is(converted))
                     {
                         Some((_, coercion)) => Lazy::coerce(lazy.clone(), coercion.clone(), span),
                         None => lazy.clone(),
@@ -1495,7 +1642,7 @@ fn choose_coercion<'c>(members: &[&'c Coercion], value: &Value) -> Option<&'c Co
                 Coercion::Object { shape, .. } => shape
                     .fields()
                     .iter()
-                    .all(|name| field_index(object, &name.name, 0).is_some()),
+                    .all(|name| field_index(object, &name.key, 0).is_some()),
                 _ => false,
             })
             .max_by_key(|member| match member {
@@ -1507,13 +1654,26 @@ fn choose_coercion<'c>(members: &[&'c Coercion], value: &Value) -> Option<&'c Co
 }
 
 /// Where the field `name` is in `object`, looking first at `hint`.
-fn field_index(object: &Object, name: &str, hint: u32) -> Option<usize> {
+fn field_index(object: &Object, key: &Key, hint: u32) -> Option<usize> {
     let fields = object.shape().fields();
     let hint = hint as usize;
-    if fields.get(hint).is_some_and(|field| &*field.name == name) {
+    if fields.get(hint).is_some_and(|field| field.key.same(key)) {
         return Some(hint);
     }
-    fields.iter().position(|field| &*field.name == name)
+    fields.iter().position(|field| field.key.same(key))
+}
+
+/// Whether a read through a computed key, or a loop, finds `key`: whether
+/// `filter` lets it through.
+fn finds(program: &Program, filter: &KeyFilter, key: &Key) -> bool {
+    filter.keys.iter().any(|listed| listed.same(key))
+        || filter.tests.iter().any(|tests| match tests {
+            None => true,
+            Some(tests) => {
+                let value = key.to_value();
+                tests.iter().any(|test| passes(program, test, &value))
+            }
+        })
 }
 
 fn int(value: Value) -> Int {

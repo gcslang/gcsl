@@ -12,6 +12,7 @@ mod eval;
 mod float;
 mod int;
 pub mod ir;
+mod key;
 mod lazy;
 mod value;
 
@@ -19,6 +20,7 @@ pub use error::{ArithError, ErrorKind, EvalError, Sequence};
 pub use eval::{MAX_CALL_DEPTH, evaluate};
 pub use float::Float;
 pub use int::{Int, MAX_INT_BITS};
+pub use key::{Key, KeyFilter, written_name};
 #[cfg(feature = "count-cells")]
 pub use lazy::count;
 pub use value::{FieldName, Function, List, Mark, MarkId, Marked, Object, Range, Shape, Value};
@@ -161,10 +163,7 @@ mod tests {
         std::sync::Arc::new(Shape::new(
             names
                 .iter()
-                .map(|name| FieldName {
-                    name: (*name).into(),
-                    written: (*name).into(),
-                })
+                .map(|name| FieldName::named((*name).into(), (*name).into()))
                 .collect::<Vec<_>>(),
         ))
     }
@@ -179,7 +178,8 @@ mod tests {
             let slot = builder.slot(inner);
             inner = builder.add(
                 NodeKind::Object(ObjectNode {
-                    open: Vec::new(),
+                    keys: Vec::new(),
+                    dynamic: Vec::new(),
                     shape: shape.clone(),
                     spreads: Vec::new(),
                     fields: vec![FieldSource::Slot(SlotRef::local(slot))],
@@ -210,7 +210,8 @@ mod tests {
         let b = builder.slot(two);
         let base = builder.add(
             NodeKind::Object(ObjectNode {
-                open: Vec::new(),
+                keys: Vec::new(),
+                dynamic: Vec::new(),
                 shape: shape(&["a", "b"]),
                 spreads: Vec::new(),
                 fields: vec![
@@ -224,7 +225,8 @@ mod tests {
         let new_b = builder.slot(three);
         let copy = builder.add(
             NodeKind::Object(ObjectNode {
-                open: Vec::new(),
+                keys: Vec::new(),
+                dynamic: Vec::new(),
                 shape: shape(&["a", "b"]),
                 spreads: vec![base],
                 fields: vec![
@@ -312,7 +314,8 @@ mod tests {
             let slot = builder.slot(inner);
             let object = builder.add(
                 NodeKind::Object(ObjectNode {
-                    open: Vec::new(),
+                    keys: Vec::new(),
+                    dynamic: Vec::new(),
                     shape: shape.clone(),
                     spreads: Vec::new(),
                     fields: vec![FieldSource::Slot(SlotRef::local(slot))],

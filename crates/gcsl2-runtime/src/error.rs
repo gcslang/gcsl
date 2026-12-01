@@ -1,5 +1,7 @@
 //! Errors raised while evaluating.
 
+use std::sync::Arc;
+
 use gcsl2_diagnostics::{Diagnostic, Span};
 
 use crate::int::{Int, MAX_INT_BITS};
@@ -73,6 +75,12 @@ pub enum ErrorKind {
         /// How many the list has.
         len: usize,
     },
+    /// An object was given two fields with one key, which the checker
+    /// could not see because a key was computed.
+    DuplicateKey {
+        /// The key, as it is written.
+        key: Arc<str>,
+    },
     /// A slice's range reached past either end of a list or string, or
     /// ended before it started.
     SliceOutOfRange {
@@ -118,6 +126,13 @@ impl EvalError {
                 .with_note(
                     "a function that reads a binding can be called while that binding is computed",
                 );
+            }
+            ErrorKind::DuplicateKey { key } => {
+                return error(
+                    &format!("this object would have the key `{key}` twice"),
+                    "this key is computed here",
+                )
+                .with_note("an object can have one field with each key");
             }
             ErrorKind::CallTooDeep => {
                 return error(

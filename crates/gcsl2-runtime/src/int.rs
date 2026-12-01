@@ -49,6 +49,20 @@ impl From<i64> for Int {
     reason = "the operations can fail, so they cannot be the operator traits"
 )]
 impl Int {
+    /// The integer a finite float with no fractional part is.
+    pub fn from_integral_f64(value: f64) -> Int {
+        debug_assert!(
+            value.is_finite() && value.fract() == 0.0,
+            "an integral float"
+        );
+        #[allow(clippy::cast_possible_truncation, reason = "the range is checked")]
+        if value.abs() < 9.0e18 {
+            return Int(Repr::Small(value as i64));
+        }
+        let big = BigInt::from_f64(value).expect("a finite float is an integer");
+        Int(Repr::Big(Arc::new(big)))
+    }
+
     /// The integer, if it fits in an `i64`.
     pub fn to_i64(&self) -> Option<i64> {
         match &self.0 {

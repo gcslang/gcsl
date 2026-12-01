@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"let k = [1, 2]\\n{ [k] = \\\"pair\\\"; [[1, 2.0]] = \\\"same\\\" }\")"
+---
+error: this object would have the key `[[1, 2.0]]` twice
+  ╭▸ input:2:18
+  │
+2 │ { [k] = "pair"; [[1, 2.0]] = "same" }
+  │                  ━━━━━━━━ this key is computed here
+  │
+  ╰ note: an object can have one field with each key

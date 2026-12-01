@@ -1743,7 +1743,6 @@ failures! {
     use_after_an_assignment_that_kept_the_type: "let mut n = 0\nn += 1\n\"a\" + n",
     spread_changing_a_literal_type: "{ mode = \"debug\"; ...{ mode = 3 } }",
     spread_adds_no_names: "{ ...{ a = 1 }; b = a }",
-    comparing_objects: "{} == {}",
 
     // Strings.
     adding_a_number_to_a_string: r#""total: " + 1"#,
@@ -1774,17 +1773,14 @@ failures! {
     slice_ending_before_it_starts: "[1, 2, 3][2..1]",
     index_that_is_a_float: "[1, 2][0.5]",
     index_of_a_number: "let n = 1\nn[0]",
-    index_of_an_object: "let o = { a = 1 }\no[\"a\"]",
     spreading_a_number_into_a_list: "[...1]",
     adding_a_number_to_a_list: "[1] + 1",
     joining_a_list_and_a_string: r#"[1] + "a""#,
     looking_for_a_string_in_a_list_of_numbers: r#""a" in [1, 2]"#,
     looking_in_a_number: "1 in 2",
     looking_for_a_number_in_a_string: r#"1 in "1""#,
-    looking_for_a_number_in_an_object: "let o = { a = 1 }\n1 in o",
     comparing_ranges: "0..2 == 0..2",
     range_of_floats: "0.5..2",
-    comparing_lists_of_objects: "[{ a = 1 }] == [{ a = 1 }]",
     range_of_a_range: "1..2..3",
 
     // `match`.

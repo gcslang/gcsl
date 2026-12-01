@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"let f = (x: Int) => x\\n{ [f] = 1 }\")"
+---
+error: a key is a value that can be compared, not a function, `(x: Int): Int`
+  ╭▸ input:2:4
+  │
+2 │ { [f] = 1 }
+  ╰╴   ━ this is a function, `(x: Int): Int`

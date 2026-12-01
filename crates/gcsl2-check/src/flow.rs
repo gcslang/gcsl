@@ -370,7 +370,8 @@ impl Checker {
     pub(crate) fn empty_object(&mut self, span: Span) -> Typed {
         let node = self.add(
             NodeKind::Object(ObjectNode {
-                open: Vec::new(),
+                keys: Vec::new(),
+                dynamic: Vec::new(),
                 shape: Arc::default(),
                 spreads: Vec::new(),
                 fields: Vec::new(),
@@ -677,6 +678,8 @@ impl Checker {
             }
             TypeExpr::Object(object) => {
                 let mut fields: Vec<(Arc<str>, Ty)> = Vec::new();
+                let mut keyed: Vec<(Ty, Ty)> = Vec::new();
+                let mut rests: Vec<(Ty, Ty)> = Vec::new();
                 let mut ok = true;
                 // What spreads give, which the fields listed after replace.
                 let mut spread = Ty::empty_object();
@@ -684,10 +687,78 @@ impl Checker {
                     let field = match item {
                         gcsl2_syntax::ast::ObjectTypeItem::Field(field) => field,
                         gcsl2_syntax::ast::ObjectTypeItem::Rest(rest) => {
-                            if report {
-                                self.not_built(rest.syntax(), "types for other fields");
+                            let (Some(key_expr), Some(value_expr)) = (rest.key(), rest.ty()) else {
+                                ok = false;
+                                continue;
+                            };
+                            let key = self.type_expr(&key_expr, report);
+                            let value = self.type_expr(&value_expr, report);
+                            let (Some(key), Some(value)) = (key, value) else {
+                                ok = false;
+                                continue;
+                            };
+                            // A key is a value that can be compared; `Any`
+                            // takes every key.
+                            if key != Ty::Any
+                                && let Some(member) = crate::keys::not_a_key(&key)
+                            {
+                                if report {
+                                    self.report(Diagnostic::error(
+                                        format!(
+                                            "a key is a value that can be compared, not {}",
+                                            member.with_article()
+                                        ),
+                                        self.span(key_expr.syntax()),
+                                    ));
+                                }
+                                ok = false;
+                                continue;
                             }
-                            ok = false;
+                            // Keys that are all literals are exactly those
+                            // keys: `{ ["debug" | "release"]: Flags }` has
+                            // both fields.
+                            let members = key.members();
+                            let literals = !members.is_empty()
+                                && members
+                                    .iter()
+                                    .all(|member| matches!(member, Ty::Literal(_) | Ty::None));
+                            if !literals {
+                                rests.push((key, value));
+                                continue;
+                            }
+                            for member in members.iter() {
+                                match member {
+                                    Ty::Literal(Literal::String(name)) => {
+                                        if fields.iter().any(|(field, _)| field == name) {
+                                            if report {
+                                                self.report(Diagnostic::error(
+                                                    format!(
+                                                        "this type lists the field {} twice",
+                                                        quoted(name)
+                                                    ),
+                                                    self.span(key_expr.syntax()),
+                                                ));
+                                            }
+                                            ok = false;
+                                            continue;
+                                        }
+                                        fields.push((name.clone(), value.clone()));
+                                    }
+                                    other => {
+                                        if keyed.iter().any(|(listed, _)| listed == other) {
+                                            if report {
+                                                self.report(Diagnostic::error(
+                                                    format!("this type lists the field `[{other}]` twice"),
+                                                    self.span(key_expr.syntax()),
+                                                ));
+                                            }
+                                            ok = false;
+                                            continue;
+                                        }
+                                        keyed.push((other.clone(), value.clone()));
+                                    }
+                                }
+                            }
                             continue;
                         }
                         gcsl2_syntax::ast::ObjectTypeItem::Spread(item) => {
@@ -711,7 +782,12 @@ impl Checker {
                             };
                             let base = crate::ty::spread_into(
                                 &spread,
-                                &Ty::Object(Arc::new(ObjectTy::new(std::mem::take(&mut fields)))),
+                                &Ty::Object(Arc::new(ObjectTy::keyed(
+                                    Vec::new(),
+                                    std::mem::take(&mut fields),
+                                    std::mem::take(&mut keyed),
+                                    std::mem::take(&mut rests),
+                                ))),
                             );
                             spread = crate::ty::spread_into(&base, &given);
                             if spread == Ty::Error || !spread.is_object() {
@@ -755,7 +831,8 @@ impl Checker {
                     }
                     fields.push((text.into(), ty));
                 }
-                let listed = Ty::Object(Arc::new(ObjectTy::new(fields)));
+                let listed =
+                    Ty::Object(Arc::new(ObjectTy::keyed(Vec::new(), fields, keyed, rests)));
                 ok.then(|| crate::ty::spread_into(&spread, &listed))
             }
             TypeExpr::Callable(callable) => {

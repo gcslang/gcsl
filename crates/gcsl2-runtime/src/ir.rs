@@ -44,6 +44,7 @@ use std::sync::Arc;
 use gcsl2_diagnostics::Span;
 
 use crate::error::Sequence;
+use crate::key::{Key, KeyFilter};
 use crate::value::{Mark, MarkId, Shape, Value};
 
 /// Identifies a node in a [`Program`].
@@ -236,12 +237,38 @@ pub struct ObjectNode {
     pub spreads: Vec<NodeId>,
     /// Where each field comes from, in the shape's order.
     pub fields: Vec<FieldSource>,
-    /// The spreads whose every field the object holds, though the checker
-    /// does not know which they are, as for a value of a type parameter:
-    /// each spread, by its number, and how many of the object's own fields
-    /// come before it. Its fields replace any of the same name before it,
-    /// and the fields after it replace its own.
-    pub open: Vec<(u32, u32)>,
+    /// The keys computed while the program runs, which are computed in
+    /// full when the object is made.
+    pub keys: Vec<NodeId>,
+    /// The fields the checker cannot list, in order: see [`Dynamic`].
+    pub dynamic: Vec<Dynamic>,
+}
+
+/// Fields of a new object that the checker cannot list. Each comes after
+/// the first `before` fields of the object's shape, and those after it
+/// come after it. A spread's fields replace any before them with the same
+/// key; a field whose key is computed must not have a key another field
+/// declared in the block has.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Dynamic {
+    /// Every field of one of the object's spreads, as for a value of a
+    /// type parameter.
+    Spread {
+        /// Which of the object's spreads.
+        spread: u32,
+        /// How many of the shape's fields come before.
+        before: u32,
+    },
+    /// A field whose key is computed.
+    Entry {
+        /// Which of the object's keys.
+        key: u32,
+        /// Its value: a slot of the run the object is made in, or one
+        /// around it.
+        value: SlotRef,
+        /// How many of the shape's fields come before.
+        before: u32,
+    },
 }
 
 /// Where an item of a new list comes from.
@@ -379,6 +406,9 @@ pub struct LoopNode {
     pub collect: bool,
     /// Whether an exit can return from the callable around it.
     pub returns: bool,
+    /// For a loop over an object, the keys it takes: an object can have
+    /// fields its type does not list, whose values could be of any type.
+    pub keys: Option<Arc<KeyFilter>>,
 }
 
 /// A node: what it computes and where it came from.
@@ -534,13 +564,17 @@ impl CallShape {
 pub enum Coercion {
     /// An integer to the nearest float.
     Float,
-    /// An object to one with exactly these fields, found by name, each
-    /// converted if it says.
+    /// An object to one with exactly these fields, found by key, each
+    /// converted if it says, and those of its other fields that `rests`
+    /// keeps.
     Object {
         /// The new object's shape.
         shape: Arc<Shape>,
         /// How each field is converted, in the shape's order.
         fields: Vec<Option<Arc<Coercion>>>,
+        /// The other fields kept, for a type that gives other fields a
+        /// type: a field is kept by the first that takes its key.
+        rests: Vec<KeptRest>,
     },
     /// Each item of a list.
     List(Arc<Coercion>),
@@ -562,6 +596,20 @@ pub enum Coercion {
     /// converted: for a type that holds every field of a type parameter's
     /// value, which the checker cannot list.
     Keep(Vec<(Arc<str>, Arc<Coercion>)>),
+}
+
+/// Which of an object's other fields a conversion keeps, and how: those
+/// whose keys pass `keys`, and `within` too, if it is given.
+#[derive(Clone, Debug)]
+pub struct KeptRest {
+    /// The keys it takes: those that pass any of these tests, or every key
+    /// if there are none.
+    pub keys: Option<Vec<TypeTest>>,
+    /// Tests a key must also pass, if any: those of the type the value had,
+    /// which says which of its fields are known.
+    pub within: Option<Vec<TypeTest>>,
+    /// How the fields' values are converted.
+    pub coercion: Option<Arc<Coercion>>,
 }
 
 /// How an arm of a `match` decides whether it takes a value.
@@ -697,12 +745,25 @@ pub enum NodeKind {
     FieldNamed {
         /// The object.
         object: NodeId,
-        /// The field's name.
-        name: Arc<str>,
+        /// The field's key: its name, or another key the checker knows.
+        name: Key,
         /// Where the field usually is.
         hint: u32,
         /// Whether a function in an object read is bound to it.
         bind: bool,
+    },
+    /// The value of the field of an object whose key is computed while the
+    /// program runs, or `none` if it has none. The key is computed in
+    /// full. Only the keys the filter lets through are found: an object
+    /// can have fields its type does not list, whose values could be of
+    /// any type.
+    Lookup {
+        /// The object.
+        object: NodeId,
+        /// The key.
+        key: NodeId,
+        /// The keys that can be found.
+        filter: Arc<KeyFilter>,
     },
     /// A value converted to the type it is given; see [`Coercion`].
     Coerce(NodeId, Arc<Coercion>),
@@ -786,6 +847,7 @@ impl NodeKind {
     pub fn operands(&self) -> impl DoubleEndedIterator<Item = NodeId> + '_ {
         let extra: &[NodeId] = match self {
             NodeKind::Match { guards, .. } => guards,
+            NodeKind::Object(object) => &object.keys,
             _ => &[],
         };
         let (first, second, rest): (_, _, &[NodeId]) = match self {
@@ -819,6 +881,7 @@ impl NodeKind {
             }
             | NodeKind::Field(operand, _) => (Some(*operand), None, &[]),
             NodeKind::Object(object) => (None, None, &object.spreads),
+            NodeKind::Lookup { object, key, .. } => (Some(*object), Some(*key), &[]),
             NodeKind::Arith(_, _, lhs, rhs)
             | NodeKind::Compare(_, _, lhs, rhs)
             | NodeKind::And(lhs, rhs)
@@ -1013,6 +1076,21 @@ impl ProgramBuilder {
                     object.fields.len(),
                     "an object has a source for each field"
                 );
+                for dynamic in &object.dynamic {
+                    match *dynamic {
+                        Dynamic::Spread { spread, .. } => assert!(
+                            (spread as usize) < object.spreads.len(),
+                            "a spread is one of the object's spreads"
+                        ),
+                        Dynamic::Entry { key, value, .. } => {
+                            assert!(
+                                (key as usize) < object.keys.len(),
+                                "a key is one of the object's keys"
+                            );
+                            self.check_slot(value);
+                        }
+                    }
+                }
                 for source in &object.fields {
                     match *source {
                         FieldSource::Slot(slot) => self.check_slot(slot),
@@ -1433,6 +1511,10 @@ impl ProgramBuilder {
                     slots.extend(object.fields.iter().filter_map(|source| match source {
                         FieldSource::Slot(slot) => Some(*slot),
                         FieldSource::Spread { .. } => None,
+                    }));
+                    slots.extend(object.dynamic.iter().filter_map(|dynamic| match dynamic {
+                        Dynamic::Entry { value, .. } => Some(*value),
+                        Dynamic::Spread { .. } => None,
                     }));
                 }
                 NodeKind::List(list) => {

@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"{ [80] = \\\"a\\\"; [80] = \\\"b\\\" }\")"
+---
+error: this object has the key `[80]` twice
+  ╭▸ input:1:16
+  │
+1 │ { [80] = "a"; [80] = "b" }
+  │   ┬─────────   ━━
+  │   │
+  ╰╴  first declared here

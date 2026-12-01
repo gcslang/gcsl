@@ -12,7 +12,7 @@ use gcsl2_syntax::ast::{
 use gcsl2_syntax::literal::{Number, parse_number};
 use gcsl2_syntax::name;
 
-use crate::list::{has_object, has_range};
+use crate::list::has_range;
 use crate::suggest::similar;
 use crate::ty::Literal as LiteralTy;
 use crate::{Checker, Ty, Typed};
@@ -192,10 +192,15 @@ impl Checker {
     /// objects has can be read, and has the union of their types for it.
     fn field(&mut self, field: &FieldExpr) -> Typed {
         if let Some(computed) = field.computed() {
-            if let Some(object) = field.object() {
-                self.expr(&object);
-            }
-            return self.not_built(computed.syntax(), "computed field names");
+            let object = field.object().and_then(|object| self.operand(&object));
+            let key_expr = computed.expr();
+            let key = key_expr.as_ref().map_or(Typed::ERROR, |key| self.expr(key));
+            let (Some(object), Some(key_expr)) = (object, key_expr) else {
+                return Typed::ERROR;
+            };
+            let span = self.span(field.syntax());
+            let key_span = self.span(key_expr.syntax());
+            return self.computed_field(&object, &key, key_span, span);
         }
         let (Some(object), Some(name_ref)) = (field.object(), field.field()) else {
             if let Some(object) = field.object() {
@@ -322,6 +327,12 @@ impl Checker {
         }
         if object.ty == Ty::Error {
             return None;
+        }
+        // A field a type for other fields takes may be there.
+        if object.ty.field(name).is_none()
+            && let Some(typed) = self.read_through_rests(object, name, span)
+        {
+            return Some(typed);
         }
         let Some(ty) = object.ty.field(name) else {
             let lacking = members.iter().find(|member| match member {
@@ -727,18 +738,6 @@ impl Checker {
             return;
         }
 
-        // Two objects: comparing them is not designed yet.
-        if equality && has_object(&left.ty) && has_object(&right.ty) {
-            self.report(
-                Diagnostic::error(
-                    "objects cannot be compared yet",
-                    left.span.cover(right.span),
-                )
-                .with_note("comparing objects is not built yet"),
-            );
-            return;
-        }
-
         // `==` between values that are never equal: the mismatch is the
         // problem.
         if equality {
@@ -898,12 +897,7 @@ fn cmp_kind(op: CmpOp, left: &Ty, right: &Ty) -> Option<CmpKind> {
         (Ty::Float, Ty::Int) => CmpKind::FloatInt,
         (Ty::Bool, Ty::Bool) if matches!(op, CmpOp::Eq | CmpOp::Ne) => CmpKind::Bool,
         (Ty::String, Ty::String) => CmpKind::String,
-        _ if equality
-            && left.may_equal(&right)
-            && !(has_object(&left) && has_object(&right))
-            && !has_range(&left)
-            && !has_range(&right) =>
-        {
+        _ if equality && left.may_equal(&right) && !has_range(&left) && !has_range(&right) => {
             CmpKind::Deep
         }
         _ => return None,

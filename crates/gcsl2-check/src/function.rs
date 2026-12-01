@@ -270,7 +270,12 @@ impl Checker {
     /// can be used anywhere in it.
     pub(crate) fn declare_definitions(&mut self, statements: &[Stmt]) {
         let object = statements.iter().any(|statement| match statement {
-            Stmt::Binding(binding) => binding.let_token().is_none() && binding.name().is_some(),
+            Stmt::Binding(binding) => {
+                binding.let_token().is_none()
+                    && (binding.name().is_some()
+                        || binding.key().is_some()
+                        || binding.computed().is_some())
+            }
             Stmt::Spread(_) => true,
             _ => false,
         });
@@ -1155,7 +1160,7 @@ impl Checker {
                     let node = self.add(
                         NodeKind::FieldNamed {
                             object,
-                            name: name.clone(),
+                            name: name.clone().into(),
                             hint: *hint,
                             bind: false,
                         },
@@ -1174,7 +1179,8 @@ impl Checker {
         );
         let node = self.add(
             NodeKind::Object(gcsl2_runtime::ir::ObjectNode {
-                open: Vec::new(),
+                keys: Vec::new(),
+                dynamic: Vec::new(),
                 shape: Arc::new(ty.shape()),
                 spreads: Vec::new(),
                 fields: sources,
@@ -2419,7 +2425,7 @@ impl Checker {
             && let Some(expected) = object_members(&param.ty)
         {
             for (name, _) in written.fields() {
-                if expected.iter().any(|object| object.field(name).is_some()) {
+                if expected.iter().any(|object| object.takes(name)) {
                     continue;
                 }
                 let field_span = block
@@ -2492,7 +2498,8 @@ fn pair_object(checker: &mut Checker, slots: &[SlotAt], span: Span) -> gcsl2_run
         .collect();
     checker.add(
         NodeKind::Object(gcsl2_runtime::ir::ObjectNode {
-            open: Vec::new(),
+            keys: Vec::new(),
+            dynamic: Vec::new(),
             shape: Arc::new(gcsl2_runtime::Shape::new(names)),
             spreads: Vec::new(),
             fields,

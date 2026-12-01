@@ -430,6 +430,13 @@ impl fmt::Debug for TypeVar {
 pub struct ObjectTy {
     fields: Vec<(Arc<str>, Ty)>,
     spreads: Vec<Ty>,
+    /// The fields whose keys are not names, each a literal type or `None`,
+    /// as in `{ [80]: String }`.
+    keyed: Vec<(Ty, Ty)>,
+    /// The types of other fields: each the type of their keys and of their
+    /// values, as in `{ [String]: Int }`. An object can have any number of
+    /// them, so reading one gives an optional value.
+    rests: Vec<(Ty, Ty)>,
 }
 
 impl ObjectTy {
@@ -438,21 +445,79 @@ impl ObjectTy {
         Self {
             fields,
             spreads: Vec::new(),
+            keyed: Vec::new(),
+            rests: Vec::new(),
         }
     }
 
     /// The type of objects with every field of a value of each of
     /// `spreads`, type parameters, and then `fields`.
     pub fn spreading(spreads: Vec<Ty>, fields: Vec<(Arc<str>, Ty)>) -> Self {
-        Self { fields, spreads }
+        Self {
+            fields,
+            spreads,
+            keyed: Vec::new(),
+            rests: Vec::new(),
+        }
     }
 
-    /// This type with `fields` in place of its own, and the same spreads.
+    /// The type of objects with `fields`, the fields `keyed` whose keys are
+    /// not names, and other fields of the types `rests` gives.
+    pub fn keyed(
+        spreads: Vec<Ty>,
+        fields: Vec<(Arc<str>, Ty)>,
+        keyed: Vec<(Ty, Ty)>,
+        rests: Vec<(Ty, Ty)>,
+    ) -> Self {
+        Self {
+            fields,
+            spreads,
+            keyed,
+            rests,
+        }
+    }
+
+    /// This type with `fields` in place of its own, and the same spreads,
+    /// keys and types for other fields.
     pub fn with_fields(&self, fields: Vec<(Arc<str>, Ty)>) -> Self {
         Self {
             fields,
-            spreads: self.spreads.clone(),
+            ..self.clone()
         }
+    }
+
+    /// Whether an object of this type can have the field named `name`: it
+    /// lists it, a type parameter it spreads can have it, or a type for its
+    /// other fields takes it.
+    pub fn takes(&self, name: &str) -> bool {
+        let literal = Ty::Literal(Literal::String(name.into()));
+        self.lookup(name).is_some()
+            || !self.spreads.is_empty()
+            || self.rests.iter().any(|(key, _)| literal.fits(key))
+    }
+
+    /// The fields whose keys are not names, each with its key's literal
+    /// type.
+    pub fn keyed_fields(&self) -> &[(Ty, Ty)] {
+        &self.keyed
+    }
+
+    /// The types of other fields: of their keys and of their values.
+    pub fn rests(&self) -> &[(Ty, Ty)] {
+        &self.rests
+    }
+
+    /// Whether it lists nothing but named fields.
+    pub fn is_plain(&self) -> bool {
+        self.spreads.is_empty() && self.keyed.is_empty() && self.rests.is_empty()
+    }
+
+    /// The type of the field whose key is the literal type `key`, if it
+    /// lists one.
+    pub fn keyed_field(&self, key: &Ty) -> Option<&Ty> {
+        self.keyed
+            .iter()
+            .find_map(|(listed, ty)| (listed == key).then_some(ty))
     }
 
     /// The type parameters whose values' fields it holds.
@@ -485,23 +550,31 @@ impl ObjectTy {
             .find_map(|(index, (field, ty))| (&**field == name).then_some((index, ty)))
     }
 
-    /// The runtime shape of objects of this type.
+    /// The runtime shape of objects of this type: its named fields, then
+    /// those whose keys are not names.
     pub fn shape(&self) -> Shape {
         Shape::new(
             self.fields
                 .iter()
                 .map(|(field, _)| field_name(field))
+                .chain(self.keyed.iter().map(|(key, _)| key_field_name(key)))
                 .collect::<Vec<_>>(),
         )
     }
 }
 
+/// The field whose key is the literal type `key`, as the runtime knows it.
+pub(crate) fn key_field_name(key: &Ty) -> FieldName {
+    let value = match key {
+        Ty::Literal(literal) => literal.value(),
+        _ => Value::None,
+    };
+    FieldName::keyed(gcsl2_runtime::Key::from_value(value))
+}
+
 /// A field's name, as the runtime knows it.
 pub(crate) fn field_name(name: &Arc<str>) -> FieldName {
-    FieldName {
-        name: name.clone(),
-        written: name::display(name).into(),
-    }
+    FieldName::named(name.clone(), name::display(name).into())
 }
 
 /// The type of a callable: its parameters, its result, and whether it is
@@ -855,7 +928,19 @@ impl Ty {
                 }
                 let base = Ty::Object(Arc::new(ObjectTy::spreading(spreads, Vec::new())));
                 let combined = spread_into(&base, &result);
-                spread_into(&combined, &Ty::Object(Arc::new(ObjectTy::new(fields))))
+                let pairs = |pairs: &[(Ty, Ty)]| -> Vec<(Ty, Ty)> {
+                    pairs
+                        .iter()
+                        .map(|(key, ty)| (each(key), each(ty)))
+                        .collect()
+                };
+                let listed = ObjectTy::keyed(
+                    Vec::new(),
+                    fields,
+                    pairs(&object.keyed),
+                    pairs(&object.rests),
+                );
+                spread_into(&combined, &Ty::Object(Arc::new(listed)))
             }
             Ty::Function(function) => Ty::Function(Arc::new(FnTy {
                 type_params: function.type_params.clone(),
@@ -938,15 +1023,24 @@ impl Ty {
             Ty::Literal(literal) => literal.base(),
             Ty::List(element) => Ty::List(Arc::new(element.widen())),
             Ty::Tuple(items) => Ty::List(Arc::new(Ty::union(items.iter().map(Ty::widen)))),
-            Ty::Object(object) => Ty::Object(Arc::new(
-                object.with_fields(
+            Ty::Object(object) => {
+                let widen = |pairs: &[(Ty, Ty)]| -> Vec<(Ty, Ty)> {
+                    pairs
+                        .iter()
+                        .map(|(key, ty)| (key.clone(), ty.widen()))
+                        .collect()
+                };
+                Ty::Object(Arc::new(ObjectTy::keyed(
+                    object.spreads.clone(),
                     object
                         .fields
                         .iter()
                         .map(|(name, ty)| (name.clone(), ty.widen()))
                         .collect(),
-                ),
-            )),
+                    widen(&object.keyed),
+                    widen(&object.rests),
+                )))
+            }
             Ty::Union(members) => Ty::union(members.iter().map(Ty::widen)),
             // A callable's result widens too: `() => 1` stands for callables
             // that give an `Int`.
@@ -1005,6 +1099,14 @@ impl Ty {
                             .iter()
                             .zip(&first.fields)
                             .all(|((a, _), (b, _))| a == b)
+                        && object.spreads == first.spreads
+                        && object.rests == first.rests
+                        && object.keyed.len() == first.keyed.len()
+                        && object
+                            .keyed
+                            .iter()
+                            .zip(&first.keyed)
+                            .all(|((a, _), (b, _))| a == b)
                 });
                 if !same_names {
                     return None;
@@ -1019,7 +1121,22 @@ impl Ty {
                         (name.clone(), ty)
                     })
                     .collect();
-                Some(Arc::new(ObjectTy::new(fields)))
+                let keyed = first
+                    .keyed
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (key, _))| {
+                        let ty =
+                            Ty::union(objects.iter().map(|object| object.keyed[index].1.clone()));
+                        (key.clone(), ty)
+                    })
+                    .collect();
+                Some(Arc::new(ObjectTy::keyed(
+                    first.spreads.clone(),
+                    fields,
+                    keyed,
+                    first.rests.clone(),
+                )))
             }
             _ => None,
         }
@@ -1224,6 +1341,39 @@ struct Fitting {
 }
 
 impl Fitting {
+    /// Whether the fields of an object of type `mine` that `theirs`'s
+    /// types for other fields take fit them: those `mine` lists and does
+    /// not, and those of its own types for other fields.
+    fn rests_fit(&mut self, mine: &ObjectTy, theirs: &ObjectTy) -> bool {
+        if theirs.rests.is_empty() {
+            return true;
+        }
+        // A type parameter's fields are not known.
+        if !mine.spreads.is_empty() {
+            return false;
+        }
+        for (key, value) in &theirs.rests {
+            for (name, ty) in &mine.fields {
+                let literal = Ty::Literal(Literal::String(name.clone()));
+                if theirs.field(name).is_none() && literal.fits(key) && !self.fits(ty, value) {
+                    return false;
+                }
+            }
+            for (listed, ty) in &mine.keyed {
+                if theirs.keyed_field(listed).is_none() && listed.fits(key) && !self.fits(ty, value)
+                {
+                    return false;
+                }
+            }
+            for (other, ty) in &mine.rests {
+                if other.intersect(key) != Ty::Never && !self.fits(ty, value) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     fn fits(&mut self, a: &Ty, b: &Ty) -> bool {
         match (a, b) {
             (Ty::Error, _) | (_, Ty::Error) | (Ty::Never, _) => return true,
@@ -1339,12 +1489,23 @@ impl Fitting {
                         .all(|(name, _)| mine.field(name).is_some())
             }
             (Ty::Object(mine), Ty::Object(theirs)) => {
-                (!self.strict
-                    || (mine.fields.len() == theirs.fields.len() && mine.spreads.is_empty()))
-                    && theirs.fields.iter().all(|(name, theirs)| {
-                        mine.lookup(name)
-                            .is_some_and(|mine| self.fits(&mine, theirs))
-                    })
+                if self.strict
+                    && !(mine.fields.len() == theirs.fields.len()
+                        && mine.spreads.is_empty()
+                        && mine.keyed.len() == theirs.keyed.len()
+                        && mine.rests == theirs.rests)
+                {
+                    return false;
+                }
+                let fields_fit = theirs.fields.iter().all(|(name, theirs)| {
+                    mine.lookup(name)
+                        .is_some_and(|mine| self.fits(&mine, theirs))
+                });
+                let keyed_fit = theirs.keyed.iter().all(|(key, theirs)| {
+                    mine.keyed_field(key)
+                        .is_some_and(|mine| self.fits(&mine.clone(), theirs))
+                });
+                fields_fit && keyed_fit && self.rests_fit(mine, theirs)
             }
             (Ty::Function(mine), Ty::Function(theirs)) => {
                 function_fits(mine, theirs, &mut |a, b| self.fits(a, b))
@@ -1386,7 +1547,18 @@ pub(crate) fn spread_into(base: &Ty, given: &Ty) -> Ty {
             fields.extend(given.fields.iter().cloned());
             let mut spreads = base.spreads.clone();
             spreads.extend(given.spreads.iter().cloned());
-            made.push(Ty::Object(Arc::new(ObjectTy::spreading(spreads, fields))));
+            let mut keyed: Vec<(Ty, Ty)> = base
+                .keyed
+                .iter()
+                .filter(|(key, _)| given.keyed_field(key).is_none())
+                .cloned()
+                .collect();
+            keyed.extend(given.keyed.iter().cloned());
+            let mut rests = base.rests.clone();
+            rests.extend(given.rests.iter().cloned());
+            made.push(Ty::Object(Arc::new(ObjectTy::keyed(
+                spreads, fields, keyed, rests,
+            ))));
         }
     }
     Ty::union(made)
@@ -1403,6 +1575,12 @@ fn members_may_equal(a: &Ty, b: &Ty) -> bool {
         (_, Ty::Var(var)) => a.may_equal(var.bound()),
         // Any two types can be equal.
         (Ty::Type(_) | Ty::Exact(_), Ty::Type(_) | Ty::Exact(_)) => true,
+        // Two objects can be equal unless a field both have cannot.
+        (Ty::Object(mine), Ty::Object(theirs)) => mine.fields.iter().all(|(name, mine)| {
+            theirs
+                .lookup(name)
+                .is_none_or(|theirs| mine.may_equal(&theirs))
+        }),
         // Every value of a distinct type, an enum or a member is marked, so
         // it shares values only with a type it fits, or that fits it.
         _ if nominal(a) || nominal(b) => a.fits(b) || b.fits(a),
@@ -1418,7 +1596,7 @@ fn members_may_equal(a: &Ty, b: &Ty) -> bool {
 /// it is: `{ ...T }`, which is `T`.
 fn lone_spread(object: &ObjectTy) -> Option<&Ty> {
     match (&object.spreads[..], &object.fields[..]) {
-        ([spread], []) => Some(spread),
+        ([spread], []) if object.keyed.is_empty() && object.rests.is_empty() => Some(spread),
         _ => None,
     }
 }
@@ -1464,6 +1642,11 @@ fn intersect_member(member: &Ty, part: &Ty) -> Ty {
             let mut fields = object.fields.clone();
             for (name, pattern_ty) in &pattern.fields {
                 let Some(field) = fields.iter_mut().find(|(field, _)| field == name) else {
+                    // A field of a type parameter's value, or one a type for
+                    // other fields takes, may be there.
+                    if !object.spreads.is_empty() || !object.rests.is_empty() {
+                        return member.clone();
+                    }
                     return Ty::Never;
                 };
                 let narrowed = field.1.intersect(pattern_ty);
@@ -1472,7 +1655,26 @@ fn intersect_member(member: &Ty, part: &Ty) -> Ty {
                 }
                 field.1 = narrowed;
             }
-            Ty::Object(Arc::new(ObjectTy::new(fields)))
+            let mut keyed = object.keyed.clone();
+            for (key, pattern_ty) in &pattern.keyed {
+                let Some(field) = keyed.iter_mut().find(|(field, _)| field == key) else {
+                    if !object.rests.is_empty() {
+                        return member.clone();
+                    }
+                    return Ty::Never;
+                };
+                let narrowed = field.1.intersect(pattern_ty);
+                if narrowed == Ty::Never {
+                    return Ty::Never;
+                }
+                field.1 = narrowed;
+            }
+            Ty::Object(Arc::new(ObjectTy::keyed(
+                object.spreads.clone(),
+                fields,
+                keyed,
+                object.rests.clone(),
+            )))
         }
         (Ty::Tuple(items), Ty::Tuple(pattern)) if items.len() == pattern.len() => {
             let items: Vec<Ty> = items
@@ -1536,7 +1738,7 @@ fn subtract_object(member: &Ty, pattern: &Ty) -> Ty {
         Some((index, narrowed)) => {
             let mut fields = object.fields.clone();
             fields[index].1 = narrowed;
-            Ty::Object(Arc::new(ObjectTy::new(fields)))
+            Ty::Object(Arc::new(object.with_fields(fields)))
         }
         None => Ty::Never,
     }
@@ -1596,7 +1798,7 @@ impl fmt::Display for Ty {
                 }
                 Ok(())
             }
-            Ty::Object(object) if object.fields.is_empty() && object.spreads.is_empty() => {
+            Ty::Object(object) if object.fields.is_empty() && object.is_plain() => {
                 f.write_str("{}")
             }
             Ty::Object(object) => {
@@ -1615,6 +1817,13 @@ impl fmt::Display for Ty {
                     }
                     first = false;
                     write!(f, "{}: {ty}", name::display(field))?;
+                }
+                for (key, ty) in object.keyed.iter().chain(&object.rests) {
+                    if !first {
+                        f.write_str("; ")?;
+                    }
+                    first = false;
+                    write!(f, "[{key}]: {ty}")?;
                 }
                 f.write_str(" }")
             }

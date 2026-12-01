@@ -338,6 +338,8 @@ enum LoopSpec {
         patterns: Vec<Pattern>,
         items: Vec<Ty>,
         filter: Option<Expr>,
+        /// For a loop over an object, the keys it takes.
+        keys: Option<Arc<gcsl2_runtime::KeyFilter>>,
     },
     /// `while condition`.
     While { condition: Option<Expr> },
@@ -475,19 +477,33 @@ impl Checker {
         let object = iterable.ty.as_object();
         // A list's items keep their types: `for m in ["debug", "release"]`
         // gives `"debug" | "release"`.
-        let iterated = match iterable.ty.as_list() {
-            Some(element) => Ty::List(Arc::new(element)),
-            None => iterable.ty.widen(),
+        let iterated = match (iterable.ty.as_list(), &object) {
+            (Some(element), _) => Ty::List(Arc::new(element)),
+            (None, Some(object)) => Ty::Object(object.clone()),
+            (None, None) => iterable.ty.operational().widen(),
         };
+        let mut object_keys = None;
         let (iterate, items) = match iterated {
             Ty::Object(_) if let Some(object) = object => {
+                // Each field the type lists, then the others its types for
+                // other fields take: only those are iterated.
                 let keys = Ty::union(
                     object
                         .fields()
                         .iter()
-                        .map(|(name, _)| Ty::Literal(Literal::String(name.clone()))),
+                        .map(|(name, _)| Ty::Literal(Literal::String(name.clone())))
+                        .chain(object.keyed_fields().iter().map(|(key, _)| key.clone()))
+                        .chain(object.rests().iter().map(|(key, _)| key.clone())),
                 );
-                let values = Ty::union(object.fields().iter().map(|(_, ty)| ty.clone()));
+                let values = Ty::union(
+                    object
+                        .fields()
+                        .iter()
+                        .map(|(_, ty)| ty.clone())
+                        .chain(object.keyed_fields().iter().map(|(_, ty)| ty.clone()))
+                        .chain(object.rests().iter().map(|(_, ty)| ty.clone())),
+                );
+                object_keys = Some(Arc::new(crate::keys::key_filter(&object)));
                 (Some(Iterate::Object), vec![keys, values])
             }
             Ty::List(element) => {
@@ -551,6 +567,7 @@ impl Checker {
             patterns,
             items,
             filter: expr.filter(),
+            keys: object_keys,
         };
         self.run_loop(spec, expr.body(), span, statement)
     }
@@ -1035,11 +1052,14 @@ impl Checker {
         collect: bool,
         span: Span,
     ) -> Option<NodeId> {
-        let (iterate, iterable) = match spec {
+        let (iterate, iterable, keys) = match spec {
             LoopSpec::For {
-                iterate, iterable, ..
-            } => (iterate.as_ref().copied()?, Some((*iterable)?)),
-            LoopSpec::While { .. } => (Iterate::Nothing, None),
+                iterate,
+                iterable,
+                keys,
+                ..
+            } => (iterate.as_ref().copied()?, Some((*iterable)?), keys.clone()),
+            LoopSpec::While { .. } => (Iterate::Nothing, None, None),
         };
         let initial: Option<Vec<SlotRef>> = initial
             .iter()
@@ -1077,6 +1097,7 @@ impl Checker {
                 .exits
                 .iter()
                 .any(|exit| exit.kind == ExitKind::Return),
+            keys,
         };
         Some(self.add(NodeKind::Loop(Box::new(node)), span))
     }

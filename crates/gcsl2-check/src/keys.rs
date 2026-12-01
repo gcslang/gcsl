@@ -1,0 +1,294 @@
+//! Keys of objects' fields, and reading a field through a key.
+//!
+//! A key is any value that can be compared: a name, which is a string, or
+//! an integer, a boolean, `none`, a float, or a list or an object of such
+//! values. A callable, a range or a type is never a key. An object type
+//! lists the fields it knows, by name, `{ http: Int }`, or by another key,
+//! `{ [80]: String }`, and can give a type to every other field whose key
+//! is of a type, `{ [String]: Int }`: an object of it can have any number
+//! of those.
+//!
+//! `obj["name"]`, `obj[key]` and `obj.$key` read a field. A key known
+//! before the program runs reads the field it names, which must be there.
+//! One known only while it runs gives an optional value: the union of the
+//! types of the fields it could name, and `none`, which it gives when the
+//! object has no such field. Such a read finds only the fields the type
+//! knows of: an object can have more, as a value narrowed from `Any` can,
+//! whose values could be of any type.
+
+use std::sync::Arc;
+
+use gcsl2_diagnostics::{Diagnostic, Span};
+use gcsl2_runtime::ir::NodeKind;
+use gcsl2_runtime::{Key, KeyFilter};
+use gcsl2_syntax::ast::Expr;
+
+use crate::expr::{Operand, quoted};
+use crate::ty::{Literal, ObjectTy, key_field_name};
+use crate::{Checker, Ty, Typed};
+
+/// Which keys a read through a computed key, or a loop over an object of
+/// type `object`, can find: those it lists, and those its types for other
+/// fields take.
+pub(crate) fn key_filter(object: &ObjectTy) -> KeyFilter {
+    let mut keys: Vec<Key> = object
+        .fields()
+        .iter()
+        .map(|(name, _)| Key::Name(name.clone()))
+        .collect();
+    keys.extend(
+        object
+            .keyed_fields()
+            .iter()
+            .map(|(key, _)| key_field_name(key).key),
+    );
+    // The fields of a type parameter's value are its bound's.
+    for spread in object.spreads() {
+        if let Some(bound) = spread.as_object() {
+            keys.extend(key_filter(&bound).keys);
+        }
+    }
+    let tests = object.rests().iter().map(|(key, _)| key.tests()).collect();
+    KeyFilter { keys, tests }
+}
+
+/// The member of `ty` that keeps a value of it from being a key, if one
+/// does: a callable, a range, a type, or `Any`, which can be any of them.
+pub(crate) fn not_a_key(ty: &Ty) -> Option<Ty> {
+    let mut seen = Vec::new();
+    not_a_key_in(ty, &mut seen)
+}
+
+fn not_a_key_in(ty: &Ty, seen: &mut Vec<usize>) -> Option<Ty> {
+    for member in ty.members().iter() {
+        let found = match member {
+            Ty::Int | Ty::Float | Ty::Bool | Ty::String | Ty::None | Ty::Literal(_) => None,
+            Ty::Never | Ty::Error => None,
+            Ty::List(element) => not_a_key_in(element, seen),
+            Ty::Tuple(items) => items.iter().find_map(|item| not_a_key_in(item, seen)),
+            Ty::Object(object) => object
+                .fields()
+                .iter()
+                .map(|(_, ty)| ty)
+                .chain(object.keyed_fields().iter().map(|(_, ty)| ty))
+                .chain(object.rests().iter().map(|(_, ty)| ty))
+                .chain(object.spreads())
+                .find_map(|ty| not_a_key_in(ty, seen)),
+            Ty::Named(named) => {
+                if seen.contains(&named.def.id()) {
+                    None
+                } else {
+                    seen.push(named.def.id());
+                    not_a_key_in(named.payload(), seen)
+                }
+            }
+            Ty::Var(var) => not_a_key_in(var.bound(), seen),
+            other => Some(other.clone()),
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
+/// The literal key a key of type `ty` is, if it can be only one: a literal
+/// or `none`.
+pub(crate) fn literal_key(ty: &Ty) -> Option<Ty> {
+    match ty.unfold() {
+        literal @ (Ty::Literal(_) | Ty::None) => Some(literal.clone()),
+        _ => None,
+    }
+}
+
+impl Checker {
+    /// `object.name`, read at `span`, if a type for other fields of the
+    /// object takes `name`: an optional value, since the object may not
+    /// have the field. `None` if none does.
+    pub(crate) fn read_through_rests(
+        &mut self,
+        object: &Operand,
+        name: &str,
+        span: Span,
+    ) -> Option<Typed> {
+        let literal = Ty::Literal(Literal::String(name.into()));
+        let operational = object.ty.operational();
+        let taken = operational.members().iter().any(|member| {
+            matches!(member, Ty::Object(object)
+                if object.rests().iter().any(|(key, _)| literal.fits(key)))
+        });
+        if !taken {
+            return None;
+        }
+        let node = self.add(
+            NodeKind::Const(gcsl2_runtime::Value::String(name.into())),
+            span,
+        );
+        let key = Typed::new(node, literal);
+        Some(self.read_key(object, &key, span, span))
+    }
+
+    /// `object[key]`, a field of an object read through a key, at `span`.
+    pub(crate) fn index_object(
+        &mut self,
+        object: &Operand,
+        key: &Typed,
+        key_expr: &Expr,
+        span: Span,
+    ) -> Typed {
+        let key_span = self.span(key_expr.syntax());
+        self.read_key(object, key, key_span, span)
+    }
+
+    /// `object.$key`, a field of an object whose name `key` computes, at
+    /// `span`.
+    pub(crate) fn computed_field(
+        &mut self,
+        object: &Operand,
+        key: &Typed,
+        key_span: Span,
+        span: Span,
+    ) -> Typed {
+        if key.ty != Ty::Error && !key.ty.is_string() {
+            self.report(
+                Diagnostic::error(
+                    format!(
+                        "`$` computes a field's name from a string, not from {}",
+                        key.ty.with_article()
+                    ),
+                    key_span,
+                )
+                .with_help("to read a field whose key is not a name, use `obj[key]`"),
+            );
+            return Typed::ERROR;
+        }
+        self.read_key(object, key, key_span, span)
+    }
+
+    /// A field of `object` read through `key`, at `key_span`, for the read
+    /// at `span`.
+    fn read_key(&mut self, object: &Operand, key: &Typed, key_span: Span, span: Span) -> Typed {
+        if key.ty == Ty::Error || object.ty == Ty::Error {
+            return Typed::ERROR;
+        }
+        if let Some(member) = not_a_key(&key.ty) {
+            self.report(
+                Diagnostic::error(
+                    format!(
+                        "a key is a value that can be compared, not {}",
+                        member.with_article()
+                    ),
+                    key_span,
+                )
+                .with_primary_label(format!("this is {}", key.ty.with_article())),
+            );
+            return Typed::ERROR;
+        }
+        let operational = object.ty.operational();
+        let objects: Option<Vec<Arc<ObjectTy>>> = operational
+            .members()
+            .iter()
+            .map(|member| match member {
+                Ty::Object(object) => Some(object.clone()),
+                _ => None,
+            })
+            .collect();
+        let Some(objects) = objects.filter(|objects| !objects.is_empty()) else {
+            let diagnostic = Diagnostic::error(
+                format!(
+                    "`[…]` reads from a list, a string or an object, not {}",
+                    object.ty.with_article()
+                ),
+                span,
+            )
+            .with_label(object.span, format!("this is {}", object.ty.with_article()));
+            self.report(self.blame(diagnostic, &[object.span]));
+            return Typed::ERROR;
+        };
+        // A key that is one literal names one field, which every object it
+        // can be must have.
+        if let Some(literal) = literal_key(&key.ty) {
+            let found: Option<Vec<Ty>> = objects
+                .iter()
+                .map(|object| match &literal {
+                    Ty::Literal(Literal::String(name)) => object.lookup(name),
+                    other => object.keyed_field(other).cloned(),
+                })
+                .collect();
+            if let Some(found) = found {
+                let ty = Ty::union(found);
+                let key = match &literal {
+                    Ty::Literal(Literal::String(name)) => Key::Name(name.clone()),
+                    other => key_field_name(other).key,
+                };
+                let hint = objects[0]
+                    .shape()
+                    .position(&key)
+                    .and_then(|at| u32::try_from(at).ok())
+                    .unwrap_or(0);
+                let node = self.add(
+                    NodeKind::FieldNamed {
+                        object: object.node,
+                        name: key,
+                        hint,
+                        bind: crate::block::has_function(&ty),
+                    },
+                    span,
+                );
+                return Typed::new(node, ty);
+            }
+        }
+        // Otherwise the fields it could name, and `none`.
+        let mut found: Vec<Ty> = Vec::new();
+        for object in &objects {
+            for (name, ty) in object.fields() {
+                if Ty::Literal(Literal::String(name.clone())).fits(&key.ty) {
+                    found.push(ty.clone());
+                }
+            }
+            for (listed, ty) in object.keyed_fields() {
+                // An integer key is found by an equal float.
+                if listed.fits_converting(&key.ty) {
+                    found.push(ty.clone());
+                }
+            }
+            for (rest, ty) in object.rests() {
+                if key.ty.intersect(rest) != Ty::Never {
+                    found.push(ty.clone());
+                }
+            }
+        }
+        if found.is_empty() {
+            let shown = match literal_key(&key.ty) {
+                Some(Ty::Literal(Literal::String(name))) => quoted(&name),
+                Some(other) => format!("`[{other}]`"),
+                None => format!("of type `{}`", key.ty.widen()),
+            };
+            let diagnostic =
+                Diagnostic::error(format!("this object has no field {shown}"), key_span)
+                    .with_label(object.span, format!("this is `{}`", object.ty));
+            self.report(self.blame(diagnostic, &[object.span]));
+            return Typed::ERROR;
+        }
+        found.push(Ty::None);
+        let ty = Ty::union(found);
+        let Some(key_node) = key.node else {
+            return Typed::ERROR;
+        };
+        let mut filter = KeyFilter::default();
+        for object in &objects {
+            let more = key_filter(object);
+            filter.keys.extend(more.keys);
+            filter.tests.extend(more.tests);
+        }
+        let node = self.add(
+            NodeKind::Lookup {
+                object: object.node,
+                key: key_node,
+                filter: Arc::new(filter),
+            },
+            span,
+        );
+        Typed::new(node, ty)
+    }
+}

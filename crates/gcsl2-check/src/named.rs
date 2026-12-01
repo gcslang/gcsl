@@ -583,7 +583,7 @@ impl Checker {
             return false;
         };
         for (name, _) in written.fields() {
-            if expected.lookup(name).is_some() {
+            if expected.takes(name) {
                 continue;
             }
             let field_span = block

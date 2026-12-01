@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"{ a = 1 } == { a = \\\"x\\\" }\")"
+---
+error: `==` cannot compare `{ a: Int }` with `{ a: String }`
+  ╭▸ input:1:14
+  │
+1 │ { a = 1 } == { a = "x" }
+  │ ┬────────    ━━━━━━━━━━━ this is an object, `{ a: "x" }`
+  │ │
+  ╰╴this is an object, `{ a: 1 }`

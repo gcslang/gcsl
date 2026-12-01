@@ -82,21 +82,76 @@ impl Checker {
                             .map(Arc::new),
                     );
                 }
-                // Every object it can be already has exactly these fields.
-                let exact = objects.iter().all(|object| {
-                    object.fields().len() == target_object.fields().len()
-                        && target_object
-                            .fields()
+                for (key, field_target) in target_object.keyed_fields() {
+                    let field_source = Ty::union(
+                        objects
                             .iter()
-                            .all(|(name, _)| object.field(name).is_some())
-                });
+                            .filter_map(|object| object.keyed_field(key).cloned()),
+                    );
+                    fields.push(
+                        self.coercion(&field_source, field_target, strip)
+                            .map(Arc::new),
+                    );
+                }
+                // Every object it can be already has exactly these fields.
+                let exact = target_object.rests().is_empty()
+                    && objects.iter().all(|object| {
+                        object.fields().len() == target_object.fields().len()
+                            && object.keyed_fields().len() == target_object.keyed_fields().len()
+                            && object.rests().is_empty()
+                            && target_object
+                                .fields()
+                                .iter()
+                                .all(|(name, _)| object.field(name).is_some())
+                    });
                 if strip {
                     if exact && fields.iter().all(Option::is_none) {
                         return None;
                     }
+                    let mut shape: Vec<gcsl2_runtime::FieldName> =
+                        target_object.shape().fields().to_vec();
+                    let mut rests = Vec::new();
+                    // The fields the value's type lists, and those its types
+                    // for other fields take, that the target's types for
+                    // other fields take too.
+                    for (key, value) in target_object.rests() {
+                        for object in &objects {
+                            for (name, ty) in object.fields() {
+                                let literal = Ty::Literal(crate::Literal::String(name.clone()));
+                                let listed = target_object.field(name).is_some()
+                                    || shape.iter().any(|field| field.key.is(name));
+                                if listed || !literal.fits(key) {
+                                    continue;
+                                }
+                                shape.push(crate::ty::field_name(name));
+                                fields.push(self.coercion(ty, value, strip).map(Arc::new));
+                            }
+                            for (listed, ty) in object.keyed_fields() {
+                                let field = crate::ty::key_field_name(listed);
+                                if shape.iter().any(|known| known.key.same(&field.key))
+                                    || !listed.fits(key)
+                                {
+                                    continue;
+                                }
+                                shape.push(field);
+                                fields.push(self.coercion(ty, value, strip).map(Arc::new));
+                            }
+                            for (other, ty) in object.rests() {
+                                if other.intersect(key) == Ty::Never {
+                                    continue;
+                                }
+                                rests.push(gcsl2_runtime::ir::KeptRest {
+                                    keys: key.tests(),
+                                    within: other.tests(),
+                                    coercion: self.coercion(ty, value, strip).map(Arc::new),
+                                });
+                            }
+                        }
+                    }
                     return Some(Coercion::Object {
-                        shape: Arc::new(target_object.shape()),
+                        shape: Arc::new(gcsl2_runtime::Shape::new(shape)),
                         fields,
+                        rests,
                     });
                 }
                 // Without stripping, the object keeps its fields, and those
@@ -111,13 +166,13 @@ impl Checker {
                         None => None,
                     });
                 }
-                fields
-                    .iter()
-                    .any(Option::is_some)
-                    .then(|| Coercion::Object {
+                (object.keyed_fields().is_empty() && fields.iter().any(Option::is_some)).then(
+                    || Coercion::Object {
                         shape: Arc::new(object.shape()),
                         fields,
-                    })
+                        rests: Vec::new(),
+                    },
+                )
             }
             // A function in an object that loses fields keeps reading the
             // object it is taken from.
@@ -212,9 +267,21 @@ impl Checker {
                 for (_, field) in object.fields() {
                     fields.push(self.full_coercion(field).map(Arc::new));
                 }
+                for (_, field) in object.keyed_fields() {
+                    fields.push(self.full_coercion(field).map(Arc::new));
+                }
+                let mut rests = Vec::new();
+                for (key, value) in object.rests() {
+                    rests.push(gcsl2_runtime::ir::KeptRest {
+                        keys: key.tests(),
+                        within: None,
+                        coercion: self.full_coercion(value).map(Arc::new),
+                    });
+                }
                 Some(Coercion::Object {
                     shape: Arc::new(object.shape()),
                     fields,
+                    rests,
                 })
             }
             Ty::List(element) => self

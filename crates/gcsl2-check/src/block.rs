@@ -17,6 +17,13 @@
 //! A field declared above such a spread could be replaced by it, so it is
 //! reported.
 //!
+//! A field can be declared with a key that is not a name, `[80] =
+//! "http"`, or whose name is computed, `$name = 1`. A key known before the
+//! program runs gives a field like any other, without a name to refer to
+//! it by. One known only while it runs gives a field the block's type
+//! cannot list, which a type for other fields describes, as in `{ [String]:
+//! Int }`; that two such keys are the same is found only then.
+//!
 //! A block that declares or spreads fields gives an object of them.
 //! Otherwise it gives its last expression's value, or the empty object,
 //! `{}`, if it does not end in one.
@@ -143,6 +150,9 @@ struct FieldEntry {
     /// it, which may have replaced it: it is still made, but its type is
     /// not known.
     hidden: bool,
+    /// The literal type of its key, if its key is not a name, as in `[80]
+    /// = "http"`.
+    key: Option<Ty>,
 }
 
 #[derive(Clone)]
@@ -168,13 +178,17 @@ pub(crate) struct Scope {
     /// Names already warned to differ from a spread's field.
     warned: HashSet<Arc<str>>,
     /// The spreads whose fields the checker cannot list, as those of a
-    /// value of a type parameter: each one's number and how many fields
-    /// come before it.
-    open: Vec<(u32, u32)>,
+    /// value of a type parameter, and the fields whose keys are computed,
+    /// in order.
+    dynamic: Vec<DynamicItem>,
     /// The type parameters those spreads hold the fields of.
     open_vars: Vec<Ty>,
     /// The fields those spreads are known to have, and their types.
     open_fields: Vec<(Arc<str>, Ty)>,
+    /// The fields whose keys are not names that those spreads are known to
+    /// have, and the types of their other fields.
+    open_keyed: Vec<(Ty, Ty)>,
+    open_rests: Vec<(Ty, Ty)>,
     /// Whether a spread in it is wrong, so that its object's type is not
     /// known.
     broken: bool,
@@ -184,8 +198,32 @@ impl Scope {
     fn field(&self, name: &str) -> Option<usize> {
         self.fields
             .iter()
-            .position(|field| &*field.name == name && !field.hidden)
+            .position(|field| &*field.name == name && !field.hidden && field.key.is_none())
     }
+}
+
+/// What a block's object holds that the checker cannot list.
+#[derive(Clone)]
+enum DynamicItem {
+    /// Every field of a spread, by its number, after `before` fields.
+    Spread { spread: u32, before: u32 },
+    /// A field whose key is computed while the program runs.
+    Entry {
+        /// The slots holding its key and its value, unless either is
+        /// wrong.
+        key: Option<SlotAt>,
+        value: Option<SlotAt>,
+        /// The types of its key and its value.
+        key_ty: Ty,
+        value_ty: Ty,
+        /// How many fields come before it.
+        before: u32,
+        /// Whether a spread of a type parameter's value came after it, which
+        /// may have replaced it.
+        hidden: bool,
+        /// Where its key is.
+        key_span: Span,
+    },
 }
 
 /// The bindings, and the scopes of the blocks being checked, innermost
@@ -348,6 +386,7 @@ impl Checker {
             declared: Some(span),
             spread: None,
             hidden: false,
+            key: None,
         };
         match scope.field(&name) {
             Some(index) => scope.fields[index] = entry,
@@ -387,9 +426,32 @@ impl Checker {
         let visible: Vec<(Arc<str>, Ty)> = scope
             .fields
             .iter()
-            .filter(|field| !field.hidden)
+            .filter(|field| !field.hidden && field.key.is_none())
             .map(|field| (field.name.clone(), self.field_ty(field)))
             .collect();
+        let own_keyed: Vec<(Ty, Ty)> = scope
+            .fields
+            .iter()
+            .filter(|field| !field.hidden)
+            .filter_map(|field| Some((field.key.clone()?, self.field_ty(field))))
+            .collect();
+        let mut keyed: Vec<(Ty, Ty)> = scope
+            .open_keyed
+            .iter()
+            .filter(|(key, _)| !own_keyed.iter().any(|(own, _)| own == key))
+            .cloned()
+            .collect();
+        keyed.extend(own_keyed);
+        let mut rests: Vec<(Ty, Ty)> = scope.open_rests.clone();
+        rests.extend(scope.dynamic.iter().filter_map(|item| match item {
+            DynamicItem::Entry {
+                key_ty,
+                value_ty,
+                hidden: false,
+                ..
+            } => Some((key_ty.clone(), value_ty.clone())),
+            _ => None,
+        }));
         let mut listed: Vec<(Arc<str>, Ty)> = scope
             .open_fields
             .iter()
@@ -397,15 +459,44 @@ impl Checker {
             .cloned()
             .collect();
         listed.extend(visible);
-        let ty = ObjectTy::spreading(scope.open_vars.clone(), listed);
-        let open = scope.open.clone();
-        let shape_ty = ObjectTy::new(
+        let ty = ObjectTy::keyed(scope.open_vars.clone(), listed, keyed, rests);
+        let mut keys: Vec<Option<(SlotAt, Span)>> = Vec::new();
+        let mut dynamic: Vec<Option<gcsl2_runtime::ir::Dynamic>> = Vec::new();
+        for item in &scope.dynamic {
+            dynamic.push(match item {
+                DynamicItem::Spread { spread, before } => {
+                    Some(gcsl2_runtime::ir::Dynamic::Spread {
+                        spread: *spread,
+                        before: *before,
+                    })
+                }
+                DynamicItem::Entry {
+                    key,
+                    value,
+                    before,
+                    key_span,
+                    ..
+                } => {
+                    let index = u32::try_from(keys.len()).expect("fewer than 2 ** 32 keys");
+                    keys.push(key.map(|key| (key, *key_span)));
+                    value.map(|value| gcsl2_runtime::ir::Dynamic::Entry {
+                        key: index,
+                        value: self.slot_ref(value),
+                        before: *before,
+                    })
+                }
+            });
+        }
+        let shape = Arc::new(gcsl2_runtime::Shape::new(
             scope
                 .fields
                 .iter()
-                .map(|field| (field.name.clone(), Ty::Any))
-                .collect(),
-        );
+                .map(|field| match &field.key {
+                    Some(key) => crate::ty::key_field_name(key),
+                    None => crate::ty::field_name(&field.name),
+                })
+                .collect::<Vec<_>>(),
+        ));
         let mut sources = Vec::with_capacity(scope.fields.len());
         for field in &scope.fields {
             sources.push(match field.source {
@@ -423,15 +514,16 @@ impl Checker {
         }
         let spread_slots: Option<Vec<SlotAt>> =
             scope.spreads.iter().map(|spread| spread.slot).collect();
-        let shape = Arc::new(shape_ty.shape());
         let ty = if scope.broken {
             Ty::Error
         } else {
             Ty::Object(Arc::new(ty))
         };
-        let (Some(fields), Some(spread_slots)) = (
+        let (Some(fields), Some(spread_slots), Some(keys), Some(dynamic)) = (
             sources.into_iter().collect::<Option<Vec<_>>>(),
             spread_slots,
+            keys.into_iter().collect::<Option<Vec<_>>>(),
+            dynamic.into_iter().collect::<Option<Vec<_>>>(),
         ) else {
             return Typed { node: None, ty };
         };
@@ -439,9 +531,14 @@ impl Checker {
             .into_iter()
             .map(|slot| self.load(slot, span))
             .collect();
+        let keys = keys
+            .into_iter()
+            .map(|(slot, key_span)| self.load(slot, key_span))
+            .collect();
         let node = self.add(
             NodeKind::Object(ObjectNode {
-                open,
+                keys,
+                dynamic,
                 shape,
                 spreads,
                 fields,
@@ -559,7 +656,7 @@ impl Checker {
     /// `x = 1`, `let x = 1`, and their `mut` forms.
     fn binding(&mut self, binding: &Binding) {
         if binding.key().is_some() || binding.computed().is_some() {
-            self.not_built(binding.syntax(), "fields with computed keys");
+            self.keyed_entry(binding);
             return;
         }
         if let Some(pattern) = binding.pattern() {
@@ -735,6 +832,7 @@ impl Checker {
             declared: Some(name_span),
             spread: None,
             hidden: false,
+            key: None,
         };
         match replaced {
             Some(index) => scope.fields[index] = entry,
@@ -1274,6 +1372,7 @@ impl Checker {
                     declared: None,
                     spread: Some(index),
                     hidden: false,
+                    key: None,
                 });
                 continue;
             };
@@ -1310,7 +1409,7 @@ impl Checker {
                         let node = self.add(
                             NodeKind::FieldNamed {
                                 object,
-                                name: name.clone(),
+                                name: name.clone().into(),
                                 hint,
                                 bind: false,
                             },
@@ -1336,12 +1435,198 @@ impl Checker {
         }
     }
 
+    /// `[key] = value` or `$name = value`: a field whose key is not a name,
+    /// or is computed. A key known before the program runs gives a field of
+    /// the block's object like any other, but no name; one known only
+    /// while it runs gives a field the object's type cannot list, which its
+    /// type for other fields describes.
+    fn keyed_entry(&mut self, binding: &Binding) {
+        let computed = binding.computed();
+        let key_expr = match (binding.key(), &computed) {
+            (Some(key), _) => key.expr(),
+            (None, Some(computed)) => computed.expr(),
+            (None, None) => None,
+        };
+        let key = key_expr.as_ref().map_or(Typed::ERROR, |key| self.expr(key));
+        let mut value = binding
+            .value()
+            .map_or(Typed::ERROR, |value| self.expr(&value));
+        let (Some(key_expr), Some(value_expr)) = (key_expr, binding.value()) else {
+            return;
+        };
+        let span = self.span(binding.syntax());
+        let key_span = self.span(key_expr.syntax());
+        let value_span = self.span(value_expr.syntax());
+        if let Some(annotation) = binding.ty() {
+            let ty_span = annotation.ty().map_or_else(
+                || self.span(annotation.syntax()),
+                |ty| self.span(ty.syntax()),
+            );
+            match self.annotation(&annotation) {
+                Some(expected) => match self.convert(value.clone(), &expected, value_span) {
+                    Some(converted) => {
+                        value = Typed {
+                            ty: expected,
+                            ..converted
+                        }
+                    }
+                    None => {
+                        let written = self.written_type(&expected, ty_span);
+                        self.report(
+                            Diagnostic::error(
+                                format!(
+                                    "this field is declared as `{written}`, but its value is {}",
+                                    value.ty.with_article()
+                                ),
+                                value_span,
+                            )
+                            .with_label(ty_span, format!("declared as `{written}` here")),
+                        );
+                        value = Typed::ERROR;
+                    }
+                },
+                None => value = Typed::ERROR,
+            }
+        }
+        if key.ty == Ty::Error {
+            return;
+        }
+        if computed.is_some() && !key.ty.is_string() {
+            self.report(
+                Diagnostic::error(
+                    format!(
+                        "`$` computes a field's name from a string, not from {}",
+                        key.ty.with_article()
+                    ),
+                    key_span,
+                )
+                .with_help("for a field whose key is not a name, write it in brackets, as in `[key] = value`"),
+            );
+            return;
+        }
+        if let Some(member) = crate::keys::not_a_key(&key.ty) {
+            self.report(
+                Diagnostic::error(
+                    format!(
+                        "a key is a value that can be compared, not {}",
+                        member.with_article()
+                    ),
+                    key_span,
+                )
+                .with_primary_label(format!("this is {}", key.ty.with_article())),
+            );
+            return;
+        }
+        let Some(literal) = crate::keys::literal_key(&key.ty) else {
+            // Known only while the program runs.
+            let key_slot = key.node.map(|node| self.slot(node));
+            let value_slot = value.node.map(|node| self.slot(node));
+            let scope = self.scopes.current();
+            let before = u32::try_from(scope.fields.len()).expect("fewer than 2 ** 32 fields");
+            scope.dynamic.push(DynamicItem::Entry {
+                key: key_slot,
+                value: value_slot,
+                key_ty: key.ty,
+                value_ty: value.ty,
+                before,
+                hidden: false,
+                key_span,
+            });
+            return;
+        };
+        // Known before the program runs: a field like any other, without a
+        // name to refer to it by.
+        let (name, field_key): (Arc<str>, Option<Ty>) = match &literal {
+            Ty::Literal(crate::ty::Literal::String(name)) => (name.clone(), None),
+            other => (format!("[{other}]").into(), Some(other.clone())),
+        };
+        let scope = self.scopes.current();
+        let existing = match &field_key {
+            None => scope.field(&name),
+            Some(key) => scope
+                .fields
+                .iter()
+                .position(|field| field.key.as_ref() == Some(key) && !field.hidden),
+        };
+        if let Some(index) = existing {
+            if let Some(first) = scope.fields[index].declared {
+                self.report(
+                    Diagnostic::error(
+                        format!(
+                            "this object has the key {} twice",
+                            if field_key.is_some() {
+                                format!("`{name}`")
+                            } else {
+                                quoted(&name)
+                            }
+                        ),
+                        key_span,
+                    )
+                    .with_label(first, "first declared here"),
+                );
+                return;
+            }
+            // A replacement must fit the field's widened type.
+            let field = self.scopes.current().fields[index].clone();
+            let replaced = self.field_ty(&field).widen();
+            if !value.ty.fits_converting(&replaced) && value.ty != Ty::Error {
+                self.report(
+                    Diagnostic::error(
+                        format!(
+                            "this replaces a field that is {}, but its value is {}",
+                            replaced.with_article(),
+                            value.ty.with_article()
+                        ),
+                        value_span,
+                    )
+                    .with_note(
+                        "a field can only be replaced by a value of its type, so that code using it stays correct",
+                    ),
+                );
+                return;
+            }
+        }
+        let id = BindingId(self.scopes.bindings.len());
+        let slot = value.node.map(|node| self.slot(node));
+        let mut current = self.version(slot, value.ty.clone(), value_span);
+        current.read = true;
+        self.scopes.bindings.push(BindingInfo {
+            name: name.clone(),
+            name_span: key_span,
+            local: false,
+            mut_range: None,
+            written: None,
+            declared: value.ty.clone(),
+            current,
+            read: true,
+            assigned: false,
+            def: None,
+            call_only: None,
+            ty_binding: None,
+        });
+        let entry = FieldEntry {
+            name,
+            ty: value.ty,
+            source: Source::Binding(id),
+            binding: Some(id),
+            declared: Some(span),
+            spread: None,
+            hidden: false,
+            key: field_key,
+        };
+        let scope = self.scopes.current();
+        match existing {
+            Some(index) => scope.fields[index] = entry,
+            None => scope.fields.push(entry),
+        }
+    }
+
     /// `...value`, if `typed`, the value, has fields the checker cannot
     /// list, as a value of a type parameter does: every field it has,
     /// whatever they are, becomes a field of the block. Returns whether
     /// it was one.
     fn open_spread(&mut self, typed: &Typed, value_expr: &Expr, span: Span) -> bool {
-        let (vars, known) = match typed.ty.unfold() {
+        let (vars, known, keyed, rests) = match typed.ty.unfold() {
             Ty::Var(var) => {
                 if !var.is_spread() && !var.bound().is_object() {
                     let value_span = self.span(value_expr.syntax());
@@ -1362,14 +1647,36 @@ impl Checker {
                     self.scopes.current().broken = true;
                     return true;
                 }
-                (vec![typed.ty.clone()], Vec::new())
+                (vec![typed.ty.clone()], Vec::new(), Vec::new(), Vec::new())
             }
+            // An object whose type has fields whose keys are not names, or a
+            // type for its other fields, is copied whole too.
             _ => match typed.ty.as_object() {
-                Some(object) if !object.spreads().is_empty() => {
-                    (object.spreads().to_vec(), object.fields().to_vec())
-                }
+                Some(object) if !object.is_plain() => (
+                    object.spreads().to_vec(),
+                    object.fields().to_vec(),
+                    object.keyed_fields().to_vec(),
+                    object.rests().to_vec(),
+                ),
                 _ => return false,
             },
+        };
+        // What the spread could replace: anything, if it holds a type
+        // parameter's value, or the fields its type lists or describes.
+        let any = !vars.is_empty();
+        let replaces_name = |name: &Arc<str>| {
+            any || known.iter().any(|(field, _)| field == name)
+                || rests
+                    .iter()
+                    .any(|(key, _)| Ty::Literal(crate::ty::Literal::String(name.clone())).fits(key))
+        };
+        let replaces_key = |key: &Ty| {
+            any || keyed.iter().any(|(listed, _)| listed == key)
+                || rests.iter().any(|(rest, _)| key.fits(rest))
+        };
+        let replaced = |field: &FieldEntry| match &field.key {
+            None => replaces_name(&field.name),
+            Some(key) => replaces_key(key),
         };
         // A field declared above could be replaced, and its name would not
         // say which value it has.
@@ -1378,22 +1685,31 @@ impl Checker {
             .current()
             .fields
             .iter()
-            .find(|field| field.binding.is_some() && !field.hidden)
+            .find(|field| {
+                field.binding.is_some() && field.key.is_none() && !field.hidden && replaced(field)
+            })
             .and_then(|field| field.declared);
         if let Some(declared) = declared_above {
+            let label = if any {
+                "this spread can have any fields"
+            } else {
+                "this spread can have a field of this name"
+            };
             self.report(
                 Diagnostic::error(
-                    "a field declared above a spread of a type parameter's value could be replaced by it",
+                    "a field declared above this spread could be replaced by it, and its name would not say which value it has",
                     declared,
                 )
-                .with_label(span, "this spread can have any fields")
+                .with_label(span, label)
                 .with_help("declare the field after the spread"),
             );
         }
         let slot = typed.node.map(|node| self.slot(node));
         let scope = self.scopes.current();
         for field in &mut scope.fields {
-            field.hidden = true;
+            if replaced(field) {
+                field.hidden = true;
+            }
         }
         let index = scope.spreads.len();
         scope.spreads.push(SpreadEntry {
@@ -1402,15 +1718,31 @@ impl Checker {
             reference: None,
         });
         let position = u32::try_from(scope.fields.len()).expect("fewer than 2 ** 32 fields");
-        scope.open.push((
-            u32::try_from(index).expect("fewer than 2 ** 32 spreads"),
-            position,
-        ));
+        for item in &mut scope.dynamic {
+            if let DynamicItem::Entry { hidden, key_ty, .. } = item
+                && (any
+                    || rests
+                        .iter()
+                        .any(|(rest, _)| key_ty.intersect(rest) != Ty::Never)
+                    || keyed.iter().any(|(listed, _)| listed.fits(key_ty)))
+            {
+                *hidden = true;
+            }
+        }
+        scope.dynamic.push(DynamicItem::Spread {
+            spread: u32::try_from(index).expect("fewer than 2 ** 32 spreads"),
+            before: position,
+        });
         scope.open_vars.extend(vars);
         scope
             .open_fields
             .retain(|(name, _)| !known.iter().any(|(field, _)| field == name));
         scope.open_fields.extend(known);
+        scope
+            .open_keyed
+            .retain(|(key, _)| !keyed.iter().any(|(listed, _)| listed == key));
+        scope.open_keyed.extend(keyed);
+        scope.open_rests.extend(rests);
         true
     }
 

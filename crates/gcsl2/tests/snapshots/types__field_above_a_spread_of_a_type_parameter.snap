@@ -2,7 +2,7 @@
 source: crates/gcsl2/tests/types.rs
 expression: "failure(\"fn wrap<T: { b: Int }>(x: T) { { a = 1; ...x } }\\nwrap({ b = 2 })\")"
 ---
-error: a field declared above a spread of a type parameter's value could be replaced by it
+error: a field declared above this spread could be replaced by it, and its name would not say which value it has
   ╭▸ input:1:34
   │
 1 │ fn wrap<T: { b: Int }>(x: T) { { a = 1; ...x } }

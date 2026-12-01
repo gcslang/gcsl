@@ -288,6 +288,151 @@ fn distinct_types_are_their_own() {
     }
 }
 
+#[test]
+fn keys_can_be_any_value_that_can_be_compared() {
+    values(&[
+        // A key that is not a name is written in brackets, and `1` and
+        // `"1"` are different keys.
+        (
+            "let ports = { [80] = \"http\"; [\"80\"] = \"text\"; [true] = \"yes\"; [none] = 0 }\n[ports[80], ports[\"80\"], ports[true], ports[none]]",
+            "[\"http\", \"text\", \"yes\", 0]",
+        ),
+        (
+            "{ [80] = \"http\"; `two words` = 1; [[1, 2]] = \"pair\" }",
+            "{ [80] = \"http\"; `two words` = 1; [[1, 2]] = \"pair\" }",
+        ),
+        // `$` computes a name from a string, where a field is declared and
+        // where it is read.
+        (
+            "let name = \"jobs\"\nlet o = { $name = 4 }\n[o, o.$name, o[name]]",
+            "[{ jobs = 4 }, 4, 4]",
+        ),
+        // A key known only while the program runs gives an optional value.
+        (
+            "let o = { a = 1; b = \"x\" }\nlet k: String = \"b\"\n[o[k], o.$k]",
+            "[\"x\", \"x\"]",
+        ),
+        ("let o = { a = 1 }\nlet k: String = \"z\"\no[k] ?? 7", "7"),
+        // A float that is an integer is that integer's key.
+        (
+            "let o = { [1] = \"one\" }\nlet k: Float = 1.0\no[k]",
+            "\"one\"",
+        ),
+        // `in` and a loop with two names take any key.
+        (
+            "let o = { [1] = \"a\"; b = 2 }\n[1 in o, \"1\" in o, \"b\" in o]",
+            "[true, false, true]",
+        ),
+        (
+            "for key, value in ({ [1] = \"a\"; b = 2 }) { [key, value] }",
+            "[[1, \"a\"], [\"b\", 2]]",
+        ),
+    ]);
+}
+
+#[test]
+fn computed_names_are_shown_as_names_are() {
+    // The runtime shows a name it computes without the lexer, so it keeps
+    // its own list of keywords, which must be the lexer's.
+    for name in [
+        "zlib",
+        "zlib-ng",
+        "c++",
+        "_x",
+        "3d",
+        "a b",
+        "rust-1.83",
+        "true",
+        "false",
+        "and",
+        "or",
+        "not",
+        "let",
+        "mut",
+        "if",
+        "else",
+        "for",
+        "in",
+        "while",
+        "match",
+        "break",
+        "continue",
+        "is",
+        "none",
+        "fn",
+        "return",
+        "this",
+        "typeof",
+        "type",
+        "enum",
+    ] {
+        assert_eq!(
+            &*gcsl2_runtime::written_name(name),
+            gcsl2_syntax::name::display(name),
+            "`{name}`"
+        );
+    }
+}
+
+#[test]
+fn catch_alls_give_types_to_other_fields() {
+    values(&[
+        // A type for other fields keeps them when a value is given it, and
+        // reading one gives an optional value.
+        (
+            "let s: { best: Int; [String]: Int } = { best = 1; other = 2 }\n[s, s.best, s.other, s[\"missing\"]]",
+            "[{ best = 1; other = 2 }, 1, 2, none]",
+        ),
+        // Keys of a union of literals are exactly those keys.
+        (
+            "let flags: { [\"debug\" | \"release\"]: List<String> } = { debug = [\"-g\"]; release = [\"-O2\"] }\nflags.release",
+            "[\"-O2\"]",
+        ),
+        // A map grown in a loop.
+        (
+            "let mut squares: { [Int]: Int } = {}\nfor i in 1..4 { squares := { ...squares; [i] = i * i } }\n[squares, squares[3], squares[9]]",
+            "[{ [1] = 1; [2] = 4; [3] = 9 }, 9, none]",
+        ),
+        // A read through a computed key finds only the fields the type
+        // knows: a value narrowed from `Any` can have others.
+        (
+            "let x: Any = { a = 1; secret = \"s\" }\nlet k: String = \"secret\"\nif (x is { a: Int }) { [x[k], x[\"a\"]] } else { [] }",
+            "[none, 1]",
+        ),
+        // A type for other fields describes what an object's keys can be.
+        (
+            "fn count(o: { [Any]: Any }): Int { let mut n = 0\nfor _k, _v in o { n += 1 }\nn }\ncount({ a = 1; [2] = 2 })",
+            "2",
+        ),
+    ]);
+}
+
+#[test]
+fn objects_compare_by_their_keys_and_values() {
+    values(&[
+        (
+            "[{} == {}, { a = 1; b = 2 } == { b = 2; a = 1 }, { a = 1 } == { a = 2 }, { a = 1 } == { b = 1 }]",
+            "[true, true, false, false]",
+        ),
+        ("[{ a = 1 }] == [{ a = 1 }]", "true"),
+        ("{ [1] = \"a\" } == { [1.0] = \"a\" }", "true"),
+        (
+            "let o = { a = { b = [1] } }\no == { a = { b = [1] } }",
+            "true",
+        ),
+    ]);
+}
+
+failures! {
+    key_declared_twice: "{ [80] = \"a\"; [80] = \"b\" }",
+    computed_keys_that_are_equal: "let k = [1, 2]\n{ [k] = \"pair\"; [[1, 2.0]] = \"same\" }",
+    callable_as_a_key: "let f = (x: Int) => x\n{ [f] = 1 }",
+    computed_name_from_a_number: "let n = 3\n{ $n = 1 }",
+    reading_a_field_that_is_not_there: "let o = { a = 1 }\no[\"b\"]",
+    testing_against_a_type_for_other_fields: "let o: { [String]: Int } = { a = 1 }\no is { [String]: Int }",
+    comparing_objects_whose_fields_cannot_be_equal: "{ a = 1 } == { a = \"x\" }",
+}
+
 failures! {
     plain_value_given_a_distinct_type: "type Version = distinct String\nlet v: Version = \"1.3\"\nv",
     distinct_value_made_from_the_wrong_payload: "type Version = distinct String\nVersion{ 3 }",

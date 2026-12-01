@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"let o = { a = 1 }\\no[\\\"b\\\"]\")"
+---
+error: this object has no field `b`
+  ╭▸ input:2:3
+  │
+2 │ o["b"]
+  │ ┬ ━━━
+  │ │
+  ╰╴this is `{ a: 1 }`

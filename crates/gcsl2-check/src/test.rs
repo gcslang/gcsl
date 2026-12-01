@@ -36,7 +36,7 @@ pub(crate) enum Test {
 enum Path {
     Slot(SlotAt),
     Item(Box<Path>, usize),
-    Field(Box<Path>, Arc<str>),
+    Field(Box<Path>, gcsl2_runtime::Key),
 }
 
 impl Checker {
@@ -119,20 +119,31 @@ impl Checker {
             Ty::Object(object) => {
                 let value = self.path_node(path, span);
                 parts.push(self.add(NodeKind::Is(vec![TypeTest::Object], value), span));
-                for (name, field) in object.fields() {
+                // Each field it lists, whether its key is a name or not.
+                let listed = object
+                    .fields()
+                    .iter()
+                    .map(|(name, field)| (gcsl2_runtime::Key::Name(name.clone()), field))
+                    .chain(
+                        object
+                            .keyed_fields()
+                            .iter()
+                            .map(|(key, field)| (crate::ty::key_field_name(key).key, field)),
+                    );
+                for (key, field) in listed {
                     let value = self.path_node(path, span);
-                    let key = self.add(NodeKind::Const(Value::String(name.clone())), span);
+                    let needle = self.add(NodeKind::Const(key.to_value()), span);
                     parts.push(self.add(
                         NodeKind::Contains {
                             kind: ContainsKind::Key,
                             negate: false,
-                            needle: key,
+                            needle,
                             haystack: value,
                         },
                         span,
                     ));
                     if *field != Ty::Any {
-                        let field_path = Path::Field(Box::new(path.clone()), name.clone());
+                        let field_path = Path::Field(Box::new(path.clone()), key);
                         parts.push(self.test_node(&field_path, field, span));
                     }
                 }
@@ -179,6 +190,24 @@ impl Checker {
                 .with_note(
                     "the type refers to itself through its fields, and such a test is not built yet",
                 ),
+            );
+            return true;
+        }
+        // A type for other fields would have to compute every field.
+        let rests = pattern.members().iter().any(|part| {
+            matches!(part.unfold(), Ty::Object(object)
+                if object.rests().iter().any(|(key, value)| *key != Ty::Any || *value != Ty::Any))
+        });
+        if rests {
+            self.report(
+                Diagnostic::error(
+                    format!("`{pattern}` cannot be told apart from other objects while the program runs"),
+                    span,
+                )
+                .with_note(
+                    "a test looks at the fields an object type lists, not at every other field a type for them describes",
+                )
+                .with_help("test against the fields it lists, then read the others"),
             );
             return true;
         }

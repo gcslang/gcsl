@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"let o: { [String]: Int } = { a = 1 }\\no is { [String]: Int }\")"
+---
+error: `{ [String]: Int }` cannot be told apart from other objects while the program runs
+  ╭▸ input:2:6
+  │
+2 │ o is { [String]: Int }
+  │      ━━━━━━━━━━━━━━━━━
+  │
+  ├ note: a test looks at the fields an object type lists, not at every other field a type for them describes
+  ╰ help: test against the fields it lists, then read the others
