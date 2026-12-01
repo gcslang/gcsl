@@ -140,14 +140,61 @@ still in its payload's type: `Version{ "1.3" } is String` is `true`.
 a distinct value with a plain one is an error, because they are never
 equal.
 
-A value given its payload's type keeps its type, because nothing about it
-changes: a `Version` held as a `String` is still a `Version`, and still
-shows as one. A value given a type with fewer fields loses its type with
-the fields, and becomes a plain object. A spread copies the payload's
-fields, so `{ ...window; depth = 1 }` is a plain object.
+A value given its payload's type becomes a plain value of that type, as an
+object given a type with fewer fields loses the others. So a value and its
+type always agree:
+
+```gcsl
+let type Version = distinct String
+fn plain(text: String): Bool { text is Version }
+let held: String = Version{ "1.3" }
+[plain(Version{ "1.3" }), held]    # [false, "1.3"]
+```
+
+A function that takes a `String` treats what it is given as a string, with
+a string's methods. A trait keeps a value as it is, and so does a type
+parameter, `Any`, the distinct type itself and, for an enum's member, its
+enum: `fn show(x: ToString)` given a `Version` gets the `Version`, and
+calls its own `toString`. A spread copies the payload's fields, so `{
+...window; depth = 1 }` is a plain object.
 
 A distinct type's payload can itself be a distinct type, and its values
 then carry both: `Stable{ Version{ "2" } }` is a `Stable` and a `Version`.
+
+## Sealed types
+
+`sealed` limits making a value of a distinct type, or of an enum's member,
+with `Type{ … }` to the directory the type is declared in, or to its file
+if it is in no [module](~gcsl2/language/modules). Pair it with a function
+of the type's name, which is where a value is checked before it is made:
+
+```gcsl
+type Version = sealed distinct String
+
+fn Version(text: String): Version {
+    assert text != "", "a version cannot be empty"
+    Version{ text }
+}
+```
+
+Code in another directory that imports this one as `types` makes a
+version by calling `types.Version("1.3")`. Making one directly is an
+error:
+
+```text
+error: `types.Version` is sealed, so only its own directory can make one with `types.Version{ … }`
+  ╭▸ bad/a.gcsl:2:1
+  │
+2 │ types.Version{ "1.3" }
+  │ ━━━━━━━━━━━━━
+  │
+  ╰ help: call `types.Version(…)`, which its directory declares to make one
+```
+
+A sealed type's values can be held, passed, matched and read anywhere.
+Only making one is limited. A spread of a sealed value gives its plain
+payload, so an edited copy can't skip the function that checks it. An alias
+can't be sealed, because any value of its type is one already.
 
 ## Giving an expression a type
 

@@ -62,8 +62,15 @@ fn Version(text: String): Version {
 [Version(""), Version("1.3"), Version{ "raw" }]    # [Version{ "0" }, Version{ "1.3" }, Version{ "raw" }]
 ```
 
-`Version{ … }` still makes a value directly. A type with no function
+`Version{ … }` still makes a value directly, unless the type is
+[sealed](~gcsl2/language/declaring-types). A type with no function
 attached can't be called, so `Int(3)` is an error.
+
+"Beside the type" means in the same block, or, in a
+[module](~gcsl2/language/modules), in the same directory, in any of its
+files. A function of the type's name declared in another directory is an
+ordinary function, which hides the type there, and is reported with a
+warning.
 
 ## The types of types
 

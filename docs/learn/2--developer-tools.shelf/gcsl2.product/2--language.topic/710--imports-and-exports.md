@@ -1,0 +1,165 @@
+---
+title: Imports and Exports
+type: reference
+description: The forms of GCSL 2's import and export statements, how
+  unquoted and quoted paths name a directory, a file or another module,
+  what each form binds, and how the gcsl2 command finds other modules.
+related:
+  - gcsl2/language/modules
+  - gcsl2/getting-started/laying-out-a-project
+---
+
+`import` brings a directory, or names it declares, into a file. `export`
+does the same, and also shares what it imports. See
+[Modules](~gcsl2/language/modules) for what a module is and what each file
+sees without importing anything.
+
+## Forms
+
+| Statement | Binds |
+|---|---|
+| `import libs/helpers` | `helpers`, the directory |
+| `import libs/helpers as h` | `h`, the directory |
+| `import join from libs/helpers` | `join`, a name the directory declares |
+| `import join, split as cut from libs/helpers` | `join` and `cut` |
+| `import * from libs/helpers` | every name the directory declares |
+| `import pkgs/net.busybox.busybox` | `net.busybox.busybox`, a dotted name |
+
+Every form can be written with `export` in place of `import`.
+
+- An import is private to its file. Other files of its directory don't see
+  what it binds.
+- An import can be written in any block, and binds only in that block.
+- A name taken from a directory can be a value, a function or a type:
+  types and values share one namespace.
+- `import *` takes every name the directory declares publicly. A name the
+  importing directory declares itself hides one taken this way.
+- A name taken by name, or a directory bound by an import, that another
+  file of the importing directory declares publicly, is an error: the
+  import would hide that name in its file.
+
+## What an import gives
+
+Importing a directory gives the names its own files declare publicly: not
+those declared with `let`, and not those of the directories below it. A
+directory offers names of the directories below it with `export`.
+
+An imported directory's names are read through it, as in `helpers.join`,
+and its types are named through it, as in `helpers.Version` or
+`helpers.Toolchain::C`. Used as a value, an imported directory is an object
+of its fields:
+
+```gcsl
+import libs/helpers
+helpers.join(["a", "b"], ", ")
+```
+
+Importing a directory below the top of its module also loads the
+directories above it, since its files see their names. The importer still
+gets only the directory's own names.
+
+Paths that lead to one directory give one thing, however they are written:
+its values are computed at most once, and its types are the same types.
+
+An import also brings into scope the directory's `impl`s that are not
+written with their type or trait, and the members of enums that the
+directory declares outside the enum's own directory. See
+[Traits and Methods](~gcsl2/language/traits-and-methods).
+
+## Unquoted paths
+
+An unquoted path names a directory of the importing file's module. It
+starts at the top of the module, the directory with the marker file, and
+separates its segments with `/`.
+
+- A segment is exactly a directory's name. A dot is part of a name, so
+  `pkgs/net.busybox.busybox` names one directory, `net.busybox.busybox`,
+  inside `pkgs`.
+- A name with characters a GCSL name can't hold goes in backticks, as in
+  ``libs/`rust 1.83` ``.
+- A path can lead into a module nested inside this one, as `libs/ppk` does
+  when `libs/ppk` holds its own marker file. The nested module stays
+  sealed: its own code sees only its own tree, and its own unquoted paths
+  start at its own top.
+- A file in no module can't use an unquoted path.
+
+An import with no `as` binds the path's last segment. A last segment with
+dots binds a dotted name, as a [dotted
+declaration](~gcsl2/language/modules) does:
+
+```gcsl
+import pkgs/net.busybox.busybox
+net.busybox.busybox.version
+```
+
+A path written with dots between directories, as older GCSL wrote them, is
+reported with a fix:
+
+```text
+error: there is no directory `lib.helpers` in this module
+  ╭▸ main.gcsl:1:8
+  │
+1 │ import lib.helpers
+  │        ━━━━━━━━━━━
+  │
+  ╰ note: a path's directories are separated by `/`; a dot is part of a directory's name
+help: to name `lib/helpers`, use `/`
+  ╭╴
+1 - import lib.helpers
+1 + import lib/helpers
+  ╰╴
+```
+
+## Quoted paths
+
+A quoted path that starts with `./` or `../` names a place on disk,
+relative to the importing file's directory:
+
+- A directory in a module, as in `import "../tools/gen"`.
+- A file, as in `import "./util.gcsl"`, which then stands alone, and binds
+  its name without its extension: `util`.
+
+Any other quoted path names another module, as in `import * from
+"github.com/gcslib/ppk"`. It can go on to name a directory inside that
+module: `"github.com/gcslib/cargo/output"`. A quoted path can't interpolate.
+
+### How the gcsl2 command finds a module
+
+This is a proposal until the interface programs use to embed GCSL is
+designed. `gcsl2 run` looks for a module that a quoted path names in two
+places, in order:
+
+1. Each directory that the `GCSL_LIBRARIES` environment variable lists,
+   separated as `PATH` separates directories, as a directory named by the
+   path: `"github.com/gcslib/ppk"` is
+   `<directory>/github.com/gcslib/ppk`.
+2. The `.gcsl/libraries/` directory at the top of the importing module.
+
+The directory found must hold a marker file. The longest start of the path
+that names a module is the module, and the rest names a directory inside
+it.
+
+A program that embeds GCSL supplies other modules itself.
+
+## Exports
+
+`export` has every form `import` has. It imports, and also shares what it
+imports, as a public declaration would: with the files of its directory,
+the directories below it, and the directory's importers. What it shares is
+a field of the directory's object.
+
+```gcsl
+version = "1.0"
+export pkgs/zlib
+export label from libs/helpers
+```
+
+Here every directory of the module sees `zlib` and `label`, and a module
+that imports this directory reads them as its fields. A directory can
+export directories below it whose files read its own names.
+
+## Not yet available
+
+- Importing many directories at once, as in `import pkgs/*`.
+- Importing a kind's definitions, as in `import build@zlib from …`, and
+  every member of an enum, as in `import Toolchain::* from …`.

@@ -61,6 +61,29 @@ target/debug/gcsl2 run -e '2 ** 100 / 3'
 
 To read the program from standard input, pass `-` as the file.
 
+A program given with `-e`, or read from standard input, stands alone: it
+is in no module, so it can't import a directory by an unquoted path.
+
+## Run a file in a module
+
+A `.gcsl` file in a [module](~gcsl2/language/modules), a directory with a
+`mod.gcsl` marker file, shares its directory's scope with the other files
+there, and sees the directories above it. Run it as any file:
+
+```sh
+target/debug/gcsl2 run build/pkgs/zlib/package.gcsl
+```
+
+The command finds the module's top by looking for the marker file in the
+file's directory and each one above it, so it can be run from anywhere.
+It reads the files the program needs, and no others. The value printed is
+the file's own: an object of the fields it declares, or, if it declares
+none, its last expression. It is not the directory's.
+
+A `.gcsl` file in no module stands alone. A `.gcsls` file is a script,
+which stands alone wherever it is, and imports what it needs. See
+[Laying Out a Project](~gcsl2/getting-started/laying-out-a-project).
+
 ## Check the result
 
 The value is printed on standard output, and the command exits with status
@@ -91,7 +114,9 @@ error: division by zero
 
 Each diagnostic names the problem, points at the part of the program at
 fault, and suggests a fix where it can. A program given with `-e` is called
-`<program>` in the location, and one read from standard input `<stdin>`.
+`<program>` in the location, and one read from standard input `<stdin>`. A
+file is named by its path from the current directory, and a diagnostic
+about two files, such as a name declared in both, shows each.
 
 A warning, such as one for a binding that is never used, is shown on
 standard error too, but the program still runs.

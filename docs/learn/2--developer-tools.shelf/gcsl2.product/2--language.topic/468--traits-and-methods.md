@@ -184,9 +184,40 @@ a string's methods.
 
 ### Where an impl is written
 
-An `impl` is written at the top level of a file. Every `impl` is known
-before any code is checked, so a value has the same methods wherever it's
-used.
+An `impl` is written at the top level of a file. Every `impl` of a program
+is known before any of its code is checked.
+
+### Where an impl is visible
+
+An `impl` written in the directory where its type or its trait is declared
+is found everywhere, and so is one in the
+[prelude](~gcsl2/language/the-prelude). Any other `impl` is an extension:
+it adds methods to a type that isn't yours, as `impl Int { … }` does, and
+is found only where its directory's names are. That is its own directory,
+the directories below it, and files that import its directory. See
+[Modules](~gcsl2/language/modules).
+
+An extension that isn't in scope is named when its method is not found:
+
+```text
+error: `.` reads a field of an object, not of an `Int`
+  ╭▸ elsewhere/d.gcsl:1:3
+  │
+1 │ 5.twice()
+  │ ┬ ━━━━━
+  │ │
+  │ this is an `Int`
+  │
+  ╰ help: an `impl` in `ext` gives it a method `twice`, which is found only where that directory is in scope: import it
+```
+
+- A type's own method wins over an extension's of the same name, and the
+  extension's is reported with a warning where it is declared.
+- Two extensions in scope that give one type a method of one name are an
+  error at the call.
+- A value whose type is a trait, a type parameter, an enum or `Any` finds
+  its method among every `impl`, when the program runs: it was given that
+  type where an `impl` made it fit.
 
 ## A trait as a type
 

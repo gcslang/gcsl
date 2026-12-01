@@ -14,11 +14,14 @@ types for other fields, callable types and narrowing; type declarations,
 generic functions, distinct types, ascriptions, enums and implicit enums;
 types as values; traits, `impl` blocks and methods, with a prelude written
 in GCSL; objects whose keys can be any value that can be compared, and
-which can be compared; and failure, with `throw`, `try` and `catch`,
-`assert`, and the errors each definition can throw inferred. Values are
-computed only when something needs them, including in branches, loops and
-calls that change bindings, and a failure is still handled where its code
-is written.
+which can be compared; failure, with `throw`, `try` and `catch`,
+`assert`, and the errors each definition can throw inferred; and modules,
+directories with a `mod.gcsl` marker file whose files share a scope, with
+`import` and `export`, private names, dotted declarations, sealed types,
+and `impl`s found where they are in scope. Values are computed only when
+something needs them, including in branches, loops, calls that change
+bindings and other files, and a failure is still handled where its code is
+written.
 
 ```console
 $ gcsl2 run -e 'width = 3; height = 4; area = width * height'
@@ -31,6 +34,8 @@ $ gcsl2 run -e 'impl Int { fn twice(): Int { this * 2 } }; 21.twice()'
 42
 $ gcsl2 run -e 'let xs: List<Int> = [1, 2]; try xs[5] catch err { Error::IndexOutOfRange => 0 }'
 0
+$ gcsl2 run build/pkgs/curl/package.gcsl
+{ name = "curl"; label = "curl-1.0"; needs = ["zlib-1.0"] }
 ```
 
 ## Layout
@@ -43,7 +48,8 @@ $ gcsl2 run -e 'let xs: List<Int> = [1, 2]; try xs[5] catch err { Error::IndexOu
   programs.
 - `crates/gcsl2-runtime`: values, the programs the checker produces, and
   the evaluator that runs them.
-- `crates/gcsl2`: the stages run in order, for programs that embed GCSL.
+- `crates/gcsl2`: the stages run in order, for programs that embed GCSL,
+  with loading a file's module and imports through a provisional `Host`.
 - `crates/gcsl2-cli`: the `gcsl2` command.
 - `docs/learn`: the Learn documentation, a Trail site of its own. It is not
   merged into the Peios Learn site yet.

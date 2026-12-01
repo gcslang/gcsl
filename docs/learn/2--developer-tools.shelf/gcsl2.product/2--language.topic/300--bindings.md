@@ -32,7 +32,9 @@ height = 50 + border * 2
 ```
 
 This file declares two fields, `width` and `height`, and a local, `border`,
-which its object doesn't include.
+which its object doesn't include. In a [module](~gcsl2/language/modules),
+where the files of a directory share one scope, a local at the top level of
+a file is private to that file.
 
 `=` needs a space on each side, like every operator. A name can end in `+`
 or `-`, so `x+= 1` would otherwise read as a declaration of `x+`.
