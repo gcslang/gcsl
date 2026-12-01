@@ -66,7 +66,7 @@ use gcsl2_syntax::name;
 
 use crate::expr::{Operand, quoted};
 use crate::function::{DefId, Owner};
-use crate::named::{TypeBinding, shown_name};
+use crate::named::{Role, TypeBinding, shown_name};
 use crate::test::Test;
 use crate::ty::{DefKind, FnTy, NamedTy, ParamTy, TypeDef, TypeVar};
 use crate::{Checker, SlotAt, Ty, Typed};
@@ -314,7 +314,7 @@ impl Checker {
     /// [`resolve_trait`](Self::resolve_trait), once every type of the
     /// block is declared.
     pub(crate) fn declare_trait(&mut self, def: &Arc<TypeDef>, list: &MemberList, span: Span) {
-        let this = Arc::new(TypeVar::new("This".into()));
+        let this = self.type_var_at(span, Role::TraitThis);
         this.set_bound(Ty::Named(Arc::new(NamedTy::new(def.clone(), Vec::new()))));
         let mut members: Vec<TraitMember> = Vec::new();
         for syntax in list.members() {
@@ -493,7 +493,7 @@ impl Checker {
     ) {
         self.enum_traits.insert(family.id(), trait_def.clone());
         let ty = Ty::Named(Arc::new(NamedTy::new(family.clone(), Vec::new())));
-        let this = Arc::new(TypeVar::new("This".into()));
+        let this = self.type_var_at(span, Role::BoundThis);
         this.set_bound(ty.clone());
         self.impls.push(ImplInfo {
             trait_def: Some(trait_def),
@@ -639,7 +639,7 @@ impl Checker {
             .map(|var| (var.id(), var.bound().clone()))
             .collect();
         let bounded = ty.substitute(&bounds);
-        let this = Arc::new(TypeVar::new("This".into()));
+        let this = self.type_var_at(span, Role::ImplThis);
         this.set_bound(ty.clone());
         let index = self.impls.len();
         // Found everywhere if it is written where its type or its trait is
@@ -697,7 +697,7 @@ impl Checker {
 
     /// Declares `Debug` for every value, which the language provides.
     pub(crate) fn declare_native_debug(&mut self, debug: Arc<TypeDef>, span: Span) {
-        let this = Arc::new(TypeVar::new("This".into()));
+        let this = self.type_var_at(span, Role::NativeThis);
         self.impls.push(ImplInfo {
             trait_def: Some(debug),
             ty: Ty::Any,

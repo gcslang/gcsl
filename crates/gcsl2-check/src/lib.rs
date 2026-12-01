@@ -284,6 +284,7 @@ impl Checker {
             generic_log: Vec::new(),
             instances_checking: 0,
             type_defs: Vec::new(),
+            declared_at: std::collections::HashMap::new(),
             recursive_coercions: Vec::new(),
             prechecked: Vec::new(),
             generic_ok: None,
@@ -495,6 +496,11 @@ pub(crate) struct Checker {
     /// Every type declared, whose meanings are forgotten when checking
     /// ends.
     type_defs: Vec<std::sync::Arc<ty::TypeDef>>,
+    /// Each type declared, and each type parameter, by where it is
+    /// written, so that one written once is one type however many times
+    /// it is checked, as the body of a loop is: see
+    /// [`Checker::type_def_at`].
+    declared_at: std::collections::HashMap<(Span, named::Role), named::Declared>,
     /// The conversions made for types that refer to themselves, and where
     /// each is in the program's table.
     recursive_coercions: Vec<(Ty, u32)>,

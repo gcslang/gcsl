@@ -11,6 +11,17 @@
 //! refer to itself only through a structure, such as a field or a list's
 //! items: `type Tree = { children: List<Tree> }` holds trees, but `type A
 //! = A | Int` names nothing, and is reported.
+//!
+//! # A type is where it is written
+//!
+//! A type declaration, and a type parameter, is one type wherever and
+//! however often it is checked: the body of a loop, which is checked on
+//! trial until the types of its bindings settle, declares the types
+//! written in it each time, and each time gets the same ones. So a value of
+//! a type declared in a loop's body, kept from one iteration to the next,
+//! has one type, as it would if the type were declared outside. The
+//! checker keeps each by where it is written: see
+//! [`Checker::type_def_at`] and [`Checker::type_var_at`].
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -39,6 +50,70 @@ pub(crate) enum TypeBinding {
     Type,
     /// A declared type.
     Decl(Arc<TypeDef>),
+}
+
+/// What a type, or a type parameter, made where it is written is: one
+/// place can make more than one.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum Role {
+    /// The type a declaration's name declares.
+    Type,
+    /// The trait written inline as an enum's bound.
+    InlineTrait,
+    /// The type parameter of this name.
+    Param(Arc<str>),
+    /// The `This` of a trait.
+    TraitThis,
+    /// The `This` of an `impl`.
+    ImplThis,
+    /// The `This` of the `impl` an enum's bound by a trait makes.
+    BoundThis,
+    /// The `This` of the language's `impl` of `Debug`.
+    NativeThis,
+}
+
+/// A type or a type parameter, kept by where it is written.
+#[derive(Clone, Debug)]
+pub(crate) enum Declared {
+    Type(Arc<TypeDef>),
+    Var(Arc<TypeVar>),
+}
+
+impl Checker {
+    /// The type declared at `span` as `role`, which `make` makes the first
+    /// time it is declared; and whether it was made now. See the [module
+    /// documentation](self).
+    pub(crate) fn type_def_at(
+        &mut self,
+        span: Span,
+        role: Role,
+        make: impl FnOnce() -> TypeDef,
+    ) -> (Arc<TypeDef>, bool) {
+        if let Some(Declared::Type(def)) = self.declared_at.get(&(span, role.clone())) {
+            return (def.clone(), false);
+        }
+        let def = Arc::new(make());
+        self.type_defs.push(def.clone());
+        self.declared_at
+            .insert((span, role), Declared::Type(def.clone()));
+        (def, true)
+    }
+
+    /// The type parameter written at `span` as `role`: see
+    /// [`type_def_at`](Self::type_def_at).
+    pub(crate) fn type_var_at(&mut self, span: Span, role: Role) -> Arc<TypeVar> {
+        if let Some(Declared::Var(var)) = self.declared_at.get(&(span, role.clone())) {
+            return var.clone();
+        }
+        let name: Arc<str> = match &role {
+            Role::Param(name) => name.clone(),
+            _ => "This".into(),
+        };
+        let var = Arc::new(TypeVar::new(name));
+        self.declared_at
+            .insert((span, role), Declared::Var(var.clone()));
+        var
+    }
 }
 
 /// The types a block or a unit declares, whose names are declared and
@@ -274,16 +349,18 @@ impl Checker {
             };
             let is_enum = matches!(kind, DefKind::Enum { .. });
             let distinct = matches!(kind, DefKind::Distinct);
-            let def = Arc::new(TypeDef::new(name.clone(), params, kind));
-            self.type_defs.push(def.clone());
+            let (def, _) = self.type_def_at(span, Role::Type, || {
+                TypeDef::new(name.clone(), params, kind)
+            });
             self.note_type_unit(&def);
             self.note_sealed(decl, &def, distinct);
             if let Some(list) = &trait_members {
                 if is_enum {
                     // A trait written as an enum's bound, which the enum's
                     // name stands for in an `impl`.
-                    let bound = Arc::new(TypeDef::new(name.clone(), Vec::new(), DefKind::Trait));
-                    self.type_defs.push(bound.clone());
+                    let (bound, _) = self.type_def_at(span, Role::InlineTrait, || {
+                        TypeDef::new(name.clone(), Vec::new(), DefKind::Trait)
+                    });
                     self.note_type_unit(&bound);
                     self.declare_trait(&bound, list, span);
                     inline_traits.insert(def.id(), bound);
@@ -363,15 +440,16 @@ impl Checker {
                 continue;
             }
             seen.insert((None, name.clone()), span);
-            let def = Arc::new(TypeDef::new(
-                name.clone(),
-                Vec::new(),
-                DefKind::Member {
-                    family,
-                    implicit: false,
-                },
-            ));
-            self.type_defs.push(def.clone());
+            let (def, _) = self.type_def_at(span, Role::Type, || {
+                TypeDef::new(
+                    name.clone(),
+                    Vec::new(),
+                    DefKind::Member {
+                        family,
+                        implicit: false,
+                    },
+                )
+            });
             self.note_type_unit(&def);
             self.note_sealed(&decl, &def, true);
             self.declare_type_binding(name, span, TypeBinding::Decl(def.clone()));
@@ -558,7 +636,8 @@ impl Checker {
                 ));
                 continue;
             }
-            vars.push(Arc::new(TypeVar::new(name)));
+            let span = self.span(param.syntax());
+            vars.push(self.type_var_at(span, Role::Param(name)));
         }
         vars
     }

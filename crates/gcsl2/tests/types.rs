@@ -46,6 +46,23 @@ macro_rules! failures {
     };
 }
 
+/// A type declared in a loop's body is one type, however many times the
+/// body is checked, so a value of it kept from one iteration to the next
+/// has one type.
+#[test]
+fn a_type_declared_in_a_loop_body_is_one_type() {
+    values(&[
+        (
+            "let mut last = none\nfor i in 0..3 {\n    type P = enum\n    type P::A = { a: Int }\n    let p: P = P::A{ a = i }\n    last := p\n}\nmatch last { None => 0; Any => 1 }",
+            "1",
+        ),
+        (
+            "fn keep<T>(x: T): T { x }\nlet mut kept = 0\nfor i in 0..3 {\n    type Box = distinct { n: Int }\n    let b = Box{ { n = i } }\n    kept := keep(b)\n}\nmatch kept { Int => 0; Any => 1 }",
+            "1",
+        ),
+    ]);
+}
+
 #[test]
 fn aliases_name_types() {
     values(&[
