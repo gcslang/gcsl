@@ -217,6 +217,40 @@ A block after a call's parentheses must start on the same line. A block
 after the condition of an `if` or a loop is always its body, so
 `if ready(x) { … }` calls `ready(x)` and runs the block if it is `true`.
 
+## Callable parameters
+
+A parameter whose type is a callable is call-only, unless it is declared
+`escaping`. A call-only parameter can only be called, or given to another
+call-only parameter. It can't be stored, returned, or given to an
+`escaping` parameter.
+
+In exchange, a lambda given to a call-only parameter runs in place: it can
+change the bindings of the code that gives it.
+
+```gcsl
+fn each(items: List<Int>, body: (Int): {}) { for item in items { body(item) } }
+let mut total = 0
+each([1, 2, 3]) { x => total += x }
+total    # 6
+```
+
+The calls stay lazy: they run when something reads a binding they change.
+A binding changed this way has, after the call, the union of the types the
+calls can give it, widened, as a binding a loop changes has. See
+[Loops](~gcsl2/language/loops).
+
+A lambda that can be stored, such as one given to an `escaping` parameter
+or held in a binding, can't change the bindings around it:
+
+```gcsl
+fn remember(escaping action: (): Int) { action }
+let later = remember(() => 42)
+later()    # 42
+```
+
+A lambda given where a callable that gives `{}` is expected gives `{}`,
+whatever its last expression is, as `body` above does.
+
 ## Calls are lazy
 
 A call runs when its result is first needed, and computes only the
