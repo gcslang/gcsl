@@ -483,6 +483,15 @@ fn spreads_of_lists_and_none() {
         // The items are computed, to know their fields, but the fields are
         // not.
         ("{ ...[{ a = 1 // 0 }]; b = 2 }.b", "2"),
+        // An item of a type parameter's gives every field it has.
+        (
+            "fn f<T: { a: Int }>(xs: List<T>) { { ...xs; c = 1 } }\nf([{ a = 1; b = 2 }, { a = 3 }])",
+            "{ a = 3; b = 2; c = 1 }",
+        ),
+        (
+            "fn f<T: { a: Int }>(x: T?) { { ...x; c = 1 } }\n[f({ a = 1; b = 2 }), f(none)]",
+            "[{ a = 1; b = 2; c = 1 }, { c = 1 }]",
+        ),
     ]);
 }
 
@@ -1974,6 +1983,7 @@ failures! {
     spread_of_a_list_of_numbers: "{ ...[1, 2] }",
     spread_of_a_list_of_lists: "{ ...[[{ a = 1 }]] }",
     field_above_a_spread_of_a_list_that_can_replace_it: "let more = [{ a = 1 }]\n{ a = 0; ...more }",
+    field_above_a_spread_of_a_list_of_a_type_parameter: "fn f<T: { a: Int }>(xs: List<T>) { { b = 1; ...xs } }\nf([{ a = 1; b = 2 }])",
 
     // Strings.
     adding_a_number_to_a_string: r#""total: " + 1"#,

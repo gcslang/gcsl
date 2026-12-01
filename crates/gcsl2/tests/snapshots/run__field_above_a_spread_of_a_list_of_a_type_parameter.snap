@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"fn f<T: { a: Int }>(xs: List<T>) { { b = 1; ...xs } }\\nf([{ a = 1; b = 2 }])\")"
+---
+error: a field declared above this spread could be replaced by it, and its name would not say which value it has
+  ╭▸ input:1:38
+  │
+1 │ fn f<T: { a: Int }>(xs: List<T>) { { b = 1; ...xs } }
+  │                                      ━      ───── this spread can have any fields
+  │
+  ╰ help: declare the field after the spread

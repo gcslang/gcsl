@@ -1766,8 +1766,8 @@ impl Checker {
         let object_ty = match (typed.ty.as_object(), &typed.ty) {
             (Some(object_ty), _) => object_ty,
             (None, Ty::Error) => return,
-            (None, other) if let Some(objects) = spread_items(other) => {
-                self.spread_items(typed.node, &objects, span);
+            (None, other) if let Some(items) = spread_items(other) => {
+                self.spread_items(typed.node, items, span);
                 return;
             }
             (None, other) => {
@@ -2112,20 +2112,19 @@ impl Checker {
     }
 
     /// `...value`, where `value` is `none` or a list of objects, or may be
-    /// either or an object, whose types are `objects`: it adds the fields
-    /// of each object in turn, or none, so which fields it adds is not
-    /// known, and each of the objects' fields may be one.
-    fn spread_items(
-        &mut self,
-        node: Option<gcsl2_runtime::ir::NodeId>,
-        objects: &[Arc<ObjectTy>],
-        span: Span,
-    ) {
-        if objects.is_empty() {
+    /// either or an object, whose items are `items`: it adds the fields of
+    /// each object in turn, or none, so which fields it adds is not known,
+    /// and each of the objects' fields may be one. An item that is a type
+    /// parameter's value can have any fields.
+    fn spread_items(&mut self, node: Option<gcsl2_runtime::ir::NodeId>, items: Items, span: Span) {
+        if items.objects.is_empty() && items.vars.is_empty() {
             return;
         }
-        let mut fields = OpenFields::default();
-        for object in objects {
+        let mut fields = OpenFields {
+            vars: items.vars,
+            ..OpenFields::default()
+        };
+        for object in &items.objects {
             fields.vars.extend(object.spreads().iter().cloned());
             fields
                 .rests
@@ -2540,24 +2539,51 @@ struct OpenFields {
     rests: Vec<(Ty, Ty)>,
 }
 
-/// The object types whose fields a spread of a value of type `ty` adds, if
-/// it is `none`, a list of objects, or a union of those and objects: each
-/// item's fields, in turn, or none. `None` if a value of it can be
-/// anything else.
-fn spread_items(ty: &Ty) -> Option<Vec<Arc<ObjectTy>>> {
-    let mut objects = Vec::new();
-    for member in ty.operational().members().iter() {
-        if matches!(member, Ty::None) {
+/// What a spread of a value that may be `none` or a list adds the fields
+/// of: see [`spread_items`].
+struct Items {
+    /// The object types of the items, or of the value itself.
+    objects: Vec<Arc<ObjectTy>>,
+    /// The type parameters whose values are among them, which can have any
+    /// fields.
+    vars: Vec<Ty>,
+}
+
+impl Items {
+    /// Adds `ty`, the type of an item; `None` if a value of it can be other
+    /// than an object.
+    fn add(&mut self, ty: &Ty) -> Option<()> {
+        if let Ty::Var(var) = ty.unfold() {
+            if !var.is_spread() && !var.bound().is_object() {
+                return None;
+            }
+            self.vars.push(ty.clone());
+            return Some(());
+        }
+        self.objects.push(ty.as_object()?);
+        Some(())
+    }
+}
+
+/// The items whose fields a spread of a value of type `ty` adds, if it is
+/// `none`, a list of objects, or a union of those and objects: each item's
+/// fields, in turn, or none. `None` if a value of it can be anything else.
+fn spread_items(ty: &Ty) -> Option<Items> {
+    let mut items = Items {
+        objects: Vec::new(),
+        vars: Vec::new(),
+    };
+    for member in ty.members().iter() {
+        if matches!(member.unfold(), Ty::None) {
             continue;
         }
-        if let Some(object) = member.as_object() {
-            objects.push(object);
+        if items.add(member).is_some() {
             continue;
         }
         let element = member.element()?;
-        for item in element.operational().members().iter() {
-            objects.push(item.as_object()?);
+        for item in element.members().iter() {
+            items.add(item)?;
         }
     }
-    Some(objects)
+    Some(items)
 }
