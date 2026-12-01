@@ -172,6 +172,88 @@ pub(crate) struct Candidate {
     pub(crate) source: MethodSource,
 }
 
+/// The candidates for methods of one name, by what their `impl`s' types
+/// can fit and be fit by, so that finding a method looks only at those
+/// whose `impl` a value's type could fit: see [`declarations_reached`].
+/// Each list holds places in the name's candidates, in order.
+#[derive(Default)]
+pub(crate) struct MethodIndex {
+    /// Those whose `impl`'s type is a distinct type, an enum or an
+    /// explicit member, by its declaration's identity.
+    by_declaration: HashMap<usize, Vec<usize>>,
+    /// The rest.
+    others: Vec<usize>,
+    /// Each candidate, by the declarations its `impl`'s type can fit as
+    /// a distinct type, an enum or a member, unless it can fit any.
+    fitting: HashMap<usize, Vec<usize>>,
+    /// Those whose `impl`'s type can fit any.
+    fitting_any: Vec<usize>,
+}
+
+/// `lists` merged into one list of places, in order, each once.
+fn merged<'a>(lists: impl IntoIterator<Item = &'a Vec<usize>>) -> Vec<usize> {
+    let mut places: Vec<usize> = lists.into_iter().flatten().copied().collect();
+    places.sort_unstable();
+    places.dedup();
+    places
+}
+
+/// The declarations of distinct types, enums and members that a value of
+/// `ty` can be a value of, for fitting one of them: `false` if it could be
+/// any, as an error could, or if it cannot be told.
+///
+/// A type fits a distinct type, an enum or an explicit member only if it
+/// is that type, given types, a member of that enum, an error or `Never`,
+/// or a union of such, or if what it stands for does: an alias's meaning,
+/// or a distinct type's or member's payload, or an enum's bound. See
+/// `Fitting::fits` in [`ty`](crate::ty). So the declarations found by
+/// following those are the only ones it can fit. A member of an implicit
+/// enum fits by its name, and a type that refers to itself by unfolding,
+/// so neither is followed.
+fn declarations_reached(ty: &Ty, found: &mut Vec<usize>, depth: usize) -> bool {
+    match ty {
+        Ty::Error | Ty::Never => false,
+        Ty::Union(members) => {
+            !members.is_empty()
+                && members
+                    .iter()
+                    .all(|member| declarations_reached(member, found, depth))
+        }
+        Ty::Named(named) => {
+            let def = &named.def;
+            if def.is_implicit() || def.is_recursive() || depth > 32 {
+                return false;
+            }
+            if !def.is_alias() {
+                found.push(def.id());
+                if let Some(family) = def.family() {
+                    found.push(family.id());
+                }
+            }
+            declarations_reached(named.payload(), found, depth + 1)
+        }
+        _ => true,
+    }
+}
+
+/// The declarations `ty` can fit, as [`declarations_reached`] finds them,
+/// or `None` if it could fit any.
+fn reached(ty: &Ty) -> Option<Vec<usize>> {
+    let mut found = Vec::new();
+    declarations_reached(ty, &mut found, 0).then_some(found)
+}
+
+/// The declaration of `ty`, if it is a distinct type, an enum or an
+/// explicit member, which only what reaches it fits.
+fn nominal_declaration(ty: &Ty) -> Option<usize> {
+    match ty {
+        Ty::Named(named) if !named.def.is_alias() && !named.def.is_implicit() => {
+            Some(named.def.id())
+        }
+        _ => None,
+    }
+}
+
 /// The methods of one name the values of a type have.
 pub(crate) enum Lookup {
     /// None of them has one.
@@ -704,9 +786,14 @@ impl Checker {
     /// trait's default.
     fn index_methods(&mut self) {
         let mut index: HashMap<Arc<str>, Vec<Candidate>> = HashMap::new();
+        let mut statics: HashMap<Arc<str>, Vec<usize>> = HashMap::new();
         for (position, info) in self.impls.iter().enumerate() {
             for method in &info.methods {
                 if method.is_static {
+                    let positions = statics.entry(method.name.clone()).or_default();
+                    if positions.last() != Some(&position) {
+                        positions.push(position);
+                    }
                     continue;
                 }
                 index
@@ -739,16 +826,71 @@ impl Checker {
                     });
             }
         }
+        self.method_index = index
+            .iter()
+            .map(|(name, candidates)| {
+                let mut found = MethodIndex::default();
+                for (place, candidate) in candidates.iter().enumerate() {
+                    let bounded = &self.impls[candidate.index].bounded;
+                    match nominal_declaration(bounded) {
+                        Some(id) => found.by_declaration.entry(id).or_default().push(place),
+                        None => found.others.push(place),
+                    }
+                    match reached(bounded) {
+                        Some(ids) => {
+                            for id in ids {
+                                let places = found.fitting.entry(id).or_default();
+                                if places.last() != Some(&place) {
+                                    places.push(place);
+                                }
+                            }
+                        }
+                        None => found.fitting_any.push(place),
+                    }
+                }
+                (name.clone(), found)
+            })
+            .collect();
         self.methods = index;
+        self.statics = statics;
     }
 
     /// Reports `impl`s of one trait that both apply to some value, and
     /// methods of one name in `impl` blocks of types that share values,
     /// neither more specific than the other.
     fn report_conflicts(&mut self) {
-        let count = self.impls.len();
-        for later in 0..count {
-            for earlier in 0..later {
+        // Two `impl`s, each for a distinct type, an enum or a member, share
+        // values only if one's type fits the other's, so only if one's
+        // declaration is reached from the other's type: only those pairs,
+        // and those with any other `impl`, are compared, in the same order.
+        let shapes: Vec<Option<(usize, Vec<usize>)>> = self
+            .impls
+            .iter()
+            .map(|info| Some((nominal_declaration(&info.bounded)?, reached(&info.bounded)?)))
+            .collect();
+        let mut by_declaration: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut reaching: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut others: Vec<usize> = Vec::new();
+        for (later, shape) in shapes.iter().enumerate() {
+            let earlier_ones = match shape {
+                Some((id, ids)) => {
+                    let found = merged(
+                        std::iter::once(&others)
+                            .chain(ids.iter().filter_map(|id| by_declaration.get(id)))
+                            .chain(reaching.get(id)),
+                    );
+                    by_declaration.entry(*id).or_default().push(later);
+                    for reached in ids {
+                        reaching.entry(*reached).or_default().push(later);
+                    }
+                    found
+                }
+                None => {
+                    others.push(later);
+                    (0..later).collect()
+                }
+            };
+            for earlier in earlier_ones {
                 let (a, b) = (&self.impls[earlier], &self.impls[later]);
                 if a.kind != ImplKind::Written || b.kind != ImplKind::Written {
                     continue;
@@ -1235,41 +1377,46 @@ impl Checker {
         name: &str,
         allowed: &dyn Fn(&ImplInfo) -> bool,
     ) -> Lookup {
-        let Some(all) = self.methods.get(name) else {
+        let (Some(all), Some(index)) = (self.methods.get(name), self.method_index.get(name)) else {
             return Lookup::None;
         };
         let restrict = !found_by_value(ty);
-        let all: Vec<Candidate> = all
-            .iter()
-            .copied()
-            .filter(|candidate| {
-                let info = &self.impls[candidate.index];
-                !info.broken && (!restrict || self.visible(info)) && allowed(info)
-            })
-            .collect();
-        if all.is_empty() {
-            return Lookup::None;
-        }
+        let passes = |place: &usize| {
+            let info = &self.impls[all[*place].index];
+            !info.broken && (!restrict || self.visible(info)) && allowed(info)
+        };
         let mut chosen: Vec<Candidate> = Vec::new();
         let mut lacking: Vec<Ty> = Vec::new();
         let mut any = false;
         for member in receiver_members(ty) {
-            let covering: Vec<Candidate> = all
+            // Only the `impl`s whose types the member can fit, as far as
+            // their declarations tell.
+            let places = match reached(&member) {
+                Some(ids) => merged(
+                    std::iter::once(&index.others)
+                        .chain(ids.iter().filter_map(|id| index.by_declaration.get(id))),
+                ),
+                None => (0..all.len()).collect(),
+            };
+            let covering: Vec<Candidate> = places
                 .iter()
-                .copied()
+                .filter(|place| passes(place))
+                .map(|place| all[*place])
                 .filter(|candidate| member.fits(&self.impls[candidate.index].bounded))
                 .collect();
-            let is_enum = matches!(&member, Ty::Named(named) if matches!(named.def.kind, DefKind::Enum { .. }));
-            let inside: Vec<Candidate> = if is_enum {
-                all.iter()
-                    .copied()
-                    .filter(|candidate| {
-                        let bounded = &self.impls[candidate.index].bounded;
-                        bounded.fits(&member) && !member.fits(bounded)
-                    })
-                    .collect()
-            } else {
-                Vec::new()
+            let inside: Vec<Candidate> = match &member {
+                Ty::Named(named) if matches!(named.def.kind, DefKind::Enum { .. }) => merged(
+                    std::iter::once(&index.fitting_any).chain(index.fitting.get(&named.def.id())),
+                )
+                .iter()
+                .filter(|place| passes(place))
+                .map(|place| all[*place])
+                .filter(|candidate| {
+                    let bounded = &self.impls[candidate.index].bounded;
+                    bounded.fits(&member) && !member.fits(bounded)
+                })
+                .collect(),
+                _ => Vec::new(),
             };
             match self.most_specific(&covering) {
                 Err((a, b)) => return Lookup::Ambiguous(member, a, b),
@@ -1563,7 +1710,8 @@ impl Checker {
     /// `ty.name`, where `ty` is a type: its `static fn` of that name, if it
     /// has one.
     fn static_member(&mut self, ty: &Ty, name: &str, span: Span) -> Option<Typed> {
-        let found = self.impls.iter().find_map(|info| {
+        let found = self.statics.get(name)?.iter().find_map(|&position| {
+            let info = &self.impls[position];
             if info.broken || !self.visible(info) {
                 return None;
             }

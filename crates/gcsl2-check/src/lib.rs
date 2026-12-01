@@ -198,21 +198,23 @@ impl Checker {
     ) -> Self {
         let modules = std::sync::Arc::new(modules);
         let mut sources = std::collections::HashMap::new();
-        let mut syntax_errors = Vec::new();
+        let mut syntax_errors: std::collections::HashMap<FileId, Vec<_>> =
+            std::collections::HashMap::new();
         let mut too_deep = false;
         for (_, unit) in modules.units() {
             for unit_file in &unit.files {
                 sources.insert(unit_file.file, unit_file.parse.syntax());
-                syntax_errors.extend(
-                    unit_file
-                        .parse
-                        .diagnostics()
-                        .iter()
-                        .filter(|diagnostic| diagnostic.is_error())
-                        .map(|diagnostic| diagnostic.primary.span),
-                );
+                for diagnostic in unit_file.parse.diagnostics() {
+                    if diagnostic.is_error() {
+                        let span = diagnostic.primary.span;
+                        syntax_errors.entry(span.file).or_default().push(span.range);
+                    }
+                }
                 too_deep |= unit_file.parse.nested_too_deeply();
             }
+        }
+        for errors in syntax_errors.values_mut() {
+            errors.sort_by_key(|range| (range.start(), range.end()));
         }
         if let Some((prelude_file, prelude)) = prelude {
             sources.insert(prelude_file, prelude.syntax());
@@ -292,6 +294,8 @@ impl Checker {
             traits: std::collections::HashMap::new(),
             impls: Vec::new(),
             methods: std::collections::HashMap::new(),
+            statics: std::collections::HashMap::new(),
+            method_index: std::collections::HashMap::new(),
             enum_traits: std::collections::HashMap::new(),
             traits_ready: false,
             members_to_check: Vec::new(),
@@ -373,8 +377,9 @@ pub(crate) struct Checker {
     file: FileId,
     /// The file's syntax tree, for reading the source around a node.
     source: SyntaxNode,
-    /// Where the syntax errors are, in every file.
-    syntax_errors: Vec<Span>,
+    /// Where the syntax errors are, by file, each file's in order of where
+    /// they start.
+    syntax_errors: std::collections::HashMap<FileId, Vec<gcsl2_diagnostics::TextRange>>,
     /// The program's units: see [`module`](crate::module).
     modules: std::sync::Arc<Modules>,
     /// What is known about each unit, by its identifier.
@@ -508,6 +513,12 @@ pub(crate) struct Checker {
     /// The `impl`s that give a method of each name, once every `impl` is
     /// known.
     methods: std::collections::HashMap<std::sync::Arc<str>, Vec<traits::Candidate>>,
+    /// The candidates in `methods` for each name, by what their `impl`s'
+    /// types can fit.
+    method_index: std::collections::HashMap<std::sync::Arc<str>, traits::MethodIndex>,
+    /// The `impl`s that give a `static fn` of each name, by their places
+    /// in `impls`, in order, once every `impl` is known.
+    statics: std::collections::HashMap<std::sync::Arc<str>, Vec<usize>>,
     /// The trait each enum bounded by one is bounded by, by the enum's
     /// identity.
     enum_traits: std::collections::HashMap<usize, std::sync::Arc<ty::TypeDef>>,

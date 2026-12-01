@@ -1032,13 +1032,9 @@ impl Checker {
     /// error in it. The parser may then have lost code that uses or changes
     /// the binding, so it is not reported as unused or unchanged.
     fn near_syntax_error(&self, span: Span) -> bool {
-        if !self
-            .syntax_errors
-            .iter()
-            .any(|error| error.file == span.file)
-        {
+        let Some(errors) = self.syntax_errors.get(&span.file) else {
             return false;
-        }
+        };
         let Some(source) = self.sources.get(&span.file) else {
             return false;
         };
@@ -1047,9 +1043,13 @@ impl Checker {
             .ancestors()
             .find(|node| matches!(node.kind(), SyntaxKind::BlockExpr | SyntaxKind::Root));
         let range = block.map_or_else(|| source.text_range(), |block| block.text_range());
-        self.syntax_errors
+        // The errors are in order of where they start: look only at those
+        // that start in the block.
+        let first = errors.partition_point(|error| error.start() < range.start());
+        errors[first..]
             .iter()
-            .any(|error| error.file == span.file && range.contains_range(error.range))
+            .take_while(|error| error.start() <= range.end())
+            .any(|error| range.contains_range(*error))
     }
 
     /// `x = 1`, `let x = 1`, and their `mut` forms.
