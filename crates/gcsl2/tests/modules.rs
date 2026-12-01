@@ -666,8 +666,13 @@ fn a_hosts_extension_has_its_own_prelude_and_marker() {
         ("/proj/plain/a.gcsl", "x = step(\"a\")"),
     ];
     let mut sources = SourceMap::new();
-    let outcome = run_file(&mut sources, &host(&files), &jig, "/proj/build.jig".as_ref())
-        .expect("the file can be read");
+    let outcome = run_file(
+        &mut sources,
+        &host(&files),
+        &jig,
+        "/proj/build.jig".as_ref(),
+    )
+    .expect("the file can be read");
     assert!(
         outcome.diagnostics.is_empty(),
         "{}",
@@ -678,8 +683,13 @@ fn a_hosts_extension_has_its_own_prelude_and_marker() {
         Some("[\"step proj\", 8]".to_owned())
     );
     let mut sources = SourceMap::new();
-    let outcome = run_file(&mut sources, &host(&files), &jig, "/proj/plain/a.gcsl".as_ref())
-        .expect("the file can be read");
+    let outcome = run_file(
+        &mut sources,
+        &host(&files),
+        &jig,
+        "/proj/plain/a.gcsl".as_ref(),
+    )
+    .expect("the file can be read");
     insta::assert_snapshot!(render(&outcome.diagnostics, &sources, Color::Never));
     // Without the host, `MOD.jig` is no marker, and a `.jig` file stands
     // alone.

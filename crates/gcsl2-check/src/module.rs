@@ -809,8 +809,8 @@ impl Checker {
                 }
                 let public = &mut self.units[unit.index()].public;
                 for (name, span) in names {
-                    if !public.contains_key(&name) {
-                        public.insert(name, span);
+                    if let std::collections::hash_map::Entry::Vacant(entry) = public.entry(name) {
+                        entry.insert(span);
                         added = true;
                     }
                 }

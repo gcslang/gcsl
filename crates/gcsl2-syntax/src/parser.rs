@@ -1798,7 +1798,7 @@ impl Parser<'_> {
         self.start(K::Import);
         let keyword = self.current_range();
         self.bump();
-        if self.from_follows() {
+        if self.names_listed() {
             if self.current() == K::Star {
                 self.bump();
             } else {
@@ -1837,7 +1837,7 @@ impl Parser<'_> {
 
     /// Whether the word `from` is on the rest of the line, set apart by a
     /// space, so that an import lists names before it.
-    fn from_follows(&self) -> bool {
+    fn names_listed(&self) -> bool {
         let (mut index, mut offset) = self.next_significant();
         while let Some(token) = self.tokens.get(index) {
             let text = &self.text[offset as usize..(offset + token.len) as usize];

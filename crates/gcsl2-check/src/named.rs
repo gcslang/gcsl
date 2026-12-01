@@ -735,10 +735,10 @@ impl Checker {
                 }
                 if report && ty != Ty::Error {
                     self.report(
-                        Diagnostic::error(format!("{} is not a type", quoted(&text)), span)
+                        Diagnostic::error(format!("{} is not a type", quoted(text)), span)
                             .with_label(
                                 self.scopes.bindings[id.0].name_span,
-                                format!("{} is declared here", quoted(&text)),
+                                format!("{} is declared here", quoted(text)),
                             )
                             .with_note(format!("it is {}", ty.with_article())),
                     );
