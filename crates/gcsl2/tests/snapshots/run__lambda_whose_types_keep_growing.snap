@@ -1,0 +1,18 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let grow = (g, x) => g(g, [x])\\ngrow(grow, 1)\")"
+---
+error: the body of `(g, x) => …` does not work with these arguments
+  ╭▸ input:2:1
+  │
+1 │ let grow = (g, x) => g(g, [x])
+  │            ┬─────────┬────────
+  │            │         │
+  │            │         too many lambdas are checked for calls one inside another
+  │            │         the body of `(g, x) => …` does not work with these arguments
+  │            the lambda is written here
+2 │ grow(grow, 1)
+  │ ━━━━━━━━━━━━━
+  │
+  ├ note: here `g` is `(g, x) => …` and `x` is `Int`
+  ╰ note: its body does not decide its parameters' types, so it is checked at each call, with the types of the call's arguments

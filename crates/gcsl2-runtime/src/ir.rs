@@ -32,6 +32,12 @@
 //! So a function never captures itself, and functions that call each other
 //! read what each of them needs: the slots a body reads are found by
 //! repeating the search until nothing more is found.
+//!
+//! A lambda that the checker checks at each call has a body for each set of
+//! types it is called with, its instances, and one that stands for it,
+//! which never runs. Its value captures what any instance reads, and a call
+//! runs the instance for its types with those captures: see
+//! [`NodeKind::Specialize`].
 
 use std::sync::Arc;
 
@@ -52,7 +58,9 @@ impl BodyId {
     /// The file's body, which the program's root runs in.
     pub const ROOT: BodyId = BodyId(0);
 
-    fn index(self) -> usize {
+    /// Its position among the program's bodies, which are numbered in the
+    /// order they are begun.
+    pub fn index(self) -> usize {
         self.0 as usize
     }
 }
@@ -117,6 +125,12 @@ pub struct Body {
     stateful: bool,
     /// For a function's body, how the function is called.
     shape: Option<Arc<CallShape>>,
+    /// For an instance of a lambda checked at each call, the body that
+    /// stands for the lambda, whose captures it shares.
+    instance_of: Option<BodyId>,
+    /// For a body that stands for a lambda checked at each call, its
+    /// instances.
+    instances: Vec<BodyId>,
     /// The slots each initializer can read, in order, sorted. Filled in by
     /// [`ProgramBuilder::finish`].
     captures: Vec<Box<[SlotRef]>>,
@@ -673,6 +687,16 @@ pub enum NodeKind {
     },
     /// A value converted to the type it is given; see [`Coercion`].
     Coerce(NodeId, Arc<Coercion>),
+    /// The function `function` gives, a lambda checked at each call, with
+    /// its body for one call's types of arguments: `body`, one of the
+    /// lambda's instances. It keeps its captured values, which are those
+    /// every instance reads: see [`ProgramBuilder::set_instance_of`].
+    Specialize {
+        /// The lambda.
+        function: NodeId,
+        /// The instance's body.
+        body: BodyId,
+    },
     /// A function: the body `body`, with the slots its body reads from
     /// around it, which are those of the body `up` bodies out from this
     /// node's, as that body's code refers to them. If `this` is given, the
@@ -764,6 +788,9 @@ impl NodeKind {
             | NodeKind::CheckLength { list: operand, .. }
             | NodeKind::HasLength { list: operand, .. }
             | NodeKind::Coerce(operand, _)
+            | NodeKind::Specialize {
+                function: operand, ..
+            }
             | NodeKind::FieldNamed {
                 object: operand, ..
             }
@@ -1150,6 +1177,43 @@ impl ProgramBuilder {
         self.bodies[body.index()].method = true;
     }
 
+    /// Makes `body` an instance of the lambda that `lambda` stands for: a
+    /// body for one call's types of arguments. A value of the lambda holds
+    /// the values that any of its instances reads, so each instance, and
+    /// the lambda's own body, which never runs, read the same ones.
+    ///
+    /// # Panics
+    ///
+    /// If `body` was begun before `lambda`: an instance is checked after
+    /// the lambda is made.
+    pub fn set_instance_of(&mut self, body: BodyId, lambda: BodyId) {
+        assert!(
+            lambda.index() < body.index(),
+            "an instance is begun after its lambda"
+        );
+        self.bodies[body.index()].instance_of = Some(lambda);
+        self.bodies[lambda.index()].instances.push(body);
+    }
+
+    /// Opens `bodies`, outermost first, in place of those open now, which
+    /// it returns: to add a lambda's instance to the body the lambda was
+    /// made in, which may have ended. [`reopen_only`](Self::reopen_only)
+    /// opens those again.
+    pub fn open_only(&mut self, bodies: Vec<BodyId>) -> Vec<BodyId> {
+        assert_eq!(bodies.first(), Some(&BodyId::ROOT), "the root is open");
+        std::mem::replace(&mut self.open, bodies)
+    }
+
+    /// Opens again the bodies [`open_only`](Self::open_only) replaced.
+    pub fn reopen_only(&mut self, bodies: Vec<BodyId>) {
+        self.open = bodies;
+    }
+
+    /// How many bodies there are.
+    pub fn body_count(&self) -> usize {
+        self.bodies.len()
+    }
+
     /// Records how the function whose body is `body` is called, for tests
     /// of its type.
     pub fn set_shape(&mut self, body: BodyId, shape: Arc<CallShape>) {
@@ -1276,6 +1340,18 @@ impl ProgramBuilder {
                         })
                     })
                     .collect();
+                // A lambda checked at each call, and each of its instances,
+                // read what any instance reads: a value of the lambda holds
+                // them for whichever instance a call runs. Instances are
+                // begun after their lambda, so are done before it here,
+                // and the search repeats until nothing changes.
+                let body = &self.bodies[index];
+                if let Some(lambda) = body.instance_of {
+                    outer.extend(self.bodies[lambda.index()].outer.iter());
+                }
+                for instance in &body.instances {
+                    outer.extend(self.bodies[instance.index()].outer.iter());
+                }
                 outer.sort_unstable();
                 outer.dedup();
                 let body = &mut self.bodies[index];

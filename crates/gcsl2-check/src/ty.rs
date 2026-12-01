@@ -51,6 +51,11 @@ pub enum Ty {
     Object(Arc<ObjectTy>),
     /// Callables.
     Function(Arc<FnTy>),
+    /// One lambda whose body does not decide its parameters' types, which
+    /// is checked at each call with the types of that call's arguments. It
+    /// fits only itself: given where a callable type is written, it is
+    /// checked for that type's parameters, and becomes a callable of it.
+    Lambda(Arc<LambdaTy>),
     /// The values of each member, with at least two members; see
     /// [`Ty::union`].
     Union(Arc<[Ty]>),
@@ -151,6 +156,28 @@ pub struct FnTy {
     pub pure: bool,
 }
 
+/// A lambda checked at each call: see [`Ty::Lambda`].
+#[derive(Clone, Debug)]
+pub struct LambdaTy {
+    /// Which lambda it is: where it is written, and the body of the
+    /// program it is made in, since a lambda inside another checked at
+    /// each call is made once for each of the other's instances.
+    pub(crate) id: (gcsl2_diagnostics::TextRange, gcsl2_runtime::ir::BodyId),
+    /// How diagnostics show it: its parameters, with the types of those
+    /// that have one, as in `(a, b: Int) => …`.
+    pub(crate) shown: Arc<str>,
+    /// How it is called, as a test of its type can tell.
+    pub(crate) shape: Arc<CallShape>,
+}
+
+impl PartialEq for LambdaTy {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for LambdaTy {}
+
 /// A parameter of a callable.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ParamTy {
@@ -247,8 +274,18 @@ impl FnTy {
 
 /// A note on why a callable of type `value` does not fit `expected`, if
 /// it is because a callable parameter of one is `escaping` and the other's
-/// is call-only.
+/// is call-only, or because it is a lambda checked at each call.
 pub(crate) fn escaping_note(value: &Ty, expected: &Ty) -> Option<&'static str> {
+    if let Ty::Lambda(_) = value {
+        return Some(
+            "its body does not decide its parameters' types, so it can only be called, or given where a callable type is written, which decides them",
+        );
+    }
+    if has_lambda(value) {
+        return Some(
+            "it holds a lambda whose body does not decide its parameters' types, which can only be given a callable type by itself, not inside another value",
+        );
+    }
     let (Ty::Function(value), Ty::Function(expected)) = (value, expected) else {
         return None;
     };
@@ -260,6 +297,18 @@ pub(crate) fn escaping_note(value: &Ty, expected: &Ty) -> Option<&'static str> {
         .then_some(
             "a call-only parameter and an `escaping` one are called differently, so a callable with one does not fit a type with the other",
         )
+}
+
+/// Whether a value of type `ty` can be, or hold, a lambda checked at each
+/// call.
+pub(crate) fn has_lambda(ty: &Ty) -> bool {
+    match ty {
+        Ty::Lambda(_) => true,
+        Ty::Union(members) | Ty::Tuple(members) => members.iter().any(has_lambda),
+        Ty::List(element) => has_lambda(element),
+        Ty::Object(object) => object.fields().iter().any(|(_, field)| has_lambda(field)),
+        _ => false,
+    }
 }
 
 impl Ty {
@@ -393,7 +442,11 @@ impl Ty {
     fn fits_in(&self, other: &Ty, strict: bool, convert: bool) -> bool {
         let fits = |a: &Ty, b: &Ty| a.fits_in(b, strict, convert);
         match (self, other) {
-            (Ty::Error, _) | (_, Ty::Error) | (Ty::Never, _) | (_, Ty::Any) => true,
+            (Ty::Error, _) | (_, Ty::Error) | (Ty::Never, _) => true,
+            // Its parameters' types are known only at each call, so it can
+            // be held only as itself: see `Ty::Lambda`.
+            (Ty::Lambda(_), _) => self == other,
+            (_, Ty::Any) => true,
             (Ty::Union(members), _) => members.iter().all(|member| fits(member, other)),
             (_, Ty::Union(members)) => members.iter().any(|member| fits(self, member)),
             (Ty::Literal(literal), _) if literal.base() == *other => true,
@@ -644,6 +697,7 @@ impl Ty {
                 Ty::Range => TypeTest::Range,
                 Ty::Object(_) => TypeTest::Object,
                 Ty::Function(function) => TypeTest::Callable(Arc::new(function.shape())),
+                Ty::Lambda(lambda) => TypeTest::Callable(lambda.shape.clone()),
                 Ty::Any => return None,
                 Ty::Union(_) | Ty::Never | Ty::Error => {
                     unreachable!("a union's members are none of these")
@@ -667,6 +721,7 @@ impl Ty {
             Ty::Range => "a range".to_owned(),
             Ty::Object(_) => format!("an object, `{self}`"),
             Ty::Function(_) => format!("a function, `{self}`"),
+            Ty::Lambda(_) => format!("a lambda checked at each call, `{self}`"),
             Ty::Union(_) => match self.widen() {
                 widened @ Ty::Union(_) => format!("`{widened}`"),
                 widened => widened.with_article(),
@@ -799,6 +854,7 @@ impl fmt::Display for Ty {
                 f.write_str("]")
             }
             Ty::Function(function) => write!(f, "{function}"),
+            Ty::Lambda(lambda) => f.write_str(&lambda.shown),
             Ty::Any => f.write_str("Any"),
             Ty::Range => f.write_str("Range"),
             Ty::Never => f.write_str("Never"),
@@ -811,7 +867,7 @@ impl fmt::Display for Ty {
                     // A callable's result runs to the end of the type, so a
                     // callable in a union is in parentheses.
                     match member {
-                        Ty::Function(_) => write!(f, "({member})")?,
+                        Ty::Function(_) | Ty::Lambda(_) => write!(f, "({member})")?,
                         _ => write!(f, "{member}")?,
                     }
                 }

@@ -73,6 +73,9 @@ fn nothing_is_kept_once_the_value_is_dropped() {
         // Calls that change bindings in place free what they no longer need.
         "fn each(xs: List<Int>, body: (Int): {}) { for x in xs { body(x) } }\nlet mut t = 0\neach(for i in 0..1000 { i }) { x => t += x }\nt",
         "fn apply(g: ((Int): Int): Int) { let mut n = 0\nfor i in 0..1000 { n += g(x => x + i) }\nn }\nlet mut t = 0\napply(f => { t += 1\nf(1) })",
+        // Lambdas checked at each call free what their instances read.
+        "let add = (a, b) => a + b\nlet mut t = 0\nfor i in 0..1000 { t := add(t, i) }\nt",
+        "let mut t = 0\nfor i in 0..1000 { let f = (a, b) => a + b + i\nt := f(t, 1) }\nt",
         // Functions in objects, bound or not, free what they hold.
         "o = { a = 1; fn get() { a } }\nx = for i in 0..1000 { { ...o; a = i }.get() }",
         // Converted values share the originals', and are freed with them.
@@ -113,6 +116,19 @@ fn calls_of_call_only_parameters_keep_only_what_is_still_needed() {
         format!(
             "fn apply(g: ((Int): Int): Int) {{ let mut n = 0\nwhile n < {n} {{ n := g(x => x + 1) }}\nn }}\nlet mut t = 0\nlet r = apply(f => {{ t := f(t)\nt }})\n[r, t]"
         )
+    };
+    let (small, _) = measure(&program(100));
+    let (large, _) = measure(&program(100_000));
+    assert!(
+        large <= small,
+        "100 iterations kept {small} values at once, but 100,000 kept {large}"
+    );
+}
+
+#[test]
+fn calls_of_lambdas_checked_at_each_call_keep_only_what_is_still_needed() {
+    let program = |n: usize| {
+        format!("let add = (a, b) => a + b\nlet mut n = 0\nwhile n < {n} {{ n := add(n, 1) }}\nn")
     };
     let (small, _) = measure(&program(100));
     let (large, _) = measure(&program(100_000));

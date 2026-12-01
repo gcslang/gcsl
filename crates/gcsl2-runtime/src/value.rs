@@ -96,6 +96,18 @@ impl Function {
         ))
     }
 
+    /// The same function, running `body` instead: one of the instances of
+    /// a lambda checked at each call, which read the same values.
+    pub(crate) fn with_body(&self, body: BodyId) -> Self {
+        Self::new(
+            self.0.name.clone(),
+            body,
+            self.0.outer.clone(),
+            self.0.this.clone(),
+            self.0.method,
+        )
+    }
+
     /// Its name.
     pub fn name(&self) -> &str {
         &self.0.name

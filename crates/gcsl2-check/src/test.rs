@@ -211,6 +211,8 @@ impl Checker {
         for member in scrutinee.members() {
             let undecided = match member {
                 Ty::Function(function) => !function.fits(pattern) && function.shape().fits(&shape),
+                // Its parameters' types are known only at each call.
+                Ty::Lambda(lambda) => !pattern.decided_by_shape() && lambda.shape.fits(&shape),
                 Ty::Any => !pattern.decided_by_shape(),
                 _ => false,
             };

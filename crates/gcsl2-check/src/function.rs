@@ -28,6 +28,10 @@
 //! captures itself or another definition: a reference to one makes it anew
 //! from the slots of the code it is in. See [`gcsl2_runtime::ir`].
 //!
+//! A lambda's parameter takes its type from where the lambda is given,
+//! otherwise from its first use. A lambda with a parameter that neither
+//! decides is checked at each call instead: see [`crate::generic`].
+//!
 //! # Results
 //!
 //! A body is a block, so it gives an object of its fields, otherwise its
@@ -64,8 +68,9 @@ use crate::ty::{FnTy, ObjectTy, ParamTy};
 use crate::{Checker, SlotAt, Ty, Typed};
 
 /// How many definitions can be checked one inside another, each first used
-/// in the one before it, before it is reported.
-const MAX_NESTED_DEFINITIONS: usize = 64;
+/// in the one before it, before it is reported. Instances of lambdas being
+/// checked count too: see [`Checker::nesting`].
+pub(crate) const MAX_NESTED_DEFINITIONS: usize = 64;
 
 /// Identifies a definition.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -121,6 +126,7 @@ pub(crate) struct OuterRead {
 }
 
 /// A callable whose body is being checked.
+#[derive(Clone)]
 pub(crate) struct Callable {
     /// The index of the scope of its parameters: bindings in the scopes
     /// below it are from outside it.
@@ -151,7 +157,7 @@ pub(crate) struct This {
 
 /// What a callable's body is.
 #[derive(Clone)]
-enum BodySyntax {
+pub(crate) enum BodySyntax {
     /// A definition's block.
     Block(BlockExpr),
     /// A lambda's body, a block or an expression, or a trailing block.
@@ -185,33 +191,35 @@ pub(crate) struct Probe {
 type CheckedFunction = Result<(BodyId, Arc<FnTy>), Option<Arc<FnTy>>>;
 
 /// A callable to check.
-struct FunctionSpec {
-    params: Option<ParamList>,
+pub(crate) struct FunctionSpec {
+    pub(crate) params: Option<ParamList>,
     /// The parameters' types where it is given, for a lambda.
-    expected: Option<Arc<FnTy>>,
+    pub(crate) expected: Option<Arc<FnTy>>,
     /// The result's type, if it is written.
-    result: Option<gcsl2_syntax::ast::TypeExpr>,
-    pure: bool,
-    body: BodySyntax,
+    pub(crate) result: Option<gcsl2_syntax::ast::TypeExpr>,
+    pub(crate) pure: bool,
+    pub(crate) body: BodySyntax,
     /// The definition it is, if it is one.
-    def: Option<DefId>,
+    pub(crate) def: Option<DefId>,
     /// For a lambda, the types its parameters' first uses want, found on
     /// trial, by parameter.
-    inferred: Vec<Option<Ty>>,
-    /// Whether it is checked on trial, to find those types.
-    probing: bool,
+    pub(crate) inferred: Vec<Option<Ty>>,
+    /// Whether a parameter that nothing gives a type to is wrong: on trial,
+    /// to find the types their first uses want, and when a lambda checked
+    /// at each call is checked once where it is made.
+    pub(crate) probing: bool,
     /// For a definition in an object block, the scope of the block.
-    method: Option<usize>,
+    pub(crate) method: Option<usize>,
     /// For a lambda given to a call-only parameter that changes bindings
     /// from outside it, those bindings, with their types at its start.
     /// Their values are its last input, and it gives their new ones with
     /// its result.
-    carried: Vec<(BindingId, Ty)>,
-    span: Span,
+    pub(crate) carried: Vec<(BindingId, Ty)>,
+    pub(crate) span: Span,
 }
 
 /// A parameter, matched with what a call gives it.
-enum Given {
+pub(crate) enum Given {
     /// Nothing: it takes its default.
     Nothing,
     /// One value.
@@ -428,7 +436,7 @@ impl Checker {
                 }
             },
             DefState::Unchecked => {
-                if self.on_demand.len() >= MAX_NESTED_DEFINITIONS {
+                if self.nesting() >= MAX_NESTED_DEFINITIONS {
                     let span = used.unwrap_or_else(|| self.span(self.defs[id.0].syntax.syntax()));
                     self.report(
                         Diagnostic::error(
@@ -693,7 +701,10 @@ impl Checker {
     /// Checks a callable's parameters and body, building its body of the
     /// program. Returns its body and type, or, if it is wrong, its type if
     /// that is known; and the bindings from outside it that it read.
-    fn function(&mut self, spec: FunctionSpec) -> (CheckedFunction, Vec<OuterRead>, Vec<Ty>) {
+    pub(crate) fn function(
+        &mut self,
+        spec: FunctionSpec,
+    ) -> (CheckedFunction, Vec<OuterRead>, Vec<Ty>) {
         let params: Vec<gcsl2_syntax::ast::Param> = spec
             .params
             .as_ref()
@@ -940,6 +951,10 @@ impl Checker {
                 ok = false;
             }
             let result = result.flatten();
+            this.loops
+                .last_mut()
+                .expect("the callable's own context")
+                .result = result.clone();
             if let (Some(def), Some(result)) = (spec.def, &result) {
                 this.defs[def.0].state = DefState::Checking {
                     body,
@@ -977,6 +992,9 @@ impl Checker {
                     .is_some_and(|expected| expected.result == Ty::empty_object());
             if gives_nothing && !this.diverging && !value.ty.fits(&Ty::empty_object()) {
                 value = this.empty_object(body_span);
+            }
+            if let Some(result) = &result {
+                value = this.settle(value, result, body_span);
             }
             if !this.diverging {
                 let slot = value.node.map(|node| this.slot(node));
@@ -1246,7 +1264,7 @@ impl Checker {
     /// type before and those the lambda leaves it with, widened, as a
     /// loop's carried binding's is: the lambda can be called any number of
     /// times, each call starting with what the one before left.
-    fn lambda_from(
+    pub(crate) fn lambda_from(
         &mut self,
         params: Option<ParamList>,
         body: BodySyntax,
@@ -1372,6 +1390,19 @@ impl Checker {
                 inferred[index] = wanted;
             }
         }
+        // A parameter that its first use does not decide either is decided
+        // at each call: see `crate::generic`.
+        if let Some(undecided) = self.undecided_params(
+            params.as_ref(),
+            expected.as_ref(),
+            &inferred,
+            !carried.is_empty(),
+        ) {
+            let typed = self.generic_lambda(params, body, span, inferred, undecided);
+            self.control = control;
+            self.declaring = declaring;
+            return (typed, Vec::new());
+        }
         let spec = FunctionSpec {
             params,
             expected,
@@ -1455,6 +1486,16 @@ impl Checker {
         let value_span = value
             .as_ref()
             .map_or(span, |value| self.span(value.syntax()));
+        let result = self
+            .loops
+            .iter()
+            .rev()
+            .find(|context| context.callable)
+            .and_then(|context| context.result.clone());
+        let typed = match result {
+            Some(result) => self.settle(typed, &result, value_span),
+            None => typed,
+        };
         let slot = typed.node.map(|node| self.slot(node));
         self.exit(kind, Some(slot), typed.ty, value_span);
         self.diverging = true;
@@ -1488,6 +1529,10 @@ impl Checker {
         self.call_only_ok = None;
         let function = match &callee.ty {
             Ty::Function(function) => function.clone(),
+            Ty::Lambda(lambda) => {
+                let lambda = lambda.clone();
+                return self.call_lambda(&lambda, callee, &args, trailing.as_ref(), span);
+            }
             Ty::Error | Ty::Never => {
                 // Check the arguments anyway, for their own errors.
                 for arg in &args {
@@ -1515,31 +1560,24 @@ impl Checker {
                     callee_span,
                 )
                 .with_primary_label(format!("this is {}", other.with_article()));
+                let diagnostic = if crate::ty::has_lambda(other) {
+                    diagnostic
+                        .with_note(
+                            "it can be one of several lambdas checked at each call, and a call must know which one to check",
+                        )
+                        .with_help("write the types of the lambdas' parameters")
+                } else {
+                    diagnostic
+                };
                 self.report(self.blame(diagnostic, &[callee_span]));
                 return Typed::ERROR;
             }
         };
 
-        // A spread's value is checked once: its type says how many
-        // parameters it fills.
-        let mut spreads: HashMap<TextRange, Spreading> = HashMap::new();
-        for arg in &args {
-            if let Arg::Spread(spread) = arg {
-                let typed = spread
-                    .value()
-                    .map_or(Typed::ERROR, |value| self.expr(&value));
-                let slot = typed.node.map(|node| self.slot(node));
-                spreads.insert(
-                    spread.syntax().text_range(),
-                    Spreading {
-                        slot,
-                        ty: typed.ty,
-                        next: 0,
-                    },
-                );
-            }
-        }
-        let Some(given) = self.match_args(&function, &args, trailing.as_ref(), &spreads, span)
+        let mut spreads = self.spreads(&args);
+        let shown = function.to_string();
+        let Some(given) =
+            self.match_args(&function, &shown, &args, trailing.as_ref(), &spreads, span)
         else {
             for arg in &args {
                 if !matches!(arg, Arg::Spread(_)) {
@@ -1619,6 +1657,29 @@ impl Checker {
         }
         let call = self.load(call, span);
         Typed::new(self.add(NodeKind::Field(call, 0), span), ty)
+    }
+
+    /// The lists spread among a call's arguments, `args`, each checked:
+    /// its type says how many parameters it fills.
+    pub(crate) fn spreads(&mut self, args: &[Arg]) -> HashMap<TextRange, Spreading> {
+        let mut spreads: HashMap<TextRange, Spreading> = HashMap::new();
+        for arg in args {
+            if let Arg::Spread(spread) = arg {
+                let typed = spread
+                    .value()
+                    .map_or(Typed::ERROR, |value| self.expr(&value));
+                let slot = typed.node.map(|node| self.slot(node));
+                spreads.insert(
+                    spread.syntax().text_range(),
+                    Spreading {
+                        slot,
+                        ty: typed.ty,
+                        next: 0,
+                    },
+                );
+            }
+        }
+        spreads
     }
 
     /// A call of a call-only parameter, whose state is held in `state`:
@@ -1735,7 +1796,7 @@ impl Checker {
 
     /// Checks an argument's value, for its own errors, where a value of
     /// type `expected` is wanted, if one is.
-    fn arg_value(&mut self, arg: &Arg, expected: Option<&Ty>) -> Typed {
+    pub(crate) fn arg_value(&mut self, arg: &Arg, expected: Option<&Ty>) -> Typed {
         let expr = match arg {
             Arg::Positional(expr) => Some(expr.clone()),
             Arg::Named(named) => named.value(),
@@ -1752,10 +1813,11 @@ impl Checker {
     /// ones in order to the parameters without defaults, named ones by
     /// name, the trailing block to the last parameter without a default,
     /// and those left to a rest parameter. `None`, having reported it, if
-    /// they do not match.
-    fn match_args(
+    /// they do not match. Diagnostics show the callable as `shown`.
+    pub(crate) fn match_args(
         &mut self,
         function: &FnTy,
+        shown: &str,
         args: &[Arg],
         trailing: Option<&BlockExpr>,
         spreads: &HashMap<TextRange, Spreading>,
@@ -1777,7 +1839,7 @@ impl Checker {
                     "this function has no parameter for a block after its arguments",
                     self.span(block.syntax()),
                 )
-                .with_note(format!("it is `{function}`")),
+                .with_note(format!("it is `{shown}`")),
             );
             ok = false;
         }
@@ -1829,7 +1891,7 @@ impl Checker {
                                 format!("this function has no parameter {}", quoted(&name)),
                                 name_span,
                             )
-                            .with_note(format!("it is `{function}`"));
+                            .with_note(format!("it is `{shown}`"));
                             if let Some(similar) = similar(&name, names) {
                                 diagnostic = diagnostic.with_possible_suggestion(
                                     format!(
@@ -1883,7 +1945,7 @@ impl Checker {
                                         "this list's length is not known before the program runs, so it can only give the arguments a `...rest` parameter takes",
                                         arg_span,
                                     )
-                                    .with_note(format!("it is given to `{function}`")),
+                                    .with_note(format!("it is given to `{shown}`")),
                                 );
                                 ok = false;
                                 continue;
@@ -1905,7 +1967,7 @@ impl Checker {
                                 ),
                                 arg_span,
                             )
-                            .with_note(format!("it is `{function}`")),
+                            .with_note(format!("it is `{shown}`")),
                         );
                         ok = false;
                     } else {
@@ -1920,7 +1982,7 @@ impl Checker {
                             ),
                             arg_span,
                         )
-                        .with_note(format!("it is `{function}`"));
+                        .with_note(format!("it is `{shown}`"));
                         if params.iter().any(|param| param.default) {
                             diagnostic = diagnostic
                                 .with_note("a parameter with a default can only be given by name");
@@ -1969,9 +2031,7 @@ impl Checker {
                     format!("this call is missing the parameters {}", join_names(&names))
                 }
             };
-            self.report(
-                Diagnostic::error(message, span).with_note(format!("it calls `{function}`")),
-            );
+            self.report(Diagnostic::error(message, span).with_note(format!("it calls `{shown}`")));
             ok = false;
         }
         ok.then(|| {
@@ -1989,7 +2049,7 @@ impl Checker {
     /// A call-only parameter's argument runs in place: a lambda written
     /// there can change the bindings around it, which `state` records, as
     /// it does a call-only parameter of the caller's that is passed on.
-    fn give(
+    pub(crate) fn give(
         &mut self,
         param: &ParamTy,
         given: Given,
@@ -2044,9 +2104,12 @@ impl Checker {
                                 }
                                 let typed = self.arg_value(&arg, Some(&param.ty));
                                 self.call_only_ok = None;
-                                typed
+                                self.settle(typed, &param.ty, span)
                             }
-                            _ => self.arg_value(&arg, Some(&param.ty)),
+                            _ => {
+                                let typed = self.arg_value(&arg, Some(&param.ty));
+                                self.settle(typed, &param.ty, span)
+                            }
                         };
                         (typed, span)
                     }
@@ -2150,6 +2213,7 @@ impl Checker {
                         }
                         _ => {
                             let typed = self.arg_value(arg, Some(&param.ty));
+                            let typed = self.settle(typed, &param.ty, span);
                             if !self.check_arg(&item_param, &typed, arg, span) {
                                 fine = false;
                                 continue;
@@ -2186,7 +2250,7 @@ impl Checker {
 
     /// Gives `param` the next item of the tuple `spread` spreads. Each
     /// parameter the spread fills gets the item at its own position.
-    fn give_spread_item(
+    pub(crate) fn give_spread_item(
         &mut self,
         param: &ParamTy,
         spread: &gcsl2_syntax::ast::Spread,
@@ -2347,7 +2411,7 @@ fn pair_object(checker: &mut Checker, slots: &[SlotAt], span: Span) -> gcsl2_run
 }
 
 /// What a call-only parameter is given, as far as its state goes.
-enum StateArg {
+pub(crate) enum StateArg {
     /// A callable that changes nothing.
     Unchanged,
     /// A lambda that changes these bindings, with their types at its
@@ -2360,7 +2424,7 @@ enum StateArg {
 
 /// Whether `param` is call-only: a callable parameter that is not
 /// `escaping`. A callable given to one runs in place.
-fn is_call_only(param: &ParamTy) -> bool {
+pub(crate) fn is_call_only(param: &ParamTy) -> bool {
     matches!(param.ty, Ty::Function(_)) && !param.escaping && !param.rest
 }
 
@@ -2384,10 +2448,10 @@ fn unparenthesized(expr: &Expr) -> Expr {
 
 /// A list spread among a call's arguments: its slot and type, and, for a
 /// tuple, which of its items the next parameter it fills takes.
-struct Spreading {
-    slot: Option<SlotAt>,
-    ty: Ty,
-    next: usize,
+pub(crate) struct Spreading {
+    pub(crate) slot: Option<SlotAt>,
+    pub(crate) ty: Ty,
+    pub(crate) next: usize,
 }
 
 /// The object types `ty` is, if every member of it is one.

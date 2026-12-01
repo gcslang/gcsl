@@ -109,6 +109,7 @@ pub(crate) struct BindingInfo {
 }
 
 /// Where a field of a block's object comes from.
+#[derive(Clone)]
 enum Source {
     /// A field declared in the block.
     Binding(BindingId),
@@ -116,6 +117,7 @@ enum Source {
     Spread { spread: usize, field: usize },
 }
 
+#[derive(Clone)]
 struct FieldEntry {
     name: Arc<str>,
     /// The field's type, if a spread gave it; a declared field has its
@@ -131,6 +133,7 @@ struct FieldEntry {
     spread: Option<usize>,
 }
 
+#[derive(Clone)]
 struct SpreadEntry {
     /// The slot holding the spread object; `None` if it is wrong.
     slot: Option<SlotAt>,
@@ -141,7 +144,7 @@ struct SpreadEntry {
 }
 
 /// A block's names and fields.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Scope {
     pub(crate) names: HashMap<Arc<str>, BindingId>,
     declared: Vec<BindingId>,
@@ -1290,6 +1293,10 @@ impl Checker {
         binding.read = true;
         binding.current.read = true;
         match binding.current.slot {
+            // A value whose type is not known, as a lambda's parameter's is
+            // where each call decides it, is wrong, so what uses it is not
+            // reported. On trial, it is read, so that its use is noted.
+            Some(_) if ty == Ty::Error && self.probe.is_none() => Typed { node: None, ty },
             Some(slot) => Typed::new(self.load(slot, span), ty),
             None => Typed { node: None, ty },
         }

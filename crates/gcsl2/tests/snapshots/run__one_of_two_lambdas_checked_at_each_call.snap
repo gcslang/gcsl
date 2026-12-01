@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let add = (a, b) => a + b\\nlet mul = (a, b) => a * b\\nlet f = if true { add } else { mul }\\nf(1, 2)\")"
+---
+error: only a function can be called, not `((a, b) => …) | ((a, b) => …)`
+  ╭▸ input:4:1
+  │
+4 │ f(1, 2)
+  │ ━ this is `((a, b) => …) | ((a, b) => …)`
+  │
+  ├ note: it can be one of several lambdas checked at each call, and a call must know which one to check
+  ╰ help: write the types of the lambdas' parameters

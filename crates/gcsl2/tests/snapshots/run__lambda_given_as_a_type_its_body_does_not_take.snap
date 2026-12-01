@@ -1,0 +1,16 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let add = (a, b) => a + b\\nlet f: (Int, Bool): Int = add\\nf(1, true)\")"
+---
+error: the body of `(a, b) => …` does not work as `(Int, Bool): Int`
+  ╭▸ input:2:27
+  │
+1 │ let add = (a, b) => a + b
+  │           ┬─────────────┬
+  │           │             │
+  │           │             `+` works on numbers, strings and lists, not `Bool`
+  │           the lambda is written here
+2 │ let f: (Int, Bool): Int = add
+  │                           ━━━
+  │
+  ╰ note: its body does not decide its parameters' types, so it is checked at each call, with the types of the call's arguments

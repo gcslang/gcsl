@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let add = (a, b) => a + b\\nlet o: { f: (Int, Int): Int } = { f = add }\\no.f(1, 2)\")"
+---
+error: `o` is declared as `{ f: (Int, Int): Int }`, but its value is an object, `{ f: (a, b) => … }`
+  ╭▸ input:2:33
+  │
+2 │ let o: { f: (Int, Int): Int } = { f = add }
+  │        ┬─────────────────────   ━━━━━━━━━━━
+  │        │
+  │        declared as `{ f: (Int, Int): Int }` here
+  │
+  ╰ note: it holds a lambda whose body does not decide its parameters' types, which can only be given a callable type by itself, not inside another value

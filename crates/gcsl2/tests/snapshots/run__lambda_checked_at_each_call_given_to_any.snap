@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let add = (a, b) => a + b\\nlet f: Any = add\\nf\")"
+---
+error: `f` is declared as `Any`, but its value is a lambda checked at each call, `(a, b) => …`
+  ╭▸ input:2:14
+  │
+2 │ let f: Any = add
+  │        ┬──   ━━━
+  │        │
+  │        declared as `Any` here
+  │
+  ╰ note: its body does not decide its parameters' types, so it can only be called, or given where a callable type is written, which decides them

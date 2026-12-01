@@ -1,0 +1,44 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: failure(&lambda_chain(70))
+---
+error: the body of `(a, b) => …` does not work as `(Int, Int): Int`
+    ╭▸ input:209:26
+    │
+161 │   let f54 = (a, b) => { let x = f53(a, b)
+    │                                 ───────── too many lambdas are checked for calls one inside another
+162 │   let _y = f53(b, a)
+    │            ───────── too many lambdas are checked for calls one inside another
+    ┆
+206 │   let f69 = (a, b) => { let x = f68(a, b)
+    │             │                   ───────── the body of `(a, b) => …` does not work with these arguments
+    │ ┌───────────┘
+    │ │
+207 │ │ let _y = f68(b, a)
+208 │ │ x + x }
+    │ └───────┘ the lambda is written here
+209 │   let g: (Int, Int): Int = f69
+    │                            ━━━
+    │
+    ╰ note: its body does not decide its parameters' types, so it is checked at each call, with the types of the call's arguments
+
+error: the body of `(a, b) => …` does not work as `(Float, Float): Float`
+    ╭▸ input:210:32
+    │
+161 │   let f54 = (a, b) => { let x = f53(a, b)
+    │                                 ───────── too many lambdas are checked for calls one inside another
+162 │   let _y = f53(b, a)
+    │            ───────── too many lambdas are checked for calls one inside another
+    ┆
+206 │   let f69 = (a, b) => { let x = f68(a, b)
+    │             │                   ───────── the body of `(a, b) => …` does not work with these arguments
+    │ ┌───────────┘
+    │ │
+207 │ │ let _y = f68(b, a)
+208 │ │ x + x }
+    │ └───────┘ the lambda is written here
+209 │   let g: (Int, Int): Int = f69
+210 │   let h: (Float, Float): Float = f69
+    │                                  ━━━
+    │
+    ╰ note: its body does not decide its parameters' types, so it is checked at each call, with the types of the call's arguments

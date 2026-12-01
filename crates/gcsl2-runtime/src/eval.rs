@@ -1162,6 +1162,12 @@ impl<'p> Machine<'p> {
                 let value = self.pop();
                 convert(coercion, value, node.span)
             }
+            NodeKind::Specialize { body, .. } => {
+                let Value::Function(function) = self.pop() else {
+                    unreachable!("the checker guarantees a function");
+                };
+                Ok(Value::Function(function.with_body(*body)))
+            }
             NodeKind::Not(_) => Ok(Value::Bool(!boolean(self.pop()))),
             NodeKind::Neg(NumKind::Int, _) => Ok(Value::Int(int(self.pop()).neg())),
             NodeKind::Neg(NumKind::Float, _) => Ok(Value::Float(float(self.pop()).neg())),

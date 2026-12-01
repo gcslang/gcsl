@@ -38,6 +38,7 @@ mod convert;
 mod expr;
 mod flow;
 mod function;
+mod generic;
 mod list;
 mod string;
 mod suggest;
@@ -105,6 +106,8 @@ pub fn check(file: FileId, parse: &Parse) -> Checked {
         excused: std::collections::HashSet::new(),
         probe: None,
         call_only_ok: None,
+        generics: std::collections::HashMap::new(),
+        instances_checking: 0,
     };
     let statements: Vec<_> = root.statements().collect();
     let span = checker.span(root.syntax());
@@ -204,6 +207,11 @@ pub(crate) struct Checker {
     /// Where a call-only parameter is named where it may be: as what a
     /// call calls, or as what it gives another call-only parameter.
     call_only_ok: Option<gcsl2_diagnostics::TextRange>,
+    /// The lambdas checked at each call made so far.
+    generics: std::collections::HashMap<generic::LambdaId, generic::Generic>,
+    /// How many instances of such lambdas are being checked, one inside
+    /// another.
+    instances_checking: usize,
 }
 
 impl Checker {
@@ -284,6 +292,7 @@ impl Checker {
         span: Span,
         strip: bool,
     ) -> Option<Typed> {
+        let typed = self.settle(typed, expected, span);
         if !typed.ty.fits_converting(expected) {
             return None;
         }

@@ -1,0 +1,21 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let f = (a, b) => a + c\\nf(1, 2)\")"
+---
+warning: `b` is never used
+  ╭▸ input:1:13
+  │
+1 │ let f = (a, b) => a + c
+  │             ━
+  │
+  ╰ note: so it is never computed
+help: if that is deliberate, start the name with `_`
+  ╭╴
+1 │ let f = (a, _b) => a + c
+  ╰╴            +
+
+error: `c` is not defined
+  ╭▸ input:1:23
+  │
+1 │ let f = (a, b) => a + c
+  ╰╴                      ━

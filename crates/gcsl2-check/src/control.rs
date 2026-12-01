@@ -248,6 +248,8 @@ pub(crate) struct LoopContext {
     pub(crate) exits: Vec<ExitPlan>,
     /// The control plan: the sequences being recorded, innermost last.
     pub(crate) plan: Vec<Vec<PlanItem>>,
+    /// For a callable's body, its result's type, if it is written.
+    pub(crate) result: Option<Ty>,
 }
 
 impl LoopContext {
@@ -260,6 +262,7 @@ impl LoopContext {
             carried,
             exits: Vec::new(),
             plan: vec![Vec::new()],
+            result: None,
         }
     }
 }
@@ -323,6 +326,7 @@ pub(crate) struct Checkpoint {
     bindings: usize,
     warned: Vec<HashSet<Arc<str>>>,
     defs: crate::function::DefsCheckpoint,
+    bodies: usize,
 }
 
 /// What a loop is, beyond its body.
@@ -890,6 +894,7 @@ impl Checker {
                 carried: inputs.clone(),
                 exits: Vec::new(),
                 plan: vec![Vec::new()],
+                result: None,
             });
             // Each iteration starts with the values the one before ended
             // with.
@@ -1001,6 +1006,7 @@ impl Checker {
             bindings: self.scopes.bindings.len(),
             warned: self.scopes.warned(),
             defs: self.defs_checkpoint(),
+            bodies: self.builder.body_count(),
         }
     }
 
@@ -1014,6 +1020,7 @@ impl Checker {
         self.scopes.bindings.truncate(checkpoint.bindings);
         self.scopes.restore_warned(checkpoint.warned);
         self.restore_defs(checkpoint.defs);
+        self.restore_generics(checkpoint.bodies);
     }
 
     /// The loop node, unless a part of it is wrong.

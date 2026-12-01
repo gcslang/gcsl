@@ -783,8 +783,9 @@ fn lambdas() {
             "\"x, y\"",
         ),
         ("let pick = c => if c { 1 } else { 2 }\npick(true)", "1"),
-        // …otherwise it is `Any`.
-        ("let same = x => x\nsame(3)", "3"),
+        // …otherwise each call decides it.
+        ("let same = x => x\n[same(3), same(\"a\")]", "[3, \"a\"]"),
+        ("let name = x => x.name\nname({ name = 1 })", "1"),
         // The result is inferred.
         ("let f = () => \"a\"\nf() + \"b\"", "\"ab\""),
         // A body can be a block, and `return` leaves it.
@@ -794,6 +795,93 @@ fn lambdas() {
         ),
         // A lambda captures the values of the bindings it reads.
         ("let k = 3\nlet f = x => x * k\nf(2)", "6"),
+    ]);
+}
+
+/// A chain of `depth` lambdas, each calling the one before twice, given
+/// two types: each is checked twice, though there are `2 ** depth` paths
+/// to the first. One call of each is never needed, so only one runs.
+fn lambda_chain(depth: usize) -> String {
+    let mut text = String::from("let f0 = (a, b) => a + b\n");
+    for index in 1..depth {
+        let before = index - 1;
+        text.push_str(&format!(
+            "let f{index} = (a, b) => {{ let x = f{before}(a, b)\nlet _y = f{before}(b, a)\nx + x }}\n"
+        ));
+    }
+    let last = depth - 1;
+    text.push_str(&format!(
+        "let g: (Int, Int): Int = f{last}\nlet h: (Float, Float): Float = f{last}\n[g(1, 1), h(1.0, 1.0)]"
+    ));
+    text
+}
+
+#[test]
+fn lambdas_checked_at_each_call() {
+    let add = "let add = (a, b) => a + b\n";
+    programs(&[
+        (
+            &format!("{add}[add(1, 2), add(\"a\", \"b\"), add([1], [2])]"),
+            "[3, \"ab\", [1, 2]]",
+        ),
+        // A parameter its first use decides keeps that type.
+        (
+            "let pair = (x, y) => [x * 2, y]\n[pair(1, \"a\"), pair(2, true)]",
+            "[[2, \"a\"], [4, true]]",
+        ),
+        // It reads the bindings around it as they are where it is made.
+        (
+            "let k = 10\nlet add = (a, b) => a + b + k\nlet k = \"x\"\n[add(1, 2), k]",
+            "[13, \"x\"]",
+        ),
+        // It is a value: it can be returned, kept in an object, and given to
+        // an `escaping` parameter.
+        (
+            "fn make(n: Int) { (a, b) => a + b + n }\nlet add = make(1)\n[add(1, 2), make(2)(3, 4)]",
+            "[4, 9]",
+        ),
+        (
+            "o = { f = (a, b) => a + b }\nr = [o.f(1, 2), o.f(\"a\", \"b\")]\n",
+            "{ o = { f = <fn lambda> }; r = [3, \"ab\"] }",
+        ),
+        (
+            &format!(
+                "{add}fn keep(escaping f: (Int, Int): Int) {{ f }}\nlet g = keep(add)\ng(3, 4)"
+            ),
+            "7",
+        ),
+        // Given where a callable type is written, it takes that type.
+        (
+            &format!("{add}let f: (String, String): String = add\nf(\"x\", \"y\")"),
+            "\"xy\"",
+        ),
+        (
+            "fn make(): (escaping (Int): Int): Int { f => f(3) }\nmake()(x => x * 2)",
+            "6",
+        ),
+        (
+            "fn make(b: Bool): (Int): Int { if b { return x => x }\ny => y + 1 }\n[make(true)(1), make(false)(1)]",
+            "[1, 2]",
+        ),
+        (
+            &format!("{add}fn apply(f: (Int, Int): Int) {{ f(1, 2) }}\napply(add)"),
+            "3",
+        ),
+        // Lambdas can call lambdas.
+        (
+            &format!("{add}let twice = x => add(x, x)\n[twice(2), twice(\"ab\")]"),
+            "[4, \"abab\"]",
+        ),
+        // A lambda can be given one.
+        (
+            &format!("{add}let apply = (f, x) => f(x, x)\n[apply(add, 1), apply(add, \"a\")]"),
+            "[2, \"aa\"]",
+        ),
+        // Each is checked once for each types it is called with, however
+        // many calls lead to it.
+        (&lambda_chain(15), "[32768, 32768.0]"),
+        // Arguments stay lazy.
+        ("let first = (a, _b) => a\nfirst(1, 1 // 0)", "1"),
     ]);
 }
 
@@ -1537,8 +1625,16 @@ failures! {
     escaping_and_call_only_callable_types_differ: "fn f(g: (Int): Int) { g(1) }\nlet k: (escaping (Int): Int): Int = f\nk(x => x)",
     callable_type_tested_on_any: "let x: Any = (n: Int) => n\nif x is (Int): Int { x(1) } else { 0 }",
     callables_called_the_same_way: "fn pick(b: Bool) { if b { (n: Int) => n } else { (_s: String) => 1 } }\nlet f = pick(true)\nif f is (Int): Int { f(5) } else { 0 }",
+    lambda_called_with_types_its_body_does_not_take: "let add = (a, b) => a + b\nadd(1, \"b\")",
+    lambda_given_as_a_type_its_body_does_not_take: "let add = (a, b) => a + b\nlet f: (Int, Bool): Int = add\nf(1, true)",
+    lambda_checked_at_each_call_given_to_any: "let add = (a, b) => a + b\nlet f: Any = add\nf",
+    lambdas_checked_one_inside_another_too_deeply: &lambda_chain(70),
+    lambda_whose_types_keep_growing: "let grow = (g, x) => g(g, [x])\ngrow(grow, 1)",
+    one_of_two_lambdas_checked_at_each_call: "let add = (a, b) => a + b\nlet mul = (a, b) => a * b\nlet f = if true { add } else { mul }\nf(1, 2)",
+    lambda_checked_at_each_call_inside_an_object_given_a_type: "let add = (a, b) => a + b\nlet o: { f: (Int, Int): Int } = { f = add }\no.f(1, 2)",
+    lambda_given_to_itself: "let f = (g, n) => g(g, n)\nf(f, 1)",
+    mistake_in_a_lambda_checked_at_each_call: "let f = (a, b) => a + c\nf(1, 2)",
     lambda_given_the_wrong_type: "let f = x => x * 2\nf(\"a\")",
-    lambda_reading_a_field_of_any: "let f = x => x.name\nf({ name = 1 })",
     trailing_block_without_a_parameter_for_it: "fn f(x: Int) { x }\nf(1) { 2 }",
     trailing_block_with_parameters_for_a_value: "fn f(x: { a: Int }) { x }\nf() { y => { a = y } }",
     recursion_without_a_result_type: "fn f(n: Int) { f(n + 1) }\nf(0)",

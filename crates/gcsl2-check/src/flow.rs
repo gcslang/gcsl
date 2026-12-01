@@ -46,6 +46,7 @@ use crate::ty::{FnTy, Literal, ObjectTy, ParamTy};
 use crate::{Checker, SlotAt, Ty, Typed};
 
 /// What is known about a binding's type while it keeps one version.
+#[derive(Clone)]
 pub(crate) struct Narrowing {
     binding: BindingId,
     seq: u64,
