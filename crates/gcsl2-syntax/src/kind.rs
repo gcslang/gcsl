@@ -120,6 +120,8 @@ kinds! {
     Pound,
     /// `$`, reserved for computed names.
     Dollar,
+    /// `@`, between a kind and a definition's name, as in `build@zlib`.
+    At,
 
     /// A character that starts no token.
     ErrorToken,
@@ -263,6 +265,16 @@ kinds! {
     /// `throws Error::Parse`, after a definition's or a callable type's
     /// result.
     ThrowsClause,
+    /// `import libs/helpers`, `import join from libs/helpers` or the same
+    /// with `export`.
+    Import,
+    /// The path an `import` or `export` names: `libs/helpers` or
+    /// `"github.com/gcslib/ppk"`.
+    ImportPath,
+    /// A name an `import` takes from what it names, as in `split as cut`.
+    ImportItem,
+    /// `dev.peios.`: the names before a dotted declaration's own.
+    DottedPrefix,
     /// Source the parser could not make sense of.
     Error,
 
@@ -367,6 +379,7 @@ impl SyntaxKind {
             K::RBrace => "`}`",
             K::Pound => "`#[`",
             K::Dollar => "`$`",
+            K::At => "`@`",
             K::ErrorToken => "an unknown character",
             K::Eof => "the end of the input",
             K::Root
@@ -437,6 +450,9 @@ impl SyntaxKind {
             K::ArgList | K::NamedArg => "arguments",
             K::ParamList | K::Param => "parameters",
             K::FnDef => "a definition",
+            K::Import | K::ImportItem => "an `import`",
+            K::ImportPath => "a path",
+            K::DottedPrefix => "a name",
         }
     }
 

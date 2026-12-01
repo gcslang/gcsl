@@ -188,6 +188,7 @@ impl Lexer<'_> {
                 }
             }
             '$' => K::Dollar,
+            '@' => K::At,
             '\\' => K::Backslash,
             '#' if self.peek(0) == Some('[') => K::Pound,
             '#' => {

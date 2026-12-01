@@ -328,6 +328,18 @@ impl Checker {
                 );
                 unreachable_reported = true;
             }
+            let unbuilt = match statement {
+                Stmt::Binding(binding) if binding.prefix().is_some() => Some("dotted declarations"),
+                Stmt::FnDef(def) if def.prefix().is_some() => Some("dotted declarations"),
+                Stmt::TypeDecl(decl) if decl.prefix().is_some() => Some("dotted declarations"),
+                Stmt::FnDef(def) if def.let_token().is_some() => Some("private definitions"),
+                Stmt::TypeDecl(decl) if decl.word("sealed").is_some() => Some("sealed types"),
+                _ => None,
+            };
+            if let Some(what) = unbuilt {
+                self.not_built(statement.syntax(), what);
+                continue;
+            }
             match statement {
                 Stmt::Binding(binding) => {
                     // A binding's value is checked a level deeper.
@@ -347,6 +359,9 @@ impl Checker {
                 }
                 // Gathered where its file begins.
                 Stmt::Impl(decl) => self.impl_statement(decl),
+                Stmt::Import(import) => {
+                    self.not_built(import.syntax(), "imports");
+                }
                 Stmt::Expr(stmt) => {
                     let bindings_before = self.scopes.bindings.len();
                     let changes_before = self.changes.len();

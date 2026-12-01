@@ -1,0 +1,53 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"x: util.Version = y\\nf: (util.Toolchain::C) -> Int = g\")"
+---
+Root@0..53
+  Binding@0..19
+    Name@0..1
+      Ident@0..1 "x"
+    TypeAnnotation@1..15
+      Colon@1..2 ":"
+      Whitespace@2..3 " "
+      Path@3..15
+        NameRef@3..7
+          Ident@3..7 "util"
+        Dot@7..8 "."
+        NameRef@8..15
+          Ident@8..15 "Version"
+    Whitespace@15..16 " "
+    Eq@16..17 "="
+    Whitespace@17..18 " "
+    NameRef@18..19
+      Ident@18..19 "y"
+  Whitespace@19..20 "\n"
+  Binding@20..53
+    Name@20..21
+      Ident@20..21 "f"
+    TypeAnnotation@21..49
+      Colon@21..22 ":"
+      Whitespace@22..23 " "
+      CallableType@23..49
+        ParenType@23..42
+          LParen@23..24 "("
+          TypeList@24..41
+            Path@24..41
+              NameRef@24..28
+                Ident@24..28 "util"
+              Dot@28..29 "."
+              NameRef@29..38
+                Ident@29..38 "Toolchain"
+              ColonColon@38..40 "::"
+              NameRef@40..41
+                Ident@40..41 "C"
+          RParen@41..42 ")"
+        Whitespace@42..43 " "
+        Arrow@43..45 "->"
+        Whitespace@45..46 " "
+        NameRef@46..49
+          Ident@46..49 "Int"
+    Whitespace@49..50 " "
+    Eq@50..51 "="
+    Whitespace@51..52 " "
+    NameRef@52..53
+      Ident@52..53 "g"

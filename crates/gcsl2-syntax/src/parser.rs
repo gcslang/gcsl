@@ -267,6 +267,51 @@ fn starts_type(kind: SyntaxKind) -> bool {
         )
 }
 
+/// Whether `kind` can be part of an unquoted path: a word, including one
+/// that is a keyword elsewhere, a number, or the punctuation a directory's
+/// name or a path can hold.
+fn is_path_token(kind: SyntaxKind) -> bool {
+    use SyntaxKind as K;
+    kind.is_name()
+        || matches!(
+            kind,
+            K::TrueKw
+                | K::FalseKw
+                | K::AndKw
+                | K::OrKw
+                | K::NotKw
+                | K::LetKw
+                | K::MutKw
+                | K::IfKw
+                | K::ElseKw
+                | K::ForKw
+                | K::InKw
+                | K::WhileKw
+                | K::MatchKw
+                | K::BreakKw
+                | K::ContinueKw
+                | K::IsKw
+                | K::NoneKw
+                | K::FnKw
+                | K::ReturnKw
+                | K::ThisKw
+                | K::TypeofKw
+                | K::TryKw
+                | K::CatchKw
+                | K::ThrowKw
+                | K::AssertKw
+                | K::IntNumber
+                | K::FloatNumber
+                | K::Slash
+                | K::Dot
+                | K::Dot2
+                | K::Minus
+                | K::Plus
+                | K::Star
+                | K::At
+        )
+}
+
 fn is_opening(kind: SyntaxKind) -> bool {
     matches!(
         kind,
@@ -637,8 +682,10 @@ impl Parser<'_> {
         match self.current() {
             K::LetKw if self.type_decl_follows(1) => self.type_decl(),
             K::Ident if self.type_decl_follows(0) => self.type_decl(),
+            K::LetKw if self.nth(1) == K::FnKw => self.fn_def(true),
             K::LetKw | K::MutKw => self.binding(),
             K::Ident if self.impl_follows() => self.impl_decl(),
+            K::Ident if self.import_follows() => self.import(),
             K::FnKw => self.fn_def(true),
             K::Ident if self.current_text() == "static" && self.nth(1) == K::FnKw => {
                 self.fn_def(true)
@@ -647,6 +694,7 @@ impl Parser<'_> {
             K::LBracket if self.bracket_then_eq() => self.binding(),
             K::Dollar if self.computed_entry_follows() => self.binding(),
             kind if kind.is_name() && matches!(self.nth(1), K::Eq | K::Colon) => self.binding(),
+            kind if kind.is_name() && self.dotted_declaration_follows(0) => self.binding(),
             kind if kind.is_name() && is_assignment_operator(self.nth(1)) => self.assignment(),
             K::Plus => self.plus_statement(previous_end),
             _ => {
@@ -670,6 +718,9 @@ impl Parser<'_> {
         if self.current() == SyntaxKind::MutKw {
             plain = false;
             self.bump();
+        }
+        if self.current().is_name() && self.dotted_declaration_follows(0) {
+            self.dotted_prefix();
         }
         let name = self.current_range();
         let mut pattern_depth = 0;
@@ -716,6 +767,59 @@ impl Parser<'_> {
         };
         self.finish();
         depth.max(pattern_depth).max(type_depth)
+    }
+
+    /// Whether significant token `at` starts the dotted name of a
+    /// declaration, as in `dev.peios.installerd = …`: names joined by dots,
+    /// with nothing between them, then one of `after`.
+    fn dotted_name_follows(&self, at: usize, after: &[SyntaxKind]) -> bool {
+        use SyntaxKind as K;
+        let mut at = at;
+        let mut dots = 0;
+        while self.nth(at).is_name() && self.nth(at + 1) == K::Dot && self.glued(at + 1) {
+            if !self.nth(at + 2).is_name() || !self.glued(at + 2) {
+                return false;
+            }
+            dots += 1;
+            at += 2;
+        }
+        dots > 0 && self.nth(at).is_name() && after.contains(&self.nth(at + 1))
+    }
+
+    /// Whether a binding's dotted name starts at significant token `at`, as
+    /// in `dev.peios.installerd = …`.
+    fn dotted_declaration_follows(&self, at: usize) -> bool {
+        self.dotted_name_follows(at, &[SyntaxKind::Eq, SyntaxKind::Colon])
+    }
+
+    /// Whether significant token `n` after the next one directly follows
+    /// the one before it, with nothing between them.
+    fn glued(&self, n: usize) -> bool {
+        let (mut index, _) = self.next_significant();
+        let mut left = n;
+        while index < self.tokens.len() {
+            if !self.tokens[index].kind.is_trivia() {
+                if left == 0 {
+                    return index > 0 && !self.tokens[index - 1].kind.is_trivia();
+                }
+                left -= 1;
+            }
+            index += 1;
+        }
+        false
+    }
+
+    /// `dev.peios.`: the names before a dotted declaration's own, each
+    /// followed by its dot.
+    fn dotted_prefix(&mut self) {
+        self.start(SyntaxKind::DottedPrefix);
+        while self.current().is_name() && self.nth(1) == SyntaxKind::Dot {
+            self.start(SyntaxKind::Name);
+            self.name_token();
+            self.finish();
+            self.bump();
+        }
+        self.finish();
     }
 
     /// `: Type`, the type written for a binding, a parameter or a result.
@@ -799,13 +903,12 @@ impl Parser<'_> {
     /// declaration: followed by a name, then `=`, `<` or `::`. Anywhere
     /// else, `type` is an ordinary name, as in `type = "git"`.
     fn type_decl_follows(&self, at: usize) -> bool {
-        self.nth(at) == SyntaxKind::Ident
+        use SyntaxKind as K;
+        const AFTER: [SyntaxKind; 3] = [K::Eq, K::Lt, K::ColonColon];
+        self.nth(at) == K::Ident
             && self.nth_text(at) == "type"
             && self.nth(at + 1).is_name()
-            && matches!(
-                self.nth(at + 2),
-                SyntaxKind::Eq | SyntaxKind::Lt | SyntaxKind::ColonColon
-            )
+            && (AFTER.contains(&self.nth(at + 2)) || self.dotted_name_follows(at + 1, &AFTER))
     }
 
     /// `type Size = { … }`, `type Pair<A, B> = …`, `type Version = distinct
@@ -819,6 +922,9 @@ impl Parser<'_> {
         }
         // The word `type`.
         self.bump();
+        if self.current().is_name() && self.nth(1) == K::Dot {
+            self.dotted_prefix();
+        }
         self.start(K::Name);
         self.name_token();
         self.finish();
@@ -863,26 +969,7 @@ impl Parser<'_> {
         while self.current() == K::Ident && !self.too_deep {
             let word = self.current_range();
             match self.current_text() {
-                "sealed" => {
-                    let span = self.current_span();
-                    let (index, _) = self.next_significant();
-                    let space = self
-                        .tokens
-                        .get(index + 1)
-                        .filter(|token| token.kind == K::Whitespace)
-                        .map_or(0, |token| token.len);
-                    let removed = self.span(TextRange::at(
-                        span.range.start(),
-                        span.range.len() + TextSize::new(space),
-                    ));
-                    self.report(
-                        Diagnostic::error("`sealed` is not available yet", span)
-                            .with_note(
-                                "`sealed` limits making a value of a type to the type's own module, and modules are not built yet",
-                            )
-                            .with_suggestion("remove `sealed`", removed, ""),
-                    );
-                }
+                "sealed" if !is_enum && starts_type(self.nth(1)) => {}
                 "distinct" if !is_enum && starts_type(self.nth(1)) => {}
                 "enum" if !is_enum => is_enum = true,
                 "implicit" if is_enum => {}
@@ -1636,6 +1723,167 @@ impl Parser<'_> {
         }
     }
 
+    /// Whether the next token is the word `import` or `export` starting an
+    /// import: followed, after a space on its line, by a name, `*` or a
+    /// string. Anywhere else, each is an ordinary name, as in `import =
+    /// 1` or `export(x)`.
+    fn import_follows(&self) -> bool {
+        use SyntaxKind as K;
+        if !matches!(self.current_text(), "import" | "export") {
+            return false;
+        }
+        let (spaced, broken) = self.gap_after_next();
+        spaced
+            && !broken
+            && (self.nth(1).is_name() || matches!(self.nth(1), K::Star | K::StringOpen))
+    }
+
+    /// `import libs/helpers`, `import libs/helpers as h`, `import join,
+    /// split as cut from libs/helpers`, `import * from "…"`, or any of
+    /// these with `export`. Returns its depth.
+    fn import(&mut self) -> u32 {
+        use SyntaxKind as K;
+        self.start(K::Import);
+        let keyword = self.current_range();
+        self.bump();
+        if self.from_follows() {
+            if self.current() == K::Star {
+                self.bump();
+            } else {
+                loop {
+                    self.import_item();
+                    if self.current() != K::Comma || self.line_break_before() || self.too_deep {
+                        break;
+                    }
+                    self.bump();
+                }
+            }
+            if self.current_text() == "from" && !self.line_break_before() {
+                self.bump();
+                self.import_path(keyword);
+            } else {
+                let span = self.current_span();
+                let found = self.current().describe();
+                self.report(Diagnostic::error(
+                    format!("expected `from`, found {found}"),
+                    span,
+                ));
+            }
+        } else {
+            self.import_path(keyword);
+            if self.current() == K::Ident
+                && self.current_text() == "as"
+                && !self.line_break_before()
+            {
+                self.bump();
+                self.import_name();
+            }
+        }
+        self.finish();
+        1
+    }
+
+    /// Whether the word `from` is on the rest of the line, set apart by a
+    /// space, so that an import lists names before it.
+    fn from_follows(&self) -> bool {
+        let (mut index, mut offset) = self.next_significant();
+        while let Some(token) = self.tokens.get(index) {
+            let text = &self.text[offset as usize..(offset + token.len) as usize];
+            match token.kind {
+                SyntaxKind::Whitespace if line_breaks(text) > 0 => return false,
+                SyntaxKind::Semicolon | SyntaxKind::LBrace | SyntaxKind::RBrace => return false,
+                SyntaxKind::Ident
+                    if text == "from"
+                        && index > 0
+                        && self.tokens[index - 1].kind == SyntaxKind::Whitespace =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+            offset += token.len;
+            index += 1;
+        }
+        false
+    }
+
+    /// A name an import takes: `join`, `split as cut`, `build@zlib`, or
+    /// `Toolchain::*`.
+    fn import_item(&mut self) {
+        use SyntaxKind as K;
+        self.start(K::ImportItem);
+        if self.current().is_name() && self.nth(1) == K::At {
+            // The kind, then `@`.
+            self.bump();
+            self.bump();
+        }
+        self.import_name();
+        if self.current() == K::ColonColon {
+            self.bump();
+            if self.current() == K::Star {
+                self.bump();
+            } else {
+                let span = self.current_span();
+                let found = self.current().describe();
+                self.report(Diagnostic::error(
+                    format!("expected `*` after `::`, found {found}"),
+                    span,
+                ));
+            }
+        }
+        if self.current() == K::Ident && self.current_text() == "as" && !self.line_break_before() {
+            self.bump();
+            self.import_name();
+        }
+        self.finish();
+    }
+
+    /// The name an import takes or binds, as a [`SyntaxKind::Name`].
+    fn import_name(&mut self) {
+        if self.current().is_name() {
+            self.start(SyntaxKind::Name);
+            self.name_token();
+            self.finish();
+        } else {
+            let span = self.current_span();
+            let found = self.current().describe();
+            self.report(Diagnostic::error(
+                format!("expected a name, found {found}"),
+                span,
+            ));
+        }
+    }
+
+    /// The path an import names: a string, or the tokens of an unquoted
+    /// path, with nothing between them, as in `pkgs/net.busybox.busybox`.
+    /// `keyword` is where the import's keyword is.
+    fn import_path(&mut self, keyword: TextRange) {
+        use SyntaxKind as K;
+        if self.current() == K::StringOpen {
+            self.start(K::ImportPath);
+            self.string();
+            self.finish();
+            return;
+        }
+        if !is_path_token(self.current()) || self.line_break_before() {
+            let span = self.current_span();
+            let found = self.current().describe();
+            self.report(
+                Diagnostic::error(format!("expected a path, found {found}"), span).with_label(
+                    self.span(keyword),
+                    "an import names a directory, as in `libs/helpers`",
+                ),
+            );
+            return;
+        }
+        self.start(K::ImportPath);
+        self.bump();
+        while is_path_token(self.current()) && self.glued(0) {
+            self.bump();
+        }
+        self.finish();
+    }
+
     /// The trivia between the next significant token and the one after:
     /// whether there is any, and whether it holds a line break.
     fn gap_after_next(&self) -> (bool, bool) {
@@ -1766,12 +2014,18 @@ impl Parser<'_> {
     fn fn_def(&mut self, needs_body: bool) -> u32 {
         use SyntaxKind as K;
         self.start(K::FnDef);
+        if self.current() == K::LetKw {
+            self.bump();
+        }
         if self.current() == K::Ident {
             // The word `static`.
             self.bump();
         }
         let keyword = self.current_range();
         self.bump();
+        if self.dotted_name_follows(0, &[K::LParen, K::Lt]) {
+            self.dotted_prefix();
+        }
         if self.current().is_name() {
             self.start(K::Name);
             self.name_token();
@@ -2342,7 +2596,7 @@ impl Parser<'_> {
             K::Ident if self.current_text() == "type" && self.type_value_follows() => {
                 Some(self.type_value())
             }
-            kind if kind.is_name() && self.nth(1) == K::ColonColon => Some(self.path()),
+            kind if kind.is_name() && self.nth(1) == K::ColonColon => Some(self.path(false)),
             K::TypeofKw => {
                 self.start(K::TypeofExpr);
                 let keyword = self.current_range();
@@ -2427,13 +2681,26 @@ impl Parser<'_> {
     }
 
     /// `A::B`: a member of an enum, named by its enum's name and its own.
+    /// If `dots` is set, as in a type, names before it can be joined by
+    /// dots, which read a field: `util.Version`, `util.Toolchain::C`.
     /// Returns its depth.
-    fn path(&mut self) -> u32 {
+    fn path(&mut self, dots: bool) -> u32 {
         self.start(SyntaxKind::Path);
         self.start(SyntaxKind::NameRef);
         self.name_token();
         self.finish();
-        while self.current() == SyntaxKind::ColonColon {
+        let mut members = false;
+        loop {
+            match self.current() {
+                SyntaxKind::Dot
+                    if dots
+                        && !members
+                        && self.glued(0)
+                        && self.nth(1).is_name()
+                        && self.glued(1) => {}
+                SyntaxKind::ColonColon => members = true,
+                _ => break,
+            }
             self.bump();
             if self.current().is_name() {
                 self.start(SyntaxKind::NameRef);
@@ -3277,8 +3544,9 @@ impl Parser<'_> {
                 operand.unwrap_or(0) + 1
             }
             kind if kind.is_name() => {
-                if self.nth(1) == K::ColonColon {
-                    self.path();
+                let dotted = self.nth(1) == K::Dot && self.glued(1) && self.glued(2);
+                if self.nth(1) == K::ColonColon || dotted {
+                    self.path(true);
                 } else {
                     self.start(K::NameRef);
                     self.name_token();

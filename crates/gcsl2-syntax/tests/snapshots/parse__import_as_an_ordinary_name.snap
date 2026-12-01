@@ -1,0 +1,36 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"import = 1\\nx = import(2)\\nexport.x\")"
+---
+Root@0..33
+  Binding@0..10
+    Name@0..6
+      Ident@0..6 "import"
+    Whitespace@6..7 " "
+    Eq@7..8 "="
+    Whitespace@8..9 " "
+    Literal@9..10
+      IntNumber@9..10 "1"
+  Whitespace@10..11 "\n"
+  Binding@11..24
+    Name@11..12
+      Ident@11..12 "x"
+    Whitespace@12..13 " "
+    Eq@13..14 "="
+    Whitespace@14..15 " "
+    CallExpr@15..24
+      NameRef@15..21
+        Ident@15..21 "import"
+      ArgList@21..24
+        LParen@21..22 "("
+        Literal@22..23
+          IntNumber@22..23 "2"
+        RParen@23..24 ")"
+  Whitespace@24..25 "\n"
+  ExprStmt@25..33
+    FieldExpr@25..33
+      NameRef@25..31
+        Ident@25..31 "export"
+      Dot@31..32 "."
+      NameRef@32..33
+        Ident@32..33 "x"

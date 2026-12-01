@@ -17,16 +17,3 @@ Root@0..37
     Whitespace@30..31 " "
     NameRef@31..37
       Ident@31..37 "String"
-
-error: `sealed` is not available yet
-  ╭▸ input:1:16
-  │
-1 │ type Version = sealed distinct String
-  │                ━━━━━━
-  │
-  ╰ note: `sealed` limits making a value of a type to the type's own module, and modules are not built yet
-help: remove `sealed`
-  ╭╴
-1 - type Version = sealed distinct String
-1 + type Version = distinct String
-  ╰╴

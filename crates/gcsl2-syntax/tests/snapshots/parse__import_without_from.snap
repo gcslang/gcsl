@@ -1,0 +1,19 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"import join split\")"
+---
+Root@0..17
+  Import@0..11
+    Ident@0..6 "import"
+    Whitespace@6..7 " "
+    ImportPath@7..11
+      Ident@7..11 "join"
+  Whitespace@11..12 " "
+  Error@12..17
+    Ident@12..17 "split"
+
+error: expected `;` or a line break after the statement, found a name
+  ╭▸ input:1:13
+  │
+1 │ import join split
+  ╰╴            ━━━━━

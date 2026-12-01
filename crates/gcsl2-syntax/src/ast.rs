@@ -37,6 +37,9 @@ pub enum Stmt {
     TypeDecl(TypeDecl),
     /// `impl Trait for Type { … }` or `impl Type { … }`.
     Impl(ImplDecl),
+    /// `import libs/helpers`, `export join from libs/helpers`, and the
+    /// other forms of each.
+    Import(Import),
     /// An expression used as a statement.
     Expr(ExprStmt),
 }
@@ -51,6 +54,7 @@ impl Stmt {
             SyntaxKind::FnDef => Stmt::FnDef(FnDef(node)),
             SyntaxKind::TypeDecl => Stmt::TypeDecl(TypeDecl(node)),
             SyntaxKind::ImplDecl => Stmt::Impl(ImplDecl(node)),
+            SyntaxKind::Import => Stmt::Import(Import(node)),
             SyntaxKind::ExprStmt => Stmt::Expr(ExprStmt(node)),
             _ => return None,
         })
@@ -65,6 +69,7 @@ impl Stmt {
             Stmt::FnDef(stmt) => &stmt.0,
             Stmt::TypeDecl(stmt) => &stmt.0,
             Stmt::Impl(stmt) => &stmt.0,
+            Stmt::Import(stmt) => &stmt.0,
             Stmt::Expr(stmt) => &stmt.0,
         }
     }
@@ -85,9 +90,16 @@ impl Binding {
         token(&self.0, SyntaxKind::MutKw)
     }
 
-    /// The name declared, unless a pattern or a key is.
+    /// The name declared, unless a pattern or a key is. In a dotted
+    /// declaration, it is the last name, after the [`prefix`](Self::prefix).
     pub fn name(&self) -> Option<Name> {
         self.0.children().find_map(Name::cast)
+    }
+
+    /// The names before the name declared, in a dotted declaration such as
+    /// `dev.peios.installerd = …`.
+    pub fn prefix(&self) -> Option<DottedPrefix> {
+        self.0.children().find_map(DottedPrefix::cast)
     }
 
     /// The key of the field declared, if it is written `[key]`.
@@ -1179,9 +1191,20 @@ impl MatchArm {
 pub struct FnDef(SyntaxNode);
 
 impl FnDef {
-    /// The name it defines.
+    /// The name it defines. In a dotted definition, it is the last name,
+    /// after the [`prefix`](Self::prefix).
     pub fn name(&self) -> Option<Name> {
         self.0.children().find_map(Name::cast)
+    }
+
+    /// The names before the name it defines, as in `fn dev.peios.build()`.
+    pub fn prefix(&self) -> Option<DottedPrefix> {
+        self.0.children().find_map(DottedPrefix::cast)
+    }
+
+    /// The `let` that makes it private to its file, if there is one.
+    pub fn let_token(&self) -> Option<SyntaxToken> {
+        token(&self.0, SyntaxKind::LetKw)
     }
 
     /// The word `static`, if it is written: a function that belongs to a
@@ -1876,9 +1899,16 @@ impl TypeDecl {
     }
 
     /// The name declared: one name, or an enum's and a member's, as in
-    /// `Toolchain::C`.
+    /// `Toolchain::C`. In a dotted declaration, they come after the
+    /// [`prefix`](Self::prefix).
     pub fn names(&self) -> Vec<Name> {
         self.0.children().filter_map(Name::cast).collect()
+    }
+
+    /// The names before the name declared, as in `type dev.peios.Version
+    /// = …`.
+    pub fn prefix(&self) -> Option<DottedPrefix> {
+        self.0.children().find_map(DottedPrefix::cast)
     }
 
     /// Its type parameters, if it has any.
@@ -2016,9 +2046,170 @@ impl TypeParam {
 pub struct Path(SyntaxNode);
 
 impl Path {
-    /// The names, in order.
+    /// The names joined by `::`, in order: an enum's and its member's.
+    /// Names before them joined by dots, as in `util.Toolchain::C`, are
+    /// its [`prefix`](Self::prefix).
     pub fn segments(&self) -> Vec<NameRef> {
-        self.0.children().filter_map(NameRef::cast).collect()
+        let prefix = self.prefix().len();
+        self.0
+            .children()
+            .filter_map(NameRef::cast)
+            .skip(prefix)
+            .collect()
+    }
+
+    /// The names before a dot, in order, as `util` in `util.Version`: each
+    /// reads a field of the one before.
+    pub fn prefix(&self) -> Vec<NameRef> {
+        let mut prefix = Vec::new();
+        let mut last: Option<NameRef> = None;
+        for element in self.0.children_with_tokens() {
+            match element {
+                rowan::NodeOrToken::Node(node) => last = NameRef::cast(node),
+                rowan::NodeOrToken::Token(token) if token.kind() == SyntaxKind::Dot => {
+                    prefix.extend(last.take());
+                }
+                rowan::NodeOrToken::Token(token) if token.kind() == SyntaxKind::ColonColon => {
+                    break;
+                }
+                rowan::NodeOrToken::Token(_) => {}
+            }
+        }
+        prefix
+    }
+}
+
+/// `import libs/helpers`, `import join, split as cut from libs/helpers`,
+/// `import * from "…"`, or any of these with `export`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct Import(SyntaxNode);
+
+impl Import {
+    /// The word `import` or `export` that starts it.
+    ///
+    /// # Panics
+    ///
+    /// If the parser built an import without its word, which it never
+    /// does.
+    pub fn keyword(&self) -> SyntaxToken {
+        first_token(&self.0).expect("an import starts with its word")
+    }
+
+    /// Whether it is an `export`, which shares what it imports.
+    pub fn is_export(&self) -> bool {
+        self.keyword().text() == "export"
+    }
+
+    /// The path it names, if it is written.
+    pub fn path(&self) -> Option<ImportPath> {
+        self.0.children().find_map(ImportPath::cast)
+    }
+
+    /// The `*` of `import * from …`, if it is written.
+    pub fn star(&self) -> Option<SyntaxToken> {
+        token(&self.0, SyntaxKind::Star)
+    }
+
+    /// The names it takes from what it names, as in `import join, split
+    /// from …`, in order.
+    pub fn items(&self) -> Vec<ImportItem> {
+        self.0.children().filter_map(ImportItem::cast).collect()
+    }
+
+    /// Whether it takes names from what it names, with `from`, rather
+    /// than binding what it names.
+    pub fn has_from(&self) -> bool {
+        tokens(&self.0).any(|token| token.kind() == SyntaxKind::Ident && token.text() == "from")
+    }
+
+    /// The name written after `as`, which it binds what it names to, if
+    /// any.
+    pub fn alias(&self) -> Option<Name> {
+        self.0.children().find_map(Name::cast)
+    }
+}
+
+/// The path an import names: `libs/helpers`, unquoted, or a string, as in
+/// `"github.com/gcslib/ppk"` or `"../tools/gen"`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ImportPath(SyntaxNode);
+
+impl ImportPath {
+    fn cast(node: SyntaxNode) -> Option<Self> {
+        (node.kind() == SyntaxKind::ImportPath).then_some(Self(node))
+    }
+
+    /// The string, if the path is quoted.
+    pub fn string(&self) -> Option<StringExpr> {
+        self.0.children().find_map(|node| match Expr::cast(node)? {
+            Expr::String(string) => Some(string),
+            _ => None,
+        })
+    }
+
+    /// The path's text as written, if it is not quoted.
+    pub fn unquoted(&self) -> Option<String> {
+        if self.string().is_some() {
+            return None;
+        }
+        Some(
+            tokens(&self.0)
+                .filter(|token| !token.kind().is_trivia())
+                .map(|token| token.text().to_owned())
+                .collect(),
+        )
+    }
+}
+
+/// A name an import takes: `join`, `split as cut`, `build@zlib`, or
+/// `Toolchain::*`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ImportItem(SyntaxNode);
+
+impl ImportItem {
+    fn cast(node: SyntaxNode) -> Option<Self> {
+        (node.kind() == SyntaxKind::ImportItem).then_some(Self(node))
+    }
+
+    /// The name taken, if it is written.
+    pub fn name(&self) -> Option<Name> {
+        self.0.children().find_map(Name::cast)
+    }
+
+    /// The name it is bound to, written after `as`, if any.
+    pub fn alias(&self) -> Option<Name> {
+        self.0.children().filter_map(Name::cast).nth(1)
+    }
+
+    /// The kind written before `@`, as `build` in `build@zlib`, if any.
+    pub fn kind(&self) -> Option<SyntaxToken> {
+        let at = token(&self.0, SyntaxKind::At)?;
+        tokens(&self.0)
+            .take_while(|token| token.text_range().end() <= at.text_range().start())
+            .filter(|token| token.kind().is_name())
+            .last()
+    }
+
+    /// The `::*` that takes every member of an enum, as in `Toolchain::*`,
+    /// if it is written.
+    pub fn members(&self) -> Option<SyntaxToken> {
+        token(&self.0, SyntaxKind::Star)
+    }
+}
+
+/// `dev.peios.`: the names before a dotted declaration's own, each of which
+/// names an object the declaration is a field of.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct DottedPrefix(SyntaxNode);
+
+impl DottedPrefix {
+    fn cast(node: SyntaxNode) -> Option<Self> {
+        (node.kind() == SyntaxKind::DottedPrefix).then_some(Self(node))
+    }
+
+    /// The names, in order.
+    pub fn names(&self) -> Vec<Name> {
+        self.0.children().filter_map(Name::cast).collect()
     }
 }
 
@@ -2234,5 +2425,9 @@ syntax_accessors!(
     TryExpr,
     CatchClause,
     AssertExpr,
-    ThrowsClause
+    ThrowsClause,
+    Import,
+    ImportPath,
+    ImportItem,
+    DottedPrefix
 );

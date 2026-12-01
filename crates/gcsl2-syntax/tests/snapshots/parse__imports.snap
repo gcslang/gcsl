@@ -1,0 +1,71 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"import libs/helpers\\nimport libs/helpers as h\\nimport join, split as cut from libs/helpers\\nimport * from \\\"github.com/gcslib/ppk\\\"\\nexport \\\"../tools/gen\\\"\")"
+---
+Root@0..148
+  Import@0..19
+    Ident@0..6 "import"
+    Whitespace@6..7 " "
+    ImportPath@7..19
+      Ident@7..11 "libs"
+      Slash@11..12 "/"
+      Ident@12..19 "helpers"
+  Whitespace@19..20 "\n"
+  Import@20..44
+    Ident@20..26 "import"
+    Whitespace@26..27 " "
+    ImportPath@27..39
+      Ident@27..31 "libs"
+      Slash@31..32 "/"
+      Ident@32..39 "helpers"
+    Whitespace@39..40 " "
+    Ident@40..42 "as"
+    Whitespace@42..43 " "
+    Name@43..44
+      Ident@43..44 "h"
+  Whitespace@44..45 "\n"
+  Import@45..88
+    Ident@45..51 "import"
+    Whitespace@51..52 " "
+    ImportItem@52..56
+      Name@52..56
+        Ident@52..56 "join"
+    Comma@56..57 ","
+    Whitespace@57..58 " "
+    ImportItem@58..70
+      Name@58..63
+        Ident@58..63 "split"
+      Whitespace@63..64 " "
+      Ident@64..66 "as"
+      Whitespace@66..67 " "
+      Name@67..70
+        Ident@67..70 "cut"
+    Whitespace@70..71 " "
+    Ident@71..75 "from"
+    Whitespace@75..76 " "
+    ImportPath@76..88
+      Ident@76..80 "libs"
+      Slash@80..81 "/"
+      Ident@81..88 "helpers"
+  Whitespace@88..89 "\n"
+  Import@89..126
+    Ident@89..95 "import"
+    Whitespace@95..96 " "
+    Star@96..97 "*"
+    Whitespace@97..98 " "
+    Ident@98..102 "from"
+    Whitespace@102..103 " "
+    ImportPath@103..126
+      StringExpr@103..126
+        StringOpen@103..104 "\""
+        StringContent@104..125 "github.com/gcslib/ppk"
+        StringClose@125..126 "\""
+  Whitespace@126..127 "\n"
+  Import@127..148
+    Ident@127..133 "export"
+    Whitespace@133..134 " "
+    ImportPath@134..148
+      StringExpr@134..148
+        StringOpen@134..135 "\""
+        StringContent@135..147 "../tools/gen"
+        StringClose@147..148 "\""

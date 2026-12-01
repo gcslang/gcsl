@@ -1,0 +1,32 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"x = { import libs/helpers; helpers.join }\")"
+---
+Root@0..41
+  Binding@0..41
+    Name@0..1
+      Ident@0..1 "x"
+    Whitespace@1..2 " "
+    Eq@2..3 "="
+    Whitespace@3..4 " "
+    BlockExpr@4..41
+      LBrace@4..5 "{"
+      Whitespace@5..6 " "
+      Import@6..25
+        Ident@6..12 "import"
+        Whitespace@12..13 " "
+        ImportPath@13..25
+          Ident@13..17 "libs"
+          Slash@17..18 "/"
+          Ident@18..25 "helpers"
+      Semicolon@25..26 ";"
+      Whitespace@26..27 " "
+      ExprStmt@27..39
+        FieldExpr@27..39
+          NameRef@27..34
+            Ident@27..34 "helpers"
+          Dot@34..35 "."
+          NameRef@35..39
+            Ident@35..39 "join"
+      Whitespace@39..40 " "
+      RBrace@40..41 "}"

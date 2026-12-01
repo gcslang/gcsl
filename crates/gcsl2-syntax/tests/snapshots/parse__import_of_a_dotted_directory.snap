@@ -1,0 +1,16 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"import pkgs/net.busybox.busybox\")"
+---
+Root@0..31
+  Import@0..31
+    Ident@0..6 "import"
+    Whitespace@6..7 " "
+    ImportPath@7..31
+      Ident@7..11 "pkgs"
+      Slash@11..12 "/"
+      Ident@12..15 "net"
+      Dot@15..16 "."
+      Ident@16..23 "busybox"
+      Dot@23..24 "."
+      Ident@24..31 "busybox"

@@ -1,0 +1,90 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"dev.peios.installerd = \\\"hello\\\"\\nlet dev.peios.kernel: String = \\\"there\\\"\\nfn dev.peios.build() { 1 }\\ntype dev.peios.Version = String\")"
+---
+Root@0..128
+  Binding@0..30
+    DottedPrefix@0..10
+      Name@0..3
+        Ident@0..3 "dev"
+      Dot@3..4 "."
+      Name@4..9
+        Ident@4..9 "peios"
+      Dot@9..10 "."
+    Name@10..20
+      Ident@10..20 "installerd"
+    Whitespace@20..21 " "
+    Eq@21..22 "="
+    Whitespace@22..23 " "
+    StringExpr@23..30
+      StringOpen@23..24 "\""
+      StringContent@24..29 "hello"
+      StringClose@29..30 "\""
+  Whitespace@30..31 "\n"
+  Binding@31..69
+    LetKw@31..34 "let"
+    Whitespace@34..35 " "
+    DottedPrefix@35..45
+      Name@35..38
+        Ident@35..38 "dev"
+      Dot@38..39 "."
+      Name@39..44
+        Ident@39..44 "peios"
+      Dot@44..45 "."
+    Name@45..51
+      Ident@45..51 "kernel"
+    TypeAnnotation@51..59
+      Colon@51..52 ":"
+      Whitespace@52..53 " "
+      NameRef@53..59
+        Ident@53..59 "String"
+    Whitespace@59..60 " "
+    Eq@60..61 "="
+    Whitespace@61..62 " "
+    StringExpr@62..69
+      StringOpen@62..63 "\""
+      StringContent@63..68 "there"
+      StringClose@68..69 "\""
+  Whitespace@69..70 "\n"
+  FnDef@70..96
+    FnKw@70..72 "fn"
+    Whitespace@72..73 " "
+    DottedPrefix@73..83
+      Name@73..76
+        Ident@73..76 "dev"
+      Dot@76..77 "."
+      Name@77..82
+        Ident@77..82 "peios"
+      Dot@82..83 "."
+    Name@83..88
+      Ident@83..88 "build"
+    ParamList@88..90
+      LParen@88..89 "("
+      RParen@89..90 ")"
+    Whitespace@90..91 " "
+    BlockExpr@91..96
+      LBrace@91..92 "{"
+      Whitespace@92..93 " "
+      ExprStmt@93..94
+        Literal@93..94
+          IntNumber@93..94 "1"
+      Whitespace@94..95 " "
+      RBrace@95..96 "}"
+  Whitespace@96..97 "\n"
+  TypeDecl@97..128
+    Ident@97..101 "type"
+    Whitespace@101..102 " "
+    DottedPrefix@102..112
+      Name@102..105
+        Ident@102..105 "dev"
+      Dot@105..106 "."
+      Name@106..111
+        Ident@106..111 "peios"
+      Dot@111..112 "."
+    Name@112..119
+      Ident@112..119 "Version"
+    Whitespace@119..120 " "
+    Eq@120..121 "="
+    Whitespace@121..122 " "
+    NameRef@122..128
+      Ident@122..128 "String"
