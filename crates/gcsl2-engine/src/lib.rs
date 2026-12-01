@@ -224,8 +224,9 @@
 //! asks for it once with no budget, so that the cycle closes on one
 //! runner's stack and is found as any cycle is, and each question in it
 //! gets its recovery, the same on every run. Such a cycle takes the stack
-//! that all of its computations do; the checker's questions keep their
-//! own frames small for that reason. See the plan for step 2.
+//! that all of its computations do, so questions whose computations take
+//! much of the stack, as checking does, will need a smaller budget. See
+//! the plan for step 2, "Stack depth".
 //!
 //! This is the mechanism cancellation needs too: a pending change to an
 //! input can make every [`Cx::ask`] return at once, with nothing partial
