@@ -507,6 +507,19 @@ impl<'p> Machine<'p> {
             args.iter()
                 .map(|arg| arg.map(|slot| env.slot(slot).clone())),
         );
+        // A function called through a callable type with fewer parameters
+        // takes the defaults of the others, which come before the states
+        // of its call-only parameters: none of them is call-only itself.
+        if let Some(shape) = body.shape() {
+            let states = shape.params.iter().filter(|param| param.call_only).count();
+            let given = args.len() - states;
+            if let Some(missing) = shape.params.len().checked_sub(given)
+                && missing > 0
+            {
+                let at = usize::from(body.is_method()) + given;
+                inputs.splice(at..at, std::iter::repeat_n(None, missing));
+            }
+        }
         match state {
             // A lambda that changes its caller's bindings takes their
             // values, and gives its result with their new values.

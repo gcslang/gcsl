@@ -983,6 +983,17 @@ fn callables_given_to_call_only_parameters_run_in_place() {
             "fn f(body = () => 1) { body() }\n[f(), f(body = () => 2)]",
             "[1, 2]",
         ),
+        // A function given a callable type with fewer parameters takes the
+        // defaults of the others.
+        ("fn f(a = 1) { a }\nlet g: (): Int = f\ng()", "1"),
+        (
+            "fn f(h: (Int): Int, a = 1) { h(a) }\nlet g: ((Int): Int): Int = f\ng(x => x + 5)",
+            "6",
+        ),
+        (
+            "o = { b = 3; fn m(a = 1) { a + b } }\nlet g: (): Int = o.m\nr = g()\n",
+            "{ o = { b = 3; m = <fn m> }; r = 4 }",
+        ),
         // An `escaping` parameter can be stored and returned.
         (
             "fn keep(escaping f: (Int): Int) { f }\nlet g = keep(x => x + 1)\ng(1)",
@@ -1096,6 +1107,12 @@ fn callables_are_told_apart_by_how_they_are_called() {
         (
             "fn f(a: Int, b = 1) { a + b }\nlet x: Any = f\nx is (Never): Any",
             "true",
+        ),
+        // A callable with no parameters can be called once narrowed, and
+        // takes its defaults.
+        (
+            "fn f(a = 1) { a }\nlet x: Any = f\nif x is (): Any { x() } else { 0 }",
+            "1",
         ),
     ]);
 }
