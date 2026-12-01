@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/failure.rs
+expression: "warned(\"try 1 + 1 catch 0\")"
+---
+warning: this `try` is around code that cannot fail
+  ╭▸ input:1:1
+  │
+1 │ try 1 + 1 catch 0
+  │ ━━━
+  │
+  ╰ note: nothing in it can throw, so its `catch` never runs
+
+value: 2

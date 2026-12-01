@@ -32,3 +32,92 @@ impl ToString for Float {
 impl ToString for Bool {
     fn toString(): String { "{this}" }
 }
+
+# What a failure throws. A member is just its data, and its message is its
+# debug form unless an `impl Error for` it gives a better one. A member can
+# be declared, or created by throwing one.
+type Error = enum implicit trait {
+    fn message(): String { this.debugString() }
+}
+
+# What `throw "text"` throws.
+type Error::Message = String
+
+impl Error for Error::Message {
+    fn message(): String { "{this}" }
+}
+
+# The language's own failures.
+
+# An index past either end of a list or a string.
+type Error::IndexOutOfRange = { index: Int; length: Int; sequence: "list" | "string" }
+
+impl Error for Error::IndexOutOfRange {
+    fn message(): String {
+        let items = if this.sequence == "list" { "items" } else { "characters" }
+        "index {this.index} is out of range: the {this.sequence} has {this.length} {items}"
+    }
+}
+
+# A slice whose range reaches past either end of a list or a string, or
+# ends before it starts.
+type Error::SliceOutOfRange = { range: Range; length: Int; sequence: "list" | "string" }
+
+impl Error for Error::SliceOutOfRange {
+    fn message(): String {
+        let items = if this.sequence == "list" { "items" } else { "characters" }
+        "the slice is out of range: the {this.sequence} has {this.length} {items}"
+    }
+}
+
+# Division, floor division or remainder by zero.
+type Error::DivisionByZero = {}
+
+impl Error for Error::DivisionByZero {
+    fn message(): String { "division by zero" }
+}
+
+# An integer raised to a negative power.
+type Error::NegativeExponent = {}
+
+impl Error for Error::NegativeExponent {
+    fn message(): String { "an integer cannot be raised to a negative power" }
+}
+
+# A float that would not be finite.
+type Error::NotFinite = { reason: String }
+
+impl Error for Error::NotFinite {
+    fn message(): String { "the result would not be a finite float: {this.reason}" }
+}
+
+# A list pattern given a list of the wrong length.
+type Error::PatternLength = { wanted: Int; atLeast: Bool; length: Int }
+
+impl Error for Error::PatternLength {
+    fn message(): String {
+        let takes = if this.atLeast { "at least {this.wanted}" } else { "{this.wanted}" }
+        "the pattern takes {takes} items, but the list has {this.length}"
+    }
+}
+
+# An object given two fields with one key, which was computed.
+type Error::DuplicateKey = { key: String }
+
+impl Error for Error::DuplicateKey {
+    fn message(): String { "the object would have the key {this.key} twice" }
+}
+
+# A method that takes `This` given a value of another type.
+type Error::WrongThis = { method: String; expected: String }
+
+impl Error for Error::WrongThis {
+    fn message(): String { "{this.method} was given a value that is not a {this.expected}" }
+}
+
+# A value whose computation needed itself.
+type Error::DependsOnItself = {}
+
+impl Error for Error::DependsOnItself {
+    fn message(): String { "a value depends on itself" }
+}

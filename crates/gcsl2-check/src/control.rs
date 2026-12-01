@@ -65,6 +65,33 @@ impl Checker {
             _ => None,
         };
         let slot = scrutinee.node.map(|node| self.slot(node));
+        let scrutinee_span = scrutinee_expr
+            .as_ref()
+            .map_or(span, |scrutinee| self.span(scrutinee.syntax()));
+        let subject = Subject {
+            slot,
+            ty: scrutinee.ty,
+            name,
+            span: scrutinee_span,
+            what: "match",
+        };
+        self.match_on(&subject, &expr.arms().collect::<Vec<_>>(), control, span)
+    }
+
+    /// The arms of a `match`, or of a `catch`, at `span`, on `subject`.
+    pub(crate) fn match_on(
+        &mut self,
+        subject: &Subject,
+        arms: &[MatchArm],
+        control: bool,
+        span: Span,
+    ) -> Typed {
+        let scrutinee = Typed {
+            node: None,
+            ty: subject.ty.clone(),
+        };
+        let name = subject.name.clone();
+        let slot = subject.slot;
         let written = name
             .as_ref()
             .is_some_and(|read| self.scopes.bindings[read.binding.0].written.is_some());
@@ -77,7 +104,7 @@ impl Checker {
         let mut ok = true;
         let mut has_else = false;
         let mut plans = Vec::new();
-        for arm in expr.arms() {
+        for arm in arms {
             let is_else = arm.else_token().is_some();
             let pattern = if is_else {
                 has_else = true;
@@ -101,7 +128,7 @@ impl Checker {
                 ok = false;
                 // Check the arm's value anyway, for its own errors.
                 self.plan_open(control);
-                let branch = self.branch(&[], |this| arm_value(this, &arm, control));
+                let branch = self.branch(&[], |this| arm_value(this, arm, control));
                 plans.push(self.plan_close(control));
                 branches.push(branch);
                 tests.push(ArmTest::Any);
@@ -157,7 +184,7 @@ impl Checker {
                 .map(|read| Fact::about(read, matched.clone()))
                 .collect();
             self.plan_open(control);
-            let branch = self.branch(&facts, |this| arm_value(this, &arm, control));
+            let branch = self.branch(&facts, |this| arm_value(this, arm, control));
             plans.push(self.plan_close(control));
             branches.push(branch);
             tests.push(test);
@@ -166,13 +193,16 @@ impl Checker {
         }
 
         if ok && !has_else && remaining != Ty::Never && remaining != Ty::Error {
-            let scrutinee_span = scrutinee_expr
-                .as_ref()
-                .map_or(span, |scrutinee| self.span(scrutinee.syntax()));
-            let mut diagnostic =
+            let scrutinee_span = subject.span;
+            let mut diagnostic = if subject.what == "catch" {
+                Diagnostic::error("this `catch` does not handle every error", scrutinee_span)
+                    .with_primary_label(format!("this can also be `{remaining}`"))
+                    .with_help("add an arm for what is missing, or an `else` arm, as in `else => throw err`")
+            } else {
                 Diagnostic::error("this `match` does not handle every value", scrutinee_span)
                     .with_primary_label(format!("this can also be `{remaining}`"))
-                    .with_help("add an arm for what is missing, or an `else` arm");
+                    .with_help("add an arm for what is missing, or an `else` arm")
+            };
             let open = remaining.members().iter().any(|member| {
                 matches!(member, Ty::Named(named) if matches!(named.def.kind, crate::ty::DefKind::Enum { .. }))
             });
@@ -234,6 +264,20 @@ impl Checker {
         );
         Typed::new(node, ty)
     }
+}
+
+/// What a `match`, or a `catch`, takes apart.
+pub(crate) struct Subject {
+    /// The slot holding the value, unless it is wrong.
+    pub(crate) slot: Option<SlotAt>,
+    /// Its type.
+    pub(crate) ty: Ty,
+    /// The binding it is a read of, which each arm narrows, if it is one.
+    pub(crate) name: Option<crate::flow::Read>,
+    /// Where it is written.
+    pub(crate) span: Span,
+    /// What takes it apart: `match` or `catch`.
+    pub(crate) what: &'static str,
 }
 
 /// Checks an arm's value, if it has one. An assignment in its place has
@@ -299,6 +343,8 @@ pub(crate) struct ExitPlan {
 pub(crate) enum PlanItem {
     /// End the iteration by exit `usize`.
     Exit(usize),
+    /// Compute the guard in a slot, then go on.
+    Guard(SlotAt),
     /// Choose one of the sequences, then go on with what follows.
     Branch(Selector, Vec<Vec<PlanItem>>),
 }
@@ -405,6 +451,21 @@ impl Checker {
         }
     }
 
+    /// Adds a guard, whose value is in `slot`, to the control plan, if the
+    /// code is in `control` position in a loop or a callable's body.
+    /// Returns whether it did.
+    pub(crate) fn plan_guard(&mut self, control: bool, slot: SlotAt) -> bool {
+        let (true, Some(context)) = (control, self.loops.last_mut()) else {
+            return false;
+        };
+        context
+            .plan
+            .last_mut()
+            .expect("a sequence is open")
+            .push(PlanItem::Guard(slot));
+        true
+    }
+
     /// The versions the innermost loop's carried bindings have now. Their
     /// values are used, by the next iteration or after the loop.
     fn snapshot(&mut self) -> Vec<Version> {
@@ -456,6 +517,13 @@ impl Checker {
             "continue"
         };
         let span = self.span(node);
+        if self.loops.is_empty() && self.trying {
+            self.report(Diagnostic::error(
+                format!("`{word}` cannot leave a `try` or a `catch`"),
+                span,
+            ));
+            return Typed::ERROR;
+        }
         if self.loops.last().is_none_or(|context| context.callable) {
             self.report(Diagnostic::error(
                 format!("`{word}` can only be used in a loop"),
@@ -909,7 +977,25 @@ impl Checker {
             LoopSpec::While { .. } => 0,
         };
 
+        // Each item can fail if what is iterated can, and the carried
+        // bindings' values, which iterations make, are taken to.
+        let iterable_fails = match spec {
+            LoopSpec::For {
+                iterable: Some(iterable),
+                ..
+            } => self.builder.fails(*iterable),
+            _ => false,
+        };
         let body_id = self.builder.begin_body(item_count + carried.len());
+        self.body_kinds
+            .insert(body_id, crate::failure::BodyKind::Loop);
+        for index in 0..item_count {
+            self.builder.set_input_fails(body_id, index, iterable_fails);
+        }
+        for index in 0..carried.len() {
+            self.builder
+                .set_input_fails(body_id, item_count + index, true);
+        }
         let depth = self.builder.depth();
         let input = |builder: &gcsl2_runtime::ir::ProgramBuilder, index: usize| SlotAt {
             depth,
@@ -1060,6 +1146,7 @@ impl Checker {
         // whose call was not reached.
         self.native_bodies
             .retain(|_, body| body.index() < checkpoint.bodies);
+        self.forget_bodies(checkpoint.bodies);
         self.dispatches.clear();
         self.reported_clashes.truncate(checkpoint.clashes);
         // A report of nesting too deeply made on trial is forgotten with
@@ -1153,6 +1240,10 @@ impl Checker {
         for item in plan.iter().rev() {
             node = match item {
                 PlanItem::Exit(index) => leaf(self, *index)?,
+                PlanItem::Guard(slot) => {
+                    let guard = self.load(*slot, span);
+                    self.add(NodeKind::Guarded(vec![guard, node]), span)
+                }
                 PlanItem::Branch(selector, arms) => {
                     let arms: Option<Vec<NodeId>> = arms
                         .iter()

@@ -1684,6 +1684,12 @@ impl<'p> Machine<'p> {
             NodeKind::Diverge(_) => {
                 unreachable!("the checker guarantees that an operand never gives a value")
             }
+            // The guards' values are not used.
+            NodeKind::Guarded(nodes) => {
+                let value = self.pop();
+                self.values.truncate(self.values.len() - (nodes.len() - 1));
+                Ok(value)
+            }
             NodeKind::List(list) => {
                 let spreads = self
                     .values

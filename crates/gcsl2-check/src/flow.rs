@@ -942,11 +942,13 @@ impl Checker {
                     .result()
                     .and_then(|result| self.type_expr(&result, report));
                 let params: Option<Vec<ParamTy>> = params.into_iter().collect();
+                let throws = self.throws_clause(callable.throws(), report);
                 Some(Ty::Function(Arc::new(FnTy {
                     type_params: Vec::new(),
                     params: params?,
                     result: result?,
                     pure: callable.is_pure(),
+                    throws: throws?,
                 })))
             }
             TypeExpr::Escaping(escaping) => {

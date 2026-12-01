@@ -642,6 +642,32 @@ pub struct FnTy {
     pub result: Ty,
     /// Whether it is pure: it has no effects.
     pub pure: bool,
+    /// What a call of it can throw, if that is known. A callable type
+    /// written without `throws` does not say: a callable parameter of that
+    /// type throws what its argument throws, and any other value of it can
+    /// throw anything.
+    pub throws: Option<Arc<Throws>>,
+}
+
+/// What a call of a callable can throw.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Throws {
+    /// The members of `Error` it can throw, as a union: `Never` if none,
+    /// and `Error` itself if any.
+    pub errors: Ty,
+    /// Its callable parameters, by position, whose arguments' errors a call
+    /// throws too, since the callable calls them.
+    pub params: Vec<usize>,
+}
+
+impl Throws {
+    /// Throwing nothing.
+    pub fn nothing() -> Arc<Self> {
+        Arc::new(Self {
+            errors: Ty::Never,
+            params: Vec::new(),
+        })
+    }
 }
 
 /// A lambda checked at each call: see [`Ty::Lambda`].
@@ -1008,6 +1034,7 @@ impl Ty {
                     .collect(),
                 result: each(&function.result),
                 pure: function.pure,
+                throws: function.throws.clone(),
             })),
             Ty::Union(members) => Ty::written_union(members.iter().map(each)),
             Ty::Named(named) if !named.args.is_empty() => Ty::Named(Arc::new(NamedTy::new(
@@ -2200,6 +2227,7 @@ mod tests {
             params: params.iter().cloned().map(ParamTy::positional).collect(),
             result,
             pure,
+            throws: None,
         }))
     }
 

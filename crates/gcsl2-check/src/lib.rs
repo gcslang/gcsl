@@ -48,6 +48,7 @@ mod block;
 mod control;
 mod convert;
 mod expr;
+mod failure;
 mod flow;
 mod function;
 mod generic;
@@ -162,6 +163,12 @@ pub fn check(file: FileId, parse: &Parse, prelude: Option<(FileId, &Parse)>) -> 
         prelude_span: Span::new(file, gcsl2_diagnostics::TextRange::default()),
         method_callee: None,
         pending_bounds: Vec::new(),
+        throwing: vec![failure::Errors::none()],
+        trying: false,
+        last_given: None,
+        callee_binding: None,
+        body_kinds: std::collections::HashMap::new(),
+        body_fails: std::collections::HashMap::new(),
     };
     let statements: Vec<_> = root.statements().collect();
     let span = checker.span(root.syntax());
@@ -177,6 +184,9 @@ pub fn check(file: FileId, parse: &Parse, prelude: Option<(FileId, &Parse)>) -> 
     checker.file_scope = checker.scopes.scopes.len() - 1;
     let typed = checker.block(&statements, span, false);
     checker.pop_scope();
+    if !checker.diagnostics.iter().any(Diagnostic::is_error) {
+        checker.message_body();
+    }
     // A type that refers to itself does so through its declaration, which
     // its meaning holds: forgetting every meaning breaks those cycles.
     for def in &checker.type_defs {
@@ -347,6 +357,21 @@ pub(crate) struct Checker {
     /// The bounds that hold a trait that types given in type declarations
     /// must fit, checked once every `impl` is known.
     pending_bounds: Vec<PendingBound>,
+    /// The errors of the code being checked, innermost last: see
+    /// [`failure`].
+    throwing: Vec<failure::Errors>,
+    /// Whether the code being checked is in a `try` or a `catch`, which
+    /// `return`, `break` and `continue` cannot leave.
+    trying: bool,
+    /// What the argument last given to a parameter was, as far as what a
+    /// call throws is concerned.
+    last_given: Option<failure::GivenArg>,
+    /// The binding a call's callee names, if it is a name.
+    callee_binding: Option<block::BindingId>,
+    /// What each body that is not a function's is.
+    body_kinds: std::collections::HashMap<gcsl2_runtime::ir::BodyId, failure::BodyKind>,
+    /// What is known about whether each body's nodes can fail.
+    body_fails: std::collections::HashMap<gcsl2_runtime::ir::BodyId, failure::BodyFails>,
 }
 
 /// A type given to a type parameter whose bound holds a trait, before the
@@ -383,6 +408,24 @@ impl Checker {
         };
         self.prelude.to_string = find(self, "ToString");
         self.prelude.debug = find(self, "Debug");
+        let decl = |this: &Self, name: &str| match this.scopes.lookup(name) {
+            Some((id, _)) => match &this.scopes.bindings[id.0].ty_binding {
+                Some(named::TypeBinding::Decl(def)) => Some(def.clone()),
+                _ => None,
+            },
+            None => None,
+        };
+        self.prelude.error =
+            decl(self, "Error").filter(|def| matches!(def.kind, DefKind::Enum { implicit: true }));
+        self.prelude.error_message = decl(self, "Error::Message");
+        for name in failure::LANGUAGE_MEMBERS {
+            if let Some(def) = decl(self, &format!("Error::{name}")) {
+                self.prelude.members.insert(name, def);
+            }
+        }
+        if let Some(error) = &self.prelude.error {
+            self.builder.set_error_family(error.id() as u64);
+        }
         if let Some(debug) = self.prelude.debug.clone() {
             let span = self.traits[&debug.id()].span;
             self.prelude_span = span;
@@ -399,7 +442,13 @@ impl Checker {
     }
 
     fn add(&mut self, kind: NodeKind, span: Span) -> NodeId {
-        self.builder.add(kind, span)
+        let fails = self.failing(&kind);
+        let node = self.builder.add(kind, span);
+        if fails {
+            self.builder.set_fails(node, true);
+            self.note_fails();
+        }
+        node
     }
 
     /// A new slot of the current body, whose value `node` computes.

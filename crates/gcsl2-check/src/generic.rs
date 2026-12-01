@@ -200,6 +200,7 @@ impl Checker {
             static_fn: false,
             carried: Vec::new(),
             type_params: None,
+            throws: None,
             span,
         };
         let (checked, _, _) = self.function(spec);
@@ -333,6 +334,7 @@ impl Checker {
                 .collect(),
             result: Ty::Any,
             pure: true,
+            throws: None,
         };
         let mut spreads: HashMap<TextRange, Spreading> = self.spreads(args);
         let shown = lambda.shown.to_string();
@@ -419,6 +421,7 @@ impl Checker {
                 }
             })
             .collect();
+        let throws = self.call_throws(&ty, &[], None);
         let node = self.add(
             NodeKind::Call {
                 callee: function,
@@ -426,6 +429,7 @@ impl Checker {
             },
             span,
         );
+        self.mark_fails(node, throws);
         Typed::new(node, ty.result.clone())
     }
 
@@ -697,6 +701,7 @@ impl Checker {
                     Ty::Any
                 },
                 pure: true,
+                throws: None,
             })),
             result: None,
             pure: true,
@@ -709,6 +714,7 @@ impl Checker {
             static_fn: false,
             carried: Vec::new(),
             type_params: None,
+            throws: None,
             span: generic.span,
         };
         let context = Context {

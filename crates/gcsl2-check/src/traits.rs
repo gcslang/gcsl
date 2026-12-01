@@ -208,6 +208,12 @@ type MemberSummary = (Arc<str>, Option<Arc<FnTy>>, bool, String);
 pub(crate) struct Prelude {
     pub(crate) to_string: Option<Arc<TypeDef>>,
     pub(crate) debug: Option<Arc<TypeDef>>,
+    /// `Error`, what a failure throws.
+    pub(crate) error: Option<Arc<TypeDef>>,
+    /// `Error::Message`, what `throw "text"` throws.
+    pub(crate) error_message: Option<Arc<TypeDef>>,
+    /// The members of `Error` for the language's own failures, by name.
+    pub(crate) members: std::collections::HashMap<&'static str, Arc<TypeDef>>,
 }
 
 impl Checker {
@@ -363,11 +369,15 @@ impl Checker {
             self.scopes.scopes.pop();
         }
         let result = result?;
+        // A call through a trait finds its method while the program runs,
+        // so it can throw anything, unless the member says what.
+        let throws = self.throws_clause(syntax.throws(), true)?;
         ok.then(|| FnTy {
             type_params: type_vars,
             params,
             result,
             pure: syntax.arrow().is_none(),
+            throws,
         })
     }
 
@@ -1353,7 +1363,7 @@ impl Checker {
     /// The trait a value of type `ty` has the member `name` of, because
     /// `ty` is the trait, or a type parameter or an enum bounded by it, and
     /// that member's type, called on such a value.
-    fn trait_member(&self, ty: &Ty, name: &str) -> Option<(Arc<TypeDef>, Arc<FnTy>)> {
+    pub(crate) fn trait_member(&self, ty: &Ty, name: &str) -> Option<(Arc<TypeDef>, Arc<FnTy>)> {
         let mut bound = ty;
         let trait_def = loop {
             match bound {
@@ -1378,7 +1388,7 @@ impl Checker {
     /// `trait_def` of that name, whose type is `ty`, read at `span`: the
     /// method of the `impl` of the trait the object's value takes, found
     /// while the program runs if there is more than one.
-    fn trait_method_value(
+    pub(crate) fn trait_method_value(
         &mut self,
         object: &Operand,
         name: &str,
@@ -1475,6 +1485,7 @@ impl Checker {
                     params: Vec::new(),
                     result: Ty::String,
                     pure: true,
+                    throws: Some(crate::ty::Throws::nothing()),
                 }));
             }
             MethodSource::Def(def) => def,

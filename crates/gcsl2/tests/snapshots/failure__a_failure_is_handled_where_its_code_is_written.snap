@@ -1,0 +1,29 @@
+---
+source: crates/gcsl2/tests/failure.rs
+expression: "failure(&with_xs(\"let bad = xs[5]\\nlet x = try bad catch 0\\nx\"))"
+---
+warning: this `try` is around code that cannot fail
+  ╭▸ input:3:9
+  │
+3 │ let x = try bad catch 0
+  │         ━━━
+  │
+  ╰ note: nothing in it can throw, so its `catch` never runs
+
+error: this index is out of range
+  ╭▸ input:2:14
+  │
+2 │ let bad = xs[5]
+  │              ━ this is 5, but the list has 2 items
+  │
+  ╰ note: a negative index counts from the end, so `-1` is the last
+note: needed by this
+  ╭▸ input:3:13
+  │
+3 │ let x = try bad catch 0
+  ╰╴            ───
+note: needed by this
+  ╭▸ input:4:1
+  │
+4 │ x
+  ╰╴─

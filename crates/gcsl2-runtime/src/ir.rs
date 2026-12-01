@@ -155,6 +155,9 @@ pub struct Body {
     /// Whether each initializer's value, computed in full, can fail, in
     /// order. Filled in by [`ProgramBuilder::finish`].
     fails: Vec<bool>,
+    /// Whether what is given for each input can fail, as far as the
+    /// checker knows, while the program is built.
+    input_fails: Vec<bool>,
 }
 
 impl Body {
@@ -899,6 +902,11 @@ pub enum NodeKind {
     /// needed, with the parts of it that can fail computed too, or, if
     /// anything the body runs fails, the error's: see [`TryNode`].
     Try(Box<TryNode>),
+    /// The value of the last node, once each node before it, a guard, has
+    /// been computed, in order: a statement written for the check it
+    /// makes, which runs before its block gives its value. There are at
+    /// least two nodes.
+    Guarded(Vec<NodeId>),
     /// A failure: the error the first node gives, a member of `Error`,
     /// computed in full, is thrown, with the error the second gives, if
     /// there is one, as its cause. An error that was caught keeps the
@@ -975,7 +983,9 @@ impl NodeKind {
             NodeKind::Range { start, end, .. } => (*start, *end, &[]),
             NodeKind::List(list) => (None, None, &list.spreads),
             NodeKind::Loop(node) => (node.iterable, None, &[]),
-            NodeKind::Chain(operands, _) | NodeKind::Diverge(operands) => (None, None, operands),
+            NodeKind::Chain(operands, _)
+            | NodeKind::Diverge(operands)
+            | NodeKind::Guarded(operands) => (None, None, operands),
             NodeKind::Interpolate { values, .. } => (None, None, values),
         };
         first
@@ -1232,6 +1242,36 @@ impl ProgramBuilder {
     /// node cannot until this says it can.
     pub fn set_fails(&mut self, id: NodeId, fails: bool) {
         self.fails[id.0 as usize] = fails;
+    }
+
+    /// Whether node `id`'s value, computed in full, can fail, as recorded.
+    pub fn fails(&self, id: NodeId) -> bool {
+        self.fails[id.0 as usize]
+    }
+
+    /// What node `id` computes.
+    pub fn kind(&self, id: NodeId) -> &NodeKind {
+        &self.nodes[id.0 as usize].kind
+    }
+
+    /// Records whether input `input` of `body` can fail, once computed in
+    /// full: whether what is given for it can.
+    pub fn set_input_fails(&mut self, body: BodyId, input: usize, fails: bool) {
+        let body = &mut self.bodies[body.index()];
+        if body.input_fails.len() <= input {
+            body.input_fails.resize(input + 1, false);
+        }
+        body.input_fails[input] = fails;
+    }
+
+    /// Whether `slot` of `body` can fail, once computed in full, as recorded
+    /// for its initializer or for the input it is.
+    pub fn slot_fails(&self, body: BodyId, slot: Slot) -> bool {
+        let body = &self.bodies[body.index()];
+        match slot.index().checked_sub(body.inputs as usize) {
+            Some(index) => self.fails[body.initializers[index].0 as usize],
+            None => body.input_fails.get(slot.index()).copied().unwrap_or(false),
+        }
     }
 
     /// Records the number of the prelude's `Error`.

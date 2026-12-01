@@ -66,7 +66,7 @@ use crate::block::{BindingId, BindingInfo};
 use crate::control::LoopContext;
 use crate::expr::quoted;
 use crate::suggest::similar;
-use crate::ty::{FnTy, ObjectTy, ParamTy};
+use crate::ty::{FnTy, ObjectTy, ParamTy, Throws};
 use crate::{Checker, SlotAt, Ty, Typed};
 
 /// How many definitions can be checked one inside another, each first used
@@ -165,6 +165,31 @@ pub(crate) struct Callable {
     this: Option<This>,
     /// Whether it is a `static fn`, which has no `this`.
     static_fn: bool,
+    /// Whether it is not a callable but a `try` or its `catch`, which runs
+    /// where it is written but cannot change the bindings around it.
+    pub(crate) barrier: bool,
+    /// For a definition or lambda, its parameters' bindings, in order, and
+    /// the hidden states of its call-only ones: a call of one throws what
+    /// its argument throws.
+    pub(crate) params: Vec<(BindingId, usize)>,
+}
+
+impl Callable {
+    /// The code of a `try` or its `catch`, whose bindings are in scope
+    /// `scope` and above.
+    pub(crate) fn barrier(scope: usize) -> Self {
+        Self {
+            scope,
+            reads: Vec::new(),
+            changes: Vec::new(),
+            in_place: false,
+            def: false,
+            this: None,
+            static_fn: false,
+            barrier: true,
+            params: Vec::new(),
+        }
+    }
 }
 
 /// The object a function in an object is called on, as its body sees it.
@@ -258,6 +283,8 @@ pub(crate) struct FunctionSpec {
     pub(crate) carried: Vec<(BindingId, Ty)>,
     /// For a generic definition, its type parameters.
     pub(crate) type_params: Option<gcsl2_syntax::ast::TypeParamList>,
+    /// For a definition, the errors it is written to throw, if they are.
+    pub(crate) throws: Option<gcsl2_syntax::ast::ThrowsClause>,
     pub(crate) span: Span,
 }
 
@@ -608,6 +635,7 @@ impl Checker {
             static_fn,
             carried: Vec::new(),
             type_params: syntax.type_params(),
+            throws: syntax.throws(),
             span: self.span(syntax.syntax()),
         };
         let (checked, reads, _) = self.function(spec);
@@ -783,6 +811,17 @@ impl Checker {
                 span,
             });
         }
+    }
+
+    /// Whether the innermost callable that keeps code here from changing a
+    /// binding found in scope `found` is a `try` or its `catch`.
+    pub(crate) fn changed_across_try(&self, found: usize) -> bool {
+        self.callables
+            .iter()
+            .rev()
+            .take_while(|callable| found < callable.scope)
+            .find(|callable| !callable.in_place)
+            .is_some_and(|callable| callable.barrier)
     }
 
     /// Whether code here can change binding `id`, found in scope `found`:
@@ -995,9 +1034,21 @@ impl Checker {
             def: spec.def.is_some(),
             this: this.map(|(this, _)| this),
             static_fn: spec.static_fn,
+            barrier: false,
+            params: Vec::new(),
         });
         let outer_loops =
             std::mem::replace(&mut self.loops, vec![LoopContext::callable(Vec::new())]);
+        // What it is written to throw, which is checked against what its
+        // body throws, and is what a call of it while it is checked throws.
+        let written_throws = self.throws_clause(spec.throws.clone(), true);
+        let written_throws_span = spec
+            .throws
+            .as_ref()
+            .and_then(gcsl2_syntax::ast::ThrowsClause::ty)
+            .map(|ty| self.span(ty.syntax()));
+        let trying = std::mem::replace(&mut self.trying, false);
+        self.begin_errors();
 
         let branch = self.branch(&[], |this| {
             let mut ok = true;
@@ -1128,6 +1179,11 @@ impl Checker {
                 if let Some(pattern) = param.pattern() {
                     let binding = BindingId(this.scopes.bindings.len());
                     this.declare_pattern(&pattern, Some(slot), value_ty);
+                    this.callables
+                        .last_mut()
+                        .expect("this callable")
+                        .params
+                        .push((binding, index));
                     if let (true, Some(probe), Pattern::Name(_)) = (probed, &mut this.probe, &pattern) {
                         probe.params.push((index, binding, None));
                     }
@@ -1140,6 +1196,11 @@ impl Checker {
                         };
                         state_index += 1;
                         let state = this.hidden_state(binding, input, span);
+                        this.callables
+                            .last_mut()
+                            .expect("this callable")
+                            .params
+                            .push((state, index));
                         carried.push((state, input));
                     }
                 }
@@ -1194,6 +1255,12 @@ impl Checker {
                         params: param_tys.clone(),
                         result: result.clone(),
                         pure: spec.pure,
+                        // A call of it inside its own body throws nothing
+                        // more than its body: the least fixed point.
+                        throws: written_throws
+                            .clone()
+                            .flatten()
+                            .or_else(|| Some(Throws::nothing())),
                     })),
                 };
             } else if let Some(def) = spec.def {
@@ -1238,7 +1305,22 @@ impl Checker {
 
         let context = self.loops.pop().expect("the callable's own context");
         self.loops = outer_loops;
+        let errors = self.end_errors();
+        self.trying = trying;
         let callable = self.callables.pop().expect("this callable");
+        let throws = self.throws_of(&errors, &callable.params);
+        if let (Some(Some(written)), Some(written_span)) = (&written_throws, written_throws_span) {
+            ok &= self.check_throws_claim(&throws, written, written_span);
+        }
+        // A written claim says what its body throws; what its callable
+        // parameters throw is still its callers' to add.
+        let throws = match written_throws {
+            Some(Some(written)) => Arc::new(Throws {
+                errors: written.errors.clone(),
+                params: throws.params.clone(),
+            }),
+            _ => throws,
+        };
 
         // Each exit must fit the written result. The result is the union
         // of the exits' types if it is not written.
@@ -1275,6 +1357,7 @@ impl Checker {
             params: params_ty,
             result: result.clone(),
             pure: spec.pure,
+            throws: Some(throws),
         });
 
         let mut plan = context.plan;
@@ -1654,6 +1737,7 @@ impl Checker {
                 static_fn: false,
                 carried: carried.clone(),
                 type_params: None,
+                throws: None,
                 span,
             };
             // Only what the trial noted is kept.
@@ -1694,6 +1778,7 @@ impl Checker {
             static_fn: false,
             carried,
             type_params: None,
+            throws: None,
             span,
         };
         let (checked, _, left) = self.function(spec);
@@ -1742,6 +1827,13 @@ impl Checker {
             Some(value) => self.expr(value),
             None => self.empty_object(span),
         };
+        if self.loops.is_empty() && self.trying {
+            self.report(
+                Diagnostic::error("`return` cannot leave a `try` or a `catch`", span)
+                    .with_note("a `try` gives a value of its own: return it after the `try`"),
+            );
+            return Typed::ERROR;
+        }
         if !self.loops.iter().any(|context| context.callable) {
             self.report(Diagnostic::error(
                 "`return` can only be used in a function or a lambda",
@@ -1829,6 +1921,13 @@ impl Checker {
         let outer_method_callee = std::mem::replace(&mut self.method_callee, method_callee);
         let callee = self.expr(&callee_expr);
         self.method_callee = outer_method_callee;
+        self.callee_binding = match &callee_expr {
+            Expr::Name(name) => name
+                .text()
+                .and_then(|text| self.scopes.lookup(&text))
+                .map(|(id, _)| id),
+            _ => None,
+        };
         let dispatch = method_callee.and_then(|span| self.take_dispatch(span));
         self.call_only_ok = None;
         self.generic_ok = None;
@@ -1944,7 +2043,7 @@ impl Checker {
     /// method found while the program runs it is, if its call must check
     /// its arguments.
     #[allow(clippy::too_many_arguments)]
-    fn call_value(
+    pub(crate) fn call_value(
         &mut self,
         callee: Typed,
         callee_span: Span,
@@ -1954,6 +2053,7 @@ impl Checker {
         dispatch: Option<crate::traits::Dispatch>,
         span: Span,
     ) -> Typed {
+        let callee_binding = self.callee_binding.take();
         let function = match callee.ty.unfold() {
             Ty::Function(function) => function.clone(),
             Ty::Lambda(lambda) => {
@@ -2040,11 +2140,18 @@ impl Checker {
         let mut omitted: Vec<bool> = Vec::with_capacity(given.len());
         // What each call-only parameter is given: the state its calls take.
         let mut states: Vec<StateArg> = Vec::new();
+        let mut given_args: Vec<crate::failure::GivenArg> = Vec::with_capacity(given.len());
         for (param, given) in function.params.iter().zip(given) {
             let call_only = is_call_only(param);
             let mut state = StateArg::Unchanged;
+            self.last_given = None;
             let (slot, fine, left_out) =
                 self.give(param, given, &mut spreads, call_only, &mut state);
+            given_args.push(
+                self.last_given
+                    .take()
+                    .unwrap_or(crate::failure::GivenArg::Nothing),
+            );
             if call_only {
                 states.push(state);
             }
@@ -2056,6 +2163,7 @@ impl Checker {
         if !ok {
             return Typed { node: None, ty };
         }
+        let throws = self.call_throws(&function, &given_args, in_place.or(callee_binding));
         let mut callee_node = callee.node.expect("checked above");
         let given_slots = slots.clone();
         let mut args: Vec<Option<gcsl2_runtime::ir::SlotRef>> = slots
@@ -2083,7 +2191,7 @@ impl Checker {
             args.push(Some(self.slot_ref(slot)));
         }
         if let Some(state) = in_place {
-            return self.call_in_place(callee_node, args, state, &states, ty, span);
+            return self.call_in_place(callee_node, args, state, &states, ty, throws, span);
         }
         if states.is_empty() {
             let node = self.add(
@@ -2093,6 +2201,7 @@ impl Checker {
                 },
                 span,
             );
+            self.mark_fails(node, throws);
             return Typed::new(node, ty);
         }
         let node = self.add(
@@ -2102,6 +2211,7 @@ impl Checker {
             },
             span,
         );
+        self.mark_fails(node, throws);
         let call = self.slot(node);
         for (index, state) in states.iter().enumerate() {
             let index = u32::try_from(index + 1).expect("fewer than 2 ** 32 parameters");
@@ -2139,6 +2249,7 @@ impl Checker {
     /// call-only parameters itself, `states` says what each is given, and
     /// `args` ends with their states; its result comes with the states
     /// its calls of them left.
+    #[allow(clippy::too_many_arguments)]
     fn call_in_place(
         &mut self,
         callee: gcsl2_runtime::ir::NodeId,
@@ -2146,6 +2257,7 @@ impl Checker {
         state: BindingId,
         states: &[StateArg],
         ty: Ty,
+        throws: bool,
         span: Span,
     ) -> Typed {
         let Some(before) = self.scopes.bindings[state.0].current.slot else {
@@ -2161,6 +2273,7 @@ impl Checker {
             },
             span,
         );
+        self.mark_fails(node, throws);
         let call = self.slot(node);
         let load = self.load(call, span);
         let after = self.add(NodeKind::Field(load, 1), span);
@@ -2571,6 +2684,18 @@ impl Checker {
                         (typed, span)
                     }
                 };
+                let param_binding = match &arg {
+                    Arg::Positional(Expr::Name(name)) => name
+                        .text()
+                        .and_then(|text| self.scopes.lookup(&text))
+                        .map(|(id, _)| id)
+                        .filter(|id| self.is_callable_param(*id)),
+                    _ => None,
+                };
+                self.last_given = Some(match param_binding {
+                    Some(binding) => crate::failure::GivenArg::Param(binding),
+                    None => crate::failure::GivenArg::Value(typed.ty.clone()),
+                });
                 let fine = self.check_arg(param, &typed, &arg, span);
                 let typed = if fine {
                     self.at_call(typed, &param.ty, span)
@@ -2616,6 +2741,7 @@ impl Checker {
                         None => self.expr(&Expr::Block(block.clone())),
                     }
                 };
+                self.last_given = Some(crate::failure::GivenArg::Value(typed.ty.clone()));
                 let fine = if typed.ty.fits_converting(&param.ty) {
                     true
                 } else {

@@ -304,6 +304,9 @@ impl Checker {
         let diverging_before = self.diverging;
         let mut unreachable_reported = false;
         let mut exprs = Vec::new();
+        // The guards that run before the block gives its value, unless the
+        // control plan runs them.
+        let mut guards: Vec<SlotAt> = Vec::new();
         for (index, statement) in statements.iter().enumerate() {
             if self.diverging && !diverging_before && !unreachable_reported {
                 let end = statements
@@ -346,15 +349,39 @@ impl Checker {
                     let changes_before = self.changes.len();
                     let exits_before = self.exit_count();
                     self.control = control;
+                    self.begin_errors();
                     let typed = stmt.expr().map_or(Typed::ERROR, |expr| self.expr(&expr));
+                    let errors = self.end_errors();
                     self.control = false;
+                    let throws = errors.can_throw();
+                    self.merge_errors(errors);
                     // A statement that changes a binding from outside it, or
                     // can leave a loop's iteration, is there for that,
                     // whatever its value.
-                    let purposeful = self.exit_count() != exits_before
+                    let mut purposeful = self.exit_count() != exits_before
                         || self.changes[changes_before..]
                             .iter()
                             .any(|(id, _)| id.0 < bindings_before);
+                    // So is a guard: a statement, not the block's value,
+                    // that can throw, and gives `{}` or is a branch or loop.
+                    let scope = self.scopes.current();
+                    let exports = !scope.fields.is_empty() || !scope.spreads.is_empty();
+                    let is_value = index + 1 == statements.len() && !exports;
+                    let branching = matches!(
+                        stmt.expr(),
+                        Some(Expr::If(_) | Expr::For(_) | Expr::While(_) | Expr::Match(_))
+                    );
+                    if let Some(node) = typed.node
+                        && !is_value
+                        && throws
+                        && (branching || typed.ty.fits(&Ty::empty_object()))
+                    {
+                        purposeful = true;
+                        let slot = self.slot(node);
+                        if !self.plan_guard(control, slot) {
+                            guards.push(slot);
+                        }
+                    }
                     exprs.push((index, stmt.clone(), typed, purposeful));
                 }
             }
@@ -389,6 +416,17 @@ impl Checker {
         } else {
             self.object(span)
         };
+        // Its guards run before it gives its value.
+        if !guards.is_empty()
+            && let Some(node) = typed.node
+        {
+            let mut nodes: Vec<gcsl2_runtime::ir::NodeId> = guards
+                .into_iter()
+                .map(|slot| self.load(slot, span))
+                .collect();
+            nodes.push(node);
+            typed.node = Some(self.add(NodeKind::Guarded(nodes), span));
+        }
         // A block that always leaves a loop's iteration gives no value.
         if self.diverging && !diverging_before {
             typed.ty = Ty::Never;
@@ -1213,7 +1251,19 @@ impl Checker {
         };
         if !self.may_change(id, found) {
             let shown = quoted(&name);
-            self.report(
+            let diagnostic = if self.changed_across_try(found) {
+                Diagnostic::error(
+                    format!("a `try` cannot change {shown}, which is declared outside it"),
+                    target_span,
+                )
+                .with_label(self.scopes.bindings[id.0].name_span, "declared here")
+                .with_note(
+                    "if the `try` failed part of the way through, the change would be half made",
+                )
+                .with_help(
+                    "give the `try`'s value to the binding instead, as in `x := try … catch …`",
+                )
+            } else {
                 Diagnostic::error(
                     format!("a function cannot change {shown}, which is declared outside it"),
                     target_span,
@@ -1224,8 +1274,9 @@ impl Checker {
                 )
                 .with_note(
                     "only a lambda given to a call-only parameter runs in place, and can change them",
-                ),
-            );
+                )
+            };
+            self.report(diagnostic);
             let binding = &mut self.scopes.bindings[id.0];
             binding.assigned = true;
             binding.read = true;

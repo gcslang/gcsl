@@ -58,7 +58,17 @@ pub fn run(sources: &mut SourceMap, name: &str, text: &str) -> Outcome {
             diagnostics,
         },
         Err(error) => {
-            diagnostics.push(error.to_diagnostic());
+            // An error the program threw says its own message, with its
+            // `message()` method, unless giving it fails too.
+            let message = |error: &gcsl2_runtime::EvalError| {
+                gcsl2_runtime::message(&program, error).unwrap_or_else(|| {
+                    error
+                        .error
+                        .as_deref()
+                        .map_or_else(|| "an error".to_owned(), ToString::to_string)
+                })
+            };
+            diagnostics.push(error.to_diagnostic_with(&message));
             Outcome {
                 value: None,
                 diagnostics,
