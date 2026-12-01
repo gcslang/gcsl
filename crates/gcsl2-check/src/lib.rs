@@ -102,8 +102,9 @@ pub struct Checked {
 }
 
 /// Checks `parse`, the tree parsed from `file`, and lowers it to a
-/// program. `prelude` is the tree parsed from [`PRELUDE`], and the file it
-/// is in, if the file is to see it.
+/// program. `prelude` is the file [`PRELUDE`] is in, and the tree parsed
+/// from it, which every file sees: the language needs it, for `Error` and
+/// its members, `ToString` and the rest.
 ///
 /// A file is a block: its value is an object of the fields it declares,
 /// unless it declares none and ends in an expression, whose value it is.
@@ -112,7 +113,7 @@ pub struct Checked {
 /// produce [`Ty::Error`] here. A block with a syntax error in it may have
 /// lost the code that uses or changes its bindings, so its bindings are
 /// not reported as unused or unchanged.
-pub fn check(file: FileId, parse: &Parse, prelude: Option<(FileId, &Parse)>) -> Checked {
+pub fn check(file: FileId, parse: &Parse, prelude: (FileId, &Parse)) -> Checked {
     let mut modules = Modules::new();
     let unit = modules.add(Unit {
         name: String::new(),
@@ -131,13 +132,12 @@ pub fn check(file: FileId, parse: &Parse, prelude: Option<(FileId, &Parse)>) -> 
 
 /// Checks a program of many files, `modules`, whose value is that of
 /// `file`, a file of unit `entry`, and lowers it to a program. `prelude` is
-/// the tree parsed from [`PRELUDE`], and the file it is in, if the files
-/// are to see it. See [`module`](crate::module).
+/// as for [`check`]. See [`module`](crate::module).
 pub fn check_program(
     modules: Modules,
     entry: UnitId,
     file: FileId,
-    prelude: Option<(FileId, &Parse)>,
+    prelude: (FileId, &Parse),
 ) -> Checked {
     let mut checker = Checker::start(modules, file, Some(file), prelude);
     checker.check_unit(entry);
@@ -164,8 +164,8 @@ pub fn check_program(
 
 /// Checks every unit of `units`, of a program of many files, `modules`,
 /// as one program, and gives the problems found: for checking a whole
-/// module, which no one file runs. `prelude` is as for
-/// [`check_program`]. No file's own value is made.
+/// module, which no one file runs. `prelude` is as for [`check`]. No
+/// file's own value is made.
 ///
 /// The units are checked in the order given, each, as for a file run, with
 /// the units it reads checked where it first reads them, so the
@@ -173,7 +173,7 @@ pub fn check_program(
 pub fn check_units(
     modules: Modules,
     units: &[UnitId],
-    prelude: Option<(FileId, &Parse)>,
+    prelude: (FileId, &Parse),
 ) -> Vec<Diagnostic> {
     let Some(file) = units
         .iter()
@@ -198,7 +198,7 @@ impl Checker {
         modules: Modules,
         file: FileId,
         entry: Option<FileId>,
-        prelude: Option<(FileId, &Parse)>,
+        (prelude_file, prelude): (FileId, &Parse),
     ) -> Self {
         let modules = std::sync::Arc::new(modules);
         let mut sources = std::collections::HashMap::new();
@@ -220,9 +220,7 @@ impl Checker {
         for errors in syntax_errors.values_mut() {
             errors.sort_by_key(|range| (range.start(), range.end()));
         }
-        if let Some((prelude_file, prelude)) = prelude {
-            sources.insert(prelude_file, prelude.syntax());
-        }
+        sources.insert(prelude_file, prelude.syntax());
         let mut file_imports: std::collections::HashMap<FileId, std::collections::HashSet<UnitId>> =
             std::collections::HashMap::new();
         for (path, target) in modules.targets() {
@@ -334,9 +332,7 @@ impl Checker {
         // around each unit's chain.
         checker.scopes.push();
         checker.declare_prelude();
-        if let Some((prelude_file, prelude)) = prelude {
-            checker.load_prelude(prelude_file, prelude);
-        }
+        checker.load_prelude(prelude_file, prelude);
         checker.declare_units();
         checker
     }

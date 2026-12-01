@@ -61,7 +61,7 @@ pub fn run(sources: &mut SourceMap, name: &str, text: &str) -> Outcome {
     let prelude = gcsl2_syntax::parse(prelude_file, gcsl2_check::PRELUDE);
     let file = sources.add(name, text);
     let parse = gcsl2_syntax::parse(file, text);
-    let checked = gcsl2_check::check(file, &parse, Some((prelude_file, &prelude)));
+    let checked = gcsl2_check::check(file, &parse, (prelude_file, &prelude));
     let mut diagnostics = parse.diagnostics().to_vec();
     diagnostics.extend(checked.diagnostics);
     finish(diagnostics, &[prelude_file, file], checked.program)
@@ -123,7 +123,7 @@ pub fn run_file_with(
         loaded.modules,
         loaded.entry,
         loaded.file,
-        Some((prelude_file, &prelude)),
+        (prelude_file, &prelude),
     );
     diagnostics.extend(checked.diagnostics);
     let mut order = loaded.order;
@@ -332,7 +332,7 @@ pub fn check_module(
     diagnostics.extend(gcsl2_check::check_units(
         loaded.modules,
         &loaded.units,
-        Some((prelude_file, &prelude)),
+        (prelude_file, &prelude),
     ));
     let mut order = loaded.order;
     order.push(prelude_file);
