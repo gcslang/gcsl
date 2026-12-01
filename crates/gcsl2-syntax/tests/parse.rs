@@ -242,6 +242,24 @@ cases! {
     impl_without_a_body: "impl Version",
     statement_in_an_impl: "impl Version {\n    x = 1\n    fn a() { 1 }\n}",
     static_fn_outside_an_impl: "static fn parse() { 1 }",
+
+    // Failure.
+    throw_in_a_default: "let port = config.port ?? throw \"no port set\"",
+    throw_with_a_cause: "throw \"building {name}\" from err",
+    try_with_a_fallback_that_extends: "try a + b catch c + d",
+    try_without_a_catch: "result = try parse(text)",
+    catch_on_the_next_line: "port = try parse(text)\n    catch 80",
+    catch_with_arms: "config = try load(path) catch err {\n    Error::NotFound => defaults\n    else => throw err\n}",
+    catch_with_a_block: "value = try expensive() catch { fallback() }",
+    catch_name_then_brace_on_the_next_line: "x = try a catch b\n{ c }",
+    try_in_a_condition: "if try a catch b { 1 }",
+    assert_with_a_message: "assert vm.cpus == 4, \"the VM has the wrong number of CPUs\"",
+    assert_in_a_call: "f(assert x, y)",
+    throws_on_a_definition: "fn load(path: String): Config throws Error::NotFound | Error::Parse { 1 }",
+    throws_without_a_result: "fn check() throws Error::Bad { 1 }",
+    throws_in_a_callable_type: "let f: (String): Int throws Error::Parse = parse",
+    from_and_throws_are_names_elsewhere: "from = 1\nthrows = from",
+    throw_without_a_value: "throw",
 }
 
 #[test]

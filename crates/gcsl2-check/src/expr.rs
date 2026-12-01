@@ -104,6 +104,9 @@ impl Checker {
             }
             Expr::Typeof(expr) => self.typeof_expr(expr),
             Expr::Ascribe(expr) => self.ascribe(expr),
+            Expr::Throw(expr) => self.not_built(expr.syntax(), "`throw` expressions"),
+            Expr::Try(expr) => self.not_built(expr.syntax(), "`try` expressions"),
+            Expr::Assert(expr) => self.not_built(expr.syntax(), "`assert` statements"),
         }
     }
 

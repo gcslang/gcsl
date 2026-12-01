@@ -1,0 +1,36 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"value = try expensive() catch { fallback() }\")"
+---
+Root@0..44
+  Binding@0..44
+    Name@0..5
+      Ident@0..5 "value"
+    Whitespace@5..6 " "
+    Eq@6..7 "="
+    Whitespace@7..8 " "
+    TryExpr@8..44
+      TryKw@8..11 "try"
+      Whitespace@11..12 " "
+      CallExpr@12..23
+        NameRef@12..21
+          Ident@12..21 "expensive"
+        ArgList@21..23
+          LParen@21..22 "("
+          RParen@22..23 ")"
+      Whitespace@23..24 " "
+      CatchClause@24..44
+        CatchKw@24..29 "catch"
+        Whitespace@29..30 " "
+        BlockExpr@30..44
+          LBrace@30..31 "{"
+          Whitespace@31..32 " "
+          ExprStmt@32..42
+            CallExpr@32..42
+              NameRef@32..40
+                Ident@32..40 "fallback"
+              ArgList@40..42
+                LParen@40..41 "("
+                RParen@41..42 ")"
+          Whitespace@42..43 " "
+          RBrace@43..44 "}"

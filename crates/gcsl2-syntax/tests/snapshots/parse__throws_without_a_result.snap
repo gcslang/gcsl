@@ -1,0 +1,32 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"fn check() throws Error::Bad { 1 }\")"
+---
+Root@0..34
+  FnDef@0..34
+    FnKw@0..2 "fn"
+    Whitespace@2..3 " "
+    Name@3..8
+      Ident@3..8 "check"
+    ParamList@8..10
+      LParen@8..9 "("
+      RParen@9..10 ")"
+    Whitespace@10..11 " "
+    ThrowsClause@11..28
+      Ident@11..17 "throws"
+      Whitespace@17..18 " "
+      Path@18..28
+        NameRef@18..23
+          Ident@18..23 "Error"
+        ColonColon@23..25 "::"
+        NameRef@25..28
+          Ident@25..28 "Bad"
+    Whitespace@28..29 " "
+    BlockExpr@29..34
+      LBrace@29..30 "{"
+      Whitespace@30..31 " "
+      ExprStmt@31..32
+        Literal@31..32
+          IntNumber@31..32 "1"
+      Whitespace@32..33 " "
+      RBrace@33..34 "}"

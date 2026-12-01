@@ -239,6 +239,9 @@ fn starts_expression(kind: SyntaxKind) -> bool {
             | K::ReturnKw
             | K::ThisKw
             | K::TypeofKw
+            | K::TryKw
+            | K::ThrowKw
+            | K::AssertKw
             | K::LBracket
     )
 }
@@ -1806,6 +1809,7 @@ impl Parser<'_> {
             }
             _ => {}
         }
+        depth = depth.max(self.throws_clause());
         if self.too_deep {
             self.finish();
             return depth + 1;
@@ -2024,6 +2028,137 @@ impl Parser<'_> {
         depth
     }
 
+    /// The expression after `keyword`, which extends as far as it can, one
+    /// level deeper. Reports it if there is none. Returns its depth.
+    fn keyword_operand(&mut self, keyword: TextRange) -> u32 {
+        self.depth += 1;
+        let operand = self.nested(|parser| parser.expression(0));
+        self.depth -= 1;
+        if operand.is_none() && !self.too_deep {
+            self.expected_operand(keyword);
+        }
+        operand.unwrap_or(0)
+    }
+
+    /// `throw error`, and `from cause` after it on its line. `from` is a
+    /// keyword only there. Returns its depth.
+    fn throw_expr(&mut self) -> u32 {
+        self.start(SyntaxKind::ThrowExpr);
+        let keyword = self.current_range();
+        self.bump();
+        let mut depth = self.keyword_operand(keyword);
+        if !self.too_deep
+            && self.current() == SyntaxKind::Ident
+            && self.current_text() == "from"
+            && !self.line_break_before()
+        {
+            let from = self.current_range();
+            self.bump();
+            depth = depth.max(self.keyword_operand(from));
+        }
+        self.finish();
+        depth + 1
+    }
+
+    /// `try value`, and the `catch` after it, which can start the next
+    /// line. Both sides extend as far as they can. Returns its depth.
+    fn try_expr(&mut self) -> u32 {
+        use SyntaxKind as K;
+        self.start(K::TryExpr);
+        let keyword = self.current_range();
+        self.bump();
+        let mut depth = self.keyword_operand(keyword);
+        if !self.too_deep && self.current() == K::CatchKw {
+            self.start(K::CatchClause);
+            let catch = self.current_range();
+            self.bump();
+            // A name and a brace after it on its line start the arms.
+            let arms = self.current().is_name()
+                && self.nth(1) == K::LBrace
+                && !self.no_block
+                && !self.brace_on_next_line();
+            if arms {
+                self.start(K::Name);
+                self.name_token();
+                self.finish();
+                let open = self.current_range();
+                self.bump();
+                let inner = self.bracketed(K::RBrace, true, |parser| {
+                    parser.nested(|parser| Some(parser.match_arms()))
+                });
+                depth = depth.max(inner.unwrap_or(0) + 1);
+                if !self.too_deep {
+                    self.close(open, K::RBrace);
+                }
+            } else {
+                depth = depth.max(self.keyword_operand(catch));
+            }
+            self.finish();
+        }
+        self.finish();
+        depth + 1
+    }
+
+    /// Whether a line break separates the token after the next one from
+    /// the next one.
+    fn brace_on_next_line(&self) -> bool {
+        let (index, offset) = self.next_significant();
+        let Some(next) = self.tokens.get(index) else {
+            return false;
+        };
+        let mut offset = (offset + next.len) as usize;
+        for token in self.tokens[index + 1..]
+            .iter()
+            .take_while(|token| token.kind.is_trivia())
+        {
+            let text = &self.text[offset..offset + token.len as usize];
+            offset += token.len as usize;
+            if token.kind == SyntaxKind::Whitespace && line_breaks(text) > 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// `assert condition`, and a message after a comma, unless the comma
+    /// separates a call's arguments or a list's items. Returns its depth.
+    fn assert_expr(&mut self) -> u32 {
+        self.start(SyntaxKind::AssertExpr);
+        let keyword = self.current_range();
+        self.bump();
+        let mut depth = self.keyword_operand(keyword);
+        let separates = matches!(self.closer, Some(SyntaxKind::RParen | SyntaxKind::RBracket));
+        if !self.too_deep && self.current() == SyntaxKind::Comma && !separates {
+            let comma = self.current_range();
+            self.bump();
+            depth = depth.max(self.keyword_operand(comma));
+        }
+        self.finish();
+        depth + 1
+    }
+
+    /// `throws E`, after a definition's or a callable type's result, if it
+    /// is next on the line. `throws` is a keyword only there. Returns its
+    /// depth.
+    fn throws_clause(&mut self) -> u32 {
+        if self.too_deep
+            || self.current() != SyntaxKind::Ident
+            || self.current_text() != "throws"
+            || self.line_break_before()
+        {
+            return 0;
+        }
+        self.start(SyntaxKind::ThrowsClause);
+        let keyword = self.current_range();
+        self.bump();
+        // In a definition's head, a `{` starts the body.
+        let outer = std::mem::replace(&mut self.no_block, true);
+        let depth = self.nested_type(keyword);
+        self.no_block = outer;
+        self.finish();
+        depth + 1
+    }
+
     /// The arguments of a call of what has been parsed since `checkpoint`,
     /// and a block after them on the same line, if there is one. Returns
     /// the depth of the arguments.
@@ -2210,6 +2345,9 @@ impl Parser<'_> {
             K::LParen if self.parenthesized_params() => Some(self.lambda()),
             K::LParen => self.parenthesized(),
             K::ReturnKw => Some(self.return_expr()),
+            K::ThrowKw => Some(self.throw_expr()),
+            K::TryKw => Some(self.try_expr()),
+            K::AssertKw => Some(self.assert_expr()),
             K::ThisKw => {
                 self.start(K::ThisExpr);
                 self.bump();
@@ -3397,7 +3535,7 @@ impl Parser<'_> {
             self.depth += 1;
             let result = self.nested(|parser| Some(parser.type_expr(Some(marker))));
             self.depth -= 1;
-            depth = depth.max(result.unwrap_or(0)) + 1;
+            depth = depth.max(result.unwrap_or(0)).max(self.throws_clause()) + 1;
             self.finish();
         }
         depth

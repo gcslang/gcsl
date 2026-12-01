@@ -338,6 +338,12 @@ pub enum Expr {
     Typeof(TypeofExpr),
     /// `(x: Int)`.
     Ascribe(AscribeExpr),
+    /// `throw error`.
+    Throw(ThrowExpr),
+    /// `try value catch fallback`.
+    Try(TryExpr),
+    /// `assert condition`.
+    Assert(AssertExpr),
 }
 
 impl Expr {
@@ -373,6 +379,9 @@ impl Expr {
             SyntaxKind::TypeValue => Expr::TypeValue(TypeValue(node)),
             SyntaxKind::TypeofExpr => Expr::Typeof(TypeofExpr(node)),
             SyntaxKind::AscribeExpr => Expr::Ascribe(AscribeExpr(node)),
+            SyntaxKind::ThrowExpr => Expr::Throw(ThrowExpr(node)),
+            SyntaxKind::TryExpr => Expr::Try(TryExpr(node)),
+            SyntaxKind::AssertExpr => Expr::Assert(AssertExpr(node)),
             _ => return None,
         })
     }
@@ -409,6 +418,9 @@ impl Expr {
             Expr::TypeValue(expr) => &expr.0,
             Expr::Typeof(expr) => &expr.0,
             Expr::Ascribe(expr) => &expr.0,
+            Expr::Throw(expr) => &expr.0,
+            Expr::Try(expr) => &expr.0,
+            Expr::Assert(expr) => &expr.0,
         }
     }
 }
@@ -1208,6 +1220,11 @@ impl FnDef {
         token(&self.0, SyntaxKind::Arrow)
     }
 
+    /// The errors it is written to throw, if they are.
+    pub fn throws(&self) -> Option<ThrowsClause> {
+        self.0.children().find_map(ThrowsClause::cast)
+    }
+
     /// Its body.
     pub fn body(&self) -> Option<BlockExpr> {
         self.0.children().find_map(|node| match Expr::cast(node)? {
@@ -1392,6 +1409,139 @@ impl ReturnExpr {
 /// `this`.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct ThisExpr(SyntaxNode);
+
+/// `throw error`, perhaps `from cause`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ThrowExpr(SyntaxNode);
+
+impl ThrowExpr {
+    /// The error thrown.
+    pub fn value(&self) -> Option<Expr> {
+        self.0.children().find_map(Expr::cast)
+    }
+
+    /// The word `from`, if a cause is given.
+    pub fn from_token(&self) -> Option<SyntaxToken> {
+        tokens(&self.0).find(|token| token.kind() == SyntaxKind::Ident && token.text() == "from")
+    }
+
+    /// The cause, after `from`.
+    pub fn cause(&self) -> Option<Expr> {
+        let from = self.from_token()?.text_range().end();
+        self.0
+            .children()
+            .filter(|node| node.text_range().start() >= from)
+            .find_map(Expr::cast)
+    }
+}
+
+/// `try value`, perhaps with a `catch`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct TryExpr(SyntaxNode);
+
+impl TryExpr {
+    /// The `try` keyword.
+    pub fn try_token(&self) -> Option<SyntaxToken> {
+        token(&self.0, SyntaxKind::TryKw)
+    }
+
+    /// The value tried.
+    pub fn body(&self) -> Option<Expr> {
+        self.0.children().find_map(Expr::cast)
+    }
+
+    /// The `catch`, if there is one.
+    pub fn catch(&self) -> Option<CatchClause> {
+        self.0.children().find_map(CatchClause::cast)
+    }
+}
+
+/// `catch fallback`, or `catch err { arms }`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct CatchClause(SyntaxNode);
+
+impl CatchClause {
+    fn cast(node: SyntaxNode) -> Option<Self> {
+        (node.kind() == SyntaxKind::CatchClause).then_some(Self(node))
+    }
+
+    /// The `catch` keyword.
+    pub fn catch_token(&self) -> Option<SyntaxToken> {
+        token(&self.0, SyntaxKind::CatchKw)
+    }
+
+    /// The name the error is given, before the arms.
+    pub fn name(&self) -> Option<Name> {
+        self.0.children().find_map(Name::cast)
+    }
+
+    /// Whether it has arms: a name and braces.
+    pub fn has_arms(&self) -> bool {
+        token(&self.0, SyntaxKind::LBrace).is_some()
+    }
+
+    /// The arms, in order.
+    pub fn arms(&self) -> impl Iterator<Item = MatchArm> {
+        self.0
+            .children()
+            .filter(|node| node.kind() == SyntaxKind::MatchArm)
+            .map(MatchArm)
+    }
+
+    /// The value given for any error, if it has no arms.
+    pub fn value(&self) -> Option<Expr> {
+        if self.has_arms() {
+            return None;
+        }
+        self.0.children().find_map(Expr::cast)
+    }
+}
+
+/// `assert condition`, perhaps with a message after a comma.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct AssertExpr(SyntaxNode);
+
+impl AssertExpr {
+    /// The `assert` keyword.
+    pub fn assert_token(&self) -> Option<SyntaxToken> {
+        token(&self.0, SyntaxKind::AssertKw)
+    }
+
+    /// The condition.
+    pub fn condition(&self) -> Option<Expr> {
+        let end = token(&self.0, SyntaxKind::Comma).map_or(self.0.text_range().end(), |comma| {
+            comma.text_range().start()
+        });
+        self.0
+            .children()
+            .filter(|node| node.text_range().end() <= end)
+            .find_map(Expr::cast)
+    }
+
+    /// The message or error after the comma, if any.
+    pub fn message(&self) -> Option<Expr> {
+        let comma = token(&self.0, SyntaxKind::Comma)?.text_range().end();
+        self.0
+            .children()
+            .filter(|node| node.text_range().start() >= comma)
+            .find_map(Expr::cast)
+    }
+}
+
+/// `throws E`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ThrowsClause(SyntaxNode);
+
+impl ThrowsClause {
+    fn cast(node: SyntaxNode) -> Option<Self> {
+        (node.kind() == SyntaxKind::ThrowsClause).then_some(Self(node))
+    }
+
+    /// The errors written.
+    pub fn ty(&self) -> Option<TypeExpr> {
+        self.0.children().find_map(TypeExpr::cast)
+    }
+}
 
 /// `x is T`.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -1636,6 +1786,11 @@ impl CallableType {
     /// Whether the callable is pure: written with `:`, not `->`.
     pub fn is_pure(&self) -> bool {
         token(&self.0, SyntaxKind::Arrow).is_none()
+    }
+
+    /// The errors it is written to throw, if they are.
+    pub fn throws(&self) -> Option<ThrowsClause> {
+        self.0.children().find_map(ThrowsClause::cast)
     }
 }
 
@@ -2074,5 +2229,10 @@ syntax_accessors!(
     ObjectTypeRest,
     ObjectTypeSpread,
     KeyName,
-    ComputedName
+    ComputedName,
+    ThrowExpr,
+    TryExpr,
+    CatchClause,
+    AssertExpr,
+    ThrowsClause
 );

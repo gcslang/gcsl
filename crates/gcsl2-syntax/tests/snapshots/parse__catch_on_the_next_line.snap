@@ -1,0 +1,28 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"port = try parse(text)\\n    catch 80\")"
+---
+Root@0..35
+  Binding@0..35
+    Name@0..4
+      Ident@0..4 "port"
+    Whitespace@4..5 " "
+    Eq@5..6 "="
+    Whitespace@6..7 " "
+    TryExpr@7..35
+      TryKw@7..10 "try"
+      Whitespace@10..11 " "
+      CallExpr@11..22
+        NameRef@11..16
+          Ident@11..16 "parse"
+        ArgList@16..22
+          LParen@16..17 "("
+          NameRef@17..21
+            Ident@17..21 "text"
+          RParen@21..22 ")"
+      Whitespace@22..27 "\n    "
+      CatchClause@27..35
+        CatchKw@27..32 "catch"
+        Whitespace@32..33 " "
+        Literal@33..35
+          IntNumber@33..35 "80"

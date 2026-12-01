@@ -286,6 +286,10 @@ impl Lexer<'_> {
             "return" => K::ReturnKw,
             "this" => K::ThisKw,
             "typeof" => K::TypeofKw,
+            "try" => K::TryKw,
+            "catch" => K::CatchKw,
+            "throw" => K::ThrowKw,
+            "assert" => K::AssertKw,
             _ => K::Ident,
         };
         if kind == K::Ident && self.peek(0) == Some('"') {
@@ -561,6 +565,27 @@ mod tests {
                 (K::ThisKw, "this"),
                 (K::Whitespace, " "),
                 (K::Ident, "fns"),
+            ]
+        );
+    }
+
+    #[test]
+    fn failure_keywords() {
+        use SyntaxKind as K;
+        assert_eq!(
+            kinds("try catch throw assert from throws"),
+            [
+                (K::TryKw, "try"),
+                (K::Whitespace, " "),
+                (K::CatchKw, "catch"),
+                (K::Whitespace, " "),
+                (K::ThrowKw, "throw"),
+                (K::Whitespace, " "),
+                (K::AssertKw, "assert"),
+                (K::Whitespace, " "),
+                (K::Ident, "from"),
+                (K::Whitespace, " "),
+                (K::Ident, "throws"),
             ]
         );
     }

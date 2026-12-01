@@ -1,0 +1,16 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"throw\")"
+---
+Root@0..5
+  ExprStmt@0..5
+    ThrowExpr@0..5
+      ThrowKw@0..5 "throw"
+
+error: expected an expression, found the end of the input
+  ╭▸ input:1:6
+  │
+1 │ throw
+  │ ┬────━
+  │ │
+  ╰╴`throw` needs an expression after it

@@ -1,0 +1,30 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"let port = config.port ?? throw \\\"no port set\\\"\")"
+---
+Root@0..45
+  Binding@0..45
+    LetKw@0..3 "let"
+    Whitespace@3..4 " "
+    Name@4..8
+      Ident@4..8 "port"
+    Whitespace@8..9 " "
+    Eq@9..10 "="
+    Whitespace@10..11 " "
+    BinaryExpr@11..45
+      FieldExpr@11..22
+        NameRef@11..17
+          Ident@11..17 "config"
+        Dot@17..18 "."
+        NameRef@18..22
+          Ident@18..22 "port"
+      Whitespace@22..23 " "
+      Question2@23..25 "??"
+      Whitespace@25..26 " "
+      ThrowExpr@26..45
+        ThrowKw@26..31 "throw"
+        Whitespace@31..32 " "
+        StringExpr@32..45
+          StringOpen@32..33 "\""
+          StringContent@33..44 "no port set"
+          StringClose@44..45 "\""

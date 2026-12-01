@@ -1,0 +1,39 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"let f: (String): Int throws Error::Parse = parse\")"
+---
+Root@0..48
+  Binding@0..48
+    LetKw@0..3 "let"
+    Whitespace@3..4 " "
+    Name@4..5
+      Ident@4..5 "f"
+    TypeAnnotation@5..40
+      Colon@5..6 ":"
+      Whitespace@6..7 " "
+      CallableType@7..40
+        ParenType@7..15
+          LParen@7..8 "("
+          TypeList@8..14
+            NameRef@8..14
+              Ident@8..14 "String"
+          RParen@14..15 ")"
+        Colon@15..16 ":"
+        Whitespace@16..17 " "
+        NameRef@17..20
+          Ident@17..20 "Int"
+        Whitespace@20..21 " "
+        ThrowsClause@21..40
+          Ident@21..27 "throws"
+          Whitespace@27..28 " "
+          Path@28..40
+            NameRef@28..33
+              Ident@28..33 "Error"
+            ColonColon@33..35 "::"
+            NameRef@35..40
+              Ident@35..40 "Parse"
+    Whitespace@40..41 " "
+    Eq@41..42 "="
+    Whitespace@42..43 " "
+    NameRef@43..48
+      Ident@43..48 "parse"

@@ -1,0 +1,21 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"f(assert x, y)\")"
+---
+Root@0..14
+  ExprStmt@0..14
+    CallExpr@0..14
+      NameRef@0..1
+        Ident@0..1 "f"
+      ArgList@1..14
+        LParen@1..2 "("
+        AssertExpr@2..10
+          AssertKw@2..8 "assert"
+          Whitespace@8..9 " "
+          NameRef@9..10
+            Ident@9..10 "x"
+        Comma@10..11 ","
+        Whitespace@11..12 " "
+        NameRef@12..13
+          Ident@12..13 "y"
+        RParen@13..14 ")"

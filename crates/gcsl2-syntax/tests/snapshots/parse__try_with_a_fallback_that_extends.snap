@@ -1,0 +1,29 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"try a + b catch c + d\")"
+---
+Root@0..21
+  ExprStmt@0..21
+    TryExpr@0..21
+      TryKw@0..3 "try"
+      Whitespace@3..4 " "
+      BinaryExpr@4..9
+        NameRef@4..5
+          Ident@4..5 "a"
+        Whitespace@5..6 " "
+        Plus@6..7 "+"
+        Whitespace@7..8 " "
+        NameRef@8..9
+          Ident@8..9 "b"
+      Whitespace@9..10 " "
+      CatchClause@10..21
+        CatchKw@10..15 "catch"
+        Whitespace@15..16 " "
+        BinaryExpr@16..21
+          NameRef@16..17
+            Ident@16..17 "c"
+          Whitespace@17..18 " "
+          Plus@18..19 "+"
+          Whitespace@19..20 " "
+          NameRef@20..21
+            Ident@20..21 "d"

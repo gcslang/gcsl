@@ -1,0 +1,23 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"throw \\\"building {name}\\\" from err\")"
+---
+Root@0..32
+  ExprStmt@0..32
+    ThrowExpr@0..32
+      ThrowKw@0..5 "throw"
+      Whitespace@5..6 " "
+      StringExpr@6..23
+        StringOpen@6..7 "\""
+        StringContent@7..16 "building "
+        Interpolation@16..22
+          InterpOpen@16..17 "{"
+          NameRef@17..21
+            Ident@17..21 "name"
+          InterpClose@21..22 "}"
+        StringClose@22..23 "\""
+      Whitespace@23..24 " "
+      Ident@24..28 "from"
+      Whitespace@28..29 " "
+      NameRef@29..32
+        Ident@29..32 "err"

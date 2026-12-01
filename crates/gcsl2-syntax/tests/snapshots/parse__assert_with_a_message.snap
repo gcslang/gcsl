@@ -1,0 +1,27 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"assert vm.cpus == 4, \\\"the VM has the wrong number of CPUs\\\"\")"
+---
+Root@0..58
+  ExprStmt@0..58
+    AssertExpr@0..58
+      AssertKw@0..6 "assert"
+      Whitespace@6..7 " "
+      ComparisonExpr@7..19
+        FieldExpr@7..14
+          NameRef@7..9
+            Ident@7..9 "vm"
+          Dot@9..10 "."
+          NameRef@10..14
+            Ident@10..14 "cpus"
+        Whitespace@14..15 " "
+        Eq2@15..17 "=="
+        Whitespace@17..18 " "
+        Literal@18..19
+          IntNumber@18..19 "4"
+      Comma@19..20 ","
+      Whitespace@20..21 " "
+      StringExpr@21..58
+        StringOpen@21..22 "\""
+        StringContent@22..57 "the VM has the wrong  ..."
+        StringClose@57..58 "\""

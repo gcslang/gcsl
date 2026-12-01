@@ -1,0 +1,22 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"result = try parse(text)\")"
+---
+Root@0..24
+  Binding@0..24
+    Name@0..6
+      Ident@0..6 "result"
+    Whitespace@6..7 " "
+    Eq@7..8 "="
+    Whitespace@8..9 " "
+    TryExpr@9..24
+      TryKw@9..12 "try"
+      Whitespace@12..13 " "
+      CallExpr@13..24
+        NameRef@13..18
+          Ident@13..18 "parse"
+        ArgList@18..24
+          LParen@18..19 "("
+          NameRef@19..23
+            Ident@19..23 "text"
+          RParen@23..24 ")"

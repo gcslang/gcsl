@@ -1,0 +1,29 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"if try a catch b { 1 }\")"
+---
+Root@0..22
+  ExprStmt@0..22
+    IfExpr@0..22
+      IfKw@0..2 "if"
+      Whitespace@2..3 " "
+      TryExpr@3..16
+        TryKw@3..6 "try"
+        Whitespace@6..7 " "
+        NameRef@7..8
+          Ident@7..8 "a"
+        Whitespace@8..9 " "
+        CatchClause@9..16
+          CatchKw@9..14 "catch"
+          Whitespace@14..15 " "
+          NameRef@15..16
+            Ident@15..16 "b"
+      Whitespace@16..17 " "
+      BlockExpr@17..22
+        LBrace@17..18 "{"
+        Whitespace@18..19 " "
+        ExprStmt@19..20
+          Literal@19..20
+            IntNumber@19..20 "1"
+        Whitespace@20..21 " "
+        RBrace@21..22 "}"

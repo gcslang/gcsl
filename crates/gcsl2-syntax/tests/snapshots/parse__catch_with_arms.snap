@@ -1,0 +1,56 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"config = try load(path) catch err {\\n    Error::NotFound => defaults\\n    else => throw err\\n}\")"
+---
+Root@0..91
+  Binding@0..91
+    Name@0..6
+      Ident@0..6 "config"
+    Whitespace@6..7 " "
+    Eq@7..8 "="
+    Whitespace@8..9 " "
+    TryExpr@9..91
+      TryKw@9..12 "try"
+      Whitespace@12..13 " "
+      CallExpr@13..23
+        NameRef@13..17
+          Ident@13..17 "load"
+        ArgList@17..23
+          LParen@17..18 "("
+          NameRef@18..22
+            Ident@18..22 "path"
+          RParen@22..23 ")"
+      Whitespace@23..24 " "
+      CatchClause@24..91
+        CatchKw@24..29 "catch"
+        Whitespace@29..30 " "
+        Name@30..33
+          Ident@30..33 "err"
+        Whitespace@33..34 " "
+        LBrace@34..35 "{"
+        Whitespace@35..40 "\n    "
+        MatchArm@40..67
+          Path@40..55
+            NameRef@40..45
+              Ident@40..45 "Error"
+            ColonColon@45..47 "::"
+            NameRef@47..55
+              Ident@47..55 "NotFound"
+          Whitespace@55..56 " "
+          FatArrow@56..58 "=>"
+          Whitespace@58..59 " "
+          NameRef@59..67
+            Ident@59..67 "defaults"
+        Whitespace@67..72 "\n    "
+        MatchArm@72..89
+          ElseKw@72..76 "else"
+          Whitespace@76..77 " "
+          FatArrow@77..79 "=>"
+          Whitespace@79..80 " "
+          ThrowExpr@80..89
+            ThrowKw@80..85 "throw"
+            Whitespace@85..86 " "
+            NameRef@86..89
+              Ident@86..89 "err"
+        Whitespace@89..90 "\n"
+        RBrace@90..91 "}"

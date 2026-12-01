@@ -49,6 +49,10 @@ kinds! {
     ReturnKw,
     ThisKw,
     TypeofKw,
+    TryKw,
+    CatchKw,
+    ThrowKw,
+    AssertKw,
     Ident,
     /// A name in backticks, such as `` `rust-1.83` ``.
     QuotedIdent,
@@ -248,6 +252,17 @@ kinds! {
     MemberList,
     /// `impl Trait for Type { … }` or `impl Type { … }`.
     ImplDecl,
+    /// `throw error`, perhaps `from` a cause.
+    ThrowExpr,
+    /// `try value`, perhaps with a `catch`.
+    TryExpr,
+    /// `catch fallback`, or `catch err { arms }`, after a `try`'s value.
+    CatchClause,
+    /// `assert condition`, perhaps with a message after a comma.
+    AssertExpr,
+    /// `throws Error::Parse`, after a definition's or a callable type's
+    /// result.
+    ThrowsClause,
     /// Source the parser could not make sense of.
     Error,
 
@@ -298,6 +313,10 @@ impl SyntaxKind {
             K::ReturnKw => "`return`",
             K::ThisKw => "`this`",
             K::TypeofKw => "`typeof`",
+            K::TryKw => "`try`",
+            K::CatchKw => "`catch`",
+            K::ThrowKw => "`throw`",
+            K::AssertKw => "`assert`",
             K::Ident | K::QuotedIdent => "a name",
             K::StringTag => "a string's tag",
             K::StringOpen | K::StringContent => "a string",
@@ -408,6 +427,11 @@ impl SyntaxKind {
             K::TypeDecl => "a type declaration",
             K::MemberList => "members",
             K::ImplDecl => "an `impl` block",
+            K::ThrowExpr => "a `throw`",
+            K::TryExpr => "a `try`",
+            K::CatchClause => "a `catch`",
+            K::AssertExpr => "an `assert`",
+            K::ThrowsClause => "a `throws` clause",
             K::TypeParamList | K::TypeParam => "type parameters",
             K::ObjectPattern | K::ListPattern | K::RestPattern => "a pattern",
             K::ArgList | K::NamedArg => "arguments",
