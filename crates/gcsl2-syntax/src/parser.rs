@@ -415,16 +415,21 @@ impl Parser<'_> {
         self.span(range)
     }
 
+    /// Reports `diagnostic`, unless the input has been refused for nesting
+    /// too deeply: the parser stops there, so whatever it finds after is
+    /// only a consequence.
     fn report(&mut self, diagnostic: Diagnostic) {
-        self.diagnostics.push(diagnostic);
+        if !self.too_deep {
+            self.diagnostics.push(diagnostic);
+        }
     }
 
     /// Reports that the input nests too deeply, once, and stops the parser.
     fn refuse_depth(&mut self) {
         if !self.too_deep {
-            self.too_deep = true;
             let span = self.current_span();
-            self.report(
+            self.too_deep = true;
+            self.diagnostics.push(
                 Diagnostic::error("this expression is nested too deeply", span)
                     .with_primary_label(format!("nesting passes {MAX_NESTING} levels here"))
                     .with_help("split the expression into smaller parts"),

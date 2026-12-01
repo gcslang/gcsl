@@ -1699,6 +1699,11 @@ fn deep_nesting_of_every_kind_is_refused_without_overflowing() {
                 1,
                 "{name} {depth} deep:\n{rendered}"
             );
+            assert_eq!(
+                rendered.matches("error:").count(),
+                1,
+                "{name} {depth} deep:\n{rendered}"
+            );
         }
     }
 }
