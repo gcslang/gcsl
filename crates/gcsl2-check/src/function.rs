@@ -1818,6 +1818,12 @@ impl Checker {
         if let Expr::Name(name) = &callee_expr {
             self.generic_ok = Some(name.syntax().text_range());
         }
+        // `a?.f(…)` calls `f` unless `a` is `none`.
+        if let Expr::Field(field) = &callee_expr
+            && let Some(typed) = self.optional_call(field, &args, trailing.as_ref(), span)
+        {
+            return typed;
+        }
         // So can a method whose call checks what it is given.
         let method_callee = matches!(callee_expr, Expr::Field(_)).then_some(callee_span);
         let outer_method_callee = std::mem::replace(&mut self.method_callee, method_callee);
@@ -1826,18 +1832,140 @@ impl Checker {
         let dispatch = method_callee.and_then(|span| self.take_dispatch(span));
         self.call_only_ok = None;
         self.generic_ok = None;
+        self.call_value(
+            callee,
+            callee_span,
+            &args,
+            trailing.as_ref(),
+            in_place,
+            dispatch,
+            span,
+        )
+    }
+
+    /// `object?.name(…)`, the call at `span` with `args` and `trailing`, of
+    /// what `field` reads: the call, unless the object is `none`, when it
+    /// gives `none`. `None` if `field` is not read with `?.`, or its object
+    /// is never `none`, when it is an ordinary call.
+    fn optional_call(
+        &mut self,
+        field: &gcsl2_syntax::ast::FieldExpr,
+        args: &[Arg],
+        trailing: Option<&BlockExpr>,
+        span: Span,
+    ) -> Option<Typed> {
+        field.question_dot()?;
+        if field.computed().is_some() {
+            return None;
+        }
+        let object_expr = field.object()?;
+        let name_ref = field.field()?;
+        let name = name_ref.text()?;
+        let Some(object) = self.operand(&object_expr) else {
+            // Check the arguments anyway, for their own errors.
+            for arg in args {
+                self.arg_value(arg, None);
+            }
+            if let Some(block) = trailing {
+                self.expr(&Expr::Block(block.clone()));
+            }
+            return Some(Typed::ERROR);
+        };
+        if !object.ty.members().contains(&Ty::None) {
+            // Read as a plain call, which reports the needless `?.`.
+            let callee_span = self.span(field.syntax());
+            let question_dot = field.question_dot().expect("checked above");
+            let question_dot = Span::new(self.file, question_dot.text_range());
+            self.report(
+                Diagnostic::warning(
+                    format!(
+                        "`?.` reads a field unless the object is `none`, but this is never `none`: it is {}",
+                        object.ty.with_article()
+                    ),
+                    question_dot,
+                )
+                .with_suggestion("use `.`", question_dot, "."),
+            );
+            let outer = self.method_callee.replace(callee_span);
+            let callee = self
+                .member(&object, &name, &name_ref, callee_span)
+                .unwrap_or(Typed::ERROR);
+            self.method_callee = outer;
+            let dispatch = self.take_dispatch(callee_span);
+            return Some(self.call_value(
+                callee,
+                callee_span,
+                args,
+                trailing,
+                None,
+                dispatch,
+                span,
+            ));
+        }
+        let callee_span = self.span(field.syntax());
+        let slot = self.slot(object.node);
+        let base = crate::expr::Operand {
+            node: self.load(slot, object.span),
+            ty: object.ty.subtract(&Ty::None),
+            span: object.span,
+        };
+        let outer = self.method_callee.replace(callee_span);
+        let callee = self
+            .member(&base, &name, &name_ref, callee_span)
+            .unwrap_or(Typed::ERROR);
+        self.method_callee = outer;
+        let dispatch = self.take_dispatch(callee_span);
+        let call = self.call_value(callee, callee_span, args, trailing, None, dispatch, span);
+        let Some(call_node) = call.node else {
+            return Some(Typed {
+                node: None,
+                ty: Ty::union([call.ty, Ty::None]),
+            });
+        };
+        let value = self.load(slot, object.span);
+        let is_none = self.add(
+            NodeKind::Is(vec![gcsl2_runtime::ir::TypeTest::None], value),
+            span,
+        );
+        let none = self.add(NodeKind::Const(Value::None), span);
+        let node = self.add(
+            NodeKind::If {
+                condition: is_none,
+                branches: [none, call_node],
+            },
+            span,
+        );
+        Some(Typed::new(node, Ty::union([call.ty, Ty::None])))
+    }
+
+    /// A call at `span` of `callee`, the value of what is written at
+    /// `callee_span`, with `args` and `trailing`. `in_place` is the state of
+    /// the call-only parameter it is, if it is one, and `dispatch` the
+    /// method found while the program runs it is, if its call must check
+    /// its arguments.
+    #[allow(clippy::too_many_arguments)]
+    fn call_value(
+        &mut self,
+        callee: Typed,
+        callee_span: Span,
+        args: &[Arg],
+        trailing: Option<&BlockExpr>,
+        in_place: Option<BindingId>,
+        dispatch: Option<crate::traits::Dispatch>,
+        span: Span,
+    ) -> Typed {
         let function = match callee.ty.unfold() {
             Ty::Function(function) => function.clone(),
             Ty::Lambda(lambda) => {
                 let lambda = lambda.clone();
-                return self.call_lambda(&lambda, callee, &args, trailing.as_ref(), span);
+                return self.call_lambda(&lambda, callee, args, trailing, span);
             }
             Ty::Error | Ty::Never => {
                 // Check the arguments anyway, for their own errors.
-                for arg in &args {
+                for arg in args {
                     self.arg_value(arg, None);
                 }
-                if let Some(block) = &trailing {
+                if let Some(block) = trailing {
                     self.expr(&Expr::Block(block.clone()));
                 }
                 if callee.ty == Ty::Never
@@ -1848,7 +1976,7 @@ impl Checker {
                 return Typed::ERROR;
             }
             other => {
-                for arg in &args {
+                for arg in args {
                     self.arg_value(arg, None);
                 }
                 let diagnostic = Diagnostic::error(
@@ -1873,12 +2001,10 @@ impl Checker {
             }
         };
 
-        let mut spreads = self.spreads(&args);
+        let mut spreads = self.spreads(args);
         let shown = function.to_string();
-        let Some(given) =
-            self.match_args(&function, &shown, &args, trailing.as_ref(), &spreads, span)
-        else {
-            for arg in &args {
+        let Some(given) = self.match_args(&function, &shown, args, trailing, &spreads, span) else {
+            for arg in args {
                 if !matches!(arg, Arg::Spread(_)) {
                     self.arg_value(arg, None);
                 }

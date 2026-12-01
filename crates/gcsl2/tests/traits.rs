@@ -320,6 +320,27 @@ x = [o.size(), o[\"size\"]]",
 }
 
 #[test]
+fn methods_called_with_a_question_dot_or_first_used_in_a_loop() {
+    values(&[
+        // `a?.m()` calls `m` unless `a` is `none`.
+        (
+            "impl Int { fn twice(): Int { this * 2 } }
+let a: Int? = 3
+let b: Int? = none
+let x = [a?.twice(), b?.twice()]
+x",
+            "[6, none]",
+        ),
+        // A method first used in a loop's body, which is checked more than
+        // once.
+        (
+            "let mut t = \"\"\nfor i in 0..3 { t := t + [i].debugString() + i.toString() }\nt",
+            r#""[0]0[1]1[2]2""#,
+        ),
+    ]);
+}
+
+#[test]
 fn a_function_in_an_object_is_still_a_field() {
     values(&[(
         "let o = { x = 2; fn twice() { this.x * 2 } }\nlet y = o.twice()\ny",

@@ -1055,6 +1055,12 @@ impl Checker {
         self.scopes.restore_warned(checkpoint.warned);
         self.restore_defs(checkpoint.defs);
         self.restore_generics(checkpoint.bodies);
+        // The bodies of methods the language provides, made since, are
+        // forgotten, and so is any method found while the program runs
+        // whose call was not reached.
+        self.native_bodies
+            .retain(|_, body| body.index() < checkpoint.bodies);
+        self.dispatches.clear();
         self.reported_clashes.truncate(checkpoint.clashes);
         // A report of nesting too deeply made on trial is forgotten with
         // it, so that it is made again.

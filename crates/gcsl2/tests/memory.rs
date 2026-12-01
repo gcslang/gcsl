@@ -80,6 +80,10 @@ fn nothing_is_kept_once_the_value_is_dropped() {
         "o = { a = 1; fn get() { a } }\nx = for i in 0..1000 { { ...o; a = i }.get() }",
         // Converted values share the originals', and are freed with them.
         "let xs: List<{ a: Float }> = for i in 0..1000 { { a = i; b = i * 2 } }\nxs",
+        // Methods, called directly or found while the program runs, free
+        // what they are bound to.
+        "impl Int { fn next(): Int { this + 1 } }\nlet mut t = 0\nfor _i in 0..1000 { t := t.next() }\nt",
+        "let mut t = \"\"\nfor i in 0..1000 { let x: ToString = i\nt := x.toString() }\nt",
     ] {
         let (_, left) = measure(program);
         assert_eq!(left, 0, "`{program}` left {left} values alive");
@@ -129,6 +133,23 @@ fn calls_of_call_only_parameters_keep_only_what_is_still_needed() {
 fn calls_of_lambdas_checked_at_each_call_keep_only_what_is_still_needed() {
     let program = |n: usize| {
         format!("let add = (a, b) => a + b\nlet mut n = 0\nwhile n < {n} {{ n := add(n, 1) }}\nn")
+    };
+    let (small, _) = measure(&program(100));
+    let (large, _) = measure(&program(100_000));
+    assert!(
+        large <= small,
+        "100 iterations kept {small} values at once, but 100,000 kept {large}"
+    );
+}
+
+#[test]
+fn calls_of_methods_keep_only_what_is_still_needed() {
+    // A method found while the program runs, and one called directly, are
+    // let go once their results are computed.
+    let program = |n: usize| {
+        format!(
+            "type Step = trait {{ fn step(): Int }}\nimpl Step for Int {{ fn step(): Int {{ this + 1 }} }}\nimpl Step for String {{ fn step(): Int {{ 0 }} }}\nlet mut n = 0\nwhile n < {n} {{ let s: Step = n\nn := s.step() }}\nn"
+        )
     };
     let (small, _) = measure(&program(100));
     let (large, _) = measure(&program(100_000));
