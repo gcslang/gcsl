@@ -173,7 +173,7 @@ pub(crate) enum BodySyntax {
 }
 
 impl BodySyntax {
-    fn syntax(&self) -> &gcsl2_syntax::SyntaxNode {
+    pub(crate) fn syntax(&self) -> &gcsl2_syntax::SyntaxNode {
         match self {
             BodySyntax::Block(block) => block.syntax(),
             BodySyntax::Expr(expr) => expr.syntax(),
@@ -1328,6 +1328,23 @@ impl Checker {
     /// loop's carried binding's is: the lambda can be called any number of
     /// times, each call starting with what the one before left.
     pub(crate) fn lambda_from(
+        &mut self,
+        params: Option<ParamList>,
+        body: BodySyntax,
+        expected: Option<&Ty>,
+        span: Span,
+        in_place: bool,
+    ) -> (Typed, Vec<(BindingId, Ty)>) {
+        const COST: usize = 22;
+        if !self.nest(COST, body.syntax()) {
+            return (Typed::ERROR, Vec::new());
+        }
+        let checked = self.lambda_nested(params, body, expected, span, in_place);
+        self.depth -= COST;
+        checked
+    }
+
+    fn lambda_nested(
         &mut self,
         params: Option<ParamList>,
         body: BodySyntax,

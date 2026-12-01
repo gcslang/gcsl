@@ -1,7 +1,7 @@
 //! Running programs from source text to a value or diagnostics.
 
 use gcsl2::diagnostics::{Color, render};
-use gcsl2::{MAX_NESTING, SourceMap, run};
+use gcsl2::{MAX_CHECK_DEPTH, MAX_NESTING, SourceMap, run};
 
 /// The value of `text`, as it is shown. The program must run without any
 /// diagnostic, not even a warning.
@@ -1592,12 +1592,115 @@ fn values_nobody_needs_are_never_computed() {
 
 #[test]
 fn nesting_up_to_the_limit_evaluates() {
-    // The root and the innermost literal take a level each, and each `(-`
-    // takes two: the parentheses and the negation.
-    let pairs = (MAX_NESTING as usize - 2) / 2;
+    // Checking takes five units of its budget for each of the parentheses,
+    // the negation and the innermost literal.
+    let pairs = (MAX_CHECK_DEPTH - 5) / 10;
     let text = format!("{}1{}", "(-".repeat(pairs), ")".repeat(pairs));
     let expected = if pairs.is_multiple_of(2) { "1" } else { "-1" };
     assert_eq!(value(&text), expected);
+    // Up to the parser's limit, checking may refuse it instead, once.
+    let pairs = (MAX_NESTING as usize - 2) / 2;
+    let text = format!("{}1{}", "(-".repeat(pairs), ")".repeat(pairs));
+    let rendered = failure(&text);
+    assert_eq!(rendered.matches("error:").count(), 1, "{rendered}");
+    assert!(rendered.starts_with("error: this expression is nested too deeply to check"));
+}
+
+#[test]
+fn deep_nesting_of_every_kind_is_refused_without_overflowing() {
+    // Each kind of expression, nested to the parser's limit and beyond it,
+    // is refused once, by the parser or by checking, which keeps to the
+    // stack of a test's thread.
+    type Form = (&'static str, fn(usize) -> String);
+    let forms: [Form; 20] = [
+        ("blocks", |n| format!("{}1{}", "{".repeat(n), "}".repeat(n))),
+        ("lambdas", |n| {
+            format!("{}1{}", "(x => ".repeat(n), ")".repeat(n))
+        }),
+        ("ifs", |n| {
+            format!("{}1{}", "if true { ".repeat(n), " } else { 2 }".repeat(n))
+        }),
+        ("else ifs", |n| {
+            format!(
+                "x = if true {{ 1 }} {}else {{ 2 }}",
+                "else if true { 1 } ".repeat(n)
+            )
+        }),
+        ("lists", |n| format!("{}1{}", "[".repeat(n), "]".repeat(n))),
+        ("calls", |n| {
+            format!(
+                "fn f(x: Any): Any {{ x }}\n{}1{}",
+                "f(".repeat(n),
+                ")".repeat(n)
+            )
+        }),
+        ("lambdas given to calls", |n| {
+            format!(
+                "fn f(g: (Int): Int): Int {{ g(1) }}\n{}1{}",
+                "f(x => ".repeat(n),
+                ")".repeat(n)
+            )
+        }),
+        ("trailing blocks", |n| {
+            format!(
+                "fn f(g: (): Int): Int {{ g() }}\n{}1{}",
+                "f() { ".repeat(n),
+                " }".repeat(n)
+            )
+        }),
+        ("matches", |n| {
+            format!("{}1{}", "match 1 { else => ".repeat(n), " }".repeat(n))
+        }),
+        ("objects", |n| {
+            format!("{}1{}", "{ a = ".repeat(n), " }".repeat(n))
+        }),
+        ("fields with computed keys", |n| {
+            format!("{}1{}", "{ [".repeat(n), "] = 1 }".repeat(n))
+        }),
+        ("list types", |n| {
+            format!("let x: {}Int{} = []\nx", "List<".repeat(n), ">".repeat(n))
+        }),
+        ("object types", |n| {
+            format!("let x: {}Int{} = 1\nx", "{ a: ".repeat(n), " }".repeat(n))
+        }),
+        ("loops", |n| {
+            format!("{}1{}", "for i in [1] { ".repeat(n), " }".repeat(n))
+        }),
+        ("tests of types", |n| {
+            format!(
+                "let x: Any = 1\nx is {}Int{}",
+                "List<".repeat(n),
+                ">".repeat(n)
+            )
+        }),
+        ("typeof", |n| format!("{}1", "typeof ".repeat(n))),
+        ("typed values", |n| {
+            format!("type A = Any\n{}1{}", "A{ ".repeat(n), " }".repeat(n))
+        }),
+        ("generic calls", |n| {
+            format!(
+                "fn f<T>(x: T): T {{ x }}\n{}1{}",
+                "f(".repeat(n),
+                ")".repeat(n)
+            )
+        }),
+        ("interpolations", |n| {
+            format!("{}1{}", "\"{".repeat(n), "}\"".repeat(n))
+        }),
+        ("ascriptions", |n| {
+            format!("{}1{}", "(".repeat(n), ": Int)".repeat(n))
+        }),
+    ];
+    for (name, form) in forms {
+        for depth in [MAX_NESTING as usize, 2 * MAX_NESTING as usize] {
+            let rendered = failure(&form(depth));
+            assert_eq!(
+                rendered.matches("nested too deeply").count(),
+                1,
+                "{name} {depth} deep:\n{rendered}"
+            );
+        }
+    }
 }
 
 #[test]

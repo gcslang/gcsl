@@ -30,6 +30,7 @@ pub use parser::MAX_NESTING;
 pub struct Parse {
     green: GreenNode,
     diagnostics: Vec<Diagnostic>,
+    too_deep: bool,
 }
 
 impl Parse {
@@ -52,6 +53,12 @@ impl Parse {
         &self.diagnostics
     }
 
+    /// Whether the input nested more deeply than [`MAX_NESTING`] allows,
+    /// which was reported, and the rest of it was taken as an error.
+    pub fn nested_too_deeply(&self) -> bool {
+        self.too_deep
+    }
+
     /// The immutable tree, which can be shared between threads.
     pub fn green(&self) -> &GreenNode {
         &self.green
@@ -62,6 +69,10 @@ impl Parse {
 /// statements.
 pub fn parse(file: FileId, text: &str) -> Parse {
     let tokens = lexer::lex(text);
-    let (green, diagnostics) = parser::parse(file, text, &tokens);
-    Parse { green, diagnostics }
+    let (green, diagnostics, too_deep) = parser::parse(file, text, &tokens);
+    Parse {
+        green,
+        diagnostics,
+        too_deep,
+    }
 }

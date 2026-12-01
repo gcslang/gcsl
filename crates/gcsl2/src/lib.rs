@@ -5,7 +5,7 @@
 //! rather than the stages directly. It is also where the embedding API will
 //! grow.
 
-pub use gcsl2_check::{ObjectTy, Ty};
+pub use gcsl2_check::{MAX_CHECK_DEPTH, ObjectTy, Ty};
 pub use gcsl2_diagnostics::{self as diagnostics, Diagnostic, SourceMap};
 pub use gcsl2_runtime::{Float, Int, Object, Value};
 pub use gcsl2_syntax::MAX_NESTING;

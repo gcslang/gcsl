@@ -308,7 +308,14 @@ impl Checker {
                 unreachable_reported = true;
             }
             match statement {
-                Stmt::Binding(binding) => self.binding(binding),
+                Stmt::Binding(binding) => {
+                    // A binding's value is checked a level deeper.
+                    const COST: usize = 4;
+                    if self.nest(COST, binding.syntax()) {
+                        self.binding(binding);
+                        self.depth -= COST;
+                    }
+                }
                 Stmt::Assignment(assignment) => self.assignment(assignment),
                 Stmt::Spread(spread) => self.spread(spread),
                 Stmt::FnDef(def) => self.fn_def_statement(def),
@@ -659,7 +666,11 @@ impl Checker {
     /// `x = 1`, `let x = 1`, and their `mut` forms.
     fn binding(&mut self, binding: &Binding) {
         if binding.key().is_some() || binding.computed().is_some() {
-            self.keyed_entry(binding);
+            const COST: usize = 8;
+            if self.nest(COST, binding.syntax()) {
+                self.keyed_entry(binding);
+                self.depth -= COST;
+            }
             return;
         }
         if let Some(pattern) = binding.pattern() {

@@ -74,7 +74,11 @@ use crate::string::check_text;
 /// which bounds the recursion of every stage that walks a tree.
 pub const MAX_NESTING: u32 = 512;
 
-pub(crate) fn parse(file: FileId, text: &str, tokens: &[Token]) -> (GreenNode, Vec<Diagnostic>) {
+pub(crate) fn parse(
+    file: FileId,
+    text: &str,
+    tokens: &[Token],
+) -> (GreenNode, Vec<Diagnostic>, bool) {
     let mut parser = Parser {
         file,
         text,
@@ -92,7 +96,7 @@ pub(crate) fn parse(file: FileId, text: &str, tokens: &[Token]) -> (GreenNode, V
     };
     parser.check_backslashes();
     parser.root();
-    (parser.builder.finish(), parser.diagnostics)
+    (parser.builder.finish(), parser.diagnostics, parser.too_deep)
 }
 
 struct Parser<'t> {
@@ -2479,7 +2483,13 @@ impl Parser<'_> {
             let else_keyword = self.current_range();
             self.bump();
             depth = depth.max(match self.current() {
-                K::IfKw => self.nested(|parser| Some(parser.if_expr())).unwrap_or(0),
+                // Each `else if` nests another `if`.
+                K::IfKw => {
+                    self.depth += 1;
+                    let inner = self.nested(|parser| Some(parser.if_expr())).unwrap_or(0);
+                    self.depth -= 1;
+                    inner + 1
+                }
                 _ => self.body(else_keyword),
             });
         }
@@ -2535,7 +2545,11 @@ impl Parser<'_> {
             self.bump();
             depth = depth.max(self.condition(if_keyword));
         }
-        depth = depth.max(self.body(keyword));
+        // A loop takes more of the stack to parse than a level, so its body
+        // counts as two.
+        self.depth += 1;
+        depth = depth.max(self.body(keyword) + 1);
+        self.depth -= 1;
         self.finish();
         depth + 1
     }

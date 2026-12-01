@@ -62,6 +62,12 @@ use crate::block::{BindingId, Scopes, Version};
 use crate::control::LoopContext;
 use crate::flow::{Narrowing, Read};
 
+/// How much of the stack checking takes before it stops, in units of
+/// about a kibibyte of a build without optimizations: a thread's stack is
+/// two mebibytes unless it is made larger, and this leaves room for what
+/// runs before checking and for the deepest expression's own work.
+pub const MAX_CHECK_DEPTH: usize = 1100;
+
 /// The result of checking.
 #[derive(Debug)]
 pub struct Checked {
@@ -123,6 +129,10 @@ pub fn check(file: FileId, parse: &Parse) -> Checked {
         reported_clashes: Vec::new(),
         rt_defs: std::collections::HashMap::new(),
         coercing: Vec::new(),
+        depth: 0,
+        // Input the parser found nested too deeply was reported once, by
+        // it.
+        too_deep: parse.nested_too_deeply(),
     };
     let statements: Vec<_> = root.statements().collect();
     let span = checker.span(root.syntax());
@@ -261,6 +271,11 @@ pub(crate) struct Checker {
     /// The pairs of types whose conversion is being worked out, for types
     /// that refer to themselves.
     coercing: Vec<(Ty, Ty)>,
+    /// How much of the stack checking is taking, as [`Checker::nest`]
+    /// counts it.
+    depth: usize,
+    /// Whether checking has nested too deeply, which is reported once.
+    too_deep: bool,
 }
 
 impl Checker {
@@ -301,6 +316,34 @@ impl Checker {
 
     fn report(&mut self, diagnostic: Diagnostic) {
         self.diagnostics.push(diagnostic);
+    }
+
+    /// Takes `cost` more of the stack to check `node`, which nests inside
+    /// what is being checked; `false`, having reported it once, if that is
+    /// more than [`MAX_CHECK_DEPTH`] allows, and then `node` is not checked.
+    ///
+    /// Checking recurses on the thread's stack. The parser bounds how
+    /// deeply expressions nest, but each level of some expressions takes
+    /// far more of the stack to check than to parse, so checking keeps a
+    /// budget of its own, in units of about a kibibyte of a build without
+    /// optimizations: each kind of expression takes what it was measured to.
+    fn nest(&mut self, cost: usize, node: &SyntaxNode) -> bool {
+        if self.depth + cost <= MAX_CHECK_DEPTH {
+            self.depth += cost;
+            return true;
+        }
+        if !self.too_deep {
+            self.too_deep = true;
+            let span = self.span(node);
+            self.report(
+                Diagnostic::error("this expression is nested too deeply to check", span)
+                    .with_primary_label("checking it would take too much of the stack")
+                    .with_help(
+                        "split the expression into smaller parts, as named bindings or definitions",
+                    ),
+            );
+        }
+        false
     }
 
     /// Reports `node`, written with `what`, which is not built yet.

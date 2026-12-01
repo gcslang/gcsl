@@ -30,9 +30,28 @@ pub(crate) struct Operands {
 }
 
 impl Checker {
-    /// Checks `expr`. The parser bounds how deeply expressions and blocks
-    /// nest, which bounds this recursion.
+    /// Checks `expr`. Checking recurses on the thread's stack, as deeply as
+    /// the expression nests: see [`Checker::nest`], which bounds it.
     pub(crate) fn expr(&mut self, expr: &Expr) -> Typed {
+        // What each kind of expression takes of the stack, per level, in
+        // units of about a kibibyte of a build without optimizations. A
+        // lambda's cost is taken where its body is checked.
+        let cost = match expr {
+            Expr::For(_) | Expr::While(_) => 18,
+            Expr::Call(_) => 12,
+            Expr::Match(_) | Expr::Construct(_) => 8,
+            Expr::If(_) => 7,
+            _ => 5,
+        };
+        if !self.nest(cost, expr.syntax()) {
+            return Typed::ERROR;
+        }
+        let typed = self.expr_nested(expr);
+        self.depth -= cost;
+        typed
+    }
+
+    fn expr_nested(&mut self, expr: &Expr) -> Typed {
         // Only a block, a branch or an arm passes control position on.
         let control = std::mem::take(&mut self.control);
         match expr {

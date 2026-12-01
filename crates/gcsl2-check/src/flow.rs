@@ -304,7 +304,16 @@ impl Checker {
                 this.control = control;
                 this.expr(&Expr::Block(block))
             }
-            Some(ElseBranch::If(inner)) => this.if_expr(&inner, control),
+            // Each `else if` nests another `if`.
+            Some(ElseBranch::If(inner)) => {
+                const COST: usize = 7;
+                if !this.nest(COST, inner.syntax()) {
+                    return Typed::ERROR;
+                }
+                let typed = this.if_expr(&inner, control);
+                this.depth -= COST;
+                typed
+            }
             None if expr.else_token().is_some() => Typed::ERROR,
             // A missing `else` gives `none`.
             None => Typed::new(this.add(NodeKind::Const(Value::None), span), Ty::None),
@@ -661,6 +670,16 @@ impl Checker {
     /// if `report` is set. A written type is kept as written: a union is
     /// not simplified.
     pub(crate) fn type_expr(&mut self, expr: &TypeExpr, report: bool) -> Option<Ty> {
+        const COST: usize = 14;
+        if !self.nest(COST, expr.syntax()) {
+            return None;
+        }
+        let ty = self.type_expr_nested(expr, report);
+        self.depth -= COST;
+        ty
+    }
+
+    fn type_expr_nested(&mut self, expr: &TypeExpr, report: bool) -> Option<Ty> {
         match expr {
             TypeExpr::Name(name) => self.type_name(name, report),
             TypeExpr::Union(union) => {

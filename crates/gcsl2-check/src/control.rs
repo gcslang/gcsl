@@ -341,6 +341,7 @@ pub(crate) struct Checkpoint {
     defs: crate::function::DefsCheckpoint,
     bodies: usize,
     clashes: usize,
+    too_deep: bool,
 }
 
 /// What a loop is, beyond its body.
@@ -1039,6 +1040,7 @@ impl Checker {
             defs: self.defs_checkpoint(),
             bodies: self.builder.body_count(),
             clashes: self.reported_clashes.len(),
+            too_deep: self.too_deep,
         }
     }
 
@@ -1054,6 +1056,9 @@ impl Checker {
         self.restore_defs(checkpoint.defs);
         self.restore_generics(checkpoint.bodies);
         self.reported_clashes.truncate(checkpoint.clashes);
+        // A report of nesting too deeply made on trial is forgotten with
+        // it, so that it is made again.
+        self.too_deep = checkpoint.too_deep;
     }
 
     /// The loop node, unless a part of it is wrong.
