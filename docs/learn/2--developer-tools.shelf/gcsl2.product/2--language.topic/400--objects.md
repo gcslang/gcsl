@@ -5,6 +5,7 @@ description: How GCSL 2's blocks and files give objects, how a block's names
   differ from its fields, how spreads copy and replace fields, and why the
   empty object stands for no value.
 related:
+  - gcsl2/language/functions
   - gcsl2/language/bindings
   - gcsl2/language/when-values-are-computed
   - gcsl2/language/statements-and-lines
@@ -122,6 +123,49 @@ package = {
 A spread changes only fields. A local with the same name as one of the
 spread's fields keeps its own value, and the checker warns when a name
 could be mistaken for a spread's field it isn't.
+
+## Functions in an object
+
+A [function](~gcsl2/language/functions) defined in a block that declares
+fields is a field of the block's object. It reads the block's fields
+through the object it is called on, so a copy made with a spread uses its
+own fields:
+
+```gcsl
+shape = {
+    width = 3
+    height = 4
+    fn area() { width * height }
+}
+wide = { ...shape; width = 10 }
+areas = [shape.area(), wide.area()]    # [12, 40]
+```
+
+`this` names the object the function was called on: `this.width` is the
+same as `width` there. A lambda inside the function doesn't change what
+`this` is. `this` can only be used in a function in an object.
+
+Because a copy can replace a field, a function in an object sees the
+block's fields at their widened types: in `shape`, `width` is an `Int`,
+not `3`. A field computed from others, such as `perimeter = 2 * (width +
+height)`, is computed once, when the object is made, and keeps its value
+in a copy. A function computes its result each time it is called.
+
+A function in an object read without being called stays bound to the
+object it was read from:
+
+```gcsl
+let area-of-wide = wide.area
+area-of-wide()    # 40
+```
+
+Called by name inside its own block, before the block has made its object,
+a function in an object reads the fields declared above it, with their
+values there.
+
+An object given a type with fewer fields keeps the functions the type
+lists, and they still read the fields they need from the object they came
+from.
 
 ## Objects are values
 
