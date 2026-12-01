@@ -557,6 +557,70 @@ fn testing_against_object_and_tuple_types() {
 }
 
 #[test]
+fn objects_in_unions() {
+    let union = "let s = if true { { kind = \"git\"; url = \"u\" } } else { { kind = \"tar\"; path = \"p\" } }\n";
+    programs(&[
+        // A field every member has can be read.
+        (&format!("{union}s.kind"), "\"git\""),
+        // Comparing a field with a literal narrows the object.
+        (
+            &format!("{union}if s.kind == \"git\" {{ s.url }} else {{ s.path }}"),
+            "\"u\"",
+        ),
+        (
+            &format!("{union}if s.kind != \"git\" {{ s.path }} else {{ s.url }}"),
+            "\"u\"",
+        ),
+        (
+            &format!("{union}if s.kind is \"tar\" {{ s.path }} else {{ s.url }}"),
+            "\"u\"",
+        ),
+        // An object type is a `match` arm, and narrows the value.
+        (
+            &format!(
+                "{union}match s {{ {{ kind: \"git\" }} => \"fetch {{s.url}}\"; {{ kind: \"tar\" }} => \"unpack {{s.path}}\" }}"
+            ),
+            "\"fetch u\"",
+        ),
+        // Fields are found by name, whatever their order.
+        (
+            "let s = if false { { a = 1; b = 2 } } else { { b = 3; a = 4 } }\ns.a",
+            "4",
+        ),
+        (
+            "let s = if false { { a = 1; b = 2 } } else { { b = 3; a = 4 } }\nlet { a } = s\na",
+            "4",
+        ),
+    ]);
+}
+
+#[test]
+fn optional_values() {
+    let some = "let x = if true { { a = 1 } } else { none }\n";
+    let nothing = "let x = if false { { a = 1 } } else { none }\n";
+    programs(&[
+        (&format!("{some}x?.a"), "1"),
+        (&format!("{nothing}x?.a"), "none"),
+        (&format!("{nothing}x?.a ?? 0"), "0"),
+        (&format!("{some}x?.a ?? 0"), "1"),
+        ("let n = if false { 1 } else { none }\nn ?? 5", "5"),
+        ("let n = if true { 1 } else { none }\n(n ?? 5) + 1", "2"),
+        // The default is only computed when it is needed.
+        ("let n = if true { 1 } else { none }\nn ?? 1 // 0", "1"),
+        // `??` groups to the right, and binds tighter than a comparison.
+        (
+            "let a = if false { 1 } else { none }\nlet b = if false { 2 } else { none }\na ?? b ?? 3",
+            "3",
+        ),
+        ("let n = if false { 1 } else { none }\nn ?? 0 == 0", "true"),
+        (
+            "let n = if false { 1 } else { none }\nif n != none { n } else { -1 }",
+            "-1",
+        ),
+    ]);
+}
+
+#[test]
 fn conditions_narrow_types() {
     programs(&[
         (
@@ -1063,6 +1127,9 @@ macro_rules! failures {
 }
 
 failures! {
+    match_on_objects_missing_an_arm: "let s = if true { { kind = \"git\"; url = \"u\" } } else { { kind = \"tar\"; path = \"p\" } }\nmatch s { { kind: \"git\" } => 1 }",
+    field_that_not_every_member_has: "let s = if true { { kind = \"git\"; url = \"u\" } } else { { kind = \"tar\"; path = \"p\" } }\ns.url",
+    field_of_a_value_that_can_be_none: "let x = if true { { a = 1 } } else { none }\nx.a",
     unknown_type_in_a_list_type: "let x: List<Integer> = []",
     list_without_its_type: "let x: List = []",
     type_that_takes_no_types: "let x: Int<String> = 1",
@@ -1215,6 +1282,8 @@ macro_rules! warnings {
 }
 
 warnings! {
+    question_dot_on_a_value_that_is_never_none: "let x = { a = 1 }\nx?.a",
+    default_for_a_value_that_is_never_none: "let x = 1\nx ?? 2",
     unused_local_is_never_computed: "let x = 1 // 0\n2",
     mut_that_never_changes: "let mut x = 1\nx",
     value_overwritten_before_use: "let mut x = 1\nx := 2\nx",

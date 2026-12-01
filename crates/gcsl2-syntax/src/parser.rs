@@ -33,12 +33,13 @@
 //! | `not`                          |                                   |
 //! | `==` `!=` `<` `<=` `>` `>=`    | chains of one direction           |
 //! | `in` `not in` `is`             | none                              |
+//! | `??`                           | right                             |
 //! | `..` `..=`                     | none                              |
 //! | `+` `-`                        | left                              |
 //! | `*` `/` `//` `%`               | left                              |
 //! | unary `-`                      |                                   |
 //! | `**`                           | right                             |
-//! | `.` (field access), `[i]`      | left                              |
+//! | `.` and `?.`, `[i]`, `f(…)`     | left                              |
 //!
 //! `**` binds tighter than a unary `-` on its left, so `-2 ** 2` is
 //! `-(2 ** 2)`, and its right operand may itself be negated: `2 ** -1`.
@@ -124,10 +125,11 @@ fn infix_power(kind: SyntaxKind) -> Option<(u8, u8)> {
         K::AndKw => (3, 4),
         _ if is_comparison(kind) => COMPARISON_POWER,
         K::IsKw | K::InKw => COMPARISON_POWER,
+        K::Question2 => (10, 9),
         K::Dot2 | K::Dot2Eq => RANGE_POWER,
-        K::Plus | K::Minus => (11, 12),
-        K::Star | K::Slash | K::Slash2 | K::Percent => (13, 14),
-        K::Star2 => (17, 16),
+        K::Plus | K::Minus => (13, 14),
+        K::Star | K::Slash | K::Slash2 | K::Percent => (15, 16),
+        K::Star2 => (19, 18),
         _ => return None,
     })
 }
@@ -158,10 +160,10 @@ const COMPARISON_POWER: (u8, u8) = (7, 8);
 const NOT_POWER: u8 = 5;
 
 /// How tightly ranges bind their ends: looser than arithmetic.
-const RANGE_POWER: (u8, u8) = (9, 10);
+const RANGE_POWER: (u8, u8) = (11, 12);
 
 /// How tightly a unary `-` binds its operand: looser than `**`.
-const NEGATION_POWER: u8 = 15;
+const NEGATION_POWER: u8 = 17;
 
 fn is_comparison(kind: SyntaxKind) -> bool {
     CompareOp::from_kind(kind).is_some()
@@ -1043,10 +1045,11 @@ impl Parser<'_> {
                 }
                 continue;
             }
-            if self.current() != SyntaxKind::Dot {
+            if !matches!(self.current(), SyntaxKind::Dot | SyntaxKind::QuestionDot) {
                 break;
             }
             self.start_at(checkpoint, SyntaxKind::FieldExpr);
+            let dot_kind = self.current();
             self.bump();
             match self.current() {
                 kind if kind.is_name() => {
@@ -1055,20 +1058,7 @@ impl Parser<'_> {
                     self.finish();
                 }
                 SyntaxKind::Dollar => self.dollar(),
-                kind => {
-                    let span = self.current_span();
-                    self.report(Diagnostic::error(
-                        format!("expected a field name after `.`, found {}", kind.describe()),
-                        span,
-                    ));
-                    // A number in a field's place, as in `a.1`, is taken
-                    // with the error rather than reported again.
-                    if matches!(kind, SyntaxKind::IntNumber | SyntaxKind::FloatNumber)
-                        && !self.line_break_before()
-                    {
-                        self.bump_error();
-                    }
-                }
+                kind => self.missing_field_name(dot_kind, kind),
             }
             self.finish();
             depth += 1;
@@ -1077,6 +1067,29 @@ impl Parser<'_> {
             }
         }
         Some(depth)
+    }
+
+    /// Reports that `found` follows `dot`, a `.` or `?.`, where a field's
+    /// name belongs. Kept out of [`operand`](Self::operand), which nests,
+    /// so that its frame stays small.
+    #[cold]
+    fn missing_field_name(&mut self, dot: SyntaxKind, found: SyntaxKind) {
+        let span = self.current_span();
+        self.report(Diagnostic::error(
+            format!(
+                "expected a field name after {}, found {}",
+                dot.describe(),
+                found.describe()
+            ),
+            span,
+        ));
+        // A number in a field's place, as in `a.1`, is taken with the
+        // error rather than reported again.
+        if matches!(found, SyntaxKind::IntNumber | SyntaxKind::FloatNumber)
+            && !self.line_break_before()
+        {
+            self.bump_error();
+        }
     }
 
     /// A literal, name, or parenthesized, block or negated expression.

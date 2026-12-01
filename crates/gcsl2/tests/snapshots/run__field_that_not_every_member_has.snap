@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let s = if true { { kind = \\\"git\\\"; url = \\\"u\\\" } } else { { kind = \\\"tar\\\"; path = \\\"p\\\" } }\\ns.url\")"
+---
+error: not every object this can be has a field `url`
+  ╭▸ input:2:3
+  │
+2 │ s.url
+  │ ┬ ━━━
+  │ │
+  │ this can be `{ kind: "tar"; path: "p" }`
+  │
+  ╰ help: narrow the value first, with `match`, or as in `if x is { url: Any } { … }`

@@ -606,10 +606,10 @@ impl Checker {
                 self.declare_local(text.into(), span, slot, ty);
             }
             Pattern::Object(object) => {
-                let object_ty = match (ty.as_object(), ty.widen()) {
-                    (Some(object_ty), _) => Some(object_ty),
-                    (None, Ty::Error) => None,
-                    (None, other) => {
+                let is_object = match ty.widen() {
+                    Ty::Error => false,
+                    _ if ty.is_object() => true,
+                    other => {
                         self.report(
                             Diagnostic::error(
                                 format!(
@@ -620,7 +620,7 @@ impl Checker {
                             )
                             .with_primary_label(format!("this takes {}", other.with_article())),
                         );
-                        None
+                        false
                     }
                 };
                 for name in object.names() {
@@ -628,25 +628,25 @@ impl Checker {
                         continue;
                     };
                     let name_span = self.span(name.syntax());
-                    let (field_slot, field_ty) = match &object_ty {
-                        None => (None, Ty::Error),
-                        Some(object_ty) => match object_ty.field(&text) {
-                            Some((index, field_ty)) => {
-                                let field_ty = field_ty.clone();
-                                let field_slot = slot.map(|slot| {
-                                    let object = self.load(slot, name_span);
-                                    let index =
-                                        u32::try_from(index).expect("fewer than 2 ** 32 fields");
-                                    let node = self.add(NodeKind::Field(object, index), name_span);
-                                    self.slot(node)
-                                });
-                                (field_slot, field_ty)
-                            }
-                            None => {
-                                self.missing_field_in_pattern(object_ty, &text, name_span);
-                                (None, Ty::Error)
-                            }
-                        },
+                    let (field_slot, field_ty) = if !is_object {
+                        (None, Ty::Error)
+                    } else if let Some(field_ty) = ty.field(&text) {
+                        let field_slot = slot.map(|slot| {
+                            let object = self.load(slot, name_span);
+                            let node = self.add(
+                                NodeKind::FieldNamed {
+                                    object,
+                                    name: text.as_str().into(),
+                                    hint: field_hint(&ty, &text),
+                                },
+                                name_span,
+                            );
+                            self.slot(node)
+                        });
+                        (field_slot, field_ty)
+                    } else {
+                        self.missing_field_in_pattern(&ty, &text, name_span);
+                        (None, Ty::Error)
                     };
                     self.declare_local(text.into(), name_span, field_slot, field_ty);
                 }
@@ -793,15 +793,18 @@ impl Checker {
         }
     }
 
-    /// Reports a field an object pattern names that the object lacks.
-    fn missing_field_in_pattern(&mut self, object_ty: &ObjectTy, name: &str, span: Span) {
+    /// Reports a field an object pattern names that the object, of type
+    /// `ty`, lacks.
+    fn missing_field_in_pattern(&mut self, ty: &Ty, name: &str, span: Span) {
         let mut diagnostic =
             Diagnostic::error(format!("this object has no field {}", quoted(name)), span)
-                .with_note(format!(
-                    "the object is `{}`",
-                    Ty::Object(Arc::new(object_ty.clone()))
-                ));
-        let names = object_ty.fields().iter().map(|(name, _)| &**name);
+                .with_note(format!("the object is `{ty}`"));
+        let mut names: Vec<&str> = Vec::new();
+        for member in ty.members() {
+            if let Ty::Object(object) = member {
+                names.extend(object.fields().iter().map(|(name, _)| &**name));
+            }
+        }
         if let Some(similar) = similar(name, names) {
             diagnostic = diagnostic.with_possible_suggestion(
                 format!("a field with a similar name exists: {}", quoted(similar)),
@@ -1121,8 +1124,15 @@ impl Checker {
                 Some(id) => {
                     let new_slot = slot.map(|slot| {
                         let object = self.load(slot, span);
-                        let field = u32::try_from(field_index).expect("fewer than 2 ** 32 fields");
-                        let node = self.add(NodeKind::Field(object, field), span);
+                        let hint = u32::try_from(field_index).expect("fewer than 2 ** 32 fields");
+                        let node = self.add(
+                            NodeKind::FieldNamed {
+                                object,
+                                name: name.clone(),
+                                hint,
+                            },
+                            span,
+                        );
                         self.slot(node)
                     });
                     let ty = self.scopes.bindings[id.0]
@@ -1281,6 +1291,20 @@ impl Checker {
         }
         self.report(diagnostic);
     }
+}
+
+/// Where the field `name` usually is in objects of type `ty`: where its
+/// first object member has it.
+pub(crate) fn field_hint(ty: &Ty, name: &str) -> u32 {
+    let index = ty
+        .members()
+        .iter()
+        .find_map(|member| match member {
+            Ty::Object(object) => object.field(name).map(|(index, _)| index),
+            _ => None,
+        })
+        .unwrap_or(0);
+    u32::try_from(index).expect("objects have fewer than 2 ** 32 fields")
 }
 
 /// The first token of `node` that is not trivia.

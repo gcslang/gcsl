@@ -398,11 +398,20 @@ impl FieldExpr {
     /// The field's name.
     pub fn field(&self) -> Option<NameRef> {
         // The object may itself be a name; the field's comes after the `.`.
-        let dot = token(&self.0, SyntaxKind::Dot)?;
+        let dot = tokens(&self.0)
+            .find(|token| matches!(token.kind(), SyntaxKind::Dot | SyntaxKind::QuestionDot))?;
         self.0
             .children()
             .filter(|node| node.text_range().start() >= dot.text_range().end())
             .find_map(NameRef::cast)
+    }
+}
+
+impl FieldExpr {
+    /// The `?.` that reads the field only if the object is not `none`, if
+    /// it is written so.
+    pub fn question_dot(&self) -> Option<SyntaxToken> {
+        token(&self.0, SyntaxKind::QuestionDot)
     }
 }
 
@@ -452,6 +461,8 @@ pub enum BinaryOp {
     Or,
     In,
     NotIn,
+    /// `??`: the left operand, unless it is `none`.
+    Coalesce,
 }
 
 impl BinaryOp {
@@ -470,6 +481,7 @@ impl BinaryOp {
             K::InKw => BinaryOp::In,
             // `not` is only an infix operator as part of `not in`.
             K::NotKw => BinaryOp::NotIn,
+            K::Question2 => BinaryOp::Coalesce,
             _ => return None,
         })
     }
@@ -488,6 +500,7 @@ impl BinaryOp {
             BinaryOp::Or => "or",
             BinaryOp::In => "in",
             BinaryOp::NotIn => "not in",
+            BinaryOp::Coalesce => "??",
         }
     }
 }

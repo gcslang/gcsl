@@ -1,0 +1,16 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let x = if true { { a = 1 } } else { none }\\nx.a\")"
+---
+error: `.` reads a field of an object, but this can be `none`
+  ╭▸ input:2:3
+  │
+2 │ x.a
+  │ ┬ ━
+  │ │
+  │ this is `{ a: 1 } | None`
+  ╰╴
+help: to give `none` when it is `none`, use `?.`
+  ╭╴
+2 │ x?.a
+  ╰╴ +

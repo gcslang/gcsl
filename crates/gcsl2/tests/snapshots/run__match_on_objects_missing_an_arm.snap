@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let s = if true { { kind = \\\"git\\\"; url = \\\"u\\\" } } else { { kind = \\\"tar\\\"; path = \\\"p\\\" } }\\nmatch s { { kind: \\\"git\\\" } => 1 }\")"
+---
+error: this `match` does not handle every value
+  ╭▸ input:2:7
+  │
+2 │ match s { { kind: "git" } => 1 }
+  │       ━ this can also be `{ kind: "tar"; path: "p" }`
+  │
+  ╰ help: add an arm for what is missing, or an `else` arm

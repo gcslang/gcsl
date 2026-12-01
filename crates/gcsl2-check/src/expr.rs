@@ -1,7 +1,9 @@
 //! Checking expressions.
 
 use gcsl2_diagnostics::{Diagnostic, Span};
-use gcsl2_runtime::ir::{ArithOp, CmpKind, CmpOp, ExitKind, JoinKind, NodeId, NodeKind, NumKind};
+use gcsl2_runtime::ir::{
+    ArithOp, CmpKind, CmpOp, ExitKind, JoinKind, NodeId, NodeKind, NumKind, TypeTest,
+};
 use gcsl2_runtime::{ArithError, Float, Int, MAX_INT_BITS, Value};
 use gcsl2_syntax::SyntaxKind;
 use gcsl2_syntax::ast::{
@@ -126,7 +128,13 @@ impl Checker {
         }
     }
 
-    /// `object.field`.
+    /// `object.field`, or `object?.field`, which gives `none` if the
+    /// object is `none`.
+    ///
+    /// A field is read by name, since objects of one type can hold their
+    /// fields in different orders: a union's members can, and so can an
+    /// object narrowed from `Any`. A field every member of a union of
+    /// objects has can be read, and has the union of their types for it.
     fn field(&mut self, field: &FieldExpr) -> Typed {
         let (Some(object), Some(name_ref)) = (field.object(), field.field()) else {
             if let Some(object) = field.object() {
@@ -140,44 +148,180 @@ impl Checker {
         let Some(field_name) = name_ref.text() else {
             return Typed::ERROR;
         };
-        let name_span = self.span(name_ref.syntax());
+        let span = self.span(field.syntax());
         if object.ty == Ty::Never {
-            let span = self.span(field.syntax());
             return self.diverge(&[object.node], span);
         }
-        let Some(object_ty) = object.ty.as_object() else {
-            let diagnostic = Diagnostic::error(
-                format!(
-                    "`.` reads a field of an object, not of {}",
-                    object.ty.with_article()
-                ),
-                name_span,
-            )
-            .with_label(object.span, format!("this is {}", object.ty.with_article()));
-            self.report(self.blame(diagnostic, &[object.span]));
-            return Typed::ERROR;
-        };
-        let Some((index, ty)) = object_ty.field(&field_name) else {
-            let mut diagnostic = Diagnostic::error(
-                format!("this object has no field {}", quoted(&field_name)),
-                name_span,
-            )
-            .with_label(object.span, format!("this is `{}`", object.ty));
-            let names = object_ty.fields().iter().map(|(name, _)| &**name);
-            if let Some(similar) = similar(&field_name, names) {
-                diagnostic = diagnostic.with_possible_suggestion(
-                    format!("a field with a similar name exists: {}", quoted(similar)),
-                    name_span,
-                    name::display(similar),
+        let may_be_none = object.ty.members().contains(&Ty::None);
+        if let Some(question_dot) = field.question_dot() {
+            let question_dot = Span::new(self.file, question_dot.text_range());
+            if !may_be_none {
+                // Nothing to do for `none`: a plain read is meant.
+                self.report(
+                    Diagnostic::warning(
+                        format!(
+                            "`?.` reads a field unless the object is `none`, but this is never `none`: it is {}",
+                            object.ty.with_article()
+                        ),
+                        question_dot,
+                    )
+                    .with_suggestion("use `.`", question_dot, "."),
                 );
+            } else {
+                let base = object.ty.subtract(&Ty::None);
+                let slot = self.slot(object.node);
+                let operand = Operand {
+                    node: self.load(slot, object.span),
+                    ty: base,
+                    span: object.span,
+                };
+                let Some(read) = self.read_field(&operand, &field_name, &name_ref, span) else {
+                    return Typed::ERROR;
+                };
+                let value = self.load(slot, object.span);
+                let is_none = self.add(NodeKind::Is(vec![TypeTest::None], value), span);
+                let none = self.add(NodeKind::Const(Value::None), span);
+                let node = self.add(
+                    NodeKind::If {
+                        condition: is_none,
+                        branches: [none, read.node.expect("a field read has a node")],
+                    },
+                    span,
+                );
+                return Typed::new(node, Ty::union([read.ty, Ty::None]));
+            }
+        }
+        self.read_field(&object, &field_name, &name_ref, span)
+            .unwrap_or(Typed::ERROR)
+    }
+
+    /// The field `name` of `object`, which `name_ref` names, read at
+    /// `span`; `None` if it cannot be, having reported it.
+    pub(crate) fn read_field(
+        &mut self,
+        object: &Operand,
+        name: &str,
+        name_ref: &gcsl2_syntax::ast::NameRef,
+        span: Span,
+    ) -> Option<Typed> {
+        let name_span = self.span(name_ref.syntax());
+        let not_object = object
+            .ty
+            .members()
+            .iter()
+            .find(|member| !matches!(member, Ty::Object(_) | Ty::Error));
+        if let Some(member) = not_object.or(match object.ty {
+            Ty::Never => Some(&Ty::Never),
+            _ => None,
+        }) {
+            let diagnostic = if *member == Ty::None {
+                let dot = name_ref
+                    .syntax()
+                    .prev_sibling_or_token()
+                    .filter(|dot| dot.kind() == gcsl2_syntax::SyntaxKind::Dot);
+                let mut diagnostic = Diagnostic::error(
+                    "`.` reads a field of an object, but this can be `none`",
+                    name_span,
+                )
+                .with_label(object.span, format!("this is `{}`", object.ty));
+                if let Some(dot) = dot {
+                    diagnostic = diagnostic.with_possible_suggestion(
+                        "to give `none` when it is `none`, use `?.`",
+                        Span::new(self.file, dot.text_range()),
+                        "?.",
+                    );
+                }
+                diagnostic
+            } else {
+                let what = if object.ty.members().len() > 1 {
+                    format!("this can be {}", member.with_article())
+                } else {
+                    format!("this is {}", object.ty.with_article())
+                };
+                Diagnostic::error(
+                    format!(
+                        "`.` reads a field of an object, not of {}",
+                        member.with_article()
+                    ),
+                    name_span,
+                )
+                .with_label(object.span, what)
+            };
+            self.report(self.blame(diagnostic, &[object.span]));
+            return None;
+        }
+        if object.ty == Ty::Error {
+            return None;
+        }
+        let Some(ty) = object.ty.field(name) else {
+            let lacking = object.ty.members().iter().find(|member| match member {
+                Ty::Object(object) => object.field(name).is_none(),
+                _ => false,
+            });
+            let some_have = lacking.is_some()
+                && object.ty.members().iter().any(|member| match member {
+                    Ty::Object(object) => object.field(name).is_some(),
+                    _ => false,
+                });
+            let mut diagnostic = if some_have {
+                Diagnostic::error(
+                    format!("not every object this can be has a field {}", quoted(name)),
+                    name_span,
+                )
+                .with_label(
+                    object.span,
+                    format!(
+                        "this can be `{}`",
+                        lacking.expect("a member lacks the field")
+                    ),
+                )
+                .with_help(format!(
+                    "narrow the value first, with `match`, or as in `if x is {{ {}: Any }} {{ … }}`",
+                    name::display(name)
+                ))
+            } else {
+                Diagnostic::error(
+                    format!("this object has no field {}", quoted(name)),
+                    name_span,
+                )
+                .with_label(object.span, format!("this is `{}`", object.ty))
+            };
+            if !some_have {
+                let mut names: Vec<&str> = Vec::new();
+                for member in object.ty.members() {
+                    if let Ty::Object(object) = member {
+                        names.extend(object.fields().iter().map(|(name, _)| &**name));
+                    }
+                }
+                if let Some(similar) = similar(name, names) {
+                    diagnostic = diagnostic.with_possible_suggestion(
+                        format!("a field with a similar name exists: {}", quoted(similar)),
+                        name_span,
+                        name::display(similar),
+                    );
+                }
             }
             self.report(self.blame(diagnostic, &[object.span]));
-            return Typed::ERROR;
+            return None;
         };
-        let ty = ty.clone();
-        let span = self.span(field.syntax());
-        let index = u32::try_from(index).expect("objects have fewer than 2 ** 32 fields");
-        Typed::new(self.add(NodeKind::Field(object.node, index), span), ty)
+        let hint = object
+            .ty
+            .members()
+            .iter()
+            .find_map(|member| match member {
+                Ty::Object(object) => object.field(name).map(|(index, _)| index),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let node = self.add(
+            NodeKind::FieldNamed {
+                object: object.node,
+                name: name.into(),
+                hint: u32::try_from(hint).expect("objects have fewer than 2 ** 32 fields"),
+            },
+            span,
+        );
+        Some(Typed::new(node, ty))
     }
 
     fn prefix(&mut self, prefix: &PrefixExpr) -> Typed {
@@ -264,7 +408,7 @@ impl Checker {
     /// `x` is later made.
     pub(crate) fn binary_op(&mut self, op: BinaryOp, operands: &Operands, span: Span) -> Typed {
         let (left, right) = (&operands.left, &operands.right);
-        let short_circuits = matches!(op, BinaryOp::And | BinaryOp::Or);
+        let short_circuits = matches!(op, BinaryOp::And | BinaryOp::Or | BinaryOp::Coalesce);
         if left.ty == Ty::Never || (right.ty == Ty::Never && !short_circuits) {
             return self.diverge(&[left.node, right.node], span);
         }
@@ -278,6 +422,7 @@ impl Checker {
             BinaryOp::Pow => ArithOp::Pow,
             BinaryOp::And | BinaryOp::Or => return self.logical(op, operands, span),
             BinaryOp::In | BinaryOp::NotIn => return self.contains(op, operands, span),
+            BinaryOp::Coalesce => return self.coalesce(operands, span),
         };
         if op == BinaryOp::Add
             && let Some(joined) = self.join_lists(operands, span)
@@ -295,6 +440,50 @@ impl Checker {
             self.not_numbers(op.symbol(), operands);
             Typed::ERROR
         })
+    }
+
+    /// `a ?? b`: `a`, unless it is `none`, in which case `b`, which is
+    /// only computed then.
+    fn coalesce(&mut self, operands: &Operands, span: Span) -> Typed {
+        let (left, right) = (&operands.left, &operands.right);
+        let may_be_none = left
+            .ty
+            .members()
+            .iter()
+            .any(|member| matches!(member, Ty::None | Ty::Any));
+        if !may_be_none && left.ty != Ty::Error {
+            let unused = Span::new(
+                self.file,
+                gcsl2_diagnostics::TextRange::new(left.span.range.end(), right.span.range.end()),
+            );
+            self.report(
+                Diagnostic::warning(
+                    format!(
+                        "`??` gives a default for `none`, but this is never `none`: it is {}",
+                        left.ty.with_article()
+                    ),
+                    left.span,
+                )
+                .with_label(right.span, "so this is never used")
+                .with_suggestion("remove the default", unused, ""),
+            );
+            return Typed::new(left.node, left.ty.clone());
+        }
+        let slot = self.slot(left.node);
+        let value = self.load(slot, left.span);
+        let is_none = self.add(NodeKind::Is(vec![TypeTest::None], value), span);
+        let value = self.load(slot, left.span);
+        let node = self.add(
+            NodeKind::If {
+                condition: is_none,
+                branches: [right.node, value],
+            },
+            span,
+        );
+        Typed::new(
+            node,
+            Ty::union([left.ty.subtract(&Ty::None), right.ty.clone()]),
+        )
     }
 
     /// `and` or `or`, on two booleans.

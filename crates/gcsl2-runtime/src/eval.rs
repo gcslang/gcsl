@@ -918,14 +918,21 @@ impl<'p> Machine<'p> {
                     })
                     .collect();
                 let env = self.env();
+                let names = object.shape.fields();
                 let fields = object
                     .fields
                     .iter()
-                    .map(|source| match *source {
-                        FieldSource::Slot(slot) => env.slot(slot).clone(),
+                    .zip(names)
+                    .map(|(source, name)| match *source {
+                        // By name: an object of the spread's type can hold
+                        // its fields in another order.
                         FieldSource::Spread { spread, field } => {
-                            spreads[spread as usize].fields()[field as usize].clone()
+                            let spread = &spreads[spread as usize];
+                            let index = field_index(spread, &name.name, field)
+                                .expect("the checker guarantees the field");
+                            spread.fields()[index].clone()
                         }
+                        FieldSource::Slot(slot) => env.slot(slot).clone(),
                     })
                     .collect();
                 Ok(Value::Object(Object::new(object.shape.clone(), fields)))

@@ -147,8 +147,8 @@ impl Body {
 pub enum FieldSource {
     /// A slot, of the run the object is made in or one around it.
     Slot(SlotRef),
-    /// Field `field` of spread `spread`, counting the object's spreads from
-    /// zero.
+    /// The field of the same name of spread `spread`, counting the
+    /// object's spreads from zero. It is usually at index `field`.
     Spread {
         /// Which of the object's spreads.
         spread: u32,

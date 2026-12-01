@@ -1,0 +1,17 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "warned(\"let x = 1\\nx ?? 2\")"
+---
+warning: `??` gives a default for `none`, but this is never `none`: it is an `Int`
+  ╭▸ input:2:1
+  │
+2 │ x ?? 2
+  │ ━    ─ so this is never used
+  ╰╴
+help: remove the default
+  ╭╴
+2 - x ?? 2
+2 + x
+  ╰╴
+
+value: 1

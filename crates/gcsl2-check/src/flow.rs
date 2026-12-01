@@ -468,7 +468,10 @@ impl Checker {
                 }
             }
             Expr::Is(is) => {
-                let (Some(Expr::Name(name)), Some(ty)) = (is.operand(), is.ty()) else {
+                let (Some(operand), Some(ty)) = (is.operand(), is.ty()) else {
+                    return Facts::default();
+                };
+                let Some((name, path)) = field_path(&operand) else {
                     return Facts::default();
                 };
                 let (Some(read), Some(pattern)) = (self.read_of(&name), self.type_expr(&ty, false))
@@ -476,8 +479,14 @@ impl Checker {
                     return Facts::default();
                 };
                 Facts {
-                    when_true: vec![Fact::about(&read, read.ty.intersect(&pattern))],
-                    when_false: vec![Fact::about(&read, read.ty.subtract(&pattern))],
+                    when_true: vec![Fact::about(
+                        &read,
+                        narrow_path(&read.ty, &path, &|ty| ty.intersect(&pattern)),
+                    )],
+                    when_false: vec![Fact::about(
+                        &read,
+                        narrow_path(&read.ty, &path, &|ty| ty.subtract(&pattern)),
+                    )],
                 }
             }
             Expr::Comparison(comparison) => {
@@ -488,21 +497,30 @@ impl Checker {
                 else {
                     return Facts::default();
                 };
-                let (name, literal) = match (left, right) {
-                    (Expr::Name(name), other) | (other, Expr::Name(name)) => {
-                        match self.literal_of(other) {
-                            Some(literal) => (name, literal),
-                            None => return Facts::default(),
-                        }
-                    }
+                // A name, or a field of one, compared with a literal.
+                let ((name, path), literal) = match (field_path(left), field_path(right)) {
+                    (Some(path), None) => match self.literal_of(right) {
+                        Some(literal) => (path, literal),
+                        None => return Facts::default(),
+                    },
+                    (None, Some(path)) => match self.literal_of(left) {
+                        Some(literal) => (path, literal),
+                        None => return Facts::default(),
+                    },
                     _ => return Facts::default(),
                 };
-                let Some(read) = self.read_of(name) else {
+                let Some(read) = self.read_of(&name) else {
                     return Facts::default();
                 };
                 let facts = Facts {
-                    when_true: vec![Fact::about(&read, read.ty.narrow_equal(&literal))],
-                    when_false: vec![Fact::about(&read, read.ty.subtract(&literal))],
+                    when_true: vec![Fact::about(
+                        &read,
+                        narrow_path(&read.ty, &path, &|ty| ty.narrow_equal(&literal)),
+                    )],
+                    when_false: vec![Fact::about(
+                        &read,
+                        narrow_path(&read.ty, &path, &|ty| ty.subtract(&literal)),
+                    )],
                 };
                 if *op == CompareOp::Eq {
                     facts
@@ -793,6 +811,48 @@ impl Checker {
         };
         Some(ty)
     }
+}
+
+/// The name `expr` reads, and the fields it then reads through, if it is
+/// a name or a chain of `.` reads from one: `source.kind` is `source`, then
+/// `kind`.
+fn field_path(expr: &Expr) -> Option<(NameRef, Vec<String>)> {
+    match expr {
+        Expr::Name(name) => Some((name.clone(), Vec::new())),
+        Expr::Paren(paren) => field_path(&paren.expr()?),
+        Expr::Field(field) if field.question_dot().is_none() => {
+            let (name, mut path) = field_path(&field.object()?)?;
+            path.push(field.field()?.text()?);
+            Some((name, path))
+        }
+        _ => None,
+    }
+}
+
+/// `ty`, narrowed by narrowing the value at `path` in it with `narrow`:
+/// with an empty path, the value itself. A member of a union whose field
+/// is narrowed to nothing is dropped, so checking `source.kind == "git"`
+/// keeps the members whose `kind` can be `"git"`.
+fn narrow_path(ty: &Ty, path: &[String], narrow: &dyn Fn(&Ty) -> Ty) -> Ty {
+    let Some((first, rest)) = path.split_first() else {
+        return narrow(ty);
+    };
+    let members = ty.members().iter().filter_map(|member| match member {
+        Ty::Object(object) => {
+            let Some((index, field)) = object.field(first) else {
+                return Some(member.clone());
+            };
+            let narrowed = narrow_path(field, rest, narrow);
+            if narrowed == Ty::Never {
+                return None;
+            }
+            let mut fields = object.fields().to_vec();
+            fields[index].1 = narrowed;
+            Some(Ty::Object(Arc::new(ObjectTy::new(fields))))
+        }
+        other => Some(other.clone()),
+    });
+    Ty::union(members.collect::<Vec<_>>())
 }
 
 /// The literal type a token of `kind` and `text` stands for, negated if

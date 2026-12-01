@@ -1,0 +1,17 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "warned(\"let x = { a = 1 }\\nx?.a\")"
+---
+warning: `?.` reads a field unless the object is `none`, but this is never `none`: it is an object, `{ a: 1 }`
+  ╭▸ input:2:2
+  │
+2 │ x?.a
+  │  ━━
+  ╰╴
+help: use `.`
+  ╭╴
+2 - x?.a
+2 + x.a
+  ╰╴
+
+value: 1
