@@ -75,7 +75,7 @@ use crate::{Checker, SlotAt, Ty, Typed};
 pub(crate) const MAX_NESTED_DEFINITIONS: usize = 64;
 
 /// Identifies a definition.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct DefId(usize);
 
 /// A definition, `fn name(…) { … }`.
@@ -107,6 +107,9 @@ pub(crate) struct Def {
     /// The unit whose scope its block's is, if it is declared at a unit's
     /// top level: its chain is put on the stack to check it.
     unit: Option<crate::module::UnitId>,
+    /// Where its `fn` is, by which `def_at` finds it, unless it is a
+    /// method.
+    at: Option<Span>,
 }
 
 /// What a method belongs to.
@@ -310,34 +313,64 @@ pub(crate) enum Given {
 /// loop's body on trial: a definition first checked on trial is checked
 /// again.
 pub(crate) struct DefsCheckpoint {
+    /// How many definitions there were.
     count: usize,
-    states: Vec<(DefState, Vec<OuterRead>)>,
+    /// How long the log of their changes was.
+    log: usize,
+}
+
+/// A definition's state as it was before a change made on trial.
+pub(crate) struct DefLogged {
+    id: DefId,
+    state: DefState,
+    reads: Vec<OuterRead>,
 }
 
 impl Checker {
-    /// Where checking definitions has got to.
+    /// Where checking definitions has got to. Going back costs only as
+    /// much as what changed since, not as much as every definition.
     pub(crate) fn defs_checkpoint(&self) -> DefsCheckpoint {
         DefsCheckpoint {
             count: self.defs.len(),
-            states: self
-                .defs
-                .iter()
-                .map(|def| (def.state.clone(), def.reads.clone()))
-                .collect(),
+            log: self.def_log.len(),
         }
     }
 
     /// Goes back to `checkpoint`.
     pub(crate) fn restore_defs(&mut self, checkpoint: DefsCheckpoint) {
-        self.defs.truncate(checkpoint.count);
-        for (def, (state, reads)) in self.defs.iter_mut().zip(checkpoint.states) {
-            def.state = state;
-            def.reads = reads;
-        }
         let count = checkpoint.count;
-        self.def_at.retain(|_, id| id.0 < count);
+        for (index, def) in self.defs.iter().enumerate().skip(count) {
+            if let Some(at) = &def.at
+                && self.def_at.get(at) == Some(&DefId(index))
+            {
+                self.def_at.remove(at);
+            }
+        }
+        self.defs.truncate(count);
+        // Latest first, so that each definition ends with the state it had
+        // before its first change.
+        while self.def_log.len() > checkpoint.log {
+            let logged = self.def_log.pop().expect("longer than the checkpoint's");
+            if let Some(def) = self.defs.get_mut(logged.id.0) {
+                def.state = logged.state;
+                def.reads = logged.reads;
+            }
+        }
         self.def_calls
             .retain(|(caller, callee)| caller.0 < count && callee.0 < count);
+    }
+
+    /// Records definition `id`'s state, which is about to change, if code
+    /// is being checked on trial, so that the change can be undone.
+    fn log_def(&mut self, id: DefId) {
+        if self.trials > 0 {
+            let def = &self.defs[id.0];
+            self.def_log.push(DefLogged {
+                id,
+                state: def.state.clone(),
+                reads: def.reads.clone(),
+            });
+        }
     }
 
     /// Declares the definitions among a block's `statements`, so that they
@@ -510,8 +543,8 @@ impl Checker {
                 ty_binding: None,
                 attached: None,
             });
-            self.def_at
-                .insert(self.span(def.syntax()), DefId(self.defs.len()));
+            let at = self.span(def.syntax());
+            self.def_at.insert(at, DefId(self.defs.len()));
             self.defs.push(Def {
                 syntax: def.clone(),
                 name: name.clone(),
@@ -526,6 +559,7 @@ impl Checker {
                 owner: None,
                 file: self.file,
                 unit: self.unit_at(self.scopes.scopes.len() - 1),
+                at: Some(at),
             });
             if type_binding.is_none() {
                 self.declare_name(name, binding, private);
@@ -554,8 +588,8 @@ impl Checker {
             ty_binding: None,
             attached: None,
         });
-        self.def_at
-            .insert(self.span(def.syntax()), DefId(self.defs.len()));
+        let at = self.span(def.syntax());
+        self.def_at.insert(at, DefId(self.defs.len()));
         self.defs.push(Def {
             syntax: def.clone(),
             name: full,
@@ -570,6 +604,7 @@ impl Checker {
             owner: None,
             file: self.file,
             unit: self.unit_at(self.scopes.scopes.len() - 1),
+            at: Some(at),
         });
     }
 
@@ -727,6 +762,7 @@ impl Checker {
                         )
                         .with_help("declare definitions before the code that uses them"),
                     );
+                    self.log_def(id);
                     self.defs[id.0].state = DefState::Failed { ty: None };
                     return None;
                 }
@@ -742,6 +778,7 @@ impl Checker {
         let syntax = def.syntax.clone();
         // A definition without a body has been reported by the parser.
         let Some(body) = syntax.body() else {
+            self.log_def(id);
             self.defs[id.0].state = DefState::Failed { ty: None };
             return None;
         };
@@ -819,6 +856,7 @@ impl Checker {
             self.leave_chain(entered);
         }
 
+        self.log_def(id);
         let def = &mut self.defs[id.0];
         def.reads = reads;
         def.state = match &checked {
@@ -897,6 +935,7 @@ impl Checker {
                     ..(**caller_ty).clone()
                 });
                 let body = *body;
+                self.log_def(caller);
                 self.defs[caller.0].state = DefState::Checked {
                     body,
                     ty: ty.clone(),
@@ -956,6 +995,7 @@ impl Checker {
             owner: Some(owner),
             file: self.file,
             unit: self.unit_at(self.scopes.scopes.len() - 1),
+            at: None,
         });
         Some(id)
     }
@@ -1487,6 +1527,7 @@ impl Checker {
                 .expect("the callable's own context")
                 .result = result.clone();
             if let (Some(def), Some(result)) = (spec.def, &result) {
+                this.log_def(def);
                 this.defs[def.0].state = DefState::Checking {
                     body,
                     signature: Some(Arc::new(FnTy {
@@ -1503,6 +1544,7 @@ impl Checker {
                     })),
                 };
             } else if let Some(def) = spec.def {
+                this.log_def(def);
                 this.defs[def.0].state = DefState::Checking {
                     body,
                     signature: None,
@@ -1939,6 +1981,7 @@ impl Checker {
                 .any(|((_, entry), next)| !next.fits(entry));
             rounds += 1;
             if !growing || rounds == 16 {
+                self.keep(checkpoint);
                 return (typed, carried);
             }
             self.restore(checkpoint);

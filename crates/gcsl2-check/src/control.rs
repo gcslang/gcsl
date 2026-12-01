@@ -818,6 +818,7 @@ impl Checker {
                 .filter(|index| !next[*index].fits(&entries[*index].ty))
                 .collect();
             if growing.is_empty() {
+                self.keep(checkpoint);
                 break round;
             }
             for (index, entry) in entries.iter_mut().enumerate() {
@@ -1143,7 +1144,8 @@ impl Checker {
     /// The point checking has reached, to go back to with
     /// [`restore`](Self::restore) after checking code on trial, as a
     /// loop's body or a lambda's is.
-    pub(crate) fn checkpoint(&self) -> Checkpoint {
+    pub(crate) fn checkpoint(&mut self) -> Checkpoint {
+        self.trials += 1;
         Checkpoint {
             builder: self.builder.checkpoint(),
             diagnostics: self.diagnostics.len(),
@@ -1154,6 +1156,21 @@ impl Checker {
             clashes: self.reported_clashes.len(),
             too_deep: self.too_deep,
             units: self.unit_log.len(),
+        }
+    }
+
+    /// Keeps what was checked since `checkpoint`, which is not gone back
+    /// to.
+    pub(crate) fn keep(&mut self, checkpoint: Checkpoint) {
+        let _ = checkpoint;
+        self.end_trial();
+    }
+
+    /// Ends a trial: once none is open, no change needs to be undone.
+    fn end_trial(&mut self) {
+        self.trials -= 1;
+        if self.trials == 0 {
+            self.def_log.clear();
         }
     }
 
@@ -1182,6 +1199,7 @@ impl Checker {
         // A report of nesting too deeply made on trial is forgotten with
         // it, so that it is made again.
         self.too_deep = checkpoint.too_deep;
+        self.end_trial();
     }
 
     /// The loop node, unless a part of it is wrong.

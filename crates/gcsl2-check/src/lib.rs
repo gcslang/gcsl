@@ -204,6 +204,8 @@ pub fn check_program(
         reads: std::collections::HashMap::new(),
         defs: Vec::new(),
         def_at: std::collections::HashMap::new(),
+        def_log: Vec::new(),
+        trials: 0,
         on_demand: Vec::new(),
         callables: Vec::new(),
         excused: std::collections::HashSet::new(),
@@ -383,6 +385,13 @@ pub(crate) struct Checker {
     defs: Vec<function::Def>,
     /// The definition declared by each `fn`, by its place in the source.
     def_at: std::collections::HashMap<Span, function::DefId>,
+    /// The states of definitions as they were before each change made
+    /// while code is checked on trial, so that the changes can be undone:
+    /// see [`Checker::checkpoint`].
+    def_log: Vec<function::DefLogged>,
+    /// How many checkpoints are open: code is checked on trial while any
+    /// is.
+    trials: usize,
     /// The definitions being checked before their declarations, innermost
     /// last.
     on_demand: Vec<function::DefId>,
