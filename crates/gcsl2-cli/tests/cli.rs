@@ -53,6 +53,90 @@ fn run_runs_a_file() {
     assert_eq!(stdout(&output), "{ name = 1; version = 2 }\n");
 }
 
+/// Writes `files`, each a path below `dir` and its text, making the
+/// directories they are in.
+fn write_tree(dir: &std::path::Path, files: &[(&str, &str)]) {
+    for (path, text) in files {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+}
+
+#[test]
+fn run_runs_a_file_in_its_module() {
+    let dir =
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("run_runs_a_file_in_its_module");
+    write_tree(
+        &dir,
+        &[
+            ("proj/mod.gcsl", "version = \"1.3\"\n"),
+            (
+                "proj/libs/helpers/label.gcsl",
+                "fn label(name: String): String { \"{name}-{version}\" }\n",
+            ),
+            (
+                "proj/pkgs/zlib/build.gcsl",
+                "import label from libs/helpers\nlabel(\"zlib\")\n",
+            ),
+            (
+                "proj/tool.gcsls",
+                "import libs/helpers\nhelpers.label(\"tool\")\n",
+            ),
+            (
+                "libraries/github.com/gcslib/ppk/mod.gcsl",
+                "fn pack(): Int { 7 }\n",
+            ),
+            (
+                "proj/uses.gcsls",
+                "import pack from \"github.com/gcslib/ppk\"\npack()\n",
+            ),
+        ],
+    );
+    let run = |path: &str| {
+        Command::new(env!("CARGO_BIN_EXE_gcsl2"))
+            .args(["run", "--color", "never", path])
+            .current_dir(dir.join("proj"))
+            .env("GCSL_LIBRARIES", dir.join("libraries"))
+            .output()
+            .expect("gcsl2 runs")
+    };
+    let build = run("pkgs/zlib/build.gcsl");
+    let tool = run("tool.gcsls");
+    let uses = run("uses.gcsls");
+    // From inside the module, as from above it.
+    let inside = Command::new(env!("CARGO_BIN_EXE_gcsl2"))
+        .args(["run", "build.gcsl"])
+        .current_dir(dir.join("proj/pkgs/zlib"))
+        .output()
+        .expect("gcsl2 runs");
+    std::fs::remove_dir_all(&dir).unwrap();
+    for output in [&build, &tool, &uses, &inside] {
+        assert!(output.status.success(), "{}", stderr(output));
+    }
+    assert_eq!(stdout(&build), "\"zlib-1.3\"\n");
+    assert_eq!(stdout(&tool), "\"tool-1.3\"\n");
+    assert_eq!(stdout(&uses), "7\n");
+    assert_eq!(stdout(&inside), "\"zlib-1.3\"\n");
+}
+
+#[test]
+fn diagnostics_name_the_file_they_are_in() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("diagnostics_name_the_file_they_are_in");
+    write_tree(&dir, &[("mod.gcsl", "x = 1\n"), ("other.gcsl", "x = 2\n")]);
+    let output = Command::new(env!("CARGO_BIN_EXE_gcsl2"))
+        .args(["run", "--color", "never", "mod.gcsl"])
+        .current_dir(&dir)
+        .output()
+        .expect("gcsl2 runs");
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = stderr(&output);
+    assert!(stderr.contains("other.gcsl:1:1"), "{stderr}");
+    assert!(stderr.contains("mod.gcsl:1:1"), "{stderr}");
+}
+
 #[test]
 fn run_reads_standard_input() {
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_gcsl2"))
