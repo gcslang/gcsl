@@ -1,0 +1,46 @@
+---
+source: crates/gcsl2/tests/modules.rs
+expression: "failure(&files, \"/proj/main.gcsl\")"
+---
+error: there is no directory `lib.helpers` in this module
+  ╭▸ /proj/main.gcsl:1:8
+  │
+1 │ import lib.helpers
+  │        ━━━━━━━━━━━
+  │
+  ╰ note: a path's directories are separated by `/`; a dot is part of a directory's name
+help: to name `lib/helpers`, use `/`
+  ╭╴
+1 - import lib.helpers
+1 + import lib/helpers
+  ╰╴
+
+error: there is no directory `lib/nothing` in this module
+  ╭▸ /proj/main.gcsl:2:8
+  │
+2 │ import lib/nothing
+  │        ━━━━━━━━━━━
+  │
+  ╰ note: an unquoted path starts at the top of the module, `/proj`
+
+error: there is no file or directory `./missing`
+  ╭▸ /proj/main.gcsl:3:8
+  │
+3 │ import "./missing"
+  ╰╴       ━━━━━━━━━━━
+
+error: there is no module named `no/such/module`
+  ╭▸ /proj/main.gcsl:4:8
+  │
+4 │ import "no/such/module"
+  │        ━━━━━━━━━━━━━━━━
+  │
+  ╰ note: a quoted path that does not start with `./` or `../` names a module, which the host finds
+
+error: importing many directories at once is not available yet
+  ╭▸ /proj/main.gcsl:5:8
+  │
+5 │ import pkgs/*
+  │        ━━━━━━
+  │
+  ╰ note: a path names one directory

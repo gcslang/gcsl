@@ -41,6 +41,21 @@ pub(crate) enum TypeBinding {
     Decl(Arc<TypeDef>),
 }
 
+/// The types a block or a unit declares, whose names are declared and
+/// whose meanings are not worked out yet: see
+/// [`Checker::declare_type_names`].
+pub(crate) struct PendingTypes {
+    /// Each type, with its declaration and the file it is in.
+    declared: Vec<(Arc<TypeDef>, TypeDecl, gcsl2_diagnostics::FileId)>,
+    /// Where each name was declared, with the file it is private to, if it
+    /// is.
+    seen: HashMap<(Option<gcsl2_diagnostics::FileId>, Arc<str>), Span>,
+    /// The members of enums, declared once their enums can be found.
+    members: Vec<(TypeDecl, gcsl2_diagnostics::FileId)>,
+    /// The traits written inline as enums' bounds, by their enums.
+    inline_traits: HashMap<usize, Arc<TypeDef>>,
+}
+
 /// The built-in types, by name.
 const BUILTINS: [&str; 10] = [
     "Int", "Float", "Bool", "String", "None", "Any", "Never", "List", "Type", "Range",
@@ -76,6 +91,20 @@ impl Checker {
         span: Span,
         binding: TypeBinding,
     ) -> BindingId {
+        self.declare_type_binding_in(name, span, binding, false)
+    }
+
+    /// Declares `name` as naming a type, as
+    /// [`declare_type_binding`](Self::declare_type_binding) does,
+    /// privately to the current file if `private` is set and the scope is
+    /// a unit's.
+    pub(crate) fn declare_type_binding_in(
+        &mut self,
+        name: Arc<str>,
+        span: Span,
+        binding: TypeBinding,
+        private: bool,
+    ) -> BindingId {
         let id = BindingId(self.scopes.bindings.len());
         let ty = match &binding {
             TypeBinding::Plain(ty) => Ty::Exact(Arc::new(ty.clone())),
@@ -100,26 +129,43 @@ impl Checker {
             ty_binding: Some(binding),
             attached: None,
         });
-        self.scopes.current().names.insert(name, id);
+        self.declare_name(name, id, private);
         id
     }
 
     /// Declares the type declarations among a block's `statements`, so that
     /// they can be used anywhere in it, then works out what each means.
     pub(crate) fn declare_types(&mut self, statements: &[Stmt]) {
-        let mut declared: Vec<(Arc<TypeDef>, TypeDecl)> = Vec::new();
-        let mut seen: HashMap<Arc<str>, Span> = HashMap::new();
-        let mut members: Vec<TypeDecl> = Vec::new();
+        let pending = self.declare_type_names(statements, None);
+        self.declare_type_meanings(pending);
+    }
+
+    /// Declares the names of the types among `statements`, each in the
+    /// file `files` pairs with it, if they are a unit's, so that their
+    /// meanings can be worked out, with
+    /// [`declare_type_meanings`](Self::declare_type_meanings), once every
+    /// name the unit can see is declared.
+    pub(crate) fn declare_type_names(
+        &mut self,
+        statements: &[Stmt],
+        files: Option<&[gcsl2_diagnostics::FileId]>,
+    ) -> PendingTypes {
+        let mut declared: Vec<(Arc<TypeDef>, TypeDecl, gcsl2_diagnostics::FileId)> = Vec::new();
+        let mut seen: HashMap<(Option<gcsl2_diagnostics::FileId>, Arc<str>), Span> = HashMap::new();
+        let mut members: Vec<(TypeDecl, gcsl2_diagnostics::FileId)> = Vec::new();
         // The traits written inline as enums' bounds, by their enums.
         let mut inline_traits: HashMap<usize, Arc<TypeDef>> = HashMap::new();
-        for statement in statements {
+        for (index, statement) in statements.iter().enumerate() {
             let Stmt::TypeDecl(decl) = statement else {
                 continue;
             };
+            if let Some(files) = files {
+                self.switch_file(files[index]);
+            }
             let names = decl.names();
             let [name_node] = &names[..] else {
                 // A member, declared once its enum can be found.
-                members.push(decl.clone());
+                members.push((decl.clone(), self.file));
                 continue;
             };
             let Some(name) = name_node.text() else {
@@ -139,17 +185,29 @@ impl Checker {
             } else {
                 DefKind::Alias
             };
-            if let Some(first) = seen.get(&name) {
-                self.report(
-                    Diagnostic::error(
-                        format!("the type {} is declared twice", quoted(&name)),
-                        span,
-                    )
-                    .with_label(*first, "first declared here"),
-                );
+            // Private types of one name in different files of a unit are
+            // different types.
+            let private = decl.let_token().is_some();
+            let key = (
+                (private && files.is_some()).then_some(self.file),
+                name.clone(),
+            );
+            let first = seen.get(&key).copied().or_else(|| {
+                files?;
+                seen.iter()
+                    .find(|((file, other), first)| {
+                        *other == name
+                            && file.is_some() != key.0.is_some()
+                            && first.file != span.file
+                    })
+                    .map(|(_, first)| *first)
+            });
+            if let Some(first) = first {
+                let diagnostic = self.declared_twice("the type", &name, span, first);
+                self.report(diagnostic);
                 continue;
             }
-            seen.insert(name.clone(), span);
+            seen.insert(key, span);
             let unparameterized = match kind {
                 DefKind::Enum { .. } => Some("an enum"),
                 DefKind::Trait => Some("a trait"),
@@ -181,11 +239,29 @@ impl Checker {
                     self.declare_trait(&def, list, span);
                 }
             }
-            self.declare_type_binding(name, span, TypeBinding::Decl(def.clone()));
-            declared.push((def, decl.clone()));
+            self.declare_type_binding_in(name, span, TypeBinding::Decl(def.clone()), private);
+            declared.push((def, decl.clone(), self.file));
         }
+        PendingTypes {
+            declared,
+            seen,
+            members,
+            inline_traits,
+        }
+    }
+
+    /// Declares the members of enums among the types `pending` holds, and
+    /// works out what each type means.
+    pub(crate) fn declare_type_meanings(&mut self, pending: PendingTypes) {
+        let PendingTypes {
+            mut declared,
+            mut seen,
+            members,
+            inline_traits,
+        } = pending;
         // Members, by their enum's name and their own.
-        for decl in members {
+        for (decl, file) in members {
+            self.switch_file(file);
             let names = decl.names();
             let span = self.span(names[1].syntax());
             if names.len() > 2 {
@@ -221,17 +297,20 @@ impl Checker {
                 );
             }
             let name: Arc<str> = format!("{family_name}::{member}").into();
-            if let Some(first) = seen.get(&name) {
-                self.report(
+            if let Some(first) = seen.get(&(None, name.clone())) {
+                let diagnostic = if first.file == span.file {
                     Diagnostic::error(
                         format!("the member `{}` is declared twice", shown_name(&name)),
                         span,
                     )
-                    .with_label(*first, "first declared here"),
-                );
+                    .with_label(*first, "first declared here")
+                } else {
+                    self.declared_twice("the member", &shown_name(&name), span, *first)
+                };
+                self.report(diagnostic);
                 continue;
             }
-            seen.insert(name.clone(), span);
+            seen.insert((None, name.clone()), span);
             let def = Arc::new(TypeDef::new(
                 name.clone(),
                 Vec::new(),
@@ -242,12 +321,13 @@ impl Checker {
             ));
             self.type_defs.push(def.clone());
             self.declare_type_binding(name, span, TypeBinding::Decl(def.clone()));
-            declared.push((def, decl.clone()));
+            declared.push((def, decl.clone(), self.file));
         }
 
         // What each means, now that every name is declared.
         let mut traits_declared = Vec::new();
-        for (def, decl) in &declared {
+        for (def, decl, file) in &declared {
+            self.switch_file(*file);
             if def.is_trait() {
                 // A trait means the union of its `impl`s' types, which is
                 // known once they are.
@@ -309,7 +389,8 @@ impl Checker {
             }
         }
         // A member must fit its enum's bound.
-        for (def, decl) in &declared {
+        for (def, decl, file) in &declared {
+            self.switch_file(*file);
             let Some(family) = def.family() else {
                 continue;
             };
@@ -331,7 +412,8 @@ impl Checker {
                 def.set_target(Ty::Error);
             }
         }
-        for (def, decl) in &declared {
+        for (def, decl, file) in &declared {
+            self.switch_file(*file);
             if unguarded(&def.target(), &mut vec![def.id()]) {
                 let span = decl
                     .names()
@@ -349,13 +431,14 @@ impl Checker {
                 def.set_target(Ty::Error);
             }
         }
-        for (def, _) in &declared {
+        for (def, _, _) in &declared {
             if refers_to(&def.target(), def.id(), &mut Vec::new()) {
                 def.set_recursive();
             }
         }
         // A member of an enum bounded by a trait must implement it.
-        for (def, decl) in &declared {
+        for (def, decl, file) in &declared {
+            self.switch_file(*file);
             if def.family().is_some() {
                 let span = decl
                     .names()
@@ -481,6 +564,62 @@ impl Checker {
             }
             return None;
         };
+        let id = self.imported_type_binding(id, &text, span, report)?;
+        self.binding_type(id, &text, span, report)
+    }
+
+    /// The binding an import binding `id`, named `name` and used as a type
+    /// at `span`, refers to, or `id` if an import did not make it; `None`
+    /// if it refers to no type, which is reported if `report` is set.
+    fn imported_type_binding(
+        &mut self,
+        id: BindingId,
+        name: &str,
+        span: Span,
+        report: bool,
+    ) -> Option<BindingId> {
+        let Some(imported) = self.imported.get(&id).cloned() else {
+            return Some(id);
+        };
+        self.scopes.bindings[id.0].read = true;
+        match imported {
+            crate::module::Imported::Name(unit, imported_name) => {
+                // Types are declared before any code is checked.
+                match self.unit_binding(unit, &imported_name, false) {
+                    Some(target) if !self.imported.contains_key(&target) => Some(target),
+                    _ => {
+                        if report {
+                            self.report(Diagnostic::error(
+                                format!("{} is not a type", quoted(name)),
+                                span,
+                            ));
+                        }
+                        None
+                    }
+                }
+            }
+            crate::module::Imported::Unit(_) => {
+                if report {
+                    self.report(
+                        Diagnostic::error(
+                            format!("{} is a directory, not a type", quoted(name)),
+                            span,
+                        )
+                        .with_help(format!(
+                            "to name a type it declares, write `{}.Name`",
+                            name::display(name)
+                        )),
+                    );
+                }
+                None
+            }
+            crate::module::Imported::Nothing => None,
+        }
+    }
+
+    /// The type binding `id`, named `name` and written at `span`, names;
+    /// `None` if it names none, which is reported if `report` is set.
+    fn binding_type(&mut self, id: BindingId, text: &str, span: Span, report: bool) -> Option<Ty> {
         self.scopes.bindings[id.0].read = true;
         match self.scopes.bindings[id.0].ty_binding.clone() {
             Some(TypeBinding::Plain(ty)) => Some(ty),
@@ -554,6 +693,67 @@ impl Checker {
         }
     }
 
+    /// `util.Version` or `util.Toolchain::C`: a type of the directory an
+    /// import bound to the names of `prefix`, each read from the one
+    /// before. `None` if `path` names no type, which is reported if
+    /// `report` is set.
+    fn qualified_type(&mut self, path: &Path, prefix: &[NameRef], report: bool) -> Option<Ty> {
+        let mut unit = None;
+        for segment in prefix {
+            let text = segment.text()?;
+            let span = self.span(segment.syntax());
+            // Types are declared before any code is checked, so nothing is
+            // checked to find one.
+            let id = match unit {
+                None => self.scopes.lookup(&text).map(|(id, _)| id),
+                Some(unit) => self.unit_binding(unit, &text, false),
+            };
+            match id.and_then(|id| {
+                self.scopes.bindings[id.0].read = true;
+                self.imported.get(&id).cloned()
+            }) {
+                Some(crate::module::Imported::Unit(next)) => unit = Some(next),
+                Some(crate::module::Imported::Nothing) => return None,
+                _ => {
+                    if report {
+                        self.report(
+                            Diagnostic::error(
+                                format!("{} is not an imported directory", quoted(&text)),
+                                span,
+                            )
+                            .with_note("in a type, a name before a dot names a directory an `import` binds, as `util` in `util.Version`"),
+                        );
+                    }
+                    return None;
+                }
+            }
+        }
+        let unit = unit?;
+        let segments = path.segments();
+        let names: Vec<String> = segments.iter().filter_map(NameRef::text).collect();
+        let last = segments.last()?;
+        let span = self.span(last.syntax());
+        let full = names.join("::");
+        match self.unit_binding(unit, &full, false) {
+            Some(id) if !self.imported.contains_key(&id) => {
+                self.binding_type(id, &full, span, report)
+            }
+            _ => {
+                if report {
+                    self.report(Diagnostic::error(
+                        format!(
+                            "`{}` declares no type `{}`",
+                            self.modules.unit(unit).name,
+                            shown_name(&full)
+                        ),
+                        span,
+                    ));
+                }
+                None
+            }
+        }
+    }
+
     /// `name<args>`, a type given types, where the types are `args` and
     /// the whole is at `span`.
     pub(crate) fn applied_type(
@@ -571,6 +771,7 @@ impl Checker {
             }
             return None;
         };
+        let id = self.imported_type_binding(id, &text, name_span, report)?;
         self.scopes.bindings[id.0].read = true;
         let binding = self.scopes.bindings[id.0].ty_binding.clone();
         let wanted = match &binding {
@@ -708,6 +909,10 @@ impl Checker {
     /// The type `path`, a member of an enum such as `Toolchain::C`, names;
     /// `None` if it names none, which is reported if `report` is set.
     pub(crate) fn path_type(&mut self, path: &Path, report: bool) -> Option<Ty> {
+        let prefix = path.prefix();
+        if !prefix.is_empty() {
+            return self.qualified_type(path, &prefix, report);
+        }
         let segments = path.segments();
         let [family, member] = &segments[..] else {
             if report && let Some(extra) = segments.get(2) {

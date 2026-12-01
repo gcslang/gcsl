@@ -475,8 +475,21 @@ impl Checker {
     /// and then works out what each trait means: see
     /// [`finish_traits`](Self::finish_traits).
     pub(crate) fn collect_impls(&mut self, statements: &[Stmt]) {
-        for statement in statements {
+        self.collect_impls_in(statements, None);
+    }
+
+    /// Gathers the `impl` blocks among `statements`, each in the file
+    /// `files` pairs with it, if they are a unit's.
+    pub(crate) fn collect_impls_in(
+        &mut self,
+        statements: &[Stmt],
+        files: Option<&[gcsl2_diagnostics::FileId]>,
+    ) {
+        for (index, statement) in statements.iter().enumerate() {
             if let Stmt::Impl(decl) = statement {
+                if let Some(files) = files {
+                    self.switch_file(files[index]);
+                }
                 self.register_impl(decl);
             }
         }

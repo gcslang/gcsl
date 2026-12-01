@@ -14,8 +14,9 @@ use std::sync::Arc;
 pub use render::{Color, render};
 pub use text_size::{TextRange, TextSize};
 
-/// Identifies a file in a [`SourceMap`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+/// Identifies a file in a [`SourceMap`]. Files are ordered as they were
+/// added.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct FileId(u32);
 
 /// A file's name and text.

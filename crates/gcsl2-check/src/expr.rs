@@ -246,6 +246,17 @@ impl Checker {
             }
             return Typed::ERROR;
         };
+        // A name of an imported directory is read from it directly, which
+        // works while it is being checked.
+        if field.question_dot().is_none()
+            && let Some(unit) = self.imported_unit(&object)
+        {
+            let Some(member) = name_ref.text() else {
+                return Typed::ERROR;
+            };
+            let span = self.span(name_ref.syntax());
+            return self.unit_member(unit, &member, span);
+        }
         let Some(object) = self.operand(&object) else {
             return Typed::ERROR;
         };

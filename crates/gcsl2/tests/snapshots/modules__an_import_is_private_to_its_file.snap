@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/modules.rs
+expression: "failure(&files, \"/proj/main.gcsl\")"
+---
+error: `helpers` is not defined
+  ╭▸ /proj/main.gcsl:1:1
+  │
+1 │ helpers.x
+  ╰╴━━━━━━━

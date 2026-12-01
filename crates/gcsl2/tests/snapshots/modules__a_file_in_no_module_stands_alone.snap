@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/modules.rs
+expression: "failure(&files, \"/scripts/b.gcsl\")"
+---
+error: `x` is not defined
+  ╭▸ /scripts/b.gcsl:1:5
+  │
+1 │ y = x
+  ╰╴    ━

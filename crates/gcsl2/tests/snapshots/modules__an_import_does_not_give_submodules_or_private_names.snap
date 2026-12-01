@@ -1,0 +1,19 @@
+---
+source: crates/gcsl2/tests/modules.rs
+expression: "failure(&files, \"/proj/main.gcsl\")"
+---
+error: `libs` declares no `hidden`
+  ╭▸ /proj/main.gcsl:2:19
+  │
+2 │ [libs.shown, libs.hidden, libs.sub]
+  │                   ━━━━━━
+  │
+  ╰ note: an import gives what a directory's own files declare publicly: not its submodules, nor what is declared with `let`
+
+error: `libs` declares no `sub`
+  ╭▸ /proj/main.gcsl:2:32
+  │
+2 │ [libs.shown, libs.hidden, libs.sub]
+  │                                ━━━
+  │
+  ╰ note: an import gives what a directory's own files declare publicly: not its submodules, nor what is declared with `let`

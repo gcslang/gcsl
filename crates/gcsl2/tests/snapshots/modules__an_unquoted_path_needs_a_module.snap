@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/modules.rs
+expression: "failure(&files, \"/scripts/a.gcsl\")"
+---
+error: this file is in no module, so it cannot name one of its directories
+  ╭▸ /scripts/a.gcsl:1:8
+  │
+1 │ import libs/helpers
+  │        ━━━━━━━━━━━━
+  │
+  ├ note: an unquoted path starts at the top of the importing file's module, the directory with its `mod.gcsl`
+  ╰ help: to name a place relative to this file, quote it, as in `"./util.gcsl"`

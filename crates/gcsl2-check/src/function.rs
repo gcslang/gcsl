@@ -100,10 +100,13 @@ pub(crate) struct Def {
     attached: bool,
     /// What it is a method of, if it is one.
     pub(crate) owner: Option<Owner>,
-    /// The file it is written in, and that file's syntax tree: a method
-    /// of the prelude is checked where it is first used, in another file.
+    /// The file it is written in: a method of the prelude, or a
+    /// definition of another file of its unit, is checked where it is
+    /// first used, in another file.
     file: gcsl2_diagnostics::FileId,
-    source: gcsl2_syntax::SyntaxNode,
+    /// The unit whose scope its block's is, if it is declared at a unit's
+    /// top level: its chain is put on the stack to check it.
+    unit: Option<crate::module::UnitId>,
 }
 
 /// What a method belongs to.
@@ -340,22 +343,44 @@ impl Checker {
     /// Declares the definitions among a block's `statements`, so that they
     /// can be used anywhere in it.
     pub(crate) fn declare_definitions(&mut self, statements: &[Stmt]) {
+        self.declare_definitions_in(statements, None);
+    }
+
+    /// Declares the definitions among `statements`, as
+    /// [`declare_definitions`](Self::declare_definitions) does, each in
+    /// the file `files` pairs with it, if they are a unit's. A definition
+    /// declared with `let` is not a field, and, at a unit's top level, is
+    /// private to its file.
+    pub(crate) fn declare_definitions_in(
+        &mut self,
+        statements: &[Stmt],
+        files: Option<&[gcsl2_diagnostics::FileId]>,
+    ) {
         let object = statements.iter().any(|statement| match statement {
             Stmt::Binding(binding) => {
                 binding.let_token().is_none()
                     && (binding.name().is_some()
                         || binding.key().is_some()
-                        || binding.computed().is_some())
+                        || binding.computed().is_some()
+                        || binding.prefix().is_some())
             }
             Stmt::Spread(_) => true,
+            Stmt::Import(import) => import.is_export(),
             _ => false,
         });
-        self.scopes.current().object = object;
-        let mut declared: HashMap<Arc<str>, Span> = HashMap::new();
-        for statement in statements {
+        // A directory's scope is an object block whatever it declares:
+        // see `declare_units`.
+        self.scopes.current().object |= object;
+        let object = self.scopes.current().object;
+        let mut declared: HashMap<(Option<gcsl2_diagnostics::FileId>, Arc<str>), Span> =
+            HashMap::new();
+        for (index, statement) in statements.iter().enumerate() {
             let Stmt::FnDef(def) = statement else {
                 continue;
             };
+            if let Some(files) = files {
+                self.switch_file(files[index]);
+            }
             if let Some(computed) = def.computed() {
                 self.not_built(computed.syntax(), "computed definition names");
                 continue;
@@ -388,14 +413,36 @@ impl Checker {
             };
             let name: Arc<str> = name.into();
             let name_span = self.span(name_node.syntax());
-            if let Some(first) = declared.get(&name) {
-                self.report(
+            let private = def.let_token().is_some();
+            // Private definitions of one name in different files of a unit
+            // are different definitions; a private one and a public one in
+            // another file clash.
+            let key = (
+                (private && files.is_some()).then_some(name_span.file),
+                name.clone(),
+            );
+            let first = declared.get(&key).copied().or_else(|| {
+                files?;
+                declared
+                    .iter()
+                    .find(|((file, other), span)| {
+                        *other == name
+                            && file.is_some() != key.0.is_some()
+                            && span.file != name_span.file
+                    })
+                    .map(|(_, span)| *span)
+            });
+            if let Some(first) = first {
+                let diagnostic = if first.file == name_span.file {
                     Diagnostic::error(format!("{} is defined twice", quoted(&name)), name_span)
-                        .with_label(*first, "first defined here"),
-                );
+                        .with_label(first, "first defined here")
+                } else {
+                    self.declared_twice("the definition", &name, name_span, first)
+                };
+                self.report(diagnostic);
                 continue;
             }
-            declared.insert(name.clone(), name_span);
+            declared.insert(key, name_span);
             // A definition of a type's name declared beside it is attached
             // to the type: calling the type calls it.
             let type_binding = self
@@ -418,7 +465,7 @@ impl Checker {
             self.scopes.bindings.push(BindingInfo {
                 name: name.clone(),
                 name_span,
-                local: !object,
+                local: !object || private,
                 mut_range: None,
                 written: None,
                 declared: Ty::Error,
@@ -445,10 +492,10 @@ impl Checker {
                 attached: type_binding.is_some(),
                 owner: None,
                 file: self.file,
-                source: self.source.clone(),
+                unit: self.unit_at(self.scopes.scopes.len() - 1),
             });
             if type_binding.is_none() {
-                self.scopes.current().names.insert(name, binding);
+                self.declare_name(name, binding, private);
             }
         }
     }
@@ -466,13 +513,14 @@ impl Checker {
         let binding = self.defs[id.0].binding;
         let name = self.defs[id.0].name.clone();
         let attached = self.defs[id.0].attached;
+        let private = def.let_token().is_some();
         if !attached {
-            self.scopes.current().names.insert(name.clone(), binding);
+            self.insert_name(name.clone(), binding, private);
         }
         self.verify_reads(id);
         // A definition in an object block is a field of its object, unless
-        // it is attached to a type, which is.
-        if self.scopes.current().object && !attached {
+        // it is attached to a type, which is, or private.
+        if self.scopes.current().object && !attached && !private {
             let name_span = self.scopes.bindings[binding.0].name_span;
             let (slot, ty) = match checked {
                 Some((body, ty)) => {
@@ -602,11 +650,19 @@ impl Checker {
         };
         let (parent, scope, narrowings) = (def.parent, def.scope, def.narrowings);
         let owner = def.owner;
-        let file = std::mem::replace(&mut self.file, def.file);
-        let source = std::mem::replace(&mut self.source, def.source.clone());
+        let def_file = def.file;
+        // One declared at a unit's top level, used from another unit, is
+        // checked in its own unit's chain.
+        let entered = match def.unit {
+            Some(unit) if self.unit_at(scope) != Some(unit) => Some(self.enter_chain(unit)),
+            _ => None,
+        };
+        let file = self.switch_file(def_file);
         // What the code that first used it sees is hidden from it.
         let suspended = self.builder.suspend_to(parent);
         let hidden_scopes = self.scopes.scopes.split_off(scope + 1);
+        let below = (scope + 1).saturating_sub(crate::module::CHAIN_START);
+        let hidden_units = self.unit_stack.split_off(below.min(self.unit_stack.len()));
         let hidden_narrowings = self
             .narrowings
             .split_off(narrowings.min(self.narrowings.len()));
@@ -655,9 +711,12 @@ impl Checker {
         self.loops = loops;
         self.narrowings.extend(hidden_narrowings);
         self.scopes.scopes.extend(hidden_scopes);
+        self.unit_stack.extend(hidden_units);
         self.builder.reopen(suspended);
-        self.file = file;
-        self.source = source;
+        self.switch_file(file);
+        if let Some(entered) = entered {
+            self.leave_chain(entered);
+        }
 
         let def = &mut self.defs[id.0];
         def.reads = reads;
@@ -795,7 +854,7 @@ impl Checker {
             attached: false,
             owner: Some(owner),
             file: self.file,
-            source: self.source.clone(),
+            unit: self.unit_at(self.scopes.scopes.len() - 1),
         });
         Some(id)
     }
@@ -1987,9 +2046,16 @@ impl Checker {
             }),
             _ => None,
         };
-        // A generic definition can be called.
-        if let Expr::Name(name) = &callee_expr {
-            self.generic_ok = Some(name.syntax().text_range());
+        // A generic definition can be called, as can one read from an
+        // imported directory, as in `helpers.join(…)`.
+        match &callee_expr {
+            Expr::Name(name) => self.generic_ok = Some(name.syntax().text_range()),
+            Expr::Field(field) => {
+                if let Some(name) = field.field() {
+                    self.generic_ok = Some(name.syntax().text_range());
+                }
+            }
+            _ => {}
         }
         // `a?.f(…)` calls `f` unless `a` is `none`.
         if let Expr::Field(field) = &callee_expr

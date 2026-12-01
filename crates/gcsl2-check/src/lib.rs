@@ -56,6 +56,7 @@ mod generic;
 mod infer;
 mod keys;
 mod list;
+mod module;
 mod named;
 mod string;
 mod suggest;
@@ -68,6 +69,7 @@ use gcsl2_diagnostics::{Diagnostic, FileId, Span};
 use gcsl2_runtime::ir::{NodeId, NodeKind, Program, ProgramBuilder, Slot, SlotRef};
 use gcsl2_syntax::{Parse, SyntaxNode};
 
+pub use module::{Modules, Unit, UnitFile, UnitId};
 pub use ty::{DefKind, FnTy, Literal, NamedTy, ObjectTy, ParamTy, Ty, TypeDef, TypeVar};
 
 use crate::block::{BindingId, Scopes, Version};
@@ -106,16 +108,64 @@ pub struct Checked {
 /// lost the code that uses or changes its bindings, so its bindings are
 /// not reported as unused or unchanged.
 pub fn check(file: FileId, parse: &Parse, prelude: Option<(FileId, &Parse)>) -> Checked {
-    let root = parse.root();
+    let mut modules = Modules::new();
+    let unit = modules.add(Unit {
+        name: String::new(),
+        files: vec![UnitFile {
+            file,
+            parse: parse.clone(),
+            prelude: None,
+        }],
+        parent: None,
+        directory: false,
+    });
+    check_program(modules, unit, file, prelude)
+}
+
+/// Checks a program of many files, `modules`, whose value is that of
+/// `file`, a file of unit `entry`, and lowers it to a program. `prelude` is
+/// the tree parsed from [`PRELUDE`], and the file it is in, if the files
+/// are to see it. See [`module`](crate::module).
+pub fn check_program(
+    modules: Modules,
+    entry: UnitId,
+    file: FileId,
+    prelude: Option<(FileId, &Parse)>,
+) -> Checked {
+    let modules = std::sync::Arc::new(modules);
+    let mut sources = std::collections::HashMap::new();
+    let mut syntax_errors = Vec::new();
+    let mut too_deep = false;
+    for (_, unit) in modules.units() {
+        for unit_file in &unit.files {
+            sources.insert(unit_file.file, unit_file.parse.syntax());
+            syntax_errors.extend(
+                unit_file
+                    .parse
+                    .diagnostics()
+                    .iter()
+                    .filter(|diagnostic| diagnostic.is_error())
+                    .map(|diagnostic| diagnostic.primary.span),
+            );
+            too_deep |= unit_file.parse.nested_too_deeply();
+        }
+    }
+    if let Some((prelude_file, prelude)) = prelude {
+        sources.insert(prelude_file, prelude.syntax());
+    }
+    let source = sources[&file].clone();
     let mut checker = Checker {
         file,
-        source: root.syntax().clone(),
-        syntax_errors: parse
-            .diagnostics()
-            .iter()
-            .filter(|diagnostic| diagnostic.is_error())
-            .map(|diagnostic| diagnostic.primary.span.range)
-            .collect(),
+        source,
+        syntax_errors,
+        modules: modules.clone(),
+        units: Vec::new(),
+        unit_stack: Vec::new(),
+        sources,
+        file_values: std::collections::HashMap::new(),
+        unit_log: Vec::new(),
+        imported: std::collections::HashMap::new(),
+        unit_imports: std::collections::HashMap::new(),
         builder: ProgramBuilder::new(),
         diagnostics: Vec::new(),
         scopes: Scopes::default(),
@@ -148,7 +198,7 @@ pub fn check(file: FileId, parse: &Parse, prelude: Option<(FileId, &Parse)>) -> 
         depth: 0,
         // Input the parser found nested too deeply was reported once, by
         // it.
-        too_deep: parse.nested_too_deeply(),
+        too_deep,
         traits: std::collections::HashMap::new(),
         impls: Vec::new(),
         methods: std::collections::HashMap::new(),
@@ -173,20 +223,23 @@ pub fn check(file: FileId, parse: &Parse, prelude: Option<(FileId, &Parse)>) -> 
         body_kinds: std::collections::HashMap::new(),
         body_fails: std::collections::HashMap::new(),
     };
-    let statements: Vec<_> = root.statements().collect();
-    let span = checker.span(root.syntax());
+    checker.scopes.file = Some(file);
     checker.root_depth = checker.builder.depth();
     // The built-in types are in a scope around the prelude's, which is
-    // around the file's.
+    // around each unit's chain.
     checker.scopes.push();
     checker.declare_prelude();
     if let Some((prelude_file, prelude)) = prelude {
         checker.load_prelude(prelude_file, prelude);
     }
-    checker.scopes.push();
-    checker.file_scope = checker.scopes.scopes.len() - 1;
-    let typed = checker.block(&statements, span, false);
-    checker.pop_scope();
+    checker.declare_units();
+    checker.check_unit(entry);
+    let typed = checker
+        .file_values
+        .get(&file)
+        .cloned()
+        .unwrap_or(Typed::ERROR);
+    checker.finish_units();
     if !checker.diagnostics.iter().any(Diagnostic::is_error) {
         checker.message_body();
     }
@@ -240,8 +293,27 @@ pub(crate) struct Checker {
     file: FileId,
     /// The file's syntax tree, for reading the source around a node.
     source: SyntaxNode,
-    /// Where the syntax errors are.
-    syntax_errors: Vec<gcsl2_diagnostics::TextRange>,
+    /// Where the syntax errors are, in every file.
+    syntax_errors: Vec<Span>,
+    /// The program's units: see [`module`](crate::module).
+    modules: std::sync::Arc<Modules>,
+    /// What is known about each unit, by its identifier.
+    units: Vec<module::UnitState>,
+    /// The units whose scopes are on the stack, from
+    /// [`module::CHAIN_START`]: the chain of the unit being checked.
+    unit_stack: Vec<UnitId>,
+    /// The syntax tree of each file, by its identifier.
+    sources: std::collections::HashMap<FileId, SyntaxNode>,
+    /// The value of each file of each unit checked.
+    file_values: std::collections::HashMap<FileId, Typed>,
+    /// The units begun, in order, with their scopes before, so that
+    /// checking one on trial can be undone.
+    unit_log: Vec<(UnitId, block::Scope)>,
+    /// What each binding an import made refers to.
+    imported: std::collections::HashMap<block::BindingId, module::Imported>,
+    /// The bindings each import at a unit's top level made, by where the
+    /// import is, which are made before the unit is checked.
+    unit_imports: std::collections::HashMap<Span, Vec<block::BindingId>>,
     builder: ProgramBuilder,
     diagnostics: Vec<Diagnostic>,
     scopes: Scopes,
@@ -401,8 +473,7 @@ impl Checker {
     /// Declares the prelude, which `parse` holds, in a scope of its own,
     /// inside the one that is open: its types, and its `impl`s.
     fn load_prelude(&mut self, file: FileId, parse: &Parse) {
-        let file = std::mem::replace(&mut self.file, file);
-        let source = std::mem::replace(&mut self.source, parse.root().syntax().clone());
+        let file = self.switch_file(file);
         self.in_prelude = true;
         self.scopes.push();
         self.file_scope = self.scopes.scopes.len() - 1;
@@ -442,8 +513,7 @@ impl Checker {
         }
         self.collect_impls(&statements);
         self.in_prelude = false;
-        self.file = file;
-        self.source = source;
+        self.switch_file(file);
     }
 
     fn span(&self, node: &SyntaxNode) -> Span {

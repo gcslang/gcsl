@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/modules.rs
+expression: "failure(&[(\"/proj/mod.gcsl\", \"broken = 1 + true\\nused = 2\"),\n(\"/proj/sub/a.gcsl\", \"x = used\"),], \"/proj/sub/a.gcsl\")"
+---
+error: `+` works on numbers, strings and lists, not `Bool`
+  ╭▸ /proj/mod.gcsl:1:14
+  │
+1 │ broken = 1 + true
+  ╰╴             ━━━━ this is a `Bool`

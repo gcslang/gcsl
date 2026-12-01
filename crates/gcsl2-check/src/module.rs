@@ -1,0 +1,1147 @@
+//! Programs of many files: modules, their directories, and imports.
+//!
+//! A program is the file that is run and everything it needs. The checker
+//! is given all of it at once, as [`Modules`], and checks it as one
+//! program: one root body, one set of types and `impl`s, and one set of
+//! diagnostics, each pointing into the file it is about.
+//!
+//! # Units
+//!
+//! A [`Unit`] is what has one scope of names: a directory of a module,
+//! whose files are merged into that scope, or a file that stands alone. A
+//! directory's unit has a parent, the directory above it in its module,
+//! unless it is the module's top; a module nested inside another is a
+//! tree of its own, whose top has no parent. Nothing here knows about the
+//! disk: the `gcsl2` crate finds the files, and gives the checker the
+//! units, parsed, with where each import's path leads.
+//!
+//! # What is parsed, declared and checked, and when
+//!
+//! - **Parsed:** the file run, then, following imports by their syntax,
+//!   every unit an import anywhere in a loaded file names, with the
+//!   directories above each up to its module's top. The `gcsl2` crate does
+//!   this. Nothing else is read, so a module's other directories cost
+//!   nothing.
+//! - **Declared:** before any code is checked, every loaded unit's types,
+//!   definitions, `impl`s and top-level imports are declared, in its own
+//!   scope. So every `impl` is known before any code is checked, and what
+//!   each trait means never changes while checking, as for one file.
+//! - **Checked:** a unit's statements are checked when something needs
+//!   them: the unit of the file run first, then any unit one of whose
+//!   names is read, as a definition is checked at its first use. A unit
+//!   nothing reads is never checked, so its values cost nothing.
+//!
+//! # Values
+//!
+//! Every unit's top-level bindings are slots of the program's root body,
+//! as a block's are of the body it is in. A name read from another unit is
+//! a load of its slot, and an imported directory, used as a value, is an
+//! object of its fields, made once. So nothing is computed until it is
+//! needed, a directory is evaluated at most once however it is reached,
+//! and the runtime's lazy values stay a tree.
+//!
+//! A slot can only read slots made before it, so the order in which units
+//! are checked is the order of their slots. A unit is checked before the
+//! code that first reads it, which is checked after. Two top-level values,
+//! in different files, that each need the other cannot be ordered: that is
+//! reported, as `x = y; y = x` in one file is. Definitions can still refer
+//! to each other across files and directories in any way, since a
+//! reference to a definition makes its function anew from the slots it
+//! reads.
+//!
+//! # Scopes
+//!
+//! The scopes of the blocks being checked are a stack. Its bottom two are
+//! the built-in types and the prelude. Above them is the chain of the unit
+//! being checked: its module's top, each directory down to it, and it, at
+//! positions that depend only on how deep each is. A unit's scope that is
+//! not on the stack is kept with the unit. To check another unit, the
+//! checker keeps the part of the stack that the two chains share, puts
+//! aside the rest, with the scopes of the blocks being checked above it,
+//! and puts the other unit's chain in its place: see
+//! [`Checker::enter_chain`]. The rest of the checker's state about the
+//! code being checked is put aside too, as it is for a definition checked
+//! at its first use.
+//!
+//! A name that is declared at the top level of a unit with `let`, or by an
+//! `import`, is private to its file: a unit's scope keeps those apart, by
+//! file. Two files of one unit that declare the same name publicly, or one
+//! publicly and the other privately, are reported.
+//!
+//! # Files merged into one scope
+//!
+//! The files of a unit are checked as one block, a statement at a time,
+//! each in its own file. Within a file, statements keep their order. Across
+//! files, a statement that reads a name another file declares comes after
+//! that declaration: before checking, each statement's names are found from
+//! its syntax, and the files' statements are interleaved so that each
+//! comes after what it reads, where that can be done. See [`order`].
+//!
+//! Each file has a value of its own, which running it gives: an object of
+//! the fields it declares, or, if it declares none, its last expression.
+//! A unit's value, which importing it gives, is an object of every field
+//! its files declare.
+//!
+//! # Where the rules for effects will go
+//!
+//! Effects are not built. The file is the unit for them: a file's
+//! top-level effects run at most once, before those of any file that
+//! mentions something it declares. A unit keeps its files apart, with the
+//! statements of each and the order they were checked in, so the rule
+//! belongs where a unit is checked, [`Checker::check_unit`]: each file's
+//! top-level effects become a sequence of their own, which a read of any
+//! of its names, from another file, runs first.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use gcsl2_diagnostics::{Diagnostic, FileId, Span, TextRange};
+use gcsl2_syntax::ast::{Expr, Import, ImportPath, Stmt, StringPart};
+use gcsl2_syntax::{Parse, SyntaxKind, SyntaxNode};
+
+use crate::block::{BindingId, BindingInfo, Scope};
+use crate::{Checker, SlotAt, Typed};
+
+/// Identifies a [`Unit`] of [`Modules`].
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct UnitId(u32);
+
+impl UnitId {
+    /// Its position among the units, which are numbered in the order they
+    /// are added.
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// A file of a unit, parsed.
+#[derive(Clone, Debug)]
+pub struct UnitFile {
+    /// The file, in the source map its diagnostics are shown from.
+    pub file: FileId,
+    /// Its syntax tree.
+    pub parse: Parse,
+    /// A unit whose every public name the file sees, as if it imported
+    /// them all: the prelude a host gives files of its extension.
+    pub prelude: Option<UnitId>,
+}
+
+/// What has one scope of names: a directory of a module, whose files are
+/// merged, or a file that stands alone.
+#[derive(Clone, Debug)]
+pub struct Unit {
+    /// How diagnostics name it, as `libs/helpers`.
+    pub name: String,
+    /// Its files, in the order they are checked in when nothing decides
+    /// otherwise: a module's marker file first.
+    pub files: Vec<UnitFile>,
+    /// The directory above it, in the same module; `None` for a module's
+    /// top and for a file that stands alone.
+    pub parent: Option<UnitId>,
+    /// Whether it is a directory of a module, rather than a file that
+    /// stands alone. A directory's object holds every public declaration
+    /// of its files; a file that stands alone gives its block's value.
+    pub directory: bool,
+}
+
+/// A program's units, and where its imports lead.
+#[derive(Clone, Debug, Default)]
+pub struct Modules {
+    units: Vec<Unit>,
+    /// The unit each import's path leads to, by where the path is written.
+    /// A path that leads nowhere has been reported, and is not here.
+    targets: HashMap<Span, UnitId>,
+}
+
+impl Modules {
+    /// A program with no units yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds `unit`, and returns its identifier.
+    ///
+    /// # Panics
+    ///
+    /// If there are `u32::MAX` units.
+    pub fn add(&mut self, unit: Unit) -> UnitId {
+        let id = UnitId(u32::try_from(self.units.len()).expect("fewer than 2 ** 32 units"));
+        self.units.push(unit);
+        id
+    }
+
+    /// The unit `id` identifies.
+    pub fn unit(&self, id: UnitId) -> &Unit {
+        &self.units[id.index()]
+    }
+
+    /// The unit `id` identifies, to change.
+    pub fn unit_mut(&mut self, id: UnitId) -> &mut Unit {
+        &mut self.units[id.index()]
+    }
+
+    /// Every unit, with its identifier.
+    pub fn units(&self) -> impl Iterator<Item = (UnitId, &Unit)> {
+        self.units
+            .iter()
+            .enumerate()
+            .map(|(index, unit)| (UnitId(index as u32), unit))
+    }
+
+    /// Records that the import path written at `path` leads to `target`.
+    pub fn set_target(&mut self, path: Span, target: UnitId) {
+        self.targets.insert(path, target);
+    }
+
+    /// The unit the import path written at `path` leads to, if it leads to
+    /// one.
+    pub fn target(&self, path: Span) -> Option<UnitId> {
+        self.targets.get(&path).copied()
+    }
+
+    /// The units above `id`, its module's top first, then it.
+    pub(crate) fn chain(&self, id: UnitId) -> Vec<UnitId> {
+        let mut chain = vec![id];
+        let mut at = id;
+        while let Some(parent) = self.unit(at).parent {
+            chain.push(parent);
+            at = parent;
+        }
+        chain.reverse();
+        chain
+    }
+}
+
+/// What a binding an import makes refers to.
+#[derive(Clone, Debug)]
+pub(crate) enum Imported {
+    /// A unit, as `import libs/helpers` binds `helpers`: its names are read
+    /// through it, as in `helpers.join`, and it is an object of its fields
+    /// as a value.
+    Unit(UnitId),
+    /// A name a unit declares publicly, as `import join from libs/helpers`
+    /// binds `join`.
+    Name(UnitId, Arc<str>),
+    /// Nothing: the import's path leads nowhere, which is reported.
+    Nothing,
+}
+
+/// How far checking a unit has got.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Progress {
+    Unchecked,
+    Checking,
+    Checked,
+}
+
+/// What the checker keeps about a unit.
+pub(crate) struct UnitState {
+    /// Its scope, while it is not on the stack.
+    pub(crate) scope: Option<Scope>,
+    pub(crate) progress: Progress,
+    /// The slot holding its object, once it is checked, unless it is
+    /// wrong, and the object's type.
+    pub(crate) object: Option<(SlotAt, crate::Ty)>,
+    /// The names its files declare publicly at their top level, found
+    /// from their syntax, and where: those a read can find once it is
+    /// checked.
+    pub(crate) public: HashMap<Arc<str>, Span>,
+    /// Its statements, each with the file it is in, in the order they are
+    /// checked.
+    pub(crate) statements: Vec<(FileId, Stmt)>,
+}
+
+/// The position on the stack of scopes of the first unit of a chain: the
+/// built-in types and the prelude are below it.
+pub(crate) const CHAIN_START: usize = 2;
+
+/// The part of the stack of scopes that [`Checker::enter_chain`] put
+/// aside, to put back with [`Checker::leave_chain`].
+pub(crate) struct Entered {
+    /// How many units of the chain the two shared.
+    shared: usize,
+    /// The units above those, whose scopes went back to them.
+    units: Vec<UnitId>,
+    /// The scopes of the blocks above the chain.
+    blocks: Vec<Scope>,
+}
+
+/// The checker's state about the code being checked, put aside while a
+/// unit is checked: see [`Checker::suspend`].
+pub(crate) struct Suspended {
+    bodies: Vec<gcsl2_runtime::ir::BodyId>,
+    file: FileId,
+    declaring: Option<Arc<str>>,
+    changes: Vec<(crate::block::BindingId, crate::block::Version)>,
+    branch_start: u64,
+    narrowings: Vec<crate::flow::Narrowing>,
+    diverging: bool,
+    loops: Vec<crate::control::LoopContext>,
+    control: bool,
+    callables: Vec<crate::function::Callable>,
+    probe: Option<crate::function::Probe>,
+    call_only_ok: Option<gcsl2_diagnostics::TextRange>,
+    prechecked: Vec<(gcsl2_diagnostics::TextRange, Typed)>,
+    generic_ok: Option<gcsl2_diagnostics::TextRange>,
+    implicit_scope: Option<crate::Ty>,
+    in_prelude: bool,
+    file_scope: usize,
+    throwing: Vec<crate::failure::Errors>,
+    trying: bool,
+    last_given: Option<crate::failure::GivenArg>,
+    guard_facts: Option<Vec<crate::flow::Fact>>,
+    callee_binding: Option<crate::block::BindingId>,
+    method_callee: Option<Span>,
+}
+
+/// A unit's statements, in the order they are checked: each file's in
+/// order, and, across files, each after the statements of other files
+/// that declare a name it reads, where that can be done. Definitions and
+/// types are declared before any statement is checked, so only the names
+/// of fields order statements; a definition orders a statement that
+/// names it by the names its body reads.
+pub(crate) fn order(files: &[(FileId, Vec<Stmt>)]) -> Vec<(FileId, Stmt)> {
+    // The names each file's definitions read, for those that name them.
+    let mut def_reads: HashMap<Arc<str>, HashSet<Arc<str>>> = HashMap::new();
+    for (_, statements) in files {
+        for statement in statements {
+            if let Stmt::FnDef(def) = statement
+                && def.prefix().is_none()
+                && let Some(name) = def.name().and_then(|name| name.text())
+            {
+                def_reads
+                    .entry(name.into())
+                    .or_default()
+                    .extend(names_read(def.syntax()));
+            }
+        }
+    }
+    // The file and statement that declares each public field.
+    let mut declared_by: HashMap<Arc<str>, Vec<(usize, usize)>> = HashMap::new();
+    for (file, (_, statements)) in files.iter().enumerate() {
+        for (index, statement) in statements.iter().enumerate() {
+            if let Some(name) = field_declared(statement) {
+                declared_by.entry(name).or_default().push((file, index));
+            }
+        }
+    }
+    // What each statement needs first, from other files.
+    let needs: Vec<Vec<Vec<(usize, usize)>>> = files
+        .iter()
+        .enumerate()
+        .map(|(file, (_, statements))| {
+            statements
+                .iter()
+                .map(|statement| {
+                    let mut reads = names_read(statement.syntax());
+                    let mut pending: Vec<Arc<str>> = reads.iter().cloned().collect();
+                    while let Some(name) = pending.pop() {
+                        for read in def_reads.get(&name).into_iter().flatten() {
+                            if reads.insert(read.clone()) {
+                                pending.push(read.clone());
+                            }
+                        }
+                    }
+                    reads
+                        .iter()
+                        .flat_map(|name| declared_by.get(name).into_iter().flatten())
+                        .filter(|(other, _)| *other != file)
+                        .copied()
+                        .collect()
+                })
+                .collect()
+        })
+        .collect();
+    let mut next = vec![0; files.len()];
+    let mut ordered = Vec::new();
+    let total: usize = files.iter().map(|(_, statements)| statements.len()).sum();
+    while ordered.len() < total {
+        let done = |file: usize, index: usize| next[file] > index;
+        let ready = (0..files.len()).find(|&file| {
+            next[file] < files[file].1.len()
+                && needs[file][next[file]]
+                    .iter()
+                    .all(|&(other, index)| done(other, index))
+        });
+        // Statements that need each other cannot be ordered: the first
+        // file's goes first, and checking reports what it reads too soon.
+        let file = ready.unwrap_or_else(|| {
+            (0..files.len())
+                .find(|&file| next[file] < files[file].1.len())
+                .expect("a statement is left")
+        });
+        ordered.push((files[file].0, files[file].1[next[file]].clone()));
+        next[file] += 1;
+    }
+    ordered
+}
+
+/// The field `statement` declares publicly, by name, if it declares one: a
+/// binding without `let`, or the first name of a dotted one.
+pub(crate) fn field_declared(statement: &Stmt) -> Option<Arc<str>> {
+    let Stmt::Binding(binding) = statement else {
+        return None;
+    };
+    if binding.let_token().is_some() {
+        return None;
+    }
+    let name = match binding.prefix() {
+        Some(prefix) => prefix.names().first()?.text()?,
+        None => binding.name()?.text()?,
+    };
+    Some(name.into())
+}
+
+/// The name `statement` declares publicly at the top level of a file, and
+/// where: a field, a definition or a type, without `let`.
+pub(crate) fn names_declared(statement: &Stmt) -> Option<(Arc<str>, TextRange)> {
+    let name = match statement {
+        Stmt::Binding(binding) if binding.let_token().is_none() => match binding.prefix() {
+            Some(prefix) => prefix.names().first()?.clone(),
+            None => binding.name()?,
+        },
+        Stmt::FnDef(def) if def.let_token().is_none() => match def.prefix() {
+            Some(prefix) => prefix.names().first()?.clone(),
+            None => def.name()?,
+        },
+        Stmt::TypeDecl(decl) if decl.let_token().is_none() => match decl.prefix() {
+            Some(prefix) => prefix.names().first()?.clone(),
+            None => decl.names().first()?.clone(),
+        },
+        _ => return None,
+    };
+    Some((name.text()?.into(), name.syntax().text_range()))
+}
+
+/// Every name `node` reads, as far as its syntax tells: each name used in
+/// an expression or a type, wherever it is.
+fn names_read(node: &SyntaxNode) -> HashSet<Arc<str>> {
+    node.descendants()
+        .filter(|node| node.kind() == SyntaxKind::NameRef)
+        .filter_map(|node| {
+            let token = node.first_token()?;
+            gcsl2_syntax::name::text(token.kind(), token.text())
+                .ok()
+                .map(Into::into)
+        })
+        .collect()
+}
+
+/// Whether a file's statements declare or spread any field, so that its
+/// value is an object of its fields, as a block's is, rather than its last
+/// expression. Its definitions and types are then fields too.
+pub(crate) fn declares_fields(statements: &[Stmt]) -> bool {
+    statements.iter().any(|statement| match statement {
+        Stmt::Binding(binding) => {
+            binding.let_token().is_none()
+                && (binding.name().is_some()
+                    || binding.key().is_some()
+                    || binding.computed().is_some()
+                    || binding.prefix().is_some())
+        }
+        Stmt::Spread(_) => true,
+        Stmt::Import(import) => import.is_export(),
+        Stmt::FnDef(_)
+        | Stmt::TypeDecl(_)
+        | Stmt::Assignment(_)
+        | Stmt::Impl(_)
+        | Stmt::Expr(_) => false,
+    })
+}
+
+impl Checker {
+    /// The unit whose scope is at position `index` of the stack, if one is.
+    pub(crate) fn unit_at(&self, index: usize) -> Option<UnitId> {
+        self.unit_stack
+            .get(index.checked_sub(CHAIN_START)?)
+            .copied()
+    }
+
+    /// Makes the stack of scopes hold the chain of unit `id`, keeping what
+    /// it shares with the chain there now, and putting the rest aside, with
+    /// the scopes of the blocks above it.
+    pub(crate) fn enter_chain(&mut self, id: UnitId) -> Entered {
+        let chain = self.modules.chain(id);
+        let shared = self
+            .unit_stack
+            .iter()
+            .zip(&chain)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let mut hidden = self.scopes.scopes.split_off(CHAIN_START + shared);
+        let units = self.unit_stack.split_off(shared);
+        let blocks = hidden.split_off(units.len());
+        for (unit, scope) in units.iter().zip(hidden) {
+            self.units[unit.index()].scope = Some(scope);
+        }
+        for &unit in &chain[shared..] {
+            let scope = self.units[unit.index()]
+                .scope
+                .take()
+                .expect("a unit's scope is kept while it is not on the stack");
+            self.scopes.scopes.push(scope);
+            self.unit_stack.push(unit);
+        }
+        Entered {
+            shared,
+            units,
+            blocks,
+        }
+    }
+
+    /// Puts back what [`enter_chain`](Self::enter_chain) put aside.
+    pub(crate) fn leave_chain(&mut self, entered: Entered) {
+        let above = self.scopes.scopes.split_off(CHAIN_START + entered.shared);
+        let chain = self.unit_stack.split_off(entered.shared);
+        debug_assert_eq!(above.len(), chain.len(), "only the chain is left above");
+        for (unit, scope) in chain.into_iter().zip(above) {
+            self.units[unit.index()].scope = Some(scope);
+        }
+        for unit in entered.units {
+            let scope = self.units[unit.index()]
+                .scope
+                .take()
+                .expect("a unit's scope is kept while it is not on the stack");
+            self.scopes.scopes.push(scope);
+            self.unit_stack.push(unit);
+        }
+        self.scopes.scopes.extend(entered.blocks);
+    }
+
+    /// Makes the code checked from here on be in `file`.
+    pub(crate) fn switch_file(&mut self, file: FileId) -> FileId {
+        if file == self.file {
+            return file;
+        }
+        let source = self
+            .sources
+            .get(&file)
+            .expect("every file checked is known")
+            .clone();
+        self.source = source;
+        self.scopes.file = Some(file);
+        std::mem::replace(&mut self.file, file)
+    }
+
+    /// Puts aside the state about the code being checked, so that a unit
+    /// can be checked from its top level, in the root body.
+    pub(crate) fn suspend(&mut self) -> Suspended {
+        let bodies = self.builder.suspend_to(gcsl2_runtime::ir::BodyId::ROOT);
+        let branch_start = std::mem::replace(&mut self.branch_start, self.next_seq);
+        Suspended {
+            bodies,
+            file: self.file,
+            declaring: self.declaring.take(),
+            changes: std::mem::take(&mut self.changes),
+            branch_start,
+            narrowings: std::mem::take(&mut self.narrowings),
+            diverging: std::mem::take(&mut self.diverging),
+            loops: std::mem::take(&mut self.loops),
+            control: std::mem::take(&mut self.control),
+            callables: std::mem::take(&mut self.callables),
+            probe: self.probe.take(),
+            call_only_ok: self.call_only_ok.take(),
+            prechecked: std::mem::take(&mut self.prechecked),
+            generic_ok: self.generic_ok.take(),
+            implicit_scope: self.implicit_scope.take(),
+            in_prelude: std::mem::take(&mut self.in_prelude),
+            file_scope: self.file_scope,
+            throwing: std::mem::replace(&mut self.throwing, vec![crate::failure::Errors::none()]),
+            trying: std::mem::take(&mut self.trying),
+            last_given: self.last_given.take(),
+            guard_facts: self.guard_facts.take(),
+            callee_binding: self.callee_binding.take(),
+            method_callee: self.method_callee.take(),
+        }
+    }
+
+    /// Goes back to the state [`suspend`](Self::suspend) put aside.
+    pub(crate) fn resume(&mut self, suspended: Suspended) {
+        self.builder.reopen(suspended.bodies);
+        self.switch_file(suspended.file);
+        self.declaring = suspended.declaring;
+        self.changes = suspended.changes;
+        self.branch_start = suspended.branch_start;
+        self.narrowings = suspended.narrowings;
+        self.diverging = suspended.diverging;
+        self.loops = suspended.loops;
+        self.control = suspended.control;
+        self.callables = suspended.callables;
+        self.probe = suspended.probe;
+        self.call_only_ok = suspended.call_only_ok;
+        self.prechecked = suspended.prechecked;
+        self.generic_ok = suspended.generic_ok;
+        self.implicit_scope = suspended.implicit_scope;
+        self.in_prelude = suspended.in_prelude;
+        self.file_scope = suspended.file_scope;
+        self.throwing = suspended.throwing;
+        self.trying = suspended.trying;
+        self.last_given = suspended.last_given;
+        self.guard_facts = suspended.guard_facts;
+        self.callee_binding = suspended.callee_binding;
+        self.method_callee = suspended.method_callee;
+    }
+
+    /// Checks unit `id`'s statements, if they have not been, from
+    /// wherever checking is: see the [module documentation](self).
+    pub(crate) fn check_unit(&mut self, id: UnitId) {
+        if self.units[id.index()].progress != Progress::Unchecked {
+            return;
+        }
+        self.units[id.index()].progress = Progress::Checking;
+        // So that checking it on trial, as part of a loop's body, can be
+        // undone.
+        let scope = match self.unit_stack.iter().position(|unit| *unit == id) {
+            Some(at) => self.scopes.scopes[CHAIN_START + at].clone(),
+            None => self.units[id.index()]
+                .scope
+                .clone()
+                .expect("a unit's scope is kept while it is not on the stack"),
+        };
+        self.unit_log.push((id, scope));
+        let suspended = self.suspend();
+        let entered = self.enter_chain(id);
+        self.file_scope = self.scopes.scopes.len() - 1;
+        let statements = std::mem::take(&mut self.units[id.index()].statements);
+        let all: Vec<FileId> = self
+            .modules
+            .unit(id)
+            .files
+            .iter()
+            .map(|file| file.file)
+            .collect();
+        // A unit's object is shown at its first file.
+        let span = all.first().map_or(self.prelude_span, |file| {
+            Span::new(*file, self.sources[file].text_range())
+        });
+        let (typed, files) = self.unit_block(&statements, &all, span);
+        self.units[id.index()].statements = statements;
+        let object = typed.node.map(|node| (self.slot(node), typed.ty));
+        for (file, value) in files {
+            self.file_values.insert(file, value);
+        }
+        self.leave_chain(entered);
+        self.resume(suspended);
+        let state = &mut self.units[id.index()];
+        state.progress = Progress::Checked;
+        state.object = object;
+    }
+
+    /// The binding `name` refers to where checking is, and the position
+    /// of its scope: as [`Scopes::lookup`](crate::block::Scopes::lookup)
+    /// finds it, once any unit on the chain whose names it could be has
+    /// been checked.
+    pub(crate) fn lookup(&mut self, name: &str) -> Option<(crate::block::BindingId, usize)> {
+        'search: loop {
+            let found = self.scopes.lookup(name);
+            for at in (0..self.unit_stack.len()).rev() {
+                let position = CHAIN_START + at;
+                if found.is_some_and(|(_, index)| index > position) {
+                    break;
+                }
+                let unit = self.unit_stack[at];
+                let state = &self.units[unit.index()];
+                if state.progress == Progress::Unchecked
+                    && (state.public.contains_key(name)
+                        || self.scopes.scopes[position].names.contains_key(name))
+                {
+                    self.check_unit(unit);
+                    continue 'search;
+                }
+            }
+            return found;
+        }
+    }
+
+    /// Declares every unit's types, definitions and `impl`s, each in its
+    /// own scope, then works out what each trait means: see the [module
+    /// documentation](self).
+    pub(crate) fn declare_units(&mut self) {
+        let modules = self.modules.clone();
+        for (_, unit) in modules.units() {
+            let files: Vec<(FileId, Vec<Stmt>)> = unit
+                .files
+                .iter()
+                .map(|file| (file.file, file.parse.root().statements().collect()))
+                .collect();
+            let public = files
+                .iter()
+                .flat_map(|(file, statements)| {
+                    statements.iter().filter_map(|statement| {
+                        let (name, range) = names_declared(statement)?;
+                        Some((name, Span::new(*file, range)))
+                    })
+                })
+                .collect();
+            let mut scope = Scope::default();
+            scope.unit = true;
+            // A directory's object holds every public declaration of its
+            // files, whatever they declare.
+            scope.object = unit.directory;
+            self.units.push(UnitState {
+                scope: Some(scope),
+                progress: Progress::Unchecked,
+                object: None,
+                public,
+                statements: order(&files),
+            });
+        }
+        self.add_exported_names();
+        // Parents first, so that a unit's types can be declared in terms of
+        // those of the directories above it.
+        let mut ids: Vec<UnitId> = modules.units().map(|(id, _)| id).collect();
+        ids.sort_by_key(|id| modules.chain(*id).len());
+        let mut pending = Vec::new();
+        for &id in &ids {
+            let entered = self.enter_chain(id);
+            self.file_scope = self.scopes.scopes.len() - 1;
+            let (files, statements): (Vec<FileId>, Vec<Stmt>) =
+                self.units[id.index()].statements.iter().cloned().unzip();
+            let types = self.declare_type_names(&statements, Some(&files));
+            self.declare_definitions_in(&statements, Some(&files));
+            pending.push((id, types));
+            self.leave_chain(entered);
+        }
+        // Top-level imports, once every unit's names are declared, so that
+        // types can be declared in terms of what is imported.
+        for &id in &ids {
+            let entered = self.enter_chain(id);
+            for (file, statement) in self.units[id.index()].statements.clone() {
+                if let Stmt::Import(import) = statement {
+                    self.switch_file(file);
+                    let bound = self.bind_import(&import);
+                    self.unit_imports.insert(self.span(import.syntax()), bound);
+                }
+            }
+            self.leave_chain(entered);
+        }
+        for (id, types) in pending {
+            let entered = self.enter_chain(id);
+            self.file_scope = self.scopes.scopes.len() - 1;
+            let (files, statements): (Vec<FileId>, Vec<Stmt>) =
+                self.units[id.index()].statements.iter().cloned().unzip();
+            self.declare_type_meanings(types);
+            self.collect_impls_in(&statements, Some(&files));
+            self.leave_chain(entered);
+        }
+        self.finish_traits();
+    }
+
+    /// Adds to each unit's public names those its `export`s share, until
+    /// there are no more: an `export *` shares what the unit it names
+    /// shares, which can be shared by an `export` too.
+    fn add_exported_names(&mut self) {
+        let mut exports: Vec<(UnitId, FileId, Import)> = Vec::new();
+        for (index, state) in self.units.iter().enumerate() {
+            for (file, statement) in &state.statements {
+                if let Stmt::Import(import) = statement
+                    && import.is_export()
+                {
+                    exports.push((UnitId(index as u32), *file, import.clone()));
+                }
+            }
+        }
+        loop {
+            let mut added = false;
+            for (unit, file, import) in &exports {
+                let Some(path) = import.path() else {
+                    continue;
+                };
+                let path_span = Span::new(*file, path.syntax().text_range());
+                let target = self.modules.target(path_span);
+                let mut names: Vec<(Arc<str>, Span)> = Vec::new();
+                if !import.has_from() {
+                    let name = match import.alias() {
+                        Some(alias) => alias
+                            .text()
+                            .map(|text| (text, Span::new(*file, alias.syntax().text_range()))),
+                        None => self.bound_name(&path, target).map(|text| (text, path_span)),
+                    };
+                    names.extend(name.map(|(text, span)| (text.into(), span)));
+                } else if import.star().is_some() {
+                    if let Some(target) = target {
+                        names.extend(
+                            self.units[target.index()]
+                                .public
+                                .keys()
+                                .map(|name| (name.clone(), path_span)),
+                        );
+                    }
+                } else {
+                    for item in import.items() {
+                        let shown = item.alias().or_else(|| item.name());
+                        if let Some(shown) = shown
+                            && let Some(text) = shown.text()
+                        {
+                            names
+                                .push((text.into(), Span::new(*file, shown.syntax().text_range())));
+                        }
+                    }
+                }
+                let public = &mut self.units[unit.index()].public;
+                for (name, span) in names {
+                    if !public.contains_key(&name) {
+                        public.insert(name, span);
+                        added = true;
+                    }
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+    }
+
+    /// Reports, for each unit checked, the names declared in it that are
+    /// never used or never changed.
+    pub(crate) fn finish_units(&mut self) {
+        for index in 0..self.units.len() {
+            if self.units[index].progress != Progress::Checked {
+                continue;
+            }
+            let scope = self.units[index]
+                .scope
+                .take()
+                .expect("every unit's scope is kept once checking is done");
+            self.scopes.scopes.push(scope);
+            self.pop_scope();
+        }
+    }
+
+    /// The scope of unit `id`, wherever it is kept.
+    pub(crate) fn unit_scope(&self, id: UnitId) -> &Scope {
+        match self.unit_stack.iter().position(|unit| *unit == id) {
+            Some(at) => &self.scopes.scopes[CHAIN_START + at],
+            None => self.units[id.index()]
+                .scope
+                .as_ref()
+                .expect("a unit's scope is kept while it is not on the stack"),
+        }
+    }
+
+    /// The name an import of `path`, which leads to `target`, binds when it
+    /// has no `as`: the path's last segment, without the extension of a
+    /// file that stands alone.
+    fn bound_name(&self, path: &ImportPath, target: Option<UnitId>) -> Option<String> {
+        let text = match path.unquoted() {
+            Some(text) => text,
+            None => path
+                .string()?
+                .parts()
+                .map(|part| match part {
+                    StringPart::Text(token) => token.text().to_owned(),
+                    StringPart::Interpolation(_) => String::new(),
+                })
+                .collect(),
+        };
+        let last = text
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()?
+            .trim_matches('`');
+        let lone = target.is_some_and(|target| !self.modules.unit(target).directory);
+        let name = match last.rsplit_once('.') {
+            Some((stem, _)) if lone => stem,
+            _ => last,
+        };
+        (!name.is_empty() && name != "." && name != "..").then(|| name.to_owned())
+    }
+
+    /// Binds what `import` imports in the current scope: privately to its
+    /// file, at a unit's top level, unless it is an `export`. Returns the
+    /// bindings made.
+    pub(crate) fn bind_import(&mut self, import: &Import) -> Vec<BindingId> {
+        let private = !import.is_export();
+        let Some(path) = import.path() else {
+            return Vec::new();
+        };
+        let target = self.modules.target(self.span(path.syntax()));
+        let mut bound = Vec::new();
+        if !import.has_from() {
+            let (name, span) = match import.alias() {
+                Some(alias) => (alias.text(), self.span(alias.syntax())),
+                None => (self.bound_name(&path, target), self.span(path.syntax())),
+            };
+            let Some(name) = name else {
+                return bound;
+            };
+            // A path that leads nowhere has been reported.
+            if name.contains('.') && target.is_some() {
+                self.not_built(path.syntax(), "imports that bind dotted names");
+                return bound;
+            }
+            let imported = target.map_or(Imported::Nothing, Imported::Unit);
+            bound.push(self.bind_imported(name.into(), span, imported, private));
+            return bound;
+        }
+        if let Some(star) = import.star() {
+            let Some(target) = target else {
+                return bound;
+            };
+            let span = Span::new(self.file, star.text_range());
+            let mut names: Vec<Arc<str>> =
+                self.units[target.index()].public.keys().cloned().collect();
+            names.sort();
+            let own = self.unit_at(self.scopes.scopes.len() - 1);
+            for name in names {
+                // The unit's own names hide those it imports this way.
+                if own.is_some_and(|own| self.units[own.index()].public.contains_key(&name)) {
+                    continue;
+                }
+                let imported = Imported::Name(target, name.clone());
+                bound.push(self.bind_imported(name, span, imported, private));
+            }
+            return bound;
+        }
+        for item in import.items() {
+            if item.kind().is_some() {
+                self.not_built(item.syntax(), "imports of a kind's definitions");
+                continue;
+            }
+            if item.members().is_some() {
+                self.not_built(item.syntax(), "imports of every member of an enum");
+                continue;
+            }
+            let Some(name) = item.name().and_then(|name| name.text()) else {
+                continue;
+            };
+            let shown = item.alias().or_else(|| item.name()).expect("it has a name");
+            let Some(bound_as) = shown.text() else {
+                continue;
+            };
+            let span = self.span(shown.syntax());
+            let imported = target.map_or(Imported::Nothing, |target| {
+                Imported::Name(target, name.into())
+            });
+            bound.push(self.bind_imported(bound_as.into(), span, imported, private));
+        }
+        bound
+    }
+
+    /// Declares `name`, at `span`, as a binding an import made, which
+    /// refers to `imported`.
+    fn bind_imported(
+        &mut self,
+        name: Arc<str>,
+        span: Span,
+        imported: Imported,
+        private: bool,
+    ) -> BindingId {
+        let id = BindingId(self.scopes.bindings.len());
+        let current = self.version(None, crate::Ty::Error, span);
+        self.scopes.bindings.push(BindingInfo {
+            name: name.clone(),
+            name_span: span,
+            local: private,
+            mut_range: None,
+            written: None,
+            declared: crate::Ty::Error,
+            current,
+            read: false,
+            assigned: false,
+            def: None,
+            call_only: None,
+            ty_binding: None,
+            attached: None,
+        });
+        self.imported.insert(id, imported);
+        self.declare_name(name, id, private);
+        id
+    }
+
+    /// The binding unit `id` declares publicly as `name`, following
+    /// imports that bind other units' names; `None` if it declares none.
+    /// If `check` is set, each unit is checked first, so that its fields
+    /// are declared: a type, or a definition, is declared before then.
+    pub(crate) fn unit_binding(
+        &mut self,
+        id: UnitId,
+        name: &str,
+        check: bool,
+    ) -> Option<BindingId> {
+        /// How many imports of one name a lookup follows, past which they
+        /// lead round in a circle.
+        const MAX_HOPS: usize = 64;
+        let mut unit = id;
+        let mut name: Arc<str> = name.into();
+        for _ in 0..MAX_HOPS {
+            if check {
+                self.check_unit(unit);
+            }
+            let found = *self.unit_scope(unit).names.get(&name)?;
+            match self.imported.get(&found) {
+                Some(Imported::Name(next, next_name)) => {
+                    unit = *next;
+                    name = next_name.clone();
+                }
+                _ => return Some(found),
+            }
+        }
+        None
+    }
+
+    /// The value of `imported`, which an import binding refers to, read
+    /// where its name is, at `span`.
+    pub(crate) fn imported_value(&mut self, imported: Imported, span: Span) -> Typed {
+        match imported {
+            Imported::Nothing => Typed::ERROR,
+            Imported::Unit(unit) => self.unit_value(unit, span),
+            Imported::Name(unit, name) => self.unit_member(unit, &name, span),
+        }
+    }
+
+    /// Name `name` of unit `unit`, read where it is written, at `span`.
+    pub(crate) fn unit_member(&mut self, unit: UnitId, name: &str, span: Span) -> Typed {
+        match self.unit_binding(unit, name, true) {
+            Some(target) => match self.imported.get(&target).cloned() {
+                Some(imported) => self.imported_value(imported, span),
+                None => self.read_binding(target, None, name, span),
+            },
+            None => {
+                let shown = crate::expr::quoted(name);
+                let state = &self.units[unit.index()];
+                let diagnostic = match state.public.get(name) {
+                    Some(declared) if state.progress == Progress::Checking => Diagnostic::error(
+                        format!("{shown} is used before its value is made"),
+                        span,
+                    )
+                    .with_label(*declared, format!("{shown} is declared here"))
+                    .with_note("its directory is being checked, and the value of that declaration needs this one, directly or through others"),
+                    _ => Diagnostic::error(
+                        format!(
+                            "`{}` declares no {shown}",
+                            self.modules.unit(unit).name
+                        ),
+                        span,
+                    )
+                    .with_note("an import gives what a directory's own files declare publicly: not its submodules, nor what is declared with `let`"),
+                };
+                self.report(diagnostic);
+                Typed::ERROR
+            }
+        }
+    }
+
+    /// Unit `unit`'s object, of its fields, read at `span`.
+    pub(crate) fn unit_value(&mut self, unit: UnitId, span: Span) -> Typed {
+        self.check_unit(unit);
+        let state = &self.units[unit.index()];
+        match &state.object {
+            Some((slot, ty)) => {
+                let (slot, ty) = (*slot, ty.clone());
+                Typed::new(self.load(slot, span), ty)
+            }
+            None if state.progress == Progress::Checking => {
+                self.report(
+                    Diagnostic::error(
+                        format!(
+                            "`{}` is used as a value while it is being checked",
+                            self.modules.unit(unit).name
+                        ),
+                        span,
+                    )
+                    .with_note("a directory's object is made once its files are checked, and one of them needs this")
+                    .with_help("read the name you need through it, as in `helpers.join`, which can be done while it is being checked"),
+                );
+                Typed::ERROR
+            }
+            None => Typed::ERROR,
+        }
+    }
+
+    /// Makes each of `bound`, the bindings an `export` made, a field of the
+    /// current block, holding what it refers to.
+    pub(crate) fn export_fields(&mut self, bound: &[BindingId]) {
+        for &id in bound {
+            let Some(imported) = self.imported.get(&id).cloned() else {
+                continue;
+            };
+            let (name, span) = {
+                let binding = &self.scopes.bindings[id.0];
+                (binding.name.clone(), binding.name_span)
+            };
+            let typed = self.imported_value(imported, span);
+            let slot = typed.node.map(|node| self.slot(node));
+            let version = self.version(slot, typed.ty.clone(), span);
+            let binding = &mut self.scopes.bindings[id.0];
+            binding.current = version;
+            binding.declared = typed.ty;
+            binding.read = true;
+            self.add_field(name, id, span);
+        }
+    }
+
+    /// The unit a name used as an object refers to, if it is one an import
+    /// bound: so that `helpers.join` reads `join` from it.
+    pub(crate) fn imported_unit(&mut self, object: &Expr) -> Option<UnitId> {
+        let Expr::Name(name) = object else {
+            return None;
+        };
+        let (id, _) = self.lookup(&name.text()?)?;
+        let unit = match self.imported.get(&id)? {
+            Imported::Unit(unit) => *unit,
+            _ => return None,
+        };
+        self.scopes.bindings[id.0].read = true;
+        Some(unit)
+    }
+
+    /// Where another file of a unit being checked declares `name`, which
+    /// is not declared yet: its value is made after the code that reads
+    /// it, because the two need each other.
+    pub(crate) fn declared_later(&self, name: &str) -> Option<Span> {
+        self.unit_stack.iter().rev().find_map(|unit| {
+            let state = &self.units[unit.index()];
+            let span = *state.public.get(name)?;
+            (state.progress == Progress::Checking && span.file != self.file).then_some(span)
+        })
+    }
+
+    /// Undoes the checking of units begun since the unit log was `len`
+    /// long: they were checked on trial.
+    pub(crate) fn restore_units(&mut self, len: usize) {
+        while self.unit_log.len() > len {
+            let (id, scope) = self.unit_log.pop().expect("longer than `len`");
+            let state = &mut self.units[id.index()];
+            state.progress = Progress::Unchecked;
+            state.object = None;
+            match self.unit_stack.iter().position(|unit| *unit == id) {
+                Some(at) => self.scopes.scopes[CHAIN_START + at] = scope,
+                None => self.units[id.index()].scope = Some(scope),
+            }
+            let files: Vec<FileId> = self
+                .modules
+                .unit(id)
+                .files
+                .iter()
+                .map(|file| file.file)
+                .collect();
+            for file in files {
+                self.file_values.remove(&file);
+            }
+        }
+    }
+
+    /// The diagnostic for `name`, declared at `span` and before at
+    /// `first`: in two files of a directory, if they are different files.
+    pub(crate) fn declared_twice(
+        &self,
+        what: &str,
+        name: &str,
+        span: Span,
+        first: Span,
+    ) -> Diagnostic {
+        let shown = crate::expr::quoted(name);
+        if span.file == first.file {
+            Diagnostic::error(format!("{what} {shown} is declared twice"), span)
+                .with_label(first, "first declared here")
+        } else {
+            Diagnostic::error(
+                format!("{what} {shown} is declared in two files of this directory"),
+                span,
+            )
+            .with_label(first, "also declared here")
+            .with_note("the files of a directory share one scope, so each name can be declared in only one of them")
+        }
+    }
+}

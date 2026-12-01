@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/modules.rs
+expression: "failure(&files, \"/proj/mod.gcsl\")"
+---
+error: `inner` is not defined
+  ╭▸ /proj/mod.gcsl:1:5
+  │
+1 │ x = inner
+  ╰╴    ━━━━━

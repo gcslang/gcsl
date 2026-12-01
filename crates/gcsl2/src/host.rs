@@ -1,0 +1,232 @@
+//! How a program that embeds GCSL gives it files, modules and extensions.
+//!
+//! **This interface is provisional.** How a host supplies modules and
+//! registers its extensions belongs to the embedding API, which is not
+//! designed yet. It is the least that running a module needs, and will
+//! change.
+//!
+//! A [`Host`] reads files and directories, and finds a module that a
+//! quoted path names, such as `"github.com/gcslib/ppk"`. The language
+//! never touches the disk itself: the `gcsl2` command gives it a host that
+//! reads the disk, and tests give it a [`MemoryHost`]. Paths are a host's
+//! own: the language only joins them, and takes them apart, with `/`.
+//!
+//! [`Options`] says which file extensions the language reads, beyond
+//! `.gcsl` and `.gcsls`, each with the prelude its files get, and whether
+//! they are members of their directory, as `.gcsl` files are, or stand
+//! alone, as `.gcsls` scripts do: see [`Extension`].
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::{Component, Path, PathBuf};
+
+/// What a directory holds: one of its entries.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DirEntry {
+    /// Its name, without the directory's path.
+    pub name: String,
+    /// Whether it is a directory, rather than a file.
+    pub is_dir: bool,
+}
+
+/// Where a program's files come from. Provisional: see the [module
+/// documentation](self).
+pub trait Host {
+    /// The entries of the directory at `path`.
+    ///
+    /// # Errors
+    ///
+    /// If it cannot be read, as when there is none.
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>>;
+
+    /// The text of the file at `path`.
+    ///
+    /// # Errors
+    ///
+    /// If it cannot be read, as when there is none.
+    fn read_file(&self, path: &Path) -> io::Result<String>;
+
+    /// The top directory of the module that `name`, a quoted path that is
+    /// not relative, names, as `github.com/gcslib/ppk` does, for a file of
+    /// the module whose top is `importer`, or of no module if it is
+    /// `None`; `None` if the host has no such module.
+    fn find_module(&self, name: &str, importer: Option<&Path>) -> Option<PathBuf>;
+
+    /// How diagnostics name the file at `path`.
+    fn display(&self, path: &Path) -> String {
+        path.display().to_string()
+    }
+}
+
+/// A file extension a host adds, as `jig` for `.jig` files.
+#[derive(Clone, Debug)]
+pub struct Extension {
+    /// The extension, without its dot.
+    pub name: String,
+    /// The prelude its files get, as GCSL: every public name it declares,
+    /// they see. `None` for none beyond the language's own.
+    pub prelude: Option<String>,
+    /// Whether its files are members of their directory, as `.gcsl` files
+    /// are, whose scope a module merges, rather than standing alone, as
+    /// `.gcsls` scripts do. A marker file can have it only if they are.
+    pub member: bool,
+}
+
+/// How to run programs: the extensions a host adds. Provisional: see the
+/// [module documentation](self).
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    /// The extensions added, beyond `.gcsl` and `.gcsls`.
+    pub extensions: Vec<Extension>,
+}
+
+impl Options {
+    /// Options with no extensions beyond the language's own.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds `extension`.
+    #[must_use]
+    pub fn with_extension(mut self, extension: Extension) -> Self {
+        self.extensions.push(extension);
+        self
+    }
+
+    /// What a file named `name` is, by its extension: `None` if the
+    /// language does not read it.
+    pub(crate) fn kind_of(&self, name: &str) -> Option<FileKind> {
+        let (_, extension) = name.rsplit_once('.')?;
+        match extension {
+            "gcsl" => Some(FileKind {
+                extension: None,
+                member: true,
+            }),
+            "gcsls" => Some(FileKind {
+                extension: None,
+                member: false,
+            }),
+            _ => self
+                .extensions
+                .iter()
+                .position(|added| added.name == extension)
+                .map(|index| FileKind {
+                    extension: Some(index),
+                    member: self.extensions[index].member,
+                }),
+        }
+    }
+
+    /// Whether a file named `name` is a marker file: `mod` or `MOD`, with
+    /// an extension whose files are members of their directory.
+    pub(crate) fn is_marker(&self, name: &str) -> bool {
+        let Some((stem, _)) = name.rsplit_once('.') else {
+            return false;
+        };
+        matches!(stem, "mod" | "MOD") && self.kind_of(name).is_some_and(|kind| kind.member)
+    }
+}
+
+/// What a file is, by its extension.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct FileKind {
+    /// The extension a host added, by its place in [`Options`], if it is
+    /// not one of the language's own.
+    pub(crate) extension: Option<usize>,
+    /// Whether the file is a member of its directory.
+    pub(crate) member: bool,
+}
+
+/// A host whose files are held in memory, for tests and for programs that
+/// make their files themselves.
+#[derive(Clone, Debug, Default)]
+pub struct MemoryHost {
+    files: BTreeMap<PathBuf, String>,
+    modules: BTreeMap<String, PathBuf>,
+}
+
+impl MemoryHost {
+    /// A host with no files.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds a file at `path`, with the directories it is in.
+    #[must_use]
+    pub fn with_file(mut self, path: impl Into<PathBuf>, text: impl Into<String>) -> Self {
+        self.files.insert(normalize(&path.into()), text.into());
+        self
+    }
+
+    /// Makes `name`, as a quoted path, name the module whose top is the
+    /// directory at `path`.
+    #[must_use]
+    pub fn with_module(mut self, name: impl Into<String>, path: impl Into<PathBuf>) -> Self {
+        self.modules.insert(name.into(), normalize(&path.into()));
+        self
+    }
+}
+
+impl Host for MemoryHost {
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
+        let path = normalize(path);
+        let mut files = BTreeSet::new();
+        let mut dirs = BTreeSet::new();
+        for file in self.files.keys() {
+            let Ok(rest) = file.strip_prefix(&path) else {
+                continue;
+            };
+            let mut components = rest.components();
+            let Some(first) = components.next() else {
+                continue;
+            };
+            let name = first.as_os_str().to_string_lossy().into_owned();
+            if components.next().is_some() {
+                dirs.insert(name);
+            } else {
+                files.insert(name);
+            }
+        }
+        if files.is_empty() && dirs.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "no such directory"));
+        }
+        Ok(dirs
+            .into_iter()
+            .map(|name| DirEntry { name, is_dir: true })
+            .chain(files.into_iter().map(|name| DirEntry {
+                name,
+                is_dir: false,
+            }))
+            .collect())
+    }
+
+    fn read_file(&self, path: &Path) -> io::Result<String> {
+        self.files
+            .get(&normalize(path))
+            .cloned()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such file"))
+    }
+
+    fn find_module(&self, name: &str, _importer: Option<&Path>) -> Option<PathBuf> {
+        self.modules.get(name).cloned()
+    }
+}
+
+/// `path` with each `.` taken out, and each `..` taking out the name
+/// before it, without reading anything: so that two paths to one place
+/// are the same.
+pub(crate) fn normalize(path: &Path) -> PathBuf {
+    let mut normal = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normal.pop() {
+                    normal.push("..");
+                }
+            }
+            component => normal.push(component),
+        }
+    }
+    normal
+}

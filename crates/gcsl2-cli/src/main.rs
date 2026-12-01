@@ -1,12 +1,12 @@
 //! The `gcsl2` command.
 
 use std::io::{IsTerminal, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use gcsl2::diagnostics::{Color, render};
-use gcsl2::{SourceMap, run};
+use gcsl2::{DirEntry, Host, Options, SourceMap, run, run_file};
 
 /// GCSL 2.
 #[derive(Parser)]
@@ -74,7 +74,7 @@ fn main() -> ExitCode {
     let color = cli.color.resolve();
     match cli.command {
         Command::Run(args) => {
-            let (name, text) = match program(args) {
+            let program = match program(args) {
                 Ok(program) => program,
                 Err(message) => {
                     eprintln!("error: {message}");
@@ -82,7 +82,19 @@ fn main() -> ExitCode {
                 }
             };
             let mut sources = SourceMap::new();
-            let outcome = run(&mut sources, &name, &text);
+            let outcome = match program {
+                Program::Text { name, text } => run(&mut sources, &name, &text),
+                Program::File(path) => {
+                    let host = DiskHost::new();
+                    match run_file(&mut sources, &host, &Options::new(), &path) {
+                        Ok(outcome) => outcome,
+                        Err(error) => {
+                            eprintln!("error: cannot read `{}`: {error}", host.display(&path));
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+            };
             eprint!("{}", render(&outcome.diagnostics, &sources, color));
             match outcome.value {
                 Some(value) => {
@@ -97,10 +109,21 @@ fn main() -> ExitCode {
     }
 }
 
-/// The program `args` names, and the name to show it by.
-fn program(args: RunArgs) -> Result<(String, String), String> {
+/// What to run.
+enum Program {
+    /// Text that stands alone, and the name to show it by.
+    Text { name: String, text: String },
+    /// A file, with the module it is in and what it imports.
+    File(PathBuf),
+}
+
+/// The program `args` names.
+fn program(args: RunArgs) -> Result<Program, String> {
     if let Some(text) = args.text {
-        return Ok(("<program>".to_owned(), text));
+        return Ok(Program::Text {
+            name: "<program>".to_owned(),
+            text,
+        });
     }
     let path = args.file.expect("clap requires a file or a program");
     if path.as_os_str() == "-" {
@@ -108,9 +131,79 @@ fn program(args: RunArgs) -> Result<(String, String), String> {
         std::io::stdin()
             .read_to_string(&mut text)
             .map_err(|error| format!("cannot read standard input: {error}"))?;
-        return Ok(("<stdin>".to_owned(), text));
+        return Ok(Program::Text {
+            name: "<stdin>".to_owned(),
+            text,
+        });
     }
-    let text = std::fs::read_to_string(&path)
-        .map_err(|error| format!("cannot read `{}`: {error}", path.display()))?;
-    Ok((path.display().to_string(), text))
+    // Absolute, so that the module the file is in can be found above the
+    // current directory.
+    std::path::absolute(&path)
+        .map(Program::File)
+        .map_err(|error| format!("cannot read `{}`: {error}", path.display()))
+}
+
+/// The environment variable that lists the directories the command looks
+/// in for a module that a quoted path names. Provisional.
+const LIBRARIES: &str = "GCSL_LIBRARIES";
+
+/// The disk, as the command's host: see [`gcsl2::Host`].
+///
+/// A module that a quoted path names, such as `"github.com/gcslib/ppk"`, is
+/// looked for, as a directory of that path, in each directory that
+/// [`LIBRARIES`] lists, then in `.gcsl/libraries/` at the top of the
+/// importing module. This is a proposal, until the embedding API says how
+/// a host finds modules.
+struct DiskHost {
+    /// The current directory, which file names are shown from.
+    current: Option<PathBuf>,
+}
+
+impl DiskHost {
+    fn new() -> Self {
+        Self {
+            current: std::env::current_dir().ok(),
+        }
+    }
+}
+
+impl Host for DiskHost {
+    fn read_dir(&self, path: &Path) -> std::io::Result<Vec<DirEntry>> {
+        std::fs::read_dir(path)?
+            .map(|entry| {
+                let entry = entry?;
+                // A link to a directory is a directory.
+                let is_dir = std::fs::metadata(entry.path())?.is_dir();
+                Ok(DirEntry {
+                    name: entry.file_name().to_string_lossy().into_owned(),
+                    is_dir,
+                })
+            })
+            .collect()
+    }
+
+    fn read_file(&self, path: &Path) -> std::io::Result<String> {
+        std::fs::read_to_string(path)
+    }
+
+    fn find_module(&self, name: &str, importer: Option<&Path>) -> Option<PathBuf> {
+        let listed = std::env::var_os(LIBRARIES)
+            .map(|dirs| std::env::split_paths(&dirs).collect::<Vec<_>>())
+            .unwrap_or_default();
+        let local = importer.map(|top| top.join(".gcsl").join("libraries"));
+        listed
+            .into_iter()
+            .chain(local)
+            .map(|dir| dir.join(name))
+            .find(|candidate| candidate.is_dir())
+    }
+
+    fn display(&self, path: &Path) -> String {
+        self.current
+            .as_deref()
+            .and_then(|current| path.strip_prefix(current).ok())
+            .unwrap_or(path)
+            .display()
+            .to_string()
+    }
 }

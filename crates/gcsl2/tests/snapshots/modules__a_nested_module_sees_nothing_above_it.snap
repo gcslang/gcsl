@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/modules.rs
+expression: "failure(&files, \"/proj/libs/ppk/mod.gcsl\")"
+---
+error: `x` is not defined
+  ╭▸ /proj/libs/ppk/mod.gcsl:1:5
+  │
+1 │ y = x
+  ╰╴    ━

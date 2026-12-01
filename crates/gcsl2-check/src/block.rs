@@ -47,7 +47,7 @@ use crate::ty::ObjectTy;
 use crate::{Checker, SlotAt, Ty, Typed};
 
 /// Identifies a binding.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub(crate) struct BindingId(pub(crate) usize);
 
 /// One value of a binding: its declaration's, or one an assignment, a
@@ -172,6 +172,11 @@ struct SpreadEntry {
 #[derive(Clone, Default)]
 pub(crate) struct Scope {
     pub(crate) names: HashMap<Arc<str>, BindingId>,
+    /// Whether it is a unit's scope, whose files' top-level `let`s and
+    /// imports are private to each: see [`crate::module`].
+    pub(crate) unit: bool,
+    /// In a unit's scope, the names private to each of its files.
+    pub(crate) private: HashMap<gcsl2_diagnostics::FileId, HashMap<Arc<str>, BindingId>>,
     declared: Vec<BindingId>,
     /// Whether the block is an object block: one that declares or spreads
     /// fields, whose definitions are fields too.
@@ -245,6 +250,9 @@ enum DynamicItem {
 pub(crate) struct Scopes {
     pub(crate) scopes: Vec<Scope>,
     pub(crate) bindings: Vec<BindingInfo>,
+    /// The file the code being checked is in, whose private names a
+    /// unit's scope offers.
+    pub(crate) file: Option<gcsl2_diagnostics::FileId>,
 }
 
 impl Scopes {
@@ -262,7 +270,30 @@ impl Scopes {
             .iter()
             .enumerate()
             .rev()
-            .find_map(|(index, scope)| Some((*scope.names.get(name)?, index)))
+            .find_map(|(index, scope)| Some((self.in_scope(scope, name)?, index)))
+    }
+
+    /// The binding `name` refers to in `scope`, from the current file: in
+    /// a unit's scope, the file's private one, unless the file declared a
+    /// public one after it.
+    pub(crate) fn in_scope(&self, scope: &Scope, name: &str) -> Option<BindingId> {
+        let public = scope.names.get(name).copied();
+        if !scope.unit {
+            return public;
+        }
+        let private = self
+            .file
+            .and_then(|file| scope.private.get(&file)?.get(name).copied());
+        match (public, private) {
+            (Some(public), Some(private))
+                if public > private
+                    && Some(self.bindings[public.0].name_span.file) == self.file =>
+            {
+                Some(public)
+            }
+            (public, None) => public,
+            (_, private) => private,
+        }
     }
 
     /// The names each scope has warned about, outermost first.
@@ -283,9 +314,62 @@ impl Scopes {
     }
 
     fn names(&self) -> impl Iterator<Item = &str> {
-        self.scopes
-            .iter()
-            .flat_map(|scope| scope.names.keys().map(|name| &**name))
+        let file = self.file;
+        self.scopes.iter().flat_map(move |scope| {
+            let private = file
+                .and_then(|file| scope.private.get(&file))
+                .into_iter()
+                .flat_map(|names| names.keys());
+            scope.names.keys().chain(private).map(|name| &**name)
+        })
+    }
+}
+
+impl Checker {
+    /// Makes `name` refer to binding `id` in the current scope: privately
+    /// to the current file if `private` is set and the scope is a unit's.
+    /// A name declared in one file of a unit, and publicly in another, is
+    /// reported.
+    pub(crate) fn declare_name(&mut self, name: Arc<str>, id: BindingId, private: bool) {
+        let file = self.file;
+        let scope = self.scopes.scopes.last().expect("a block is being checked");
+        if scope.unit {
+            let clash = if private {
+                scope
+                    .names
+                    .get(&name)
+                    .copied()
+                    .filter(|other| self.scopes.bindings[other.0].name_span.file != file)
+            } else {
+                scope
+                    .private
+                    .iter()
+                    .filter(|(other, _)| **other != file)
+                    .find_map(|(_, names)| names.get(&name).copied())
+            };
+            if let Some(other) = clash {
+                let first = self.scopes.bindings[other.0].name_span;
+                let span = self.scopes.bindings[id.0].name_span;
+                let diagnostic = self
+                    .declared_twice("the name", &name, span, first)
+                    .with_note("a name declared with `let` or by an `import` is private to its file, but would hide this one there");
+                self.report(diagnostic);
+            }
+        }
+        self.insert_name(name, id, private);
+    }
+
+    /// Makes `name` refer to binding `id` in the current scope, as
+    /// [`declare_name`](Self::declare_name) does, without reporting a
+    /// clash: for a name declared again where it was declared before.
+    pub(crate) fn insert_name(&mut self, name: Arc<str>, id: BindingId, private: bool) {
+        let file = self.file;
+        let scope = self.scopes.current();
+        if private && scope.unit {
+            scope.private.entry(file).or_default().insert(name, id);
+        } else {
+            scope.names.insert(name, id);
+        }
     }
 }
 
@@ -294,12 +378,68 @@ impl Checker {
     /// `control` is set, the block is where `break` and `continue` can be
     /// used: a loop's body, or a block in one.
     pub(crate) fn block(&mut self, statements: &[Stmt], span: Span, control: bool) -> Typed {
-        self.declare_types(statements);
-        self.declare_definitions(statements);
-        // A file's `impl`s are known before any of its code is checked.
-        if self.scopes.scopes.len() - 1 == self.file_scope && !self.traits_ready {
-            self.collect_impls(statements);
-            self.finish_traits();
+        self.block_with(statements, None, span, control).0
+    }
+
+    /// Checks a unit's statements, each in the file paired with it, in its
+    /// scope, which is the current one, and whose declarations are made
+    /// already. Returns the unit's object, of every field its files
+    /// declare, and each file's own value: see [`crate::module`].
+    pub(crate) fn unit_block(
+        &mut self,
+        statements: &[(gcsl2_diagnostics::FileId, Stmt)],
+        all: &[gcsl2_diagnostics::FileId],
+        span: Span,
+    ) -> (Typed, Vec<(gcsl2_diagnostics::FileId, Typed)>) {
+        let (files, statements): (Vec<_>, Vec<_>) = statements.iter().cloned().unzip();
+        let (object, mut values) = self.block_with(&statements, Some(&files), span, false);
+        // A file with no statements gives the empty object.
+        for file in all {
+            if !values.iter().any(|(other, _)| other == file) {
+                let range = self.sources[file].text_range();
+                let value = self.fields_object(Span::new(*file, range), Some(*file));
+                values.push((*file, value));
+            }
+        }
+        (object, values)
+    }
+
+    /// Checks a block's statements, or, if `files` is given, a unit's,
+    /// each in the file `files` pairs with it. Returns the block's value,
+    /// and, for a unit, each file's.
+    fn block_with(
+        &mut self,
+        statements: &[Stmt],
+        files: Option<&[gcsl2_diagnostics::FileId]>,
+        span: Span,
+        control: bool,
+    ) -> (Typed, Vec<(gcsl2_diagnostics::FileId, Typed)>) {
+        if files.is_none() {
+            self.declare_types(statements);
+            self.declare_definitions(statements);
+            // A file's `impl`s are known before any of its code is
+            // checked.
+            if self.scopes.scopes.len() - 1 == self.file_scope && !self.traits_ready {
+                self.collect_impls(statements);
+                self.finish_traits();
+            }
+        }
+        // For a unit, each file's last statement, which is its value if it
+        // declares no fields, and whether it does.
+        let mut file_ends: HashMap<gcsl2_diagnostics::FileId, (usize, bool)> = HashMap::new();
+        if let Some(files) = files {
+            for (index, file) in files.iter().enumerate() {
+                file_ends.entry(*file).or_insert((0, false)).0 = index;
+            }
+            for (file, (_, fields)) in &mut file_ends {
+                let own: Vec<Stmt> = files
+                    .iter()
+                    .zip(statements)
+                    .filter(|(other, _)| *other == file)
+                    .map(|(_, statement)| statement.clone())
+                    .collect();
+                *fields = crate::module::declares_fields(&own);
+            }
         }
         let diverging_before = self.diverging;
         let mut unreachable_reported = false;
@@ -311,6 +451,9 @@ impl Checker {
         // they hold only in this block, which runs its guards.
         let mut taught: Vec<(usize, usize)> = Vec::new();
         for (index, statement) in statements.iter().enumerate() {
+            if let Some(files) = files {
+                self.switch_file(files[index]);
+            }
             if self.diverging && !diverging_before && !unreachable_reported {
                 let end = statements
                     .last()
@@ -359,8 +502,19 @@ impl Checker {
                 }
                 // Gathered where its file begins.
                 Stmt::Impl(decl) => self.impl_statement(decl),
+                // At a unit's top level, bound before the unit is checked.
                 Stmt::Import(import) => {
-                    self.not_built(import.syntax(), "imports");
+                    let bound = match files {
+                        Some(_) => self
+                            .unit_imports
+                            .get(&self.span(import.syntax()))
+                            .cloned()
+                            .unwrap_or_default(),
+                        None => self.bind_import(import),
+                    };
+                    if import.is_export() {
+                        self.export_fields(&bound);
+                    }
                 }
                 Stmt::Expr(stmt) => {
                     let bindings_before = self.scopes.bindings.len();
@@ -395,7 +549,12 @@ impl Checker {
                     // that can throw, and gives `{}` or is a branch or loop.
                     let scope = self.scopes.current();
                     let exports = !scope.fields.is_empty() || !scope.spreads.is_empty();
-                    let is_value = index + 1 == statements.len() && !exports;
+                    let is_value = match files {
+                        // A file of a unit ends in its value, unless it
+                        // declares fields.
+                        Some(files) => file_ends.get(&files[index]) == Some(&(index, false)),
+                        None => index + 1 == statements.len() && !exports,
+                    };
                     let branching = matches!(
                         stmt.expr(),
                         Some(Expr::If(_) | Expr::For(_) | Expr::While(_) | Expr::Match(_))
@@ -428,19 +587,38 @@ impl Checker {
             .filter(|last| !exports && matches!(statements[*last], Stmt::Expr(_)));
 
         let mut value = None;
+        let mut file_values: Vec<(gcsl2_diagnostics::FileId, Typed)> = Vec::new();
         for (index, stmt, typed, purposeful) in exprs {
-            if Some(index) == value_index {
+            let file = files.map(|files| files[index]);
+            if let Some(file) = file {
+                self.switch_file(file);
+            }
+            let is_file_value =
+                file.is_some_and(|file| file_ends.get(&file) == Some(&(index, false)));
+            if is_file_value {
+                file_values.push((file.expect("a unit's"), typed));
+            } else if files.is_none() && Some(index) == value_index {
                 value = Some(typed);
             } else if typed.node.is_some() && !stmt.has_error() && !purposeful {
-                let previous_end = index
+                let previous = index
                     .checked_sub(1)
-                    .map(|previous| statements[previous].syntax().text_range().end());
-                let last = index + 1 == statements.len();
+                    .filter(|previous| files.is_none_or(|files| files[*previous] == files[index]));
+                let previous_end =
+                    previous.map(|previous| statements[previous].syntax().text_range().end());
+                let last = match (files, file) {
+                    (Some(_), Some(file)) => {
+                        file_ends.get(&file).map(|(end, _)| *end) == Some(index)
+                    }
+                    _ => index + 1 == statements.len(),
+                };
                 self.unused_value(&stmt, previous_end, last);
             }
         }
 
-        let mut typed = if exports {
+        if files.is_some() {
+            return self.unit_values(span, guards, file_ends, file_values);
+        }
+        let typed = if exports {
             let object = self.object(span);
             self.warn_fields_named_as_methods(&object.ty);
             object
@@ -450,16 +628,7 @@ impl Checker {
             self.object(span)
         };
         // Its guards run before it gives its value.
-        if !guards.is_empty()
-            && let Some(node) = typed.node
-        {
-            let mut nodes: Vec<gcsl2_runtime::ir::NodeId> = guards
-                .into_iter()
-                .map(|slot| self.load(slot, span))
-                .collect();
-            nodes.push(node);
-            typed.node = Some(self.add(NodeKind::Guarded(nodes), span));
-        }
+        let mut typed = self.guarded(typed, &guards, span);
         // A block that always leaves a loop's iteration gives no value.
         if self.diverging && !diverging_before {
             typed.ty = Ty::Never;
@@ -471,7 +640,55 @@ impl Checker {
                 self.narrowings.drain(start..start + count);
             }
         }
+        (typed, Vec::new())
+    }
+
+    /// `typed`, given once each of `guards` has run.
+    fn guarded(&mut self, mut typed: Typed, guards: &[SlotAt], span: Span) -> Typed {
+        if !guards.is_empty()
+            && let Some(node) = typed.node
+        {
+            let mut nodes: Vec<gcsl2_runtime::ir::NodeId> =
+                guards.iter().map(|slot| self.load(*slot, span)).collect();
+            nodes.push(node);
+            typed.node = Some(self.add(NodeKind::Guarded(nodes), span));
+        }
         typed
+    }
+
+    /// A unit's object, of every field its files declare, and each file's
+    /// own value: an object of the fields it declares, unless it declares
+    /// none, and then its last expression, if it ends in one. Each is
+    /// given once the unit's guards have run.
+    fn unit_values(
+        &mut self,
+        span: Span,
+        guards: Vec<SlotAt>,
+        file_ends: HashMap<gcsl2_diagnostics::FileId, (usize, bool)>,
+        mut file_values: Vec<(gcsl2_diagnostics::FileId, Typed)>,
+    ) -> (Typed, Vec<(gcsl2_diagnostics::FileId, Typed)>) {
+        let object = self.fields_object(span, None);
+        self.warn_fields_named_as_methods(&object.ty);
+        let object = self.guarded(object, &guards, span);
+        let mut files: Vec<_> = file_ends.into_iter().collect();
+        files.sort_by_key(|(_, (end, _))| *end);
+        let mut values = Vec::new();
+        for (file, (_, fields)) in files {
+            let range = self.sources[&file].text_range();
+            let file_span = Span::new(file, range);
+            let own = file_values
+                .iter()
+                .position(|(other, _)| *other == file)
+                .filter(|_| !fields)
+                .map(|index| file_values.swap_remove(index).1);
+            let value = match own {
+                Some(value) => value,
+                None => self.fields_object(file_span, Some(file)),
+            };
+            let value = self.guarded(value, &guards, file_span);
+            values.push((file, value));
+        }
+        (object, values)
     }
 
     /// The type of `field`, a field of the current block, now. A declared
@@ -526,6 +743,37 @@ impl Checker {
                 Some((field.name.clone(), self.field_ty(field).widen(), place))
             })
             .collect()
+    }
+
+    /// The object of the current block's fields, or, if `only` is given,
+    /// of those of the current unit's that file `only` declares.
+    fn fields_object(&mut self, span: Span, only: Option<gcsl2_diagnostics::FileId>) -> Typed {
+        let Some(file) = only else {
+            return self.object(span);
+        };
+        let scope = self.scopes.current();
+        let spreads = scope.spreads.clone();
+        let fields = scope.fields.clone();
+        let dynamic = std::mem::take(&mut scope.dynamic);
+        let open_vars = std::mem::take(&mut scope.open_vars);
+        let open_fields = std::mem::take(&mut scope.open_fields);
+        let open_keyed = std::mem::take(&mut scope.open_keyed);
+        let open_rests = std::mem::take(&mut scope.open_rests);
+        scope.fields.retain(|field| {
+            let declared = field
+                .declared
+                .or_else(|| field.spread.map(|spread| spreads[spread].span));
+            declared.is_some_and(|span| span.file == file)
+        });
+        let typed = self.object(span);
+        let scope = self.scopes.current();
+        scope.fields = fields;
+        scope.dynamic = dynamic;
+        scope.open_vars = open_vars;
+        scope.open_fields = open_fields;
+        scope.open_keyed = open_keyed;
+        scope.open_rests = open_rests;
+        typed
     }
 
     /// The object of the current block's fields, which may have none.
@@ -749,18 +997,24 @@ impl Checker {
     /// error in it. The parser may then have lost code that uses or changes
     /// the binding, so it is not reported as unused or unchanged.
     fn near_syntax_error(&self, span: Span) -> bool {
-        if self.syntax_errors.is_empty() {
+        if !self
+            .syntax_errors
+            .iter()
+            .any(|error| error.file == span.file)
+        {
             return false;
         }
-        let block = self
-            .source
+        let Some(source) = self.sources.get(&span.file) else {
+            return false;
+        };
+        let block = source
             .covering_element(span.range)
             .ancestors()
             .find(|node| matches!(node.kind(), SyntaxKind::BlockExpr | SyntaxKind::Root));
-        let range = block.map_or_else(|| self.source.text_range(), |block| block.text_range());
+        let range = block.map_or_else(|| source.text_range(), |block| block.text_range());
         self.syntax_errors
             .iter()
-            .any(|error| range.contains_range(*error))
+            .any(|error| error.file == span.file && range.contains_range(error.range))
     }
 
     /// `x = 1`, `let x = 1`, and their `mut` forms.
@@ -813,13 +1067,8 @@ impl Checker {
         if let Some(index) = replaced
             && let Some(first) = self.scopes.current().fields[index].declared
         {
-            self.report(
-                Diagnostic::error(
-                    format!("the field {} is declared twice", quoted(&name)),
-                    name_span,
-                )
-                .with_label(first, "first declared here"),
-            );
+            let diagnostic = self.declared_twice("the field", &name, name_span, first);
+            self.report(diagnostic);
             return;
         }
         // A replacement must fit the field's type, widened: `mode =
@@ -933,8 +1182,8 @@ impl Checker {
             ty_binding: None,
             attached: None,
         });
+        self.declare_name(name.clone(), id, local);
         let scope = self.scopes.current();
-        scope.names.insert(name.clone(), id);
         scope.declared.push(id);
         if local {
             return;
@@ -1259,9 +1508,8 @@ impl Checker {
             ty_binding: None,
             attached: None,
         });
-        let scope = self.scopes.current();
-        scope.names.insert(name, id);
-        scope.declared.push(id);
+        self.declare_name(name, id, true);
+        self.scopes.current().declared.push(id);
     }
 
     /// The type an annotation names; `None`, having reported it, if it
@@ -1285,7 +1533,7 @@ impl Checker {
             return;
         };
         let target_span = self.span(target.syntax());
-        let Some((id, found)) = self.scopes.lookup(&name) else {
+        let Some((id, found)) = self.lookup(&name) else {
             self.unknown_name(&target, &name);
             return;
         };
@@ -1882,77 +2130,97 @@ impl Checker {
             return Typed::ERROR;
         };
         let span = self.span(name_ref.syntax());
-        let Some((id, found)) = self.scopes.lookup(&name) else {
+        let Some((id, found)) = self.lookup(&name) else {
             self.unknown_name(name_ref, &name);
             return Typed::ERROR;
         };
-        self.warn_if_spread_differs(&name, id, found, span);
+        if let Some(imported) = self.imported.get(&id).cloned() {
+            self.scopes.bindings[id.0].read = true;
+            return self.imported_value(imported, span);
+        }
+        self.read_binding(id, Some(found), &name, span)
+    }
+
+    /// A read, at `span`, of binding `id`, named `name`, found in scope
+    /// `found`, or, if it is `None`, in another unit's.
+    pub(crate) fn read_binding(
+        &mut self,
+        id: BindingId,
+        found: Option<usize>,
+        name: &str,
+        span: Span,
+    ) -> Typed {
+        if let Some(found) = found {
+            self.warn_if_spread_differs(name, id, found, span);
+        }
         if let Some(binding) = self.scopes.bindings[id.0].ty_binding.clone() {
             self.scopes.bindings[id.0].read = true;
             // Calling a type calls the definition of its name beside it.
-            if self.generic_ok == Some(name_ref.syntax().text_range()) {
+            if self.generic_ok == Some(span.range) {
                 return match self.scopes.bindings[id.0].attached {
                     Some(def) => self.def_ref(def, span),
                     None => {
                         self.report(
                             Diagnostic::error(
-                                format!("{} is a type, which has no function to call", quoted(&name)),
+                                format!("{} is a type, which has no function to call", quoted(name)),
                                 span,
                             )
                             .with_note(format!(
                                 "calling a type calls the function of its name declared beside it, `fn {}(…)`",
-                                name::display(&name)
+                                name::display(name)
                             ))
                             .with_help(format!(
                                 "to make a value of it, write `{}{{ … }}`",
-                                name::display(&name)
+                                name::display(name)
                             )),
                         );
                         Typed::ERROR
                     }
                 };
             }
-            return self.type_name_value(&binding, &name, span);
+            return self.type_name_value(&binding, name, span);
         }
         if let Some(def) = self.scopes.bindings[id.0].def {
             self.scopes.bindings[id.0].read = true;
             let typed = self.def_ref(def, span);
             if let Ty::Function(function) = &typed.ty
                 && !function.type_params.is_empty()
-                && self.generic_ok != Some(name_ref.syntax().text_range())
+                && self.generic_ok != Some(span.range)
             {
                 self.report(
                     Diagnostic::error(
                         format!(
                             "{} is generic, so it can only be called, or given its types",
-                            quoted(&name)
+                            quoted(name)
                         ),
                         span,
                     )
                     .with_note(format!("it is `{function}`"))
                     .with_help(format!(
                         "give it its types, as in `{}<…>`",
-                        name::display(&name)
+                        name::display(name)
                     )),
                 );
                 return Typed::ERROR;
             }
             return typed;
         }
-        if self.scopes.bindings[id.0].call_only.is_some()
-            && self.misused_call_only(&name, id, found, name_ref.syntax().text_range())
-        {
-            self.scopes.bindings[id.0].read = true;
-            return Typed::ERROR;
+        if let Some(found) = found {
+            if self.scopes.bindings[id.0].call_only.is_some()
+                && self.misused_call_only(name, id, found, span.range)
+            {
+                self.scopes.bindings[id.0].read = true;
+                return Typed::ERROR;
+            }
+            if let Some(typed) = self.field_through_this(name, id, found, span) {
+                self.scopes.bindings[id.0].read = true;
+                return typed;
+            }
+            self.note_outer_read(name, id, found, span);
         }
-        if let Some(typed) = self.field_through_this(&name, id, found, span) {
-            self.scopes.bindings[id.0].read = true;
-            return typed;
-        }
-        self.note_outer_read(&name, id, found, span);
         let ty = self.narrowed(id);
         let read = Read::of(&self.scopes.bindings[id.0].current, id, ty.clone());
-        self.reads.insert(self.span(name_ref.syntax()), read);
+        self.reads.insert(span, read);
         let binding = &mut self.scopes.bindings[id.0];
         binding.read = true;
         binding.current.read = true;
@@ -2015,6 +2283,16 @@ impl Checker {
     /// meant.
     fn unknown_name(&mut self, name_ref: &NameRef, name: &str) {
         let span = self.span(name_ref.syntax());
+        if let Some(declared) = self.declared_later(name) {
+            let shown = quoted(name);
+            self.report(
+                Diagnostic::error(format!("{shown} is used before its value is made"), span)
+                    .with_label(declared, format!("{shown} is declared here"))
+                    .with_note("the values of a directory's files are made so that each comes after those it uses, and this one and that one need each other, directly or through others")
+                    .with_help("make one of them not need the other"),
+            );
+            return;
+        }
         let mut diagnostic = Diagnostic::error(format!("{} is not defined", quoted(name)), span);
 
         // `i+1` meant as `i + 1`: only a plain name can be split.

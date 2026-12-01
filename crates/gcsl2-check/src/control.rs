@@ -412,6 +412,8 @@ pub(crate) struct Checkpoint {
     bodies: usize,
     clashes: usize,
     too_deep: bool,
+    /// How many units had been begun.
+    units: usize,
 }
 
 /// What a loop is, beyond its body.
@@ -1151,6 +1153,7 @@ impl Checker {
             bodies: self.builder.body_count(),
             clashes: self.reported_clashes.len(),
             too_deep: self.too_deep,
+            units: self.unit_log.len(),
         }
     }
 
@@ -1159,9 +1162,12 @@ impl Checker {
     /// it are undone by [`branch`](Self::branch), in which a loop's body is
     /// checked.
     pub(crate) fn restore(&mut self, checkpoint: Checkpoint) {
+        // Units checked on trial are checked again when next needed.
+        self.restore_units(checkpoint.units);
         self.builder.restore(checkpoint.builder);
         self.diagnostics.truncate(checkpoint.diagnostics);
         self.scopes.bindings.truncate(checkpoint.bindings);
+        self.imported.retain(|id, _| id.0 < checkpoint.bindings);
         self.scopes.restore_warned(checkpoint.warned);
         self.restore_defs(checkpoint.defs);
         self.restore_generics(checkpoint.bodies);

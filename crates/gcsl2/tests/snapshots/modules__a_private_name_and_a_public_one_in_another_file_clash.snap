@@ -1,0 +1,17 @@
+---
+source: crates/gcsl2/tests/modules.rs
+expression: "failure(&files, \"/proj/mod.gcsl\")"
+---
+error: the name `helper` is declared in two files of this directory
+  ╭▸ /proj/b.gcsl:1:1
+  │
+1 │ helper = 2
+  │ ━━━━━━
+  │
+  ⸬  /proj/mod.gcsl:1:5
+  │
+1 │ let helper = 1
+  │     ────── also declared here
+  │
+  ├ note: the files of a directory share one scope, so each name can be declared in only one of them
+  ╰ note: a name declared with `let` or by an `import` is private to its file, but would hide this one there

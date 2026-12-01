@@ -1,0 +1,17 @@
+---
+source: crates/gcsl2/tests/modules.rs
+expression: "failure(&files, \"/proj/mod.gcsl\")"
+---
+error: this directory has more than one marker file
+  ╭▸ /proj/mod.gcsl:1:1
+  │
+1 │ x = 1
+  │ ━ `mod.gcsl` is a marker file
+  │
+  ⸬  /proj/MOD.gcsl:1:1
+  │
+1 │ y = 2
+  │ ─ so is `MOD.gcsl`
+  │
+  ├ note: a module's top directory holds one marker file, named `mod` or `MOD`
+  ╰ help: merge them into one file

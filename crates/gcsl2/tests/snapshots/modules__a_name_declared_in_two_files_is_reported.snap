@@ -1,0 +1,16 @@
+---
+source: crates/gcsl2/tests/modules.rs
+expression: "failure(&files, \"/proj/a.gcsl\")"
+---
+error: the field `x` is declared in two files of this directory
+  ╭▸ /proj/a.gcsl:1:1
+  │
+1 │ x = 2
+  │ ━
+  │
+  ⸬  /proj/mod.gcsl:1:1
+  │
+1 │ x = 1
+  │ ─ also declared here
+  │
+  ╰ note: the files of a directory share one scope, so each name can be declared in only one of them

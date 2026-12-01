@@ -1,0 +1,17 @@
+---
+source: crates/gcsl2/tests/modules.rs
+expression: "failure(&files, \"/proj/mod.gcsl\")"
+---
+error: `b` is used before its value is made
+  ╭▸ /proj/mod.gcsl:1:5
+  │
+1 │ a = b + 1
+  │     ━
+  │
+  ⸬  /proj/other.gcsl:1:1
+  │
+1 │ b = a + 1
+  │ ─ `b` is declared here
+  │
+  ├ note: the values of a directory's files are made so that each comes after those it uses, and this one and that one need each other, directly or through others
+  ╰ help: make one of them not need the other
