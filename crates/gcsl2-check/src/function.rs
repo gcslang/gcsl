@@ -867,9 +867,11 @@ impl Checker {
                             .with_suggestion("remove `escaping`", at, ""),
                     );
                 }
-                // A lambda's callable parameters can be stored: it never
-                // runs a callable it is given in place.
-                let escaping = escaping || (lambda && matches!(ty, Ty::Function(_)));
+                // A callable parameter that takes no state is not call-only,
+                // whatever is written: its type must say how it is called.
+                // So is a lambda's, which never runs a callable in place,
+                // and one whose type only its default gives.
+                let escaping = escaping || (matches!(ty, Ty::Function(_)) && !call_only[index]);
                 param_tys.push(ParamTy {
                     name,
                     ty,

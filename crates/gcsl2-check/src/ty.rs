@@ -205,7 +205,13 @@ impl FnTy {
                             && (!theirs.default || mine.default)
                             && theirs.ty.fits(&mine.ty)
                     }
-                    None => mine.default,
+                    // An extra parameter must have a default, and must not
+                    // take a state that a call through the other type
+                    // would not give.
+                    None => {
+                        mine.default
+                            && !(matches!(mine.ty, Ty::Function(_)) && !mine.escaping && !mine.rest)
+                    }
                 });
         params_fit && self.result.fits(&other.result)
     }
@@ -379,6 +385,12 @@ impl Ty {
                     .collect(),
             ))),
             Ty::Union(members) => Ty::union(members.iter().map(Ty::widen)),
+            // A callable's result widens too: `() => 1` stands for callables
+            // that give an `Int`.
+            Ty::Function(function) => Ty::Function(Arc::new(FnTy {
+                result: function.result.widen(),
+                ..(**function).clone()
+            })),
             other => other.clone(),
         }
     }

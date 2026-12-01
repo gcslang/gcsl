@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"fn f(x: Int, body: (): Int = () => 1) { x + body() }\\nlet g: (Int): Int = f\\ng(1)\")"
+---
+error: `g` is declared as `(Int): Int`, but its value is a function, `(x: Int, body: (): Int = …): Int`
+  ╭▸ input:2:21
+  │
+2 │ let g: (Int): Int = f
+  │        ┬─────────   ━
+  │        │
+  ╰╴       declared as `(Int): Int` here

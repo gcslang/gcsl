@@ -874,6 +874,18 @@ fn callables_given_to_call_only_parameters_run_in_place() {
             &format!("{each}let mut total = 0\neach([1, 2, 1 // 0]) {{ x => total += x }}\n5"),
             "5",
         ),
+        // In place, in a loop.
+        (
+            &format!(
+                "{each}let mut total = 0\nfor i in 0..3 {{ each([i, i]) {{ x => total += x }} }}\ntotal"
+            ),
+            "6",
+        ),
+        // A callable parameter typed only by its default can be stored.
+        (
+            "fn f(body = () => 1) { body() }\n[f(), f(body = () => 2)]",
+            "[1, 2]",
+        ),
         // An `escaping` parameter can be stored and returned.
         (
             "fn keep(escaping f: (Int): Int) { f }\nlet g = keep(x => x + 1)\ng(1)",
@@ -1445,6 +1457,7 @@ failures! {
     this_in_a_definition_outside_an_object: "fn f() { this }\nf()",
     function_in_an_object_sees_fields_widened: "o = { mode = \"debug\"; fn m() { mode } }\nx = match o.m() { \"debug\" => 1 }",
     call_only_parameter_returned: "fn keep(body: (): Int) { body }",
+    function_with_an_extra_call_only_parameter_as_a_narrower_type: "fn f(x: Int, body: (): Int = () => 1) { x + body() }\nlet g: (Int): Int = f\ng(1)",
     call_only_parameter_called_by_a_stored_lambda: "fn g(h: (Int): Int) { let k = x => h(x)\nk(2) }",
     call_only_parameter_given_to_an_escaping_parameter: "fn store(escaping f: (): Int) { f }\nfn g(h: (): Int) { store(h) }",
     stored_lambda_changing_a_binding: "fn store(escaping f: (): Int) { f }\nlet mut n = 0\nlet f = store(() => { n += 1\nn })\nf()",
