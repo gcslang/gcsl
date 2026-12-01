@@ -8,15 +8,19 @@ implementation. The design is recorded on Acta task PEI-1807.
 So far the language has integers of any size, floats, booleans, strings,
 `none`, lists and ranges; bindings, which can be made changeable and can
 take values apart; blocks, which give objects; `if`, `match`, `for` and
-`while`; and types with unions, literal types and narrowing. Values are
-computed only when something needs them, including in branches and loops
-that change bindings.
+`while`; functions, lambdas and trailing blocks, including functions in
+objects; and written types with unions, literal types, tuples, object
+types, callable types and narrowing. Values are computed only when
+something needs them, including in branches, loops and calls that change
+bindings.
 
 ```console
 $ gcsl2 run -e 'width = 3; height = 4; area = width * height'
 { width = 3; height = 4; area = 12 }
 $ gcsl2 run -e 'for name in ["zlib", "curl"] if name != "curl" { "lib{name}.so" }'
 ["libzlib.so"]
+$ gcsl2 run -e 'fn area(width: Int, height = 2) { width * height }; area(3)'
+6
 ```
 
 ## Layout
