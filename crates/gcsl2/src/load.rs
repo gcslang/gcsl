@@ -51,9 +51,9 @@ use std::sync::Arc;
 use gcsl2_check::{Declarations, Modules, Unit, UnitFile, UnitId};
 use gcsl2_diagnostics::{Diagnostic, FileId, Span, TextRange};
 use gcsl2_engine::Jobs;
-use gcsl2_syntax::ast::{Import, ImportPath, StringPart};
+use gcsl2_syntax::ast::{Import, ImportPath};
 
-use crate::declared::Declared;
+use crate::declared::{Declared, Shared};
 use crate::files::{Front, Parsed, Source, Text, io_error};
 use crate::host::{FileKind, Host, Options, normalize};
 use crate::units::{DirUnit, ImportError, ImportSpec, ImportTarget, UnitKey, file_name};
@@ -72,6 +72,8 @@ pub(crate) struct Loaded {
 
 /// What the loader keeps about a unit, to follow its imports.
 struct UnitInfo {
+    /// Where it is, which names it to questions.
+    key: UnitKey,
     /// The top of the module its unquoted paths start at, if it is in one.
     top: Option<PathBuf>,
     /// The path of each of its files.
@@ -134,6 +136,7 @@ pub(crate) fn load(front: &Front, jobs: &dyn Jobs, path: &Path) -> std::io::Resu
     while let Some(unit) = loader.pending.pop() {
         loader.follow_imports(unit);
     }
+    loader.share();
     Ok(Loaded {
         modules: loader.modules,
         entry,
@@ -193,6 +196,7 @@ pub(crate) fn load_module(front: &Front, jobs: &dyn Jobs, top: &Path) -> LoadedM
     while let Some(unit) = loader.pending.pop() {
         loader.follow_imports(unit);
     }
+    loader.share();
     LoadedModule {
         modules: loader.modules,
         units,
@@ -271,6 +275,25 @@ impl<'a> Loader<'a> {
             .ask(&Declared(files.iter().map(|file| file.file).collect()))
     }
 
+    /// Gives each unit what it shares, once every unit is loaded, so that
+    /// every file has its identifier before a question looks for it: see
+    /// [`Shared`]. A unit that exports nothing shares what it declares.
+    fn share(&mut self) {
+        let ids: Vec<UnitId> = self.modules.units().map(|(id, _)| id).collect();
+        for (id, info) in ids.into_iter().zip(&self.info) {
+            let unit = self.modules.unit_mut(id);
+            let declarations = unit
+                .declarations
+                .as_ref()
+                .expect("the loader gives each unit what it declares");
+            unit.shared = Some(if declarations.exports() {
+                self.front.ask(&Shared(info.key.clone()))
+            } else {
+                Arc::new(gcsl2_check::Shared::own(declarations))
+            });
+        }
+    }
+
     /// The unit holding the prelude of the extension at `index` of the
     /// options, if it has one.
     fn prelude(&mut self, index: usize) -> Option<UnitId> {
@@ -297,6 +320,7 @@ impl<'a> Loader<'a> {
             shared: None,
         });
         self.info.push(UnitInfo {
+            key: UnitKey::Prelude(index),
             top: None,
             paths: vec![PathBuf::new()],
         });
@@ -326,6 +350,7 @@ impl<'a> Loader<'a> {
             shared: None,
         });
         self.info.push(UnitInfo {
+            key: UnitKey::Alone(path.to_path_buf()),
             top,
             paths: vec![path.to_path_buf()],
         });
@@ -355,6 +380,7 @@ impl<'a> Loader<'a> {
             shared: None,
         });
         self.info.push(UnitInfo {
+            key: UnitKey::Dir(path.to_path_buf()),
             top: dir.top.clone(),
             paths,
         });
@@ -423,39 +449,24 @@ impl<'a> Loader<'a> {
         path: &ImportPath,
         span: Span,
     ) -> Option<UnitId> {
-        let spec = if let Some(text) = path.unquoted() {
-            ImportSpec::Unquoted(text)
-        } else {
-            let string = path.string()?;
-            let mut text = String::new();
-            for part in string.parts() {
-                match part {
-                    StringPart::Text(token) => text.push_str(token.text()),
-                    StringPart::Interpolation(interpolation) => {
-                        self.diagnostics.push(
-                            Diagnostic::error(
-                                "a path cannot interpolate",
-                                Span::new(span.file, interpolation.syntax().text_range()),
-                            )
-                            .with_note("what an import leads to is found before the program runs"),
-                        );
-                        return None;
-                    }
-                }
+        let spec = match ImportSpec::of(path) {
+            Ok(spec) => spec?,
+            Err(interpolation) => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "a path cannot interpolate",
+                        Span::new(span.file, interpolation),
+                    )
+                    .with_note("what an import leads to is found before the program runs"),
+                );
+                return None;
             }
-            ImportSpec::Quoted(text)
         };
-        let relative = matches!(&spec, ImportSpec::Quoted(text) if is_relative(text));
-        let target = self.front.ask(&ImportTarget {
-            top: self.info[unit.index()].top.clone(),
-            // Only a relative path depends on where the file is.
-            dir: if relative {
-                file_path.parent().unwrap_or(Path::new("")).to_path_buf()
-            } else {
-                PathBuf::new()
-            },
-            spec: spec.clone(),
-        });
+        let target = self.front.ask(&ImportTarget::new(
+            self.info[unit.index()].top.clone(),
+            file_path,
+            spec.clone(),
+        ));
         match target {
             Ok(UnitKey::Dir(dir)) => Some(self.load_dir(&dir)),
             Ok(UnitKey::Alone(path)) => {
@@ -463,20 +474,14 @@ impl<'a> Loader<'a> {
                 let top = self.find_top(&dir);
                 Some(self.load_alone(&path, top))
             }
+            Ok(UnitKey::Prelude(_)) => unreachable!("an import's path leads to no prelude"),
             Err(error) => {
-                let text = match &spec {
-                    ImportSpec::Unquoted(text) | ImportSpec::Quoted(text) => text,
-                };
-                self.diagnostics.push(import_error(&error, text, span));
+                self.diagnostics
+                    .push(import_error(&error, spec.text(), span));
                 None
             }
         }
     }
-}
-
-/// Whether the quoted path `text` is relative to the importing file.
-fn is_relative(text: &str) -> bool {
-    text == "." || text == ".." || text.starts_with("./") || text.starts_with("../")
 }
 
 /// The report of `error`, for the import path `text` written at `span`.

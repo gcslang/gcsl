@@ -105,6 +105,21 @@ impl Env {
         id
     }
 
+    /// The identifier of the file `source`, which a request has given it
+    /// already: for a question, which must not give one, since the order
+    /// identifiers are given in is the request's.
+    ///
+    /// # Panics
+    ///
+    /// If no request has found the file.
+    pub(crate) fn found_file(&self, source: &Source) -> FileId {
+        *self
+            .files()
+            .ids
+            .get(source)
+            .expect("a request finds a file before a question asks for it")
+    }
+
     /// Where the text of file `id` comes from.
     fn source(&self, id: FileId) -> Source {
         let files = self.files();

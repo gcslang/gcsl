@@ -24,7 +24,9 @@ use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use gcsl2_diagnostics::{FileId, TextRange};
 use gcsl2_engine::{CutShort, Cx, Cycle, Input, Question};
+use gcsl2_syntax::ast::{ImportPath, StringPart};
 
 use crate::files::{Entries, Env, Front, Listing, Source, Text};
 use crate::host::{FileKind, normalize};
@@ -56,13 +58,88 @@ impl Ask for Cx<'_, Env> {
     }
 }
 
-/// Where a unit is, which identifies it.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+/// Where a unit is, which identifies it. Ordered, so that a group of
+/// units can be named by its least.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub(crate) enum UnitKey {
     /// A directory of a module, at this path.
     Dir(PathBuf),
     /// A file that stands alone, at this path.
     Alone(PathBuf),
+    /// The prelude of the extension at this place in the options.
+    Prelude(usize),
+}
+
+impl UnitKey {
+    /// Whether it is a directory of a module, whose object holds every
+    /// public declaration of its files.
+    pub(crate) fn is_dir(&self) -> bool {
+        matches!(self, Self::Dir(_))
+    }
+}
+
+/// The files of a unit, as the loader finds them.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct UnitFiles(pub(crate) UnitKey);
+
+/// What [`UnitFiles`] gives.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct FilesInfo {
+    /// The top of the module its unquoted paths start at, if it is in one.
+    pub(crate) top: Option<PathBuf>,
+    /// Its files that can be read, in its order, each with its path: none
+    /// for a prelude's.
+    pub(crate) files: Vec<(FileId, PathBuf)>,
+}
+
+impl FilesInfo {
+    /// Its files' identifiers, in order, as [`Declared`] is keyed.
+    ///
+    /// [`Declared`]: crate::declared::Declared
+    pub(crate) fn ids(&self) -> Arc<[FileId]> {
+        self.files.iter().map(|(file, _)| *file).collect()
+    }
+}
+
+impl Question<Env> for UnitFiles {
+    type Answer = Arc<FilesInfo>;
+
+    fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
+        let readable = |path: &Path| -> Result<Option<(FileId, PathBuf)>, CutShort> {
+            let source = Source::Path(path.to_path_buf());
+            Ok(cx
+                .ask(&Text(source.clone()))?
+                .is_ok()
+                .then(|| (cx.env().found_file(&source), path.to_path_buf())))
+        };
+        let (top, files) = match &self.0 {
+            UnitKey::Dir(path) => {
+                let dir = cx.ask(&DirUnit(path.clone()))?;
+                let mut files = Vec::new();
+                for (path, _) in &dir.members {
+                    files.extend(readable(path)?);
+                }
+                (dir.top.clone(), files)
+            }
+            UnitKey::Alone(path) => {
+                let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+                (find_top(cx, &dir)?, readable(path)?.into_iter().collect())
+            }
+            UnitKey::Prelude(index) => {
+                let file = cx.env().found_file(&Source::Prelude(*index));
+                (None, vec![(file, PathBuf::new())])
+            }
+        };
+        Ok(Arc::new(FilesInfo { top, files }))
+    }
+
+    fn recover(&self, _: &Cycle) -> Self::Answer {
+        unreachable!("a unit's files ask only about directories above it")
+    }
+
+    fn same(old: &Self::Answer, new: &Self::Answer) -> bool {
+        old == new
+    }
 }
 
 /// The last segment of `path`, as text.
@@ -197,6 +274,59 @@ pub(crate) enum ImportSpec {
     Quoted(String),
 }
 
+impl ImportSpec {
+    /// The path `path` as written: `None` if it is neither quoted nor
+    /// unquoted, which the parser has reported; an error, with where, if it
+    /// interpolates, which a path cannot.
+    pub(crate) fn of(path: &ImportPath) -> Result<Option<Self>, TextRange> {
+        if let Some(text) = path.unquoted() {
+            return Ok(Some(Self::Unquoted(text)));
+        }
+        let Some(string) = path.string() else {
+            return Ok(None);
+        };
+        let mut text = String::new();
+        for part in string.parts() {
+            match part {
+                StringPart::Text(token) => text.push_str(token.text()),
+                StringPart::Interpolation(interpolation) => {
+                    return Err(interpolation.syntax().text_range());
+                }
+            }
+        }
+        Ok(Some(Self::Quoted(text)))
+    }
+
+    /// The path as written.
+    pub(crate) fn text(&self) -> &str {
+        match self {
+            Self::Unquoted(text) | Self::Quoted(text) => text,
+        }
+    }
+}
+
+impl ImportTarget {
+    /// The question of where `spec`, written in the file at `file`, in a
+    /// unit whose unquoted paths start at `top`, leads: what the loader
+    /// asks, and what anything else that needs to know asks, so that the
+    /// two ask the same question and cannot disagree.
+    pub(crate) fn new(top: Option<PathBuf>, file: &Path, spec: ImportSpec) -> Self {
+        // Only a relative path depends on where the file is.
+        let dir = match &spec {
+            ImportSpec::Quoted(text) if is_relative(text) => {
+                file.parent().unwrap_or(Path::new("")).to_path_buf()
+            }
+            _ => PathBuf::new(),
+        };
+        Self { top, dir, spec }
+    }
+}
+
+/// Whether the quoted path `text` is relative to the importing file.
+pub(crate) fn is_relative(text: &str) -> bool {
+    text == "." || text == ".." || text.starts_with("./") || text.starts_with("../")
+}
+
 /// The unit an import's path leads to, from where the import is written.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct ImportTarget {
@@ -238,12 +368,7 @@ impl Question<Env> for ImportTarget {
     fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
         match &self.spec {
             ImportSpec::Unquoted(text) => self.unquoted(cx, text),
-            ImportSpec::Quoted(text)
-                if text == "."
-                    || text == ".."
-                    || text.starts_with("./")
-                    || text.starts_with("../") =>
-            {
+            ImportSpec::Quoted(text) if is_relative(text) => {
                 relative(cx, &normalize(&self.dir.join(text)))
             }
             ImportSpec::Quoted(text) => self.module(cx, text),

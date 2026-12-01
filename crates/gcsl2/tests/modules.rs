@@ -399,6 +399,23 @@ fn export_of_everything_a_directory_shares() {
     );
 }
 
+/// Directories that `export *` from each other share each other's names,
+/// and so does one that exports from either, through both.
+#[test]
+fn export_of_everything_between_directories_in_a_circle() {
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        ("/proj/libs/a/a.gcsl", "export * from libs/b\nx = 1"),
+        ("/proj/libs/b/a.gcsl", "export * from libs/a\ny = 2"),
+        ("/proj/libs/c/a.gcsl", "export * from libs/a\nz = 3"),
+        (
+            "/proj/main.gcsl",
+            "import libs/a\nimport libs/b\nimport libs/c\n[a.y, b.x, c.x, c.y, c.z]",
+        ),
+    ];
+    assert_eq!(value(&files, "/proj/main.gcsl"), "[2, 1, 1, 2, 3]");
+}
+
 #[test]
 fn quoted_paths() {
     let host_files = [
