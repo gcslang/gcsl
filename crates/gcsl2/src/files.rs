@@ -261,19 +261,6 @@ impl Question<Env> for Parsed {
     }
 }
 
-/// The top of the module the directory at `dir` is in: the nearest
-/// directory, at or above it, with a marker file.
-pub(crate) fn find_top(front: &Front, dir: &Path) -> Option<PathBuf> {
-    let mut at = Some(dir.to_path_buf());
-    while let Some(dir) = at {
-        if !front.ask(&Listing(dir.clone())).markers.is_empty() {
-            return Some(dir);
-        }
-        at = dir.parent().map(Path::to_path_buf);
-    }
-    None
-}
-
 /// The path of every file of the module whose top is the directory at
 /// `top`: the member files of it and of each directory below it, but not
 /// of a module nested inside it. Directories are listed as jobs, a level

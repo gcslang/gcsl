@@ -37,18 +37,22 @@
 //! them, so that files and units get the same identifiers whatever runs
 //! the parsing. The files of a directory are read and parsed as a set of
 //! jobs, which run on the host's threads if it gives a way to run them.
+//!
+//! What each directory's unit is, and where each import's path leads, are
+//! questions too: see [`units`](crate::units). Loading follows their
+//! answers, giving each unit and file it reaches the next identifier.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use gcsl2_check::{Modules, Unit, UnitFile, UnitId};
 use gcsl2_diagnostics::{Diagnostic, FileId, Span, TextRange};
 use gcsl2_engine::Jobs;
 use gcsl2_syntax::ast::{Import, ImportPath, StringPart};
 
-use crate::files::{Entries, Front, Listing, Parsed, Source, Text, io_error};
-use crate::host::{DirEntry, FileKind, Host, Options, normalize};
+use crate::files::{Front, Parsed, Source, Text, io_error};
+use crate::host::{FileKind, Host, Options, normalize};
+use crate::units::{DirUnit, ImportError, ImportSpec, ImportTarget, UnitKey, file_name};
 
 /// A program, loaded: its units, where its imports lead, the file run and
 /// its unit, and the problems found loading it.
@@ -142,29 +146,11 @@ pub(crate) fn load(front: &Front, jobs: &dyn Jobs, path: &Path) -> std::io::Resu
     })
 }
 
-/// The last segment of `path`, as text.
-fn file_name(path: &Path) -> String {
-    path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
-
 impl Loader<'_> {
-    /// What the directory at `path` holds, or `None` if it cannot be
-    /// read.
-    fn entries(&self, path: &Path) -> Option<Arc<[DirEntry]>> {
-        self.front.ask(&Entries(path.to_path_buf()))
-    }
-
-    /// The marker files in the directory at `path`, in order.
-    fn markers(&self, path: &Path) -> Vec<String> {
-        self.front.ask(&Listing(path.to_path_buf())).markers.clone()
-    }
-
     /// The top of the module the directory at `path` is in: the nearest
     /// directory, at or above it, with a marker file.
     fn find_top(&self, path: &Path) -> Option<PathBuf> {
-        crate::files::find_top(self.front, path)
+        crate::units::find_top(self.front, path)
     }
 
     /// Reads, parses and adds each file of `files`, a path and what the
@@ -266,42 +252,22 @@ impl Loader<'_> {
         if let Some(unit) = self.dir_units.get(path) {
             return *unit;
         }
-        let listing = self.front.ask(&Listing(path.to_path_buf()));
-        let markers = &listing.markers;
-        let parent = if markers.is_empty() {
-            path.parent().map(|parent| self.load_dir(parent))
-        } else {
-            None
-        };
-        let name = match parent {
-            Some(parent) if self.modules.unit(parent).parent.is_some() => {
-                format!("{}/{}", self.modules.unit(parent).name, file_name(path))
-            }
-            Some(_) => file_name(path),
-            None => self.host.display(path),
-        };
-        // The marker first, then the rest by name.
-        let members: Vec<(PathBuf, FileKind)> = listing
-            .members
-            .iter()
-            .map(|(name, kind)| (path.join(name), *kind))
-            .collect();
-        let (files, paths) = self.add_files(&members);
-        if markers.len() > 1 {
-            self.report_markers(&files, &paths, markers);
+        let dir = self.front.ask(&DirUnit(path.to_path_buf()));
+        let parent = dir.parent.as_deref().map(|parent| self.load_dir(parent));
+        let (files, paths) = self.add_files(&dir.members);
+        if dir.markers.len() > 1 {
+            self.report_markers(&files, &paths, &dir.markers);
         }
-        let top = if markers.is_empty() {
-            parent.and_then(|parent| self.info[parent.index()].top.clone())
-        } else {
-            Some(path.to_path_buf())
-        };
         let unit = self.modules.add(Unit {
-            name,
+            name: dir.name.clone(),
             files,
             parent,
             directory: true,
         });
-        self.info.push(UnitInfo { top, paths });
+        self.info.push(UnitInfo {
+            top: dir.top.clone(),
+            paths,
+        });
         self.dir_units.insert(path.to_path_buf(), unit);
         self.pending.push(unit);
         unit
@@ -359,7 +325,7 @@ impl Loader<'_> {
 
     /// The unit that `path`, written at `span` in the file at `file_path`
     /// of unit `unit`, leads to, loading it; `None`, having reported it,
-    /// if it leads to none.
+    /// if it leads to none. See [`ImportTarget`].
     fn resolve(
         &mut self,
         unit: UnitId,
@@ -367,181 +333,103 @@ impl Loader<'_> {
         path: &ImportPath,
         span: Span,
     ) -> Option<UnitId> {
-        if let Some(text) = path.unquoted() {
-            return self.resolve_unquoted(unit, &text, span);
-        }
-        let string = path.string()?;
-        let mut text = String::new();
-        for part in string.parts() {
-            match part {
-                StringPart::Text(token) => text.push_str(token.text()),
-                StringPart::Interpolation(interpolation) => {
-                    self.diagnostics.push(
-                        Diagnostic::error(
-                            "a path cannot interpolate",
-                            Span::new(span.file, interpolation.syntax().text_range()),
-                        )
-                        .with_note("what an import leads to is found before the program runs"),
-                    );
-                    return None;
+        let spec = if let Some(text) = path.unquoted() {
+            ImportSpec::Unquoted(text)
+        } else {
+            let string = path.string()?;
+            let mut text = String::new();
+            for part in string.parts() {
+                match part {
+                    StringPart::Text(token) => text.push_str(token.text()),
+                    StringPart::Interpolation(interpolation) => {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "a path cannot interpolate",
+                                Span::new(span.file, interpolation.syntax().text_range()),
+                            )
+                            .with_note("what an import leads to is found before the program runs"),
+                        );
+                        return None;
+                    }
                 }
             }
-        }
-        if text == "." || text == ".." || text.starts_with("./") || text.starts_with("../") {
-            let base = file_path.parent().unwrap_or(Path::new(""));
-            return self.resolve_relative(&normalize(&base.join(&text)), &text, span);
-        }
-        self.resolve_module(unit, &text, span)
-    }
-
-    /// The unit an unquoted path leads to, from the top of unit `unit`'s
-    /// module.
-    fn resolve_unquoted(&mut self, unit: UnitId, text: &str, span: Span) -> Option<UnitId> {
-        let Some(top) = self.info[unit.index()].top.clone() else {
-            self.diagnostics.push(
-                Diagnostic::error("this file is in no module, so it cannot name one of its directories", span)
-                    .with_note("an unquoted path starts at the top of the importing file's module, the directory with its `mod.gcsl`")
-                    .with_help("to name a place relative to this file, quote it, as in `\"./util.gcsl\"`"),
-            );
-            return None;
+            ImportSpec::Quoted(text)
         };
-        if text.contains('*') {
-            self.diagnostics.push(
-                Diagnostic::error(
-                    "importing many directories at once is not available yet",
-                    span,
-                )
-                .with_note("a path names one directory"),
-            );
-            return None;
-        }
-        match self.walk(&top, text.split('/')) {
-            Ok(dir) => Some(self.load_dir(&dir)),
-            Err(reached) => {
-                // Old GCSL wrote paths with dots.
-                if !text.contains('/')
-                    && text.contains('.')
-                    && self.walk(&top, text.split('.')).is_ok()
-                {
-                    let fixed = text.replace('.', "/");
-                    self.diagnostics.push(
-                        Diagnostic::error(
-                            format!("there is no directory `{text}` in this module"),
-                            span,
-                        )
-                        .with_note("a path's directories are separated by `/`; a dot is part of a directory's name")
-                        .with_suggestion(format!("to name `{fixed}`, use `/`"), span, fixed),
-                    );
-                    return None;
-                }
-                let missing: Vec<&str> = text.split('/').take(reached + 1).collect();
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        format!(
-                            "there is no directory `{}` in this module",
-                            missing.join("/")
-                        ),
-                        span,
-                    )
-                    .with_note(format!(
-                        "an unquoted path starts at the top of the module, `{}`",
-                        self.host.display(&top)
-                    )),
-                );
+        let relative = matches!(&spec, ImportSpec::Quoted(text) if is_relative(text));
+        let target = self.front.ask(&ImportTarget {
+            top: self.info[unit.index()].top.clone(),
+            // Only a relative path depends on where the file is.
+            dir: if relative {
+                file_path.parent().unwrap_or(Path::new("")).to_path_buf()
+            } else {
+                PathBuf::new()
+            },
+            spec: spec.clone(),
+        });
+        match target {
+            Ok(UnitKey::Dir(dir)) => Some(self.load_dir(&dir)),
+            Ok(UnitKey::Alone(path)) => {
+                let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+                let top = self.find_top(&dir);
+                Some(self.load_alone(&path, top))
+            }
+            Err(error) => {
+                let text = match &spec {
+                    ImportSpec::Unquoted(text) | ImportSpec::Quoted(text) => text,
+                };
+                self.diagnostics.push(import_error(&error, text, span));
                 None
             }
         }
     }
+}
 
-    /// The directory that `segments` lead to from the directory at `from`,
-    /// each segment exactly a directory's name; the number of the first
-    /// segment that leads nowhere, if one does.
-    fn walk<'s>(
-        &self,
-        from: &Path,
-        segments: impl Iterator<Item = &'s str>,
-    ) -> Result<PathBuf, usize> {
-        let mut dir = from.to_path_buf();
-        for (index, segment) in segments.enumerate() {
-            let segment = segment.trim_matches('`');
-            let found = !segment.is_empty()
-                && segment != "."
-                && segment != ".."
-                && self.entries(&dir).is_some_and(|entries| {
-                    entries
-                        .iter()
-                        .any(|entry| entry.is_dir && entry.name == segment)
-                });
-            if !found {
-                return Err(index);
-            }
-            dir.push(segment);
-        }
-        Ok(dir)
-    }
+/// Whether the quoted path `text` is relative to the importing file.
+fn is_relative(text: &str) -> bool {
+    text == "." || text == ".." || text.starts_with("./") || text.starts_with("../")
+}
 
-    /// The unit a quoted path relative to the importing file leads to: a
-    /// directory of a module, or a file, which stands alone.
-    fn resolve_relative(&mut self, path: &Path, text: &str, span: Span) -> Option<UnitId> {
-        if self.host.read_file(path).is_ok() {
-            let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-            let top = self.find_top(&dir);
-            return Some(self.load_alone(path, top));
+/// The report of `error`, for the import path `text` written at `span`.
+fn import_error(error: &ImportError, text: &str, span: Span) -> Diagnostic {
+    match error {
+        ImportError::NoModule => Diagnostic::error("this file is in no module, so it cannot name one of its directories", span)
+            .with_note("an unquoted path starts at the top of the importing file's module, the directory with its `mod.gcsl`")
+            .with_help("to name a place relative to this file, quote it, as in `\"./util.gcsl\"`"),
+        ImportError::Many => Diagnostic::error(
+            "importing many directories at once is not available yet",
+            span,
+        )
+        .with_note("a path names one directory"),
+        ImportError::Dotted { fixed } => Diagnostic::error(
+            format!("there is no directory `{text}` in this module"),
+            span,
+        )
+        .with_note("a path's directories are separated by `/`; a dot is part of a directory's name")
+        .with_suggestion(format!("to name `{fixed}`, use `/`"), span, fixed.clone()),
+        ImportError::NoDir { missing, top } => Diagnostic::error(
+            format!("there is no directory `{missing}` in this module"),
+            span,
+        )
+        .with_note(format!(
+            "an unquoted path starts at the top of the module, `{top}`"
+        )),
+        ImportError::NoFileOrDir => Diagnostic::error(
+            format!("there is no file or directory `{text}`"),
+            span,
+        ),
+        ImportError::NotInModule => Diagnostic::error(format!("`{text}` is in no module"), span)
+            .with_note("neither it nor any directory above it has a marker file, such as `mod.gcsl`")
+            .with_help("to make it a module, add a `mod.gcsl` to it, which can be empty"),
+        ImportError::NoMarker { name, found } => {
+            Diagnostic::error(format!("the module `{name}` has no marker file"), span).with_note(
+                format!("it was found at `{found}`, which holds no `mod.gcsl`"),
+            )
         }
-        if self.entries(path).is_none() {
-            self.diagnostics.push(Diagnostic::error(
-                format!("there is no file or directory `{text}`"),
-                span,
-            ));
-            return None;
-        }
-        if self.find_top(path).is_none() {
-            self.diagnostics.push(
-                Diagnostic::error(format!("`{text}` is in no module"), span)
-                    .with_note("neither it nor any directory above it has a marker file, such as `mod.gcsl`")
-                    .with_help("to make it a module, add a `mod.gcsl` to it, which can be empty"),
-            );
-            return None;
-        }
-        Some(self.load_dir(path))
-    }
-
-    /// The unit a quoted path naming another module leads to.
-    fn resolve_module(&mut self, unit: UnitId, text: &str, span: Span) -> Option<UnitId> {
-        let importer = self.info[unit.index()].top.clone();
-        let segments: Vec<&str> = text.split('/').collect();
-        for length in (1..=segments.len()).rev() {
-            let name = segments[..length].join("/");
-            let Some(top) = self.host.find_module(&name, importer.as_deref()) else {
-                continue;
-            };
-            let top = normalize(&top);
-            if self.markers(&top).is_empty() {
-                self.diagnostics.push(
-                    Diagnostic::error(format!("the module `{name}` has no marker file"), span)
-                        .with_note(format!(
-                            "it was found at `{}`, which holds no `mod.gcsl`",
-                            self.host.display(&top)
-                        )),
-                );
-                return None;
-            }
-            return match self.walk(&top, segments[length..].iter().copied()) {
-                Ok(dir) => Some(self.load_dir(&dir)),
-                Err(reached) => {
-                    let missing = segments[length..length + reached + 1].join("/");
-                    self.diagnostics.push(Diagnostic::error(
-                        format!("the module `{name}` has no directory `{missing}`"),
-                        span,
-                    ));
-                    None
-                }
-            };
-        }
-        self.diagnostics.push(
-            Diagnostic::error(format!("there is no module named `{text}`"), span)
-                .with_note("a quoted path that does not start with `./` or `../` names a module, which the host finds"),
-        );
-        None
+        ImportError::ModuleNoDir { name, missing } => Diagnostic::error(
+            format!("the module `{name}` has no directory `{missing}`"),
+            span,
+        ),
+        ImportError::NoSuchModule => Diagnostic::error(format!("there is no module named `{text}`"), span)
+            .with_note("a quoted path that does not start with `./` or `../` names a module, which the host finds"),
     }
 }

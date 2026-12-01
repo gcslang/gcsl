@@ -20,6 +20,7 @@
 mod files;
 mod host;
 mod load;
+mod units;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -215,7 +216,7 @@ pub fn parse_module(
     } else {
         path.parent().map(Path::to_path_buf).unwrap_or_default()
     };
-    let Some(top) = files::find_top(&front, &dir) else {
+    let Some(top) = units::find_top(&front, &dir) else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
             format!("`{}` is in no module", front.env().host.display(&path)),

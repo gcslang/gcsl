@@ -1,0 +1,350 @@
+//! Units and where imports lead, as questions with remembered answers.
+//!
+//! A unit is a directory of a module, whose files share one scope, or a
+//! file that stands alone: see [`gcsl2_check::Unit`]. What each is, and
+//! where each import's path leads, depends only on the directories and
+//! files the host has, so each is a question, whose answer is remembered,
+//! shared, and found again only when a directory or file it read changes:
+//!
+//! - [`DirUnit`]: a directory's unit: its name, the directory above it in
+//!   its module, its module's top, and its member files.
+//! - [`ImportTarget`]: the unit an import's path leads to, from where the
+//!   import is written, or why it leads to none.
+//! - [`FindModule`]: where the host finds the module of a name: an input.
+//!
+//! A unit is named by a [`UnitKey`], which is where it is, so that its
+//! identity does not depend on the order in which units are found, or on
+//! the thread that finds them. The loader, [`load`](crate::load), gives
+//! the checker each unit it reaches a [`gcsl2_check::UnitId`] in the order
+//! it reaches them, as before.
+//!
+//! The rules for paths are in [`load`](crate::load).
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use gcsl2_engine::{Cx, Cycle, Input, Question};
+
+use crate::files::{Entries, Env, Front, Listing, Source, Text};
+use crate::host::{FileKind, normalize};
+
+/// What questions are asked through: the engine, from a request, or a
+/// computation's [`Cx`], which records what it asks.
+pub(crate) trait Ask {
+    /// The answer to `question`.
+    fn ask<Q: Question<Env>>(&self, question: &Q) -> Q::Answer;
+}
+
+impl Ask for Front {
+    fn ask<Q: Question<Env>>(&self, question: &Q) -> Q::Answer {
+        Front::ask(self, question)
+    }
+}
+
+impl Ask for Cx<'_, Env> {
+    fn ask<Q: Question<Env>>(&self, question: &Q) -> Q::Answer {
+        Cx::ask(self, question)
+    }
+}
+
+/// Where a unit is, which identifies it.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum UnitKey {
+    /// A directory of a module, at this path.
+    Dir(PathBuf),
+    /// A file that stands alone, at this path.
+    Alone(PathBuf),
+}
+
+/// The last segment of `path`, as text.
+pub(crate) fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// The top of the module the directory at `dir` is in: the nearest
+/// directory, at or above it, with a marker file.
+pub(crate) fn find_top(ask: &impl Ask, dir: &Path) -> Option<PathBuf> {
+    let mut at = Some(dir.to_path_buf());
+    while let Some(dir) = at {
+        if !ask.ask(&Listing(dir.clone())).markers.is_empty() {
+            return Some(dir);
+        }
+        at = dir.parent().map(Path::to_path_buf);
+    }
+    None
+}
+
+/// The unit of the directory at this path, which is a directory of a
+/// module.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct DirUnit(pub(crate) PathBuf);
+
+/// What [`DirUnit`] gives.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct DirInfo {
+    /// Its name: its path from its module's top, or, for the top, where it
+    /// is, as the host shows it.
+    pub(crate) name: String,
+    /// The directory above it in its module, unless it is the module's
+    /// top.
+    pub(crate) parent: Option<PathBuf>,
+    /// Its module's top, which its unquoted paths start at.
+    pub(crate) top: Option<PathBuf>,
+    /// Its marker files, in order.
+    pub(crate) markers: Vec<String>,
+    /// Its member files, with what each is: the marker first, then the
+    /// rest by name.
+    pub(crate) members: Vec<(PathBuf, FileKind)>,
+}
+
+impl Question<Env> for DirUnit {
+    type Answer = Arc<DirInfo>;
+
+    fn compute(&self, cx: &Cx<'_, Env>) -> Self::Answer {
+        let path = &self.0;
+        let listing = cx.ask(&Listing(path.clone()));
+        let markers = listing.markers.clone();
+        let parent = if markers.is_empty() {
+            path.parent()
+                .map(|parent| (parent.to_path_buf(), cx.ask(&DirUnit(parent.to_path_buf()))))
+        } else {
+            None
+        };
+        let name = match &parent {
+            Some((_, above)) if above.parent.is_some() => {
+                format!("{}/{}", above.name, file_name(path))
+            }
+            Some(_) => file_name(path),
+            None => cx.env().host.display(path),
+        };
+        let top = if markers.is_empty() {
+            parent.as_ref().and_then(|(_, above)| above.top.clone())
+        } else {
+            Some(path.clone())
+        };
+        let members = listing
+            .members
+            .iter()
+            .map(|(name, kind)| (path.join(name), *kind))
+            .collect();
+        Arc::new(DirInfo {
+            name,
+            parent: parent.map(|(path, _)| path),
+            top,
+            markers,
+            members,
+        })
+    }
+
+    fn recover(&self, _: &Cycle) -> Self::Answer {
+        unreachable!("a directory's unit asks only for those above it")
+    }
+
+    fn same(old: &Self::Answer, new: &Self::Answer) -> bool {
+        old == new
+    }
+}
+
+/// Where the host finds the module named `name`, imported from the module
+/// whose top is `importer`: an input.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct FindModule {
+    pub(crate) name: String,
+    pub(crate) importer: Option<PathBuf>,
+}
+
+impl Question<Env> for FindModule {
+    type Answer = Option<PathBuf>;
+
+    fn compute(&self, cx: &Cx<'_, Env>) -> Self::Answer {
+        cx.env()
+            .host
+            .find_module(&self.name, self.importer.as_deref())
+            .map(|top| normalize(&top))
+    }
+
+    fn recover(&self, _: &Cycle) -> Self::Answer {
+        unreachable!("finding a module asks for nothing")
+    }
+
+    fn same(old: &Self::Answer, new: &Self::Answer) -> bool {
+        old == new
+    }
+}
+
+impl Input<Env> for FindModule {}
+
+/// An import's path, as written.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum ImportSpec {
+    /// Unquoted: from the top of the importing file's module.
+    Unquoted(String),
+    /// Quoted, with no interpolation: relative to the importing file, if
+    /// it starts with `./` or `../`, otherwise another module.
+    Quoted(String),
+}
+
+/// The unit an import's path leads to, from where the import is written.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct ImportTarget {
+    /// The top of the importing file's module, if it is in one.
+    pub(crate) top: Option<PathBuf>,
+    /// The importing file's directory.
+    pub(crate) dir: PathBuf,
+    pub(crate) spec: ImportSpec,
+}
+
+/// Why an import's path leads to no unit.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum ImportError {
+    /// An unquoted path in a file in no module.
+    NoModule,
+    /// An unquoted path with `*`.
+    Many,
+    /// No such directory in the module: the path up to the segment that
+    /// leads nowhere, and the module's top, as the host shows it.
+    NoDir { missing: String, top: String },
+    /// No such directory, in a path written with dots, as old GCSL wrote
+    /// them, which would lead to one written with `/`.
+    Dotted { fixed: String },
+    /// A relative path to nothing.
+    NoFileOrDir,
+    /// A relative path to a directory in no module.
+    NotInModule,
+    /// A module found without a marker file, where the host shows it.
+    NoMarker { name: String, found: String },
+    /// A module without the directory named in it.
+    ModuleNoDir { name: String, missing: String },
+    /// No module of the name.
+    NoSuchModule,
+}
+
+impl Question<Env> for ImportTarget {
+    type Answer = Result<UnitKey, ImportError>;
+
+    fn compute(&self, cx: &Cx<'_, Env>) -> Self::Answer {
+        match &self.spec {
+            ImportSpec::Unquoted(text) => self.unquoted(cx, text),
+            ImportSpec::Quoted(text)
+                if text == "."
+                    || text == ".."
+                    || text.starts_with("./")
+                    || text.starts_with("../") =>
+            {
+                relative(cx, &normalize(&self.dir.join(text)))
+            }
+            ImportSpec::Quoted(text) => self.module(cx, text),
+        }
+    }
+
+    fn recover(&self, _: &Cycle) -> Self::Answer {
+        unreachable!("where an import leads asks only about directories")
+    }
+
+    fn same(old: &Self::Answer, new: &Self::Answer) -> bool {
+        old == new
+    }
+}
+
+impl ImportTarget {
+    /// Where an unquoted path leads, from the top of the module.
+    fn unquoted(&self, cx: &Cx<'_, Env>, text: &str) -> Result<UnitKey, ImportError> {
+        let Some(top) = &self.top else {
+            return Err(ImportError::NoModule);
+        };
+        if text.contains('*') {
+            return Err(ImportError::Many);
+        }
+        match walk(cx, top, text.split('/')) {
+            Ok(dir) => Ok(UnitKey::Dir(dir)),
+            Err(reached) => {
+                // Old GCSL wrote paths with dots.
+                if !text.contains('/')
+                    && text.contains('.')
+                    && walk(cx, top, text.split('.')).is_ok()
+                {
+                    return Err(ImportError::Dotted {
+                        fixed: text.replace('.', "/"),
+                    });
+                }
+                let missing: Vec<&str> = text.split('/').take(reached + 1).collect();
+                Err(ImportError::NoDir {
+                    missing: missing.join("/"),
+                    top: cx.env().host.display(top),
+                })
+            }
+        }
+    }
+
+    /// Where a quoted path naming another module leads.
+    fn module(&self, cx: &Cx<'_, Env>, text: &str) -> Result<UnitKey, ImportError> {
+        let segments: Vec<&str> = text.split('/').collect();
+        for length in (1..=segments.len()).rev() {
+            let name = segments[..length].join("/");
+            let Some(top) = cx.ask(&FindModule {
+                name: name.clone(),
+                importer: self.top.clone(),
+            }) else {
+                continue;
+            };
+            if cx.ask(&Listing(top.clone())).markers.is_empty() {
+                return Err(ImportError::NoMarker {
+                    name,
+                    found: cx.env().host.display(&top),
+                });
+            }
+            return match walk(cx, &top, segments[length..].iter().copied()) {
+                Ok(dir) => Ok(UnitKey::Dir(dir)),
+                Err(reached) => Err(ImportError::ModuleNoDir {
+                    name,
+                    missing: segments[length..length + reached + 1].join("/"),
+                }),
+            };
+        }
+        Err(ImportError::NoSuchModule)
+    }
+}
+
+/// Where a quoted path relative to the importing file leads, to `path`: a
+/// directory of a module, or a file, which stands alone.
+fn relative(cx: &Cx<'_, Env>, path: &Path) -> Result<UnitKey, ImportError> {
+    if cx.ask(&Text(Source::Path(path.to_path_buf()))).is_ok() {
+        return Ok(UnitKey::Alone(path.to_path_buf()));
+    }
+    if cx.ask(&Entries(path.to_path_buf())).is_none() {
+        return Err(ImportError::NoFileOrDir);
+    }
+    if find_top(cx, path).is_none() {
+        return Err(ImportError::NotInModule);
+    }
+    Ok(UnitKey::Dir(path.to_path_buf()))
+}
+
+/// The directory that `segments` lead to from the directory at `from`,
+/// each segment exactly a directory's name; the number of the first
+/// segment that leads nowhere, if one does.
+fn walk<'s>(
+    cx: &Cx<'_, Env>,
+    from: &Path,
+    segments: impl Iterator<Item = &'s str>,
+) -> Result<PathBuf, usize> {
+    let mut dir = from.to_path_buf();
+    for (index, segment) in segments.enumerate() {
+        let segment = segment.trim_matches('`');
+        let found = !segment.is_empty()
+            && segment != "."
+            && segment != ".."
+            && cx.ask(&Entries(dir.clone())).is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| entry.is_dir && entry.name == segment)
+            });
+        if !found {
+            return Err(index);
+        }
+        dir.push(segment);
+    }
+    Ok(dir)
+}
