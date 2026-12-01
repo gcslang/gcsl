@@ -164,6 +164,15 @@ enum Task {
     /// Take a list and a value off the value stack and look for the value
     /// in the list, as node `NodeId` asks.
     Contains(NodeId),
+    /// Take the value on the top of the value stack and push an object of
+    /// the fields a spread of it adds, as a `SpreadItems` node does.
+    SpreadItems,
+    /// Compute the next item of a list a block spreads, unless there are no
+    /// more.
+    SpreadNext(Merge),
+    /// Take the next item of a list a block spreads, computed, off the
+    /// value stack, and add its fields.
+    SpreadStep(Merge),
     /// Compare the item at `index` with the value looked for, unless there
     /// are no more.
     ContainsNext(Contains),
@@ -377,6 +386,15 @@ struct Equal {
     pairs: Vec<(Lazy, Lazy)>,
     /// Whether to push the opposite of the answer, as for `!=`.
     negate: bool,
+}
+
+/// The fields of the items of a list a block spreads, merged.
+struct Merge {
+    items: List,
+    /// The item to add next.
+    index: usize,
+    names: Vec<FieldName>,
+    fields: Vec<Lazy>,
 }
 
 /// A search for a value among a list's items.
@@ -667,6 +685,54 @@ impl<'p> Machine<'p> {
                     index: 0,
                     negate,
                 }));
+            }
+            Task::SpreadItems => {
+                let merge = match self.pop().plain() {
+                    object @ Value::Object(_) => {
+                        self.values.push(object);
+                        return Ok(());
+                    }
+                    Value::List(items) => Merge {
+                        items,
+                        index: 0,
+                        names: Vec::new(),
+                        fields: Vec::new(),
+                    },
+                    Value::None => Merge {
+                        items: List::new(Vec::new()),
+                        index: 0,
+                        names: Vec::new(),
+                        fields: Vec::new(),
+                    },
+                    _ => unreachable!("the checker guarantees an object, a list of them, or none"),
+                };
+                self.tasks.push(Task::SpreadNext(merge));
+            }
+            Task::SpreadNext(merge) => match merge.items.items().get(merge.index).cloned() {
+                Some(item) => {
+                    self.tasks.push(Task::SpreadStep(merge));
+                    self.force_later(item);
+                }
+                None => self.values.push(Value::Object(Object::new(
+                    Arc::new(Shape::new(merge.names)),
+                    merge.fields.into_boxed_slice(),
+                ))),
+            },
+            Task::SpreadStep(mut merge) => {
+                let Value::Object(item) = self.pop().plain() else {
+                    unreachable!("the checker guarantees a list of objects");
+                };
+                for (name, value) in item.shape().fields().iter().zip(item.fields()) {
+                    match merge.names.iter().position(|made| made.key.same(&name.key)) {
+                        Some(index) => merge.fields[index] = value.clone(),
+                        None => {
+                            merge.names.push(name.clone());
+                            merge.fields.push(value.clone());
+                        }
+                    }
+                }
+                merge.index += 1;
+                self.tasks.push(Task::SpreadNext(merge));
             }
             Task::ContainsNext(contains) => {
                 let Some(item) = contains.items.items().get(contains.index).cloned() else {
@@ -1494,6 +1560,10 @@ impl<'p> Machine<'p> {
                 self.tasks
                     .extend(object.spreads.iter().rev().copied().map(Task::Eval));
             }
+            &NodeKind::SpreadItems(operand) => {
+                self.tasks.push(Task::SpreadItems);
+                self.tasks.push(Task::Eval(operand));
+            }
             &NodeKind::Lookup { object, key, .. } => {
                 self.tasks.push(Task::Lookup(id));
                 self.tasks.push(Task::Complete);
@@ -1674,6 +1744,7 @@ impl<'p> Machine<'p> {
             | NodeKind::Index(Sequence::List, ..)
             | NodeKind::Compare(_, CmpKind::Deep, ..)
             | NodeKind::Lookup { .. }
+            | NodeKind::SpreadItems(_)
             | NodeKind::TestType { .. }
             | NodeKind::Contains {
                 kind: ContainsKind::Item,

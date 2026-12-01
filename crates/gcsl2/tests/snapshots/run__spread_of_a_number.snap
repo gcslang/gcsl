@@ -2,7 +2,7 @@
 source: crates/gcsl2/tests/run.rs
 expression: "failure(\"{ ...1 }\")"
 ---
-error: `...` copies the fields of an object, not of an `Int`
+error: `...` copies the fields of an object, or of each of a list of objects, not of an `Int`
   ╭▸ input:1:6
   │
 1 │ { ...1 }

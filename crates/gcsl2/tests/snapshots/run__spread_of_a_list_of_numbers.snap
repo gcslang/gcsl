@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"{ ...[1, 2] }\")"
+---
+error: `...` copies the fields of an object, or of each of a list of objects, not of a list, `[1, 2]`
+  ╭▸ input:1:6
+  │
+1 │ { ...[1, 2] }
+  ╰╴     ━━━━━━ this is a list, `[1, 2]`

@@ -1766,11 +1766,15 @@ impl Checker {
         let object_ty = match (typed.ty.as_object(), &typed.ty) {
             (Some(object_ty), _) => object_ty,
             (None, Ty::Error) => return,
+            (None, other) if let Some(objects) = spread_items(other) => {
+                self.spread_items(typed.node, &objects, span);
+                return;
+            }
             (None, other) => {
                 let value_span = self.span(value_expr.syntax());
                 let diagnostic = Diagnostic::error(
                     format!(
-                        "`...` copies the fields of an object, not of {}",
+                        "`...` copies the fields of an object, or of each of a list of objects, not of {}",
                         other.with_article()
                     ),
                     value_span,
@@ -2094,6 +2098,64 @@ impl Checker {
                 _ => return false,
             },
         };
+        self.add_open_spread(
+            typed.node,
+            OpenFields {
+                vars,
+                known,
+                keyed,
+                rests,
+            },
+            span,
+        );
+        true
+    }
+
+    /// `...value`, where `value` is `none` or a list of objects, or may be
+    /// either or an object, whose types are `objects`: it adds the fields
+    /// of each object in turn, or none, so which fields it adds is not
+    /// known, and each of the objects' fields may be one.
+    fn spread_items(
+        &mut self,
+        node: Option<gcsl2_runtime::ir::NodeId>,
+        objects: &[Arc<ObjectTy>],
+        span: Span,
+    ) {
+        if objects.is_empty() {
+            return;
+        }
+        let mut fields = OpenFields::default();
+        for object in objects {
+            fields.vars.extend(object.spreads().iter().cloned());
+            fields
+                .rests
+                .extend(object.fields().iter().map(|(name, ty)| {
+                    (
+                        Ty::Literal(crate::ty::Literal::String(name.clone())),
+                        ty.clone(),
+                    )
+                }));
+            fields.rests.extend(object.keyed_fields().iter().cloned());
+            fields.rests.extend(object.rests().iter().cloned());
+        }
+        let node = node.map(|node| self.add(NodeKind::SpreadItems(node), span));
+        self.add_open_spread(node, fields, span);
+    }
+
+    /// Adds to the block a spread of the value `node` computes, whose
+    /// fields the checker cannot list, as `fields` describes them.
+    fn add_open_spread(
+        &mut self,
+        node: Option<gcsl2_runtime::ir::NodeId>,
+        fields: OpenFields,
+        span: Span,
+    ) {
+        let OpenFields {
+            vars,
+            known,
+            keyed,
+            rests,
+        } = fields;
         // What the spread could replace: anything, if it holds a type
         // parameter's value, or the fields its type lists or describes.
         let any = !vars.is_empty();
@@ -2137,7 +2199,7 @@ impl Checker {
                 .with_help("declare the field after the spread"),
             );
         }
-        let slot = typed.node.map(|node| self.slot(node));
+        let slot = node.map(|node| self.slot(node));
         let scope = self.scopes.current();
         for field in &mut scope.fields {
             if replaced(field) {
@@ -2176,7 +2238,6 @@ impl Checker {
             .retain(|(key, _)| !keyed.iter().any(|(listed, _)| listed == key));
         scope.open_keyed.extend(keyed);
         scope.open_rests.extend(rests);
-        true
     }
 
     /// A name used in an expression.
@@ -2464,4 +2525,39 @@ fn with_following_space(token: &SyntaxToken) -> TextRange {
         }
         _ => token.text_range(),
     }
+}
+
+/// What a spread whose fields the checker cannot list holds.
+#[derive(Default)]
+struct OpenFields {
+    /// The type parameters it holds the fields of.
+    vars: Vec<Ty>,
+    /// The fields it is known to have, and their types.
+    known: Vec<(Arc<str>, Ty)>,
+    /// The fields whose keys are not names that it is known to have.
+    keyed: Vec<(Ty, Ty)>,
+    /// The types of its other fields: of their keys and of their values.
+    rests: Vec<(Ty, Ty)>,
+}
+
+/// The object types whose fields a spread of a value of type `ty` adds, if
+/// it is `none`, a list of objects, or a union of those and objects: each
+/// item's fields, in turn, or none. `None` if a value of it can be
+/// anything else.
+fn spread_items(ty: &Ty) -> Option<Vec<Arc<ObjectTy>>> {
+    let mut objects = Vec::new();
+    for member in ty.operational().members().iter() {
+        if matches!(member, Ty::None) {
+            continue;
+        }
+        if let Some(object) = member.as_object() {
+            objects.push(object);
+            continue;
+        }
+        let element = member.element()?;
+        for item in element.operational().members().iter() {
+            objects.push(item.as_object()?);
+        }
+    }
+    Some(objects)
 }

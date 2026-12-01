@@ -443,6 +443,50 @@ fn spreads() {
 }
 
 #[test]
+fn spreads_of_lists_and_none() {
+    programs(&[
+        // Each object of a list in turn, a later one replacing an earlier
+        // one's field.
+        ("{ ...[{ a = 1 }, { b = 2; a = 3 }] }", "{ a = 3; b = 2 }"),
+        (
+            "let names = [\"zlib\", \"curl\"]\n{ ...for name in names { { $name = \"lib{name}.so\" } } }",
+            "{ zlib = \"libzlib.so\"; curl = \"libcurl.so\" }",
+        ),
+        (
+            "let names = [\"a\", \"b\"]\n{ first = 0; ...for name in names { { $name = 1 } }; last = 2 }",
+            "{ first = 0; a = 1; b = 1; last = 2 }",
+        ),
+        (
+            "let xs: List<{ a: Int }> = []\n{ ...xs; b = 1 }",
+            "{ b = 1 }",
+        ),
+        (
+            "fn f(xs: List<{ a: Int }>) { { ...xs; b = 1 } }\n[f([]), f([{ a = 1 }, { a = 2 }])]",
+            "[{ b = 1 }, { a = 2; b = 1 }]",
+        ),
+        // `none` adds nothing, so an `if` without `else` adds its fields
+        // only when its condition holds.
+        ("{ ...none; a = 1 }", "{ a = 1 }"),
+        (
+            "let debug = true\n{ name = \"curl\"; ...if debug { { strip = false } } }",
+            "{ name = \"curl\"; strip = false }",
+        ),
+        (
+            "let debug = false\n{ name = \"curl\"; ...if debug { { strip = false } } }",
+            "{ name = \"curl\" }",
+        ),
+        // A field that may be missing is read as possibly `none`.
+        (
+            "let debug = false\nlet o = { ...if debug { { strip = false } } }\no.strip ?? true",
+            "true",
+        ),
+        // The items are computed, to know their fields, but the fields are
+        // not.
+        ("{ ...[{ a = 1 // 0 }]; b = 2 }.b", "2"),
+    ]);
+}
+
+#[test]
 fn line_breaks() {
     programs(&[
         ("x = 1 +\n  2", "{ x = 3 }"),
@@ -1926,6 +1970,10 @@ failures! {
     use_after_an_assignment_that_kept_the_type: "let mut n = 0\nn += 1\n\"a\" + n",
     spread_changing_a_literal_type: "{ mode = \"debug\"; ...{ mode = 3 } }",
     spread_adds_no_names: "{ ...{ a = 1 }; b = a }",
+    spread_of_a_list_adds_no_names: "{ ...[{ a = 1 }]; b = a }",
+    spread_of_a_list_of_numbers: "{ ...[1, 2] }",
+    spread_of_a_list_of_lists: "{ ...[[{ a = 1 }]] }",
+    field_above_a_spread_of_a_list_that_can_replace_it: "let more = [{ a = 1 }]\n{ a = 0; ...more }",
 
     // Strings.
     adding_a_number_to_a_string: r#""total: " + 1"#,

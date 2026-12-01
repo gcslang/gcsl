@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let more = [{ a = 1 }]\\n{ a = 0; ...more }\")"
+---
+error: a field declared above this spread could be replaced by it, and its name would not say which value it has
+  ╭▸ input:2:3
+  │
+2 │ { a = 0; ...more }
+  │   ━      ─────── this spread can have a field of this name
+  │
+  ╰ help: declare the field after the spread

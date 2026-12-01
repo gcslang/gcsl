@@ -124,6 +124,42 @@ A spread changes only fields. A local with the same name as one of the
 spread's fields keeps its own value, and the checker warns when a name
 could be mistaken for a spread's field it isn't.
 
+### Spreading a list, or `none`
+
+A spread of a list of objects copies the fields of each object in turn,
+so a later object's field replaces an earlier one's. This makes a field
+for each item of a loop:
+
+```gcsl
+let names = ["zlib", "curl"]
+libraries = {
+    ...for name in names { { $name = "lib{name}.so" } }
+}
+```
+
+`libraries` is `{ zlib = "libzlib.so"; curl = "libcurl.so" }`.
+
+A spread of `none` adds nothing. An `if` without an `else` gives `none`
+when its condition doesn't hold, so a spread of one adds fields only when
+it does:
+
+```gcsl
+package = {
+    name = "curl"
+    ...if debug { { strip = false } }
+}
+```
+
+Which fields such a spread adds isn't known until the program runs, so a
+field it might add is read as possibly `none`: `package.strip` is a
+`Bool | None`. For the same reason, a field declared above it that it
+could replace is an error, as it is for any spread whose fields aren't
+known; declare the field after the spread instead. Like any spread, it
+adds fields and never names.
+
+The list's items are computed, to find their fields, but the fields'
+values are computed only when something needs them.
+
 ## Functions in an object
 
 A [function](~gcsl2/language/functions) defined in a block that declares

@@ -714,6 +714,11 @@ pub enum NodeKind {
     Neg(NumKind, NodeId),
     /// An integer converted to the nearest float.
     IntToFloat(NodeId),
+    /// An object of the fields a block's spread of a value adds: an
+    /// object's own, none for `none`, and, for a list of objects, each
+    /// item's in turn, a later one replacing an earlier one's field of the
+    /// same key. The list's items are computed, and their fields are not.
+    SpreadItems(NodeId),
     /// Arithmetic on two numbers of one kind.
     Arith(ArithOp, NumKind, NodeId, NodeId),
     /// A comparison.
@@ -983,6 +988,7 @@ impl NodeKind {
             } => (Some(*scrutinee), None, arms),
             NodeKind::Neg(_, operand)
             | NodeKind::IntToFloat(operand)
+            | NodeKind::SpreadItems(operand)
             | NodeKind::DebugString(operand)
             | NodeKind::Not(operand)
             | NodeKind::Is(_, operand)
