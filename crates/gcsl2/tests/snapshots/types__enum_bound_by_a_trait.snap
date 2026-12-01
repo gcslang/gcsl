@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"type Shape = enum trait { fn area(): Float }\\n1\")"
+---
+error: traits are not available yet
+  ╭▸ input:1:19
+  │
+1 │ type Shape = enum trait { fn area(): Float }
+  │                   ━━━━━
+  │
+  ╰ note: a trait describes behavior, and traits and `impl` are not built yet

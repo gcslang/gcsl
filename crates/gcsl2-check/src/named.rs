@@ -18,7 +18,7 @@ use std::sync::Arc;
 use gcsl2_diagnostics::{Diagnostic, Span};
 use gcsl2_runtime::ir::NodeKind;
 use gcsl2_syntax::ast::{
-    BlockExpr, ConstructExpr, Expr, NameRef, Stmt, TypeDecl, TypeExpr, TypeParamList,
+    BlockExpr, ConstructExpr, Expr, NameRef, Path, Stmt, TypeDecl, TypeExpr, TypeParamList,
 };
 use gcsl2_syntax::name;
 
@@ -108,15 +108,15 @@ impl Checker {
     pub(crate) fn declare_types(&mut self, statements: &[Stmt]) {
         let mut declared: Vec<(Arc<TypeDef>, TypeDecl)> = Vec::new();
         let mut seen: HashMap<Arc<str>, Span> = HashMap::new();
+        let mut members: Vec<TypeDecl> = Vec::new();
         for statement in statements {
             let Stmt::TypeDecl(decl) = statement else {
                 continue;
             };
             let names = decl.names();
             let [name_node] = &names[..] else {
-                if let Some(first) = names.first() {
-                    self.not_built(first.syntax(), "enum members");
-                }
+                // A member, declared once its enum can be found.
+                members.push(decl.clone());
                 continue;
             };
             let Some(name) = name_node.text() else {
@@ -124,13 +124,11 @@ impl Checker {
             };
             let name: Arc<str> = name.into();
             let span = self.span(name_node.syntax());
-            if let Some(token) = decl.word("enum") {
-                self.report(Diagnostic::error(
-                    "enums are not available yet",
-                    Span::new(self.file, token.text_range()),
-                ));
-            }
-            let kind = if decl.word("distinct").is_some() {
+            let kind = if decl.word("enum").is_some() {
+                DefKind::Enum {
+                    implicit: decl.word("implicit").is_some(),
+                }
+            } else if decl.word("distinct").is_some() {
                 DefKind::Distinct
             } else {
                 DefKind::Alias
@@ -146,8 +144,77 @@ impl Checker {
                 continue;
             }
             seen.insert(name.clone(), span);
-            let params = self.type_vars(decl.type_params().as_ref());
+            if matches!(kind, DefKind::Enum { .. })
+                && let Some(params) = decl.type_params()
+            {
+                self.report(Diagnostic::error(
+                    "an enum cannot take type parameters yet",
+                    self.span(params.syntax()),
+                ));
+            }
+            let params = if matches!(kind, DefKind::Enum { .. }) {
+                Vec::new()
+            } else {
+                self.type_vars(decl.type_params().as_ref())
+            };
             let def = Arc::new(TypeDef::new(name.clone(), params, kind));
+            self.type_defs.push(def.clone());
+            self.declare_type_binding(name, span, TypeBinding::Decl(def.clone()));
+            declared.push((def, decl.clone()));
+        }
+        // Members, by their enum's name and their own.
+        for decl in members {
+            let names = decl.names();
+            let span = self.span(names[1].syntax());
+            if names.len() > 2 {
+                self.report(Diagnostic::error(
+                    "a member's name is its enum's name and its own, as in `Toolchain::C`",
+                    self.span(names[2].syntax()),
+                ));
+                continue;
+            }
+            let (Some(family_name), Some(member)) = (names[0].text(), names[1].text()) else {
+                continue;
+            };
+            let family_span = self.span(names[0].syntax());
+            let Some(family) = self.enum_named(&family_name, family_span) else {
+                continue;
+            };
+            if let Some(params) = decl.type_params() {
+                self.report(Diagnostic::error(
+                    "a member cannot take type parameters",
+                    self.span(params.syntax()),
+                ));
+            }
+            if let Some(word) = decl.word("enum").or_else(|| decl.word("distinct")) {
+                self.report(
+                    Diagnostic::error(
+                        format!(
+                            "a member is always distinct, so it is not written `{}`",
+                            word.text()
+                        ),
+                        Span::new(self.file, word.text_range()),
+                    )
+                    .with_note("a member is a type of its own, whose values carry its mark"),
+                );
+            }
+            let name: Arc<str> = format!("{family_name}::{member}").into();
+            if let Some(first) = seen.get(&name) {
+                self.report(
+                    Diagnostic::error(
+                        format!("the member `{}` is declared twice", shown_name(&name)),
+                        span,
+                    )
+                    .with_label(*first, "first declared here"),
+                );
+                continue;
+            }
+            seen.insert(name.clone(), span);
+            let def = Arc::new(TypeDef::new(
+                name.clone(),
+                Vec::new(),
+                DefKind::Member { family },
+            ));
             self.type_defs.push(def.clone());
             self.declare_type_binding(name, span, TypeBinding::Decl(def.clone()));
             declared.push((def, decl.clone()));
@@ -159,10 +226,35 @@ impl Checker {
             self.declare_type_params(&def.params, decl.type_params().as_ref());
             let target = match decl.ty() {
                 Some(ty) => self.type_expr(&ty, true).unwrap_or(Ty::Error),
+                // An enum's bound can be left out.
+                None if matches!(def.kind, DefKind::Enum { .. }) => Ty::Any,
                 None => Ty::Error,
             };
             self.scopes.scopes.pop();
             def.set_target(target);
+        }
+        // A member must fit its enum's bound.
+        for (def, decl) in &declared {
+            let Some(family) = def.family() else {
+                continue;
+            };
+            let (payload, bound) = (def.target(), family.target());
+            if !payload.fits(&bound) {
+                let at = decl
+                    .ty()
+                    .map_or_else(|| self.span(decl.syntax()), |ty| self.span(ty.syntax()));
+                self.report(
+                    Diagnostic::error(
+                        format!(
+                            "a member of `{}` must fit inside `{bound}`, but this is `{payload}`",
+                            shown_name(&family.name)
+                        ),
+                        at,
+                    )
+                    .with_note("the type after `enum` is the bound every member must fit"),
+                );
+                def.set_target(Ty::Error);
+            }
         }
         for (def, decl) in &declared {
             if unguarded(&def.target(), &mut vec![def.id()]) {
@@ -437,6 +529,112 @@ impl Checker {
         }
     }
 
+    /// The enum `name`, written at `span`; `None`, having reported it, if it
+    /// names none.
+    fn enum_named(&mut self, name: &str, span: Span) -> Option<Arc<TypeDef>> {
+        let found = self
+            .scopes
+            .lookup(name)
+            .map(|(id, _)| (id, self.scopes.bindings[id.0].ty_binding.clone()));
+        match found {
+            Some((id, Some(TypeBinding::Decl(def))))
+                if matches!(def.kind, DefKind::Enum { .. }) =>
+            {
+                self.scopes.bindings[id.0].read = true;
+                Some(def)
+            }
+            Some((_, Some(_))) => {
+                self.report(
+                    Diagnostic::error(format!("{} is not an enum", quoted(name)), span)
+                        .with_note("only an enum has members, as in `type Toolchain = enum { … }`"),
+                );
+                None
+            }
+            _ => {
+                self.unknown_type(name, span);
+                None
+            }
+        }
+    }
+
+    /// The type `path`, a member of an enum such as `Toolchain::C`, names;
+    /// `None` if it names none, which is reported if `report` is set.
+    pub(crate) fn path_type(&mut self, path: &Path, report: bool) -> Option<Ty> {
+        let segments = path.segments();
+        let [family, member] = &segments[..] else {
+            if report && let Some(extra) = segments.get(2) {
+                self.report(Diagnostic::error(
+                    "a member's name is its enum's name and its own, as in `Toolchain::C`",
+                    self.span(extra.syntax()),
+                ));
+            }
+            return None;
+        };
+        let (Some(family_name), Some(member_name)) = (family.text(), member.text()) else {
+            return None;
+        };
+        let family_span = self.span(family.syntax());
+        let def = if report {
+            self.enum_named(&family_name, family_span)?
+        } else {
+            let (id, _) = self.scopes.lookup(&family_name)?;
+            match &self.scopes.bindings[id.0].ty_binding {
+                Some(TypeBinding::Decl(def)) if matches!(def.kind, DefKind::Enum { .. }) => {
+                    def.clone()
+                }
+                _ => return None,
+            }
+        };
+        let full = format!("{family_name}::{member_name}");
+        let found = self.scopes.lookup(&full).and_then(|(id, _)| {
+            match &self.scopes.bindings[id.0].ty_binding {
+                Some(TypeBinding::Decl(member))
+                    if member.family().is_some_and(|of| of.id() == def.id()) =>
+                {
+                    Some((id, member.clone()))
+                }
+                _ => None,
+            }
+        });
+        if let Some((id, member)) = found {
+            self.scopes.bindings[id.0].read = true;
+            return Some(Ty::Named(Arc::new(NamedTy::new(member, Vec::new()))));
+        }
+        if report {
+            let span = self.span(member.syntax());
+            let mut diagnostic = Diagnostic::error(
+                format!(
+                    "`{}` has no member {}",
+                    shown_name(&def.name),
+                    quoted(&member_name)
+                ),
+                span,
+            );
+            let prefix = format!("{family_name}::");
+            let names: Vec<String> = self
+                .scopes
+                .scopes
+                .iter()
+                .flat_map(|scope| scope.names.keys())
+                .filter_map(|name| name.strip_prefix(&prefix).map(str::to_owned))
+                .collect();
+            if let Some(similar) = similar(&member_name, names.iter().map(String::as_str)) {
+                diagnostic = diagnostic.with_possible_suggestion(
+                    format!("a member with a similar name exists: {}", quoted(similar)),
+                    span,
+                    name::display(similar),
+                );
+            }
+            if matches!(def.kind, DefKind::Enum { implicit: true }) {
+                diagnostic = diagnostic.with_note(
+                    "a member of an implicit enum is created only by making one, as in `Problem::NoPort{ … }`",
+                );
+            }
+            self.report(diagnostic);
+        }
+        None
+    }
+
     /// `Version{ "1.3" }`: a value of a type, made from a block. The block
     /// is checked against the type, or, for a distinct type, against its
     /// payload, and its value is then marked as the distinct type's.
@@ -455,10 +653,7 @@ impl Checker {
                 }
                 None => None,
             },
-            Some(Expr::Path(path)) => {
-                self.not_built(path.syntax(), "enum members");
-                None
-            }
+            Some(Expr::Path(path)) => self.path_type(&path, true),
             _ => None,
         };
         let Some(block) = expr.block() else {
@@ -645,6 +840,15 @@ impl Checker {
         }
         self.report(diagnostic);
     }
+}
+
+/// `name`, a type's name, as it is written: a member's as its enum's name
+/// and its own, each in backticks if it must be.
+pub(crate) fn shown_name(name: &str) -> String {
+    name.split("::")
+        .map(|part| name::display(part).into_owned())
+        .collect::<Vec<_>>()
+        .join("::")
 }
 
 /// Whether `ty` refers, outside any structure, to a declaration on `path`,

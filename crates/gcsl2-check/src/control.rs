@@ -165,10 +165,18 @@ impl Checker {
             let scrutinee_span = scrutinee_expr
                 .as_ref()
                 .map_or(span, |scrutinee| self.span(scrutinee.syntax()));
-            let diagnostic =
+            let mut diagnostic =
                 Diagnostic::error("this `match` does not handle every value", scrutinee_span)
                     .with_primary_label(format!("this can also be `{remaining}`"))
                     .with_help("add an arm for what is missing, or an `else` arm");
+            let open = remaining.members().iter().any(|member| {
+                matches!(member, Ty::Named(named) if matches!(named.def.kind, crate::ty::DefKind::Enum { .. }))
+            });
+            if open {
+                diagnostic = diagnostic.with_note(
+                    "an enum is open: code anywhere it can be seen can add a member, so a `match` over one needs an `else` arm",
+                );
+            }
             self.report(self.blame(diagnostic, &[scrutinee_span]));
             ok = false;
         }

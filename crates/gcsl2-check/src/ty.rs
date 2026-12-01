@@ -338,7 +338,7 @@ impl NamedTy {
         };
         Mark {
             id,
-            shown: self.def.name.clone(),
+            shown: crate::named::shown_name(&self.def.name).into(),
         }
     }
 }
@@ -1774,7 +1774,7 @@ impl fmt::Display for Ty {
             Ty::Lambda(lambda) => f.write_str(&lambda.shown),
             Ty::Any => f.write_str("Any"),
             Ty::Named(named) => {
-                f.write_str(&name::display(&named.def.name))?;
+                f.write_str(&crate::named::shown_name(&named.def.name))?;
                 write_args(f, &named.args)
             }
             Ty::Var(var) => f.write_str(&name::display(&var.name)),

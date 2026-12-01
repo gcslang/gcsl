@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"type T = enum\\nlet x = { type T::Local = Int\\nT::Local{ 1 } }\\nlet y: T::Local = x\\ny\")"
+---
+error: `T` has no member `Local`
+  ╭▸ input:4:11
+  │
+4 │ let y: T::Local = x
+  ╰╴          ━━━━━

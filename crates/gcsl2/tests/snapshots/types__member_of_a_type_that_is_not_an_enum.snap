@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"type Size = Int\\ntype Size::C = Int\\n1\")"
+---
+error: `Size` is not an enum
+  ╭▸ input:2:6
+  │
+2 │ type Size::C = Int
+  │      ━━━━
+  │
+  ╰ note: only an enum has members, as in `type Toolchain = enum { … }`

@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"type T = enum\\ntype T::A = { a: Int }\\nlet x: T::A = { a = 1 }\\nx\")"
+---
+error: `x` is declared as `T::A`, but its value is an object, `{ a: 1 }`
+  ╭▸ input:3:15
+  │
+3 │ let x: T::A = { a = 1 }
+  │        ┬───   ━━━━━━━━━
+  │        │
+  ╰╴       declared as `T::A` here

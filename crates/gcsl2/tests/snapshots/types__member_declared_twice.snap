@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"type E = enum\\ntype E::A = Int\\ntype E::A = String\\n1\")"
+---
+error: the member `E::A` is declared twice
+  ╭▸ input:3:9
+  │
+2 │ type E::A = Int
+  │         ─ first declared here
+3 │ type E::A = String
+  ╰╴        ━

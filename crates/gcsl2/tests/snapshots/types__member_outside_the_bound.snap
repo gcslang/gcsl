@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"type Toolchain = enum { root: Int }\\ntype Toolchain::C = { cc: Bool }\\n1\")"
+---
+error: a member of `Toolchain` must fit inside `{ root: Int }`, but this is `{ cc: Bool }`
+  ╭▸ input:2:21
+  │
+2 │ type Toolchain::C = { cc: Bool }
+  │                     ━━━━━━━━━━━━
+  │
+  ╰ note: the type after `enum` is the bound every member must fit

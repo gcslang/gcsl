@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"type Toolchain = enum\\nToolchain::D{ 1 }\")"
+---
+error: `Toolchain` has no member `D`
+  ╭▸ input:2:12
+  │
+2 │ Toolchain::D{ 1 }
+  ╰╴           ━

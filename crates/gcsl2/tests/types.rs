@@ -423,6 +423,72 @@ fn objects_compare_by_their_keys_and_values() {
     ]);
 }
 
+const TOOLCHAINS: &str = "type Toolchain = enum { [String]: Int | Bool }\ntype Toolchain::C = { root: Int; cc: Bool }\ntype Toolchain::Rust = { root: Int }\n";
+
+#[test]
+fn enums_are_open_families_of_distinct_types() {
+    let cases: Vec<(&str, &str)> = vec![
+        // A member is made like a distinct type's value, and is its payload.
+        (
+            "Toolchain::C{ root = 1; cc = true }",
+            "Toolchain::C{ root = 1; cc = true }",
+        ),
+        (
+            "let c = Toolchain::C{ root = 1; cc = true }\nc.root + 1",
+            "2",
+        ),
+        // The enum's name means any member.
+        (
+            "fn describe(t: Toolchain): String { match t { Toolchain::C => \"c at {t.root}\"; Toolchain::Rust => \"rust\"; else => \"other\" } }\n[describe(Toolchain::C{ root = 1; cc = true }), describe(Toolchain::Rust{ root = 2 })]",
+            "[\"c at 1\", \"rust\"]",
+        ),
+        (
+            "let all: List<Toolchain> = [Toolchain::C{ root = 1; cc = true }, Toolchain::Rust{ root = 2 }]\nfor t in all { [t is Toolchain, t is Toolchain::C] }",
+            "[[true, true], [true, false]]",
+        ),
+        // A value whose type is a union of members needs no `else`.
+        (
+            "let t: Toolchain::C | Toolchain::Rust = Toolchain::Rust{ root = 2 }\nmatch t { Toolchain::C => 1; Toolchain::Rust => 2 }",
+            "2",
+        ),
+        // Any code that can see the enum can add a member.
+        (
+            "let local = { type Toolchain::Zig = { root: Int }\nToolchain::Zig{ root = 3 } }\nlocal",
+            "Toolchain::Zig{ root = 3 }",
+        ),
+        // Equal payloads of different members are not equal values.
+        (
+            "Toolchain::Rust{ root = 1 } == Toolchain::Rust{ root = 1 }",
+            "true",
+        ),
+        (
+            "let a: Toolchain = Toolchain::Rust{ root = 1 }\nlet b: Toolchain = Toolchain::C{ root = 1; cc = true }\na == b",
+            "false",
+        ),
+    ];
+    for (text, expected) in cases {
+        let text = format!("{TOOLCHAINS}{text}");
+        assert_eq!(value(&text), expected, "`{text}`");
+    }
+    // An enum without a bound takes any member.
+    values(&[(
+        "type Any2 = enum\ntype Any2::N = Int\nAny2::N{ 3 }",
+        "Any2::N{ 3 }",
+    )]);
+}
+
+failures! {
+    match_over_an_open_enum_without_else: "type Toolchain = enum { root: Int }\ntype Toolchain::C = { root: Int; cc: Bool }\nfn f(t: Toolchain) { match t { Toolchain::C => 1 } }\nf(Toolchain::C{ root = 1; cc = true })",
+    member_outside_the_bound: "type Toolchain = enum { root: Int }\ntype Toolchain::C = { cc: Bool }\n1",
+    unknown_member: "type Toolchain = enum\nToolchain::D{ 1 }",
+    enum_made_itself: "type Toolchain = enum\nToolchain{ 1 }",
+    member_of_a_type_that_is_not_an_enum: "type Size = Int\ntype Size::C = Int\n1",
+    member_declared_twice: "type E = enum\ntype E::A = Int\ntype E::A = String\n1",
+    member_seen_outside_its_block: "type T = enum\nlet x = { type T::Local = Int\nT::Local{ 1 } }\nlet y: T::Local = x\ny",
+    enum_bound_by_a_trait: "type Shape = enum trait { fn area(): Float }\n1",
+    plain_object_given_a_member: "type T = enum\ntype T::A = { a: Int }\nlet x: T::A = { a = 1 }\nx",
+}
+
 failures! {
     key_declared_twice: "{ [80] = \"a\"; [80] = \"b\" }",
     computed_keys_that_are_equal: "let k = [1, 2]\n{ [k] = \"pair\"; [[1, 2.0]] = \"same\" }",

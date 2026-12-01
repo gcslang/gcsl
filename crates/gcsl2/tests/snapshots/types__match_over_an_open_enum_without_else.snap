@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"type Toolchain = enum { root: Int }\\ntype Toolchain::C = { root: Int; cc: Bool }\\nfn f(t: Toolchain) { match t { Toolchain::C => 1 } }\\nf(Toolchain::C{ root = 1; cc = true })\")"
+---
+error: this `match` does not handle every value
+  ╭▸ input:3:28
+  │
+3 │ fn f(t: Toolchain) { match t { Toolchain::C => 1 } }
+  │                            ━ this can also be `Toolchain`
+  │
+  ├ note: an enum is open: code anywhere it can be seen can add a member, so a `match` over one needs an `else` arm
+  ╰ help: add an arm for what is missing, or an `else` arm

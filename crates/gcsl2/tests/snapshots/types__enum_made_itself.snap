@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"type Toolchain = enum\\nToolchain{ 1 }\")"
+---
+error: an enum is not made itself: one of its members is, as in `Toolchain::Member{ … }`
+  ╭▸ input:2:1
+  │
+2 │ Toolchain{ 1 }
+  │ ━━━━━━━━━━━━━━
+  │
+  ╰ note: `Toolchain` means any of its members

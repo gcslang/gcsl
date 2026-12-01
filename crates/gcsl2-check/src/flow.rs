@@ -886,12 +886,7 @@ impl Checker {
                 }
                 None
             }
-            TypeExpr::Path(path) => {
-                if report {
-                    self.not_built(path.syntax(), "enum members");
-                }
-                None
-            }
+            TypeExpr::Path(path) => self.path_type(path, report),
             TypeExpr::Typeof(typeof_type) => {
                 if report {
                     self.not_built(typeof_type.syntax(), "`typeof` types");
