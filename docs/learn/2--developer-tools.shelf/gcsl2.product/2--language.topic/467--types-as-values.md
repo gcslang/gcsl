@@ -1,0 +1,135 @@
+---
+title: Types as Values
+type: concept
+description: How GCSL 2 types are values that can be held, passed, compared,
+  and tested against, how to write one as a value, what Type, Type<X>, and
+  typeof mean, and how a function is attached to a type's name.
+related:
+  - gcsl2/language/types
+  - gcsl2/language/declaring-types
+  - gcsl2/language/enums
+---
+
+A type is a value like any other. It can be held in a binding, passed to a
+function, compared with `==`, and used after `is` to test a value against
+it:
+
+```gcsl
+fn holds(value: Any, ty: Type): Bool { value is ty }
+[holds(1, Int), holds("a", Int), holds([1, 2], List<Int>)]    # [true, false, true]
+```
+
+## Writing a type as a value
+
+A type's name is a value wherever a value can be written: `Int`,
+`String`, a declared type's name, or an enum's member such as
+`Toolchain::C`. So are a name given types, such as `List<Int>`, and a
+union of these, such as `Int | String`.
+
+Any other type is written as a value after `type`: `type { width: Int }`,
+`type [Int, Int]`, `type 3`, or `type (Int): Int`. `type` takes the whole
+type after it, so `type 1 | 2` is the union of the two literal types.
+
+A type is shown as it is written:
+
+```gcsl
+[Int, List<String>, Int | None, type { width: Int }, type "debug"]    # [Int, List<String>, Int | None, { width: Int }, "debug"]
+```
+
+`List` alone, or a declared type that takes types without them, isn't a
+type, so it isn't a value either. A type parameter of a
+[generic function](~gcsl2/language/functions) isn't a value: the types a
+call gives it aren't kept while the program runs.
+
+## One name, one meaning
+
+Types and values share one set of names, so a name means a type or a
+value, never both. A later `let` can shadow a type's name, as it can any
+name. A type declared in a block that gives an object is a field of the
+object, unless it is declared with `let type`, so declaring a field of the
+same name is an error. See
+[Declaring Types](~gcsl2/language/declaring-types).
+
+A function can be attached to a type by declaring it beside the type, with
+the same name. Calling the type's name calls the function, which is how a
+type can have a constructor that checks or fills in its value:
+
+```gcsl
+let type Version = distinct String
+fn Version(text: String): Version {
+    Version{ if text == "" { "0" } else { text } }
+}
+[Version(""), Version("1.3"), Version{ "raw" }]    # [Version{ "0" }, Version{ "1.3" }, Version{ "raw" }]
+```
+
+`Version{ … }` still makes a value directly. A type with no function
+attached can't be called, so `Int(3)` is an error.
+
+## The types of types
+
+| Type | Values |
+|---|---|
+| `Type` | Every type |
+| `Type<X>` | Every type that fits inside `X`, such as `X` itself, a member of the enum `X`, or a literal type of `X` |
+
+The value `Int` is a `Type<Int>`, and also a `Type<Int | String>` and a
+`Type`. A function that takes a `Type<Toolchain>` can be given
+`Toolchain::C` or any other member, and a type parameter can take its type
+from a type given as a value:
+
+```gcsl
+type Toolchain = enum
+type Toolchain::C = { root: String }
+fn kind(of: Type<Toolchain>): String {
+    if of == Toolchain::C { "c" } else { "other" }
+}
+kind(Toolchain::C)    # "c"
+```
+
+## `typeof`
+
+`typeof e` is the type of the expression `e`, as a value. It can also be
+written where a type is expected, and then means that type:
+
+```gcsl
+let config = { jobs = 4 }
+let copy: typeof config = { jobs = 4; extra = true }
+[typeof config, copy]    # [{ jobs: 4 }, { jobs = 4 }]
+```
+
+A binding whose value is a type known before the program runs can be
+written where a type is expected too: after `let T = Int`, `let x: T = 3`
+declares an `Int`.
+
+## Testing against a type held in a binding
+
+`x is t`, where `t` is a binding that holds a type, tests `x` against
+whichever type `t` holds while the program runs. If `t` is a `Type<X>`,
+`x` is narrowed to `X` where the test is true:
+
+```gcsl
+fn twice(value: Any, ty: Type<Int>): Int {
+    if value is ty { value * 2 } else { 0 }
+}
+[twice(4, Int), twice("a", Int), twice(4, type 4)]    # [8, 0, 8]
+```
+
+A test against a type in a binding can look at the items of a list, which
+computes them, so `[1, "x"] is t` with `t` holding `List<Int>` is `false`.
+It can't tell callables apart by the types of their parameters, so a test
+whose type can be a callable type, on a value that can be a callable, is an
+error. See [Types](~gcsl2/language/types) for what tests can tell.
+
+## Comparing types
+
+`==` compares two types by the values they hold. An alias is equal to the
+type it names, a distinct type is not equal to its payload's type, and the
+order of a union's members doesn't matter:
+
+```gcsl
+let type Size = { width: Int }
+let type Version = distinct String
+[Size == type { width: Int }, Version == String, Int | String == String | Int, Int == type 1 | Int]    # [true, false, true, true]
+```
+
+A type can't be a key of an object.

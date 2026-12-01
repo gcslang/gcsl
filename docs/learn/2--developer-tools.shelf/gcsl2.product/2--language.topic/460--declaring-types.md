@@ -1,0 +1,177 @@
+---
+title: Declaring Types
+type: concept
+description: How GCSL 2's type declarations name types, take types as
+  parameters, and refer to themselves, how a distinct type makes values of
+  its own, and how an ascription gives an expression a type.
+related:
+  - gcsl2/language/types
+  - gcsl2/language/enums
+  - gcsl2/language/types-as-values
+---
+
+A type declaration gives a type a name. The name can then be used wherever
+a type can be written, and diagnostics show it as it is written:
+
+```gcsl
+type Size = { width: Int; height: Int }
+let size: Size = { width = 3; height = 4; depth = 5 }
+size    # { width = 3; height = 4 }
+```
+
+## Aliases
+
+A declaration such as `type Size = …` makes an alias: `Size` is the type it
+names, and an object given it loses the fields it doesn't list, as it would
+given `{ width: Int; height: Int }`. See [Types](~gcsl2/language/types).
+
+A type's name can be used anywhere in the block that declares it, including
+before the declaration, so types can be declared in whatever order reads
+best:
+
+```gcsl
+let modes: List<Mode> = ["debug"]
+type Mode = "debug" | "release"
+modes    # ["debug"]
+```
+
+A type declared in a block that gives an object is a field of the object,
+since a type is a value; see [Types as Values](~gcsl2/language/types-as-values).
+Declare it with `let type` to keep it local to the block, as `let` does for
+a value:
+
+```gcsl
+let type Port = Int
+http: Port = 80
+```
+
+The value of this file is `{ http = 80 }`. Without the `let`, it would be
+`{ Port = Port; http = 80 }`.
+
+## Types that take types
+
+A declaration can take types as parameters, written in angle brackets after
+its name. Each use gives it those types:
+
+```gcsl
+type Pair<A, B> = { first: A; second: B }
+let pair: Pair<Int, String> = { first = 1; second = "a" }
+pair.second    # "a"
+```
+
+A parameter can have a bound, written after a `:`. Each type given for it
+must fit inside the bound, and a bound can refer to the parameters before
+it:
+
+```gcsl
+type Setting<T, Initial: T> = { value: T; initial: Initial }
+let jobs: Setting<Int, 1> = { value = 8; initial = 1 }
+jobs.value - jobs.initial    # 7
+```
+
+A declaration that takes types can only be used with them: `Pair` alone is
+an error.
+
+## Types that refer to themselves
+
+A type can refer to itself, directly or through other declarations, as
+long as each reference is inside a structure such as an object or a list:
+
+```gcsl
+type Tree = { value: Int; children: List<Tree> }
+fn total(tree: Tree): Int {
+    let mut sum = tree.value
+    for child in tree.children { sum += total(child) }
+    sum
+}
+total({ value = 1; children = [{ value = 2; children = [] }] })    # 3
+```
+
+A field that can be `none` ends a chain, as in `type Node = { name: String;
+next: Node? }`. A declaration that is only itself, such as
+`type A = A | Int`, has no meaning, and is an error.
+
+A value tested against a type that refers to itself is tested as deep as it
+goes, and a value given one loses the fields it doesn't list at every
+depth.
+
+## Distinct types
+
+A distinct type has the same values as another type, its payload, but is a
+type of its own. Declare one with `distinct`, and make a value of it by
+writing the type's name and then the payload in braces:
+
+```gcsl
+let type Version = distinct String
+let type Rectangle = distinct { width: Int; height: Int }
+let release = Version{ "1.3" }
+let window = Rectangle{ width = 3; height = 4 }
+[release, window.width * window.height]    # [Version{ "1.3" }, 12]
+```
+
+When an object is the payload, its fields go in the braces, as they do in a
+block. A value shows its type when it is shown, as `Version{ "1.3" }` does.
+
+A value of a distinct type fits wherever its payload's type does, and
+operations treat it as its payload: `release + ".1"` is a string, and
+`window.width` reads the payload's field. A value of the payload's type
+doesn't fit the distinct type, so a plain string can't be passed where a
+`Version` is needed:
+
+```text
+error: `v` is declared as `Version`, but its value is a `String`
+  ╭▸ input.gcsl:2:18
+  │
+2 │ let v: Version = "1.3"
+  │        ┬──────   ━━━━━
+  │        │
+  ╰╴       declared as `Version` here
+```
+
+`is` tells a distinct value from a plain one, so `Version{ "1.3" } is
+Version` is `true` and `"1.3" is Version` is `false`. A distinct value is
+still in its payload's type: `Version{ "1.3" } is String` is `true`.
+
+`==` compares two values of one distinct type by their payloads. Comparing
+a distinct value with a plain one is an error, because they are never
+equal.
+
+A value given its payload's type, or a type with fewer fields, becomes a
+plain value of that type. A spread copies the payload's fields, so
+`{ ...window; depth = 1 }` is a plain object.
+
+A distinct type's payload can itself be a distinct type, and its values
+then carry both: `Stable{ Version{ "2" } }` is a `Stable` and a `Version`.
+
+## Giving an expression a type
+
+An ascription gives an expression a type, written after it with a `:`, in
+parentheses. The expression must fit the type, and its value then has that
+type:
+
+```gcsl
+let mut jobs = (1: Int)
+jobs := jobs + 1
+let window = { width = 3; height = 4 }
+[jobs, (window: { width: Int })]    # [2, { width = 3 }]
+```
+
+Without the ascription, `jobs` would have the literal type `1` until it was
+changed. An object given a type this way loses the fields the type doesn't
+list, as it does when a binding's type is written. A field written in
+place that the type would lose is reported as a likely typo.
+
+An ascription is never a cast: an expression that doesn't fit the type is
+an error, and a plain value can't be given a distinct type this way:
+
+```text
+error: this is a `String`, which does not fit `Version`
+  ╭▸ input.gcsl:2:2
+  │
+2 │ ("1": Version)
+  │  ━━━  ─────── the type it is given
+  │
+  ╰ note: a type written for an expression must be one it fits
+```
+
+Make a value of a distinct type with its name and braces instead.
