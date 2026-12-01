@@ -294,6 +294,7 @@ impl<'a> Loader<'a> {
             files,
             parent: None,
             directory: false,
+            shared: None,
         });
         self.info.push(UnitInfo {
             top: None,
@@ -322,6 +323,7 @@ impl<'a> Loader<'a> {
             files,
             parent: None,
             directory: false,
+            shared: None,
         });
         self.info.push(UnitInfo {
             top,
@@ -350,6 +352,7 @@ impl<'a> Loader<'a> {
             files,
             parent,
             directory: true,
+            shared: None,
         });
         self.info.push(UnitInfo {
             top: dir.top.clone(),

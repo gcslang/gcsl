@@ -59,6 +59,7 @@ mod keys;
 mod list;
 mod module;
 mod named;
+mod shared;
 mod string;
 mod suggest;
 mod test;
@@ -71,6 +72,7 @@ use gcsl2_runtime::ir::{NodeId, NodeKind, Program, ProgramBuilder, Slot, SlotRef
 use gcsl2_syntax::{Parse, SyntaxNode};
 
 pub use module::{Declarations, Modules, Unit, UnitFile, UnitId, declarations};
+pub use shared::{Export, Member, Shared, export_of, exports_of, share};
 pub use ty::{DefKind, FnTy, Literal, NamedTy, ObjectTy, ParamTy, Ty, TypeDef, TypeVar};
 
 use crate::block::{BindingId, Scopes, Version};
@@ -120,6 +122,7 @@ pub fn check(file: FileId, parse: &Parse, prelude: Option<(FileId, &Parse)>) -> 
         parent: None,
         directory: false,
         declarations: None,
+        shared: None,
     });
     check_program(modules, unit, file, prelude)
 }

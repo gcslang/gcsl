@@ -111,10 +111,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gcsl2_diagnostics::{Diagnostic, FileId, Span, TextRange};
-use gcsl2_syntax::ast::{Expr, Import, ImportPath, Stmt, StringPart};
+use gcsl2_syntax::ast::{Expr, Import, ImportPath, Stmt};
 use gcsl2_syntax::{Parse, SyntaxKind, SyntaxNode};
 
 use crate::block::{BindingId, BindingInfo, Scope};
+use crate::shared::{Export, Member, Shared};
 use crate::{Checker, SlotAt, Typed};
 
 /// Identifies a [`Unit`] of [`Modules`].
@@ -161,6 +162,11 @@ pub struct Unit {
     /// answer is: found from their syntax when the program is checked
     /// otherwise. See [`declarations`].
     pub declarations: Option<Arc<Declarations>>,
+    /// What it shares, with what its `export`s add, if it is known
+    /// already: worked out for every unit at once when the program is
+    /// checked otherwise, unless every unit's is known. See
+    /// [`shared`](crate::shared).
+    pub shared: Option<Arc<Shared>>,
 }
 
 /// A program's units, and where its imports lead.
@@ -438,11 +444,22 @@ fn place(index: usize) -> u32 {
 pub struct Declarations {
     /// The names its files declare publicly at their top level, and where:
     /// the last place of each name, in the order of those places.
-    public: Vec<(Arc<str>, Span)>,
+    pub(crate) public: Vec<(Arc<str>, Span)>,
     /// Its statements in the order they are checked, each as its file's
     /// place among the unit's files, and its place among that file's
     /// statements: see [`order`].
-    order: Vec<(u32, u32)>,
+    pub(crate) order: Vec<(u32, u32)>,
+    /// Whether any of its statements is an `export`, so that it may share
+    /// more than it declares: see [`shared`](crate::shared).
+    pub(crate) exports: bool,
+}
+
+impl Declarations {
+    /// Whether any of the unit's statements is an `export`, so that it may
+    /// share more than its files declare.
+    pub fn exports(&self) -> bool {
+        self.exports
+    }
 }
 
 /// What `files`, a unit's files, each with its syntax tree, in the
@@ -464,9 +481,15 @@ pub fn declarations(files: &[(FileId, &Parse)]) -> Declarations {
         .collect();
     let mut public: Vec<(Arc<str>, Span)> = public.into_iter().collect();
     public.sort_by_key(|(_, span)| (span.file.index(), span.range.start()));
+    let exports = files.iter().any(|(_, statements)| {
+        statements
+            .iter()
+            .any(|statement| matches!(statement, Stmt::Import(import) if import.is_export()))
+    });
     Declarations {
         public,
         order: order(&files),
+        exports,
     }
 }
 
@@ -820,6 +843,7 @@ impl Checker {
     /// documentation](self).
     pub(crate) fn declare_units(&mut self) {
         let modules = self.modules.clone();
+        let mut all_found = Vec::new();
         for (_, unit) in modules.units() {
             let found = unit.declarations.clone().unwrap_or_else(|| {
                 let files: Vec<(FileId, &Parse)> = unit
@@ -860,8 +884,9 @@ impl Checker {
                 guards: Vec::new(),
                 exports: Vec::new(),
             });
+            all_found.push(found);
         }
-        self.add_exported_names();
+        self.add_exported_names(&all_found);
         // Parents first, so that a unit's types can be declared in terms of
         // those of the directories above it.
         let mut ids: Vec<UnitId> = modules.units().map(|(id, _)| id).collect();
@@ -917,68 +942,56 @@ impl Checker {
         self.builder.open_only(vec![root])
     }
 
-    /// Adds to each unit's public names those its `export`s share, until
-    /// there are no more: an `export *` shares what the unit it names
-    /// shares, which can be shared by an `export` too.
-    fn add_exported_names(&mut self) {
-        let mut exports: Vec<(UnitId, FileId, Import)> = Vec::new();
-        for (index, state) in self.units.iter().enumerate() {
-            for (file, statement) in &state.statements {
-                if let Stmt::Import(import) = statement
-                    && import.is_export()
-                {
-                    exports.push((UnitId(index as u32), *file, import.clone()));
-                }
+    /// Adds to each unit's public names those its `export`s share: given
+    /// with every unit, or, if one is not, worked out for every unit at
+    /// once, from `found`, what each declares. See
+    /// [`shared`](crate::shared).
+    fn add_exported_names(&mut self, found: &[Arc<Declarations>]) {
+        let modules = self.modules.clone();
+        let given: Option<Vec<Arc<Shared>>> = modules
+            .units()
+            .map(|(_, unit)| unit.shared.clone())
+            .collect();
+        let shared: Vec<Arc<Shared>> = match given {
+            Some(given) => given,
+            None => {
+                let exports: Vec<Vec<Export<UnitId>>> = self
+                    .units
+                    .iter()
+                    .map(|state| {
+                        state
+                            .statements
+                            .iter()
+                            .filter_map(|(file, statement)| match statement {
+                                Stmt::Import(import) if import.is_export() => {
+                                    let target = import.path().and_then(|path| {
+                                        modules.target(Span::new(*file, path.syntax().text_range()))
+                                    });
+                                    let target = target
+                                        .map(|target| (target, modules.unit(target).directory));
+                                    Some(crate::shared::export_of(*file, import, target))
+                                }
+                                _ => None,
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let members: Vec<Member<'_, UnitId>> = modules
+                    .units()
+                    .map(|(id, _)| Member {
+                        key: id,
+                        declarations: &found[id.index()],
+                        exports: &exports[id.index()],
+                    })
+                    .collect();
+                crate::shared::share(&members, &std::collections::BTreeMap::new())
+                    .into_iter()
+                    .map(Arc::new)
+                    .collect()
             }
-        }
-        loop {
-            let mut added = false;
-            for (unit, file, import) in &exports {
-                let Some(path) = import.path() else {
-                    continue;
-                };
-                let path_span = Span::new(*file, path.syntax().text_range());
-                let target = self.modules.target(path_span);
-                let mut names: Vec<(Arc<str>, Span)> = Vec::new();
-                if !import.has_from() {
-                    let name = match import.alias() {
-                        Some(alias) => alias
-                            .text()
-                            .map(|text| (text, Span::new(*file, alias.syntax().text_range()))),
-                        None => self.bound_name(&path, target).map(|text| (text, path_span)),
-                    };
-                    names.extend(name.map(|(text, span)| (text.into(), span)));
-                } else if import.star().is_some() {
-                    if let Some(target) = target {
-                        names.extend(
-                            self.units[target.index()]
-                                .public
-                                .keys()
-                                .map(|name| (name.clone(), path_span)),
-                        );
-                    }
-                } else {
-                    for item in import.items() {
-                        let shown = item.alias().or_else(|| item.name());
-                        if let Some(shown) = shown
-                            && let Some(text) = shown.text()
-                        {
-                            names
-                                .push((text.into(), Span::new(*file, shown.syntax().text_range())));
-                        }
-                    }
-                }
-                let public = &mut self.units[unit.index()].public;
-                for (name, span) in names {
-                    if let std::collections::hash_map::Entry::Vacant(entry) = public.entry(name) {
-                        entry.insert(span);
-                        added = true;
-                    }
-                }
-            }
-            if !added {
-                break;
-            }
+        };
+        for (state, shared) in self.units.iter_mut().zip(shared) {
+            state.public = shared.public.iter().cloned().collect();
         }
     }
 
@@ -1013,28 +1026,8 @@ impl Checker {
     /// has no `as`: the path's last segment, without the extension of a
     /// file that stands alone.
     pub(crate) fn bound_name(&self, path: &ImportPath, target: Option<UnitId>) -> Option<String> {
-        let text = match path.unquoted() {
-            Some(text) => text,
-            None => path
-                .string()?
-                .parts()
-                .map(|part| match part {
-                    StringPart::Text(token) => token.text().to_owned(),
-                    StringPart::Interpolation(_) => String::new(),
-                })
-                .collect(),
-        };
-        let last = text
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()?
-            .trim_matches('`');
         let lone = target.is_some_and(|target| !self.modules.unit(target).directory);
-        let name = match last.rsplit_once('.') {
-            Some((stem, _)) if lone => stem,
-            _ => last,
-        };
-        (!name.is_empty() && name != "." && name != "..").then(|| name.to_owned())
+        crate::shared::bound_name(path, lone)
     }
 
     /// Binds what `import` imports in the current scope: privately to its
