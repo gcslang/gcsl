@@ -1,9 +1,10 @@
 ---
 title: Types
 type: concept
-description: How GCSL 2 types values as sets, what none, unions, and literal
-  types are, why an inferred type never constrains, when a literal's type
-  widens, and how is, ==, and match narrow a value's type.
+description: How GCSL 2 types values as sets, how to write a type, what
+  none, unions, optional values, object types, and literal types are, why an
+  inferred type never constrains, how objects lose extra fields, and how is,
+  ==, and match narrow a value's type.
 related:
   - gcsl2/language/if-and-match
   - gcsl2/language/bindings
@@ -25,12 +26,43 @@ number to a boolean are found without running anything.
 | `String` | Unicode text. See [Strings](~gcsl2/language/strings). |
 | `None` | The single value `none` |
 | `List<T>` | Lists of `T`. See [Lists and Ranges](~gcsl2/language/lists-and-ranges). |
+| `[A, B]` | Lists of two items, the first an `A` and the second a `B` |
 | A range | Ranges of integers, such as `0..10` |
-| `{ a: Int; b: Bool }` | Objects with those fields. See [Objects](~gcsl2/language/objects). |
+| `{ a: Int; b: Bool }` | Objects with at least those fields. See [Object types](#object-types). |
+| `A \| B` | The values of `A` and those of `B`. See [Unions](#unions). |
+| `T?` | `T` or `none`. See [Optional values](#optional-values). |
+| `Any` | Every value |
+| `Never` | No values |
 
-A binding's type can be written after its name, as in `let ratio: Float =
-1`. The types that can be written there are `Int`, `Float`, `Bool`,
-`String`, and `None`.
+A literal, such as `"debug"` or `3`, is a type too. See
+[Literal types](#literal-types).
+
+## Writing a type
+
+A binding's type can be written after its name, and the binding then
+holds only values of that type:
+
+```gcsl
+let modes: List<"debug" | "release"> = ["debug"]
+let size: { width: Int; height: Int } = { width = 3; height = 4 }
+let port: Int? = none
+```
+
+A written type is kept exactly as it is written, and diagnostics show it
+that way.
+
+`Any` holds every value, but allows nothing to be done with one except
+holding it and passing it on. To use the value, first find out what it is
+with `is`, which narrows it:
+
+```gcsl
+let setting: Any = 8080
+let port = if setting is Int { setting } else { 80 }
+port    # 8080
+```
+
+`Never` holds no values. It is the type of an expression that never gives
+one, such as `break`.
 
 ## `none` and `{}`
 
@@ -54,17 +86,72 @@ A union allows only what every one of its members allows. `found + 1` is an
 error, because `none + 1` would be. To use `found` as a number, first check
 that it is one; see [Narrowing](#narrowing) below.
 
-A union is kept simple while the checker works: `1 | Int` is `Int`, and
-`true | false` is `Bool`.
+The unions the checker works out are kept simple: `1 | Int` is `Int`, and
+`true | false` is `Bool`. A union that is written is kept as written, so
+`"debug" | String` still says `"debug"`.
 
-A union of objects that have the same fields, in the same order, can be
-used as one object whose fields have the union of their types:
+A field that every member of a union of objects has can be read. Its type
+is the union of the members' types for it:
 
 ```gcsl
 let mirrored = false
-let source = if mirrored { { kind = "git" } } else { { kind = "tarball" } }
+let source = if mirrored { { kind = "git"; url = "https://example.com/a.git" } } else { { kind = "tarball"; path = "a.tar" } }
 source.kind    # "tarball", of the type "git" | "tarball"
 ```
+
+A field that only some members have can't be read until the value is
+narrowed to them; see [Narrowing](#narrowing).
+
+## Optional values
+
+`T?` is short for `T | None`: a value that might be missing. Two operators
+work with one:
+
+- `a?.b` reads the field `b` of `a`, unless `a` is `none`, in which case it
+  gives `none`.
+- `a ?? b` gives `a`, unless `a` is `none`, in which case it gives `b`. `b`
+  is computed only then.
+
+```gcsl
+let config = if true { { port = 8080 } } else { none }
+let port = config?.port ?? 80
+port    # 8080
+```
+
+Reading a field with `.` from a value that might be `none` is an error.
+`??` groups to the right, so `a ?? b ?? c` tries each in turn, and binds
+more tightly than a comparison, so `x ?? 0 == 0` compares `x ?? 0`.
+
+Comparing with `none` narrows a value too: inside `if x != none { … }`,
+`x` isn't `none`.
+
+## Object types
+
+An object type lists fields and their types: `{ width: Int; height: Int
+}`. Object types are structural: any object with those fields has the
+type, however it was made. They are also open: an object with more fields
+fits, and the order of the fields doesn't matter.
+
+An object given a type with fewer fields loses the others, and becomes
+exactly that type:
+
+```gcsl
+let size: { width: Int; height: Int } = { width = 3; height = 4; depth = 5 }
+size    # { width = 3; height = 4 }
+```
+
+So a value always has exactly the fields its type says. Losing a field
+computes nothing: the new object shares the original's values. Fields of
+objects inside lists and other objects are dropped too, and an integer
+becomes a float wherever a `Float` is expected:
+
+```gcsl
+let points: List<{ x: Float }> = [{ x = 1; label = "a" }, { x = 2.5 }]
+points    # [{ x = 1.0 }, { x = 2.5 }]
+```
+
+An object given a union of object types takes the fields of the member it
+has the most fields of.
 
 ## Literal types
 
@@ -83,12 +170,14 @@ Knowing the exact values lets `match` check that every one is handled:
 `source.kind` can only be `"git"`, so one arm is enough. See
 [If and Match](~gcsl2/language/if-and-match).
 
-Literal types widen to the type they belong to where a value stands for
-many values:
+A list literal's items keep their literal types too: `["a", "b"]` has the
+type `["a", "b"]`, which fits `List<"a" | "b">` and `List<String>`. See
+[Lists and Ranges](~gcsl2/language/lists-and-ranges).
 
-- a list's items: `["a", "b"]` is a `List<String>`;
-- a binding a loop changes: after the loop, its type is widened, as
-  [Bindings](~gcsl2/language/bindings) explains.
+Literal types widen to the type they belong to where a value stands for
+values that change: after a loop, a binding the loop changes has its type
+widened, as [Bindings](~gcsl2/language/bindings) explains. So does a list
+built up in a loop.
 
 A field replaced by a spread is checked against its widened type, so
 `mode = "release"` can replace `mode = "debug"`. See
@@ -138,7 +227,17 @@ These conditions narrow a binding written as a name:
 | `x != literal` | `x` is not that value | `x` is that value |
 
 `literal` can be a number, a string without interpolations, `true`,
-`false`, or `none`, on either side of the comparison. `not` swaps what a
+`false`, or `none`, on either side of the comparison.
+
+`x` can also be a field of a name, as in `source.kind`, or a field of a
+field. Then the name is narrowed, to the members of its union whose field
+can be the value:
+
+```gcsl
+let source = if false { { kind = "git"; url = "https://example.com/a.git" } } else { { kind = "tarball"; path = "a.tar" } }
+let place = if source.kind == "git" { source.url } else { source.path }
+place    # "a.tar"
+``` `not` swaps what a
 condition tells. In `a and b`, what `a` tells when true holds while `b` is
 checked, and in `a or b`, what `a` tells when false does:
 
@@ -169,8 +268,8 @@ binding ends it.
 
 ## `is`
 
-`x is T` tests whether `x`'s value is in the type `T`. `T` is a type name,
-a literal, or a union of them:
+`x is T` tests whether `x`'s value is in the type `T`, which can be any
+type:
 
 ```gcsl
 let found = if true { 3 } else { none }
@@ -179,3 +278,13 @@ found is Int | String    # true
 
 A test looks at the value alone: `1 is Float` is `false`, though `1` can be
 used where a `Float` is expected.
+
+A test against an object type looks at the object's fields: the object
+must have each one, and its value must be in the field's type. A test
+against a tuple type looks at the list's length and items. Either computes
+the fields and items it looks at, and no more than the answer needs.
+
+The types of a list's items and of a callable's parameters can't be
+tested: a list would have to be computed in full. A test that only they
+could decide, such as telling a `List<Int>` from a `List<String>`, is an
+error.

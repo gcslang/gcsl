@@ -1,9 +1,9 @@
 ---
 title: Lists and Ranges
 type: reference
-description: How GCSL 2 makes lists and ranges, reads items and slices,
-  joins and compares lists, and looks for an item with in, and why an item
-  is computed only when it is needed.
+description: How GCSL 2 makes lists and ranges, what a list literal's type
+  is, how it reads items and slices, joins and compares lists, and looks for
+  an item with in, and why an item is computed only when it is needed.
 related:
   - gcsl2/language/strings
   - gcsl2/language/loops
@@ -34,9 +34,40 @@ let base = ["-O2"]
 let all = [...base, "-g", ...base]    # ["-O2", "-g", "-O2"]
 ```
 
-A list's type is `List<T>`, where `T` is the type of its items. A list of
-items of different types has their union: `[1, "a"]` is a
-`List<Int | String>`. See [Types](~gcsl2/language/types).
+## A list's type
+
+`List<T>` is the type of lists whose items are all of type `T`. A list of
+items of different types has their union: `List<Int | String>`.
+
+A list literal has a more exact type, a tuple type, which gives the type of
+each item in turn. The items keep their literal types:
+
+| Expression | Type |
+|---|---|
+| `["debug", "release"]` | `["debug", "release"]` |
+| `[1, "a"]` | `[1, "a"]` |
+| `[]` | `[]` |
+
+A tuple type fits a list type whose item type every item fits, so
+`["debug", "release"]` can be given where a `List<"debug" | "release">` or
+a `List<String>` is expected. Joining or spreading tuples gives a tuple.
+
+Because a tuple's length is known before the program runs, so is whether
+an index or a pattern fits it: `[1, 2][5]` is reported without running
+anything. `for` over a tuple gives each item's own type:
+
+```gcsl
+for mode in ["debug", "release"] {
+    match mode {
+        "debug" => "-O0"
+        "release" => "-O2"
+    }
+}    # ["-O0", "-O2"]
+```
+
+A list built up in a loop, and a list written with a type such as
+`List<String>`, has a list type, and its length is checked when the
+program runs. See [Types](~gcsl2/language/types).
 
 ## Each item is computed when it is needed
 
@@ -62,7 +93,7 @@ either end is an error.
 |---|---|
 | `[10, 20, 30][0]` | `10` |
 | `[10, 20, 30][-1]` | `30` |
-| `[10, 20, 30][3]` | An error: the list has 3 items |
+| `[10, 20, 30][3]` | An error, found before the program runs: the list has 3 items |
 
 The `[` of an index must be on the same line as what it indexes. A line
 that starts with `[` starts a new statement, which makes a list.

@@ -76,12 +76,32 @@ let fetch = match source {
 }
 ```
 
-Arms are separated by line breaks or `;`. An arm's type can be:
+Arms are separated by line breaks or `;`. An arm's type can be any type,
+such as:
 
 - a type name: `Int`, `Float`, `Bool`, `String`, or `None`;
 - a literal: a number, a string, `true`, `false`, or `none`;
+- an object type, which takes objects with those fields, of those types:
+  `{ kind: "git" }`;
+- a tuple type, which takes lists of that length: `[Int, Int]`;
 - a union of these: `1 | 2 | 3`, `String | None`;
 - `else`, which takes whatever the arms above did not.
+
+An object type tells apart objects that differ in a field, even when the
+objects were never given a type:
+
+```gcsl
+let sources = [{ kind = "git"; url = "https://example.com/a.git" }, { kind = "tarball"; path = "a.tar" }]
+for source in sources {
+    match source {
+        { kind: "git" } => "clone {source.url}"
+        { kind: "tarball" } => "unpack {source.path}"
+    }
+}    # ["clone https://example.com/a.git", "unpack a.tar"]
+```
+
+Testing an arm computes only the fields it looks at. See
+[Types](~gcsl2/language/types) for what a test can tell apart.
 
 An arm's value is an expression. To change a binding in an arm, put the
 assignment in braces: `Int => { total += 1 }`.
@@ -116,8 +136,8 @@ error: this `match` does not handle every value
 ```
 
 An `Int` or a `String` matched against some literals still needs an arm
-for the rest, such as `Int` or `else`. A list or an object can only be
-taken by `else`.
+for the rest, such as `Int` or `else`. Objects are handled member by
+member: with the sources above, an arm for each `kind` is enough.
 
 An arm that can never run, because the value is never of its type or the
 arms above took all of it, is a warning. An arm is not warned about when
