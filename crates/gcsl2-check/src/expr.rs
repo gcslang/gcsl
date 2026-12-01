@@ -248,14 +248,21 @@ impl Checker {
                 } else {
                     format!("this is {}", object.ty.with_article())
                 };
-                Diagnostic::error(
+                let diagnostic = Diagnostic::error(
                     format!(
                         "`.` reads a field of an object, not of {}",
                         member.with_article()
                     ),
                     name_span,
                 )
-                .with_label(object.span, what)
+                .with_label(object.span, what);
+                if *member == Ty::Any {
+                    diagnostic.with_help(
+                        "a value of type `Any` can only be passed on until `is` tells its type, as in `if x is { name: String } { … }`",
+                    )
+                } else {
+                    diagnostic
+                }
             };
             self.report(self.blame(diagnostic, &[object.span]));
             return None;
@@ -418,6 +425,34 @@ impl Checker {
     /// `x` is later made.
     pub(crate) fn binary_op(&mut self, op: BinaryOp, operands: &Operands, span: Span) -> Typed {
         let (left, right) = (&operands.left, &operands.right);
+        // A lambda's parameter with no type yet takes the type the other
+        // operand's says.
+        for (unknown, known) in [(left, right), (right, left)] {
+            if unknown.ty != Ty::Error || known.ty == Ty::Error {
+                continue;
+            }
+            let wanted = match op {
+                BinaryOp::And | BinaryOp::Or => Some(Ty::Bool),
+                BinaryOp::Coalesce => None,
+                BinaryOp::In | BinaryOp::NotIn if std::ptr::eq(unknown, left) => known.ty.as_list(),
+                BinaryOp::In | BinaryOp::NotIn => None,
+                _ => Some(known.ty.clone()),
+            };
+            if let Some(wanted) = wanted {
+                self.note_use(unknown.span, &wanted);
+            }
+            // On trial, the operation gives what it would with the other
+            // operand's type, so that what follows learns from it too.
+            if self.probe.is_some() {
+                let ty = match op {
+                    BinaryOp::And | BinaryOp::Or | BinaryOp::In | BinaryOp::NotIn => Ty::Bool,
+                    BinaryOp::Div if known.ty.num_kind().is_some() => Ty::Float,
+                    _ => known.ty.widen(),
+                };
+                // The node is never run: checking on trial is undone.
+                return Typed::new(self.add(NodeKind::Unreachable, span), ty);
+            }
+        }
         let short_circuits = matches!(op, BinaryOp::And | BinaryOp::Or | BinaryOp::Coalesce);
         if left.ty == Ty::Never || (right.ty == Ty::Never && !short_circuits) {
             return self.diverge(&[left.node, right.node], span);
@@ -547,6 +582,13 @@ impl Checker {
             return self.diverge(&[operands[0].node, operands[1].node], span);
         }
 
+        for pair in operands.windows(2) {
+            if pair[0].ty == Ty::Error && pair[1].ty != Ty::Error {
+                self.note_use(pair[0].span, &pair[1].ty);
+            } else if pair[1].ty == Ty::Error && pair[0].ty != Ty::Error {
+                self.note_use(pair[1].span, &pair[0].ty);
+            }
+        }
         let mut comparisons = Vec::with_capacity(ops.len());
         for (index, op) in ops.iter().enumerate() {
             let (left, right) = (&operands[index], &operands[index + 1]);

@@ -315,7 +315,7 @@ struct Round {
 }
 
 /// What [`Checker::checkpoint`] records.
-struct Checkpoint {
+pub(crate) struct Checkpoint {
     builder: gcsl2_runtime::ir::Checkpoint,
     diagnostics: usize,
     bindings: usize,
@@ -910,8 +910,9 @@ impl Checker {
     }
 
     /// The point checking has reached, to go back to with
-    /// [`restore`](Self::restore) after checking a loop's body on trial.
-    fn checkpoint(&self) -> Checkpoint {
+    /// [`restore`](Self::restore) after checking code on trial, as a
+    /// loop's body or a lambda's is.
+    pub(crate) fn checkpoint(&self) -> Checkpoint {
         Checkpoint {
             builder: self.builder.checkpoint(),
             diagnostics: self.diagnostics.len(),
@@ -925,7 +926,7 @@ impl Checker {
     /// bindings made since. Changes to the versions of bindings from before
     /// it are undone by [`branch`](Self::branch), in which a loop's body is
     /// checked.
-    fn restore(&mut self, checkpoint: Checkpoint) {
+    pub(crate) fn restore(&mut self, checkpoint: Checkpoint) {
         self.builder.restore(checkpoint.builder);
         self.diagnostics.truncate(checkpoint.diagnostics);
         self.scopes.bindings.truncate(checkpoint.bindings);

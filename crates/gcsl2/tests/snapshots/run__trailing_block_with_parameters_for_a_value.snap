@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"fn f(x: { a: Int }) { x }\\nf() { y => { a = y } }\")"
+---
+error: the parameter `x` is not a callable, so this block cannot have parameters
+  ╭▸ input:2:7
+  │
+2 │ f() { y => { a = y } }
+  │       ━
+  │
+  ╰ note: the parameter `x` is `{ a: Int }`

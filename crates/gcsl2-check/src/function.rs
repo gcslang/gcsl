@@ -135,6 +135,15 @@ enum BodySyntax {
     Expr(Expr),
 }
 
+/// What checking a lambda's body on trial found about the parameters
+/// whose types nothing gave: the type the first use of each wanted.
+#[derive(Default)]
+pub(crate) struct Probe {
+    /// Each such parameter's index and binding, and what it was wanted
+    /// as, if anything.
+    params: Vec<(usize, BindingId, Option<Ty>)>,
+}
+
 /// A callable that has been checked: its body and type, or, if it is
 /// wrong, its type if that is known.
 type CheckedFunction = Result<(BodyId, Arc<FnTy>), Option<Arc<FnTy>>>;
@@ -150,6 +159,11 @@ struct FunctionSpec {
     body: BodySyntax,
     /// The definition it is, if it is one.
     def: Option<DefId>,
+    /// For a lambda, the types its parameters' first uses want, found on
+    /// trial, by parameter.
+    inferred: Vec<Option<Ty>>,
+    /// Whether it is checked on trial, to find those types.
+    probing: bool,
     span: Span,
 }
 
@@ -417,6 +431,8 @@ impl Checker {
             pure: syntax.arrow().is_none(),
             body: BodySyntax::Block(body),
             def: Some(id),
+            inferred: Vec::new(),
+            probing: false,
             span: self.span(syntax.syntax()),
         };
         let (checked, reads) = self.function(spec);
@@ -633,8 +649,13 @@ impl Checker {
                     .as_ref()
                     .and_then(|expected| expected.params.get(index))
                     .map(|param| param.ty.clone());
-                let ty = match (ty, expected) {
+                let inferred = spec.inferred.get(index).cloned().flatten();
+                let probed = spec.probing && ty.is_none() && expected.is_none();
+                let ty = match (ty, expected.or(inferred)) {
                     (Some(ty), _) | (None, Some(ty)) => ty,
+                    // On trial, a parameter nothing gives a type to is wrong,
+                    // so that its uses are accepted, and noted.
+                    (None, None) if probed => Ty::Error,
                     (None, None) if lambda => Ty::Any,
                     (None, None) => {
                         let shown = match param.pattern() {
@@ -669,7 +690,11 @@ impl Checker {
                     _ => None,
                 };
                 if let Some(pattern) = param.pattern() {
+                    let binding = BindingId(this.scopes.bindings.len());
                     this.declare_pattern(&pattern, Some(slot), value_ty);
+                    if let (true, Some(probe), Pattern::Name(_)) = (probed, &mut this.probe, &pattern) {
+                        probe.params.push((index, binding, None));
+                    }
                 }
                 let escaping = param.escaping().is_some();
                 if escaping && !matches!(ty, Ty::Function(_) | Ty::Error) {
@@ -823,6 +848,43 @@ impl Checker {
         };
         let declaring = self.declaring.take();
         let control = std::mem::take(&mut self.control);
+        // A parameter that nothing gives a type to takes the type its first
+        // use wants, found by checking the body on trial. A lambda inside
+        // one being checked on trial takes `Any` there.
+        let untyped = params.as_ref().is_some_and(|list| {
+            list.params().enumerate().any(|(index, param)| {
+                param.ty().is_none()
+                    && expected
+                        .as_ref()
+                        .is_none_or(|expected| expected.params.get(index).is_none())
+            })
+        });
+        let mut inferred: Vec<Option<Ty>> = Vec::new();
+        if untyped && self.probe.is_none() {
+            let checkpoint = self.checkpoint();
+            self.probe = Some(Probe::default());
+            let trial = FunctionSpec {
+                params: params.clone(),
+                expected: expected.clone(),
+                result: None,
+                pure: true,
+                body: BodySyntax::Expr(body.clone()),
+                def: None,
+                inferred: Vec::new(),
+                probing: true,
+                span,
+            };
+            // Only what the trial noted is kept.
+            let _ = self.function(trial);
+            let probe = self.probe.take().unwrap_or_default();
+            self.restore(checkpoint);
+            for (index, _, wanted) in probe.params {
+                if inferred.len() <= index {
+                    inferred.resize(index + 1, None);
+                }
+                inferred[index] = wanted;
+            }
+        }
         let spec = FunctionSpec {
             params,
             expected,
@@ -830,6 +892,8 @@ impl Checker {
             pure: true,
             body: BodySyntax::Expr(body),
             def: None,
+            inferred,
+            probing: false,
             span,
         };
         let (checked, _) = self.function(spec);
@@ -1187,6 +1251,18 @@ impl Checker {
                         next += 1;
                     } else if rest.is_some() {
                         rest_args.push(arg.clone());
+                    } else if let Some(block_param) = block_param {
+                        self.report(
+                            Diagnostic::error(
+                                format!(
+                                    "the block after the arguments gives {}, so this argument has no parameter left",
+                                    param_name(&params[block_param], block_param)
+                                ),
+                                arg_span,
+                            )
+                            .with_note(format!("it is `{function}`")),
+                        );
+                        ok = false;
                     } else {
                         let mut diagnostic = Diagnostic::error(
                             format!(
@@ -1297,16 +1373,23 @@ impl Checker {
                         Some(&param.ty),
                         span,
                     )
-                } else {
-                    if let Some(params) = block.params() {
-                        self.report(Diagnostic::error(
+                } else if let Some(params) = block.params() {
+                    self.report(
+                        Diagnostic::error(
                             format!(
                                 "{} is not a callable, so this block cannot have parameters",
                                 param_name(param, 0)
                             ),
                             self.span(params.syntax()),
-                        ));
-                    }
+                        )
+                        .with_note(format!(
+                            "{} is `{}`",
+                            param_name(param, 0),
+                            param.ty
+                        )),
+                    );
+                    return (None, false, false);
+                } else {
                     self.expr(&Expr::Block(block.clone()))
                 };
                 let fine = if typed.ty.fits_converting(&param.ty) {
@@ -1445,12 +1528,36 @@ impl Checker {
         (Some(self.slot(node)), true, false)
     }
 
+    /// Notes, if a lambda's body is being checked on trial, that the
+    /// expression at `span` is wanted as a `wanted`: if it is a parameter
+    /// whose type nothing gave, and this is its first use, that is its
+    /// type.
+    pub(crate) fn note_use(&mut self, span: Span, wanted: &Ty) {
+        let Some(probe) = &mut self.probe else {
+            return;
+        };
+        if matches!(wanted, Ty::Error | Ty::Never) {
+            return;
+        }
+        let Some(read) = self.reads.get(&span.range) else {
+            return;
+        };
+        if let Some(param) = probe
+            .params
+            .iter_mut()
+            .find(|(_, binding, ty)| *binding == read.binding && ty.is_none())
+        {
+            param.2 = Some(wanted.widen());
+        }
+    }
+
     /// Checks that an argument, `typed`, written as `arg` at `span`, fits
     /// `param`. An object written out with a field the parameter's type
     /// lacks is most likely a typo, and is reported. Returns whether it is
     /// right.
     fn check_arg(&mut self, param: &ParamTy, typed: &Typed, arg: &Arg, span: Span) -> bool {
         if typed.ty == Ty::Error {
+            self.note_use(span, &param.ty);
             return false;
         }
         let value = match arg {

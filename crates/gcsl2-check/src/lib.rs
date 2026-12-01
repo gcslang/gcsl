@@ -94,6 +94,7 @@ pub fn check(file: FileId, root: &Root) -> Checked {
         on_demand: Vec::new(),
         callables: Vec::new(),
         excused: std::collections::HashSet::new(),
+        probe: None,
     };
     let statements: Vec<_> = root.statements().collect();
     let span = checker.span(root.syntax());
@@ -185,6 +186,9 @@ pub(crate) struct Checker {
     /// The names of bindings that are not to be reported unused, where
     /// they are declared, because a use of them was reported already.
     excused: std::collections::HashSet<gcsl2_diagnostics::TextRange>,
+    /// What checking a lambda's body on trial has found about its
+    /// parameters' types, while one is.
+    probe: Option<function::Probe>,
 }
 
 impl Checker {

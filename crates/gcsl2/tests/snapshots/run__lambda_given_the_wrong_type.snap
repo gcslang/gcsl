@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let f = x => x * 2\\nf(\\\"a\\\")\")"
+---
+error: this is a `String`, but the parameter `x` is `Int`
+  ╭▸ input:2:3
+  │
+2 │ f("a")
+  ╰╴  ━━━ this is a `String`

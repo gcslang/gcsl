@@ -388,6 +388,9 @@ impl Checker {
     /// `Bool`.
     pub(crate) fn condition(&mut self, condition: &Expr, what: &str) -> Typed {
         let typed = self.expr(condition);
+        if typed.ty == Ty::Error {
+            self.note_use(self.span(condition.syntax()), &Ty::Bool);
+        }
         if typed.ty.is_bool() || typed.ty == Ty::Error || typed.ty == Ty::Never {
             return typed;
         }

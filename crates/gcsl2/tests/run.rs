@@ -752,6 +752,62 @@ fn results() {
 }
 
 #[test]
+fn lambdas() {
+    programs(&[
+        // A parameter takes its type from where the lambda is given…
+        (
+            "fn apply(f: (Int): Int, x: Int) { f(x) }\napply(x => x + 1, 4)",
+            "5",
+        ),
+        (
+            "fn apply(f: ([Int, Int]): Int) { f([1, 2]) }\napply(([a, b]) => a + b)",
+            "3",
+        ),
+        // …otherwise from its first use…
+        ("let f = x => x * 2\nf(4)", "8"),
+        (
+            "let join = (a, b) => a + \", \" + b\njoin(\"x\", \"y\")",
+            "\"x, y\"",
+        ),
+        ("let pick = c => if c { 1 } else { 2 }\npick(true)", "1"),
+        // …otherwise it is `Any`.
+        ("let same = x => x\nsame(3)", "3"),
+        // The result is inferred.
+        ("let f = () => \"a\"\nf() + \"b\"", "\"ab\""),
+        // A body can be a block, and `return` leaves it.
+        (
+            "let f = x => { if x < 0 { return 0 }\nx }\n[f(-1), f(2)]",
+            "[0, 2]",
+        ),
+        // A lambda captures the values of the bindings it reads.
+        ("let k = 3\nlet f = x => x * k\nf(2)", "6"),
+    ]);
+}
+
+#[test]
+fn trailing_blocks() {
+    programs(&[
+        (
+            "fn retry(times: Int, body: (): Int) { body() * times }\nretry(3) { 7 }",
+            "21",
+        ),
+        (
+            "fn each(xs: List<Int>, body: (Int): Int) { for x in xs { body(x) } }\neach([1, 2, 3]) { x => x * 10 }",
+            "[10, 20, 30]",
+        ),
+        (
+            "fn fold(xs: List<Int>, start: Int, step: (Int, Int): Int): Int { let mut t = start\nfor x in xs { t := step(t, x) }\nt }\nfold([1, 2, 3], 0) { (a, b) => a + b }",
+            "6",
+        ),
+        // A block given for a parameter that is not a callable is a value.
+        (
+            "fn configure(_name: String, settings: { port: Int }) { settings.port }\nconfigure(\"web\") { port = 80 }",
+            "80",
+        ),
+    ]);
+}
+
+#[test]
 fn calls_are_lazy() {
     programs(&[
         // An argument the function never needs is never computed.
@@ -1270,6 +1326,10 @@ macro_rules! failures {
 }
 
 failures! {
+    lambda_given_the_wrong_type: "let f = x => x * 2\nf(\"a\")",
+    lambda_reading_a_field_of_any: "let f = x => x.name\nf({ name = 1 })",
+    trailing_block_without_a_parameter_for_it: "fn f(x: Int) { x }\nf(1) { 2 }",
+    trailing_block_with_parameters_for_a_value: "fn f(x: { a: Int }) { x }\nf() { y => { a = y } }",
     recursion_without_a_result_type: "fn f(n: Int) { f(n + 1) }\nf(0)",
     recursion_without_end: "fn f(n: Int): Int { f(n + 1) }\nf(0)",
     argument_of_the_wrong_type: "fn g(x: Int) { x }\ng(\"a\")",

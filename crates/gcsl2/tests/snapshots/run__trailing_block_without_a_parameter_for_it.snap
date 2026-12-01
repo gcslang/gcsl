@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"fn f(x: Int) { x }\\nf(1) { 2 }\")"
+---
+error: the block after the arguments gives the parameter `x`, so this argument has no parameter left
+  ╭▸ input:2:3
+  │
+2 │ f(1) { 2 }
+  │   ━
+  │
+  ╰ note: it is `(x: Int): Int`
