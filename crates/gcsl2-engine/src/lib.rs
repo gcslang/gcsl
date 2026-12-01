@@ -50,7 +50,7 @@
 //! not do yet".
 //!
 //! Answers are cloned out of the engine, so an answer that is large is an
-//! [`Arc`](std::sync::Arc) or holds one.
+//! [`Arc`] or holds one.
 //!
 //! # Revisions and dependencies
 //!
@@ -255,3 +255,546 @@
 //! engine grows: it is mature and tested under a model checker; it has
 //! answer eviction, durability levels, and an experimental persistence
 //! feature, each of which this engine will need some form of.
+
+mod cycle;
+mod jobs;
+
+use std::any::{Any, TypeId};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::hash::Hash;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
+
+pub use cycle::{Cycle, Participant};
+pub use jobs::{Jobs, Sequential};
+
+/// A question whose answer the engine computes once and remembers: see the
+/// [crate documentation](crate#questions-answers-and-inputs). Its value is
+/// its key. `E` is the environment the engine was made with.
+pub trait Question<E>: Clone + Eq + Hash + fmt::Debug + Send + Sync + 'static {
+    /// What it is answered with. It is cloned for each asker, so a large
+    /// answer is shared behind an [`Arc`].
+    type Answer: Clone + Send + Sync + 'static;
+
+    /// Computes the answer, asking `cx` for every answer it uses.
+    fn compute(&self, cx: &Cx<'_, E>) -> Self::Answer;
+
+    /// The answer it gets when it is in `cycle`, in place of the one its
+    /// computation gives: see the [crate documentation](crate#cycles).
+    fn recover(&self, cycle: &Cycle) -> Self::Answer;
+
+    /// Whether `new`, computed again, is the same as `old`, so that what
+    /// depends on it need not be computed again. Without this, every new
+    /// answer counts as a change.
+    fn same(old: &Self::Answer, new: &Self::Answer) -> bool {
+        let _ = (old, new);
+        false
+    }
+}
+
+/// A question whose answer comes from outside, which can be replaced or
+/// read again: see the [crate
+/// documentation](crate#questions-answers-and-inputs). Its computation
+/// asks for nothing.
+pub trait Input<E>: Question<E> {}
+
+/// Questions with remembered answers, in the environment `E`: see the
+/// [crate documentation](crate).
+pub struct Engine<E> {
+    env: E,
+    /// The current revision, which each change to an input starts.
+    revision: u64,
+    /// The table of each type of question, by its type.
+    tables: RwLock<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
+    /// What each runner that is waiting waits for, by the runner's number.
+    waits: Mutex<HashMap<u64, Wait>>,
+    /// The number the next runner gets.
+    next_runner: AtomicU64,
+}
+
+/// What a runner waits for.
+struct Wait {
+    /// The runner waiting.
+    runner: Arc<Runner>,
+    /// The answer it waits for, by its slot's address.
+    slot: usize,
+    /// The number of the runner computing it.
+    owner: u64,
+}
+
+/// A chain of computations on one thread, each asking for the next.
+struct Runner {
+    id: u64,
+    /// The questions it is computing, innermost last.
+    stack: Mutex<Vec<Frame>>,
+}
+
+/// A question a runner is computing.
+struct Frame {
+    /// Its slot's address.
+    slot: usize,
+    claimed: Arc<dyn Claimed>,
+}
+
+/// A slot whose answer is being computed, as a cycle sees it.
+trait Claimed: Send + Sync {
+    /// Records that it is in `cycle`, unless it is in one already.
+    fn mark(&self, cycle: &Arc<Cycle>);
+
+    /// Its question, as a cycle lists it.
+    fn participant(&self) -> Participant;
+}
+
+/// An answer another depends on.
+trait Dependency<E>: Send + Sync {
+    /// Brings it up to date, for `runner`, and gives the revision it last
+    /// changed in.
+    fn refresh(&self, engine: &Engine<E>, runner: &Arc<Runner>) -> u64;
+}
+
+/// The answers to the questions of one type.
+struct Table<Q: Question<E>, E> {
+    slots: Mutex<HashMap<Q, Arc<Slot<Q, E>>>>,
+}
+
+/// Where one question's answer is kept.
+struct Slot<Q: Question<E>, E> {
+    key: Q,
+    state: Mutex<State<Q::Answer, E>>,
+    /// Signaled when its answer becomes known, or is given up.
+    ready: Condvar,
+    /// The cycle it is in, while it is being computed, if it is in one.
+    cycle: Mutex<Option<Arc<Cycle>>>,
+}
+
+enum State<A, E> {
+    /// Not known.
+    Empty,
+    /// Being computed, or checked, by the runner of this number.
+    Running { runner: u64 },
+    /// Known, as of a revision.
+    Done(Memo<A, E>),
+}
+
+/// A remembered answer.
+struct Memo<A, E> {
+    answer: A,
+    /// The answers it used, in the order it asked for them.
+    deps: Arc<[Arc<dyn Dependency<E>>]>,
+    /// The revision it was last known to be right in.
+    verified: u64,
+    /// The revision it last changed in.
+    changed: u64,
+    /// Whether it is an input to be read again.
+    stale: bool,
+}
+
+/// What a computation asks through: see [`Question::compute`].
+pub struct Cx<'a, E> {
+    engine: &'a Engine<E>,
+    runner: &'a Arc<Runner>,
+    /// The answers it has used, in order, and their slots' addresses.
+    deps: RefCell<Used<E>>,
+}
+
+/// The answers a computation has used, in order, and their slots'
+/// addresses.
+type Used<E> = (Vec<Arc<dyn Dependency<E>>>, HashSet<usize>);
+
+/// Locks `mutex`. A panic never leaves the engine's state half changed
+/// while it holds a lock, so a poisoned lock is used as it is.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The address of `slot`, which identifies it while the engine lasts.
+fn address<T>(slot: &Arc<T>) -> usize {
+    Arc::as_ptr(slot).cast::<()>() as usize
+}
+
+impl<E: Send + Sync + 'static> Engine<E> {
+    /// An engine with no answers yet, whose questions are asked in `env`.
+    pub fn new(env: E) -> Self {
+        Self {
+            env,
+            revision: 1,
+            tables: RwLock::new(HashMap::new()),
+            waits: Mutex::new(HashMap::new()),
+            next_runner: AtomicU64::new(1),
+        }
+    }
+
+    /// The environment questions are asked in.
+    pub fn env(&self) -> &E {
+        &self.env
+    }
+
+    /// The current revision, which each change to an input starts.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// The answer to `question`, from outside any computation: computed,
+    /// on this thread, unless it is known or another thread is computing
+    /// it, when this one waits for it.
+    pub fn ask<Q: Question<E>>(&self, question: &Q) -> Q::Answer {
+        let runner = self.runner();
+        self.fetch(question, &runner).0
+    }
+
+    /// The answers to `questions`, in order, each asked as a job that
+    /// `jobs` runs: see the [crate documentation](crate#threads).
+    ///
+    /// # Panics
+    ///
+    /// If `jobs` does not run every job, or a job panics.
+    pub fn ask_all<Q: Question<E>>(&self, jobs: &dyn Jobs, questions: &[Q]) -> Vec<Q::Answer> {
+        let answers: Vec<OnceLock<Q::Answer>> = questions.iter().map(|_| OnceLock::new()).collect();
+        jobs.run(questions.len(), &|index| {
+            let _ = answers[index].set(self.ask(&questions[index]));
+        });
+        answers
+            .into_iter()
+            .map(|answer| answer.into_inner().expect("the host runs every job"))
+            .collect()
+    }
+
+    /// Replaces the answer to the input `question` with `answer`, starting
+    /// a new revision.
+    pub fn set<Q: Input<E>>(&mut self, question: &Q, answer: Q::Answer) {
+        self.revision += 1;
+        let slot = self.slot(question);
+        let mut state = lock(&slot.state);
+        let changed = match &*state {
+            State::Done(old) if Q::same(&old.answer, &answer) => old.changed,
+            _ => self.revision,
+        };
+        *state = State::Done(Memo {
+            answer,
+            deps: Arc::new([]),
+            verified: self.revision,
+            changed,
+            stale: false,
+        });
+    }
+
+    /// Forgets the answer to the input `question`, so that it is read again
+    /// the next time it is needed, starting a new revision. What depends on
+    /// it is computed again only if it reads differently.
+    pub fn invalidate<Q: Input<E>>(&mut self, question: &Q) {
+        self.revision += 1;
+        let slot = self.slot(question);
+        if let State::Done(memo) = &mut *lock(&slot.state) {
+            memo.stale = true;
+        }
+    }
+
+    /// Forgets the answer to every input of type `Q`, as
+    /// [`invalidate`](Self::invalidate) does: for when anything it reads
+    /// may have changed.
+    pub fn invalidate_all<Q: Input<E>>(&mut self) {
+        self.revision += 1;
+        let table = self.table::<Q>();
+        for slot in lock(&table.slots).values() {
+            if let State::Done(memo) = &mut *lock(&slot.state) {
+                memo.stale = true;
+            }
+        }
+    }
+
+    /// A new runner, for a question asked from outside the engine.
+    fn runner(&self) -> Arc<Runner> {
+        Arc::new(Runner {
+            id: self.next_runner.fetch_add(1, Ordering::Relaxed),
+            stack: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// The table of questions of type `Q`.
+    fn table<Q: Question<E>>(&self) -> Arc<Table<Q, E>> {
+        let id = TypeId::of::<Q>();
+        let found = self
+            .tables
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            .cloned();
+        let table = match found {
+            Some(table) => table,
+            None => self
+                .tables
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(id)
+                .or_insert_with(|| {
+                    Arc::new(Table::<Q, E> {
+                        slots: Mutex::new(HashMap::new()),
+                    })
+                })
+                .clone(),
+        };
+        table
+            .downcast()
+            .unwrap_or_else(|_| unreachable!("a table is kept under its question's type"))
+    }
+
+    /// The slot of `question`.
+    fn slot<Q: Question<E>>(&self, question: &Q) -> Arc<Slot<Q, E>> {
+        let table = self.table::<Q>();
+        let mut slots = lock(&table.slots);
+        if let Some(slot) = slots.get(question) {
+            return slot.clone();
+        }
+        let slot = Arc::new(Slot {
+            key: question.clone(),
+            state: Mutex::new(State::Empty),
+            ready: Condvar::new(),
+            cycle: Mutex::new(None),
+        });
+        slots.insert(question.clone(), slot.clone());
+        slot
+    }
+
+    /// The answer to `question`, for `runner`, up to date, with the
+    /// revision it last changed in, and its slot.
+    fn fetch<Q: Question<E>>(
+        &self,
+        question: &Q,
+        runner: &Arc<Runner>,
+    ) -> (Q::Answer, u64, Arc<Slot<Q, E>>) {
+        let slot = self.slot(question);
+        let at = address(&slot);
+        let mut state = lock(&slot.state);
+        let old = loop {
+            match &*state {
+                State::Done(memo) if !memo.stale && memo.verified == self.revision => {
+                    let (answer, changed) = (memo.answer.clone(), memo.changed);
+                    drop(state);
+                    return (answer, changed, slot);
+                }
+                State::Running { runner: owner } => {
+                    if let Some(cycle) = self.wait_or_cycle(runner, *owner, at) {
+                        drop(state);
+                        // It changed as far as anything checking it can
+                        // tell, so that a question in a cycle is always
+                        // computed again rather than trusted.
+                        return (question.recover(&cycle), self.revision, slot);
+                    }
+                    state = slot
+                        .ready
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                State::Empty | State::Done(_) => {
+                    let claimed = State::Running { runner: runner.id };
+                    match std::mem::replace(&mut *state, claimed) {
+                        State::Done(memo) => break Some(memo),
+                        _ => break None,
+                    }
+                }
+            }
+        };
+        drop(state);
+        let claim = Claim::new(self, &slot, runner);
+        let memo = self.settle(&slot, old, runner);
+        let (answer, changed) = (memo.answer.clone(), memo.changed);
+        claim.finish(memo);
+        (answer, changed, slot)
+    }
+
+    /// The answer of `slot`, which `runner` has claimed, brought up to date
+    /// from `old`, the answer it had, if any: checked, or computed again.
+    fn settle<Q: Question<E>>(
+        &self,
+        slot: &Arc<Slot<Q, E>>,
+        old: Option<Memo<Q::Answer, E>>,
+        runner: &Arc<Runner>,
+    ) -> Memo<Q::Answer, E> {
+        if let Some(old) = &old
+            && !old.stale
+            && old
+                .deps
+                .iter()
+                .all(|dep| dep.refresh(self, runner) <= old.verified)
+            && lock(&slot.cycle).is_none()
+        {
+            let old = old.clone_memo();
+            return Memo {
+                verified: self.revision,
+                ..old
+            };
+        }
+        let cx = Cx {
+            engine: self,
+            runner,
+            deps: RefCell::new((Vec::new(), HashSet::new())),
+        };
+        let mut answer = slot.key.compute(&cx);
+        if let Some(cycle) = lock(&slot.cycle).take() {
+            answer = slot.key.recover(&cycle);
+        }
+        let changed = match &old {
+            Some(old) if Q::same(&old.answer, &answer) => old.changed,
+            _ => self.revision,
+        };
+        Memo {
+            answer,
+            deps: cx.deps.into_inner().0.into(),
+            verified: self.revision,
+            changed,
+            stale: false,
+        }
+    }
+
+    /// Records that `runner` waits for the answer of the slot at `at`,
+    /// which the runner numbered `owner` is computing, unless that would
+    /// close a cycle; if it would, marks the questions in it, and gives
+    /// it. See the [crate documentation](crate#cycles).
+    fn wait_or_cycle(&self, runner: &Arc<Runner>, owner: u64, at: usize) -> Option<Arc<Cycle>> {
+        let mut waits = lock(&self.waits);
+        // Each runner the wait would pass through, with the slot it is
+        // entered by.
+        let mut path: Vec<(Arc<Runner>, usize)> = Vec::new();
+        let (mut through, mut entry) = (owner, at);
+        loop {
+            if through == runner.id {
+                path.push((runner.clone(), entry));
+                break;
+            }
+            let Some(wait) = waits.get(&through) else {
+                waits.insert(
+                    runner.id,
+                    Wait {
+                        runner: runner.clone(),
+                        slot: at,
+                        owner,
+                    },
+                );
+                return None;
+            };
+            path.push((wait.runner.clone(), entry));
+            (through, entry) = (wait.owner, wait.slot);
+        }
+        // Every runner on the path but this one is waiting, so its stack
+        // stays as it is while the waits are locked.
+        let mut claimed: Vec<Arc<dyn Claimed>> = Vec::new();
+        for (on, entry) in &path {
+            let stack = lock(&on.stack);
+            let start = stack
+                .iter()
+                .rposition(|frame| frame.slot == *entry)
+                .expect("a runner computing a slot has it on its stack");
+            claimed.extend(stack[start..].iter().map(|frame| frame.claimed.clone()));
+        }
+        let cycle = Arc::new(Cycle::new(
+            claimed
+                .iter()
+                .map(|claimed| claimed.participant())
+                .collect(),
+        ));
+        for claimed in &claimed {
+            claimed.mark(&cycle);
+        }
+        Some(cycle)
+    }
+
+    /// Wakes every runner waiting for the slot at `at`, having recorded
+    /// that it no longer waits.
+    fn release<Q: Question<E>>(&self, slot: &Slot<Q, E>, at: usize) {
+        lock(&self.waits).retain(|_, wait| wait.slot != at);
+        slot.ready.notify_all();
+    }
+}
+
+impl<A: Clone, E> Memo<A, E> {
+    fn clone_memo(&self) -> Self {
+        Self {
+            answer: self.answer.clone(),
+            deps: self.deps.clone(),
+            verified: self.verified,
+            changed: self.changed,
+            stale: self.stale,
+        }
+    }
+}
+
+/// A slot a runner has claimed, on its stack while it is computed. If the
+/// computation panics, dropping the claim gives the slot up.
+struct Claim<'a, Q: Question<E>, E: Send + Sync + 'static> {
+    engine: &'a Engine<E>,
+    slot: &'a Arc<Slot<Q, E>>,
+    runner: &'a Arc<Runner>,
+    finished: bool,
+}
+
+impl<'a, Q: Question<E>, E: Send + Sync + 'static> Claim<'a, Q, E> {
+    fn new(engine: &'a Engine<E>, slot: &'a Arc<Slot<Q, E>>, runner: &'a Arc<Runner>) -> Self {
+        lock(&runner.stack).push(Frame {
+            slot: address(slot),
+            claimed: slot.clone(),
+        });
+        Self {
+            engine,
+            slot,
+            runner,
+            finished: false,
+        }
+    }
+
+    /// Makes `memo` the slot's answer, and wakes those waiting for it.
+    fn finish(mut self, memo: Memo<Q::Answer, E>) {
+        let mut state = lock(&self.slot.state);
+        *state = State::Done(memo);
+        self.engine.release(self.slot, address(self.slot));
+        drop(state);
+        self.finished = true;
+    }
+}
+
+impl<Q: Question<E>, E: Send + Sync + 'static> Drop for Claim<'_, Q, E> {
+    fn drop(&mut self) {
+        lock(&self.runner.stack).pop();
+        if !self.finished {
+            let mut state = lock(&self.slot.state);
+            *state = State::Empty;
+            lock(&self.slot.cycle).take();
+            self.engine.release(self.slot, address(self.slot));
+            drop(state);
+        }
+    }
+}
+
+impl<Q: Question<E>, E: Send + Sync + 'static> Claimed for Slot<Q, E> {
+    fn mark(&self, cycle: &Arc<Cycle>) {
+        lock(&self.cycle).get_or_insert_with(|| cycle.clone());
+    }
+
+    fn participant(&self) -> Participant {
+        Participant::new(&self.key)
+    }
+}
+
+impl<Q: Question<E>, E: Send + Sync + 'static> Dependency<E> for Slot<Q, E> {
+    fn refresh(&self, engine: &Engine<E>, runner: &Arc<Runner>) -> u64 {
+        engine.fetch(&self.key, runner).1
+    }
+}
+
+impl<E: Send + Sync + 'static> Cx<'_, E> {
+    /// The answer to `question`, recorded as used by the computation.
+    pub fn ask<Q: Question<E>>(&self, question: &Q) -> Q::Answer {
+        let (answer, _, slot) = self.engine.fetch(question, self.runner);
+        let mut deps = self.deps.borrow_mut();
+        if deps.1.insert(address(&slot)) {
+            deps.0.push(slot);
+        }
+        answer
+    }
+
+    /// The environment the engine was made with.
+    pub fn env(&self) -> &E {
+        &self.engine.env
+    }
+}

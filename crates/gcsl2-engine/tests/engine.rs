@@ -1,0 +1,400 @@
+//! The engine's guarantees, with questions made up for the purpose.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use gcsl2_engine::{Cx, Cycle, Engine, Input, Jobs, Question, Sequential};
+
+/// What the questions here are asked in: the outside world inputs read,
+/// and a count of computations.
+#[derive(Default)]
+struct World {
+    /// The text of each input, as the outside world has it.
+    texts: Mutex<HashMap<&'static str, String>>,
+    /// How many times each question was computed, by its key as shown.
+    computed: Mutex<HashMap<String, usize>>,
+    /// A barrier the questions that meet at one wait at.
+    barrier: Option<Barrier>,
+    /// How many times a question that panics has been computed.
+    attempts: AtomicUsize,
+}
+
+impl World {
+    fn count(&self, key: impl std::fmt::Debug) {
+        *self
+            .computed
+            .lock()
+            .unwrap()
+            .entry(format!("{key:?}"))
+            .or_default() += 1;
+    }
+
+    fn computed(&self, key: impl std::fmt::Debug) -> usize {
+        self.computed
+            .lock()
+            .unwrap()
+            .get(&format!("{key:?}"))
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// An input: the text of a name.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct Text(&'static str);
+
+impl Question<World> for Text {
+    type Answer = Arc<str>;
+
+    fn compute(&self, cx: &Cx<'_, World>) -> Arc<str> {
+        cx.env().count(self);
+        cx.env()
+            .texts
+            .lock()
+            .unwrap()
+            .get(self.0)
+            .cloned()
+            .unwrap_or_default()
+            .into()
+    }
+
+    fn recover(&self, _: &Cycle) -> Arc<str> {
+        unreachable!("an input asks for nothing")
+    }
+
+    fn same(old: &Arc<str>, new: &Arc<str>) -> bool {
+        old == new
+    }
+}
+
+impl Input<World> for Text {}
+
+/// The length of a name's text.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct Length(&'static str);
+
+impl Question<World> for Length {
+    type Answer = usize;
+
+    fn compute(&self, cx: &Cx<'_, World>) -> usize {
+        cx.env().count(self);
+        cx.ask(&Text(self.0)).len()
+    }
+
+    fn recover(&self, _: &Cycle) -> usize {
+        0
+    }
+
+    fn same(old: &usize, new: &usize) -> bool {
+        old == new
+    }
+}
+
+/// Twice a name's length.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct Twice(&'static str);
+
+impl Question<World> for Twice {
+    type Answer = usize;
+
+    fn compute(&self, cx: &Cx<'_, World>) -> usize {
+        cx.env().count(self);
+        cx.ask(&Length(self.0)) * 2
+    }
+
+    fn recover(&self, _: &Cycle) -> usize {
+        0
+    }
+}
+
+/// The sum over a name's text, where each word is the name of another
+/// whose sum is added, and anything else counts as 1. A name that leads
+/// back to itself is a cycle, whose sum is `-1`, with the cycle shown.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct Sum(&'static str);
+
+impl Question<World> for Sum {
+    type Answer = (i64, Option<String>);
+
+    fn compute(&self, cx: &Cx<'_, World>) -> (i64, Option<String>) {
+        cx.env().count(self);
+        if let Some(barrier) = &cx.env().barrier {
+            barrier.wait();
+        }
+        let text = cx.ask(&Text(self.0));
+        let mut sum = 0;
+        for word in text.split_whitespace() {
+            sum += match word.parse::<i64>() {
+                Ok(number) => number,
+                Err(_) => cx.ask(&Sum(word.to_owned().leak())).0,
+            };
+        }
+        (sum, None)
+    }
+
+    fn recover(&self, cycle: &Cycle) -> (i64, Option<String>) {
+        (-1, Some(cycle.to_string()))
+    }
+}
+
+fn world(texts: &[(&'static str, &str)]) -> World {
+    World {
+        texts: Mutex::new(
+            texts
+                .iter()
+                .map(|(name, text)| (*name, (*text).to_owned()))
+                .collect(),
+        ),
+        ..World::default()
+    }
+}
+
+#[test]
+fn an_answer_is_computed_once_and_remembered() {
+    let engine = Engine::new(world(&[("a", "hello")]));
+    assert_eq!(engine.ask(&Twice("a")), 10);
+    assert_eq!(engine.ask(&Twice("a")), 10);
+    assert_eq!(engine.ask(&Length("a")), 5);
+    assert_eq!(engine.env().computed(Twice("a")), 1);
+    assert_eq!(engine.env().computed(Length("a")), 1);
+    assert_eq!(engine.env().computed(Text("a")), 1);
+}
+
+/// A question that takes a while, so that others ask for it meanwhile.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct Slow;
+
+impl Question<World> for Slow {
+    type Answer = u32;
+
+    fn compute(&self, cx: &Cx<'_, World>) -> u32 {
+        cx.env().count(self);
+        thread::sleep(Duration::from_millis(50));
+        42
+    }
+
+    fn recover(&self, _: &Cycle) -> u32 {
+        0
+    }
+}
+
+#[test]
+fn threads_that_need_an_answer_being_computed_wait_for_it() {
+    let engine = Engine::new(World::default());
+    let answers: Vec<u32> = thread::scope(|scope| {
+        let handles: Vec<_> = (0..8).map(|_| scope.spawn(|| engine.ask(&Slow))).collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect()
+    });
+    assert_eq!(answers, vec![42; 8]);
+    assert_eq!(engine.env().computed(Slow), 1);
+}
+
+#[test]
+fn a_cycle_on_one_thread_gives_each_question_in_it_its_recovery() {
+    let engine = Engine::new(world(&[
+        ("a", "1 b"),
+        ("b", "2 c"),
+        ("c", "a"),
+        ("d", "4 a"),
+    ]));
+    let (sum, cycle) = engine.ask(&Sum("d"));
+    // `d` is not in the cycle: it adds `a`'s recovery to its own.
+    assert_eq!((sum, cycle), (3, None));
+    for name in ["a", "b", "c"] {
+        let (sum, cycle) = engine.ask(&Sum(name));
+        assert_eq!(sum, -1, "{name}");
+        assert_eq!(
+            cycle.as_deref(),
+            Some(r#"Sum("a") -> Sum("b") -> Sum("c") -> Sum("a")"#)
+        );
+    }
+}
+
+#[test]
+fn a_cycle_across_two_threads_is_found_rather_than_deadlocking() {
+    for _ in 0..50 {
+        let mut world = world(&[("a", "1 b"), ("b", "2 a")]);
+        // Each thread claims its question before either asks for the
+        // other's, so that each waits for the other.
+        world.barrier = Some(Barrier::new(2));
+        let engine = Engine::new(world);
+        let (a, b) = thread::scope(|scope| {
+            let a = scope.spawn(|| engine.ask(&Sum("a")));
+            let b = scope.spawn(|| engine.ask(&Sum("b")));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        // Whichever thread found it, both get their recovery, and the
+        // cycle is shown the same way.
+        let shown = Some(r#"Sum("a") -> Sum("b") -> Sum("a")"#.to_owned());
+        assert_eq!(a, (-1, shown.clone()));
+        assert_eq!(b, (-1, shown));
+    }
+}
+
+#[test]
+fn a_changed_input_recomputes_only_what_depends_on_it() {
+    let mut engine = Engine::new(world(&[("a", "hello"), ("b", "hi")]));
+    assert_eq!(engine.ask(&Twice("a")), 10);
+    assert_eq!(engine.ask(&Twice("b")), 4);
+    engine.set(&Text("b"), "hey".into());
+    assert_eq!(engine.ask(&Twice("a")), 10);
+    assert_eq!(engine.ask(&Twice("b")), 6);
+    assert_eq!(engine.env().computed(Twice("a")), 1);
+    assert_eq!(engine.env().computed(Length("a")), 1);
+    assert_eq!(engine.env().computed(Twice("b")), 2);
+    // Set, not read again.
+    assert_eq!(engine.env().computed(Text("b")), 1);
+}
+
+#[test]
+fn an_answer_that_comes_out_the_same_does_not_recompute_what_uses_it() {
+    let mut engine = Engine::new(world(&[("a", "hello")]));
+    assert_eq!(engine.ask(&Twice("a")), 10);
+    engine.set(&Text("a"), "world".into());
+    assert_eq!(engine.ask(&Twice("a")), 10);
+    // The length was computed again, and came out the same, so the
+    // answer that uses it is still right.
+    assert_eq!(engine.env().computed(Length("a")), 2);
+    assert_eq!(engine.env().computed(Twice("a")), 1);
+}
+
+#[test]
+fn an_invalidated_input_is_read_again_when_next_needed() {
+    let mut engine = Engine::new(world(&[("a", "hello")]));
+    assert_eq!(engine.ask(&Twice("a")), 10);
+    engine
+        .env()
+        .texts
+        .lock()
+        .unwrap()
+        .insert("a", "hello!".into());
+    // Until it is invalidated, the answer read is kept.
+    assert_eq!(engine.ask(&Twice("a")), 10);
+    engine.invalidate(&Text("a"));
+    assert_eq!(engine.env().computed(Text("a")), 1);
+    assert_eq!(engine.ask(&Twice("a")), 12);
+    assert_eq!(engine.env().computed(Text("a")), 2);
+    // Read again, and the same: nothing that uses it is computed again.
+    engine.invalidate_all::<Text>();
+    assert_eq!(engine.ask(&Twice("a")), 12);
+    assert_eq!(engine.env().computed(Text("a")), 3);
+    assert_eq!(engine.env().computed(Length("a")), 2);
+}
+
+#[test]
+fn a_cycle_is_found_again_after_a_change() {
+    let mut engine = Engine::new(world(&[("a", "1 b"), ("b", "2 a"), ("c", "5")]));
+    assert_eq!(engine.ask(&Sum("a")).0, -1);
+    engine.set(&Text("c"), "6".into());
+    assert_eq!(engine.ask(&Sum("a")).0, -1);
+    engine.set(&Text("b"), "2".into());
+    assert_eq!(engine.ask(&Sum("a")), (3, None));
+}
+
+/// A question that panics the first time it is computed.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct Flaky;
+
+impl Question<World> for Flaky {
+    type Answer = u32;
+
+    fn compute(&self, cx: &Cx<'_, World>) -> u32 {
+        let attempt = cx.env().attempts.fetch_add(1, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(50));
+        assert!(attempt > 0, "the first attempt fails");
+        7
+    }
+
+    fn recover(&self, _: &Cycle) -> u32 {
+        0
+    }
+}
+
+#[test]
+fn a_computation_that_panics_does_not_leave_others_waiting() {
+    let engine = Engine::new(World::default());
+    let (first, second) = thread::scope(|scope| {
+        let first = scope.spawn(|| engine.ask(&Flaky));
+        thread::sleep(Duration::from_millis(10));
+        let second = scope.spawn(|| engine.ask(&Flaky));
+        (first.join(), second.join())
+    });
+    assert!(first.is_err());
+    assert_eq!(second.unwrap(), 7);
+    assert_eq!(engine.ask(&Flaky), 7);
+}
+
+/// Jobs run on threads of the test's own, as a host's would be.
+struct Threads(usize);
+
+impl Jobs for Threads {
+    fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        let next = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            for _ in 0..self.0 {
+                scope.spawn(|| {
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        if index >= count {
+                            break;
+                        }
+                        job(index);
+                    }
+                });
+            }
+        });
+    }
+}
+
+#[test]
+fn many_answers_are_computed_as_a_host_runs_jobs() {
+    let names: Vec<&'static str> = (0..200).map(|index| &*format!("n{index}").leak()).collect();
+    let texts: Vec<(&'static str, String)> = names
+        .iter()
+        .map(|name| (*name, "x".repeat(name.len())))
+        .collect();
+    let world = World {
+        texts: Mutex::new(texts.iter().cloned().collect()),
+        ..World::default()
+    };
+    let engine = Engine::new(world);
+    let questions: Vec<Twice> = names.iter().map(|name| Twice(name)).collect();
+    let parallel = engine.ask_all(&Threads(8), &questions);
+    let sequential = engine.ask_all(&Sequential, &questions);
+    let expected: Vec<usize> = names.iter().map(|name| name.len() * 2).collect();
+    assert_eq!(parallel, expected);
+    assert_eq!(sequential, expected);
+    for name in &names {
+        assert_eq!(engine.env().computed(Twice(name)), 1);
+    }
+}
+
+#[test]
+fn a_cycle_through_three_threads_is_found_whichever_closes_it() {
+    for _ in 0..50 {
+        let mut world = world(&[("a", "1 b"), ("b", "2 c"), ("c", "3 a")]);
+        world.barrier = Some(Barrier::new(3));
+        let engine = Engine::new(world);
+        let sums = thread::scope(|scope| {
+            let handles: Vec<_> = ["a", "b", "c"]
+                .into_iter()
+                .map(|name| {
+                    let engine = &engine;
+                    scope.spawn(move || engine.ask(&Sum(name)))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let shown = Some(r#"Sum("a") -> Sum("b") -> Sum("c") -> Sum("a")"#.to_owned());
+        assert_eq!(sums, vec![(-1, shown.clone()); 3]);
+    }
+}
