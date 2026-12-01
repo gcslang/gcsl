@@ -40,7 +40,7 @@ That is the case when any of these holds:
 | Where | What |
 |---|---|
 | The line ends with | an operator, `=`, `:=`, a compound assignment, `not`, or `\` |
-| The next line starts with | `*`, `/`, `//`, `%`, `**`, a comparison, `and`, `or`, `.`, or a closing bracket |
+| The next line starts with | `*`, `/`, `//`, `%`, `**`, a comparison, `and`, `or`, `.`, `else`, or a closing bracket |
 | The line break is inside | `(` or `[` |
 
 A declaration's `=` or `:` can also start the line after its name, as in
@@ -60,8 +60,7 @@ Inside `{`, line breaks separate statements again, even within parentheses.
 
 A line that starts with `[` starts a new statement, which makes a list, so
 the `[` of an index must be on the same line as what it indexes. A line
-that starts with `else` is an error: `else` must follow the `}` of its `if`
-on the same line, and the diagnostic offers to join the lines.
+that starts with `else` continues the `if` above it.
 
 ### `+` and `-` at the start of a line
 

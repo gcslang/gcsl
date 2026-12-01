@@ -29,11 +29,33 @@ A `{` after the condition always starts the body, so a condition can't
 contain a block unless the block is in parentheses:
 `if ({ let n = count * 2; n > 10 }) { … }`.
 
-`else` must be on the same line as the `}` before it. A line that starts
-with `else` is an error, whose diagnostic offers to join the lines.
+`else` can start a line of its own: a line that starts with `else`
+continues the `if` above it.
 
-An `if` without `else` gives `{}` when its condition is false. Its type is
-the union of what its branches give, so `if c { 1 }` has the type `1 | {}`.
+```gcsl
+let verbose = false
+let debug = true
+let level = if debug {
+    3
+}
+else if verbose {
+    2
+}
+else {
+    1
+}
+level    # 3
+```
+
+An `if` without `else` gives `none` when its condition is false. Its type
+is the union of what its branches give, so `if c { 1 }` has the type
+`1 | None`:
+
+```gcsl
+let debug = false
+let level = if debug { 3 }
+level == none    # true
+```
 
 Only the branch chosen is computed:
 
@@ -98,7 +120,25 @@ for the rest, such as `Int` or `else`. A list or an object can only be
 taken by `else`.
 
 An arm that can never run, because the value is never of its type or the
-arms above took all of it, is a warning.
+arms above took all of it, is a warning. An arm is not warned about when
+the only reason it can't run is a literal type that was worked out, rather
+than written:
+
+```gcsl
+let level = 5
+match level {
+    1 | 2 => "quiet"
+    else => "loud"
+}
+```
+
+`level` can only be `5`, but the first arm is there for whatever `level` is
+made later. Had `level` been declared `let level: Int = 5`, and narrowed to
+`5` by a condition, the first arm would be a warning. An arm after `else`
+is always a warning.
+
+A `match` must still handle every value its matched value can have, so
+`match level { 5 => "five" }` is accepted.
 
 ## Branches that change bindings
 
@@ -111,6 +151,10 @@ let fast = true
 if fast { jobs := 8 }
 jobs    # 8
 ```
+
+If the binding's type isn't written, its type after the `if` or `match`
+is the union of the types the branches leave it with. See
+[Bindings](~gcsl2/language/bindings).
 
 This changes nothing that already used the old value, and computes
 nothing: `jobs` after the `if` is computed only when it is needed, by

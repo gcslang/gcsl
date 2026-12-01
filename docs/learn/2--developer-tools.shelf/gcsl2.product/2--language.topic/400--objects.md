@@ -86,8 +86,19 @@ wide = { ...base; width = 300 }
 
 `wide` is `{ width = 300; height = 50 }`. A field declared after a spread
 replaces the spread's field of the same name. A later spread also replaces
-the fields of an earlier one. A field keeps its type: replacing it with a
-value of another type is an error.
+the fields of an earlier one.
+
+A replacement must fit the type of the field it replaces, with literal
+types widened, and the new object's field has the new value's type:
+
+```gcsl
+base = { mode = "debug"; jobs = 1 }
+release = { ...base; mode = "release" }
+```
+
+`mode = "release"` can replace `mode = "debug"`, because both are strings.
+`mode = 3` can't, and is an error, so code that reads `mode` from objects
+made this way can rely on it being a string.
 
 A spread never adds names. In the example, the block can't refer to
 `height` by name, because nothing in it declares `height`. Read it from the

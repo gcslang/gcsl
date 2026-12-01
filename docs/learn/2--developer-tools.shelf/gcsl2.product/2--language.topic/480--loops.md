@@ -3,7 +3,7 @@ title: Loops
 type: reference
 description: How GCSL 2's for and while loops iterate lists, ranges,
   strings, and objects, filter and stop, collect a list, take values apart,
-  and change bindings while staying lazy.
+  change bindings while staying lazy, and use memory.
 related:
   - gcsl2/language/lists-and-ranges
   - gcsl2/language/if-and-match
@@ -11,7 +11,7 @@ related:
 ---
 
 `for` runs its body once for each item of a list, range, string, or object,
-and collects what each run gives into a list. `while` runs its body while a
+and can collect what each run gives into a list. `while` runs its body while a
 condition holds. This page lists how loops are written and what they do.
 
 ## `for`
@@ -21,8 +21,9 @@ for x in [1, 2, 3] { x * 10 }    # [10, 20, 30]
 ```
 
 `for` is an expression: it gives a list of the values its body gives, one
-for each iteration. A body that gives nothing, such as one that only
-changes bindings, gives `{}` each time.
+for each iteration. A body that gives `{}`, such as one that only changes
+bindings, collects nothing: the `for` gives `{}`, as `while` does, so a
+file that ends in such a loop shows nothing.
 
 `for` iterates:
 
@@ -109,6 +110,18 @@ for x in [1, 2, 3] { total += x }
 total    # 6
 ```
 
+If a binding's type isn't written, its type after the loop is the union of
+its type before the loop and the types every iteration can leave it with,
+with literal types widened. So a binding can start empty and be filled in:
+
+```gcsl
+let mut names = []
+for package in ["zlib", "curl"] { names += ["lib{package}"] }
+names    # ["libzlib", "libcurl"]
+```
+
+See [Bindings](~gcsl2/language/bindings).
+
 A loop that changes no binding from outside it and whose list is not used
 does nothing, and is reported as an unused value.
 
@@ -135,6 +148,15 @@ while true { n += 1 }
 5    # 5
 ```
 
-A loop can run for as many iterations as memory allows. Each value is kept
-until the program finishes, so a very long loop uses memory in proportion
-to its length.
+## Loops and memory
+
+A loop keeps only the values something still needs. Each iteration's values
+are freed once nothing refers to them, so a loop such as
+`while n < 1000000 { n += 1 }`, whose condition computes each value as the
+loop goes, uses the same memory however long it runs.
+
+A loop uses memory in proportion to its length when it keeps a value for
+each iteration: the list a `for` collects, or a binding changed in every
+iteration that nothing reads until the loop ends. Each of that binding's
+values is computed only when needed, and the last one needs the one
+before it, so all of them are kept until the last is computed.

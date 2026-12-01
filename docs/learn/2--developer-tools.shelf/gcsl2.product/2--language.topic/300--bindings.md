@@ -2,9 +2,9 @@
 title: Bindings
 type: reference
 description: How GCSL 2 declares fields and locals, makes them changeable
-  with mut, changes them with := and compound assignment, takes values apart
-  with patterns, writes types and names, and resolves the names a program
-  uses.
+  with mut, changes them with := and compound assignment, gives them types,
+  takes values apart with patterns, writes names, and resolves the names a
+  program uses.
 related:
   - gcsl2/language/objects
   - gcsl2/language/statements-and-lines
@@ -39,6 +39,10 @@ or `-`, so `x+= 1` would otherwise read as a declaration of `x+`.
 
 ### Types
 
+Without a written type, a binding has its value's type, exactly: after
+`mode = "debug"`, `mode` has the type `"debug"`, which holds only that
+string. See [Types](~gcsl2/language/types).
+
 A type can be written after the name. The value must have that type, or be
 an `Int` where a `Float` is written, which is converted:
 
@@ -47,9 +51,7 @@ let ratio: Float = 1    # 1.0
 ```
 
 The types that can be written are `Int`, `Float`, `Bool`, `String`, and
-`None`. Without a type, a binding has its value's type. A `let` keeps the
-exact type of a literal, such as `"debug"`, and a field or a `mut` binding
-widens it, to `String`. See [Types](~gcsl2/language/types).
+`None`.
 
 ## Changing a binding
 
@@ -64,9 +66,6 @@ total += 1          # total := total + 1
 
 The compound assignments are `+=`, `-=`, `*=`, `/=`, `//=`, `%=`, and `**=`.
 A plain `=` never changes a binding: it always declares one.
-
-A binding keeps its type. An `Int` can't become a `Bool`, or a `Float`, as
-in `total += 1.5`. A `Float` given an `Int` converts it.
 
 Changing a binding changes what its name refers to from then on, and
 nothing else. A binding that used the old value keeps it:
@@ -85,6 +84,78 @@ A branch of an `if` or a `match`, and the body of a loop, can change a
 binding too, and stay as lazy as the rest of the program. See
 [If and Match](~gcsl2/language/if-and-match) and
 [Loops](~gcsl2/language/loops).
+
+### The type of a changing binding
+
+A binding whose type isn't written takes the type of whatever is assigned
+to it. At each point, it has the type of the value it was last given:
+
+```gcsl
+let mut version = 1
+let first = version
+version := "1.2"
+"{first}, then {version}"    # "1, then 1.2"
+```
+
+After a branch that changes it, a binding has the union of the types the
+branches leave it with. After a loop, it has the union of the types every
+iteration can leave it with, and of its type before the loop, with literal
+types widened, so `"debug"` becomes `String`. That lets a binding start
+empty and be filled in:
+
+```gcsl
+let mut found = none
+for size in [3, 8, 5] {
+    if size > 4 { found := size }
+}
+match found {
+    None => "none fit"
+    Int => "found {found}"    # "found 5"
+}
+```
+
+A `mut` field's type in its object is the type of its last value, so
+`mut mode = 1` followed by `mode := "release"` gives
+`{ mode = "release" }`, whose field is a `String`.
+
+A binding whose type is written keeps that type. Every value given to it
+must fit the type, and an `Int` given to a `Float` binding is converted.
+Anything else is an error at the assignment:
+
+```text
+error: `count` is declared as `Int`, so it cannot become a `String`
+  ╭▸ input.gcsl:2:10
+  │
+1 │ let mut count: Int = 0
+  │              ───── declared as `Int` here
+2 │ count := "3"
+  │          ━━━
+  │
+  ╰ note: a binding with a written type keeps it, so that code using it stays correct
+```
+
+When a use of a binding fails because an assignment gave it a type its
+declaration didn't have, the diagnostic also points at that assignment.
+This program fails:
+
+```gcsl
+let mut port = 80
+let secure = true
+if secure { port := "https" }
+port + 1
+```
+
+The diagnostic shows where `port` became a `String`:
+
+```text
+error: `+` works on numbers, strings and lists, not `String | Int`
+  ╭▸ input.gcsl:4:1
+  │
+3 │ if secure { port := "https" }
+  │             ─────────────── `port` is given a `String` here
+4 │ port + 1
+  ╰╴━━━━ this is `String | Int`
+```
 
 ## Taking values apart
 
