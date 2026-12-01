@@ -795,7 +795,11 @@ impl<E: Send + Sync + 'static> Engine<E> {
     fn fetch<Q: Question<E>>(&self, question: &Q, runner: &Arc<Runner>) -> Fetched<Q, E> {
         let slot = self.slot(question);
         let at = address(&slot);
-        let full = lock(&runner.stack).len() >= runner.limit;
+        // Whether the runner can hold no more questions, looked at only
+        // when this one would be computed, so that asking for a known
+        // answer takes no more locks. The lock of a slot's state is taken
+        // before a runner's stack's, as when waiting.
+        let full = || lock(&runner.stack).len() >= runner.limit;
         let mut state = lock(&slot.state);
         let old = loop {
             match &*state {
@@ -818,7 +822,7 @@ impl<E: Send + Sync + 'static> Engine<E> {
                         .wait(state)
                         .unwrap_or_else(PoisonError::into_inner);
                 }
-                State::Empty | State::Done(_) if full => {
+                State::Empty | State::Done(_) if full() => {
                     drop(state);
                     let far: Far<E> = slot;
                     lock(&runner.far).get_or_insert_with(|| Box::new(far));
