@@ -451,6 +451,12 @@ impl Checker {
     /// elsewhere; a `try` that reads one that can fail is marked, since its
     /// result may hold it.
     pub(crate) fn slot_fails(&mut self, slot: SlotRef) -> bool {
+        // The common case: a slot of the body the code is in.
+        if slot.up == 0 {
+            return self
+                .builder
+                .slot_fails(self.builder.current_body(), slot.slot);
+        }
         let open = self.builder.open_bodies().to_vec();
         let up = slot.up as usize;
         let target = open[open.len() - 1 - up];
