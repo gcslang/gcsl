@@ -35,7 +35,7 @@ pub enum Value {
 /// bindings around it that the body reads, captured when it was made.
 ///
 /// A function defined in an object is bound to an object when it is read
-/// from one, and reads that object's fields; see [`Function::this`].
+/// from one, and reads that object's fields.
 #[derive(Clone, Debug)]
 pub struct Function(Arc<FunctionData>);
 

@@ -22,6 +22,12 @@
 //! iteration leaves behind only the values something still refers to, and
 //! a value, once computed, lets go of its environment.
 //!
+//! A pending value can also be a value converted to a type, a call made
+//! in place whose result nothing has needed yet, or a function in an
+//! object to be bound to its object: each holds only values that existed
+//! when it was made, and a function value holds only the values its body
+//! reads, never itself, so the argument above still holds.
+//!
 //! Lazy values can still form long chains, as a loop's carried values do,
 //! each holding the one before. Dropping one takes the chain apart without
 //! recursing; see [`dismantle`].

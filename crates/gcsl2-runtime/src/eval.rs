@@ -16,6 +16,12 @@
 //!
 //! Comparing lists, and looking for an item in one, compute items only as
 //! far as the answer needs: the first difference decides.
+//!
+//! A call starts a run of the function's body, with its arguments as the
+//! run's first slots, and evaluates the body's entry node; the call's
+//! value is that node's. Calls nest at most [`MAX_CALL_DEPTH`] deep, so a
+//! function that calls itself without end fails rather than using all the
+//! memory there is. A value that needs itself fails too.
 
 use std::cmp::Ordering;
 use std::sync::Arc;
