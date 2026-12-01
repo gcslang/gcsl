@@ -1,0 +1,232 @@
+---
+title: Functions
+type: reference
+description: How GCSL 2 defines functions with fn, passes arguments by
+  position and by name, gives results and returns early, writes lambdas and
+  trailing blocks, and keeps calls lazy.
+related:
+  - gcsl2/language/bindings
+  - gcsl2/language/types
+  - gcsl2/language/when-values-are-computed
+---
+
+A function is code that runs when it is called, with the values it is
+given. `fn` defines one, and a lambda is one written where it is used.
+
+## Defining a function
+
+`fn` names a function, lists its parameters in parentheses, and gives its
+body in braces:
+
+```gcsl
+fn area(width: Int, height: Int) { width * height }
+area(3, 4)    # 12
+```
+
+A body is a block, so it gives what a block gives: an object of its fields
+if it declares any, otherwise its last expression, otherwise `{}`. See
+[Objects](~gcsl2/language/objects).
+
+```gcsl
+fn size(scale: Int) {
+    width = 3 * scale
+    height = 4 * scale
+}
+size(2)    # { width = 6; height = 8 }
+```
+
+A function can be used anywhere in its block, before or after it is
+declared:
+
+```gcsl
+let total = double(21)
+fn double(x: Int) { x * 2 }
+total    # 42
+```
+
+A definition in a block that declares fields is a field of the block's
+object too. A block whose only declarations are definitions gives its last
+expression, so a file of helper functions and a final expression gives
+that expression's value.
+
+## What a function can read
+
+A function reads the bindings declared above it, with the values they
+have where the function is declared. Changing a binding afterward doesn't
+change what the function sees:
+
+```gcsl
+let mut count = 1
+fn current() { count }
+count := 2
+[current(), count]    # [1, 2]
+```
+
+A function used before its declaration is checked at that first use. It
+can only read bindings declared above that use, and they must have the same
+values at the use as at the declaration. Otherwise the checker reports it,
+and suggests declaring the function earlier.
+
+A function can't change a binding from outside it. Its body runs when it is
+called, not where it is written.
+
+## Parameters
+
+Each parameter has a name and a type. A parameter with a default can leave
+its type out, which the default then gives:
+
+```gcsl
+fn greet(name: String, greeting = "Hello") { "{greeting}, {name}" }
+greet("Ada")    # "Hello, Ada"
+```
+
+Arguments are given by position or by name:
+
+- A parameter without a default can be given either way.
+- A parameter with a default can only be given by name.
+- Arguments given by name come after those given by position.
+
+```gcsl
+fn box(width: Int, height: Int, depth = 1) { width * height * depth }
+[box(2, 3), box(height = 3, width = 2), box(2, 3, depth = 4)]    # [6, 6, 24]
+```
+
+A default is computed each time it is needed, and can read the parameters
+before it: `fn f(a: Int, b = a * 2)`.
+
+`...rest: T` collects the arguments left, as a `List<T>`. `...xs` in a call
+gives each item of a list as an argument:
+
+```gcsl
+fn sum(...numbers: Int) {
+    let mut total = 0
+    for n in numbers { total += n }
+    total
+}
+[sum(), sum(1, 2, 3), sum(1, ...[2, 3])]    # [0, 6, 6]
+```
+
+A list whose length is known before the program runs, such as a list
+literal, can give arguments to ordinary parameters. One whose length isn't
+known can only give the arguments a rest parameter takes.
+
+An argument becomes exactly its parameter's type: an integer given for a
+`Float` becomes a float, and an object given for a type with fewer fields
+loses the others. See [Types](~gcsl2/language/types#object-types). An
+object written out in the call with a field its parameter's type lacks is
+reported as a likely typo.
+
+## Results
+
+A function's result type is worked out from its body. It can also be
+written after the parameters, and the result then becomes exactly that
+type:
+
+```gcsl
+fn origin(): { x: Float; y: Float } { { x = 0; y = 0; label = "origin" } }
+origin()    # { x = 0.0; y = 0.0 }
+```
+
+`return` leaves a function early with a value, or with `{}` if it gives
+none. Every `return` and the body's own value make up the result, whose
+type is the union of theirs if it isn't written:
+
+```gcsl
+fn sign(x: Int) {
+    if x < 0 { return -1 }
+    if x == 0 { return 0 }
+    1
+}
+[sign(-5), sign(0), sign(9)]    # [-1, 0, 1]
+```
+
+`return` is a statement: it stands on its own in a body, or in a branch of
+an `if` or a `match` that does. It can't be used inside a loop yet.
+
+A function that calls itself, or calls another function that calls it,
+needs its result type written:
+
+```gcsl
+fn factorial(n: Int): Int { if n <= 1 { 1 } else { n * factorial(n - 1) } }
+factorial(10)    # 3628800
+```
+
+Calls can nest 100,000 deep. A function that calls itself without end
+stops there with an error.
+
+## Pure functions and effects
+
+A function is pure unless it is declared with `->` in place of `:`:
+`fn log(text: String) -> { … }` can have effects. The language has no
+effects yet, so the marker is accepted and recorded, and has no other
+consequence.
+
+## Functions as values
+
+A function is a value: it can be held in a binding, put in a list or an
+object, and given as an argument. A callable type describes one:
+
+- `(Int, Int): Int` is a pure function of two integers giving an integer;
+- `(Int) -> Int` is a function that can have effects. A pure function
+  fits it too.
+
+```gcsl
+fn twice(f: (Int): Int, x: Int) { f(f(x)) }
+fn increment(x: Int) { x + 1 }
+twice(increment, 5)    # 7
+```
+
+A function value holds the values of the bindings its body reads, as they
+were when it was made.
+
+## Lambdas
+
+A lambda is a function written where it is used, without a name:
+`x => x * 2`, or `(total, x) => total + x` for several parameters. Its body
+is an expression or a block:
+
+```gcsl
+fn twice(f: (Int): Int, x: Int) { f(f(x)) }
+twice(x => x * 10, 1)    # 100
+```
+
+A lambda's parameter types and result are worked out. A parameter takes
+its type from where the lambda is given, otherwise from its first use,
+otherwise it is `Any`:
+
+```gcsl
+let join = (a, b) => a + ", " + b
+join("x", "y")    # "x, y"
+```
+
+`a` is first used with a string, so it is a `String`, and so is `b`. A
+parameter can also be given a type: `(a: String, b: String) => a + b`.
+
+## Trailing blocks
+
+A block after a call's parentheses gives the call's last parameter without
+a default. If that parameter is a callable, the block is a lambda's body,
+and it can declare parameters the way a lambda does:
+
+```gcsl
+fn each(items: List<Int>, body: (Int): Int) { for item in items { body(item) } }
+each([1, 2, 3]) { x => x * 10 }    # [10, 20, 30]
+```
+
+A block after a call's parentheses must start on the same line. A block
+after the condition of an `if` or a loop is always its body, so
+`if ready(x) { … }` calls `ready(x)` and runs the block if it is `true`.
+
+## Calls are lazy
+
+A call runs when its result is first needed, and computes only the
+arguments its body needs:
+
+```gcsl
+fn first(a: Int, _b: Int) { a }
+first(1, 1 // 0)    # 1: the second argument is never computed
+```
+
+The same holds inside the function: the fields of an object it gives are
+computed only when something reads them. See
+[When Values Are Computed](~gcsl2/language/when-values-are-computed).

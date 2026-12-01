@@ -29,6 +29,8 @@ number to a boolean are found without running anything.
 | `[A, B]` | Lists of two items, the first an `A` and the second a `B` |
 | A range | Ranges of integers, such as `0..10` |
 | `{ a: Int; b: Bool }` | Objects with at least those fields. See [Object types](#object-types). |
+| `(Int): Int` | Pure functions of an `Int` giving an `Int`. See [Functions](~gcsl2/language/functions). |
+| `(Int) -> Int` | Functions of an `Int` giving an `Int` that can have effects |
 | `A \| B` | The values of `A` and those of `B`. See [Unions](#unions). |
 | `T?` | `T` or `none`. See [Optional values](#optional-values). |
 | `Any` | Every value |
