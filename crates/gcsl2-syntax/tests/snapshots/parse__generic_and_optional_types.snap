@@ -1,0 +1,34 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"let x: List<Int | String>? = none\")"
+---
+Root@0..33
+  Binding@0..33
+    LetKw@0..3 "let"
+    Whitespace@3..4 " "
+    Name@4..5
+      Ident@4..5 "x"
+    TypeAnnotation@5..26
+      Colon@5..6 ":"
+      Whitespace@6..7 " "
+      OptionalType@7..26
+        GenericType@7..25
+          NameRef@7..11
+            Ident@7..11 "List"
+          Lt@11..12 "<"
+          TypeList@12..24
+            UnionType@12..24
+              NameRef@12..15
+                Ident@12..15 "Int"
+              Whitespace@15..16 " "
+              Pipe@16..17 "|"
+              Whitespace@17..18 " "
+              NameRef@18..24
+                Ident@18..24 "String"
+          Gt@24..25 ">"
+        Question@25..26 "?"
+    Whitespace@26..27 " "
+    Eq@27..28 "="
+    Whitespace@28..29 " "
+    Literal@29..33
+      NoneKw@29..33 "none"

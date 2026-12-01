@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let x: Int<String> = 1\")"
+---
+error: `Int` takes no types
+  ╭▸ input:1:8
+  │
+1 │ let x: Int<String> = 1
+  │        ━━━
+  │
+  ╰ note: `List<T>` is the only type that takes types

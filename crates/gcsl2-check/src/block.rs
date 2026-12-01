@@ -456,9 +456,13 @@ impl Checker {
 
         // The type it must have: as written, or as a spread gave the field
         // it replaces.
-        let annotation = binding
-            .ty()
-            .map(|ty| (self.annotation(&ty), self.span(ty.syntax())));
+        let annotation = binding.ty().map(|annotation| {
+            let span = annotation.ty().map_or_else(
+                || self.span(annotation.syntax()),
+                |ty| self.span(ty.syntax()),
+            );
+            (self.annotation(&annotation), span)
+        });
         let replaced = if local {
             None
         } else {
@@ -488,16 +492,17 @@ impl Checker {
             match self.convert(typed.clone(), expected, value_span) {
                 Some(converted) => typed = converted,
                 None => {
+                    let written = self.written_type(expected, *ty_span);
                     self.report(
                         Diagnostic::error(
                             format!(
-                                "{} is declared as `{expected}`, but its value is {}",
+                                "{} is declared as `{written}`, but its value is {}",
                                 quoted(&name),
                                 typed.ty.with_article()
                             ),
                             value_span,
                         )
-                        .with_label(*ty_span, format!("declared as `{expected}` here")),
+                        .with_label(*ty_span, format!("declared as `{written}` here")),
                     );
                     typed = Typed {
                         node: None,
@@ -837,9 +842,9 @@ impl Checker {
 
     /// The type an annotation names; `None`, having reported it, if it
     /// names none.
-    fn annotation(&mut self, annotation: &TypeAnnotation) -> Option<Ty> {
-        let name_ref = annotation.name()?;
-        self.type_name(&name_ref, true)
+    pub(crate) fn annotation(&mut self, annotation: &TypeAnnotation) -> Option<Ty> {
+        let ty = annotation.ty()?;
+        self.type_expr(&ty, true)
     }
 
     /// `x := 1` and compound assignments such as `x += 1`.
@@ -925,10 +930,11 @@ impl Checker {
             Some((expected, ty_span)) => match self.convert(typed.clone(), expected, value_span) {
                 Some(converted) => converted,
                 None => {
+                    let written_text = self.written_type(expected, *ty_span);
                     self.report(
                         Diagnostic::error(
                             format!(
-                                "{} is declared as `{expected}`, so it cannot become {}",
+                                "{} is declared as `{written_text}`, so it cannot become {}",
                                 quoted(&name),
                                 typed.ty.with_article()
                             ),
@@ -938,7 +944,7 @@ impl Checker {
                                 span
                             },
                         )
-                        .with_label(*ty_span, format!("declared as `{expected}` here"))
+                        .with_label(*ty_span, format!("declared as `{written_text}` here"))
                         .with_note(
                             "a binding with a written type keeps it, so that code using it stays correct",
                         ),

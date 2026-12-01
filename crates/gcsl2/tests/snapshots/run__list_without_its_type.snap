@@ -1,0 +1,14 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let x: List = []\")"
+---
+error: `List` needs the type of its items
+  ╭▸ input:1:8
+  │
+1 │ let x: List = []
+  │        ━━━━
+  ╰╴
+help: for a list of anything, write `List<Any>`
+  ╭╴
+1 │ let x: List<Any> = []
+  ╰╴           +++++

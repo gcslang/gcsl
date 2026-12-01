@@ -6,7 +6,7 @@ error: `count` is declared as `Int`, so it cannot become a `Float`
   ╭▸ input:2:1
   │
 1 │ let mut count: Int = 1
-  │              ───── declared as `Int` here
+  │                ─── declared as `Int` here
 2 │ count += 1.5
   │ ━━━━━━━━━━━━
   │

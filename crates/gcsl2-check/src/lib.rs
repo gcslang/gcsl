@@ -39,6 +39,7 @@ mod flow;
 mod list;
 mod string;
 mod suggest;
+mod test;
 mod ty;
 
 use gcsl2_diagnostics::{Diagnostic, FileId, Span};
@@ -46,7 +47,7 @@ use gcsl2_runtime::ir::{NodeId, NodeKind, Program, ProgramBuilder, Slot, SlotRef
 use gcsl2_syntax::SyntaxNode;
 use gcsl2_syntax::ast::Root;
 
-pub use ty::{ObjectTy, Ty};
+pub use ty::{FnTy, Literal, ObjectTy, ParamTy, Ty};
 
 use crate::block::{BindingId, Scopes, Version};
 use crate::control::LoopContext;
@@ -210,6 +211,17 @@ impl Checker {
     /// The source text in `range`.
     fn text(&self, range: gcsl2_diagnostics::TextRange) -> String {
         self.source.text().slice(range).to_string()
+    }
+
+    /// How to show `ty`, written at `span`: as written, unless that spans
+    /// lines.
+    fn written_type(&self, ty: &Ty, span: Span) -> String {
+        let text = self.text(span.range);
+        if text.contains('\n') || text.contains('\r') {
+            ty.to_string()
+        } else {
+            text
+        }
     }
 
     /// `typed` converted to `expected`, if it fits: unchanged, or an `Int`

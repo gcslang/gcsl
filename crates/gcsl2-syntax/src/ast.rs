@@ -246,9 +246,9 @@ impl TypeAnnotation {
         (node.kind() == SyntaxKind::TypeAnnotation).then_some(Self(node))
     }
 
-    /// The type's name.
-    pub fn name(&self) -> Option<NameRef> {
-        self.0.children().find_map(NameRef::cast)
+    /// The type written.
+    pub fn ty(&self) -> Option<TypeExpr> {
+        self.0.children().find_map(TypeExpr::cast)
     }
 }
 
@@ -1073,6 +1073,18 @@ pub enum TypeExpr {
     Literal(LiteralType),
     /// `A | B`.
     Union(UnionType),
+    /// `T?`.
+    Optional(OptionalType),
+    /// `List<T>`.
+    Generic(GenericType),
+    /// `[A, B]`.
+    Tuple(TupleType),
+    /// `{ width: Int; height: Int }`.
+    Object(ObjectType),
+    /// `(Int): Int` or `(Int) -> Int`.
+    Callable(CallableType),
+    /// `(T)`.
+    Paren(ParenType),
 }
 
 impl TypeExpr {
@@ -1082,6 +1094,12 @@ impl TypeExpr {
             SyntaxKind::NameRef => TypeExpr::Name(NameRef(node)),
             SyntaxKind::LiteralType => TypeExpr::Literal(LiteralType(node)),
             SyntaxKind::UnionType => TypeExpr::Union(UnionType(node)),
+            SyntaxKind::OptionalType => TypeExpr::Optional(OptionalType(node)),
+            SyntaxKind::GenericType => TypeExpr::Generic(GenericType(node)),
+            SyntaxKind::TupleType => TypeExpr::Tuple(TupleType(node)),
+            SyntaxKind::ObjectType => TypeExpr::Object(ObjectType(node)),
+            SyntaxKind::CallableType => TypeExpr::Callable(CallableType(node)),
+            SyntaxKind::ParenType => TypeExpr::Paren(ParenType(node)),
             _ => return None,
         })
     }
@@ -1092,8 +1110,129 @@ impl TypeExpr {
             TypeExpr::Name(ty) => &ty.0,
             TypeExpr::Literal(ty) => &ty.0,
             TypeExpr::Union(ty) => &ty.0,
+            TypeExpr::Optional(ty) => &ty.0,
+            TypeExpr::Generic(ty) => &ty.0,
+            TypeExpr::Tuple(ty) => &ty.0,
+            TypeExpr::Object(ty) => &ty.0,
+            TypeExpr::Callable(ty) => &ty.0,
+            TypeExpr::Paren(ty) => &ty.0,
         }
     }
+}
+
+/// `T?`: `T` or `none`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct OptionalType(SyntaxNode);
+
+impl OptionalType {
+    /// `T`.
+    pub fn inner(&self) -> Option<TypeExpr> {
+        self.0.children().find_map(TypeExpr::cast)
+    }
+}
+
+/// `List<T>`: a type's name, given types.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct GenericType(SyntaxNode);
+
+impl GenericType {
+    /// The type's name.
+    pub fn name(&self) -> Option<NameRef> {
+        self.0.children().find_map(NameRef::cast)
+    }
+
+    /// The types it is given, in order.
+    pub fn args(&self) -> Vec<TypeExpr> {
+        type_list(&self.0)
+    }
+}
+
+/// `[A, B]`, the type of lists of a known length.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct TupleType(SyntaxNode);
+
+impl TupleType {
+    /// The items' types, in order.
+    pub fn items(&self) -> Vec<TypeExpr> {
+        type_list(&self.0)
+    }
+}
+
+/// `{ width: Int; height: Int }`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ObjectType(SyntaxNode);
+
+impl ObjectType {
+    /// The fields, in order.
+    pub fn fields(&self) -> impl Iterator<Item = ObjectTypeField> {
+        self.0
+            .children()
+            .filter(|node| node.kind() == SyntaxKind::ObjectTypeField)
+            .map(ObjectTypeField)
+    }
+}
+
+/// `width: Int` in an object type.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ObjectTypeField(SyntaxNode);
+
+impl ObjectTypeField {
+    /// The field's name.
+    pub fn name(&self) -> Option<Name> {
+        self.0.children().find_map(Name::cast)
+    }
+
+    /// The field's type.
+    pub fn ty(&self) -> Option<TypeExpr> {
+        self.0.children().find_map(TypeExpr::cast)
+    }
+}
+
+/// `(Int, String): Int` or `(Int) -> Int`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct CallableType(SyntaxNode);
+
+impl CallableType {
+    /// The parameters' types, in order.
+    pub fn params(&self) -> Vec<TypeExpr> {
+        self.0
+            .children()
+            .find(|node| node.kind() == SyntaxKind::ParenType)
+            .map(|node| type_list(&node))
+            .unwrap_or_default()
+    }
+
+    /// The result's type.
+    pub fn result(&self) -> Option<TypeExpr> {
+        self.0
+            .children()
+            .filter(|node| node.kind() != SyntaxKind::ParenType)
+            .find_map(TypeExpr::cast)
+    }
+
+    /// Whether the callable is pure: written with `:`, not `->`.
+    pub fn is_pure(&self) -> bool {
+        token(&self.0, SyntaxKind::Arrow).is_none()
+    }
+}
+
+/// `(T)`, a type in parentheses.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ParenType(SyntaxNode);
+
+impl ParenType {
+    /// The types in the parentheses, which should be one.
+    pub fn items(&self) -> Vec<TypeExpr> {
+        type_list(&self.0)
+    }
+}
+
+/// The types in the [`SyntaxKind::TypeList`] that is a child of `node`.
+fn type_list(node: &SyntaxNode) -> Vec<TypeExpr> {
+    node.children()
+        .find(|node| node.kind() == SyntaxKind::TypeList)
+        .map(|list| list.children().filter_map(TypeExpr::cast).collect())
+        .unwrap_or_default()
 }
 
 /// A literal used as a type: a number, perhaps negated, a string, `true`,
@@ -1181,6 +1320,13 @@ syntax_accessors!(
     IsExpr,
     LiteralType,
     UnionType,
+    OptionalType,
+    GenericType,
+    TupleType,
+    ObjectType,
+    ObjectTypeField,
+    CallableType,
+    ParenType,
     ListExpr,
     IndexExpr,
     RangeExpr,

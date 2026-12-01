@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let x: List<Integer> = []\")"
+---
+error: there is no type `Integer`
+  ╭▸ input:1:13
+  │
+1 │ let x: List<Integer> = []
+  │             ━━━━━━━
+  │
+  ╰ note: the named types are `Int`, `Float`, `Bool`, `String`, `None`, `Any`, `Never` and `List<T>`

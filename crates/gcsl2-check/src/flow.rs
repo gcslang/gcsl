@@ -32,7 +32,7 @@ use gcsl2_runtime::ir::{NodeId, NodeKind, ObjectNode};
 use gcsl2_runtime::{Int, Value};
 use gcsl2_syntax::SyntaxKind;
 use gcsl2_syntax::ast::{
-    BinaryOp, CompareOp, ElseBranch, Expr, IfExpr, IsExpr, NameRef, PrefixOp, TypeExpr,
+    BinaryOp, CompareOp, ElseBranch, Expr, GenericType, IfExpr, IsExpr, NameRef, PrefixOp, TypeExpr,
 };
 use gcsl2_syntax::literal::{Number, parse_number};
 use gcsl2_syntax::string::{Cooked, Piece, cook};
@@ -41,7 +41,8 @@ use crate::block::{Assigned, BindingId, Version, join_assigned};
 use crate::control::Selector;
 use crate::expr::quoted;
 use crate::suggest::similar;
-use crate::ty::Literal;
+use crate::test::Test;
+use crate::ty::{FnTy, Literal, ObjectTy, ParamTy};
 use crate::{Checker, SlotAt, Ty, Typed};
 
 /// What is known about a binding's type while it keeps one version.
@@ -120,7 +121,9 @@ pub(crate) struct Branch<T> {
 }
 
 /// The types that can be named so far.
-const TYPE_NAMES: [&str; 5] = ["Int", "Float", "Bool", "String", "None"];
+const TYPE_NAMES: [&str; 8] = [
+    "Int", "Float", "Bool", "String", "None", "Any", "Never", "List",
+];
 
 impl Checker {
     /// A new version of a binding, of type `ty`, held in `slot`, given at
@@ -412,10 +415,25 @@ impl Checker {
             };
         };
         let span = self.span(expr.syntax());
-        Typed::new(
-            self.add(NodeKind::Is(pattern.tests(), node), span),
-            Ty::Bool,
-        )
+        if let Some(ty) = expr.ty() {
+            let ty_span = self.span(ty.syntax());
+            if self.report_indistinct(&operand.ty, &pattern, ty_span) {
+                return Typed {
+                    node: None,
+                    ty: Ty::Bool,
+                };
+            }
+        }
+        let slot = self.slot(node);
+        let node = match self.type_test(slot, &pattern, span) {
+            Test::Any => self.add(NodeKind::Const(Value::Bool(true)), span),
+            Test::Kind(tests) => {
+                let value = self.load(slot, span);
+                self.add(NodeKind::Is(tests, value), span)
+            }
+            Test::Node(node) => node,
+        };
+        Typed::new(node, Ty::Bool)
     }
 
     /// What `condition`, already checked, tells about the types of the
@@ -561,7 +579,8 @@ impl Checker {
     }
 
     /// The type `expr` names; `None` if it names none, which is reported
-    /// if `report` is set.
+    /// if `report` is set. A written type is kept as written: a union is
+    /// not simplified.
     pub(crate) fn type_expr(&mut self, expr: &TypeExpr, report: bool) -> Option<Ty> {
         match expr {
             TypeExpr::Name(name) => self.type_name(name, report),
@@ -571,7 +590,85 @@ impl Checker {
                     .map(|member| self.type_expr(&member, report))
                     .collect();
                 let members: Option<Vec<Ty>> = members.into_iter().collect();
-                Some(Ty::union(members?))
+                Some(Ty::written_union(members?))
+            }
+            TypeExpr::Optional(optional) => {
+                let inner = self.type_expr(&optional.inner()?, report)?;
+                Some(Ty::written_union([inner, Ty::None]))
+            }
+            TypeExpr::Paren(paren) => {
+                let items = paren.items();
+                if let [only] = &items[..] {
+                    return self.type_expr(only, report);
+                }
+                if report {
+                    self.report(
+                        Diagnostic::error(
+                            "parentheses around a type hold one type",
+                            self.span(paren.syntax()),
+                        )
+                        .with_help(
+                            "for a callable type, give the result after `:`, as in `(Int, Int): Int`",
+                        ),
+                    );
+                }
+                None
+            }
+            TypeExpr::Tuple(tuple) => {
+                let items: Vec<Option<Ty>> = tuple
+                    .items()
+                    .iter()
+                    .map(|item| self.type_expr(item, report))
+                    .collect();
+                let items: Option<Vec<Ty>> = items.into_iter().collect();
+                Some(Ty::Tuple(items?.into()))
+            }
+            TypeExpr::Generic(generic) => self.generic_type(generic, report),
+            TypeExpr::Object(object) => {
+                let mut fields: Vec<(Arc<str>, Ty)> = Vec::new();
+                let mut ok = true;
+                for field in object.fields() {
+                    let (Some(name), Some(ty)) = (field.name(), field.ty()) else {
+                        ok = false;
+                        continue;
+                    };
+                    let Some(text) = name.text() else {
+                        ok = false;
+                        continue;
+                    };
+                    let Some(ty) = self.type_expr(&ty, report) else {
+                        ok = false;
+                        continue;
+                    };
+                    if fields.iter().any(|(field, _)| **field == *text) {
+                        if report {
+                            self.report(Diagnostic::error(
+                                format!("this type lists the field {} twice", quoted(&text)),
+                                self.span(name.syntax()),
+                            ));
+                        }
+                        ok = false;
+                        continue;
+                    }
+                    fields.push((text.into(), ty));
+                }
+                ok.then(|| Ty::Object(Arc::new(ObjectTy::new(fields))))
+            }
+            TypeExpr::Callable(callable) => {
+                let params: Vec<Option<Ty>> = callable
+                    .params()
+                    .iter()
+                    .map(|param| self.type_expr(param, report))
+                    .collect();
+                let result = callable
+                    .result()
+                    .and_then(|result| self.type_expr(&result, report));
+                let params: Option<Vec<Ty>> = params.into_iter().collect();
+                Some(Ty::Function(Arc::new(FnTy {
+                    params: params?.into_iter().map(ParamTy::positional).collect(),
+                    result: result?,
+                    pure: callable.is_pure(),
+                })))
             }
             TypeExpr::Literal(literal) => {
                 if let Some(string) = literal.string() {
@@ -613,6 +710,42 @@ impl Checker {
         }
     }
 
+    /// `List<T>`, the one type that takes types so far.
+    fn generic_type(&mut self, generic: &GenericType, report: bool) -> Option<Ty> {
+        let name = generic.name()?;
+        let text = name.text()?;
+        let args = generic.args();
+        if text != "List" {
+            if report {
+                let span = self.span(name.syntax());
+                let message = if TYPE_NAMES.contains(&text.as_str()) {
+                    format!("`{text}` takes no types")
+                } else {
+                    format!("there is no type {}", quoted(&text))
+                };
+                self.report(
+                    Diagnostic::error(message, span)
+                        .with_note("`List<T>` is the only type that takes types"),
+                );
+            }
+            return None;
+        }
+        let [element] = &args[..] else {
+            if report {
+                self.report(
+                    Diagnostic::error(
+                        format!("`List` takes one type, not {}", args.len()),
+                        self.span(generic.syntax()),
+                    )
+                    .with_help("for a list of several types, use a union: `List<Int | String>`"),
+                );
+            }
+            return None;
+        };
+        let element = self.type_expr(element, report)?;
+        Some(Ty::List(Arc::new(element)))
+    }
+
     /// The type `name` names.
     pub(crate) fn type_name(&mut self, name: &NameRef, report: bool) -> Option<Ty> {
         let text = name.text()?;
@@ -622,13 +755,29 @@ impl Checker {
             "Bool" => Ty::Bool,
             "String" => Ty::String,
             "None" => Ty::None,
+            "Any" => Ty::Any,
+            "Never" => Ty::Never,
+            "List" => {
+                if report {
+                    let span = self.span(name.syntax());
+                    self.report(
+                        Diagnostic::error("`List` needs the type of its items", span)
+                            .with_suggestion(
+                                "for a list of anything, write `List<Any>`",
+                                span,
+                                "List<Any>",
+                            ),
+                    );
+                }
+                return None;
+            }
             _ => {
                 if report {
                     let span = self.span(name.syntax());
                     let mut diagnostic =
                         Diagnostic::error(format!("there is no type {}", quoted(&text)), span)
                             .with_note(
-                                "the types so far are `Int`, `Float`, `Bool`, `String` and `None`",
+                                "the named types are `Int`, `Float`, `Bool`, `String`, `None`, `Any`, `Never` and `List<T>`",
                             );
                     if let Some(similar) = similar(&text, TYPE_NAMES) {
                         diagnostic = diagnostic.with_possible_suggestion(

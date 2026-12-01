@@ -376,8 +376,23 @@ pub enum TypeTest {
     List,
     Range,
     Object,
+    Function,
     /// One value: an integer, a string or a boolean.
     Literal(Value),
+}
+
+/// How an arm of a `match` decides whether it takes a value.
+#[derive(Clone, Debug)]
+pub enum ArmTest {
+    /// It takes every value.
+    Any,
+    /// It takes a value that passes any of these tests of its kind.
+    Kind(Vec<TypeTest>),
+    /// It takes a value for which guard `u32` of the match gives `true`.
+    /// A guard is a boolean node that reads the scrutinee, as the checker
+    /// arranges, and looks inside it: at an object's fields or a list's
+    /// items.
+    Guard(u32),
 }
 
 /// What a node computes.
@@ -475,16 +490,38 @@ pub enum NodeKind {
     },
     /// Whether a value passes any of the tests.
     Is(Vec<TypeTest>, NodeId),
-    /// The value of the first arm whose tests the scrutinee passes. An arm
-    /// with no tests, `None`, takes any value. Only that arm is computed.
-    /// The checker guarantees that some arm takes every value.
+    /// The value of the first arm whose test the scrutinee passes. Only
+    /// that arm is computed, and only the guards of the arms up to it. The
+    /// checker guarantees that some arm takes every value.
     Match {
         /// The value matched.
         scrutinee: NodeId,
-        /// Each arm's tests: it is chosen if any passes.
-        tests: Vec<Option<Vec<TypeTest>>>,
+        /// How each arm decides whether it takes the value.
+        tests: Vec<ArmTest>,
         /// What each arm computes.
         arms: Vec<NodeId>,
+        /// The guards the tests refer to.
+        guards: Vec<NodeId>,
+    },
+    /// The field named `name` of an object, computed if it has not been.
+    /// The checker guarantees that the object has it. A field is found by
+    /// name because objects of one type can hold their fields in
+    /// different orders, as the members of a union do. `hint` is where the
+    /// field usually is, which is looked at first.
+    FieldNamed {
+        /// The object.
+        object: NodeId,
+        /// The field's name.
+        name: Arc<str>,
+        /// Where the field usually is.
+        hint: u32,
+    },
+    /// Whether a list has `len` items.
+    HasLength {
+        /// The list.
+        list: NodeId,
+        /// How many items.
+        len: usize,
     },
     /// A value that is never computed, such as that of a branch that
     /// always leaves its loop. The checker guarantees that nothing needs
@@ -503,6 +540,10 @@ impl NodeKind {
     /// evaluated. An operation that can stop early, such as `And`, might
     /// not evaluate them all.
     pub fn operands(&self) -> impl DoubleEndedIterator<Item = NodeId> + '_ {
+        let extra: &[NodeId] = match self {
+            NodeKind::Match { guards, .. } => guards,
+            _ => &[],
+        };
         let (first, second, rest): (_, _, &[NodeId]) = match self {
             NodeKind::Const(_) | NodeKind::Load(_) | NodeKind::Unreachable => (None, None, &[]),
             NodeKind::If {
@@ -517,6 +558,10 @@ impl NodeKind {
             | NodeKind::Not(operand)
             | NodeKind::Is(_, operand)
             | NodeKind::CheckLength { list: operand, .. }
+            | NodeKind::HasLength { list: operand, .. }
+            | NodeKind::FieldNamed {
+                object: operand, ..
+            }
             | NodeKind::Field(operand, _) => (Some(*operand), None, &[]),
             NodeKind::Object(object) => (None, None, &object.spreads),
             NodeKind::Arith(_, _, lhs, rhs)
@@ -537,7 +582,11 @@ impl NodeKind {
             NodeKind::Chain(operands, _) | NodeKind::Diverge(operands) => (None, None, operands),
             NodeKind::Interpolate { values, .. } => (None, None, values),
         };
-        first.into_iter().chain(second).chain(rest.iter().copied())
+        first
+            .into_iter()
+            .chain(second)
+            .chain(rest.iter().copied())
+            .chain(extra.iter().copied())
     }
 }
 
@@ -659,8 +708,20 @@ impl ProgramBuilder {
                 }
             }
             NodeKind::Loop(node) => self.check_loop(node),
-            NodeKind::Match { tests, arms, .. } => {
-                assert_eq!(tests.len(), arms.len(), "a match has tests for each arm")
+            NodeKind::Match {
+                tests,
+                arms,
+                guards,
+                ..
+            } => {
+                assert_eq!(tests.len(), arms.len(), "a match has a test for each arm");
+                assert!(
+                    tests.iter().all(|test| match test {
+                        ArmTest::Guard(index) => (*index as usize) < guards.len(),
+                        _ => true,
+                    }),
+                    "a match's tests refer to its guards"
+                );
             }
             NodeKind::Interpolate { texts, values } => assert_eq!(
                 texts.len(),

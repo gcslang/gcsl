@@ -514,6 +514,11 @@ impl Checker {
             culprit.span,
         )
         .with_primary_label(format!("this is {}", culprit.ty.with_article()));
+        if culprit.ty == Ty::Any {
+            diagnostic = diagnostic.with_help(
+                "a value of type `Any` can only be passed on until `is` tells its type, as in `if x is Int { … }`",
+            );
+        }
         let mut spans = vec![culprit.span];
         if let Some(also) = also {
             diagnostic =

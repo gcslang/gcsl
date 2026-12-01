@@ -624,22 +624,9 @@ impl Parser<'_> {
             ));
         }
 
+        let mut type_depth = 0;
         if self.current() == SyntaxKind::Colon {
-            self.start(SyntaxKind::TypeAnnotation);
-            self.bump();
-            if self.current().is_name() {
-                self.start(SyntaxKind::NameRef);
-                self.name_token();
-                self.finish();
-            } else {
-                let span = self.current_span();
-                let found = self.current().describe();
-                self.report(Diagnostic::error(
-                    format!("expected a type, found {found}"),
-                    span,
-                ));
-            }
-            self.finish();
+            type_depth = self.type_annotation();
         }
 
         let depth = if self.current() == SyntaxKind::Eq {
@@ -659,7 +646,22 @@ impl Parser<'_> {
             0
         };
         self.finish();
-        depth.max(pattern_depth)
+        depth.max(pattern_depth).max(type_depth)
+    }
+
+    /// `: Type`, the type written for a binding, a parameter or a result.
+    /// Returns its depth.
+    fn type_annotation(&mut self) -> u32 {
+        self.start(SyntaxKind::TypeAnnotation);
+        let colon = self.current_range();
+        self.bump();
+        self.depth += 1;
+        let depth = self
+            .nested(|parser| Some(parser.type_expr(Some(colon))))
+            .unwrap_or(0);
+        self.depth -= 1;
+        self.finish();
+        depth + 1
     }
 
     /// Reports `x+= 1`, which reads as the name `x+` followed by `=`, if the
@@ -1863,79 +1865,105 @@ impl Parser<'_> {
         0
     }
 
-    /// A type: a name, a literal, or a union of them. Returns its depth.
-    /// Reports a missing type as wanted after the token at `after`, if
-    /// given.
+    /// A type: a union of one or more members, each perhaps followed by
+    /// `?`. Returns its depth. Reports a missing type as wanted after the
+    /// token at `after`, if given.
     fn type_expr(&mut self, after: Option<TextRange>) -> u32 {
         self.skip_trivia();
         let checkpoint = self.builder.checkpoint();
-        if !self.type_atom(after) {
+        let Some(mut depth) = self.optional_type(after) else {
             return 0;
-        }
+        };
         if self.current() != SyntaxKind::Pipe || (self.lines_matter && self.line_break_before()) {
-            return 1;
+            return depth;
         }
         self.start_at(checkpoint, SyntaxKind::UnionType);
         while self.current() == SyntaxKind::Pipe && !self.too_deep {
             let pipe = self.current_range();
             self.check_spacing(pipe);
             self.bump();
-            self.type_atom(Some(pipe));
+            depth = depth.max(self.optional_type(Some(pipe)).unwrap_or(0));
         }
         self.finish();
-        2
+        depth + 1
     }
 
-    /// One member of a type. Returns whether there was one.
-    fn type_atom(&mut self, after: Option<TextRange>) -> bool {
+    /// A member of a union: a type, perhaps followed by `?`. Returns its
+    /// depth, or `None` if there was none.
+    fn optional_type(&mut self, after: Option<TextRange>) -> Option<u32> {
+        self.skip_trivia();
+        let checkpoint = self.builder.checkpoint();
+        let mut depth = self.type_atom(after)?;
+        while self.current() == SyntaxKind::Question && !self.line_break_before() {
+            self.start_at(checkpoint, SyntaxKind::OptionalType);
+            self.bump();
+            self.finish();
+            depth += 1;
+        }
+        Some(depth)
+    }
+
+    /// One type that is not a union. Returns its depth, or `None` if there
+    /// was none, having reported it.
+    fn type_atom(&mut self, after: Option<TextRange>) -> Option<u32> {
         use SyntaxKind as K;
-        match self.current() {
+        self.skip_trivia();
+        let checkpoint = self.builder.checkpoint();
+        let depth = match self.current() {
             kind if kind.is_name() => {
                 self.start(K::NameRef);
                 self.name_token();
                 self.finish();
+                if self.current() != K::Lt {
+                    return Some(1);
+                }
+                // `List<T>`.
+                self.start_at(checkpoint, K::GenericType);
+                let open = self.current_range();
+                self.bump();
+                let inner = self.bracketed(K::Gt, false, |parser| {
+                    parser.nested(|parser| Some(parser.type_list(open)))
+                });
+                if !self.too_deep {
+                    self.close(open, K::Gt);
+                }
+                self.finish();
+                inner.unwrap_or(0) + 1
             }
             K::IntNumber | K::FloatNumber | K::TrueKw | K::FalseKw | K::NoneKw => {
                 self.start(K::LiteralType);
                 self.literal_token();
                 self.finish();
+                1
             }
             K::Minus if matches!(self.nth(1), K::IntNumber | K::FloatNumber) => {
                 self.start(K::LiteralType);
                 self.bump();
                 self.literal_token();
                 self.finish();
+                1
             }
             K::StringTag | K::StringOpen => {
                 self.start(K::LiteralType);
                 self.string();
                 self.finish();
+                1
             }
-            K::LBrace => {
-                let span = self.current_span();
-                self.report(Diagnostic::error(
-                    "object types are not available yet",
-                    span,
-                ));
-                self.start(K::Error);
-                let mut nesting = 0u32;
-                loop {
-                    match self.current() {
-                        K::Eof => break,
-                        K::LBrace => nesting += 1,
-                        K::RBrace => {
-                            nesting -= 1;
-                            if nesting == 0 {
-                                self.bump();
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                    self.bump();
+            K::LBracket => {
+                let open = self.current_range();
+                self.start(K::TupleType);
+                self.bump();
+                let inner = self.bracketed(K::RBracket, false, |parser| {
+                    parser.nested(|parser| Some(parser.type_list(open)))
+                });
+                if !self.too_deep {
+                    self.close(open, K::RBracket);
                 }
                 self.finish();
+                inner.unwrap_or(0) + 1
             }
+            K::LBrace if !self.no_block => self.object_type(),
+            K::LParen => self.paren_or_callable_type(checkpoint),
             _ => {
                 let span = self.current_span();
                 let found = self.current().describe();
@@ -1948,11 +1976,162 @@ impl Parser<'_> {
                         format!("`{symbol}` needs a type after it"),
                     );
                 }
+                if self.no_block && self.current() == K::LBrace {
+                    diagnostic = diagnostic
+                        .with_note("a `{` after a condition starts the body")
+                        .with_help("to test against an object type, put the test in parentheses");
+                }
                 self.report(diagnostic);
-                return false;
+                return None;
+            }
+        };
+        if self.depth + depth > MAX_NESTING {
+            self.refuse_depth();
+        }
+        Some(depth)
+    }
+
+    /// Types separated by `,`, up to the bracket that closes the one at
+    /// `open`, in a [`SyntaxKind::TypeList`]. Returns the depth of the
+    /// deepest.
+    fn type_list(&mut self, open: TextRange) -> u32 {
+        use SyntaxKind as K;
+        self.start(K::TypeList);
+        let mut deepest = 0;
+        while !self.too_deep {
+            match self.current() {
+                K::Eof => break,
+                kind if Some(kind) == self.closer || is_closing(kind) => break,
+                _ => {}
+            }
+            let before = self.index;
+            deepest = deepest.max(self.type_expr(Some(open)));
+            if self.index == before {
+                // Nothing could start a type: skip the token.
+                self.bump_error();
+            }
+            match self.current() {
+                K::Comma => self.bump(),
+                K::Eof => break,
+                kind if Some(kind) == self.closer || is_closing(kind) => break,
+                kind => {
+                    let span = self.current_span();
+                    let closer = self.closer.map_or("`)`", SyntaxKind::describe);
+                    self.report(Diagnostic::error(
+                        format!("expected `,` or {closer}, found {}", kind.describe()),
+                        span,
+                    ));
+                    self.bump_error();
+                }
             }
         }
-        true
+        self.finish();
+        deepest
+    }
+
+    /// `{ width: Int; height: Int }`: fields with their types, separated as
+    /// statements are. Returns its depth.
+    fn object_type(&mut self) -> u32 {
+        use SyntaxKind as K;
+        let open = self.current_range();
+        self.start(K::ObjectType);
+        self.bump();
+        let inner = self.bracketed(K::RBrace, true, |parser| {
+            parser.nested(|parser| {
+                let mut deepest = 0;
+                while !parser.too_deep {
+                    match parser.current() {
+                        K::Eof | K::RBrace => break,
+                        K::Semicolon => parser.bump(),
+                        K::Comma => {
+                            let span = parser.current_span();
+                            parser.report(
+                                Diagnostic::error(
+                                    "the fields of an object type are separated by `;`, not `,`",
+                                    span,
+                                )
+                                .with_suggestion("use `;`", span, ";"),
+                            );
+                            parser.bump_error();
+                        }
+                        kind if kind.is_name() => {
+                            parser.start(K::ObjectTypeField);
+                            parser.start(K::Name);
+                            parser.name_token();
+                            parser.finish();
+                            if parser.current() == K::Colon {
+                                let colon = parser.current_range();
+                                parser.bump();
+                                deepest = deepest.max(parser.type_expr(Some(colon)));
+                            } else {
+                                let span = parser.current_span();
+                                let found = parser.current().describe();
+                                parser.report(
+                                    Diagnostic::error(format!("expected `:`, found {found}"), span)
+                                        .with_note(
+                                            "each field of an object type is written `name: Type`",
+                                        ),
+                                );
+                            }
+                            parser.finish();
+                            parser.end_of_statement();
+                        }
+                        kind => {
+                            let span = parser.current_span();
+                            parser.report(Diagnostic::error(
+                                format!("expected a field's name, found {}", kind.describe()),
+                                span,
+                            ));
+                            if is_closing(kind) {
+                                break;
+                            }
+                            parser.skip_rest_of_statement();
+                        }
+                    }
+                }
+                Some(deepest)
+            })
+        });
+        if !self.too_deep {
+            self.close(open, K::RBrace);
+        }
+        self.finish();
+        inner.unwrap_or(0) + 1
+    }
+
+    /// `(T)`, a type in parentheses, or a callable type: `(A, B): R` or
+    /// `(A, B) -> R`. The two are told apart by what follows the `)`.
+    /// Returns the depth.
+    fn paren_or_callable_type(&mut self, checkpoint: rowan::Checkpoint) -> u32 {
+        use SyntaxKind as K;
+        let open = self.current_range();
+        self.start(K::ParenType);
+        self.bump();
+        let inner = self.bracketed(K::RParen, false, |parser| {
+            parser.nested(|parser| Some(parser.type_list(open)))
+        });
+        if self.too_deep {
+            self.finish();
+            return inner.unwrap_or(0) + 1;
+        }
+        self.close(open, K::RParen);
+        self.finish();
+        let mut depth = inner.unwrap_or(0) + 1;
+        if matches!(self.current(), K::Colon | K::Arrow) {
+            // The parentheses hold the parameters' types.
+            self.start_at(checkpoint, K::CallableType);
+            let marker = self.current_range();
+            if self.current() == K::Arrow {
+                self.check_spacing(marker);
+            }
+            self.bump();
+            self.depth += 1;
+            let result = self.nested(|parser| Some(parser.type_expr(Some(marker))));
+            self.depth -= 1;
+            depth = depth.max(result.unwrap_or(0)) + 1;
+            self.finish();
+        }
+        depth
     }
 
     /// Adds a literal token, reporting a malformed number.

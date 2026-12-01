@@ -45,6 +45,9 @@ kinds! {
     ContinueKw,
     IsKw,
     NoneKw,
+    FnKw,
+    ReturnKw,
+    ThisKw,
     Ident,
     /// A name in backticks, such as `` `rust-1.83` ``.
     QuotedIdent,
@@ -90,6 +93,14 @@ kinds! {
     Dot3,
     Pipe,
     FatArrow,
+    /// `->`, which marks a callable that may have effects.
+    Arrow,
+    /// `?`, after a type: `Int?`.
+    Question,
+    /// `?.`, which reads a field unless the value is `none`.
+    QuestionDot,
+    /// `??`, which gives a default for `none`.
+    Question2,
     Colon,
     Semicolon,
     Comma,
@@ -167,6 +178,40 @@ kinds! {
     ListPattern,
     /// `...rest` in a list pattern.
     RestPattern,
+    /// `T?`, a type.
+    OptionalType,
+    /// `List<T>`: a type's name and the types it is given.
+    GenericType,
+    /// `[A, B]`, a tuple type.
+    TupleType,
+    /// `{ width: Int; height: Int }`, an object type.
+    ObjectType,
+    /// `width: Int` in an object type.
+    ObjectTypeField,
+    /// `(Int): Int` or `(Int) -> Int`, a callable type.
+    CallableType,
+    /// `(T)`, a type in parentheses.
+    ParenType,
+    /// Types separated by `,`, in `<…>` or in a callable type's `(…)`.
+    TypeList,
+    /// `f(a, b)`: a call.
+    CallExpr,
+    /// `(a, name = b, ...rest)`: a call's arguments.
+    ArgList,
+    /// `name = value` among a call's arguments.
+    NamedArg,
+    /// `x => x * 2` or `(a, b) => { … }`.
+    LambdaExpr,
+    /// `(a: Int, b: Int = 1)`: the parameters of a definition or lambda.
+    ParamList,
+    /// One parameter.
+    Param,
+    /// `fn name(params): Type { … }`.
+    FnDef,
+    /// `return value`.
+    ReturnExpr,
+    /// `this`.
+    ThisExpr,
     /// Source the parser could not make sense of.
     Error,
 
@@ -213,6 +258,9 @@ impl SyntaxKind {
             K::ContinueKw => "`continue`",
             K::IsKw => "`is`",
             K::NoneKw => "`none`",
+            K::FnKw => "`fn`",
+            K::ReturnKw => "`return`",
+            K::ThisKw => "`this`",
             K::Ident | K::QuotedIdent => "a name",
             K::StringTag => "a string's tag",
             K::StringOpen | K::StringContent => "a string",
@@ -247,6 +295,10 @@ impl SyntaxKind {
             K::Dot3 => "`...`",
             K::Pipe => "`|`",
             K::FatArrow => "`=>`",
+            K::Arrow => "`->`",
+            K::Question => "`?`",
+            K::QuestionDot => "`?.`",
+            K::Question2 => "`??`",
             K::Colon => "`:`",
             K::Semicolon => "`;`",
             K::Comma => "`,`",
@@ -288,9 +340,25 @@ impl SyntaxKind {
             | K::BreakExpr
             | K::ContinueExpr
             | K::IsExpr
+            | K::CallExpr
+            | K::LambdaExpr
+            | K::ReturnExpr
+            | K::ThisExpr
             | K::Error => "an expression",
-            K::UnionType | K::LiteralType => "a type",
+            K::UnionType
+            | K::LiteralType
+            | K::OptionalType
+            | K::GenericType
+            | K::TupleType
+            | K::ObjectType
+            | K::ObjectTypeField
+            | K::CallableType
+            | K::ParenType
+            | K::TypeList => "a type",
             K::ObjectPattern | K::ListPattern | K::RestPattern => "a pattern",
+            K::ArgList | K::NamedArg => "arguments",
+            K::ParamList | K::Param => "parameters",
+            K::FnDef => "a definition",
         }
     }
 

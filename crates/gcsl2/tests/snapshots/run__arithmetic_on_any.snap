@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let x: Any = 1\\nx + 1\")"
+---
+error: `+` works on numbers, strings and lists, not `Any`
+  ╭▸ input:2:1
+  │
+2 │ x + 1
+  │ ━ this is `Any`
+  │
+  ╰ help: a value of type `Any` can only be passed on until `is` tells its type, as in `if x is Int { … }`

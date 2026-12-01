@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use gcsl2_diagnostics::{Diagnostic, Span};
 use gcsl2_runtime::ir::{
-    BodyId, Exit, ExitKind, Iterate, LoopNode, NodeId, NodeKind, Slot, SlotRef, TypeTest,
+    ArmTest, BodyId, Exit, ExitKind, Iterate, LoopNode, NodeId, NodeKind, Slot, SlotRef,
 };
 use gcsl2_runtime::{Int, Value};
 use gcsl2_syntax::SyntaxNode;
@@ -36,6 +36,7 @@ use gcsl2_syntax::ast::{BlockExpr, Expr, ForExpr, MatchArm, MatchExpr, Pattern, 
 use crate::block::{Assigned, BindingId, Version, join_assigned};
 use crate::expr::quoted;
 use crate::flow::{Branch, Fact};
+use crate::test::Test;
 use crate::ty::Literal;
 use crate::{Checker, SlotAt, Ty, Typed};
 
@@ -70,22 +71,28 @@ impl Checker {
 
         let mut remaining = scrutinee.ty.clone();
         let mut remaining_widened = scrutinee.ty.widen();
-        let mut tests: Vec<Option<Vec<TypeTest>>> = Vec::new();
+        let mut tests: Vec<ArmTest> = Vec::new();
+        let mut guards: Vec<NodeId> = Vec::new();
         let mut branches: Vec<Branch<Typed>> = Vec::new();
         let mut ok = true;
         let mut has_else = false;
         let mut plans = Vec::new();
         for arm in expr.arms() {
-            let (pattern, test) = if arm.else_token().is_some() {
+            let is_else = arm.else_token().is_some();
+            let pattern = if is_else {
                 has_else = true;
-                (Some(remaining.clone()), None)
+                Some(remaining.clone())
             } else {
-                let pattern = arm
-                    .pattern()
-                    .and_then(|pattern| self.type_expr(&pattern, true));
-                let test = pattern.as_ref().map(Ty::tests);
-                (pattern, test)
+                arm.pattern()
+                    .and_then(|pattern| self.type_expr(&pattern, true))
             };
+            let pattern = pattern.filter(|pattern| {
+                is_else
+                    || arm.pattern().is_none_or(|written| {
+                        let span = self.span(written.syntax());
+                        !self.report_indistinct(&scrutinee.ty, pattern, span)
+                    })
+            });
             let Some(pattern) = pattern else {
                 ok = false;
                 // Check the arm's value anyway, for its own errors.
@@ -93,11 +100,29 @@ impl Checker {
                 let branch = self.branch(&[], |this| arm_value(this, &arm, control));
                 plans.push(self.plan_close(control));
                 branches.push(branch);
-                tests.push(None);
+                tests.push(ArmTest::Any);
                 continue;
             };
+            let test = match (is_else, slot) {
+                (true, _) | (_, None) => ArmTest::Any,
+                (false, Some(slot)) => {
+                    let span = arm
+                        .pattern()
+                        .map_or_else(|| self.span(arm.syntax()), |p| self.span(p.syntax()));
+                    match self.type_test(slot, &pattern, span) {
+                        Test::Any => ArmTest::Any,
+                        Test::Kind(tests) => ArmTest::Kind(tests),
+                        Test::Node(node) => {
+                            let index =
+                                u32::try_from(guards.len()).expect("fewer than 2 ** 32 arms");
+                            guards.push(node);
+                            ArmTest::Guard(index)
+                        }
+                    }
+                }
+            };
             let mut matched = remaining.intersect(&pattern);
-            let matched_widened = if test.is_none() {
+            let matched_widened = if is_else {
                 std::mem::replace(&mut remaining_widened, Ty::Never)
             } else {
                 remaining_widened.intersect(&pattern)
@@ -150,12 +175,13 @@ impl Checker {
 
         self.plan_branch(
             control,
-            slot.map(|slot| Selector::Match(slot, tests.clone())),
+            slot.map(|slot| Selector::Match(slot, tests.clone(), guards.clone())),
             plans,
         );
         let diverges: Vec<bool> = branches.iter().map(|branch| branch.diverges).collect();
         let ends: Vec<&[_]> = branches.iter().map(|branch| &branch.ends[..]).collect();
         let merge_tests = tests.clone();
+        let merge_guards = guards.clone();
         self.merge(&ends, &diverges, span, |this, loads| {
             let scrutinee = this.load(slot?, span);
             let arms = loads
@@ -166,6 +192,7 @@ impl Checker {
                 scrutinee,
                 tests: merge_tests.clone(),
                 arms,
+                guards: merge_guards.clone(),
             })
         });
         if !diverges.is_empty() && diverges.iter().all(|diverges| *diverges) {
@@ -188,6 +215,7 @@ impl Checker {
                 scrutinee,
                 tests,
                 arms,
+                guards,
             },
             span,
         );
@@ -242,8 +270,9 @@ pub(crate) enum PlanItem {
 pub(crate) enum Selector {
     /// A condition in a slot: the first sequence if it is `true`.
     If(SlotAt),
-    /// A value in a slot, matched against each sequence's tests.
-    Match(SlotAt, Vec<Option<Vec<TypeTest>>>),
+    /// A value in a slot, matched against each sequence's test, with the
+    /// guards the tests refer to.
+    Match(SlotAt, Vec<ArmTest>, Vec<NodeId>),
 }
 
 /// How many times a loop's body is checked, at most, to find the types of
@@ -956,13 +985,14 @@ impl Checker {
                                 span,
                             )
                         }
-                        Selector::Match(slot, tests) => {
+                        Selector::Match(slot, tests, guards) => {
                             let scrutinee = self.load(*slot, span);
                             self.add(
                                 NodeKind::Match {
                                     scrutinee,
                                     tests: tests.clone(),
                                     arms,
+                                    guards: guards.clone(),
                                 },
                                 span,
                             )

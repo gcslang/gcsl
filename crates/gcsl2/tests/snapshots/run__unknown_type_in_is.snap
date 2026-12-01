@@ -8,4 +8,4 @@ error: there is no type `Integer`
 1 │ 1 is Integer
   │      ━━━━━━━
   │
-  ╰ note: the types so far are `Int`, `Float`, `Bool`, `String` and `None`
+  ╰ note: the named types are `Int`, `Float`, `Bool`, `String`, `None`, `Any`, `Never` and `List<T>`

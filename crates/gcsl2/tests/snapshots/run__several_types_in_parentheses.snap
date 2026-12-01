@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let x: (Int, Int) = 1\")"
+---
+error: parentheses around a type hold one type
+  ╭▸ input:1:8
+  │
+1 │ let x: (Int, Int) = 1
+  │        ━━━━━━━━━━
+  │
+  ╰ help: for a callable type, give the result after `:`, as in `(Int, Int): Int`

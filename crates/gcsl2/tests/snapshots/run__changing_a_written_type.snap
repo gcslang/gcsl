@@ -6,7 +6,7 @@ error: `x` is declared as `Int`, so it cannot become a `Bool`
   ╭▸ input:2:6
   │
 1 │ let mut x: Int = 1
-  │          ───── declared as `Int` here
+  │            ─── declared as `Int` here
 2 │ x := true
   │      ━━━━
   │

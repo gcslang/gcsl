@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let xs: List<Int> | List<String> = [1]\\nxs is List<Int>\")"
+---
+error: `List<Int>` cannot be told apart from other lists while the program runs
+  ╭▸ input:2:7
+  │
+2 │ xs is List<Int>
+  │       ━━━━━━━━━
+  │
+  ├ note: the value can also be `List<String>`
+  ├ note: a test looks at a value's kind, an object's fields and a list's length, not at the type of a list's items or a callable's parameters
+  ╰ help: test against `List<Any>`, then test the items

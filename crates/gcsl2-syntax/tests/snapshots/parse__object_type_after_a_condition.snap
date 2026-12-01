@@ -1,0 +1,58 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"if x is { a: Int } { 1 }\")"
+---
+Root@0..24
+  ExprStmt@0..18
+    IfExpr@0..18
+      IfKw@0..2 "if"
+      Whitespace@2..3 " "
+      IsExpr@3..8
+        NameRef@3..4
+          Ident@3..4 "x"
+        Whitespace@4..5 " "
+        IsKw@5..7 "is"
+        Whitespace@7..8 " "
+      BlockExpr@8..18
+        LBrace@8..9 "{"
+        Whitespace@9..10 " "
+        Binding@10..16
+          Name@10..11
+            Ident@10..11 "a"
+          TypeAnnotation@11..16
+            Colon@11..12 ":"
+            Whitespace@12..13 " "
+            NameRef@13..16
+              Ident@13..16 "Int"
+        Whitespace@16..17 " "
+        RBrace@17..18 "}"
+  Whitespace@18..19 " "
+  Error@19..24
+    LBrace@19..20 "{"
+    Whitespace@20..21 " "
+    IntNumber@21..22 "1"
+    Whitespace@22..23 " "
+    RBrace@23..24 "}"
+
+error: expected a type, found `{`
+  ╭▸ input:1:9
+  │
+1 │ if x is { a: Int } { 1 }
+  │      ┬─ ━
+  │      │
+  │      `is` needs a type after it
+  │
+  ├ note: a `{` after a condition starts the body
+  ╰ help: to test against an object type, put the test in parentheses
+
+error: expected `=`, found `}`
+  ╭▸ input:1:18
+  │
+1 │ if x is { a: Int } { 1 }
+  ╰╴                 ━
+
+error: expected `;` or a line break after the statement, found `{`
+  ╭▸ input:1:20
+  │
+1 │ if x is { a: Int } { 1 }
+  ╰╴                   ━

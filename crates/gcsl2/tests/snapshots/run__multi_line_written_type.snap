@@ -1,0 +1,14 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let x: {\\n  a: Int\\n} = 1\")"
+---
+error: `x` is declared as `{ a: Int }`, but its value is an `Int`
+  ╭▸ input:3:5
+  │
+1 │   let x: {
+  │ ┌────────┘
+2 │ │   a: Int
+3 │ │ } = 1
+  │ │ │   ━
+  │ └─┤
+  ╰╴  declared as `{ a: Int }` here

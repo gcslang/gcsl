@@ -1,0 +1,38 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"let s: {\\n  width: Int\\n  height: Int\\n} = s\")"
+---
+Root@0..41
+  Binding@0..41
+    LetKw@0..3 "let"
+    Whitespace@3..4 " "
+    Name@4..5
+      Ident@4..5 "s"
+    TypeAnnotation@5..37
+      Colon@5..6 ":"
+      Whitespace@6..7 " "
+      ObjectType@7..37
+        LBrace@7..8 "{"
+        Whitespace@8..11 "\n  "
+        ObjectTypeField@11..21
+          Name@11..16
+            Ident@11..16 "width"
+          Colon@16..17 ":"
+          Whitespace@17..18 " "
+          NameRef@18..21
+            Ident@18..21 "Int"
+        Whitespace@21..24 "\n  "
+        ObjectTypeField@24..35
+          Name@24..30
+            Ident@24..30 "height"
+          Colon@30..31 ":"
+          Whitespace@31..32 " "
+          NameRef@32..35
+            Ident@32..35 "Int"
+        Whitespace@35..36 "\n"
+        RBrace@36..37 "}"
+    Whitespace@37..38 " "
+    Eq@38..39 "="
+    Whitespace@39..40 " "
+    NameRef@40..41
+      Ident@40..41 "s"

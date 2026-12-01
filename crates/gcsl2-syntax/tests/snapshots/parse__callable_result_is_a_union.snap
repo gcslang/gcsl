@@ -1,0 +1,35 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"let f: (Int): Int | None = g\")"
+---
+Root@0..28
+  Binding@0..28
+    LetKw@0..3 "let"
+    Whitespace@3..4 " "
+    Name@4..5
+      Ident@4..5 "f"
+    TypeAnnotation@5..24
+      Colon@5..6 ":"
+      Whitespace@6..7 " "
+      CallableType@7..24
+        ParenType@7..12
+          LParen@7..8 "("
+          TypeList@8..11
+            NameRef@8..11
+              Ident@8..11 "Int"
+          RParen@11..12 ")"
+        Colon@12..13 ":"
+        Whitespace@13..14 " "
+        UnionType@14..24
+          NameRef@14..17
+            Ident@14..17 "Int"
+          Whitespace@17..18 " "
+          Pipe@18..19 "|"
+          Whitespace@19..20 " "
+          NameRef@20..24
+            Ident@20..24 "None"
+    Whitespace@24..25 " "
+    Eq@25..26 "="
+    Whitespace@26..27 " "
+    NameRef@27..28
+      Ident@27..28 "g"

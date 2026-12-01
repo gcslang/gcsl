@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let x: \\\"debug\\\" | String = 1\")"
+---
+error: `x` is declared as `"debug" | String`, but its value is an `Int`
+  ╭▸ input:1:27
+  │
+1 │ let x: "debug" | String = 1
+  │        ┬───────────────   ━
+  │        │
+  ╰╴       declared as `"debug" | String` here

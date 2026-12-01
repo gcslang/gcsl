@@ -1,0 +1,58 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"let f: (Int, Int): Int = g; let h: () -> Int = g\")"
+---
+Root@0..48
+  Binding@0..26
+    LetKw@0..3 "let"
+    Whitespace@3..4 " "
+    Name@4..5
+      Ident@4..5 "f"
+    TypeAnnotation@5..22
+      Colon@5..6 ":"
+      Whitespace@6..7 " "
+      CallableType@7..22
+        ParenType@7..17
+          LParen@7..8 "("
+          TypeList@8..16
+            NameRef@8..11
+              Ident@8..11 "Int"
+            Comma@11..12 ","
+            Whitespace@12..13 " "
+            NameRef@13..16
+              Ident@13..16 "Int"
+          RParen@16..17 ")"
+        Colon@17..18 ":"
+        Whitespace@18..19 " "
+        NameRef@19..22
+          Ident@19..22 "Int"
+    Whitespace@22..23 " "
+    Eq@23..24 "="
+    Whitespace@24..25 " "
+    NameRef@25..26
+      Ident@25..26 "g"
+  Semicolon@26..27 ";"
+  Whitespace@27..28 " "
+  Binding@28..48
+    LetKw@28..31 "let"
+    Whitespace@31..32 " "
+    Name@32..33
+      Ident@32..33 "h"
+    TypeAnnotation@33..44
+      Colon@33..34 ":"
+      Whitespace@34..35 " "
+      CallableType@35..44
+        ParenType@35..37
+          LParen@35..36 "("
+          TypeList@36..36
+          RParen@36..37 ")"
+        Whitespace@37..38 " "
+        Arrow@38..40 "->"
+        Whitespace@40..41 " "
+        NameRef@41..44
+          Ident@41..44 "Int"
+    Whitespace@44..45 " "
+    Eq@45..46 "="
+    Whitespace@46..47 " "
+    NameRef@47..48
+      Ident@47..48 "g"

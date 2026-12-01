@@ -126,6 +126,7 @@ impl Lexer<'_> {
                 K::QuotedIdent
             }
             '+' => self.then_eq(K::Plus, K::PlusEq),
+            '-' if self.eat('>') => K::Arrow,
             '-' => self.then_eq(K::Minus, K::MinusEq),
             '*' if self.eat('*') => self.then_eq(K::Star2, K::Star2Eq),
             '*' => self.then_eq(K::Star, K::StarEq),
@@ -136,6 +137,13 @@ impl Lexer<'_> {
             '=' if self.eat('>') => K::FatArrow,
             '=' => K::Eq,
             '|' => K::Pipe,
+            '?' if self.eat('?') => K::Question2,
+            // `?..` is `?` then a range, not `?.` then a stray `.`.
+            '?' if self.peek(0) == Some('.') && self.peek(1) != Some('.') => {
+                self.bump();
+                K::QuestionDot
+            }
+            '?' => K::Question,
             '"' => self.open_string(),
             '!' if self.eat('=') => K::BangEq,
             '<' if self.eat('=') => K::LtEq,
@@ -273,6 +281,9 @@ impl Lexer<'_> {
             "continue" => K::ContinueKw,
             "is" => K::IsKw,
             "none" => K::NoneKw,
+            "fn" => K::FnKw,
+            "return" => K::ReturnKw,
+            "this" => K::ThisKw,
             _ => K::Ident,
         };
         if kind == K::Ident && self.peek(0) == Some('"') {
@@ -491,6 +502,37 @@ mod tests {
         );
         assert_eq!(kinds(".."), [(K::Dot2, "..")]);
         assert_eq!(kinds("|=>"), [(K::Pipe, "|"), (K::FatArrow, "=>")]);
+        assert_eq!(kinds(")->"), [(K::RParen, ")"), (K::Arrow, "->")]);
+        assert_eq!(
+            kinds("a?.b??c?"),
+            [
+                (K::Ident, "a"),
+                (K::QuestionDot, "?."),
+                (K::Ident, "b"),
+                (K::Question2, "??"),
+                (K::Ident, "c"),
+                (K::Question, "?"),
+            ]
+        );
+        // A name can contain `-`, so `a->` is the name `a-` and `>`.
+        assert_eq!(kinds("a->"), [(K::Ident, "a-"), (K::Gt, ">")]);
+    }
+
+    #[test]
+    fn definition_keywords() {
+        use SyntaxKind as K;
+        assert_eq!(
+            kinds("fn return this fns"),
+            [
+                (K::FnKw, "fn"),
+                (K::Whitespace, " "),
+                (K::ReturnKw, "return"),
+                (K::Whitespace, " "),
+                (K::ThisKw, "this"),
+                (K::Whitespace, " "),
+                (K::Ident, "fns"),
+            ]
+        );
     }
 
     #[test]

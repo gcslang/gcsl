@@ -143,6 +143,15 @@ cases! {
     is_a_type: "x is Int",
     is_a_union_of_literals: r#"x is "debug" | -1 | none"#,
     is_an_object_type: "x is { a: Int }",
+    generic_and_optional_types: "let x: List<Int | String>? = none",
+    tuple_type: "let p: [Int, \"a\"] = p",
+    callable_types: "let f: (Int, Int): Int = g; let h: () -> Int = g",
+    callable_result_is_a_union: "let f: (Int): Int | None = g",
+    type_in_parentheses: "let f: ((Int): Int)? = none",
+    object_type_on_lines: "let s: {\n  width: Int\n  height: Int\n} = s",
+    object_type_with_commas: "let s: { a: Int, b: Int } = s",
+    object_type_after_a_condition: "if x is { a: Int } { 1 }",
+    unclosed_type_arguments: "let x: List<Int = 1",
     is_after_a_comparison: "a < b is Bool",
 
     // Lists and ranges.

@@ -1,0 +1,46 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"let x: List<Int = 1\")"
+---
+Root@0..19
+  Binding@0..19
+    LetKw@0..3 "let"
+    Whitespace@3..4 " "
+    Name@4..5
+      Ident@4..5 "x"
+    TypeAnnotation@5..19
+      Colon@5..6 ":"
+      Whitespace@6..7 " "
+      GenericType@7..19
+        NameRef@7..11
+          Ident@7..11 "List"
+        Lt@11..12 "<"
+        TypeList@12..19
+          NameRef@12..15
+            Ident@12..15 "Int"
+          Whitespace@15..16 " "
+          Error@16..17
+            Eq@16..17 "="
+          Whitespace@17..18 " "
+          LiteralType@18..19
+            IntNumber@18..19 "1"
+
+error: expected `,` or `>`, found `=`
+  ╭▸ input:1:17
+  │
+1 │ let x: List<Int = 1
+  ╰╴                ━
+
+error: expected `>`
+  ╭▸ input:1:20
+  │
+1 │ let x: List<Int = 1
+  │            ┬       ━
+  │            │
+  ╰╴           to close this
+
+error: expected `=`, found the end of the input
+  ╭▸ input:1:20
+  │
+1 │ let x: List<Int = 1
+  ╰╴                   ━

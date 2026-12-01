@@ -24,8 +24,8 @@ use crate::error::{ArithError, ErrorKind, EvalError, Sequence};
 use crate::float::Float;
 use crate::int::Int;
 use crate::ir::{
-    ArithOp, BodyId, CmpKind, CmpOp, ContainsKind, ExitKind, FieldSource, Iterate, JoinKind,
-    ListSource, NodeId, NodeKind, NumKind, Program, Slot, TypeTest,
+    ArithOp, ArmTest, BodyId, CmpKind, CmpOp, ContainsKind, ExitKind, FieldSource, Iterate,
+    JoinKind, ListSource, NodeId, NodeKind, NumKind, Program, Slot, TypeTest,
 };
 use crate::lazy::{Env, Lazy, State, capture};
 use crate::value::{FieldName, List, Object, Range, Shape, Value};
@@ -102,6 +102,14 @@ enum Task {
     /// Take the exit the iteration with these slots took off the value
     /// stack, and go on as it says.
     LoopExit(Box<Looping>, Box<[Lazy]>),
+    /// Try the arms of match node `NodeId` on the value, from arm `usize`.
+    MatchFrom(NodeId, usize, Value),
+    /// Take the answer of the guard of arm `usize` of match node `NodeId`
+    /// off the value stack: run the arm if it is `true`, or try the next.
+    MatchGuard(NodeId, usize, Value),
+    /// Take the object on the top of the value stack and push the value of
+    /// the field that node `NodeId`, a `FieldNamed`, reads.
+    GetFieldNamed(NodeId),
 }
 
 /// A loop being run.
@@ -259,6 +267,30 @@ impl<'p> Machine<'p> {
                     self.force(&object.fields()[index as usize]);
                 }
                 Task::GetItem(id) => self.get_item(id)?,
+                Task::GetFieldNamed(id) => {
+                    let NodeKind::FieldNamed { name, hint, .. } = &self.program.node(id).kind
+                    else {
+                        unreachable!("only `FieldNamed` reads a field by name");
+                    };
+                    let Value::Object(object) = self.pop() else {
+                        unreachable!("the checker guarantees an object");
+                    };
+                    let index = field_index(&object, name, *hint)
+                        .expect("the checker guarantees the field");
+                    let lazy = object.fields()[index].clone();
+                    self.force(&lazy);
+                }
+                Task::MatchFrom(id, from, value) => self.match_from(id, from, value),
+                Task::MatchGuard(id, arm, value) => {
+                    if boolean(self.pop()) {
+                        let NodeKind::Match { arms, .. } = &self.program.node(id).kind else {
+                            unreachable!("only a match has guards");
+                        };
+                        self.tasks.push(Task::Eval(arms[arm]));
+                    } else {
+                        self.tasks.push(Task::MatchFrom(id, arm + 1, value));
+                    }
+                }
                 Task::Equality(id) => {
                     let NodeKind::Compare(op, _, _, _) = self.program.node(id).kind else {
                         unreachable!("only comparisons compare for equality");
@@ -578,6 +610,10 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::GetField(*index));
                 self.tasks.push(Task::Eval(*object));
             }
+            NodeKind::FieldNamed { object, .. } => {
+                self.tasks.push(Task::GetFieldNamed(id));
+                self.tasks.push(Task::Eval(*object));
+            }
             NodeKind::And(first, _)
             | NodeKind::Or(first, _)
             | NodeKind::If {
@@ -627,18 +663,44 @@ impl<'p> Machine<'p> {
         }
     }
 
-    fn choose(&mut self, id: NodeId) {
-        if let NodeKind::Match { tests, arms, .. } = &self.program.node(id).kind {
-            let value = self.pop();
-            let arm = tests
-                .iter()
-                .position(|tests| {
-                    tests
-                        .as_ref()
-                        .is_none_or(|tests| tests.iter().any(|test| passes(test, &value)))
-                })
-                .expect("the checker guarantees that some arm takes every value");
+    /// Tries the arms of match node `id` on `value`, from arm `from`: runs
+    /// the first that takes it, or evaluates the guard of the first whose
+    /// test needs one.
+    fn match_from(&mut self, id: NodeId, from: usize, value: Value) {
+        let NodeKind::Match {
+            tests,
+            arms,
+            guards,
+            ..
+        } = &self.program.node(id).kind
+        else {
+            unreachable!("only a match has arms");
+        };
+        for (arm, test) in tests.iter().enumerate().skip(from) {
+            match test {
+                ArmTest::Any => {}
+                ArmTest::Kind(tests) => {
+                    if !tests.iter().any(|test| passes(test, &value)) {
+                        continue;
+                    }
+                }
+                ArmTest::Guard(guard) => {
+                    let guard = guards[*guard as usize];
+                    self.tasks.push(Task::MatchGuard(id, arm, value));
+                    self.tasks.push(Task::Eval(guard));
+                    return;
+                }
+            }
             self.tasks.push(Task::Eval(arms[arm]));
+            return;
+        }
+        unreachable!("the checker guarantees that some arm takes every value");
+    }
+
+    fn choose(&mut self, id: NodeId) {
+        if let NodeKind::Match { .. } = &self.program.node(id).kind {
+            let value = self.pop();
+            self.match_from(id, 0, value);
             return;
         }
         let first = boolean(self.pop());
@@ -701,6 +763,7 @@ impl<'p> Machine<'p> {
             | NodeKind::Chain(..)
             | NodeKind::Load(_)
             | NodeKind::Field(..)
+            | NodeKind::FieldNamed { .. }
             | NodeKind::Index(Sequence::List, ..)
             | NodeKind::Compare(_, CmpKind::Deep, ..)
             | NodeKind::Contains {
@@ -810,6 +873,12 @@ impl<'p> Machine<'p> {
                     _ => unreachable!("the checker guarantees what `in` looks in"),
                 };
                 Ok(Value::Bool(found != negate))
+            }
+            &NodeKind::HasLength { len, .. } => {
+                let Value::List(list) = self.pop() else {
+                    unreachable!("the checker guarantees a list");
+                };
+                Ok(Value::Bool(list.len() == len))
             }
             &NodeKind::CheckLength { count, rest, .. } => {
                 let Value::List(list) = self.pop() else {
@@ -942,6 +1011,16 @@ fn run<'p>(
         values: capture(captures, &slots, outer_captures, outer),
     };
     (slots.into_boxed_slice(), env)
+}
+
+/// Where the field `name` is in `object`, looking first at `hint`.
+fn field_index(object: &Object, name: &str, hint: u32) -> Option<usize> {
+    let fields = object.shape().fields();
+    let hint = hint as usize;
+    if fields.get(hint).is_some_and(|field| &*field.name == name) {
+        return Some(hint);
+    }
+    fields.iter().position(|field| &*field.name == name)
 }
 
 fn int(value: Value) -> Int {

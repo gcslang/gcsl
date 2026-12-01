@@ -509,6 +509,54 @@ s is "debug""#,
 }
 
 #[test]
+fn written_types() {
+    programs(&[
+        ("let x: Int | String = \"a\"\nx", "\"a\""),
+        ("let x: Int? = none\nx", "none"),
+        ("let x: \"debug\" | \"release\" = \"debug\"\nx", "\"debug\""),
+        ("let xs: List<Int> = [1, 2]\nxs", "[1, 2]"),
+        ("let xs: List<Int | String>? = [1, \"a\"]\nxs", "[1, \"a\"]"),
+        (
+            "let c: { width: Int; height: Int } = { width = 2; height = 3 }\nc.width * c.height",
+            "6",
+        ),
+        ("let a: Any = 1\na is Int", "true"),
+        (
+            "let a: Any = \"x\"\nif a is String { a + \"!\" } else { \"?\" }",
+            "\"x!\"",
+        ),
+    ]);
+}
+
+#[test]
+fn testing_against_object_and_tuple_types() {
+    programs(&[
+        (
+            "let o = { kind = \"git\"; url = \"u\" }\no is { kind: \"git\" }",
+            "true",
+        ),
+        (
+            "let o = { kind = \"git\"; url = \"u\" }\no is { kind: \"tar\" }",
+            "false",
+        ),
+        ("let o = { a = 1 }\no is { b: Int }", "false"),
+        ("let a: Any = [1, \"x\"]\na is [Int, String]", "true"),
+        ("let a: Any = [1, 2]\na is [Int, String]", "false"),
+        ("let a: Any = [1]\na is [Int, String]", "false"),
+        (
+            "let a: Any = { width = 2; height = 3 }\nmatch a { { width: Int; height: Int } => a.width * a.height; else => 0 }",
+            "6",
+        ),
+        // A test computes only what it needs: the first arm fails on the
+        // kind, before the index that would fail.
+        (
+            "let xs = [1]\nlet o = { kind = \"tar\"; n = xs[5] }\nmatch o { { kind: \"git\"; n: Int } => 1; else => 2 }",
+            "2",
+        ),
+    ]);
+}
+
+#[test]
 fn conditions_narrow_types() {
     programs(&[
         (
@@ -966,6 +1014,14 @@ macro_rules! failures {
 }
 
 failures! {
+    unknown_type_in_a_list_type: "let x: List<Integer> = []",
+    list_without_its_type: "let x: List = []",
+    type_that_takes_no_types: "let x: Int<String> = 1",
+    several_types_in_parentheses: "let x: (Int, Int) = 1",
+    arithmetic_on_any: "let x: Any = 1\nx + 1",
+    written_union_is_shown_as_written: "let x: \"debug\" | String = 1",
+    multi_line_written_type: "let x: {\n  a: Int\n} = 1",
+    lists_told_apart_by_their_items: "let xs: List<Int> | List<String> = [1]\nxs is List<Int>",
     integer_division_by_zero: "1 // (2 - 2)",
     true_division_by_zero: "1 / 0",
     float_division_by_zero: "1.0 % 0.0",
