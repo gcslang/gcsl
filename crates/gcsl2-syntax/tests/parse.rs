@@ -53,6 +53,7 @@ cases! {
     comparison_chain: "0 <= 5 < 10",
     chain_pointing_both_ways: "1 < 2 > 0",
     chain_of_equalities: "1 == 1 == 1",
+    chain_of_operators_that_group_to_the_left: "a + b - c * d * e + f",
     logical_precedence: "not true or false and true",
     not_binds_looser_than_comparison: "not 1 == 2",
     missing_operand_after_not: "not",
@@ -258,9 +259,20 @@ fn deep_negation_is_refused_without_overflowing() {
 }
 
 #[test]
-fn long_operator_chains_are_refused_without_overflowing() {
-    let text = vec!["1"; 100_000].join(" + ");
-    assert_eq!(nesting_errors(&parse_text(&text)), 1);
+fn long_operator_chains_are_one_node() {
+    // Operators that group to the left and bind equally make one node,
+    // however many there are, so the chain does not nest.
+    for operator in [" + ", " - ", " * ", " and ", " or ", " | "] {
+        let text = vec!["x"; 100_000].join(operator);
+        let parse = parse_text(&text);
+        assert!(parse.diagnostics().is_empty(), "{operator}");
+        let root = parse.syntax();
+        let chain = root
+            .descendants()
+            .filter(|node| node.kind() == gcsl2_syntax::SyntaxKind::BinaryExpr)
+            .count();
+        assert_eq!(chain, 1, "{operator}");
+    }
 }
 
 #[test]

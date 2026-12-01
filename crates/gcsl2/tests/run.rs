@@ -1724,11 +1724,39 @@ fn deep_nesting_of_every_kind_is_refused_without_overflowing() {
 }
 
 #[test]
+fn long_chains_of_operators_do_not_nest() {
+    // A chain of operators that group to the left nests no deeper than one
+    // operation, however long it is, as generated code can make it.
+    const TERMS: usize = 5000;
+    let sum = vec!["1"; TERMS].join(" + ");
+    let all = vec!["x"; TERMS].join(" and ");
+    let any = vec!["x"; TERMS].join(" or ");
+    let mixed = vec!["2 * 3 - 1"; TERMS].join(" + ");
+    programs(&[
+        (&sum, &TERMS.to_string()),
+        (&format!("x = {sum}"), &format!("{{ x = {TERMS} }}")),
+        (&format!("fn f(): Int {{ {sum} }}\nf()"), &TERMS.to_string()),
+        (&format!("\"{{{sum}}}\""), &format!("\"{TERMS}\"")),
+        (&format!("let x = true\n{all}"), "true"),
+        (&format!("let x = false\n{any}"), "false"),
+        (
+            &format!(
+                "let x: Int | None = 1\nif x != none and {all_ints} {{ x }} else {{ 0 }}",
+                all_ints = vec!["x > 0"; TERMS].join(" and ")
+            ),
+            "1",
+        ),
+        (&mixed, &(5 * TERMS).to_string()),
+    ]);
+    // A hundred thousand terms take no more of the stack.
+    let long = vec!["1"; 100_000].join(" + ");
+    assert_eq!(value(&long), "100000");
+}
+
+#[test]
 fn deeper_nesting_is_refused_once_by_every_stage() {
-    for text in [
-        format!("{}1{}", "(".repeat(100_000), ")".repeat(100_000)),
-        vec!["1"; 100_000].join(" + "),
-    ] {
+    {
+        let text = format!("{}1{}", "(".repeat(100_000), ")".repeat(100_000));
         let rendered = failure(&text);
         assert_eq!(rendered.matches("error:").count(), 1, "{rendered}");
         assert!(rendered.starts_with("error: this expression is nested too deeply"));

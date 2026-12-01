@@ -12,6 +12,7 @@ use gcsl2_syntax::ast::{
 use gcsl2_syntax::literal::{Number, parse_number};
 use gcsl2_syntax::name;
 
+use crate::flow::Facts;
 use crate::list::has_range;
 use crate::suggest::similar;
 use crate::ty::Literal as LiteralTy;
@@ -479,38 +480,71 @@ impl Checker {
         }
     }
 
+    /// A binary operation, or a chain of operators that group to the left,
+    /// as in `a + b - c`, which is checked from its first operand on: the
+    /// syntax tree holds the chain as one node, so however long it is,
+    /// checking it takes the stack of one operation.
     fn binary(&mut self, binary: &BinaryExpr) -> Typed {
-        let (Some((op, _)), Some(lhs), Some(rhs)) = (binary.op(), binary.lhs(), binary.rhs())
-        else {
-            // Check what is there, for its own errors.
-            for operand in [binary.lhs(), binary.rhs()].into_iter().flatten() {
-                self.expr(&operand);
-            }
-            return Typed::ERROR;
+        let (first, steps) = binary.chain();
+        let start = binary.syntax().text_range().start();
+        let mut left = match &first {
+            Some(first) => self.expr(first),
+            None => Typed::ERROR,
         };
-        let left = self.operand(&lhs);
-        // The right operand of `and` is only computed if the left is true,
-        // and that of `or` only if it is false, which may narrow types.
-        let narrowings = self.narrowings.len();
-        match op {
-            BinaryOp::And => {
-                let facts = self.facts(&lhs);
-                self.assume(&facts.when_true);
+        let mut left_span = first.as_ref().map_or_else(
+            || self.span(binary.syntax()),
+            |first| self.span(first.syntax()),
+        );
+        // What the left operand tells about types, for `and` and `or`.
+        let mut left_facts: Option<Facts> = None;
+        for (op, _, operand) in steps {
+            // A missing operand has been reported by the parser.
+            let Some(rhs) = operand else {
+                left = Typed::ERROR;
+                continue;
+            };
+            // The right operand of `and` is only computed if the left is
+            // true, and that of `or` only if it is false, which may narrow
+            // types.
+            let facts = matches!(op, BinaryOp::And | BinaryOp::Or).then(|| {
+                left_facts.take().unwrap_or_else(|| match &first {
+                    Some(first) => self.facts(first),
+                    None => Facts::default(),
+                })
+            });
+            let narrowings = self.narrowings.len();
+            match (&facts, op) {
+                (Some(facts), BinaryOp::And) => self.assume(&facts.when_true),
+                (Some(facts), BinaryOp::Or) => self.assume(&facts.when_false),
+                _ => {}
             }
-            BinaryOp::Or => {
-                let facts = self.facts(&lhs);
-                self.assume(&facts.when_false);
-            }
-            _ => {}
+            let right = self.operand(&rhs);
+            self.narrowings.truncate(narrowings);
+            left_facts = facts.map(|facts| {
+                let right_facts = self.facts(&rhs);
+                facts.joined(op, right_facts)
+            });
+            let span = Span::new(
+                self.file,
+                gcsl2_diagnostics::TextRange::new(start, rhs.syntax().text_range().end()),
+            );
+            left = match (left.node, right) {
+                (Some(node), Some(right)) => {
+                    let operands = Operands {
+                        left: Operand {
+                            node,
+                            ty: left.ty,
+                            span: left_span,
+                        },
+                        right,
+                    };
+                    self.binary_op(op, &operands, span)
+                }
+                _ => Typed::ERROR,
+            };
+            left_span = span;
         }
-        let right = self.operand(&rhs);
-        self.narrowings.truncate(narrowings);
-        let (Some(left), Some(right)) = (left, right) else {
-            return Typed::ERROR;
-        };
-        let operands = Operands { left, right };
-        let span = self.span(binary.syntax());
-        self.binary_op(op, &operands, span)
+        left
     }
 
     /// An operation at `span` on `operands`, of which one has the type

@@ -110,6 +110,25 @@ impl Facts {
             when_false: self.when_true,
         }
     }
+
+    /// What `left op right` tells, given what each side tells: both
+    /// sides' facts hold when an `and` is true, and when an `or` is false.
+    /// Any other operator tells nothing.
+    pub(crate) fn joined(mut self, op: BinaryOp, right: Facts) -> Facts {
+        match op {
+            BinaryOp::And => {
+                self.when_true.extend(right.when_true);
+                self.when_false.clear();
+                self
+            }
+            BinaryOp::Or => {
+                self.when_false.extend(right.when_false);
+                self.when_true.clear();
+                self
+            }
+            _ => Facts::default(),
+        }
+    }
 }
 
 /// A checked branch: its value, the versions it leaves the bindings it
@@ -484,23 +503,27 @@ impl Checker {
                 _ => Facts::default(),
             },
             Expr::Binary(binary) => {
-                let (Some((op, _)), Some(lhs), Some(rhs)) =
-                    (binary.op(), binary.lhs(), binary.rhs())
-                else {
+                // A chain such as `a and b and c` is one node, walked from
+                // its first operand on.
+                let (first, steps) = binary.chain();
+                let Some(first) = first else {
                     return Facts::default();
                 };
-                let (left, right) = (self.facts(&lhs), self.facts(&rhs));
-                match op {
-                    BinaryOp::And => Facts {
-                        when_true: [left.when_true, right.when_true].concat(),
-                        when_false: Vec::new(),
-                    },
-                    BinaryOp::Or => Facts {
-                        when_true: Vec::new(),
-                        when_false: [left.when_false, right.when_false].concat(),
-                    },
-                    _ => Facts::default(),
+                if !steps
+                    .iter()
+                    .all(|(op, ..)| matches!(op, BinaryOp::And | BinaryOp::Or))
+                {
+                    return Facts::default();
                 }
+                let mut facts = self.facts(&first);
+                for (op, _, operand) in steps {
+                    let Some(operand) = operand else {
+                        return Facts::default();
+                    };
+                    let right = self.facts(&operand);
+                    facts = facts.joined(op, right);
+                }
+                facts
             }
             Expr::Is(is) => {
                 let (Some(operand), Some(ty)) = (is.operand(), is.ty()) else {

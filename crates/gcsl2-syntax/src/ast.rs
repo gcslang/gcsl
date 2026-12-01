@@ -565,6 +565,15 @@ impl BinaryOp {
         })
     }
 
+    /// Whether it groups to the left, so that `a op b op c` is `(a op b)
+    /// op c`, and a chain of it nests along its left side.
+    pub fn groups_left(self) -> bool {
+        !matches!(
+            self,
+            BinaryOp::Pow | BinaryOp::Coalesce | BinaryOp::In | BinaryOp::NotIn
+        )
+    }
+
     /// The operator as it is written.
     pub fn symbol(self) -> &'static str {
         match self {
@@ -658,32 +667,52 @@ impl ComparisonExpr {
     }
 }
 
-/// An operator between two operands.
+/// Operators between operands: one, or a chain of operators that group to
+/// the left and bind equally, as in `a + b - c`, which means `(a + b) - c`.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct BinaryExpr(SyntaxNode);
 
+/// An operator of a [`BinaryExpr`], with its first token, and the operand
+/// after it, unless the input lacks it.
+pub type BinaryStep = (BinaryOp, SyntaxToken, Option<Expr>);
+
 impl BinaryExpr {
-    /// The operator and its token.
-    pub fn op(&self) -> Option<(BinaryOp, SyntaxToken)> {
-        tokens(&self.0).find_map(|token| Some((BinaryOp::from_kind(token.kind())?, token)))
-    }
-
-    /// The operand before the operator.
-    pub fn lhs(&self) -> Option<Expr> {
-        let op = self.op()?.1;
-        self.0
-            .children()
-            .take_while(|node| node.text_range().end() <= op.text_range().start())
-            .find_map(Expr::cast)
-    }
-
-    /// The operand after the operator.
-    pub fn rhs(&self) -> Option<Expr> {
-        let op = self.op()?.1;
-        self.0
-            .children()
-            .filter(|node| node.text_range().start() >= op.text_range().end())
-            .find_map(Expr::cast)
+    /// The first operand, unless the input lacks it, and each operator, in
+    /// order, with the operand after it. `not in` is one operator.
+    pub fn chain(&self) -> (Option<Expr>, Vec<BinaryStep>) {
+        let mut first = None;
+        let mut steps: Vec<BinaryStep> = Vec::new();
+        let mut after_not = false;
+        for element in self.0.children_with_tokens() {
+            match element {
+                rowan::NodeOrToken::Node(node) => {
+                    let Some(expr) = Expr::cast(node) else {
+                        continue;
+                    };
+                    match steps.last_mut() {
+                        None if first.is_none() => first = Some(expr),
+                        Some((_, _, operand @ None)) => *operand = Some(expr),
+                        _ => {}
+                    }
+                    after_not = false;
+                }
+                rowan::NodeOrToken::Token(token) => {
+                    if token.kind().is_trivia() {
+                        continue;
+                    }
+                    // The `in` of `not in`.
+                    if after_not && token.kind() == SyntaxKind::InKw {
+                        after_not = false;
+                        continue;
+                    }
+                    if let Some(op) = BinaryOp::from_kind(token.kind()) {
+                        after_not = token.kind() == SyntaxKind::NotKw;
+                        steps.push((op, token, None));
+                    }
+                }
+            }
+        }
+        (first, steps)
     }
 }
 

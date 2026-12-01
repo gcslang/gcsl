@@ -1,0 +1,35 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"a + b - c * d * e + f\")"
+---
+Root@0..21
+  ExprStmt@0..21
+    BinaryExpr@0..21
+      NameRef@0..1
+        Ident@0..1 "a"
+      Whitespace@1..2 " "
+      Plus@2..3 "+"
+      Whitespace@3..4 " "
+      NameRef@4..5
+        Ident@4..5 "b"
+      Whitespace@5..6 " "
+      Minus@6..7 "-"
+      Whitespace@7..8 " "
+      BinaryExpr@8..17
+        NameRef@8..9
+          Ident@8..9 "c"
+        Whitespace@9..10 " "
+        Star@10..11 "*"
+        Whitespace@11..12 " "
+        NameRef@12..13
+          Ident@12..13 "d"
+        Whitespace@13..14 " "
+        Star@14..15 "*"
+        Whitespace@15..16 " "
+        NameRef@16..17
+          Ident@16..17 "e"
+      Whitespace@17..18 " "
+      Plus@18..19 "+"
+      Whitespace@19..20 " "
+      NameRef@20..21
+        Ident@20..21 "f"

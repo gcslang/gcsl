@@ -50,6 +50,11 @@
 //! chain of two. Only orderings pointing one way chain; see
 //! [`CompareOp::chains_with`]. `in`, `not in` and `is` chain with nothing.
 //!
+//! Operators that group to the left and bind equally form one node too:
+//! `a + b - c` is one node of three operands, which means `(a + b) - c`.
+//! So a chain of them nests one level however long it is, as generated
+//! code can make it, and no stage recurses along it.
+//!
 //! A `<` that touches a name, with a `>` that closes it on the same line,
 //! gives the name types: `List<Int>`, `f<Int>(x)`. A binary operator needs
 //! spaces, so this never takes a comparison's place. A name, a path such as
@@ -1352,10 +1357,7 @@ impl Parser<'_> {
                 self.finish();
                 depth.max(right) + 1
             } else {
-                self.start_at(checkpoint, SyntaxKind::BinaryExpr);
-                let right = self.operator_and_operand(right_power);
-                self.finish();
-                depth.max(right) + 1
+                self.binary_chain(checkpoint, depth, (left_power, right_power))
             };
             if self.depth + depth > MAX_NESTING {
                 self.refuse_depth();
@@ -1367,6 +1369,38 @@ impl Parser<'_> {
             self.finish();
         }
         Some(depth)
+    }
+
+    /// A binary operation whose left operand has been parsed since
+    /// `checkpoint` and is `depth` deep, and whose operator, of binding
+    /// `power`, is next. Operators that group to the left and bind equally,
+    /// as in `a + b - c`, make one node, which holds each operand: so a
+    /// chain however long nests one level, and no stage recurses along it.
+    /// Returns the depth of the whole.
+    fn binary_chain(&mut self, checkpoint: rowan::Checkpoint, depth: u32, power: (u8, u8)) -> u32 {
+        use SyntaxKind as K;
+        let (left_power, right_power) = power;
+        self.start_at(checkpoint, K::BinaryExpr);
+        let mut deepest = depth;
+        loop {
+            deepest = deepest.max(self.operator_and_operand(right_power));
+            // An operator that groups to the right nests instead.
+            if self.too_deep || right_power < left_power {
+                break;
+            }
+            let kind = self.current();
+            let same = infix_power(kind) == Some(power)
+                && !is_comparison_level(kind)
+                && !matches!(kind, K::Dot2 | K::Dot2Eq);
+            // A line starting with `+` or `-` starts a new statement.
+            let new_statement =
+                self.lines_matter && matches!(kind, K::Plus | K::Minus) && self.line_break_before();
+            if !same || new_statement {
+                break;
+            }
+        }
+        self.finish();
+        deepest + 1
     }
 
     /// Takes the infix operator that is next, and its right operand, which
