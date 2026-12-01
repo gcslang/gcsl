@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"fn f() {\\n    type Shape = enum trait { fn area(): Float }\\n    1\\n}\\nf()\")"
+---
+error: an enum bounded by a trait can only be declared at the top level of a file
+  ╭▸ input:2:10
+  │
+2 │     type Shape = enum trait { fn area(): Float }
+  │          ━━━━━
+  │
+  ╰ note: its members' methods come from `impl`s, which are written at the top level of a file, and known before any code is checked

@@ -249,6 +249,24 @@ x",
 }
 
 #[test]
+fn an_impl_of_a_trait_for_a_type_that_holds_the_trait() {
+    // `ToString` then refers to itself, through a list's items.
+    values(&[(
+        "impl<T: ToString> ToString for List<T> {
+    fn toString(): String { let mut t = \"\"; for x in this { t := t + \"{x};\" }; t }
+}
+type Describe = trait { fn describe(): String }
+impl Describe for ToString { fn describe(): String { \"text {this}\" } }
+fn f(x: Describe): String { x.describe() }
+fn show(x: ToString): String { \"{x}\" }
+let v: Int | Bool = 3
+let x = [\"{[1, [2, 3]]}\", f(1), f([1, 2]), show(v), show(2.5)]
+x",
+        r#"["1;2;3;;", "text 1", "text 1;2;", "3", "2.5"]"#,
+    )]);
+}
+
+#[test]
 fn enums_bounded_by_traits() {
     values(&[
         (
@@ -385,6 +403,25 @@ fn a_function_in_an_object_is_still_a_field() {
 }
 
 #[test]
+fn a_method_found_while_the_program_runs_checks_a_parameter_that_mentions_this() {
+    let merge = "type Merge = trait { fn merge(other: This?): This }
+type Version = distinct String
+impl Merge for Int { fn merge(other: This?): This { other ?? this } }
+impl Merge for Version { fn merge(_other: This?): This { this } }
+fn both<T: Merge>(a: T, b: T?): T { a.merge(b) }
+";
+    values(&[(
+        &format!("{merge}let x = [both(1, 2), both(1, none)]\nx"),
+        "[2, 1]",
+    )]);
+    let rendered = failure(&format!("{merge}both(1, Version{{ \"x\" }})"));
+    assert!(
+        rendered.starts_with("error: `Merge.merge` was given a value of another type"),
+        "{rendered}"
+    );
+}
+
+#[test]
 fn a_method_found_while_the_program_runs_checks_this() {
     let rendered = failure(&format!(
         "{ORDERED}type Version = distinct String
@@ -418,7 +455,9 @@ failures! {
     impl_of_a_trait_for_a_type_inside_another: "type T = trait { fn a(): Int }\nimpl T for Int { fn a(): Int { 1 } }\nimpl T for 1 | 2 { fn a(): Int { 2 } }\n1",
     methods_of_one_name_neither_more_specific: "impl { x: Int } { fn a(): Int { 1 } }\nimpl { y: Int } { fn a(): Int { 2 } }\n1",
     impl_inside_a_block: "fn f() {\n    impl Int { fn a(): Int { 1 } }\n    1\n}\nf()",
+    enum_bounded_by_a_trait_inside_a_block: "fn f() {\n    type Shape = enum trait { fn area(): Float }\n    1\n}\nf()",
     implementing_debug: "impl Debug for Int { fn debugString(): String { \"\" } }\n1",
+    method_that_takes_a_list_of_this_found_while_the_program_runs: "type Join = trait { fn join(others: List<This>): This }\ntype Version = distinct String\nimpl Join for Int { fn join(_others: List<This>): This { this } }\nimpl Join for Version { fn join(_others: List<This>): This { this } }\nfn f<T: Join>(a: T, b: T): T { a.join([b]) }\nf(1, 2)",
     impl_that_conflicts_with_the_preludes: "impl ToString for Int { fn toString(): String { \"x\" } }\n1",
     static_fn_using_this: "impl Int { static fn make(): Int { this } }\nInt.make()",
     static_fn_outside_an_impl: "static fn f() { 1 }\nf()",

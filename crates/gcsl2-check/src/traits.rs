@@ -188,8 +188,13 @@ pub(crate) struct Dispatch {
     /// Each candidate's `impl`'s type, and the function value, bound to the
     /// value it is called on.
     arms: Vec<(Ty, NodeId)>,
-    /// The parameters whose type is `This`.
-    this_params: Vec<usize>,
+    /// The parameters whose types mention `This`, with their types as the
+    /// trait writes them.
+    this_params: Vec<(usize, Ty)>,
+    /// The trait's `This`.
+    this_var: usize,
+    /// The type `This` stands for at the call.
+    this_ty: Ty,
     /// The method, as errors name it.
     shown: Arc<str>,
 }
@@ -404,11 +409,6 @@ impl Checker {
             broken: false,
             prelude: self.in_prelude,
         });
-        // An enum declared once the file's `impl`s are known, in a block
-        // inside it, joins its trait now.
-        if self.traits_ready {
-            self.finish_traits();
-        }
     }
 
     /// Opens a scope for a method of `owner`, with what it sees: its
@@ -1568,7 +1568,7 @@ impl Checker {
             },
             span,
         );
-        let this_params = self.this_params(candidates, name);
+        let (this_var, this_params) = self.this_params(candidates, name);
         if !this_params.is_empty() {
             let shown: Arc<str> = match &self.impls[candidates[0].index].trait_def {
                 Some(def) => format!("{}.{}", shown_name(&def.name), name::display(name)).into(),
@@ -1580,6 +1580,8 @@ impl Checker {
                     receiver,
                     arms: dispatch_arms,
                     this_params,
+                    this_var,
+                    this_ty: this_type(&object.ty),
                     shown,
                 },
             );
@@ -1587,11 +1589,12 @@ impl Checker {
         Some(Typed::new(node, Ty::Function(ty)))
     }
 
-    /// The parameters of the trait's member `name` whose type is `This`,
-    /// if `candidates` are all of one trait's `impl`s.
-    fn this_params(&self, candidates: &[Candidate], name: &str) -> Vec<usize> {
+    /// The parameters of the trait's member `name` whose types mention
+    /// `This`, each with its type as the trait writes it, if `candidates`
+    /// are all of one trait's `impl`s, and that trait's `This`.
+    fn this_params(&self, candidates: &[Candidate], name: &str) -> (usize, Vec<(usize, Ty)>) {
         let Some(trait_def) = self.common_trait(candidates) else {
-            return Vec::new();
+            return (0, Vec::new());
         };
         let info = &self.traits[&trait_def.id()];
         let Some(ty) = info
@@ -1600,14 +1603,17 @@ impl Checker {
             .find(|member| &*member.name == name)
             .and_then(|member| member.ty.clone())
         else {
-            return Vec::new();
+            return (0, Vec::new());
         };
-        ty.params
+        let this = std::slice::from_ref(&info.this);
+        let params = ty
+            .params
             .iter()
             .enumerate()
-            .filter(|(_, param)| matches!(&param.ty, Ty::Var(var) if var.id() == info.this.id()))
-            .map(|(index, _)| index)
-            .collect()
+            .filter(|(_, param)| crate::infer::mentions(&param.ty, this))
+            .map(|(index, param)| (index, param.ty.clone()))
+            .collect();
+        (info.this.id(), params)
     }
 
     /// The trait every one of `candidates` comes from an `impl` of, if
@@ -1754,14 +1760,50 @@ impl Checker {
         let mut arms = Vec::with_capacity(dispatch.arms.len());
         let mut guards = Vec::new();
         let count = dispatch.arms.len();
+        let mut reported = false;
         for (position, (bounded, function)) in dispatch.arms.iter().enumerate() {
-            // The checks of the arguments, all of which must hold.
+            // The checks of the arguments, all of which must hold: each
+            // whose type mentions `This` must be of that type with the
+            // type of the method found in its place.
             let mut checks: Vec<NodeId> = Vec::new();
-            for &param in &dispatch.this_params {
-                let (Some(Some(_)), Some(Some(slot))) = (args.get(param), given.get(param)) else {
+            for (param, param_ty) in &dispatch.this_params {
+                let (Some(Some(_)), Some(Some(slot))) = (args.get(*param), given.get(*param))
+                else {
                     continue;
                 };
-                checks.push(match self.type_test(*slot, bounded, span) {
+                let at = |this: &Ty| {
+                    let mut map = HashMap::new();
+                    map.insert(dispatch.this_var, this.clone());
+                    param_ty.substitute(&map)
+                };
+                let (wanted, given_ty) = (at(bounded), at(&dispatch.this_ty));
+                // A type that only the items of a list tell apart cannot
+                // be checked, which is reported once, for the call.
+                let before = self.diagnostics.len();
+                if self.report_indistinct(&given_ty, &wanted, span) {
+                    let why = self.diagnostics.split_off(before);
+                    if !reported {
+                        reported = true;
+                        let mut diagnostic = Diagnostic::error(
+                            format!(
+                                "`{}` cannot check what it is given while the program runs",
+                                dispatch.shown
+                            ),
+                            span,
+                        )
+                        .with_note(format!(
+                            "it takes `{param_ty}`, and the method it calls is found while the program runs, so the call must check that this is of the type of the value it is called on"
+                        ));
+                        if let Some(why) = why.first() {
+                            diagnostic = diagnostic.with_note(why.message.clone());
+                        }
+                        self.report(diagnostic.with_help(
+                            "call it on a value of one type, or give the member a parameter of type `This` alone",
+                        ));
+                    }
+                    continue;
+                }
+                checks.push(match self.type_test(*slot, &wanted, span) {
                     Test::Any => continue,
                     Test::Kind(tests) => {
                         let value = self.load(*slot, span);

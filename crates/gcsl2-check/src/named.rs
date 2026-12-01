@@ -246,13 +246,13 @@ impl Checker {
         }
 
         // What each means, now that every name is declared.
-        let mut traits_declared = false;
+        let mut traits_declared = Vec::new();
         for (def, decl) in &declared {
             if def.is_trait() {
                 // A trait means the union of its `impl`s' types, which is
                 // known once they are.
                 self.resolve_trait(def);
-                traits_declared = true;
+                traits_declared.push(def.clone());
                 continue;
             }
             self.scopes.push();
@@ -273,7 +273,7 @@ impl Checker {
             let bound_trait = match (inline_traits.get(&def.id()), &target) {
                 (Some(bound), _) => {
                     self.resolve_trait(bound);
-                    traits_declared = true;
+                    traits_declared.push(bound.clone());
                     Some(bound.clone())
                 }
                 (None, Ty::Named(named)) if named.def.is_trait() => Some(named.def.clone()),
@@ -281,13 +281,32 @@ impl Checker {
             };
             if let (Some(bound), DefKind::Enum { .. }) = (bound_trait, &def.kind) {
                 def.set_target(Ty::Any);
-                self.bound_enum_by_trait(def, bound, span);
+                // Its members' methods come from `impl`s, which are all
+                // known before any code is checked, so it is declared where
+                // they are written.
+                if self.scopes.scopes.len() - 1 == self.file_scope && !self.traits_ready {
+                    self.bound_enum_by_trait(def, bound, span);
+                } else {
+                    self.report(
+                        Diagnostic::error(
+                            "an enum bounded by a trait can only be declared at the top level of a file",
+                            span,
+                        )
+                        .with_note(
+                            "its members' methods come from `impl`s, which are written at the top level of a file, and known before any code is checked",
+                        ),
+                    );
+                }
                 continue;
             }
             def.set_target(target);
         }
-        if traits_declared && self.traits_ready {
-            self.finish_traits();
+        // A trait declared once every `impl` is known, in a block inside a
+        // file, has none: no `impl` can see it.
+        if self.traits_ready {
+            for def in traits_declared {
+                def.set_target(Ty::Never);
+            }
         }
         // A member must fit its enum's bound.
         for (def, decl) in &declared {

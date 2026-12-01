@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"type Join = trait { fn join(others: List<This>): This }\\ntype Version = distinct String\\nimpl Join for Int { fn join(_others: List<This>): This { this } }\\nimpl Join for Version { fn join(_others: List<This>): This { this } }\\nfn f<T: Join>(a: T, b: T): T { a.join([b]) }\\nf(1, 2)\")"
+---
+error: `Join.join` cannot check what it is given while the program runs
+  ╭▸ input:5:32
+  │
+5 │ fn f<T: Join>(a: T, b: T): T { a.join([b]) }
+  │                                ━━━━━━━━━━━
+  │
+  ├ note: it takes `List<This>`, and the method it calls is found while the program runs, so the call must check that this is of the type of the value it is called on
+  ├ note: `List<Int>` cannot be told apart from other lists while the program runs
+  ╰ help: call it on a value of one type, or give the member a parameter of type `This` alone

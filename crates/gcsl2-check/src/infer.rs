@@ -484,7 +484,7 @@ fn without_fields(arg: &Ty, object: &ObjectTy) -> Ty {
 }
 
 /// Whether `ty` mentions any of `vars`.
-fn mentions(ty: &Ty, vars: &[Arc<TypeVar>]) -> bool {
+pub(crate) fn mentions(ty: &Ty, vars: &[Arc<TypeVar>]) -> bool {
     let each = |ty: &Ty| mentions(ty, vars);
     match ty {
         Ty::Var(var) => vars.iter().any(|known| known.id() == var.id()),
