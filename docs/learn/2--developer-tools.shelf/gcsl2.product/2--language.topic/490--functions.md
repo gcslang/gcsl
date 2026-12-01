@@ -194,7 +194,8 @@ were when it was made.
 
 A lambda is a function written where it is used, without a name:
 `x => x * 2`, or `(total, x) => total + x` for several parameters. Its body
-is an expression or a block:
+is an expression, a block, or an assignment to a name, which acts as a
+block that holds only the assignment:
 
 ```gcsl
 fn twice(f: (Int): Int, x: Int) { f(f(x)) }
@@ -202,8 +203,7 @@ twice(x => x * 10, 1)    # 100
 ```
 
 A lambda's parameter types and result are worked out. A parameter takes
-its type from where the lambda is given, otherwise from its first use,
-otherwise it is `Any`:
+its type from where the lambda is given, otherwise from its first use:
 
 ```gcsl
 let join = (a, b) => a + ", " + b
@@ -212,6 +212,44 @@ join("x", "y")    # "x, y"
 
 `a` is first used with a string, so it is a `String`, and so is `b`. A
 parameter can also be given a type: `(a: String, b: String) => a + b`.
+
+### Lambdas checked at each call
+
+If neither where a lambda is given nor its first use decides a parameter's
+type, the lambda is checked at each call, with the types of that call's
+arguments. `+` works on numbers, strings and lists, so in `add` the first
+use doesn't decide what `a` and `b` are:
+
+```gcsl
+let add = (a, b) => a + b
+[add(1, 2), add("a", "b")]    # [3, "ab"]
+```
+
+A call whose arguments the body can't take, such as `add(1, "b")`, is an
+error at the call, which shows where in the body the types don't fit. The
+lambda is also checked once where it is written, so the mistakes that
+don't depend on those parameters are reported even if it is never called.
+
+Such a lambda is a value like any other. It can be held in a binding or an
+object, returned, and given to another lambda, and wherever it ends up, it
+is checked at each call. Diagnostics show its type as `(a, b) => …`. Given
+where a callable type is written, it takes that type's parameters:
+
+```gcsl
+let add = (a, b) => a + b
+fn apply(f: (String, String): String) { f("x", "y") }
+apply(add)    # "xy"
+```
+
+It can't be given where any value can be, such as to `Any`: what receives
+it couldn't call it. Nor can it be one of several lambdas that a value
+might be, since a call must know which one to check.
+
+A lambda is checked once for each set of argument types it is called with,
+however many calls give them. It can be called with at most 32 different
+sets, and at most 16 such checks can be nested one inside another. Past
+either limit, or for a lambda given to itself, write its parameters'
+types.
 
 ## Trailing blocks
 
@@ -242,7 +280,8 @@ change the bindings of the code that gives it.
 fn each(items: List<Int>, body: (Int): {}) { for item in items { body(item) } }
 let mut total = 0
 each([1, 2, 3]) { x => total += x }
-total    # 6
+each([4, 5], x => total += x)
+total    # 15
 ```
 
 The calls stay lazy: they run when something reads a binding they change.
@@ -261,6 +300,30 @@ later()    # 42
 
 A lambda given where a callable that gives `{}` is expected gives `{}`,
 whatever its last expression is, as `body` above does.
+
+### Callables that take callables
+
+A callable type marks a parameter `escaping` as a definition does:
+`(escaping (Int): Int): Int` takes a callable that it can store. Without
+`escaping`, the parameter is call-only.
+
+A call-only parameter can take a callable itself, and the callable it is
+given runs in place too. A lambda given for such a parameter gets a
+call-only parameter, so it can only call it:
+
+```gcsl
+fn apply(g: ((Int): Int): Int) {
+    let mut calls = 0
+    let result = g(x => { calls += 1; x * 10 })
+    [result, calls]
+}
+let mut seen = 0
+let r = apply(f => { seen += 1; f(1) + f(2) })
+[r, seen]    # [[30, 2], 1]
+```
+
+Each lambda changes the bindings of the code that gives it: the one given
+to `apply` changes `seen`, and the one `apply` gives `g` changes `calls`.
 
 ## Calls are lazy
 

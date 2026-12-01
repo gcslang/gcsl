@@ -286,7 +286,27 @@ must have each one, and its value must be in the field's type. A test
 against a tuple type looks at the list's length and items. Either computes
 the fields and items it looks at, and no more than the answer needs.
 
-The types of a list's items and of a callable's parameters can't be
-tested: a list would have to be computed in full. A test that only they
-could decide, such as telling a `List<Int>` from a `List<String>`, is an
-error.
+The types of a list's items can't be tested: the list would have to be
+computed in full. A test that only they could decide, such as telling a
+`List<Int>` from a `List<String>`, is an error.
+
+A test against a callable type looks at how the callable is called: how
+many parameters it has, which have defaults, which is `...rest`, which take
+a callable it can store, and whether it is pure. It can't look at the
+types of the parameters or of the result. So a test can tell `(Int): Int`
+from `(Int, Int): Int`, but not from `(String): Int`, which is an error:
+
+```gcsl
+fn pick(two: Bool) { if two { (a: Int, b: Int) => a + b } else { (n: Int) => n } }
+let f = pick(false)
+if f is (Int): Int { f(5) } else { f(1, 2) }    # 5
+```
+
+A value of type `Any` can be any callable, so a test against a callable
+type is decided only if every callable called that way is in the type:
+each parameter takes `Never`, and the result is `Any`. So
+`x is (Never): Any` tells whether `x` is a pure function of one parameter,
+and `x is (Never) -> Any` whether it is any function of one parameter. A
+value that passes can be held and passed on, but not called, since no
+argument fits `Never`. A test such as `x is (Int): Int` on `Any` is an
+error: give the value its callable type where it is made instead.
