@@ -193,8 +193,15 @@
 //! below its own frames, so a long chain of questions, each needing the
 //! next, would take as much of the stack as all of them. The engine
 //! never starts a thread to get a fresh stack. Instead each runner may
-//! hold at most a number of questions at once, its **depth budget**
-//! ([`Engine::set_max_depth`]). Asking for a question that would have to
+//! hold at most a total weight of questions at once, its **depth budget**
+//! ([`Engine::set_max_depth`]). Each kind of question declares its
+//! [`Question::WEIGHT`], in proportion to the stack its computation can
+//! take: most weigh one, and a question that checks a body, whose
+//! computation can take much of a thread's stack, weighs enough that only
+//! a few can be computed one inside another. A runner holding nothing can
+//! hold any one question, however much it weighs. So the stack a runner
+//! takes is bounded by the budget whatever the program, and depth costs
+//! restarts rather than stack. Asking for a question that would have to
 //! be computed beyond it is **cut short**: [`Cx::ask`] gives
 //! [`CutShort`] rather than an answer, the computation that asked gives
 //! up by returning it, as [`Question::compute`] does with `?`, and so does
@@ -220,13 +227,22 @@
 //! end once.
 //!
 //! **A cycle longer than the budget** would never end that way: each far
-//! end leads round to another. A request that meets the same far end twice
-//! asks for it once with no budget, so that the cycle closes on one
-//! runner's stack and is found as any cycle is, and each question in it
-//! gets its recovery, the same on every run. Such a cycle takes the stack
-//! that all of its computations do, so questions whose computations take
-//! much of the stack, as checking does, will need a smaller budget. See
-//! the plan for step 2, "Stack depth".
+//! end leads round to another. So a runner cut short reports the path
+//! that led to its far end, the questions it was computing, and the
+//! request keeps the paths of the far ends it is waiting to ask for, in
+//! order: together, the questions one runner with no budget would be
+//! computing. When a runner's path, or its far end, holds a question
+//! already on the request's path, that question was asked for again by
+//! what it asked for: a cycle, which is the questions from its first
+//! place on the path to the end of the runner's path, each asking for the
+//! next. The request gives each question in it its recovery for that
+//! cycle, which it gets the next time it is asked for in that revision,
+//! on any runner, without being computed; and starts again. Which
+//! questions are in a cycle depends only on what each computation asks
+//! for, so the answers are the same on every run, from wherever the cycle
+//! was entered, and no runner ever holds more than its budget. A recovery
+//! given this way records no dependencies, since nothing was computed, so
+//! it is computed again in a later revision rather than trusted.
 //!
 //! This is the mechanism cancellation needs too: a pending change to an
 //! input can make every [`Cx::ask`] return at once, with nothing partial
@@ -360,6 +376,14 @@ pub trait Question<E>: Clone + Eq + Hash + fmt::Debug + Send + Sync + 'static {
         let _ = (old, new);
         false
     }
+
+    /// How much of a runner's depth budget computing it takes, in
+    /// proportion to the stack its computation can take: see the [crate
+    /// documentation](crate#depth-and-answers-cut-short). A question
+    /// whose computation can take much of a thread's stack, as checking a
+    /// body does, weighs enough that only a few can be computed one inside
+    /// another.
+    const WEIGHT: usize = 1;
 }
 
 /// Why [`Cx::ask`] gave no answer: asking was cut short, so the
@@ -377,8 +401,9 @@ impl fmt::Display for CutShort {
 
 impl std::error::Error for CutShort {}
 
-/// How many questions a runner may hold at once unless
-/// [`Engine::set_max_depth`] says otherwise: see the [crate
+/// How much weight of questions a runner may hold at once unless
+/// [`Engine::set_max_depth`] says otherwise: 128 questions of the
+/// weight most have, one. See the [crate
 /// documentation](crate#depth-and-answers-cut-short).
 pub const MAX_DEPTH: usize = 128;
 
@@ -402,7 +427,7 @@ pub struct Engine<E> {
     copies: Box<[Copies]>,
     /// What each runner that is waiting waits for, by the runner's number.
     waits: Mutex<HashMap<u64, Wait>>,
-    /// How many questions a runner may hold at once.
+    /// How much weight of questions a runner may hold at once.
     max_depth: usize,
 }
 
@@ -457,17 +482,90 @@ struct Wait {
 struct Runner {
     id: u64,
     /// The questions it is computing, innermost last.
-    stack: Mutex<Vec<Frame>>,
-    /// How many questions it may hold at once.
+    stack: Mutex<Stack>,
+    /// How much weight of questions it may hold at once.
     limit: usize,
-    /// The question whose asking was cut short, if one was, as a
-    /// [`Far`] of the engine's environment.
+    /// Where its asking was cut short, if it was, as a [`Cut`] of the
+    /// engine's environment.
     far: Mutex<Option<Box<dyn Any + Send + Sync>>>,
 }
 
-/// A question asking was cut short at, to ask first: see the [crate
+/// The questions a runner is computing, innermost last, and what they
+/// weigh together.
+#[derive(Default)]
+struct Stack {
+    frames: Vec<Frame>,
+    weight: usize,
+}
+
+/// Where a runner's asking was cut short: the question it would have had
+/// to compute beyond its budget, the far end, to ask first, and the
+/// questions it was computing, which led to it. See the [crate
 /// documentation](crate#depth-and-answers-cut-short).
+struct Cut<E> {
+    far: Far<E>,
+    /// The far end's slot's address, and its slot as a cycle sees it.
+    at: usize,
+    claimed: Arc<dyn Claimed>,
+    /// The questions the runner was computing, outermost first, each by
+    /// its slot's address.
+    path: Vec<(usize, Arc<dyn Claimed>)>,
+}
+
+/// A far end, as the request asks for it.
 type Far<E> = Arc<dyn Dependency<E>>;
+
+/// The questions a request's runners were computing when each was cut
+/// short, across its restarts, outermost first: those one runner with no
+/// budget would hold. Each is by its slot's address.
+#[derive(Default)]
+struct Path {
+    questions: Vec<(usize, Arc<dyn Claimed>)>,
+    /// Where each is in `questions`.
+    at: HashMap<usize, usize>,
+}
+
+impl Path {
+    fn len(&self) -> usize {
+        self.questions.len()
+    }
+
+    fn truncate(&mut self, len: usize) {
+        for (slot, _) in self.questions.drain(len..) {
+            self.at.remove(&slot);
+        }
+    }
+
+    fn extend(&mut self, questions: &[(usize, Arc<dyn Claimed>)]) {
+        for (slot, claimed) in questions {
+            self.at.insert(*slot, self.questions.len());
+            self.questions.push((*slot, claimed.clone()));
+        }
+    }
+
+    /// The cycle that `cut`, the next runner's, closes, if it closes one:
+    /// a question on its path, or its far end, that is on this path
+    /// already is being asked for again by what it asked for. The cycle is
+    /// the questions from there to the end of `cut`'s path before it, each
+    /// asking for the next, and the last for the first.
+    fn ring<E>(&self, cut: &Cut<E>) -> Option<Vec<Arc<dyn Claimed>>> {
+        let far = (cut.at, cut.claimed.clone());
+        let next = cut.path.iter().chain(std::iter::once(&far));
+        for (index, (slot, _)) in next.enumerate() {
+            if let Some(&start) = self.at.get(slot) {
+                let before = self.questions[start..].iter();
+                let after = cut.path[..index].iter();
+                return Some(
+                    before
+                        .chain(after)
+                        .map(|(_, claimed)| claimed.clone())
+                        .collect(),
+                );
+            }
+        }
+        None
+    }
+}
 
 /// What [`Engine::fetch`] gives: an answer, the revision it last changed
 /// in, and its slot; or [`CutShort`].
@@ -478,12 +576,20 @@ struct Frame {
     /// Its slot's address.
     slot: usize,
     claimed: Arc<dyn Claimed>,
+    /// Its question's [`Question::WEIGHT`].
+    weight: usize,
 }
 
 /// A slot whose answer is being computed, as a cycle sees it.
 trait Claimed: Send + Sync {
     /// Records that it is in `cycle`, unless it is in one already.
     fn mark(&self, cycle: &Arc<Cycle>);
+
+    /// Records that it is in `cycle`, a cycle longer than the depth budget
+    /// that a request found in `revision`, so that it is given its
+    /// recovery the next time it is asked for in that revision, rather
+    /// than computed.
+    fn ring(&self, cycle: &Arc<Cycle>, revision: u64);
 
     /// Its question, as a cycle lists it.
     fn participant(&self) -> Participant;
@@ -539,6 +645,10 @@ struct Slot<Q: Question<E>, E> {
     /// that releasing it need not look for waits otherwise. Set and
     /// cleared under the lock of `state`.
     waited: AtomicBool,
+    /// A cycle longer than the depth budget that it is in, and the
+    /// revision it was found in, which gives it its recovery the next time
+    /// it is asked for: see [`Claimed::ring`].
+    ring: Mutex<Option<(Arc<Cycle>, u64)>>,
 }
 
 enum State<A, E> {
@@ -561,6 +671,11 @@ struct Memo<A, E> {
     changed: u64,
     /// Whether it is an input to be read again.
     stale: bool,
+    /// Whether it is the recovery of a question in a cycle longer than the
+    /// depth budget, given without its computation, which recorded no
+    /// dependencies: so it is computed again in a later revision rather
+    /// than trusted.
+    recovered: bool,
 }
 
 /// What a computation asks through: see [`Question::compute`].
@@ -604,8 +719,8 @@ impl<E: Send + Sync + 'static> Engine<E> {
         }
     }
 
-    /// Lets each runner hold at most `depth` questions at once, at least
-    /// one: see the [crate
+    /// Lets each runner hold questions weighing at most `depth` at once,
+    /// at least one, as [`Question::WEIGHT`] weighs them: see the [crate
     /// documentation](crate#depth-and-answers-cut-short).
     pub fn set_max_depth(&mut self, depth: usize) {
         self.max_depth = depth.max(1);
@@ -630,37 +745,48 @@ impl<E: Send + Sync + 'static> Engine<E> {
     /// documentation](crate#depth-and-answers-cut-short).
     pub fn ask<Q: Question<E>>(&self, question: &Q) -> Q::Answer {
         // The far ends to ask for before what asked for each, innermost
-        // last, and every far end met, by its slot's address.
-        let mut pending: Vec<Far<E>> = Vec::new();
-        let mut met: HashSet<usize> = HashSet::new();
-        let mut unbounded = false;
+        // last, and the questions on the paths that led to them, in order:
+        // the questions one runner with no budget would be computing.
+        let mut pending: Vec<Cut<E>> = Vec::new();
+        let mut path = Path::default();
         loop {
-            let limit = if unbounded {
-                usize::MAX
-            } else {
-                self.max_depth
-            };
-            unbounded = false;
-            let runner = self.runner(limit);
+            let runner = self.runner(self.max_depth);
             let asked = match pending.last() {
                 None => self
                     .fetch(question, &runner)
                     .map(|(answer, ..)| Some(answer)),
-                Some(far) => far.refresh(self, &runner).map(|_| None),
+                Some(cut) => cut.far.refresh(self, &runner).map(|_| None),
             };
             match asked {
                 Ok(Some(answer)) => return answer,
                 Ok(None) => {
-                    pending.pop();
+                    let cut = pending.pop().expect("a far end was asked for");
+                    path.truncate(path.len() - cut.path.len());
                 }
                 Err(_) => {
-                    let far = lock(&runner.far)
+                    let cut = lock(&runner.far)
                         .take()
-                        .and_then(|far| far.downcast::<Far<E>>().ok())
+                        .and_then(|cut| cut.downcast::<Cut<E>>().ok())
                         .expect("a runner cut short records where");
-                    // Met before: a cycle longer than the budget.
-                    unbounded = !met.insert(Arc::as_ptr(&far).cast::<()>() as usize);
-                    pending.push(*far);
+                    match path.ring(&cut) {
+                        // A question on the path asked for again: a cycle
+                        // longer than the budget. Each question in it is
+                        // given its recovery, and the request starts again.
+                        Some(ring) => {
+                            let cycle = Arc::new(Cycle::new(
+                                ring.iter().map(|claimed| claimed.participant()).collect(),
+                            ));
+                            for claimed in &ring {
+                                claimed.ring(&cycle, self.revision);
+                            }
+                            pending.clear();
+                            path = Path::default();
+                        }
+                        None => {
+                            path.extend(&cut.path);
+                            pending.push(*cut);
+                        }
+                    }
                 }
             }
         }
@@ -699,6 +825,7 @@ impl<E: Send + Sync + 'static> Engine<E> {
             verified: self.revision,
             changed,
             stale: false,
+            recovered: false,
         });
     }
 
@@ -734,7 +861,7 @@ impl<E: Send + Sync + 'static> Engine<E> {
     fn runner(&self, limit: usize) -> Arc<Runner> {
         Arc::new(Runner {
             id: next_runner(),
-            stack: Mutex::new(Vec::new()),
+            stack: Mutex::new(Stack::default()),
             limit,
             far: Mutex::new(None),
         })
@@ -783,6 +910,7 @@ impl<E: Send + Sync + 'static> Engine<E> {
                 ready: Condvar::new(),
                 cycle: Mutex::new(None),
                 waited: AtomicBool::new(false),
+                ring: Mutex::new(None),
             });
             slots.insert(question.clone(), slot.clone());
             slot
@@ -796,11 +924,15 @@ impl<E: Send + Sync + 'static> Engine<E> {
     fn fetch<Q: Question<E>>(&self, question: &Q, runner: &Arc<Runner>) -> Fetched<Q, E> {
         let slot = self.slot(question);
         let at = address(&slot);
-        // Whether the runner can hold no more questions, looked at only
-        // when this one would be computed, so that asking for a known
-        // answer takes no more locks. The lock of a slot's state is taken
-        // before a runner's stack's, as when waiting.
-        let full = || lock(&runner.stack).len() >= runner.limit;
+        // Whether the runner cannot hold this question too, looked at only
+        // when it would be computed, so that asking for a known answer
+        // takes no more locks. The lock of a slot's state is taken before a
+        // runner's stack's, as when waiting. A runner holding nothing can
+        // hold any one question, however much it weighs.
+        let full = || {
+            let stack = lock(&runner.stack);
+            !stack.frames.is_empty() && stack.weight + Q::WEIGHT > runner.limit
+        };
         let mut state = lock(&slot.state);
         let old = loop {
             match &*state {
@@ -823,10 +955,35 @@ impl<E: Send + Sync + 'static> Engine<E> {
                         .wait(state)
                         .unwrap_or_else(PoisonError::into_inner);
                 }
+                // In a cycle longer than the budget, which a request found:
+                // given its recovery rather than computed, on any runner.
+                State::Empty | State::Done(_) if let Some(cycle) = slot.in_ring(self.revision) => {
+                    let answer = question.recover(&cycle);
+                    *state = State::Done(Memo {
+                        answer: answer.clone(),
+                        deps: Arc::new([]),
+                        verified: self.revision,
+                        changed: self.revision,
+                        stale: false,
+                        recovered: true,
+                    });
+                    drop(state);
+                    return Ok((answer, self.revision, slot));
+                }
                 State::Empty | State::Done(_) if full() => {
                     drop(state);
-                    let far: Far<E> = slot;
-                    lock(&runner.far).get_or_insert_with(|| Box::new(far));
+                    let path = lock(&runner.stack)
+                        .frames
+                        .iter()
+                        .map(|frame| (frame.slot, frame.claimed.clone()))
+                        .collect();
+                    let cut = Cut::<E> {
+                        far: slot.clone(),
+                        at,
+                        claimed: slot,
+                        path,
+                    };
+                    lock(&runner.far).get_or_insert_with(|| Box::new(cut));
                     return Err(CutShort(()));
                 }
                 State::Empty | State::Done(_) => {
@@ -863,6 +1020,7 @@ impl<E: Send + Sync + 'static> Engine<E> {
     ) -> Result<Memo<Q::Answer, E>, CutShort> {
         if let Some(old) = old
             && !old.stale
+            && !old.recovered
             && self.unchanged(old, runner)?
             && lock(&slot.cycle).is_none()
         {
@@ -896,6 +1054,7 @@ impl<E: Send + Sync + 'static> Engine<E> {
             verified: self.revision,
             changed,
             stale: false,
+            recovered: false,
         })
     }
 
@@ -946,10 +1105,15 @@ impl<E: Send + Sync + 'static> Engine<E> {
         for (on, entry) in &path {
             let stack = lock(&on.stack);
             let start = stack
+                .frames
                 .iter()
                 .rposition(|frame| frame.slot == *entry)
                 .expect("a runner computing a slot has it on its stack");
-            claimed.extend(stack[start..].iter().map(|frame| frame.claimed.clone()));
+            claimed.extend(
+                stack.frames[start..]
+                    .iter()
+                    .map(|frame| frame.claimed.clone()),
+            );
         }
         let cycle = Arc::new(Cycle::new(
             claimed
@@ -981,6 +1145,7 @@ impl<A: Clone, E> Memo<A, E> {
             verified: self.verified,
             changed: self.changed,
             stale: self.stale,
+            recovered: self.recovered,
         }
     }
 }
@@ -996,10 +1161,14 @@ struct Claim<'a, Q: Question<E>, E: Send + Sync + 'static> {
 
 impl<'a, Q: Question<E>, E: Send + Sync + 'static> Claim<'a, Q, E> {
     fn new(engine: &'a Engine<E>, slot: &'a Arc<Slot<Q, E>>, runner: &'a Arc<Runner>) -> Self {
-        lock(&runner.stack).push(Frame {
+        let mut stack = lock(&runner.stack);
+        stack.frames.push(Frame {
             slot: address(slot),
             claimed: slot.clone(),
+            weight: Q::WEIGHT,
         });
+        stack.weight += Q::WEIGHT;
+        drop(stack);
         Self {
             engine,
             slot,
@@ -1032,7 +1201,11 @@ impl<'a, Q: Question<E>, E: Send + Sync + 'static> Claim<'a, Q, E> {
 
 impl<Q: Question<E>, E: Send + Sync + 'static> Drop for Claim<'_, Q, E> {
     fn drop(&mut self) {
-        lock(&self.runner.stack).pop();
+        let mut stack = lock(&self.runner.stack);
+        if let Some(frame) = stack.frames.pop() {
+            stack.weight -= frame.weight;
+        }
+        drop(stack);
         if !self.finished {
             let mut state = lock(&self.slot.state);
             *state = State::Empty;
@@ -1048,8 +1221,23 @@ impl<Q: Question<E>, E: Send + Sync + 'static> Claimed for Slot<Q, E> {
         lock(&self.cycle).get_or_insert_with(|| cycle.clone());
     }
 
+    fn ring(&self, cycle: &Arc<Cycle>, revision: u64) {
+        *lock(&self.ring) = Some((cycle.clone(), revision));
+    }
+
     fn participant(&self) -> Participant {
         Participant::new(&self.key)
+    }
+}
+
+impl<Q: Question<E>, E> Slot<Q, E> {
+    /// The cycle longer than the depth budget that a request found it in,
+    /// in `revision`, if one did: see [`Claimed::ring`].
+    fn in_ring(&self, revision: u64) -> Option<Arc<Cycle>> {
+        match &*lock(&self.ring) {
+            Some((cycle, found)) if *found == revision => Some(cycle.clone()),
+            _ => None,
+        }
     }
 }
 

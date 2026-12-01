@@ -504,3 +504,154 @@ fn a_cycle_longer_than_the_budget_is_found_as_any_cycle_is() {
         }
     }
 }
+
+/// A ring far longer than the budget: `Long(n)` asks for the next, and
+/// the last for the first.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct Long(u32);
+
+const LONG: u32 = 20_000;
+
+impl Question<World> for Long {
+    type Answer = (usize, String);
+
+    fn compute(&self, cx: &Cx<'_, World>) -> Result<(usize, String), CutShort> {
+        cx.ask(&Long((self.0 + 1) % LONG))
+    }
+
+    /// How many questions are in the cycle, and the first.
+    fn recover(&self, cycle: &Cycle) -> (usize, String) {
+        let first = cycle.participants()[0].to_string();
+        (cycle.participants().len(), first)
+    }
+}
+
+/// A cycle much longer than the budget is found on a thread whose stack
+/// holds only a few computations: the stack it takes is bounded by the
+/// budget, not by the cycle's length. Each question in it gets its
+/// recovery, the same from wherever it is entered.
+#[test]
+fn a_cycle_longer_than_the_budget_takes_no_more_stack_than_the_budget() {
+    thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            for start in [0, 7_777, LONG - 1] {
+                let mut engine = Engine::new(World::default());
+                engine.set_max_depth(4);
+                let found = engine.ask(&Long(start));
+                assert_eq!(found, (LONG as usize, "Long(0)".to_owned()));
+                for n in (0..LONG).step_by(997) {
+                    assert_eq!(engine.ask(&Long(n)), found);
+                }
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// Many threads entering a cycle longer than the budget at once each find
+/// it, and every question in it gets the same recovery.
+#[test]
+fn a_cycle_longer_than_the_budget_is_found_on_many_threads_at_once() {
+    for _ in 0..10 {
+        let mut engine = Engine::new(World::default());
+        engine.set_max_depth(4);
+        let questions: Vec<Long> = (0..32).map(|n| Long(n * 613 % LONG)).collect();
+        let answers = engine.ask_all(&Threads(8), &questions);
+        for answer in answers {
+            assert_eq!(answer, (LONG as usize, "Long(0)".to_owned()));
+        }
+    }
+}
+
+/// A ring that ends at the question the input `"end"` names, if it names
+/// one of its questions, and is a cycle otherwise.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct Breakable(u32);
+
+impl Question<World> for Breakable {
+    type Answer = String;
+
+    fn compute(&self, cx: &Cx<'_, World>) -> Result<String, CutShort> {
+        cx.env().count(self);
+        if *cx.ask(&Text("end"))? == *self.0.to_string() {
+            return Ok(format!("ends at {}", self.0));
+        }
+        cx.ask(&Breakable((self.0 + 1) % RING))
+    }
+
+    fn recover(&self, cycle: &Cycle) -> String {
+        format!("a cycle of {}", cycle.participants().len())
+    }
+}
+
+/// A recovery given to a question in a cycle longer than the budget
+/// records nothing it depends on, so it is computed again, not trusted,
+/// once anything changes.
+#[test]
+fn a_cycle_longer_than_the_budget_is_found_again_after_a_change() {
+    let mut engine = Engine::new(world(&[("end", "none")]));
+    engine.set_max_depth(3);
+    assert_eq!(engine.ask(&Breakable(2)), "a cycle of 11");
+    engine.set(&Text("end"), "5".into());
+    assert_eq!(engine.ask(&Breakable(2)), "ends at 5");
+    assert_eq!(engine.ask(&Breakable(8)), "ends at 5");
+    engine.set(&Text("end"), "none".into());
+    assert_eq!(engine.ask(&Breakable(4)), "a cycle of 11");
+}
+
+/// A chain of questions that each weigh `W`, and that record how many of
+/// them are being computed on the thread at once.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct Heavy<const W: usize>(u32);
+
+thread_local! {
+    /// How many [`Heavy`] computations are under way on this thread, and
+    /// the most there have been.
+    static HEAVY: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+impl<const W: usize> Question<World> for Heavy<W> {
+    type Answer = u32;
+
+    const WEIGHT: usize = W;
+
+    fn compute(&self, cx: &Cx<'_, World>) -> Result<u32, CutShort> {
+        HEAVY.with(|heavy| {
+            let (now, most) = heavy.get();
+            heavy.set((now + 1, most.max(now + 1)));
+        });
+        let below = match self.0 {
+            0 => Ok(0),
+            n => cx.ask(&Heavy::<W>(n - 1)).map(|below| below + 1),
+        };
+        HEAVY.with(|heavy| {
+            let (now, most) = heavy.get();
+            heavy.set((now - 1, most));
+        });
+        below
+    }
+
+    fn recover(&self, _: &Cycle) -> u32 {
+        unreachable!("a chain ends")
+    }
+}
+
+/// The budget is a total weight: questions that weigh more nest less
+/// deeply, and one that weighs more than the whole budget is still
+/// computed, one at a time.
+#[test]
+fn heavier_questions_nest_less_deeply() {
+    let most = |ask: &dyn Fn(&Engine<World>) -> u32, budget: usize| {
+        HEAVY.with(|heavy| heavy.set((0, 0)));
+        let mut engine = Engine::new(World::default());
+        engine.set_max_depth(budget);
+        assert_eq!(ask(&engine), 30);
+        HEAVY.with(|heavy| heavy.get().1)
+    };
+    assert_eq!(most(&|engine| engine.ask(&Heavy::<1>(30)), 12), 12);
+    assert_eq!(most(&|engine| engine.ask(&Heavy::<4>(30)), 12), 3);
+    assert_eq!(most(&|engine| engine.ask(&Heavy::<5>(30)), 12), 2);
+    assert_eq!(most(&|engine| engine.ask(&Heavy::<20>(30)), 12), 1);
+}
