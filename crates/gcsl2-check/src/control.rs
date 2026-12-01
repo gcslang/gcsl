@@ -616,7 +616,8 @@ impl Checker {
                 entry.ty = next[index].clone();
             }
             self.restore(checkpoint);
-            if rounds < MAX_ROUNDS {
+            // The last check is the one kept, growing or not.
+            if rounds + 1 < MAX_ROUNDS {
                 rounds += 1;
                 continue;
             }
