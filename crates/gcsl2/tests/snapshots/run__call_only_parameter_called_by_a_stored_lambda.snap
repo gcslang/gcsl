@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"fn g(h: (Int): Int) { let k = x => h(x)\\nk(2) }\")"
+---
+error: `h` can only be called by code that runs in place
+  ╭▸ input:1:36
+  │
+1 │ fn g(h: (Int): Int) { let k = x => h(x)
+  │      ┬                             ━
+  │      │
+  │      `h` is a call-only parameter
+  │
+  ╰ note: a function or lambda that can be stored could call it after the call it was given to has ended

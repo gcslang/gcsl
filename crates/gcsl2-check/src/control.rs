@@ -243,7 +243,7 @@ pub(crate) struct LoopContext {
     pub(crate) callable: bool,
     /// The bindings it carries, with the input slots that hold their
     /// values at the start of each iteration.
-    carried: Vec<(BindingId, SlotAt)>,
+    pub(crate) carried: Vec<(BindingId, SlotAt)>,
     /// The ways its iterations can end.
     pub(crate) exits: Vec<ExitPlan>,
     /// The control plan: the sequences being recorded, innermost last.
@@ -251,11 +251,13 @@ pub(crate) struct LoopContext {
 }
 
 impl LoopContext {
-    /// The context of a callable's body.
-    pub(crate) fn callable() -> Self {
+    /// The context of a callable's body, which gives the values of the
+    /// `carried` bindings, held in their input slots at its start, with its
+    /// result at each exit.
+    pub(crate) fn callable(carried: Vec<(BindingId, SlotAt)>) -> Self {
         Self {
             callable: true,
-            carried: Vec::new(),
+            carried,
             exits: Vec::new(),
             plan: vec![Vec::new()],
         }
@@ -266,7 +268,7 @@ impl LoopContext {
 pub(crate) struct ExitPlan {
     kind: ExitKind,
     /// The carried bindings' versions there.
-    carried: Vec<Version>,
+    pub(crate) carried: Vec<Version>,
     /// The value collected there, if any; inner `None` if it is wrong.
     pub(crate) value: Option<Option<SlotAt>>,
     /// The type of that value.
@@ -563,19 +565,30 @@ impl Checker {
     /// inside may be a binding declared inside, which hides one outside;
     /// carrying the outer one too does no harm, since a carried binding a
     /// loop does not change keeps its value.
-    fn assigned_in(&self, nodes: &[&SyntaxNode]) -> Vec<BindingId> {
-        let mut carried: Vec<BindingId> = nodes
-            .iter()
-            .flat_map(|node| node.descendants())
-            .filter_map(|node| match Stmt::cast(node)? {
-                Stmt::Assignment(assignment) => assignment.target()?.text(),
-                _ => None,
-            })
-            .filter_map(|name| {
-                let (id, _) = self.scopes.lookup(&name)?;
-                self.scopes.bindings[id.0].mut_range.is_some().then_some(id)
-            })
-            .collect();
+    ///
+    /// Calling a call-only parameter changes the hidden state its calls
+    /// take and leave, and so can giving it to another call, so code that
+    /// names one carries its state too.
+    pub(crate) fn assigned_in(&self, nodes: &[&SyntaxNode]) -> Vec<BindingId> {
+        let mut carried: Vec<BindingId> = Vec::new();
+        for node in nodes.iter().flat_map(|node| node.descendants()) {
+            if let Some(Stmt::Assignment(assignment)) = Stmt::cast(node.clone()) {
+                if let Some(name) = assignment.target().and_then(|target| target.text())
+                    && let Some((id, _)) = self.scopes.lookup(&name)
+                    && self.scopes.bindings[id.0].mut_range.is_some()
+                {
+                    carried.push(id);
+                }
+                continue;
+            }
+            if let Some(Expr::Name(name)) = Expr::cast(node)
+                && let Some(text) = name.text()
+                && let Some((id, _)) = self.scopes.lookup(&text)
+                && let Some(state) = self.scopes.bindings[id.0].call_only
+            {
+                carried.push(state);
+            }
+        }
         carried.sort();
         carried.dedup();
         carried

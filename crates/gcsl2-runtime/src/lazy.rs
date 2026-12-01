@@ -34,7 +34,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use gcsl2_diagnostics::Span;
 
 use crate::ir::{BodyId, Coercion, Slot, SlotRef};
-use crate::value::Value;
+use crate::value::{Function, Value};
 
 /// A value that may not be computed yet. Clones share it: computing one
 /// computes them all.
@@ -63,6 +63,12 @@ pub(crate) enum State {
         coercion: Arc<Coercion>,
         span: Span,
     },
+    /// Not computed: a call of `function` with `inputs`, made at `span`.
+    Call {
+        function: Function,
+        inputs: Vec<Option<Lazy>>,
+        span: Span,
+    },
     /// Being computed, by the code at the span.
     Running(Span),
     /// Computed.
@@ -74,6 +80,9 @@ impl Drop for State {
         match self {
             State::Pending { env, .. } => dismantle(std::mem::take(env).into_vec()),
             State::Coerce { source, .. } => dismantle(source.take().into_iter().collect()),
+            State::Call { inputs, .. } => {
+                dismantle(std::mem::take(inputs).into_iter().flatten().collect());
+            }
             State::Running(_) | State::Done(_) => {}
         }
     }
@@ -104,6 +113,16 @@ impl Lazy {
         Self::new(State::Done(value))
     }
 
+    /// A call of `function` with `inputs`, made at `span`, run when its
+    /// result is first needed.
+    pub(crate) fn call(function: Function, inputs: Vec<Option<Lazy>>, span: Span) -> Self {
+        Self::new(State::Call {
+            function,
+            inputs,
+            span,
+        })
+    }
+
     /// `source`, converted with `coercion` when it is first needed.
     pub(crate) fn coerce(source: Lazy, coercion: Arc<Coercion>, span: Span) -> Self {
         Self::new(State::Coerce {
@@ -132,7 +151,10 @@ impl Lazy {
     pub(crate) fn value(&self) -> Option<Value> {
         match &*self.lock() {
             State::Done(value) => Some(value.clone()),
-            State::Pending { .. } | State::Coerce { .. } | State::Running(_) => None,
+            State::Pending { .. }
+            | State::Coerce { .. }
+            | State::Call { .. }
+            | State::Running(_) => None,
         }
     }
 
@@ -160,6 +182,7 @@ impl fmt::Debug for Lazy {
             Ok(State::Done(value)) => write!(f, "Lazy({value:?})"),
             Ok(State::Pending { slot, .. }) => write!(f, "Lazy(pending {slot:?})"),
             Ok(State::Coerce { .. }) => f.write_str("Lazy(converting)"),
+            Ok(State::Call { .. }) => f.write_str("Lazy(call)"),
             Ok(State::Running(_)) => f.write_str("Lazy(running)"),
             Err(_) => f.write_str("Lazy(locked)"),
         }
@@ -184,6 +207,9 @@ pub(crate) fn dismantle(mut values: Vec<Lazy>) {
         match state {
             State::Pending { env, .. } => values.extend(std::mem::take(env).into_vec()),
             State::Coerce { source, .. } => values.extend(source.take()),
+            State::Call { inputs, .. } => {
+                values.extend(std::mem::take(inputs).into_iter().flatten())
+            }
             State::Done(value) => {
                 values.extend(std::mem::replace(value, Value::None).into_parts());
             }

@@ -111,6 +111,10 @@ pub struct Body {
     /// Whether the body is a function in an object, whose first input is
     /// the object it is called on.
     method: bool,
+    /// Whether the body is a lambda that changes its caller's bindings,
+    /// whose last input is their values and whose entry gives an object
+    /// of its result and their new values.
+    stateful: bool,
     /// The slots each initializer can read, in order, sorted. Filled in by
     /// [`ProgramBuilder::finish`].
     captures: Vec<Box<[SlotRef]>>,
@@ -177,6 +181,12 @@ impl Body {
     /// the object it is called on.
     pub fn is_method(&self) -> bool {
         self.method
+    }
+
+    /// Whether the body is a lambda that changes its caller's bindings:
+    /// see [`NodeKind::CallInPlace`].
+    pub fn is_stateful(&self) -> bool {
+        self.stateful
     }
 }
 
@@ -601,6 +611,23 @@ pub enum NodeKind {
         /// The object it is bound to, if any.
         this: Option<SlotRef>,
     },
+    /// A call of a callable given to a call-only parameter, which runs in
+    /// place: it can change the bindings of the code that gave it. Their
+    /// values are a state, which each such call takes and leaves. The
+    /// call's value is an object of two fields: its result, then the state
+    /// it leaves.
+    ///
+    /// A stateful lambda takes the state as its last input, and gives that
+    /// object itself. Any other callable leaves the state as it was, and
+    /// its result is a call run when it is first needed.
+    CallInPlace {
+        /// The callable.
+        callee: NodeId,
+        /// The arguments, as for [`NodeKind::Call`].
+        args: Vec<Option<SlotRef>>,
+        /// The state before the call.
+        state: SlotRef,
+    },
     /// A call of the function `callee` gives, with an argument for each of
     /// its parameters in order: a slot holding it, or `None` for one left
     /// out, whose default the function computes. Arguments are not
@@ -644,7 +671,9 @@ impl NodeKind {
             | NodeKind::Load(_)
             | NodeKind::Unreachable
             | NodeKind::Closure { .. } => (None, None, &[]),
-            NodeKind::Call { callee, .. } => (Some(*callee), None, &[]),
+            NodeKind::Call { callee, .. } | NodeKind::CallInPlace { callee, .. } => {
+                (Some(*callee), None, &[])
+            }
             NodeKind::If {
                 condition,
                 branches,
@@ -812,6 +841,12 @@ impl ProgramBuilder {
                 for slot in args.iter().flatten() {
                     self.check_slot(*slot);
                 }
+            }
+            NodeKind::CallInPlace { args, state, .. } => {
+                for slot in args.iter().flatten() {
+                    self.check_slot(*slot);
+                }
+                self.check_slot(*state);
             }
             NodeKind::Closure {
                 this: Some(this), ..
@@ -1039,6 +1074,13 @@ impl ProgramBuilder {
         self.bodies[body.index()].method = true;
     }
 
+    /// Makes the current body a lambda that changes its caller's
+    /// bindings: see [`NodeKind::CallInPlace`].
+    pub fn set_stateful(&mut self) {
+        let body = self.current_body();
+        self.bodies[body.index()].stateful = true;
+    }
+
     /// The bodies open inside body `body`, innermost last, closed so that
     /// nodes are added to `body` until [`reopen`](Self::reopen) opens them
     /// again. A function's body is built in the body it is defined in, even
@@ -1205,6 +1247,10 @@ impl ProgramBuilder {
                     slots.extend(this);
                 }
                 NodeKind::Call { args, .. } => slots.extend(args.iter().flatten()),
+                NodeKind::CallInPlace { args, state, .. } => {
+                    slots.extend(args.iter().flatten());
+                    slots.push(*state);
+                }
                 _ => {}
             }
             stack.extend(kind.operands());

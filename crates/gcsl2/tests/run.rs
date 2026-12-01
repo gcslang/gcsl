@@ -808,6 +808,68 @@ fn trailing_blocks() {
 }
 
 #[test]
+fn callables_given_to_call_only_parameters_run_in_place() {
+    let each = "fn each(xs: List<Int>, body: (Int): {}) { for x in xs { body(x) } }\n";
+    programs(&[
+        // A lambda given to a call-only parameter can change the caller's
+        // bindings.
+        (
+            &format!("{each}let mut total = 0\neach([1, 2, 3], x => {{ total += x }})\ntotal"),
+            "6",
+        ),
+        (
+            &format!("{each}let mut total = 0\neach([1, 2, 3]) {{ x => total += x }}\ntotal"),
+            "6",
+        ),
+        (
+            "fn twice(body: (): {}) { body()\nbody() }\nlet mut n = 0\ntwice() { n += 1 }\nn",
+            "2",
+        ),
+        // A binding changed in place takes the union of its types, widened.
+        (
+            &format!("{each}let mut last = none\neach([1, 2]) {{ x => last := x }}\nlast"),
+            "2",
+        ),
+        (
+            &format!(
+                "{each}let mut found = none\neach([1, 2, 3]) {{ x => if x == 2 {{ found := x }} }}\nfound"
+            ),
+            "2",
+        ),
+        // A call-only parameter can be given to another call-only
+        // parameter, and its calls still change the caller's bindings.
+        (
+            &format!(
+                "{each}fn each-twice(xs: List<Int>, body: (Int): {{}}) {{ each(xs, body)\neach(xs, body) }}\nlet mut total = 0\neach-twice([1, 2]) {{ x => total += x }}\ntotal"
+            ),
+            "6",
+        ),
+        // A function can change its own bindings in place.
+        (
+            &format!(
+                "{each}fn sum(xs: List<Int>) {{ let mut t = 0\neach(xs) {{ x => t += x }}\nt }}\nsum([4, 5])"
+            ),
+            "9",
+        ),
+        // A callable that changes nothing is called as any other.
+        (
+            "fn count(xs: List<Int>, pred: (Int): Bool) { let mut n = 0\nfor x in xs { if pred(x) { n += 1 } }\nn }\ncount([1, 5, 7, 2], x => x > 3)",
+            "2",
+        ),
+        // Nothing runs until something reads what the calls changed.
+        (
+            &format!("{each}let mut total = 0\neach([1, 2, 1 // 0]) {{ x => total += x }}\n5"),
+            "5",
+        ),
+        // An `escaping` parameter can be stored and returned.
+        (
+            "fn keep(escaping f: (Int): Int) { f }\nlet g = keep(x => x + 1)\ng(1)",
+            "2",
+        ),
+    ]);
+}
+
+#[test]
 fn calls_are_lazy() {
     programs(&[
         // An argument the function never needs is never computed.
@@ -1326,6 +1388,11 @@ macro_rules! failures {
 }
 
 failures! {
+    call_only_parameter_returned: "fn keep(body: (): Int) { body }",
+    call_only_parameter_called_by_a_stored_lambda: "fn g(h: (Int): Int) { let k = x => h(x)\nk(2) }",
+    call_only_parameter_given_to_an_escaping_parameter: "fn store(escaping f: (): Int) { f }\nfn g(h: (): Int) { store(h) }",
+    stored_lambda_changing_a_binding: "fn store(escaping f: (): Int) { f }\nlet mut n = 0\nlet f = store(() => { n += 1\nn })\nf()",
+    in_place_change_runs_when_it_is_read: "fn each(xs: List<Int>, body: (Int): {}) { for x in xs { body(x) } }\nlet mut total = 0\neach([1, 1 // 0]) { x => total += x }\ntotal",
     lambda_given_the_wrong_type: "let f = x => x * 2\nf(\"a\")",
     lambda_reading_a_field_of_any: "let f = x => x.name\nf({ name = 1 })",
     trailing_block_without_a_parameter_for_it: "fn f(x: Int) { x }\nf(1) { 2 }",

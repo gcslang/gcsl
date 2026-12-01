@@ -95,6 +95,7 @@ pub fn check(file: FileId, root: &Root) -> Checked {
         callables: Vec::new(),
         excused: std::collections::HashSet::new(),
         probe: None,
+        call_only_ok: None,
     };
     let statements: Vec<_> = root.statements().collect();
     let span = checker.span(root.syntax());
@@ -189,6 +190,9 @@ pub(crate) struct Checker {
     /// What checking a lambda's body on trial has found about its
     /// parameters' types, while one is.
     probe: Option<function::Probe>,
+    /// Where a call-only parameter is named where it may be: as what a
+    /// call calls, or as what it gives another call-only parameter.
+    call_only_ok: Option<gcsl2_diagnostics::TextRange>,
 }
 
 impl Checker {

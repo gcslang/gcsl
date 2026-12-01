@@ -1,0 +1,17 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"fn keep(body: (): Int) { body }\")"
+---
+error: `body` can only be called
+  ╭▸ input:1:26
+  │
+1 │ fn keep(body: (): Int) { body }
+  │         ┬───             ━━━━
+  │         │
+  │         `body` is a call-only parameter
+  │
+  ╰ note: a callable parameter can only be called, or given to another call-only parameter: it cannot be stored, returned, or given to an `escaping` parameter
+help: to let it be stored, declare it `escaping`
+  ╭╴
+1 │ fn keep(escaping body: (): Int) { body }
+  ╰╴        ++++++++

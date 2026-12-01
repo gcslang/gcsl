@@ -1,0 +1,14 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"fn store(escaping f: (): Int) { f }\\nlet mut n = 0\\nlet f = store(() => { n += 1\\nn })\\nf()\")"
+---
+error: a function cannot change `n`, which is declared outside it
+  ╭▸ input:3:23
+  │
+2 │ let mut n = 0
+  │         ─ declared here
+3 │ let f = store(() => { n += 1
+  │                       ━
+  │
+  ├ note: a function's body runs when it is called, not where it is written, so it cannot change the bindings around it
+  ╰ note: only a lambda given to a call-only parameter runs in place, and can change them

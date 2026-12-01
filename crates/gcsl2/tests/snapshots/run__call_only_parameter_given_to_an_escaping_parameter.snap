@@ -1,0 +1,17 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"fn store(escaping f: (): Int) { f }\\nfn g(h: (): Int) { store(h) }\")"
+---
+error: `h` can only be called
+  ╭▸ input:2:26
+  │
+2 │ fn g(h: (): Int) { store(h) }
+  │      ┬                   ━
+  │      │
+  │      `h` is a call-only parameter
+  │
+  ╰ note: a callable parameter can only be called, or given to another call-only parameter: it cannot be stored, returned, or given to an `escaping` parameter
+help: to let it be stored, declare it `escaping`
+  ╭╴
+2 │ fn g(escaping h: (): Int) { store(h) }
+  ╰╴     ++++++++

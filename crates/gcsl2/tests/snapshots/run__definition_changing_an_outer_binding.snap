@@ -10,4 +10,5 @@ error: a function cannot change `t`, which is declared outside it
 2 │ fn f() { t += 1 }
   │          ━
   │
-  ╰ note: a function's body runs when it is called, not where it is written, so it cannot change the bindings around it
+  ├ note: a function's body runs when it is called, not where it is written, so it cannot change the bindings around it
+  ╰ note: only a lambda given to a call-only parameter runs in place, and can change them

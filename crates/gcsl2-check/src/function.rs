@@ -125,6 +125,11 @@ pub(crate) struct Callable {
     /// below it are from outside it.
     pub(crate) scope: usize,
     reads: Vec<OuterRead>,
+    /// The bindings from outside it that it can change, if it runs in
+    /// place: it is a lambda given to a call-only parameter.
+    changes: Vec<BindingId>,
+    /// Whether it runs in place.
+    in_place: bool,
 }
 
 /// What a callable's body is.
@@ -164,6 +169,11 @@ struct FunctionSpec {
     inferred: Vec<Option<Ty>>,
     /// Whether it is checked on trial, to find those types.
     probing: bool,
+    /// For a lambda given to a call-only parameter that changes bindings
+    /// from outside it, those bindings, with their types at its start.
+    /// Their values are its last input, and it gives their new ones with
+    /// its result.
+    carried: Vec<(BindingId, Ty)>,
     span: Span,
 }
 
@@ -254,6 +264,7 @@ impl Checker {
                 read: false,
                 assigned: false,
                 def: Some(DefId(self.defs.len())),
+                call_only: None,
             });
             self.def_at
                 .insert(def.syntax().text_range(), DefId(self.defs.len()));
@@ -433,9 +444,10 @@ impl Checker {
             def: Some(id),
             inferred: Vec::new(),
             probing: false,
+            carried: Vec::new(),
             span: self.span(syntax.syntax()),
         };
-        let (checked, reads) = self.function(spec);
+        let (checked, reads, _) = self.function(spec);
 
         self.on_demand.pop();
         self.control = control;
@@ -510,12 +522,66 @@ impl Checker {
         }
     }
 
-    /// If code is checked inside a callable and the binding found in
-    /// scope `found` is from outside it, the callable's scope.
-    pub(crate) fn outside_callable(&self, found: usize) -> bool {
+    /// Whether code here can change binding `id`, found in scope `found`:
+    /// whether every callable being checked that it is from outside runs
+    /// in place, and carries it.
+    pub(crate) fn may_change(&self, id: BindingId, found: usize) -> bool {
         self.callables
-            .last()
-            .is_some_and(|callable| found < callable.scope)
+            .iter()
+            .rev()
+            .take_while(|callable| found < callable.scope)
+            .all(|callable| callable.in_place && callable.changes.contains(&id))
+    }
+
+    /// Reports a use of `name`, a call-only parameter, binding `id` found
+    /// in scope `found`, at `range`, unless it is called or given to
+    /// another call-only parameter, in code that runs in place. Returns
+    /// whether it reported it.
+    pub(crate) fn misused_call_only(
+        &mut self,
+        name: &str,
+        id: BindingId,
+        found: usize,
+        range: TextRange,
+    ) -> bool {
+        let span = Span::new(self.file, range);
+        let shown = quoted(name);
+        let declared = self.scopes.bindings[id.0].name_span;
+        if self.call_only_ok != Some(range) {
+            self.report(
+                Diagnostic::error(format!("{shown} can only be called"), span)
+                    .with_label(declared, format!("{shown} is a call-only parameter"))
+                    .with_note(
+                        "a callable parameter can only be called, or given to another call-only parameter: it cannot be stored, returned, or given to an `escaping` parameter",
+                    )
+                    .with_possible_suggestion(
+                        "to let it be stored, declare it `escaping`",
+                        Span::new(self.file, TextRange::empty(declared.range.start())),
+                        "escaping ",
+                    ),
+            );
+            return true;
+        }
+        let stored = self
+            .callables
+            .iter()
+            .rev()
+            .take_while(|callable| found < callable.scope)
+            .any(|callable| !callable.in_place);
+        if stored {
+            self.report(
+                Diagnostic::error(
+                    format!("{shown} can only be called by code that runs in place"),
+                    span,
+                )
+                .with_label(declared, format!("{shown} is a call-only parameter"))
+                .with_note(
+                    "a function or lambda that can be stored could call it after the call it was given to has ended",
+                ),
+            );
+            return true;
+        }
+        false
     }
 
     /// Adds a note to `diagnostic`, about a name that is not defined, if a
@@ -565,27 +631,72 @@ impl Checker {
     /// Checks a callable's parameters and body, building its body of the
     /// program. Returns its body and type, or, if it is wrong, its type if
     /// that is known; and the bindings from outside it that it read.
-    fn function(&mut self, spec: FunctionSpec) -> (CheckedFunction, Vec<OuterRead>) {
+    fn function(&mut self, spec: FunctionSpec) -> (CheckedFunction, Vec<OuterRead>, Vec<Ty>) {
         let params: Vec<gcsl2_syntax::ast::Param> = spec
             .params
             .as_ref()
             .map(|list| list.params().collect())
             .unwrap_or_default();
-        let body = self.builder.begin_body(params.len());
+        let lambda = spec.def.is_none();
+        // A definition's callable parameter is call-only unless it is
+        // `escaping`. Each takes, as an input after the parameters, the
+        // state its calls take and leave.
+        let call_only: Vec<bool> = params
+            .iter()
+            .map(|param| {
+                !lambda
+                    && param.escaping().is_none()
+                    && param.rest().is_none()
+                    && param
+                        .ty()
+                        .and_then(|annotation| annotation.ty())
+                        .and_then(|ty| self.type_expr(&ty, false))
+                        .is_some_and(|ty| matches!(ty, Ty::Function(_)))
+            })
+            .collect();
+        let states = call_only.iter().filter(|call_only| **call_only).count();
+        let stateful = !spec.carried.is_empty();
+        let body = self
+            .builder
+            .begin_body(params.len() + states + usize::from(stateful));
+        if stateful {
+            self.builder.set_stateful();
+        }
         let depth = self.builder.depth();
         self.scopes.push();
         let scope = self.scopes.scopes.len() - 1;
         self.callables.push(Callable {
             scope,
             reads: Vec::new(),
+            changes: spec.carried.iter().map(|(id, _)| *id).collect(),
+            in_place: stateful,
         });
-        let outer_loops = std::mem::replace(&mut self.loops, vec![LoopContext::callable()]);
-        let lambda = spec.def.is_none();
+        let outer_loops =
+            std::mem::replace(&mut self.loops, vec![LoopContext::callable(Vec::new())]);
 
         let branch = self.branch(&[], |this| {
             let mut ok = true;
             let mut param_tys: Vec<ParamTy> = Vec::with_capacity(params.len());
             let mut rest_seen: Option<Span> = None;
+            // The bindings it changes start with the values it is given.
+            let mut carried: Vec<(BindingId, SlotAt)> = Vec::new();
+            if stateful {
+                let state = SlotAt {
+                    depth,
+                    slot: this.builder.input(params.len() + states),
+                };
+                for (index, (id, ty)) in spec.carried.iter().enumerate() {
+                    let state_node = this.load(state, spec.span);
+                    let index = u32::try_from(index).expect("fewer than 2 ** 32 bindings");
+                    let node = this.add(NodeKind::Field(state_node, index), spec.span);
+                    let slot = this.slot(node);
+                    let mut version = this.version(Some(slot), ty.clone(), spec.span);
+                    version.read = true;
+                    this.set_version(*id, version);
+                    carried.push((*id, slot));
+                }
+            }
+            let mut state_index = params.len();
             for (index, param) in params.iter().enumerate() {
                 let span = this.span(param.syntax());
                 let input = SlotAt {
@@ -695,6 +806,17 @@ impl Checker {
                     if let (true, Some(probe), Pattern::Name(_)) = (probed, &mut this.probe, &pattern) {
                         probe.params.push((index, binding, None));
                     }
+                    // A call-only parameter's state is a hidden binding,
+                    // which each call of it changes.
+                    if call_only[index] && let Pattern::Name(_) = &pattern {
+                        let input = SlotAt {
+                            depth,
+                            slot: this.builder.input(state_index),
+                        };
+                        state_index += 1;
+                        let state = this.hidden_state(binding, input, span);
+                        carried.push((state, input));
+                    }
                 }
                 let escaping = param.escaping().is_some();
                 if escaping && !matches!(ty, Ty::Function(_) | Ty::Error) {
@@ -706,6 +828,9 @@ impl Checker {
                             .with_suggestion("remove `escaping`", at, ""),
                     );
                 }
+                // A lambda's callable parameters can be stored: it never
+                // runs a callable it is given in place.
+                let escaping = escaping || (lambda && matches!(ty, Ty::Function(_)));
                 param_tys.push(ParamTy {
                     name,
                     ty,
@@ -714,6 +839,10 @@ impl Checker {
                     escaping,
                 });
             }
+            this.loops
+                .last_mut()
+                .expect("the callable's own context")
+                .carried = carried;
 
             // Its type is known now if its result's is written, so that it
             // can call itself.
@@ -748,8 +877,18 @@ impl Checker {
             };
             let body_span = this.span(body_expr.syntax());
             this.control = true;
-            let value = this.expr(&body_expr);
+            let mut value = this.expr(&body_expr);
             this.control = false;
+            // A lambda given where a callable that gives `{}` is expected has
+            // nothing to give: its last value is not used.
+            let gives_nothing = lambda
+                && spec
+                    .expected
+                    .as_ref()
+                    .is_some_and(|expected| expected.result == Ty::empty_object());
+            if gives_nothing && !this.diverging && !value.ty.fits(&Ty::empty_object()) {
+                value = this.empty_object(body_span);
+            }
             if !this.diverging {
                 let slot = value.node.map(|node| this.slot(node));
                 this.exit(ExitKind::Stop, Some(slot), value.ty.clone(), body_span);
@@ -797,21 +936,39 @@ impl Checker {
         let mut plan = context.plan;
         let plan = plan.pop().expect("the body's own sequence");
         let end = self.add(NodeKind::Unreachable, spec.span);
-        let values: Vec<Option<Option<SlotAt>>> = exits.iter().map(|exit| exit.value).collect();
-        let entry = self.plan_node(&plan, end, spec.span, &mut |this, index| {
-            let slot = values[index]??;
-            Some(this.load(slot, spec.span))
+        // Each exit gives its value, as its declared type, and, if the body
+        // carries state, the state it leaves: a lambda's changed bindings,
+        // as one object, or each call-only parameter's state.
+        let coercion = written
+            .as_ref()
+            .and_then(|(written, _)| full_coercion(written))
+            .map(Arc::new);
+        let wrapped = stateful || states > 0;
+        let span = spec.span;
+        let entry = self.plan_node(&plan, end, span, &mut |this, index| {
+            let exit = &exits[index];
+            let mut value = exit.value??;
+            if let Some(coercion) = &coercion {
+                let load = this.load(value, span);
+                let node = this.add(NodeKind::Coerce(load, coercion.clone()), span);
+                value = this.slot(node);
+            }
+            if !wrapped {
+                return Some(this.load(value, span));
+            }
+            let carried: Option<Vec<SlotAt>> =
+                exit.carried.iter().map(|version| version.slot).collect();
+            let carried = carried?;
+            let mut fields = vec![value];
+            if stateful {
+                let state = pair_object(this, &carried, span);
+                fields.push(this.slot(state));
+            } else {
+                fields.extend(carried);
+            }
+            Some(pair_object(this, &fields, span))
         });
         let entry = entry.filter(|_| ok);
-        let entry = entry.map(|entry| {
-            match written
-                .as_ref()
-                .and_then(|(written, _)| full_coercion(written))
-            {
-                Some(coercion) => self.add(NodeKind::Coerce(entry, Arc::new(coercion)), spec.span),
-                None => entry,
-            }
-        });
         if let Some(entry) = entry {
             self.builder.set_entry(body, entry);
         }
@@ -821,7 +978,43 @@ impl Checker {
             Some(_) => Ok((body, ty)),
             None => Err(Some(ty)),
         };
-        (checked, callable.reads)
+        // The types a lambda's changed bindings can leave it with.
+        let left: Vec<Ty> = (0..spec.carried.len())
+            .map(|index| {
+                Ty::union(
+                    exits
+                        .iter()
+                        .map(|exit| exit.carried[index].ty.clone())
+                        .filter(|ty| *ty != Ty::Error),
+                )
+            })
+            .collect();
+        (checked, callable.reads, left)
+    }
+
+    /// Declares the hidden binding that holds the state of call-only
+    /// parameter `param`, whose value at the body's start is in `input`.
+    /// Returns it.
+    fn hidden_state(&mut self, param: BindingId, input: SlotAt, span: Span) -> BindingId {
+        let id = BindingId(self.scopes.bindings.len());
+        let name: Arc<str> = format!("{}#state", self.scopes.bindings[param.0].name).into();
+        let mut current = self.version(Some(input), Ty::Any, span);
+        current.read = true;
+        self.scopes.bindings.push(BindingInfo {
+            name,
+            name_span: span,
+            local: true,
+            mut_range: Some(TextRange::empty(span.range.start())),
+            written: None,
+            declared: Ty::Any,
+            current,
+            read: true,
+            assigned: true,
+            def: None,
+            call_only: None,
+        });
+        self.scopes.bindings[param.0].call_only = Some(id);
+        id
     }
 
     /// A lambda, given where a callable of type `expected` is, if it is.
@@ -830,22 +1023,104 @@ impl Checker {
             return Typed::ERROR;
         };
         let span = self.span(lambda.syntax());
-        self.lambda_from(lambda.params(), body, expected, span)
+        self.lambda_from(lambda.params(), body, expected, span, false)
+            .0
     }
 
     /// A lambda with `params` and `body`, at `span`, given where a callable
-    /// of type `expected` is, if it is.
+    /// of type `expected` is, if it is. If it runs `in_place`, because it
+    /// is given to a call-only parameter, it can change bindings from
+    /// outside it: returns them, with the types they have after it.
+    ///
+    /// A changed binding's type at the lambda's start is the union of its
+    /// type before and those the lambda leaves it with, widened, as a
+    /// loop's carried binding's is: the lambda can be called any number of
+    /// times, each call starting with what the one before left.
     fn lambda_from(
         &mut self,
         params: Option<ParamList>,
         body: Expr,
         expected: Option<&Ty>,
         span: Span,
-    ) -> Typed {
+        in_place: bool,
+    ) -> (Typed, Vec<(BindingId, Ty)>) {
         let expected = match expected {
             Some(Ty::Function(function)) => Some(function.clone()),
             _ => None,
         };
+        let changed = if in_place {
+            let mut nodes = vec![body.syntax()];
+            if let Some(params) = &params {
+                nodes.push(params.syntax());
+            }
+            self.assigned_in(&nodes)
+        } else {
+            Vec::new()
+        };
+        let written: Vec<Option<Ty>> = changed
+            .iter()
+            .map(|id| {
+                self.scopes.bindings[id.0]
+                    .written
+                    .as_ref()
+                    .map(|(ty, _)| ty.clone())
+            })
+            .collect();
+        let mut carried: Vec<(BindingId, Ty)> = changed
+            .iter()
+            .zip(&written)
+            .map(|(id, written)| {
+                let ty = written
+                    .clone()
+                    .unwrap_or_else(|| self.scopes.bindings[id.0].current.ty.widen());
+                (*id, ty)
+            })
+            .collect();
+        let mut rounds = 0;
+        loop {
+            let checkpoint = self.checkpoint();
+            let (typed, left) = self.lambda_round(
+                params.clone(),
+                body.clone(),
+                expected.clone(),
+                span,
+                carried.clone(),
+            );
+            let next: Vec<Ty> = carried
+                .iter()
+                .zip(&left)
+                .zip(&written)
+                .map(|(((_, entry), left), written)| match written {
+                    Some(written) => written.clone(),
+                    None => Ty::union([entry.clone(), left.clone()]).widen(),
+                })
+                .collect();
+            let growing = carried
+                .iter()
+                .zip(&next)
+                .any(|((_, entry), next)| !next.fits(entry));
+            rounds += 1;
+            if !growing || rounds == 16 {
+                return (typed, carried);
+            }
+            self.restore(checkpoint);
+            for ((_, entry), next) in carried.iter_mut().zip(next) {
+                *entry = next;
+            }
+        }
+    }
+
+    /// Checks a lambda once, changing the `carried` bindings, which have
+    /// those types at its start. Returns it, with the types they can have
+    /// at its end.
+    fn lambda_round(
+        &mut self,
+        params: Option<ParamList>,
+        body: Expr,
+        expected: Option<Arc<FnTy>>,
+        span: Span,
+        carried: Vec<(BindingId, Ty)>,
+    ) -> (Typed, Vec<Ty>) {
         let declaring = self.declaring.take();
         let control = std::mem::take(&mut self.control);
         // A parameter that nothing gives a type to takes the type its first
@@ -872,6 +1147,7 @@ impl Checker {
                 def: None,
                 inferred: Vec::new(),
                 probing: true,
+                carried: carried.clone(),
                 span,
             };
             // Only what the trial noted is kept.
@@ -894,12 +1170,13 @@ impl Checker {
             def: None,
             inferred,
             probing: false,
+            carried,
             span,
         };
-        let (checked, _) = self.function(spec);
+        let (checked, _, left) = self.function(spec);
         self.control = control;
         self.declaring = declaring;
-        match checked {
+        let typed = match checked {
             Ok((body, ty)) => {
                 let node = self.add(
                     NodeKind::Closure {
@@ -916,7 +1193,8 @@ impl Checker {
                 node: None,
                 ty: ty.map_or(Ty::Error, Ty::Function),
             },
-        }
+        };
+        (typed, left)
     }
 
     /// `expr`, checked where a value of type `expected` is wanted: a
@@ -987,7 +1265,19 @@ impl Checker {
             return Typed::ERROR;
         };
         let callee_span = self.span(callee_expr.syntax());
+        // A call-only parameter can be called: in place, taking and leaving
+        // its state.
+        let in_place = match &callee_expr {
+            Expr::Name(name) => name.text().and_then(|text| {
+                let (id, _) = self.scopes.lookup(&text)?;
+                let state = self.scopes.bindings[id.0].call_only?;
+                self.call_only_ok = Some(name.syntax().text_range());
+                Some(state)
+            }),
+            _ => None,
+        };
         let callee = self.expr(&callee_expr);
+        self.call_only_ok = None;
         let function = match &callee.ty {
             Ty::Function(function) => function.clone(),
             Ty::Error | Ty::Never => {
@@ -1056,18 +1346,36 @@ impl Checker {
         let mut ok = callee.node.is_some();
         let mut slots: Vec<Option<crate::SlotAt>> = Vec::with_capacity(given.len());
         let mut omitted: Vec<bool> = Vec::with_capacity(given.len());
+        // What each call-only parameter is given: the state its calls take.
+        let mut states: Vec<StateArg> = Vec::new();
         for (param, given) in function.params.iter().zip(given) {
-            let (slot, fine, left_out) = self.give(param, given, &mut spreads);
+            let call_only = is_call_only(param);
+            let mut state = StateArg::Unchanged;
+            let (slot, fine, left_out) =
+                self.give(param, given, &mut spreads, call_only, &mut state);
+            if call_only {
+                states.push(state);
+            }
             ok &= fine;
             slots.push(slot);
             omitted.push(left_out);
         }
         let ty = function.result.clone();
+        if in_place.is_some() && !states.is_empty() {
+            self.report(
+                Diagnostic::error(
+                    "a call-only parameter that itself takes a call-only callable cannot be called yet",
+                    callee_span,
+                )
+                .with_note(format!("it is `{function}`")),
+            );
+            ok = false;
+        }
         if !ok {
             return Typed { node: None, ty };
         }
         let callee_node = callee.node.expect("checked above");
-        let args = slots
+        let mut args: Vec<Option<gcsl2_runtime::ir::SlotRef>> = slots
             .into_iter()
             .zip(omitted)
             .map(|(slot, left_out)| {
@@ -1078,6 +1386,27 @@ impl Checker {
                 }
             })
             .collect();
+        if let Some(state) = in_place {
+            return self.call_in_place(callee_node, args, state, ty, span);
+        }
+        if states.is_empty() {
+            let node = self.add(
+                NodeKind::Call {
+                    callee: callee_node,
+                    args,
+                },
+                span,
+            );
+            return Typed::new(node, ty);
+        }
+        // A function with call-only parameters takes the state of each,
+        // and gives its result with the states its calls of them left.
+        for state in &states {
+            let Some(slot) = self.state_before(state, span) else {
+                return Typed { node: None, ty };
+            };
+            args.push(Some(self.slot_ref(slot)));
+        }
         let node = self.add(
             NodeKind::Call {
                 callee: callee_node,
@@ -1085,7 +1414,111 @@ impl Checker {
             },
             span,
         );
-        Typed::new(node, ty)
+        let call = self.slot(node);
+        for (index, state) in states.iter().enumerate() {
+            let index = u32::try_from(index + 1).expect("fewer than 2 ** 32 parameters");
+            self.state_after(state, call, index, span);
+        }
+        let call = self.load(call, span);
+        Typed::new(self.add(NodeKind::Field(call, 0), span), ty)
+    }
+
+    /// A call of a call-only parameter, whose state is held in `state`:
+    /// it takes the state, and leaves a new one.
+    fn call_in_place(
+        &mut self,
+        callee: gcsl2_runtime::ir::NodeId,
+        args: Vec<Option<gcsl2_runtime::ir::SlotRef>>,
+        state: BindingId,
+        ty: Ty,
+        span: Span,
+    ) -> Typed {
+        let Some(before) = self.scopes.bindings[state.0].current.slot else {
+            return Typed { node: None, ty };
+        };
+        self.scopes.bindings[state.0].current.read = true;
+        let before = self.slot_ref(before);
+        let node = self.add(
+            NodeKind::CallInPlace {
+                callee,
+                args,
+                state: before,
+            },
+            span,
+        );
+        let call = self.slot(node);
+        let load = self.load(call, span);
+        let after = self.add(NodeKind::Field(load, 1), span);
+        let after = self.slot(after);
+        let version = self.version(Some(after), Ty::Any, span);
+        self.set_version(state, version);
+        let load = self.load(call, span);
+        Typed::new(self.add(NodeKind::Field(load, 0), span), ty)
+    }
+
+    /// The slot holding the state a call-only parameter is given before a
+    /// call: the values of the bindings an in-place lambda changes, the
+    /// caller's own state for a call-only parameter it passes on, or an
+    /// empty object. `None` if a value is wrong.
+    fn state_before(&mut self, state: &StateArg, span: Span) -> Option<SlotAt> {
+        match state {
+            StateArg::Unchanged => {
+                let node = pair_object(self, &[], span);
+                Some(self.slot(node))
+            }
+            StateArg::Changes(carried) => {
+                let slots: Option<Vec<SlotAt>> = carried
+                    .iter()
+                    .map(|(id, _)| {
+                        let current = &mut self.scopes.bindings[id.0].current;
+                        current.read = true;
+                        current.slot
+                    })
+                    .collect();
+                let node = pair_object(self, &slots?, span);
+                Some(self.slot(node))
+            }
+            StateArg::PassedOn(id) => {
+                let current = &mut self.scopes.bindings[id.0].current;
+                current.read = true;
+                current.slot
+            }
+        }
+    }
+
+    /// Gives the bindings a call-only parameter's state stands for their
+    /// values after the call in slot `call`, whose field `index` holds the
+    /// state its calls of the parameter left.
+    fn state_after(&mut self, state: &StateArg, call: SlotAt, index: u32, span: Span) {
+        let field = |this: &mut Self| {
+            let load = this.load(call, span);
+            this.add(NodeKind::Field(load, index), span)
+        };
+        match state {
+            StateArg::Unchanged => {}
+            StateArg::Changes(carried) => {
+                for (position, (id, ty)) in carried.iter().enumerate() {
+                    let state = field(self);
+                    let position = u32::try_from(position).expect("fewer than 2 ** 32 bindings");
+                    let node = self.add(NodeKind::Field(state, position), span);
+                    let slot = self.slot(node);
+                    let mut version = self.version(Some(slot), ty.clone(), span);
+                    version.assigned = Arc::new([crate::block::Assigned {
+                        span,
+                        ty: ty.clone(),
+                    }]);
+                    version.read = true;
+                    self.scopes.bindings[id.0].assigned = true;
+                    self.set_version(*id, version);
+                }
+            }
+            StateArg::PassedOn(id) => {
+                let node = field(self);
+                let slot = self.slot(node);
+                let version = self.version(Some(slot), Ty::Any, span);
+                self.set_version(*id, version);
+            }
+        }
     }
 
     /// Checks an argument's value, for its own errors, where a value of
@@ -1340,11 +1773,17 @@ impl Checker {
     /// Checks what a call gives parameter `param`, and puts it in a slot.
     /// Returns the slot, if the argument is right, whether it is, and
     /// whether the argument is left out.
+    ///
+    /// A call-only parameter's argument runs in place: a lambda written
+    /// there can change the bindings around it, which `state` records, as
+    /// it does a call-only parameter of the caller's that is passed on.
     fn give(
         &mut self,
         param: &ParamTy,
         given: Given,
         spreads: &mut HashMap<TextRange, Spreading>,
+        call_only: bool,
+        state: &mut StateArg,
     ) -> (Option<SlotAt>, bool, bool) {
         match given {
             Given::Nothing => (None, true, true),
@@ -1357,7 +1796,47 @@ impl Checker {
                     }
                     _ => {
                         let span = self.span(arg.syntax());
-                        (self.arg_value(&arg, Some(&param.ty)), span)
+                        let value = match &arg {
+                            Arg::Positional(expr) => Some(expr.clone()),
+                            Arg::Named(named) => named.value(),
+                            Arg::Spread(_) => None,
+                        };
+                        let typed = match value.as_ref().map(unparenthesized) {
+                            Some(Expr::Lambda(lambda)) if call_only => match lambda.body() {
+                                Some(body) => {
+                                    let span = self.span(lambda.syntax());
+                                    let (typed, carried) = self.lambda_from(
+                                        lambda.params(),
+                                        body,
+                                        Some(&param.ty),
+                                        span,
+                                        true,
+                                    );
+                                    if !carried.is_empty() {
+                                        *state = StateArg::Changes(carried);
+                                    }
+                                    typed
+                                }
+                                None => Typed::ERROR,
+                            },
+                            Some(Expr::Name(name)) if call_only => {
+                                // Passing a call-only parameter on passes its
+                                // state on too.
+                                let found = name
+                                    .text()
+                                    .and_then(|text| self.scopes.lookup(&text))
+                                    .and_then(|(id, _)| self.scopes.bindings[id.0].call_only);
+                                if let Some(own) = found {
+                                    self.call_only_ok = Some(name.syntax().text_range());
+                                    *state = StateArg::PassedOn(own);
+                                }
+                                let typed = self.arg_value(&arg, Some(&param.ty));
+                                self.call_only_ok = None;
+                                typed
+                            }
+                            _ => self.arg_value(&arg, Some(&param.ty)),
+                        };
+                        (typed, span)
                     }
                 };
                 let fine = self.check_arg(param, &typed, &arg, span);
@@ -1367,12 +1846,17 @@ impl Checker {
             Given::Block(block) => {
                 let span = self.span(block.syntax());
                 let typed = if matches!(param.ty, Ty::Function(_)) {
-                    self.lambda_from(
+                    let (typed, carried) = self.lambda_from(
                         block.params(),
                         Expr::Block(block.clone()),
                         Some(&param.ty),
                         span,
-                    )
+                        call_only,
+                    );
+                    if !carried.is_empty() {
+                        *state = StateArg::Changes(carried);
+                    }
+                    typed
                 } else if let Some(params) = block.params() {
                     self.report(
                         Diagnostic::error(
@@ -1623,6 +2107,54 @@ impl Checker {
         .with_primary_label(format!("this is {}", typed.ty.with_article()));
         self.report(self.blame(diagnostic, &[span]));
         false
+    }
+}
+
+/// An object of the values in `slots`, in order, whose fields are named by
+/// their positions: how a call gives its result with the state it leaves.
+fn pair_object(checker: &mut Checker, slots: &[SlotAt], span: Span) -> gcsl2_runtime::ir::NodeId {
+    let names: Vec<gcsl2_runtime::FieldName> = (0..slots.len())
+        .map(|index| crate::ty::field_name(&Arc::from(index.to_string())))
+        .collect();
+    let fields = slots
+        .iter()
+        .map(|slot| gcsl2_runtime::ir::FieldSource::Slot(checker.slot_ref(*slot)))
+        .collect();
+    checker.add(
+        NodeKind::Object(gcsl2_runtime::ir::ObjectNode {
+            shape: Arc::new(gcsl2_runtime::Shape::new(names)),
+            spreads: Vec::new(),
+            fields,
+        }),
+        span,
+    )
+}
+
+/// What a call-only parameter is given, as far as its state goes.
+enum StateArg {
+    /// A callable that changes nothing.
+    Unchanged,
+    /// A lambda that changes these bindings, with their types at its
+    /// start.
+    Changes(Vec<(BindingId, Ty)>),
+    /// The caller's own call-only parameter, whose state is in this hidden
+    /// binding.
+    PassedOn(BindingId),
+}
+
+/// Whether `param` is call-only: a callable parameter that is not
+/// `escaping`. A callable given to one runs in place.
+fn is_call_only(param: &ParamTy) -> bool {
+    matches!(param.ty, Ty::Function(_)) && !param.escaping && !param.rest
+}
+
+/// `expr` without the parentheses around it.
+fn unparenthesized(expr: &Expr) -> Expr {
+    match expr {
+        Expr::Paren(paren) => paren
+            .expr()
+            .map_or_else(|| expr.clone(), |inner| unparenthesized(&inner)),
+        other => other.clone(),
     }
 }
 

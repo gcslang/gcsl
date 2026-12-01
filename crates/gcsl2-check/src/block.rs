@@ -103,6 +103,9 @@ pub(crate) struct BindingInfo {
     pub(crate) assigned: bool,
     /// The definition it names, if it is one.
     pub(crate) def: Option<crate::function::DefId>,
+    /// If it is a call-only parameter, the hidden binding that holds the
+    /// state its calls take and leave.
+    pub(crate) call_only: Option<BindingId>,
 }
 
 /// Where a field of a block's object comes from.
@@ -598,6 +601,7 @@ impl Checker {
             read,
             assigned: false,
             def: None,
+            call_only: None,
         });
         let scope = self.scopes.current();
         scope.names.insert(name.clone(), id);
@@ -917,6 +921,7 @@ impl Checker {
             read: false,
             assigned: false,
             def: None,
+            call_only: None,
         });
         let scope = self.scopes.current();
         scope.names.insert(name, id);
@@ -948,7 +953,7 @@ impl Checker {
             self.unknown_name(&target, &name);
             return;
         };
-        if self.outside_callable(found) {
+        if !self.may_change(id, found) {
             let shown = quoted(&name);
             self.report(
                 Diagnostic::error(
@@ -958,6 +963,9 @@ impl Checker {
                 .with_label(self.scopes.bindings[id.0].name_span, "declared here")
                 .with_note(
                     "a function's body runs when it is called, not where it is written, so it cannot change the bindings around it",
+                )
+                .with_note(
+                    "only a lambda given to a call-only parameter runs in place, and can change them",
                 ),
             );
             let binding = &mut self.scopes.bindings[id.0];
@@ -1217,6 +1225,12 @@ impl Checker {
             if self.scopes.bindings[id.0].current.slot.is_none() {
                 return self.def_ref(def, span);
             }
+        }
+        if self.scopes.bindings[id.0].call_only.is_some()
+            && self.misused_call_only(&name, id, found, name_ref.syntax().text_range())
+        {
+            self.scopes.bindings[id.0].read = true;
+            return Typed::ERROR;
         }
         self.note_outer_read(&name, id, found, span);
         let ty = self.narrowed(id);

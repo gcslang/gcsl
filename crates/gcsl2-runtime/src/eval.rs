@@ -462,20 +462,16 @@ impl<'p> Machine<'p> {
     fn call(&mut self, id: NodeId) -> Result<(), EvalError> {
         let program = self.program;
         let node = program.node(id);
-        let NodeKind::Call { args, .. } = &node.kind else {
-            unreachable!("only a call calls");
-        };
         let Value::Function(function) = self.pop() else {
             unreachable!("the checker guarantees a function");
         };
-        if self.calls == MAX_CALL_DEPTH {
-            return Err(EvalError {
-                kind: ErrorKind::CallTooDeep,
-                span: node.span,
-            });
-        }
-        let body = program.body(function.body());
         let env = self.env();
+        let (args, state) = match &node.kind {
+            NodeKind::Call { args, .. } => (args, None),
+            NodeKind::CallInPlace { args, state, .. } => (args, Some(env.slot(*state).clone())),
+            _ => unreachable!("only a call calls"),
+        };
+        let body = program.body(function.body());
         let mut inputs: Vec<Option<Lazy>> = Vec::with_capacity(body.input_count());
         if body.is_method() {
             inputs.push(function.this().cloned());
@@ -484,6 +480,38 @@ impl<'p> Machine<'p> {
             args.iter()
                 .map(|arg| arg.map(|slot| env.slot(slot).clone())),
         );
+        match state {
+            // A lambda that changes its caller's bindings takes their
+            // values, and gives its result with their new values.
+            Some(state) if body.is_stateful() => inputs.push(Some(state)),
+            // Any other callable changes nothing: its result is computed
+            // only if it is needed, and the state goes on as it was.
+            Some(state) => {
+                let result = Lazy::call(function, inputs, node.span);
+                self.values.push(pair(result, state));
+                return Ok(());
+            }
+            None => {}
+        }
+        self.start_call(&function, inputs, node.span)
+    }
+
+    /// Starts a call of `function` with `inputs`, made at `span`, whose
+    /// result is pushed once it returns.
+    fn start_call(
+        &mut self,
+        function: &Function,
+        inputs: Vec<Option<Lazy>>,
+        span: Span,
+    ) -> Result<(), EvalError> {
+        if self.calls == MAX_CALL_DEPTH {
+            return Err(EvalError {
+                kind: ErrorKind::CallTooDeep,
+                span,
+            });
+        }
+        let program = self.program;
+        let body = program.body(function.body());
         let (_, env) = run(program, function.body(), inputs, function.outer());
         self.calls += 1;
         self.tasks.push(Task::Return);
@@ -675,6 +703,21 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::Convert(coercion, span));
                 self.force(&source);
             }
+            State::Call {
+                function,
+                inputs,
+                span,
+            } => {
+                let function = function.clone();
+                let inputs = std::mem::take(inputs);
+                let span = *span;
+                *state = State::Running(span);
+                drop(state);
+                self.tasks.push(Task::Fill(lazy.clone()));
+                if let Err(error) = self.start_call(&function, inputs, span) {
+                    self.tasks.push(Task::Fail(error));
+                }
+            }
             // A value computed from itself, as a function can do through a
             // binding that calls it. It fails, once the tasks run.
             State::Running(span) => {
@@ -705,7 +748,7 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::GetFieldNamed(id));
                 self.tasks.push(Task::Eval(*object));
             }
-            NodeKind::Call { callee, .. } => {
+            NodeKind::Call { callee, .. } | NodeKind::CallInPlace { callee, .. } => {
                 self.tasks.push(Task::Call(id));
                 self.tasks.push(Task::Eval(*callee));
             }
@@ -860,6 +903,7 @@ impl<'p> Machine<'p> {
             | NodeKind::Field(..)
             | NodeKind::FieldNamed { .. }
             | NodeKind::Call { .. }
+            | NodeKind::CallInPlace { .. }
             | NodeKind::Index(Sequence::List, ..)
             | NodeKind::Compare(_, CmpKind::Deep, ..)
             | NodeKind::Contains {
@@ -1164,6 +1208,25 @@ fn run<'p>(
         values: capture(captures, &slots, outer_captures, outer),
     };
     (slots.into_boxed_slice(), env)
+}
+
+/// An object of two values, as a call in place gives: its result, then the
+/// state it leaves.
+fn pair(result: Lazy, state: Lazy) -> Value {
+    let names: Vec<FieldName> = ["0", "1"]
+        .into_iter()
+        .map(|name| {
+            let name: Arc<str> = name.into();
+            FieldName {
+                name: name.clone(),
+                written: name,
+            }
+        })
+        .collect();
+    Value::Object(Object::new(
+        Arc::new(Shape::new(names)),
+        vec![result, state].into_boxed_slice(),
+    ))
 }
 
 /// `value` converted with `coercion`, which leaves a value it does not
