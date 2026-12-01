@@ -824,9 +824,11 @@ impl Checker {
                     self.failed_assignment(id, value_span);
                     return;
                 };
+                // What is known about the value here counts: in `if x is
+                // Int { x += 1 }`, `x` is an `Int`.
                 let left = Operand {
                     node: self.load(slot, target_span),
-                    ty: ty.clone(),
+                    ty: self.narrowed(id),
                     span: target_span,
                 };
                 let right = Operand {

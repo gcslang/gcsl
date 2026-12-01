@@ -361,6 +361,11 @@ fn branches_change_bindings() {
             "mut total = 0\nif total == 0 { total += 4 }",
             "{ total = 4 }",
         ),
+        // A compound assignment uses what is known about the value.
+        (
+            "let mut x = if true { 1 } else { \"a\" }\nif x is Int { x += 1 }\nx",
+            "2",
+        ),
         // A value used before a branch keeps it.
         (
             "let mut x = 1\nlet before = x\nif true { x := 2 }\nbefore * 10 + x",
