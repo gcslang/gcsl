@@ -288,3 +288,17 @@ fn an_uncaught_message_is_its_message() {
         "fn port(text: String): Int { if text == \"\" { throw \"no port set\" }; 80 }\np = port(\"\")"
     ));
 }
+
+#[test]
+fn a_callable_type_says_what_it_throws() {
+    // A callable fits a type that says it throws more than it does.
+    assert_eq!(
+        value(
+            "fn g(n: Int): Int { 10 // n }\nlet f: (Int): Int throws Error::DivisionByZero = g\ntry f(0) catch err { Error::DivisionByZero => 1 }"
+        ),
+        "1"
+    );
+    insta::assert_snapshot!(failure(
+        "fn g(n: Int): Int { 10 // n }\nlet f: (Int): Int throws Error::Message = g\nx = f(1)"
+    ));
+}

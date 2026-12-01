@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/failure.rs
+expression: "failure(\"fn g(n: Int): Int { 10 // n }\\nlet f: (Int): Int throws Error::Message = g\\nx = f(1)\")"
+---
+error: `f` is declared as `(Int): Int throws Error::Message`, but its value is a function, `(n: Int): Int throws Error::DivisionByZero`
+  ╭▸ input:2:43
+  │
+2 │ let f: (Int): Int throws Error::Message = g
+  │        ┬───────────────────────────────   ━
+  │        │
+  ╰╴       declared as `(Int): Int throws Error::Message` here

@@ -1309,6 +1309,8 @@ impl Checker {
         self.trying = trying;
         let callable = self.callables.pop().expect("this callable");
         let throws = self.throws_of(&errors, &callable.params);
+        // Two members of one name that it can throw meet here.
+        self.report_implicit_conflicts(&throws.errors, spec.span);
         if let (Some(Some(written)), Some(written_span)) = (&written_throws, written_throws_span) {
             ok &= self.check_throws_claim(&throws, written, written_span);
         }

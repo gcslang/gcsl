@@ -791,7 +791,26 @@ fn function_fits(mine: &FnTy, theirs: &FnTy, fits: &mut dyn FnMut(&Ty, &Ty) -> b
                         && !(matches!(mine.ty, Ty::Function(_)) && !mine.escaping && !mine.rest)
                 }
             });
-    params_fit && fits(&mine.result, &theirs.result)
+    params_fit && fits(&mine.result, &theirs.result) && throws_fit(mine, theirs, fits)
+}
+
+/// Whether what a callable of type `mine` throws fits what one of type
+/// `theirs` may: anything, if `theirs` does not say, and otherwise only
+/// errors it lists. A callable that does not say, or throws what its
+/// callable parameters' arguments do, can throw anything.
+fn throws_fit(mine: &FnTy, theirs: &FnTy, fits: &mut dyn FnMut(&Ty, &Ty) -> bool) -> bool {
+    let Some(theirs) = &theirs.throws else {
+        return true;
+    };
+    let anything = |errors: &Ty| {
+        errors.members().iter().any(|member| {
+            matches!(member, Ty::Named(named) if matches!(named.def.kind, DefKind::Enum { .. }))
+        })
+    };
+    match &mine.throws {
+        Some(mine) if mine.params.is_empty() => fits(&mine.errors, &theirs.errors),
+        _ => anything(&theirs.errors),
+    }
 }
 
 /// A note on why a callable of type `value` does not fit `expected`, if
@@ -2076,7 +2095,13 @@ impl fmt::Display for FnTy {
         }
         f.write_str(")")?;
         let marker = if self.pure { ":" } else { " ->" };
-        write!(f, "{marker} {}", self.result)
+        write!(f, "{marker} {}", self.result)?;
+        if let Some(throws) = &self.throws
+            && throws.errors != Ty::Never
+        {
+            write!(f, " throws {}", throws.errors)?;
+        }
+        Ok(())
     }
 }
 
