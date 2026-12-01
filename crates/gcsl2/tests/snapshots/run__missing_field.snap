@@ -8,7 +8,7 @@ error: this object has no field `widht`
 2 │ o.widht
   │ ┬ ━━━━━
   │ │
-  │ this is `{ width: Int }`
+  │ this is `{ width: 1 }`
   ╰╴
 help: a field with a similar name exists: `width`
   ╭╴

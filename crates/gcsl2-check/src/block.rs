@@ -38,8 +38,10 @@ use crate::{Checker, SlotAt, Ty, Typed};
 pub(crate) struct BindingId(pub(crate) usize);
 
 /// One value of a binding: its declaration's, or one an assignment, a
-/// spread or a branch gave it.
-#[derive(Clone, Copy, Debug)]
+/// spread, a branch or a loop gave it. Each has a type of its own: a
+/// binding whose type is inferred takes the type of whatever is assigned to
+/// it.
+#[derive(Clone, Debug)]
 pub(crate) struct Version {
     /// The slot holding the value; `None` if the value is wrong.
     pub(crate) slot: Option<SlotAt>,
@@ -49,6 +51,34 @@ pub(crate) struct Version {
     pub(crate) read: bool,
     /// Where it was given.
     pub(crate) span: Span,
+    /// Its type.
+    pub(crate) ty: Ty,
+    /// The assignments that may have given it its value, so that a
+    /// diagnostic about a use can point back at them. Empty for the
+    /// declaration's value.
+    pub(crate) assigned: Arc<[Assigned]>,
+}
+
+/// An assignment that may have given a binding its value: where it is, and
+/// the type of the value it gave.
+#[derive(Clone, Debug)]
+pub(crate) struct Assigned {
+    pub(crate) span: Span,
+    pub(crate) ty: Ty,
+}
+
+/// The assignments of `lists` together, each once, in the order first
+/// met.
+pub(crate) fn join_assigned<'a>(
+    lists: impl IntoIterator<Item = &'a [Assigned]>,
+) -> Arc<[Assigned]> {
+    let mut joined: Vec<Assigned> = Vec::new();
+    for assigned in lists.into_iter().flatten() {
+        if !joined.iter().any(|other| other.span == assigned.span) {
+            joined.push(assigned.clone());
+        }
+    }
+    joined.into()
 }
 
 /// A binding: what a declaration made a name refer to.
@@ -60,7 +90,11 @@ pub(crate) struct BindingInfo {
     local: bool,
     /// The `mut` that lets it change, and the space after it, if any.
     pub(crate) mut_range: Option<TextRange>,
-    pub(crate) ty: Ty,
+    /// The type written for it, and where, if one was. A written type pins
+    /// the binding: every value it takes must fit it, and has it.
+    pub(crate) written: Option<(Ty, Span)>,
+    /// The type of the value it was declared with.
+    pub(crate) declared: Ty,
     /// Its current value.
     pub(crate) current: Version,
     /// Whether any of its values is used.
@@ -79,6 +113,8 @@ enum Source {
 
 struct FieldEntry {
     name: Arc<str>,
+    /// The field's type, if a spread gave it; a declared field has its
+    /// binding's.
     ty: Ty,
     source: Source,
     /// The binding that declared the field, if one did. A spread that
@@ -140,6 +176,23 @@ impl Scopes {
             .enumerate()
             .rev()
             .find_map(|(index, scope)| Some((*scope.names.get(name)?, index)))
+    }
+
+    /// The names each scope has warned about, outermost first.
+    pub(crate) fn warned(&self) -> Vec<HashSet<Arc<str>>> {
+        self.scopes
+            .iter()
+            .map(|scope| scope.warned.clone())
+            .collect()
+    }
+
+    /// Goes back to having warned about only `warned`, which
+    /// [`warned`](Self::warned) gave while the same scopes were open.
+    pub(crate) fn restore_warned(&mut self, warned: Vec<HashSet<Arc<str>>>) {
+        debug_assert_eq!(warned.len(), self.scopes.len(), "the same scopes are open");
+        for (scope, warned) in self.scopes.iter_mut().zip(warned) {
+            scope.warned = warned;
+        }
     }
 
     fn names(&self) -> impl Iterator<Item = &str> {
@@ -232,6 +285,16 @@ impl Checker {
         typed
     }
 
+    /// The type of `field`, a field of the current block, now. A declared
+    /// field has its binding's current type, so a `mut` field's type is
+    /// its type when its block ends.
+    fn field_ty(&self, field: &FieldEntry) -> Ty {
+        match field.binding {
+            Some(id) => self.scopes.bindings[id.0].current.ty.clone(),
+            None => field.ty.clone(),
+        }
+    }
+
     /// The object of the current block's fields, which may have none.
     fn object(&mut self, span: Span) -> Typed {
         let scope = self.scopes.scopes.last().expect("a block is being checked");
@@ -239,7 +302,7 @@ impl Checker {
             scope
                 .fields
                 .iter()
-                .map(|field| (field.name.clone(), field.ty.clone()))
+                .map(|field| (field.name.clone(), self.field_ty(field)))
                 .collect(),
         );
         let mut sources = Vec::with_capacity(scope.fields.len());
@@ -413,7 +476,12 @@ impl Checker {
             );
             return;
         }
-        let spread_ty = replaced.map(|index| self.scopes.current().fields[index].ty.clone());
+        // A replacement must fit the field's type, widened: `mode =
+        // "release"` can replace `mode = "debug"`.
+        let spread_ty = replaced.map(|index| {
+            let field = &self.scopes.scopes.last().expect("a block").fields[index];
+            self.field_ty(field).widen()
+        });
 
         let mut typed = value;
         if let Some((Some(expected), ty_span)) = &annotation {
@@ -473,22 +541,25 @@ impl Checker {
         let mut_range = binding
             .mut_token()
             .map(|token| with_following_space(&token));
-        // A literal type stays precise where the value cannot change, and
-        // widens in a field or a binding that can.
-        let ty = match &annotation {
-            Some((Some(expected), _)) => expected.clone(),
-            _ if local && mut_range.is_none() => typed.ty.clone(),
-            _ => typed.ty.widen(),
+        // An inferred type keeps its literal types: `{ kind = "git" }` has
+        // the type `{ kind: "git" }`. A written type pins the binding.
+        let written = match &annotation {
+            Some((Some(expected), ty_span)) => Some((expected.clone(), *ty_span)),
+            _ => None,
         };
+        let ty = written
+            .as_ref()
+            .map_or_else(|| typed.ty.clone(), |(written, _)| written.clone());
         let id = BindingId(self.scopes.bindings.len());
         let slot = typed.node.map(|node| self.slot(node));
-        let current = self.version(slot, value_span);
+        let current = self.version(slot, ty.clone(), value_span);
         self.scopes.bindings.push(BindingInfo {
             name: name.clone(),
             name_span,
             local,
             mut_range,
-            ty: ty.clone(),
+            written,
+            declared: ty.clone(),
             current,
             read: false,
             assigned: false,
@@ -528,10 +599,10 @@ impl Checker {
                 self.declare_local(text.into(), span, slot, ty);
             }
             Pattern::Object(object) => {
-                let object_ty = match ty.widen() {
-                    Ty::Object(object_ty) => Some(object_ty),
-                    Ty::Error => None,
-                    other => {
+                let object_ty = match (ty.as_object(), ty.widen()) {
+                    (Some(object_ty), _) => Some(object_ty),
+                    (None, Ty::Error) => None,
+                    (None, other) => {
                         self.report(
                             Diagnostic::error(
                                 format!(
@@ -745,13 +816,14 @@ impl Checker {
         ty: Ty,
     ) {
         let id = BindingId(self.scopes.bindings.len());
-        let current = self.version(slot, name_span);
+        let current = self.version(slot, ty.clone(), name_span);
         self.scopes.bindings.push(BindingInfo {
             name: name.clone(),
             name_span,
             local: true,
             mut_range: None,
-            ty,
+            written: None,
+            declared: ty,
             current,
             read: false,
             assigned: false,
@@ -808,7 +880,7 @@ impl Checker {
             self.failed_assignment(id, value_span);
             return;
         }
-        let (ty, slot) = (binding.ty.clone(), binding.current.slot);
+        let (written, slot) = (binding.written.clone(), binding.current.slot);
         let span = self.span(assignment.syntax());
         let value_span = self.span(value_expr.syntax());
         // Even if the assignment is wrong, its author meant `x` to change.
@@ -817,6 +889,13 @@ impl Checker {
         let typed = match op {
             AssignOp::Replace => value,
             AssignOp::Compound(op) => {
+                // What is known about the value here counts: in `if x is
+                // Int { x += 1 }`, `x` is an `Int`.
+                let ty = self.narrowed(id);
+                self.reads.insert(
+                    target.syntax().text_range(),
+                    Read::of(&self.scopes.bindings[id.0].current, id, ty.clone()),
+                );
                 let binding = &mut self.scopes.bindings[id.0];
                 binding.read = true;
                 binding.current.read = true;
@@ -824,11 +903,9 @@ impl Checker {
                     self.failed_assignment(id, value_span);
                     return;
                 };
-                // What is known about the value here counts: in `if x is
-                // Int { x += 1 }`, `x` is an `Int`.
                 let left = Operand {
                     node: self.load(slot, target_span),
-                    ty: self.narrowed(id),
+                    ty,
                     span: target_span,
                 };
                 let right = Operand {
@@ -839,28 +916,35 @@ impl Checker {
                 self.binary_op(op, &Operands { left, right }, span)
             }
         };
-        let typed = match self.convert(typed.clone(), &ty, value_span) {
-            Some(converted) => converted,
-            None => {
-                self.report(
-                    Diagnostic::error(
-                        format!(
-                            "{} is {}, so it cannot become {}",
-                            quoted(&name),
-                            ty.with_article(),
-                            typed.ty.with_article()
+        // A written type pins the binding. One that is inferred takes the
+        // type of whatever is assigned to it.
+        let typed = match &written {
+            None => typed,
+            Some((expected, ty_span)) => match self.convert(typed.clone(), expected, value_span) {
+                Some(converted) => converted,
+                None => {
+                    self.report(
+                        Diagnostic::error(
+                            format!(
+                                "{} is declared as `{expected}`, so it cannot become {}",
+                                quoted(&name),
+                                typed.ty.with_article()
+                            ),
+                            if matches!(op, AssignOp::Replace) {
+                                value_span
+                            } else {
+                                span
+                            },
+                        )
+                        .with_label(*ty_span, format!("declared as `{expected}` here"))
+                        .with_note(
+                            "a binding with a written type keeps it, so that code using it stays correct",
                         ),
-                        if matches!(op, AssignOp::Replace) {
-                            value_span
-                        } else {
-                            span
-                        },
-                    )
-                    .with_note("a binding keeps its type, so that code using it stays correct"),
-                );
-                self.failed_assignment(id, value_span);
-                return;
-            }
+                    );
+                    self.failed_assignment(id, value_span);
+                    return;
+                }
+            },
         };
 
         let binding = &self.scopes.bindings[id.0];
@@ -879,7 +963,8 @@ impl Checker {
             );
         }
         let slot = typed.node.map(|node| self.slot(node));
-        let version = self.version(slot, value_span);
+        let mut version = self.version(slot, typed.ty.clone(), value_span);
+        version.assigned = Arc::new([Assigned { span, ty: typed.ty }]);
         self.set_version(id, version);
     }
 
@@ -887,7 +972,11 @@ impl Checker {
     /// assignment to it that is wrong: its author meant it to change, and
     /// what uses it after should not be reported again.
     fn failed_assignment(&mut self, id: BindingId, span: Span) {
-        let mut version = self.version(None, span);
+        let ty = self.scopes.bindings[id.0]
+            .written
+            .as_ref()
+            .map_or(Ty::Error, |(written, _)| written.clone());
+        let mut version = self.version(None, ty, span);
         version.read = true;
         self.set_version(id, version);
     }
@@ -901,21 +990,20 @@ impl Checker {
         };
         let typed = self.expr(&value_expr);
         let span = self.span(spread.syntax());
-        let object_ty = match &typed.ty {
-            Ty::Object(object_ty) => object_ty.clone(),
-            Ty::Error => return,
-            other => {
+        let object_ty = match (typed.ty.as_object(), &typed.ty) {
+            (Some(object_ty), _) => object_ty,
+            (None, Ty::Error) => return,
+            (None, other) => {
                 let value_span = self.span(value_expr.syntax());
-                self.report(
-                    Diagnostic::error(
-                        format!(
-                            "`...` copies the fields of an object, not of {}",
-                            other.with_article()
-                        ),
-                        value_span,
-                    )
-                    .with_primary_label(format!("this is {}", other.with_article())),
-                );
+                let diagnostic = Diagnostic::error(
+                    format!(
+                        "`...` copies the fields of an object, not of {}",
+                        other.with_article()
+                    ),
+                    value_span,
+                )
+                .with_primary_label(format!("this is {}", other.with_article()));
+                self.report(self.blame(diagnostic, &[value_span]));
                 return;
             }
         };
@@ -946,16 +1034,20 @@ impl Checker {
                 continue;
             };
 
-            let entry = &self.scopes.current().fields[existing];
-            if entry.ty != *ty && !matches!(entry.ty, Ty::Error) && !matches!(ty, Ty::Error) {
+            // A replacement must fit the field's type, widened. The new
+            // object's field has the new value's type.
+            let entry = &self.scopes.scopes.last().expect("a block").fields[existing];
+            let replaced = self.field_ty(entry).widen();
+            if !ty.fits(&replaced) {
                 let message = format!(
                     "this spread replaces {}, which is {}, with {}",
                     quoted(name),
-                    entry.ty.with_article(),
+                    replaced.with_article(),
                     ty.with_article()
                 );
-                let mut diagnostic = Diagnostic::error(message, span)
-                    .with_note("a field keeps its type, so that code using it stays correct");
+                let mut diagnostic = Diagnostic::error(message, span).with_note(
+                    "a field can only be replaced by a value of its type, so that code using it stays correct",
+                );
                 if let Some(declared) = entry.declared {
                     diagnostic = diagnostic.with_label(declared, "declared here");
                 }
@@ -974,10 +1066,15 @@ impl Checker {
                         let node = self.add(NodeKind::Field(object, field), span);
                         self.slot(node)
                     });
-                    let version = self.version(new_slot, span);
+                    let ty = self.scopes.bindings[id.0]
+                        .written
+                        .as_ref()
+                        .map_or_else(|| ty.clone(), |(written, _)| written.clone());
+                    let version = self.version(new_slot, ty, span);
                     self.set_version(id, version);
                 }
                 None => {
+                    entry.ty = ty.clone();
                     entry.source = Source::Spread {
                         spread: index,
                         field: field_index,
@@ -999,11 +1096,7 @@ impl Checker {
         };
         self.warn_if_spread_differs(&name, id, found, span);
         let ty = self.narrowed(id);
-        let read = Read {
-            binding: id,
-            seq: self.scopes.bindings[id.0].current.seq,
-            ty: ty.clone(),
-        };
+        let read = Read::of(&self.scopes.bindings[id.0].current, id, ty.clone());
         self.reads.insert(name_ref.syntax().text_range(), read);
         let binding = &mut self.scopes.bindings[id.0];
         binding.read = true;

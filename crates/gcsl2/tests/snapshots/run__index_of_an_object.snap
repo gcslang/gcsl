@@ -8,6 +8,6 @@ error: reading a field with `[…]` is not available yet
 2 │ o["a"]
   │ ┬━━━━━
   │ │
-  │ this is an object, `{ a: Int }`
+  │ this is an object, `{ a: 1 }`
   │
   ╰ help: read a field by its name, with `.`

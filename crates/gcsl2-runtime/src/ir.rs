@@ -453,6 +453,12 @@ pub enum NodeKind {
     /// always leaves its loop. The checker guarantees that nothing needs
     /// it.
     Unreachable,
+    /// An operation on a value that never comes: the operands are
+    /// evaluated in order, and one of them never gives a value, because it
+    /// fails or is in code that never runs. So this never gives one
+    /// either. The checker makes it for an operation whose operand has the
+    /// type `Never`.
+    Diverge(Vec<NodeId>),
 }
 
 impl NodeKind {
@@ -491,7 +497,7 @@ impl NodeKind {
             NodeKind::Range { start, end, .. } => (*start, *end, &[]),
             NodeKind::List(list) => (None, None, &list.spreads),
             NodeKind::Loop(node) => (node.iterable, None, &[]),
-            NodeKind::Chain(operands, _) => (None, None, operands),
+            NodeKind::Chain(operands, _) | NodeKind::Diverge(operands) => (None, None, operands),
             NodeKind::Interpolate { values, .. } => (None, None, values),
         };
         first.into_iter().chain(second).chain(rest.iter().copied())
@@ -525,6 +531,16 @@ impl Program {
     pub fn body(&self, id: BodyId) -> &Body {
         &self.bodies[id.index()]
     }
+}
+
+/// A point in building a program, which a [`ProgramBuilder`] can go back
+/// to: see [`ProgramBuilder::checkpoint`].
+#[derive(Clone, Debug)]
+pub struct Checkpoint {
+    nodes: usize,
+    bodies: usize,
+    /// The bodies open then, with how many initializers each had.
+    open: Vec<(BodyId, usize)>,
 }
 
 /// Builds a [`Program`] node by node. A node can only refer to nodes and
@@ -707,6 +723,44 @@ impl ProgramBuilder {
         let slot = Slot::new(body.slot_count());
         body.initializers.push(initializer);
         slot
+    }
+
+    /// The point the builder has reached, to go back to with
+    /// [`restore`](Self::restore).
+    pub fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            nodes: self.nodes.len(),
+            bodies: self.bodies.len(),
+            open: self
+                .open
+                .iter()
+                .map(|body| (*body, self.bodies[body.index()].initializers.len()))
+                .collect(),
+        }
+    }
+
+    /// Goes back to `checkpoint`, forgetting every node, slot and body
+    /// added since. Only the bodies open then can have been added to since,
+    /// since nodes and slots are only added to the current body.
+    ///
+    /// # Panics
+    ///
+    /// If the bodies open now are not those open at `checkpoint`.
+    pub fn restore(&mut self, checkpoint: Checkpoint) {
+        assert!(
+            self.open
+                .iter()
+                .eq(checkpoint.open.iter().map(|(body, _)| body)),
+            "the same bodies are open"
+        );
+        self.nodes.truncate(checkpoint.nodes);
+        self.node_bodies.truncate(checkpoint.nodes);
+        self.bodies.truncate(checkpoint.bodies);
+        for (body, initializers) in checkpoint.open {
+            self.bodies[body.index()]
+                .initializers
+                .truncate(initializers);
+        }
     }
 
     /// Begins a new body inside the current one, with `inputs` input

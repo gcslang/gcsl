@@ -3,15 +3,16 @@
 //!
 //! # Changing a binding in a branch
 //!
-//! Each value a binding takes is a [`Version`] with a slot of its own.
-//! Every change to a binding's version is logged, with the version it
+//! Each value a binding takes is a [`Version`] with a slot and a type of
+//! its own. Every change to a binding's version is logged, with the version it
 //! replaced. A branch is checked like straight-line code; afterwards its
 //! changes to bindings from outside it are undone, and remembered as the
 //! versions the branch ends with. Once every branch is checked, each
 //! binding a branch changed gets a new version whose slot chooses among the
 //! branches' versions the way the branches were chosen: `if c { x := 1 }`
 //! gives `x` a slot that is `if c { 1 } else { x as it was }`. So a branch
-//! that assigns is as pure and lazy as one that does not.
+//! that assigns is as pure and lazy as one that does not. A binding whose
+//! type is inferred has the union of the branches' types after them.
 //!
 //! A branch that never finishes, because it always leaves a loop, has the
 //! type `Never` and gives nothing to merge.
@@ -36,7 +37,7 @@ use gcsl2_syntax::ast::{
 use gcsl2_syntax::literal::{Number, parse_number};
 use gcsl2_syntax::string::{Cooked, Piece, cook};
 
-use crate::block::{BindingId, Version};
+use crate::block::{Assigned, BindingId, Version, join_assigned};
 use crate::control::Selector;
 use crate::expr::quoted;
 use crate::suggest::similar;
@@ -70,13 +71,27 @@ impl Fact {
     }
 }
 
-/// A name's read of a binding: which binding and version it read, and the
-/// type it was known to have then.
+/// A name's read of a binding: which binding and version it read, the
+/// type it was known to have then, and the assignments that may have given
+/// that version its value.
 #[derive(Clone, Debug)]
 pub(crate) struct Read {
     pub(crate) binding: BindingId,
     pub(crate) seq: u64,
     pub(crate) ty: Ty,
+    pub(crate) assigned: Arc<[Assigned]>,
+}
+
+impl Read {
+    /// A read of `version` of binding `binding`, known to be of type `ty`.
+    pub(crate) fn of(version: &Version, binding: BindingId, ty: Ty) -> Self {
+        Self {
+            binding,
+            seq: version.seq,
+            ty,
+            assigned: version.assigned.clone(),
+        }
+    }
 }
 
 /// What a condition tells about bindings' types: when it is true, and when
@@ -108,8 +123,9 @@ pub(crate) struct Branch<T> {
 const TYPE_NAMES: [&str; 5] = ["Int", "Float", "Bool", "String", "None"];
 
 impl Checker {
-    /// A new version of a binding, held in `slot`, given at `span`.
-    pub(crate) fn version(&mut self, slot: Option<SlotAt>, span: Span) -> Version {
+    /// A new version of a binding, of type `ty`, held in `slot`, given at
+    /// `span`.
+    pub(crate) fn version(&mut self, slot: Option<SlotAt>, ty: Ty, span: Span) -> Version {
         let seq = self.next_seq;
         self.next_seq += 1;
         Version {
@@ -117,6 +133,8 @@ impl Checker {
             seq,
             read: false,
             span,
+            ty,
+            assigned: Arc::new([]),
         }
     }
 
@@ -133,7 +151,10 @@ impl Checker {
             .iter()
             .rev()
             .find(|narrowing| narrowing.binding == id && narrowing.seq == binding.current.seq)
-            .map_or_else(|| binding.ty.clone(), |narrowing| narrowing.ty.clone())
+            .map_or_else(
+                || binding.current.ty.clone(),
+                |narrowing| narrowing.ty.clone(),
+            )
     }
 
     /// Takes `facts` as known from here on. Each holds while its binding
@@ -174,7 +195,7 @@ impl Checker {
                 continue;
             }
             if !ends.iter().any(|(binding, _)| *binding == id) {
-                ends.push((id, self.scopes.bindings[id.0].current));
+                ends.push((id, self.scopes.bindings[id.0].current.clone()));
             }
             self.scopes.bindings[id.0].current = old;
         }
@@ -191,7 +212,8 @@ impl Checker {
     /// After branches that ended with `ends`, of which those marked in
     /// `diverges` never finish, gives each binding they changed a version
     /// that `choose` makes from each branch's version, in order: a node
-    /// that reads it, or `None` for a branch that never finishes.
+    /// that reads it, or `None` for a branch that never finishes. Its type
+    /// is the union of theirs.
     pub(crate) fn merge(
         &mut self,
         ends: &[&[(BindingId, Version)]],
@@ -208,7 +230,7 @@ impl Checker {
         changed.sort();
         changed.dedup();
         for id in changed {
-            let before = self.scopes.bindings[id.0].current;
+            let before = self.scopes.bindings[id.0].current.clone();
             let versions: Vec<Option<Version>> = ends
                 .iter()
                 .zip(diverges)
@@ -216,15 +238,18 @@ impl Checker {
                     (!diverges).then(|| {
                         ends.iter()
                             .find(|(binding, _)| *binding == id)
-                            .map_or(before, |(_, version)| *version)
+                            .map_or_else(|| before.clone(), |(_, version)| version.clone())
                     })
                 })
                 .collect();
-            let finishing: Vec<Version> = versions.iter().flatten().copied().collect();
+            let finishing: Vec<&Version> = versions.iter().flatten().collect();
             if let [only] = finishing[..] {
+                let only = only.clone();
                 self.set_version(id, only);
                 continue;
             }
+            let ty = Ty::union(finishing.iter().map(|version| version.ty.clone()));
+            let assigned = join_assigned(finishing.iter().map(|version| &version.assigned[..]));
             // `Some(None)` for a branch that never finishes, `None` for a
             // value that is wrong.
             let slots: Option<Vec<Option<SlotAt>>> = versions
@@ -243,7 +268,8 @@ impl Checker {
                 let node = self.add(kind, span);
                 Some(self.slot(node))
             });
-            let mut version = self.version(slot, span);
+            let mut version = self.version(slot, ty, span);
+            version.assigned = assigned;
             // The value before the branches, or one given in them, may be
             // used through this one; say nothing about it either way.
             version.read = true;
@@ -359,18 +385,17 @@ impl Checker {
     /// `Bool`.
     pub(crate) fn condition(&mut self, condition: &Expr, what: &str) -> Typed {
         let typed = self.expr(condition);
-        if typed.ty.is_bool() || typed.ty == Ty::Error {
+        if typed.ty.is_bool() || typed.ty == Ty::Error || typed.ty == Ty::Never {
             return typed;
         }
         let span = self.span(condition.syntax());
-        self.report(
-            Diagnostic::error(
-                format!("{what} must be a `Bool`, not {}", typed.ty.with_article()),
-                span,
-            )
-            .with_primary_label(format!("this is {}", typed.ty.with_article()))
-            .with_note("nothing but `true` and `false` is treated as true or false"),
-        );
+        let diagnostic = Diagnostic::error(
+            format!("{what} must be a `Bool`, not {}", typed.ty.with_article()),
+            span,
+        )
+        .with_primary_label(format!("this is {}", typed.ty.with_article()))
+        .with_note("nothing but `true` and `false` is treated as true or false");
+        self.report(self.blame(diagnostic, &[span]));
         Typed::ERROR
     }
 
@@ -469,6 +494,43 @@ impl Checker {
             }
             _ => Facts::default(),
         }
+    }
+
+    /// `diagnostic`, about the expressions at `spans`, with a label at each
+    /// assignment that gave one of them, if it is a name, a type its
+    /// binding was not declared with: a use that fails may fail because an
+    /// assignment changed the type. Assignments within the declared type,
+    /// widened, are not mentioned, since the declaration would have failed
+    /// the same way.
+    pub(crate) fn blame(&self, mut diagnostic: Diagnostic, spans: &[Span]) -> Diagnostic {
+        const MOST: usize = 3;
+        let mut labelled = Vec::new();
+        for span in spans {
+            let Some(read) = self.reads.get(&span.range) else {
+                continue;
+            };
+            let binding = &self.scopes.bindings[read.binding.0];
+            let declared = binding.declared.widen();
+            for assigned in read.assigned.iter() {
+                if assigned.ty == Ty::Error
+                    || assigned.ty.fits(&declared)
+                    || labelled.contains(&assigned.span)
+                    || labelled.len() == MOST
+                {
+                    continue;
+                }
+                labelled.push(assigned.span);
+                diagnostic = diagnostic.with_label(
+                    assigned.span,
+                    format!(
+                        "{} is given {} here",
+                        quoted(&binding.name),
+                        assigned.ty.with_article()
+                    ),
+                );
+            }
+        }
+        diagnostic
     }
 
     /// What `name`, already checked, read: a fact about a name holds for

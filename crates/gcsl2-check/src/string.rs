@@ -79,15 +79,16 @@ impl Checker {
         let typed = self.expr(expr);
         let has_text = |ty: &Ty| matches!(ty.widen(), Ty::String | Ty::Int | Ty::Float | Ty::Bool);
         match typed.ty {
-            ty if ty != Ty::Never && ty.members().iter().all(has_text) => typed.node,
+            // A value that never comes has no text, but needs none.
+            ty if ty.members().iter().all(has_text) => typed.node,
             Ty::Error => None,
             other => {
                 let span = self.span(expr.syntax());
-                self.report(
+                let diagnostic =
                     Diagnostic::error("this value cannot be interpolated into a string", span)
                         .with_primary_label(format!("this is {}", other.with_article()))
-                        .with_note("only strings, numbers and booleans can be interpolated so far"),
-                );
+                        .with_note("only strings, numbers and booleans can be interpolated so far");
+                self.report(self.blame(diagnostic, &[span]));
                 None
             }
         }

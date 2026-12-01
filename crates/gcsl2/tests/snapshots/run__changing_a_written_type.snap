@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let mut x: Int = 1\\nx := true\\nx\")"
+---
+error: `x` is declared as `Int`, so it cannot become a `Bool`
+  ╭▸ input:2:6
+  │
+1 │ let mut x: Int = 1
+  │          ───── declared as `Int` here
+2 │ x := true
+  │      ━━━━
+  │
+  ╰ note: a binding with a written type keeps it, so that code using it stays correct

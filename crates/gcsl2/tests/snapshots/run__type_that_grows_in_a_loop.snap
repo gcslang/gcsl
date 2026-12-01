@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let mut o = { v = 0 }\\nfor _i in 0..3 { o := { v = o } }\\no\")"
+---
+error: the type of `o` grows with every iteration of this loop
+  ╭▸ input:2:18
+  │
+2 │ for _i in 0..3 { o := { v = o } }
+  │ ─────────────────━━━━━━━━━━━━━━── in this loop
+  │
+  ╰ note: each iteration gives `o` a value that holds the one before, so no type holds them all

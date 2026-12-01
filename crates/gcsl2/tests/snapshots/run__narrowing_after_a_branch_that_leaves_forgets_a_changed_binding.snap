@@ -2,8 +2,8 @@
 source: crates/gcsl2/tests/run.rs
 expression: "failure(\"let mut x = if true { 1 } else { none }\\n(for _i in [1] { if x == none { break } else { x := none }; x + 1 })[0]\")"
 ---
-error: `+` works on numbers, strings and lists, not `Int | None`
+error: `+` works on numbers, strings and lists, not `None`
   ╭▸ input:2:61
   │
 2 │ (for _i in [1] { if x == none { break } else { x := none }; x + 1 })[0]
-  ╰╴                                                            ━ this is `Int | None`
+  ╰╴                                                            ━ this is `none`

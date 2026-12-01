@@ -141,17 +141,20 @@ impl Checker {
             return Typed::ERROR;
         };
         let name_span = self.span(name_ref.syntax());
-        let Ty::Object(object_ty) = &object.ty else {
-            self.report(
-                Diagnostic::error(
-                    format!(
-                        "`.` reads a field of an object, not of {}",
-                        object.ty.with_article()
-                    ),
-                    name_span,
-                )
-                .with_label(object.span, format!("this is {}", object.ty.with_article())),
-            );
+        if object.ty == Ty::Never {
+            let span = self.span(field.syntax());
+            return self.diverge(&[object.node], span);
+        }
+        let Some(object_ty) = object.ty.as_object() else {
+            let diagnostic = Diagnostic::error(
+                format!(
+                    "`.` reads a field of an object, not of {}",
+                    object.ty.with_article()
+                ),
+                name_span,
+            )
+            .with_label(object.span, format!("this is {}", object.ty.with_article()));
+            self.report(self.blame(diagnostic, &[object.span]));
             return Typed::ERROR;
         };
         let Some((index, ty)) = object_ty.field(&field_name) else {
@@ -168,7 +171,7 @@ impl Checker {
                     name::display(similar),
                 );
             }
-            self.report(diagnostic);
+            self.report(self.blame(diagnostic, &[object.span]));
             return Typed::ERROR;
         };
         let ty = ty.clone();
@@ -185,6 +188,9 @@ impl Checker {
             return Typed::ERROR;
         };
         let span = self.span(prefix.syntax());
+        if operand.ty == Ty::Never {
+            return self.diverge(&[operand.node], span);
+        }
         match (op, operand.ty.num_kind()) {
             (PrefixOp::Neg, Some(kind)) => Typed::new(
                 self.add(NodeKind::Neg(kind, operand.node), span),
@@ -238,8 +244,26 @@ impl Checker {
         self.binary_op(op, &operands, span)
     }
 
+    /// An operation at `span` on `operands`, of which one has the type
+    /// `Never`: it never gives a value, so it is not checked further.
+    pub(crate) fn diverge(&mut self, operands: &[NodeId], span: Span) -> Typed {
+        let node = self.add(NodeKind::Diverge(operands.to_vec()), span);
+        Typed::new(node, Ty::Never)
+    }
+
     /// `op` applied to `operands`, at `span`.
+    ///
+    /// An operand of type `Never` never gives a value, as in code that
+    /// never runs, such as `x + 1` in `if x == none { 0 } else { x + 1 }`
+    /// with an `x` that is always `none`. Such code is not reported: an
+    /// inferred type never constrains, so the code may be there for what
+    /// `x` is later made.
     pub(crate) fn binary_op(&mut self, op: BinaryOp, operands: &Operands, span: Span) -> Typed {
+        let (left, right) = (&operands.left, &operands.right);
+        let short_circuits = matches!(op, BinaryOp::And | BinaryOp::Or);
+        if left.ty == Ty::Never || (right.ty == Ty::Never && !short_circuits) {
+            return self.diverge(&[left.node, right.node], span);
+        }
         let arith = match op {
             BinaryOp::Add => ArithOp::Add,
             BinaryOp::Sub => ArithOp::Sub,
@@ -272,7 +296,9 @@ impl Checker {
     /// `and` or `or`, on two booleans.
     fn logical(&mut self, op: BinaryOp, operands: &Operands, span: Span) -> Typed {
         let (left, right) = (&operands.left, &operands.right);
-        match (left.ty.is_bool(), right.ty.is_bool()) {
+        // A right operand that never gives a value may not be needed.
+        let right_is_bool = right.ty.is_bool() || right.ty == Ty::Never;
+        match (left.ty.is_bool(), right_is_bool) {
             (true, true) => {
                 let kind = if op == BinaryOp::And {
                     NodeKind::And(left.node, right.node)
@@ -311,10 +337,22 @@ impl Checker {
         let Some(operands) = operands.into_iter().collect::<Option<Vec<Operand>>>() else {
             return Typed::ERROR;
         };
+        let span = self.span(comparison.syntax());
+        // The first comparison is always made: if it never gives a value,
+        // neither does the chain.
+        if operands[..2].iter().any(|operand| operand.ty == Ty::Never) {
+            return self.diverge(&[operands[0].node, operands[1].node], span);
+        }
 
         let mut comparisons = Vec::with_capacity(ops.len());
         for (index, op) in ops.iter().enumerate() {
             let (left, right) = (&operands[index], &operands[index + 1]);
+            // A later comparison with an operand that never gives a value
+            // is never made, so how it would compare does not matter.
+            if right.ty == Ty::Never {
+                comparisons.push((cmp_op(*op), CmpKind::Deep));
+                continue;
+            }
             let Some(kind) = cmp_kind(cmp_op(*op), &left.ty, &right.ty) else {
                 // Only the first pair at fault: an operand is in two pairs,
                 // and one mistake is reported once.
@@ -328,7 +366,6 @@ impl Checker {
             comparisons.push((cmp_op(*op), kind));
         }
 
-        let span = self.span(comparison.syntax());
         let node = if let [(op, kind)] = comparisons[..] {
             NodeKind::Compare(op, kind, operands[0].node, operands[1].node)
         } else {
@@ -400,18 +437,17 @@ impl Checker {
         // `==` between values that are never equal: the mismatch is the
         // problem.
         if equality {
-            self.report(
-                Diagnostic::error(
-                    format!(
-                        "`{symbol}` cannot compare `{}` with `{}`",
-                        left.ty.widen(),
-                        right.ty.widen()
-                    ),
-                    right.span,
-                )
-                .with_primary_label(format!("this is {}", right.ty.with_article()))
-                .with_label(left.span, format!("this is {}", left.ty.with_article())),
-            );
+            let diagnostic = Diagnostic::error(
+                format!(
+                    "`{symbol}` cannot compare `{}` with `{}`",
+                    left.ty.widen(),
+                    right.ty.widen()
+                ),
+                right.span,
+            )
+            .with_primary_label(format!("this is {}", right.ty.with_article()))
+            .with_label(left.span, format!("this is {}", left.ty.with_article()));
+            self.report(self.blame(diagnostic, &[left.span, right.span]));
             return;
         }
 
@@ -451,7 +487,7 @@ impl Checker {
                     "to put a value in a string, interpolate it, as in `\"total: {n}\"`",
                 );
             }
-            self.report(diagnostic);
+            self.report(self.blame(diagnostic, &[left.span, right.span]));
             return;
         }
 
@@ -478,11 +514,13 @@ impl Checker {
             culprit.span,
         )
         .with_primary_label(format!("this is {}", culprit.ty.with_article()));
+        let mut spans = vec![culprit.span];
         if let Some(also) = also {
             diagnostic =
                 diagnostic.with_label(also.span, format!("this is {}", also.ty.with_article()));
+            spans.push(also.span);
         }
-        self.report(diagnostic);
+        self.report(self.blame(diagnostic, &spans));
     }
 }
 

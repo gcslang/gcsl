@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"{ mode = \\\"debug\\\"; ...{ mode = 3 } }\")"
+---
+error: this spread replaces `mode`, which is a `String`, with an `Int`
+  ╭▸ input:1:19
+  │
+1 │ { mode = "debug"; ...{ mode = 3 } }
+  │   ┬───            ━━━━━━━━━━━━━━━
+  │   │
+  │   declared here
+  │
+  ╰ note: a field can only be replaced by a value of its type, so that code using it stays correct

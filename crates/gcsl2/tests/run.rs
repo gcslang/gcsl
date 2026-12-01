@@ -255,6 +255,105 @@ fn mutable_bindings() {
 }
 
 #[test]
+fn an_inferred_type_never_constrains() {
+    programs(&[
+        // A binding takes the type of whatever is assigned to it.
+        ("let mut x = 1\nlet a = x\nx := true\n[a, x]", "[1, true]"),
+        ("let mut x = 1\nx += 1.5\nx", "2.5"),
+        (
+            "let mut found = none\nlet before = found\nfound := 3\n[before, found + 1]",
+            "[none, 4]",
+        ),
+        (
+            "let mut s = 1\nlet n = s + 1\ns := \"a\"\ns + \"b{n}\"",
+            r#""ab2""#,
+        ),
+        // Where branches join, it has the union.
+        (
+            "let mut x = 1\nif 1 < 2 { x := \"a\" }\nmatch x { Int => \"int\"; String => x }",
+            r#""a""#,
+        ),
+        // A compound assignment uses what is known about the value.
+        (
+            "let mut x = if true { 1 } else { none }\nif x != none { x *= 10 }\nx",
+            "10",
+        ),
+        // In a loop, it has the union over every iteration.
+        (
+            "let mut found = none\nfor x in [3, 8] { if x > 5 { found := x; break } }\nfound",
+            "8",
+        ),
+        (
+            "let mut found = none\nfor x in [3, 8] { if x > 5 { found := x } }\nmatch found { None => 0; Int => found * 2 }",
+            "16",
+        ),
+        (
+            "let mut names = []\nfor name in [\"zlib\", \"curl\"] { names += [name] }\nnames",
+            r#"["zlib", "curl"]"#,
+        ),
+        (
+            "let mut a = none\nlet mut b = none\nlet mut c = 1\nfor _i in 0..3 { a := b; b := c; c := \"x\" }\n[a, b, c]",
+            r#"["x", "x", "x"]"#,
+        ),
+        (
+            "let mut n = 0\nlet mut total = 0.5\nwhile n < 3 { n += 1; total += n }\ntotal",
+            "6.5",
+        ),
+        (
+            "let mut s = none\nfor _i in 0..3 { s := if s == none { \"a\" } else { s + \"b\" } }\ns",
+            r#""abb""#,
+        ),
+        (
+            "let mut best = none\nfor x in [3, 9, 4] { if best == none or x > best { best := x } }\nbest",
+            "9",
+        ),
+        // Code that never runs, because a value is narrowed to nothing, is
+        // not reported: it may be there for what the value is later made.
+        ("let x = none\nif x == none { 0 } else { x + 1 }", "0"),
+        (
+            "let x = none\nif x != none { \"{x.name} {-x} {x[0]}\" } else { \"\" }",
+            r#""""#,
+        ),
+        // A `mut` field's type is its type when its block ends.
+        ("{ mut x = 1; let y = x + 1; x := \"a{y}\" }.x", r#""a2""#),
+        // An object's fields keep their literal types.
+        (
+            "let source = { kind = \"git\" }\nmatch source.kind { \"git\" => 1 }",
+            "1",
+        ),
+        (
+            "let { kind } = { kind = \"git\" }\nmatch kind { \"git\" => 1 }",
+            "1",
+        ),
+        // A union of objects with the same fields reads like one object.
+        (
+            "let source = if 1 > 2 { { kind = \"git\" } } else { { kind = \"tar\" } }\nsource.kind",
+            r#""tar""#,
+        ),
+        (
+            "let source = if 1 > 2 { { kind = \"git\" } } else { { kind = \"tar\" } }\n{ ...source; url = 1 }",
+            r#"{ kind = "tar"; url = 1 }"#,
+        ),
+        // A replacement fits the field's widened type, and the new field
+        // has the new value's type.
+        (
+            "{ mode = \"debug\"; ...{ mode = \"release\" } }",
+            r#"{ mode = "release" }"#,
+        ),
+        (
+            "let o = { ...{ mode = \"debug\" }; mode = \"release\" }\nmatch o.mode { \"release\" => 1 }",
+            "1",
+        ),
+        (
+            "let o = { cfg = { jobs = 1 }; ...{ cfg = { jobs = 4 } } }\no.cfg.jobs",
+            "4",
+        ),
+        // A written type pins a binding.
+        ("let mut ratio: Float = 1\nratio *= 2\nratio", "2.0"),
+    ]);
+}
+
+#[test]
 fn a_file_with_fields_is_an_object() {
     programs(&[
         ("x = 1; y = x + 1", "{ x = 1; y = 2 }"),
@@ -549,6 +648,8 @@ fn list_items_are_lazy() {
     ]);
     // An item is computed when the list is shown.
     assert!(failure("[1, 1 // 0]").starts_with("error: division by zero"));
+    // An item of an empty list never comes, so nothing is done with it.
+    assert!(failure("let xs = []\nxs[0] + 1").starts_with("error: this index is out of range"));
 }
 
 #[test]
@@ -588,6 +689,16 @@ fn match_expressions() {
             "n = 1\nx = match n { 1 => 10; else => 1 // 0 }",
             "{ n = 1; x = 10 }",
         ),
+        // An arm ruled out only by a literal type that was inferred runs
+        // for nothing, but is not warned about: the code is ready for
+        // whatever the value is made later.
+        (
+            "let n = 5\nmatch n { 1 | 2 => \"low\"; else => \"high\" }",
+            r#""high""#,
+        ),
+        ("let n = 5\nmatch n { 1 | 2 => n * 10; else => 0 }", "0"),
+        // Every value the matched value can have is handled.
+        ("let n = 5\nmatch n { 5 => \"five\" }", r#""five""#),
         // A literal pattern takes only its own kind of value.
         (
             "f = 1.0\nx = match f { Float => \"float\" }",
@@ -889,8 +1000,8 @@ failures! {
     // Bindings.
     changing_a_let: "let x = 1\nx := 2\nx",
     changing_a_field: "x = 1\nx += 1",
-    changing_the_type: "let mut x = 1\nx := true\nx",
-    compound_assignment_changing_the_type: "let mut x = 1\nx += 1.5\nx",
+    changing_a_written_type: "let mut x: Int = 1\nx := true\nx",
+    compound_assignment_changing_a_written_type: "let mut count: Int = 1\ncount += 1.5\ncount",
     wrong_annotation: "let x: Bool = 1\nx",
     unknown_type: "let x: Integer = 1\nx",
     field_declared_twice: "x = 1\nx = 2",
@@ -904,6 +1015,11 @@ failures! {
     spread_of_a_number: "{ ...1 }",
     spread_changing_a_type: "{ x = 1; ...{ x = true } }",
     field_changing_a_spread_type: "{ ...{ x = 1 }; x = true }",
+    use_after_an_assignment_changed_the_type: "let mut count = 3\nlet before = count\ncount := \"three\"\n[before, count - 1]",
+    use_after_a_branch_changed_the_type: "let mut port = 80\nif 1 > 2 { port := \"http\" }\nport * 2",
+    use_after_a_loop_changed_the_type: "let mut found = none\nfor x in [3, 8] { if x > 5 { found := x } }\nif found { 1 } else { 2 }",
+    use_after_an_assignment_that_kept_the_type: "let mut n = 0\nn += 1\n\"a\" + n",
+    spread_changing_a_literal_type: "{ mode = \"debug\"; ...{ mode = 3 } }",
     spread_adds_no_names: "{ ...{ a = 1 }; b = a }",
     comparing_objects: "{} == {}",
 
@@ -964,7 +1080,7 @@ failures! {
     break_in_an_operand: "for x in [1] { x + break }",
     break_in_a_filter: "for x in [1] if break { x }",
     loop_that_changes_nothing: "let xs = [1]\nfor x in xs { x + 1 }\n2",
-    loop_changing_a_binding_to_another_type: "let mut found = none\nfor x in [3, 8] { if x > 5 { found := x; break } }\nfound",
+    type_that_grows_in_a_loop: "let mut o = { v = 0 }\nfor _i in 0..3 { o := { v = o } }\no",
     loop_changing_only_its_own_binding: "let mut x = 1\nfor i in [1] { let mut x = 5; x += i; let _y = x }\nx",
     list_pattern_too_short: "let [a, b] = [1, 2, 3]\na + b",
     list_pattern_too_long: "let [a, b, ...rest] = [1]\n[a, b] + rest",
@@ -1004,5 +1120,6 @@ warnings! {
     code_after_break: "for x in [1, 2] { break; x }",
     unused_loop_name: "for x in [1, 2] { 0 }",
     match_arm_after_else: "n = 1\nx = match n { else => 1; Int => 2 }",
+    match_arm_ruled_out_by_a_written_type: "let n: Int = 5\nif n == 5 { match n { 1 => 1; else => 2 } } else { 0 }",
     match_arm_covered_by_the_arms_above: "n = 1\nx = match n { Int => 1; 2 => 2; else => 3 }",
 }

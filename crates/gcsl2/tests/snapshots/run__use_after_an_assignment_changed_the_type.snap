@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let mut count = 3\\nlet before = count\\ncount := \\\"three\\\"\\n[before, count - 1]\")"
+---
+error: `-` works on numbers, not `String`
+  ╭▸ input:4:10
+  │
+3 │ count := "three"
+  │ ──────────────── `count` is given a `String` here
+4 │ [before, count - 1]
+  ╰╴         ━━━━━ this is a `String`

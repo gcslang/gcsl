@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let mut count: Int = 1\\ncount += 1.5\\ncount\")"
+---
+error: `count` is declared as `Int`, so it cannot become a `Float`
+  ╭▸ input:2:1
+  │
+1 │ let mut count: Int = 1
+  │              ───── declared as `Int` here
+2 │ count += 1.5
+  │ ━━━━━━━━━━━━
+  │
+  ╰ note: a binding with a written type keeps it, so that code using it stays correct

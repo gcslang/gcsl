@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let mut found = none\\nfor x in [3, 8] { if x > 5 { found := x } }\\nif found { 1 } else { 2 }\")"
+---
+error: the condition of `if` must be a `Bool`, not `None | Int`
+  ╭▸ input:3:4
+  │
+2 │ for x in [3, 8] { if x > 5 { found := x } }
+  │                              ────────── `found` is given an `Int` here
+3 │ if found { 1 } else { 2 }
+  │    ━━━━━ this is `None | Int`
+  │
+  ╰ note: nothing but `true` and `false` is treated as true or false

@@ -6,6 +6,6 @@ error: this value cannot be interpolated into a string
   ╭▸ input:2:3
   │
 2 │ "{o}"
-  │   ━ this is an object, `{ a: Int }`
+  │   ━ this is an object, `{ a: 1 }`
   │
   ╰ note: only strings, numbers and booleans can be interpolated so far

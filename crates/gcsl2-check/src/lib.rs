@@ -20,6 +20,16 @@
 //! old one. So changing a binding is not an effect, and pure code stays
 //! lazy however its bindings change.
 //!
+//! # Types
+//!
+//! An inferred type never constrains, and a written type always does.
+//! Inference keeps literal types, including in an object's fields. Each
+//! value a binding takes has a type of its own: a binding whose type is
+//! inferred takes the type of whatever is assigned to it, the union where
+//! branches join, and the union over every iteration of a loop, widened.
+//! One whose type is written keeps it, and every value it is given must
+//! fit it.
+//!
 //! [`ir::Program`]: gcsl2_runtime::ir::Program
 
 mod block;

@@ -8,7 +8,7 @@ error: this object has no field `nmae`
 1 │ let { nmae } = { name = 1 }
   │       ━━━━
   │
-  ╰ note: the object is `{ name: Int }`
+  ╰ note: the object is `{ name: 1 }`
 help: a field with a similar name exists: `name`
   ╭╴
 1 - let { nmae } = { name = 1 }

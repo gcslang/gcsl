@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let mut port = 80\\nif 1 > 2 { port := \\\"http\\\" }\\nport * 2\")"
+---
+error: `*` works on numbers, not `String | Int`
+  ╭▸ input:3:1
+  │
+2 │ if 1 > 2 { port := "http" }
+  │            ────────────── `port` is given a `String` here
+3 │ port * 2
+  ╰╴━━━━ this is `String | Int`

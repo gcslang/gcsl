@@ -6,9 +6,10 @@
 //! member that fits inside another, so `1 | Int` is `Int` and `true |
 //! false` is `Bool`.
 //!
-//! Object types are compared exactly, field for field: an object with more
-//! fields does not yet fit a type with fewer, because stripping extra
-//! fields is not built.
+//! One object type fits another when they have the same fields, in the
+//! same order, and each field's type fits the other's: `{ kind: "git" }`
+//! fits `{ kind: String }`. An object with more fields does not yet fit a
+//! type with fewer, because stripping extra fields is not built.
 
 use std::fmt;
 use std::sync::Arc;
@@ -181,18 +182,78 @@ impl Ty {
             (_, Ty::Union(members)) => members.iter().any(|member| self.fits(member)),
             (Ty::Literal(literal), _) if literal.base() == *other => true,
             (Ty::List(a), Ty::List(b)) => a.fits(b),
+            (Ty::Object(a), Ty::Object(b)) => {
+                a.fields.len() == b.fields.len()
+                    && a.fields
+                        .iter()
+                        .zip(&b.fields)
+                        .all(|((a_name, a_ty), (b_name, b_ty))| a_name == b_name && a_ty.fits(b_ty))
+            }
             _ => self == other,
         }
     }
 
     /// The type with its literal types widened to their bases, as a value
-    /// that is meant to change has: `1` becomes `Int`.
+    /// that is meant to change has: `1` becomes `Int`, and `{ kind: "git" }`
+    /// becomes `{ kind: String }`.
     pub fn widen(&self) -> Ty {
         match self {
             Ty::Literal(literal) => literal.base(),
             Ty::List(element) => Ty::List(Arc::new(element.widen())),
+            Ty::Object(object) => Ty::Object(Arc::new(ObjectTy::new(
+                object
+                    .fields
+                    .iter()
+                    .map(|(name, ty)| (name.clone(), ty.widen()))
+                    .collect(),
+            ))),
             Ty::Union(members) => Ty::union(members.iter().map(Ty::widen)),
             other => other.clone(),
+        }
+    }
+
+    /// The type as one object type, if every value of it is an object with
+    /// the same fields in the same order: an object type, or a union of
+    /// them, whose fields then have the union of the members' types. So
+    /// the value of `if c { { kind = "git" } } else { { kind = "tar" } }`
+    /// has a field `kind` of type `"git" | "tar"`, at the same place in
+    /// either object.
+    pub fn as_object(&self) -> Option<Arc<ObjectTy>> {
+        match self {
+            Ty::Object(object) => Some(object.clone()),
+            Ty::Union(members) => {
+                let objects: Vec<&ObjectTy> = members
+                    .iter()
+                    .map(|member| match member {
+                        Ty::Object(object) => Some(&**object),
+                        _ => None,
+                    })
+                    .collect::<Option<_>>()?;
+                let first = objects.first()?;
+                let same_names = objects.iter().all(|object| {
+                    object.fields.len() == first.fields.len()
+                        && object
+                            .fields
+                            .iter()
+                            .zip(&first.fields)
+                            .all(|((a, _), (b, _))| a == b)
+                });
+                if !same_names {
+                    return None;
+                }
+                let fields = first
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (name, _))| {
+                        let ty =
+                            Ty::union(objects.iter().map(|object| object.fields[index].1.clone()));
+                        (name.clone(), ty)
+                    })
+                    .collect();
+                Some(Arc::new(ObjectTy::new(fields)))
+            }
+            _ => None,
         }
     }
 
@@ -426,6 +487,41 @@ mod tests {
         assert_eq!(
             Ty::union([string("a\"b"), int(-3), boolean(true), Ty::None]).to_string(),
             "\"a\\\"b\" | -3 | true | None"
+        );
+    }
+
+    fn object(fields: &[(&str, Ty)]) -> Ty {
+        Ty::Object(Arc::new(ObjectTy::new(
+            fields
+                .iter()
+                .map(|(name, ty)| (Arc::from(*name), ty.clone()))
+                .collect(),
+        )))
+    }
+
+    #[test]
+    fn objects_fit_field_by_field() {
+        let git = object(&[("kind", string("git"))]);
+        let tar = object(&[("kind", string("tar"))]);
+        let any = object(&[("kind", Ty::String)]);
+        assert!(git.fits(&any));
+        assert!(!any.fits(&git));
+        assert!(!git.fits(&tar));
+        assert!(!git.fits(&object(&[("other", Ty::String)])));
+        assert_eq!(git.widen(), any);
+        assert_eq!(Ty::union([git.clone(), any.clone()]), any);
+        let either = Ty::union([git, tar]);
+        assert_eq!(either.to_string(), r#"{ kind: "git" } | { kind: "tar" }"#);
+        assert_eq!(
+            Ty::Object(either.as_object().expect("one shape")).to_string(),
+            r#"{ kind: "git" | "tar" }"#
+        );
+        let mixed = Ty::union([any, object(&[("name", Ty::String)])]);
+        assert!(mixed.as_object().is_none());
+        assert!(
+            Ty::union([Ty::Int, Ty::empty_object()])
+                .as_object()
+                .is_none()
         );
     }
 

@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "warned(\"let n: Int = 5\\nif n == 5 { match n { 1 => 1; else => 2 } } else { 0 }\")"
+---
+warning: this arm never runs
+  ╭▸ input:2:23
+  │
+2 │ if n == 5 { match n { 1 => 1; else => 2 } } else { 0 }
+  ╰╴                      ━ the value is never `1`
+
+value: 2

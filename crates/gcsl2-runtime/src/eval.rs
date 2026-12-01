@@ -703,6 +703,9 @@ impl<'p> Machine<'p> {
             } => {
                 unreachable!("evaluated without `Apply`")
             }
+            NodeKind::Diverge(_) => {
+                unreachable!("the checker guarantees that an operand never gives a value")
+            }
             NodeKind::List(list) => {
                 let spreads = self
                     .values

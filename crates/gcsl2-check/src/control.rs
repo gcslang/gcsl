@@ -17,7 +17,12 @@
 //! the node that decides which exit an iteration takes, which computes
 //! only those conditions. So a loop stays as lazy as the rest of the
 //! language: running it computes only what decides how far it goes.
+//!
+//! A carried binding's type at the start of an iteration is the union of
+//! its types at the end of every iteration, which depend on the body, so
+//! the body can be checked more than once: see [`Checker::run_loop`].
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use gcsl2_diagnostics::{Diagnostic, Span};
@@ -28,7 +33,8 @@ use gcsl2_runtime::{Int, Value};
 use gcsl2_syntax::SyntaxNode;
 use gcsl2_syntax::ast::{BlockExpr, Expr, ForExpr, MatchArm, MatchExpr, Pattern, Stmt, WhileExpr};
 
-use crate::block::{BindingId, Version};
+use crate::block::{Assigned, BindingId, Version, join_assigned};
+use crate::expr::quoted;
 use crate::flow::{Branch, Fact};
 use crate::ty::Literal;
 use crate::{Checker, SlotAt, Ty, Typed};
@@ -38,6 +44,15 @@ impl Checker {
     /// arm above it took, and the matched value, if it is a name, is
     /// narrowed to them inside the arm. Every value must be taken by some
     /// arm.
+    ///
+    /// An arm that can never run is warned about, unless the only reason
+    /// is a literal type that was inferred: with `let n = 5`, `match n { 1
+    /// | 2 => …; else => … }` is how the code reads whatever `n` is later
+    /// made, and an inferred type never constrains. So the arms are also
+    /// followed with the matched value's type widened, and an arm that
+    /// takes some of those values is not warned about, unless the value is
+    /// a name whose type was written. An `else` takes every value either
+    /// way.
     pub(crate) fn match_expr(&mut self, expr: &MatchExpr, control: bool) -> Typed {
         let span = self.span(expr.syntax());
         let scrutinee_expr = expr.scrutinee();
@@ -49,8 +64,12 @@ impl Checker {
             _ => None,
         };
         let slot = scrutinee.node.map(|node| self.slot(node));
+        let written = name
+            .as_ref()
+            .is_some_and(|read| self.scopes.bindings[read.binding.0].written.is_some());
 
         let mut remaining = scrutinee.ty.clone();
+        let mut remaining_widened = scrutinee.ty.widen();
         let mut tests: Vec<Option<Vec<TypeTest>>> = Vec::new();
         let mut branches: Vec<Branch<Typed>> = Vec::new();
         let mut ok = true;
@@ -77,8 +96,18 @@ impl Checker {
                 tests.push(None);
                 continue;
             };
-            let matched = remaining.intersect(&pattern);
-            if matched == Ty::Never && remaining != Ty::Error {
+            let mut matched = remaining.intersect(&pattern);
+            let matched_widened = if test.is_none() {
+                std::mem::replace(&mut remaining_widened, Ty::Never)
+            } else {
+                remaining_widened.intersect(&pattern)
+            };
+            let only_inferred = !written && matched_widened != Ty::Never;
+            if matched == Ty::Never && only_inferred {
+                // The arm is checked with what the value could be if its
+                // type were widened, which is all it means to handle.
+                matched = matched_widened;
+            } else if matched == Ty::Never && remaining != Ty::Error {
                 let pattern_span = arm
                     .pattern()
                     .map_or_else(|| self.span(arm.syntax()), |p| self.span(p.syntax()));
@@ -104,17 +133,18 @@ impl Checker {
             branches.push(branch);
             tests.push(test);
             remaining = remaining.subtract(&pattern);
+            remaining_widened = remaining_widened.subtract(&pattern);
         }
 
         if ok && !has_else && remaining != Ty::Never && remaining != Ty::Error {
             let scrutinee_span = scrutinee_expr
                 .as_ref()
                 .map_or(span, |scrutinee| self.span(scrutinee.syntax()));
-            self.report(
+            let diagnostic =
                 Diagnostic::error("this `match` does not handle every value", scrutinee_span)
                     .with_primary_label(format!("this can also be `{remaining}`"))
-                    .with_help("add an arm for what is missing, or an `else` arm"),
-            );
+                    .with_help("add an arm for what is missing, or an `else` arm");
+            self.report(self.blame(diagnostic, &[scrutinee_span]));
             ok = false;
         }
 
@@ -192,8 +222,8 @@ pub(crate) struct LoopContext {
 /// One way an iteration can end, as the checker records it.
 struct ExitPlan {
     kind: ExitKind,
-    /// The carried bindings' slots there; `None` where a value is wrong.
-    carried: Vec<Option<SlotAt>>,
+    /// The carried bindings' versions there.
+    carried: Vec<Version>,
     /// The value collected there, if any; inner `None` if it is wrong.
     value: Option<Option<SlotAt>>,
 }
@@ -214,6 +244,34 @@ pub(crate) enum Selector {
     If(SlotAt),
     /// A value in a slot, matched against each sequence's tests.
     Match(SlotAt, Vec<Option<Vec<TypeTest>>>),
+}
+
+/// How many times a loop's body is checked, at most, to find the types of
+/// the bindings it carries: see [`Checker::run_loop`].
+const MAX_ROUNDS: usize = 16;
+
+/// What a carried binding is at the start of each iteration of a loop.
+struct Entry {
+    ty: Ty,
+    /// The assignments that may have given it its value.
+    assigned: Arc<[Assigned]>,
+}
+
+/// One check of a loop's body.
+struct Round {
+    body: BodyId,
+    context: LoopContext,
+    control: Option<NodeId>,
+    value: Typed,
+    collect: bool,
+}
+
+/// What [`Checker::checkpoint`] records.
+struct Checkpoint {
+    builder: gcsl2_runtime::ir::Checkpoint,
+    diagnostics: usize,
+    bindings: usize,
+    warned: Vec<HashSet<Arc<str>>>,
 }
 
 /// What a loop is, beyond its body.
@@ -275,9 +333,9 @@ impl Checker {
         }
     }
 
-    /// The slots the innermost loop's carried bindings have now. Their
+    /// The versions the innermost loop's carried bindings have now. Their
     /// values are used, by the next iteration or after the loop.
-    fn snapshot(&mut self) -> Vec<Option<SlotAt>> {
+    fn snapshot(&mut self) -> Vec<Version> {
         let context = self.loops.last().expect("a loop is being checked");
         context
             .carried
@@ -285,7 +343,7 @@ impl Checker {
             .map(|(id, _)| {
                 let current = &mut self.scopes.bindings[id.0].current;
                 current.read = true;
-                current.slot
+                current.clone()
             })
             .collect()
     }
@@ -350,7 +408,18 @@ impl Checker {
         let iterable_span = iterable_expr
             .as_ref()
             .map_or(span, |iterable| self.span(iterable.syntax()));
+        let object = iterable.ty.as_object();
         let (iterate, items) = match iterable.ty.widen() {
+            Ty::Object(_) if let Some(object) = object => {
+                let keys = Ty::union(
+                    object
+                        .fields()
+                        .iter()
+                        .map(|(name, _)| Ty::Literal(Literal::String(name.clone()))),
+                );
+                let values = Ty::union(object.fields().iter().map(|(_, ty)| ty.clone()));
+                (Some(Iterate::Object), vec![keys, values])
+            }
             Ty::List(element) => {
                 let element = (*element).clone();
                 let items = if two {
@@ -362,28 +431,17 @@ impl Checker {
             }
             Ty::Range => (Some(Iterate::Range), vec![Ty::Int]),
             Ty::String => (Some(Iterate::String), vec![Ty::String]),
-            Ty::Object(object) => {
-                let keys = Ty::union(
-                    object
-                        .fields()
-                        .iter()
-                        .map(|(name, _)| Ty::Literal(Literal::String(name.clone()))),
-                );
-                let values = Ty::union(object.fields().iter().map(|(_, ty)| ty.clone()));
-                (Some(Iterate::Object), vec![keys, values])
-            }
             Ty::Error => (None, vec![Ty::Error; 2]),
             other => {
-                self.report(
-                    Diagnostic::error(
-                        format!(
-                            "`for` iterates lists, ranges, strings and objects, not {}",
-                            other.with_article()
-                        ),
-                        iterable_span,
-                    )
-                    .with_primary_label(format!("this is {}", other.with_article())),
-                );
+                let diagnostic = Diagnostic::error(
+                    format!(
+                        "`for` iterates lists, ranges, strings and objects, not {}",
+                        other.with_article()
+                    ),
+                    iterable_span,
+                )
+                .with_primary_label(format!("this is {}", other.with_article()));
+                self.report(self.blame(diagnostic, &[iterable_span]));
                 (None, vec![Ty::Error; 2])
             }
         };
@@ -460,11 +518,32 @@ impl Checker {
     }
 
     /// Checks a loop, whose body is `body`.
+    ///
+    /// The bindings a loop carries take, at the start of each iteration,
+    /// the values the iteration before ended with, so their types depend
+    /// on the body, which depends on their types. The body is checked with
+    /// each carried binding at the type it has before the loop, widened,
+    /// then again with the union of that and the types it ends iterations
+    /// with, widened, until those types stop growing. Only the last check
+    /// is kept: the others are undone. A written type pins a binding, so
+    /// it never grows.
+    ///
+    /// The types grow at every check but the last, so the checks end if
+    /// the types stop growing. Widening bounds how many times a type can
+    /// grow by literal types, since a body names finitely many, and so
+    /// bounds it for a body whose bindings are only ever numbers, strings,
+    /// booleans, `none`, ranges, and lists and objects of a fixed depth.
+    /// But a value can hold the one from the iteration before, as in
+    /// `xs := [xs]`, whose type grows deeper at every check and never
+    /// stops. So the body is checked at most [`MAX_ROUNDS`] times, which
+    /// is far more than a loop whose types do stop needs, unless it chains
+    /// that many bindings through one another. A binding still growing
+    /// then is reported, and has the type of an error.
     fn run_loop(&mut self, spec: LoopSpec, body: Option<BlockExpr>, span: Span) -> Typed {
         let mut parts: Vec<&SyntaxNode> = body.iter().map(BlockExpr::syntax).collect();
-        let (filter, collect) = match &spec {
-            LoopSpec::For { filter, .. } => (filter.as_ref(), true),
-            LoopSpec::While { condition } => (condition.as_ref(), false),
+        let filter = match &spec {
+            LoopSpec::For { filter, .. } => filter.as_ref(),
+            LoopSpec::While { condition } => condition.as_ref(),
         };
         parts.extend(filter.map(Expr::syntax));
         let carried = self.assigned_in(&parts);
@@ -475,10 +554,170 @@ impl Checker {
             .map(|id| {
                 let version = &mut self.scopes.bindings[id.0].current;
                 version.read = true;
-                *version
+                version.clone()
             })
             .collect();
-        let item_count = match &spec {
+        let written: Vec<Option<Ty>> = carried
+            .iter()
+            .map(|id| {
+                let binding = &self.scopes.bindings[id.0];
+                binding.written.as_ref().map(|(ty, _)| ty.clone())
+            })
+            .collect();
+        let mut entries: Vec<Entry> = initial
+            .iter()
+            .zip(&written)
+            .map(|(version, written)| Entry {
+                ty: written.clone().unwrap_or_else(|| version.ty.widen()),
+                assigned: version.assigned.clone(),
+            })
+            .collect();
+
+        let mut rounds = 1;
+        let round = loop {
+            let checkpoint = self.checkpoint();
+            let round = self.loop_round(&spec, body.as_ref(), &carried, &entries, span);
+            let next: Vec<Ty> = entries
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| match &written[index] {
+                    Some(written) => written.clone(),
+                    // A value that is wrong has been reported, and says
+                    // nothing about the type.
+                    None => Ty::union(
+                        std::iter::once(entry.ty.clone()).chain(
+                            round
+                                .context
+                                .exits
+                                .iter()
+                                .map(|exit| exit.carried[index].ty.clone())
+                                .filter(|ty| *ty != Ty::Error),
+                        ),
+                    )
+                    .widen(),
+                })
+                .collect();
+            let growing: Vec<usize> = (0..entries.len())
+                .filter(|index| !next[*index].fits(&entries[*index].ty))
+                .collect();
+            if growing.is_empty() {
+                break round;
+            }
+            for (index, entry) in entries.iter_mut().enumerate() {
+                entry.assigned = join_assigned(
+                    std::iter::once(&entry.assigned[..]).chain(
+                        round
+                            .context
+                            .exits
+                            .iter()
+                            .map(|exit| &exit.carried[index].assigned[..]),
+                    ),
+                );
+                entry.ty = next[index].clone();
+            }
+            self.restore(checkpoint);
+            if rounds < MAX_ROUNDS {
+                rounds += 1;
+                continue;
+            }
+            for index in &growing {
+                entries[*index].ty = Ty::Error;
+            }
+            let last = self.loop_round(&spec, body.as_ref(), &carried, &entries, span);
+            for index in growing {
+                self.report_growing(carried[index], &entries[index], span);
+            }
+            break last;
+        };
+        let Round {
+            body: body_id,
+            context,
+            control,
+            value,
+            collect,
+        } = round;
+
+        let node = self.loop_node(&spec, body_id, &initial, &context, control, collect, span);
+        let loop_slot = node.map(|node| self.slot(node));
+
+        // Each carried binding the loop changes takes its value from the
+        // loop's. Its type is the union over every iteration, widened.
+        for (index, (id, input)) in context.carried.iter().enumerate() {
+            let changed = context
+                .exits
+                .iter()
+                .any(|exit| exit.carried[index].slot != Some(*input));
+            if !changed {
+                continue;
+            }
+            let slot = loop_slot.map(|loop_slot| {
+                let load = self.load(loop_slot, span);
+                let field = u32::try_from(index).expect("fewer than 2 ** 32 bindings");
+                let node = self.add(NodeKind::Field(load, field), span);
+                self.slot(node)
+            });
+            let mut version = self.version(slot, entries[index].ty.clone(), span);
+            version.assigned = join_assigned(
+                std::iter::once(&initial[index].assigned[..]).chain(
+                    context
+                        .exits
+                        .iter()
+                        .map(|exit| &exit.carried[index].assigned[..]),
+                ),
+            );
+            version.read = true;
+            self.set_version(*id, version);
+        }
+
+        if !collect {
+            return self.empty_object(span);
+        }
+        let ty = Ty::List(Arc::new(value.ty.widen()));
+        let Some(loop_slot) = loop_slot else {
+            return Typed { node: None, ty };
+        };
+        let load = self.load(loop_slot, span);
+        let field = u32::try_from(context.carried.len()).expect("fewer than 2 ** 32 bindings");
+        Typed::new(self.add(NodeKind::Field(load, field), span), ty)
+    }
+
+    /// Reports a binding the loop at `span` carries, whose type still grew
+    /// after the body was checked [`MAX_ROUNDS`] times. `entry` holds the
+    /// assignments that gave it its values.
+    fn report_growing(&mut self, id: BindingId, entry: &Entry, span: Span) {
+        let shown = quoted(&self.scopes.bindings[id.0].name);
+        let at = entry
+            .assigned
+            .iter()
+            .find(|assigned| span.range.contains_range(assigned.span.range))
+            .map_or(span, |assigned| assigned.span);
+        self.report(
+            Diagnostic::error(
+                format!("the type of {shown} grows with every iteration of this loop"),
+                at,
+            )
+            .with_label(span, "in this loop")
+            .with_note(format!(
+                "each iteration gives {shown} a value that holds the one before, so no type holds them all"
+            )),
+        );
+    }
+
+    /// Checks a loop's body once, with each carried binding of type
+    /// `entries` at the start of each iteration.
+    fn loop_round(
+        &mut self,
+        spec: &LoopSpec,
+        body: Option<&BlockExpr>,
+        carried: &[BindingId],
+        entries: &[Entry],
+        span: Span,
+    ) -> Round {
+        let (filter, collect) = match spec {
+            LoopSpec::For { filter, .. } => (filter.as_ref(), true),
+            LoopSpec::While { condition } => (condition.as_ref(), false),
+        };
+        let item_count = match spec {
             LoopSpec::For {
                 iterate: Some(iterate),
                 ..
@@ -506,15 +745,16 @@ impl Checker {
             });
             // Each iteration starts with the values the one before ended
             // with.
-            for (id, slot) in &inputs {
-                let mut version = this.version(Some(*slot), span);
+            for ((id, slot), entry) in inputs.iter().zip(entries) {
+                let mut version = this.version(Some(*slot), entry.ty.clone(), span);
+                version.assigned = entry.assigned.clone();
                 version.read = true;
                 this.set_version(*id, version);
             }
             this.scopes.push();
             if let LoopSpec::For {
                 patterns, items, ..
-            } = &spec
+            } = spec
             {
                 // Without anything to iterate, the names have no values, and
                 // are not reported unused: the loop is wrong already.
@@ -548,7 +788,7 @@ impl Checker {
                 this.plan_open(true);
             }
 
-            let value = body.as_ref().map_or(Typed::ERROR, |body| {
+            let value = body.map_or(Typed::ERROR, |body| {
                 this.control = true;
                 this.expr(&Expr::Block(body.clone()))
             });
@@ -589,45 +829,38 @@ impl Checker {
             let control = this.control_node(&plan, span);
             this.pop_scope();
             let context = this.loops.pop().expect("this loop");
-            (context, control, value, collect)
+            Round {
+                body: body_id,
+                context,
+                control,
+                value,
+                collect,
+            }
         });
         self.builder.end_body();
-        let (context, control, value, collect) = branch.value;
+        branch.value
+    }
 
-        let node = self.loop_node(&spec, body_id, &initial, &context, control, collect, span);
-        let loop_slot = node.map(|node| self.slot(node));
-
-        // Each carried binding the loop changes takes its value from the
-        // loop's.
-        for (index, (id, input)) in context.carried.iter().enumerate() {
-            let changed = context
-                .exits
-                .iter()
-                .any(|exit| exit.carried[index] != Some(*input));
-            if !changed {
-                continue;
-            }
-            let slot = loop_slot.map(|loop_slot| {
-                let load = self.load(loop_slot, span);
-                let field = u32::try_from(index).expect("fewer than 2 ** 32 bindings");
-                let node = self.add(NodeKind::Field(load, field), span);
-                self.slot(node)
-            });
-            let mut version = self.version(slot, span);
-            version.read = true;
-            self.set_version(*id, version);
+    /// The point checking has reached, to go back to with
+    /// [`restore`](Self::restore) after checking a loop's body on trial.
+    fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            builder: self.builder.checkpoint(),
+            diagnostics: self.diagnostics.len(),
+            bindings: self.scopes.bindings.len(),
+            warned: self.scopes.warned(),
         }
+    }
 
-        if !collect {
-            return self.empty_object(span);
-        }
-        let ty = Ty::List(Arc::new(value.ty.widen()));
-        let Some(loop_slot) = loop_slot else {
-            return Typed { node: None, ty };
-        };
-        let load = self.load(loop_slot, span);
-        let field = u32::try_from(context.carried.len()).expect("fewer than 2 ** 32 bindings");
-        Typed::new(self.add(NodeKind::Field(load, field), span), ty)
+    /// Goes back to `checkpoint`, forgetting the nodes, diagnostics and
+    /// bindings made since. Changes to the versions of bindings from before
+    /// it are undone by [`branch`](Self::branch), in which a loop's body is
+    /// checked.
+    fn restore(&mut self, checkpoint: Checkpoint) {
+        self.builder.restore(checkpoint.builder);
+        self.diagnostics.truncate(checkpoint.diagnostics);
+        self.scopes.bindings.truncate(checkpoint.bindings);
+        self.scopes.restore_warned(checkpoint.warned);
     }
 
     /// The loop node, unless a part of it is wrong.
@@ -659,7 +892,7 @@ impl Checker {
                 let carried: Option<Vec<Slot>> = exit
                     .carried
                     .iter()
-                    .map(|slot| slot.map(|slot| slot.slot))
+                    .map(|version| version.slot.map(|slot| slot.slot))
                     .collect();
                 let value = match exit.value {
                     Some(value) => Some(value?.slot),

@@ -6,4 +6,4 @@ error: `for` over an object takes two names, for each key and value
   ╭▸ input:2:5
   │
 2 │ for x in o { x }
-  ╰╴    ━    ─ this is an object, `{ a: Int }`
+  ╰╴    ━    ─ this is an object, `{ a: 1 }`

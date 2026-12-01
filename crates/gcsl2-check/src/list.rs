@@ -143,6 +143,12 @@ impl Checker {
         let Some(base) = base else {
             return Typed::ERROR;
         };
+        if base.ty == Ty::Never || index.ty == Ty::Never {
+            let Some(index) = index.node else {
+                return Typed::ERROR;
+            };
+            return self.diverge(&[base.node, index], span);
+        }
         let (sequence, element) = match base.ty.widen() {
             Ty::List(element) => (Sequence::List, (*element).clone()),
             Ty::String => (Sequence::String, Ty::String),
@@ -156,16 +162,15 @@ impl Checker {
                 return Typed::ERROR;
             }
             other => {
-                self.report(
-                    Diagnostic::error(
-                        format!(
-                            "`[…]` reads from a list or a string, not {}",
-                            other.with_article()
-                        ),
-                        span,
-                    )
-                    .with_label(base.span, format!("this is {}", other.with_article())),
-                );
+                let diagnostic = Diagnostic::error(
+                    format!(
+                        "`[…]` reads from a list or a string, not {}",
+                        other.with_article()
+                    ),
+                    span,
+                )
+                .with_label(base.span, format!("this is {}", other.with_article()));
+                self.report(self.blame(diagnostic, &[base.span]));
                 return Typed::ERROR;
             }
         };
@@ -185,16 +190,15 @@ impl Checker {
             }
             other => {
                 let index_span = self.span(index_expr.syntax());
-                self.report(
-                    Diagnostic::error(
-                        format!(
-                            "an index is an `Int`, or a range for a slice, not {}",
-                            other.with_article()
-                        ),
-                        index_span,
-                    )
-                    .with_primary_label(format!("this is {}", other.with_article())),
-                );
+                let diagnostic = Diagnostic::error(
+                    format!(
+                        "an index is an `Int`, or a range for a slice, not {}",
+                        other.with_article()
+                    ),
+                    index_span,
+                )
+                .with_primary_label(format!("this is {}", other.with_article()));
+                self.report(self.blame(diagnostic, &[index_span]));
                 return Typed::ERROR;
             }
         };
@@ -223,19 +227,18 @@ impl Checker {
         let kind = match haystack.ty.widen() {
             Ty::List(element) => {
                 if !needle.ty.may_equal(&element) && *element != Ty::Never {
-                    self.report(
-                        Diagnostic::error(
-                            format!(
-                                "`{symbol}` cannot look for {} in a list of `{}`",
-                                needle.ty.with_article(),
-                                element
-                            ),
-                            needle.span,
-                        )
-                        .with_primary_label(format!("this is {}", needle.ty.with_article()))
-                        .with_label(haystack.span, format!("this is `{}`", haystack.ty.widen()))
-                        .with_note("an item of another type is never equal to it"),
-                    );
+                    let diagnostic = Diagnostic::error(
+                        format!(
+                            "`{symbol}` cannot look for {} in a list of `{}`",
+                            needle.ty.with_article(),
+                            element
+                        ),
+                        needle.span,
+                    )
+                    .with_primary_label(format!("this is {}", needle.ty.with_article()))
+                    .with_label(haystack.span, format!("this is `{}`", haystack.ty.widen()))
+                    .with_note("an item of another type is never equal to it");
+                    self.report(self.blame(diagnostic, &[needle.span, haystack.span]));
                     return Typed::ERROR;
                 }
                 if has_object(&needle.ty) && has_object(&element) {
@@ -263,16 +266,15 @@ impl Checker {
             }
             Ty::Error => return Typed::ERROR,
             other => {
-                self.report(
-                    Diagnostic::error(
-                        format!(
-                            "`{symbol}` looks in a list, a string or an object, not {}",
-                            other.with_article()
-                        ),
-                        haystack.span,
-                    )
-                    .with_primary_label(format!("this is {}", other.with_article())),
-                );
+                let diagnostic = Diagnostic::error(
+                    format!(
+                        "`{symbol}` looks in a list, a string or an object, not {}",
+                        other.with_article()
+                    ),
+                    haystack.span,
+                )
+                .with_primary_label(format!("this is {}", other.with_article()));
+                self.report(self.blame(diagnostic, &[haystack.span]));
                 return Typed::ERROR;
             }
         };
@@ -296,21 +298,20 @@ impl Checker {
         } else {
             "`in` looks for a string in a string"
         };
-        self.report(
-            Diagnostic::error(
-                format!(
-                    "`{symbol}` cannot look for {} in {what}",
-                    needle.ty.with_article()
-                ),
-                needle.span,
-            )
-            .with_primary_label(format!("this is {}", needle.ty.with_article()))
-            .with_label(
-                haystack.span,
-                format!("this is {}", haystack.ty.with_article()),
-            )
-            .with_note(note),
-        );
+        let diagnostic = Diagnostic::error(
+            format!(
+                "`{symbol}` cannot look for {} in {what}",
+                needle.ty.with_article()
+            ),
+            needle.span,
+        )
+        .with_primary_label(format!("this is {}", needle.ty.with_article()))
+        .with_label(
+            haystack.span,
+            format!("this is {}", haystack.ty.with_article()),
+        )
+        .with_note(note);
+        self.report(self.blame(diagnostic, &[needle.span, haystack.span]));
     }
 }
 

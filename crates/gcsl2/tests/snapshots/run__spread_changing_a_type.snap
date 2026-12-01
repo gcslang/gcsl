@@ -10,4 +10,4 @@ error: this spread replaces `x`, which is an `Int`, with a `Bool`
   │   │
   │   declared here
   │
-  ╰ note: a field keeps its type, so that code using it stays correct
+  ╰ note: a field can only be replaced by a value of its type, so that code using it stays correct

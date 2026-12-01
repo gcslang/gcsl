@@ -1,0 +1,14 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let mut n = 0\\nn += 1\\n\\\"a\\\" + n\")"
+---
+error: `+` cannot join `String` and `Int`
+  ╭▸ input:3:1
+  │
+3 │ "a" + n
+  │ ┬──━━━┬
+  │ │     │
+  │ │     this is an `Int`
+  │ this is a `String`
+  │
+  ╰ help: to put a value in a string, interpolate it, as in `"total: {n}"`
