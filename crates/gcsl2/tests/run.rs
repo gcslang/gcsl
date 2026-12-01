@@ -327,8 +327,12 @@ fn if_expressions() {
             "let v = 2\nif v > 5 { 3 } else if v > 1 { 2 } else { 1 }",
             "2",
         ),
-        // A missing `else` gives `{}`.
-        ("if false { 1 }", "{}"),
+        // A missing `else` gives `none`.
+        ("if false { 1 }", "none"),
+        ("let x = if 1 > 2 { 1 }\nx == none", "true"),
+        // A line that starts with `else` continues the `if` above it.
+        ("let a = true\nif a {\n  1\n}\nelse {\n  2\n}", "1"),
+        ("let a = false\nif a {\n  1\n}\nelse if not a {\n  2\n} else { 3 }", "2"),
         ("let level = if true { 3 } else { 1 }\nlevel * 2", "6"),
         ("x = if true { 1 } else { 2.5 }", "{ x = 1 }"),
         // Only the branch chosen is computed.
@@ -896,7 +900,6 @@ failures! {
 
     // Control flow and types.
     condition_that_is_not_a_bool: "if 1 { 2 }",
-    else_on_its_own_line: "let a = true\nif a {\n  1\n}\nelse {\n  2\n}",
     using_a_value_that_may_be_none: "let x = if true { 1 } else { none }\nx + 1",
     narrowing_ends_after_the_branch: "let x = if true { 1 } else { none }\nlet _y = if x != none { x + 1 } else { 0 }\nx + 1",
     changing_a_binding_forgets_its_narrowing: "let mut x = if true { 1 } else { none }\nif x != none { x := none; x + 1 } else { 0 }",

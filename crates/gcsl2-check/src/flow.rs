@@ -27,7 +27,7 @@
 use std::sync::Arc;
 
 use gcsl2_diagnostics::{Diagnostic, Span};
-use gcsl2_runtime::Int;
+use gcsl2_runtime::{Int, Value};
 use gcsl2_runtime::ir::{NodeId, NodeKind, ObjectNode};
 use gcsl2_syntax::SyntaxKind;
 use gcsl2_syntax::ast::{
@@ -282,7 +282,8 @@ impl Checker {
             }
             Some(ElseBranch::If(inner)) => this.if_expr(&inner, control),
             None if expr.else_token().is_some() => Typed::ERROR,
-            None => this.empty_object(span),
+            // A missing `else` gives `none`.
+            None => Typed::new(this.add(NodeKind::Const(Value::None), span), Ty::None),
         });
         let else_plan = self.plan_close(control);
         self.plan_branch(

@@ -1482,19 +1482,8 @@ impl Parser<'_> {
         self.bump();
         let mut depth = self.condition(keyword);
         depth = depth.max(self.body(keyword));
+        // A line that starts with `else` continues the `if` above it.
         if self.current() == K::ElseKw && !self.too_deep {
-            if self.line_break_before() {
-                let between =
-                    TextRange::new(TextSize::new(self.offset), self.current_range().start());
-                self.report(
-                    Diagnostic::error(
-                        "`else` must be on the same line as the `}` before it",
-                        self.current_span(),
-                    )
-                    .with_note("a line break ends the `if` before a line that starts with `else`")
-                    .with_suggestion("move `else` up", self.span(between), " "),
-                );
-            }
             let else_keyword = self.current_range();
             self.bump();
             depth = depth.max(match self.current() {
