@@ -1,0 +1,18 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "warned(\"{\\n  let version = 1\\n  ...{ version = 2 }\\n  mut xs = []\\n  for _i in [1] { xs += [version] }\\n}\")"
+---
+warning: `version` here is not the field `version` from the spread above
+  ╭▸ input:5:26
+  │
+2 │   let version = 1
+  │       ─────── `version` refers to the local declared here
+3 │   ...{ version = 2 }
+  │   ────────────────── this spread has a field `version`
+4 │   mut xs = []
+5 │   for _i in [1] { xs += [version] }
+  │                          ━━━━━━━
+  │
+  ╰ note: a spread adds fields, but never names: only declarations add names
+
+value: { version = 2; xs = [1] }

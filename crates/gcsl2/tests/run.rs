@@ -1120,6 +1120,7 @@ warnings! {
     code_after_break: "for x in [1, 2] { break; x }",
     unused_loop_name: "for x in [1, 2] { 0 }",
     match_arm_after_else: "n = 1\nx = match n { else => 1; Int => 2 }",
+    warning_in_a_loop_body_checked_twice: "{\n  let version = 1\n  ...{ version = 2 }\n  mut xs = []\n  for _i in [1] { xs += [version] }\n}",
     match_arm_ruled_out_by_a_written_type: "let n: Int = 5\nif n == 5 { match n { 1 => 1; else => 2 } } else { 0 }",
     match_arm_covered_by_the_arms_above: "n = 1\nx = match n { Int => 1; 2 => 2; else => 3 }",
 }
