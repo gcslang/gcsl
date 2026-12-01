@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/modules.rs
+expression: "gcsl2_failure(\"dev = { a = 1 }\\ndev.peios.x = 2\")"
+---
+error: `dev` is declared both whole and in parts
+  ╭▸ input:2:1
+  │
+1 │ dev = { a = 1 }
+  │ ─── `dev` is declared whole here
+2 │ dev.peios.x = 2
+  │ ━━━
+  │
+  ╰ note: a dotted declaration, as in `dev.name = …`, declares a part of an object, which cannot also be declared whole

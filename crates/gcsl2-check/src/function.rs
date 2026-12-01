@@ -411,8 +411,23 @@ impl Checker {
             let Some(name) = name_node.text() else {
                 continue;
             };
-            let name: Arc<str> = name.into();
             let name_span = self.span(name_node.syntax());
+            // A part of a dotted declaration is not a name of its own: it
+            // is named by its whole dotted name, which no name can be, and
+            // becomes a field of an object where it is written. See
+            // `crate::dotted`.
+            if let Some(dotted) = crate::dotted::dotted_names(statement) {
+                let full: Arc<str> = dotted
+                    .names
+                    .iter()
+                    .map(|name| &**name)
+                    .collect::<Vec<_>>()
+                    .join(".")
+                    .into();
+                self.declare_dotted_def(def, full, name_span);
+                continue;
+            }
+            let name: Arc<str> = name.into();
             let private = def.let_token().is_some();
             // Private definitions of one name in different files of a unit
             // are different definitions; a private one and a public one in
@@ -498,6 +513,70 @@ impl Checker {
                 self.declare_name(name, binding, private);
             }
         }
+    }
+
+    /// Declares `def`, a part of a dotted declaration, as `full`, its whole
+    /// dotted name, whose last name is at `name_span`, without making a
+    /// name refer to it.
+    fn declare_dotted_def(&mut self, def: &FnDef, full: Arc<str>, name_span: Span) {
+        let binding = BindingId(self.scopes.bindings.len());
+        let current = self.version(None, Ty::Error, name_span);
+        self.scopes.bindings.push(BindingInfo {
+            name: full.clone(),
+            name_span,
+            local: true,
+            mut_range: None,
+            written: None,
+            declared: Ty::Error,
+            current,
+            read: true,
+            assigned: false,
+            def: Some(DefId(self.defs.len())),
+            call_only: None,
+            ty_binding: None,
+            attached: None,
+        });
+        self.def_at
+            .insert(self.span(def.syntax()), DefId(self.defs.len()));
+        self.defs.push(Def {
+            syntax: def.clone(),
+            name: full,
+            binding,
+            scope: self.scopes.scopes.len() - 1,
+            parent: self.builder.current_body(),
+            depth: self.builder.depth(),
+            narrowings: self.narrowings.len(),
+            state: DefState::Unchecked,
+            reads: Vec::new(),
+            attached: false,
+            owner: None,
+            file: self.file,
+            unit: self.unit_at(self.scopes.scopes.len() - 1),
+        });
+    }
+
+    /// The function a part of a dotted declaration, definition `id`
+    /// written at `span`, gives: a plain function, called on no object.
+    pub(crate) fn dotted_def_value(&mut self, id: DefId, span: Span) -> Typed {
+        let Some((body, ty)) = self.ensure_checked(id, Some(span)) else {
+            return Typed::ERROR;
+        };
+        self.verify_reads(id);
+        let up = self
+            .builder
+            .depth()
+            .checked_sub(self.defs[id.0].depth)
+            .expect("a definition is used inside its block");
+        let node = self.add(
+            NodeKind::Closure {
+                body,
+                up: u32::try_from(up).expect("bodies nest fewer than 2 ** 32 deep"),
+                name: self.defs[id.0].name.clone(),
+                this: None,
+            },
+            span,
+        );
+        Typed::new(node, Ty::Function(ty))
     }
 
     /// `fn name(…) { … }` where it is declared: checks it if nothing used
@@ -691,7 +770,11 @@ impl Checker {
             def: Some(id),
             inferred: Vec::new(),
             probing: false,
-            method: (self.scopes.scopes[scope].object && owner.is_none()).then_some(scope),
+            // A part of a dotted declaration is a plain function.
+            method: (self.scopes.scopes[scope].object
+                && owner.is_none()
+                && syntax.prefix().is_none())
+            .then_some(scope),
             receiver: receiver.flatten(),
             static_fn,
             carried: Vec::new(),

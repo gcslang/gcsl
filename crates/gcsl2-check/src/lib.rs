@@ -47,6 +47,7 @@
 mod block;
 mod control;
 mod convert;
+mod dotted;
 mod explain;
 mod expr;
 mod failure;

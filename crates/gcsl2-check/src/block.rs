@@ -441,6 +441,7 @@ impl Checker {
                 *fields = crate::module::declares_fields(&own);
             }
         }
+        let mut dotted_groups = self.dotted_groups(statements, files);
         let diverging_before = self.diverging;
         let mut unreachable_reported = false;
         let mut exprs = Vec::new();
@@ -472,15 +473,16 @@ impl Checker {
                 unreachable_reported = true;
             }
             let unbuilt = match statement {
-                Stmt::Binding(binding) if binding.prefix().is_some() => Some("dotted declarations"),
-                Stmt::FnDef(def) if def.prefix().is_some() => Some("dotted declarations"),
-                Stmt::TypeDecl(decl) if decl.prefix().is_some() => Some("dotted declarations"),
-                Stmt::FnDef(def) if def.let_token().is_some() => Some("private definitions"),
                 Stmt::TypeDecl(decl) if decl.word("sealed").is_some() => Some("sealed types"),
                 _ => None,
             };
             if let Some(what) = unbuilt {
                 self.not_built(statement.syntax(), what);
+                continue;
+            }
+            // A part of a dotted declaration.
+            if !dotted_groups.is_empty() && self.dotted_part(statement).is_some() {
+                self.dotted_statement(statement, index, &mut dotted_groups);
                 continue;
             }
             match statement {
@@ -973,7 +975,9 @@ impl Checker {
             if let Some(mut_range) = binding.mut_range
                 && !binding.assigned
             {
-                let mut_span = Span::new(self.file, mut_range);
+                // In the file of its name, which is not the current one for
+                // a unit's top level.
+                let mut_span = Span::new(binding.name_span.file, mut_range);
                 warnings.push(
                     Diagnostic::warning(format!("{shown} never changes"), binding.name_span)
                         .with_label(mut_span, "it is declared `mut`")
@@ -1572,6 +1576,26 @@ impl Checker {
             return;
         }
 
+        // A top-level binding of a unit changes only in its own file: the
+        // files and directories that read it are checked in any order.
+        let binding = &self.scopes.bindings[id.0];
+        if self.unit_at(found).is_some() && binding.name_span.file != self.file {
+            let shown = quoted(&name);
+            self.report(
+                Diagnostic::error(
+                    format!("{shown} can only be changed in the file that declares it"),
+                    target_span,
+                )
+                .with_label(binding.name_span, "declared here")
+                .with_note("the files of a module read each other's values, in any order, so a value declared in one file never changes in another"),
+            );
+            // Its author meant it to change, so it is not reported as never
+            // changing.
+            self.scopes.bindings[id.0].assigned = true;
+            let value_span = self.span(value_expr.syntax());
+            self.failed_assignment(id, value_span);
+            return;
+        }
         let binding = &self.scopes.bindings[id.0];
         if binding.mut_range.is_none() {
             let shown = quoted(&name);
@@ -1585,7 +1609,7 @@ impl Checker {
                 .with_label(declared, "declared here")
                 .with_suggestion(
                     format!("to let {shown} change, declare it `mut`"),
-                    Span::new(self.file, TextRange::empty(declared.range.start())),
+                    Span::new(declared.file, TextRange::empty(declared.range.start())),
                     "mut ",
                 ),
             );

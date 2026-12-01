@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/modules.rs
+expression: "gcsl2_failure(\"dev.a = 1\\ndev.a.b = 2\\ndev.c = 3\\ndev.c = 4\")"
+---
+error: `dev.a` is declared both whole and in parts
+  ╭▸ input:2:7
+  │
+1 │ dev.a = 1
+  │     ─ `dev.a` is declared whole here
+2 │ dev.a.b = 2
+  ╰╴      ━

@@ -1,0 +1,16 @@
+---
+source: crates/gcsl2/tests/modules.rs
+expression: "failure(&files, \"/proj/main.gcsl\")"
+---
+error: `count` can only be changed in the file that declares it
+  ╭▸ /proj/main.gcsl:1:1
+  │
+1 │ count += 1
+  │ ━━━━━
+  │
+  ⸬  /proj/mod.gcsl:1:5
+  │
+1 │ mut count = 0
+  │     ───── declared here
+  │
+  ╰ note: the files of a module read each other's values, in any order, so a value declared in one file never changes in another

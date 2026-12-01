@@ -376,20 +376,20 @@ pub(crate) fn order(files: &[(FileId, Vec<Stmt>)]) -> Vec<(FileId, Stmt)> {
     ordered
 }
 
-/// The field `statement` declares publicly, by name, if it declares one: a
-/// binding without `let`, or the first name of a dotted one.
+/// The field `statement` declares publicly, by name, if it declares one
+/// where it is written: a binding without `let`, or the first name of any
+/// dotted declaration, whose object is made after its last part.
 pub(crate) fn field_declared(statement: &Stmt) -> Option<Arc<str>> {
+    if let Some(dotted) = crate::dotted::dotted_names(statement) {
+        return (!dotted.private).then(|| dotted.names[0].clone());
+    }
     let Stmt::Binding(binding) = statement else {
         return None;
     };
     if binding.let_token().is_some() {
         return None;
     }
-    let name = match binding.prefix() {
-        Some(prefix) => prefix.names().first()?.text()?,
-        None => binding.name()?.text()?,
-    };
-    Some(name.into())
+    Some(binding.name()?.text()?.into())
 }
 
 /// The name `statement` declares publicly at the top level of a file, and
@@ -822,7 +822,7 @@ impl Checker {
     /// The name an import of `path`, which leads to `target`, binds when it
     /// has no `as`: the path's last segment, without the extension of a
     /// file that stands alone.
-    fn bound_name(&self, path: &ImportPath, target: Option<UnitId>) -> Option<String> {
+    pub(crate) fn bound_name(&self, path: &ImportPath, target: Option<UnitId>) -> Option<String> {
         let text = match path.unquoted() {
             Some(text) => text,
             None => path
@@ -865,9 +865,9 @@ impl Checker {
             let Some(name) = name else {
                 return bound;
             };
-            // A path that leads nowhere has been reported.
-            if name.contains('.') && target.is_some() {
-                self.not_built(path.syntax(), "imports that bind dotted names");
+            // A dotted name is a part of a dotted declaration, which is
+            // bound where it is written: see `crate::dotted`.
+            if name.contains('.') {
                 return bound;
             }
             let imported = target.map_or(Imported::Nothing, Imported::Unit);

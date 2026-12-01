@@ -171,7 +171,18 @@ impl Checker {
             let Some(name) = name_node.text() else {
                 continue;
             };
-            let name: Arc<str> = name.into();
+            // A part of a dotted declaration is declared by its whole
+            // dotted name, which no name can be: see `crate::dotted`.
+            let name: Arc<str> = match crate::dotted::dotted_names(statement) {
+                Some(dotted) => dotted
+                    .names
+                    .iter()
+                    .map(|name| &**name)
+                    .collect::<Vec<_>>()
+                    .join(".")
+                    .into(),
+                None => name.into(),
+            };
             let span = self.span(name_node.syntax());
             let trait_members = decl.trait_members();
             let kind = if decl.word("enum").is_some() {
@@ -698,6 +709,21 @@ impl Checker {
     /// before. `None` if `path` names no type, which is reported if
     /// `report` is set.
     fn qualified_type(&mut self, path: &Path, prefix: &[NameRef], report: bool) -> Option<Ty> {
+        // A type a dotted declaration declares, as `dev.peios.Version`.
+        let dotted: Option<Vec<String>> = prefix
+            .iter()
+            .chain(&path.segments())
+            .map(NameRef::text)
+            .collect();
+        if let Some(dotted) = dotted {
+            let full = dotted.join(".");
+            if let Some((id, _)) = self.scopes.lookup(&full)
+                && self.scopes.bindings[id.0].ty_binding.is_some()
+            {
+                let span = self.span(path.syntax());
+                return self.binding_type(id, &full, span, report);
+            }
+        }
         let mut unit = None;
         for segment in prefix {
             let text = segment.text()?;

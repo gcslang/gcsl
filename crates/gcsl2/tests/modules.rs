@@ -412,6 +412,100 @@ fn imports_of_kinds_and_of_every_member_are_not_built() {
 }
 
 #[test]
+fn dotted_declarations_merge() {
+    let files = [
+        ("/proj/mod.gcsl", "dev.peios.installerd = \"hello\""),
+        (
+            "/proj/more.gcsl",
+            "dev.peios.kernel = \"there\"\nfn dev.peios.greet(name: String): String { \"hi {name}\" }",
+        ),
+        (
+            "/proj/main.gcsl",
+            "[dev.peios.installerd, dev.peios.kernel, dev.peios.greet(\"x\")]",
+        ),
+    ];
+    assert_eq!(
+        value(&files, "/proj/main.gcsl"),
+        "[\"hello\", \"there\", \"hi x\"]"
+    );
+    assert_eq!(
+        gcsl2_value("dev.peios.installerd = \"hello\"\ndev.peios.kernel = \"there\""),
+        "{ dev = { peios = { installerd = \"hello\"; kernel = \"there\" } } }"
+    );
+    // A type declared in parts is named through them.
+    assert_eq!(
+        gcsl2_value(
+            "type dev.peios.Version = distinct String\nlet v: dev.peios.Version = dev.peios.Version{ \"1\" }\nv is dev.peios.Version"
+        ),
+        "true"
+    );
+}
+
+#[test]
+fn a_dotted_import_binds_a_dotted_name() {
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        (
+            "/proj/pkgs/net.busybox.busybox/a.gcsl",
+            "version = \"1.36\"",
+        ),
+        (
+            "/proj/main.gcsl",
+            "import pkgs/net.busybox.busybox\nnet.busybox.busybox.version",
+        ),
+    ];
+    assert_eq!(value(&files, "/proj/main.gcsl"), "\"1.36\"");
+}
+
+#[test]
+fn a_name_declared_whole_and_in_parts_is_reported() {
+    insta::assert_snapshot!(gcsl2_failure("dev = { a = 1 }\ndev.peios.x = 2"));
+    insta::assert_snapshot!(gcsl2_failure(
+        "dev.a = 1\ndev.a.b = 2\ndev.c = 3\ndev.c = 4"
+    ));
+}
+
+#[test]
+fn a_private_definition_is_private_to_its_file() {
+    let files = [
+        ("/proj/mod.gcsl", "let fn helper(): Int { 1 }\na = helper()"),
+        ("/proj/b.gcsl", "let fn helper(): Int { 2 }\nb = helper()"),
+        ("/proj/main.gcsl", "[a, b]"),
+    ];
+    assert_eq!(value(&files, "/proj/main.gcsl"), "[1, 2]");
+}
+
+#[test]
+fn a_value_changes_only_in_its_own_file() {
+    let files = [
+        ("/proj/mod.gcsl", "mut count = 0"),
+        ("/proj/main.gcsl", "count += 1\ncount"),
+    ];
+    insta::assert_snapshot!(failure(&files, "/proj/main.gcsl"));
+}
+
+/// The value of `text`, run on its own.
+fn gcsl2_value(text: &str) -> String {
+    let mut sources = SourceMap::new();
+    let outcome = gcsl2::run(&mut sources, "input", text);
+    match outcome.value {
+        Some(value) if outcome.diagnostics.is_empty() => value.to_string(),
+        _ => panic!(
+            "`{text}` failed or warned:\n{}",
+            render(&outcome.diagnostics, &sources, Color::Never)
+        ),
+    }
+}
+
+/// The rendered diagnostics for `text`, run on its own, which must fail.
+fn gcsl2_failure(text: &str) -> String {
+    let mut sources = SourceMap::new();
+    let outcome = gcsl2::run(&mut sources, "input", text);
+    assert!(outcome.value.is_none(), "`{text}` should fail");
+    render(&outcome.diagnostics, &sources, Color::Never)
+}
+
+#[test]
 fn a_directory_with_two_markers_is_reported() {
     let files = [("/proj/mod.gcsl", "x = 1"), ("/proj/MOD.gcsl", "y = 2")];
     insta::assert_snapshot!(failure(&files, "/proj/mod.gcsl"));
