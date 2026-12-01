@@ -1,0 +1,56 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"impl Describe for { [Any]: Any } { fn describe(): String { \\\"x\\\" } }\")"
+---
+Root@0..66
+  ImplDecl@0..66
+    Ident@0..4 "impl"
+    Whitespace@4..5 " "
+    NameRef@5..13
+      Ident@5..13 "Describe"
+    Whitespace@13..14 " "
+    ForKw@14..17 "for"
+    Whitespace@17..18 " "
+    ObjectType@18..32
+      LBrace@18..19 "{"
+      Whitespace@19..20 " "
+      ObjectTypeRest@20..30
+        LBracket@20..21 "["
+        NameRef@21..24
+          Ident@21..24 "Any"
+        RBracket@24..25 "]"
+        Colon@25..26 ":"
+        Whitespace@26..27 " "
+        NameRef@27..30
+          Ident@27..30 "Any"
+      Whitespace@30..31 " "
+      RBrace@31..32 "}"
+    Whitespace@32..33 " "
+    MemberList@33..66
+      LBrace@33..34 "{"
+      Whitespace@34..35 " "
+      FnDef@35..64
+        FnKw@35..37 "fn"
+        Whitespace@37..38 " "
+        Name@38..46
+          Ident@38..46 "describe"
+        ParamList@46..48
+          LParen@46..47 "("
+          RParen@47..48 ")"
+        Colon@48..49 ":"
+        Whitespace@49..50 " "
+        NameRef@50..56
+          Ident@50..56 "String"
+        Whitespace@56..57 " "
+        BlockExpr@57..64
+          LBrace@57..58 "{"
+          Whitespace@58..59 " "
+          ExprStmt@59..62
+            StringExpr@59..62
+              StringOpen@59..60 "\""
+              StringContent@60..61 "x"
+              StringClose@61..62 "\""
+          Whitespace@62..63 " "
+          RBrace@63..64 "}"
+      Whitespace@64..65 " "
+      RBrace@65..66 "}"

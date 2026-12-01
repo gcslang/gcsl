@@ -1,0 +1,18 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"impl Version\")"
+---
+Root@0..12
+  ImplDecl@0..12
+    Ident@0..4 "impl"
+    Whitespace@4..5 " "
+    NameRef@5..12
+      Ident@5..12 "Version"
+
+error: expected `{`, found the end of the input
+  ╭▸ input:1:13
+  │
+1 │ impl Version
+  │ ┬───        ━
+  │ │
+  ╰╴`impl` needs its methods in braces

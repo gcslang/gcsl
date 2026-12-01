@@ -1,0 +1,70 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"type Ordered = trait {\\n    fn compare(other: This): Int\\n    fn max(other: This): This { this }\\n}\")"
+---
+Root@0..96
+  TypeDecl@0..96
+    Ident@0..4 "type"
+    Whitespace@4..5 " "
+    Name@5..12
+      Ident@5..12 "Ordered"
+    Whitespace@12..13 " "
+    Eq@13..14 "="
+    Whitespace@14..15 " "
+    Ident@15..20 "trait"
+    Whitespace@20..21 " "
+    MemberList@21..96
+      LBrace@21..22 "{"
+      Whitespace@22..27 "\n    "
+      FnDef@27..55
+        FnKw@27..29 "fn"
+        Whitespace@29..30 " "
+        Name@30..37
+          Ident@30..37 "compare"
+        ParamList@37..50
+          LParen@37..38 "("
+          Param@38..49
+            Name@38..43
+              Ident@38..43 "other"
+            TypeAnnotation@43..49
+              Colon@43..44 ":"
+              Whitespace@44..45 " "
+              NameRef@45..49
+                Ident@45..49 "This"
+          RParen@49..50 ")"
+        Colon@50..51 ":"
+        Whitespace@51..52 " "
+        NameRef@52..55
+          Ident@52..55 "Int"
+      Whitespace@55..60 "\n    "
+      FnDef@60..94
+        FnKw@60..62 "fn"
+        Whitespace@62..63 " "
+        Name@63..66
+          Ident@63..66 "max"
+        ParamList@66..79
+          LParen@66..67 "("
+          Param@67..78
+            Name@67..72
+              Ident@67..72 "other"
+            TypeAnnotation@72..78
+              Colon@72..73 ":"
+              Whitespace@73..74 " "
+              NameRef@74..78
+                Ident@74..78 "This"
+          RParen@78..79 ")"
+        Colon@79..80 ":"
+        Whitespace@80..81 " "
+        NameRef@81..85
+          Ident@81..85 "This"
+        Whitespace@85..86 " "
+        BlockExpr@86..94
+          LBrace@86..87 "{"
+          Whitespace@87..88 " "
+          ExprStmt@88..92
+            ThisExpr@88..92
+              ThisKw@88..92 "this"
+          Whitespace@92..93 " "
+          RBrace@93..94 "}"
+      Whitespace@94..95 "\n"
+      RBrace@95..96 "}"

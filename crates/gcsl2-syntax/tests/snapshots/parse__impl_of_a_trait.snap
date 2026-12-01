@@ -1,0 +1,44 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"impl ToString for Version {\\n    fn toString(): String { \\\"v\\\" }\\n}\")"
+---
+Root@0..63
+  ImplDecl@0..63
+    Ident@0..4 "impl"
+    Whitespace@4..5 " "
+    NameRef@5..13
+      Ident@5..13 "ToString"
+    Whitespace@13..14 " "
+    ForKw@14..17 "for"
+    Whitespace@17..18 " "
+    NameRef@18..25
+      Ident@18..25 "Version"
+    Whitespace@25..26 " "
+    MemberList@26..63
+      LBrace@26..27 "{"
+      Whitespace@27..32 "\n    "
+      FnDef@32..61
+        FnKw@32..34 "fn"
+        Whitespace@34..35 " "
+        Name@35..43
+          Ident@35..43 "toString"
+        ParamList@43..45
+          LParen@43..44 "("
+          RParen@44..45 ")"
+        Colon@45..46 ":"
+        Whitespace@46..47 " "
+        NameRef@47..53
+          Ident@47..53 "String"
+        Whitespace@53..54 " "
+        BlockExpr@54..61
+          LBrace@54..55 "{"
+          Whitespace@55..56 " "
+          ExprStmt@56..59
+            StringExpr@56..59
+              StringOpen@56..57 "\""
+              StringContent@57..58 "v"
+              StringClose@58..59 "\""
+          Whitespace@59..60 " "
+          RBrace@60..61 "}"
+      Whitespace@61..62 "\n"
+      RBrace@62..63 "}"

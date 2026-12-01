@@ -630,7 +630,11 @@ impl Parser<'_> {
             K::LetKw if self.type_decl_follows(1) => self.type_decl(),
             K::Ident if self.type_decl_follows(0) => self.type_decl(),
             K::LetKw | K::MutKw => self.binding(),
-            K::FnKw => self.fn_def(),
+            K::Ident if self.impl_follows() => self.impl_decl(),
+            K::FnKw => self.fn_def(true),
+            K::Ident if self.current_text() == "static" && self.nth(1) == K::FnKw => {
+                self.fn_def(true)
+            }
             K::Dot3 => self.spread(),
             K::LBracket if self.bracket_then_eq() => self.binding(),
             K::Dollar if self.computed_entry_follows() => self.binding(),
@@ -874,14 +878,11 @@ impl Parser<'_> {
                 "distinct" if !is_enum && starts_type(self.nth(1)) => {}
                 "enum" if !is_enum => is_enum = true,
                 "implicit" if is_enum => {}
-                "trait" => {
-                    let span = self.current_span();
-                    self.report(
-                        Diagnostic::error("traits are not available yet", span).with_note(
-                            "a trait describes behavior, and traits and `impl` are not built yet",
-                        ),
-                    );
-                    self.skip_rest_of_statement();
+                // `trait` before a brace starts the trait's members, which
+                // end the declaration.
+                "trait" if self.nth(1) == K::LBrace => {
+                    self.bump();
+                    depth = depth.max(self.member_list(true) + 1);
                     self.finish();
                     return depth;
                 }
@@ -1567,12 +1568,162 @@ impl Parser<'_> {
         Some(depth)
     }
 
+    /// Whether the word `impl` is next, starting an `impl` block: followed,
+    /// on its line, by a name, by type parameters that touch it, as in
+    /// `impl<T>`, or by a bracket after a space, as in `impl { … }`.
+    /// Anywhere else, `impl` is an ordinary name, as in `impl{ … }` or
+    /// `impl[0]`.
+    fn impl_follows(&self) -> bool {
+        use SyntaxKind as K;
+        if self.current_text() != "impl" {
+            return false;
+        }
+        let (spaced, broken) = self.gap_after_next();
+        if broken {
+            return false;
+        }
+        match self.nth(1) {
+            kind if kind.is_name() => true,
+            K::Lt => !spaced,
+            K::LBrace | K::LParen | K::LBracket => spaced,
+            _ => false,
+        }
+    }
+
+    /// The trivia between the next significant token and the one after:
+    /// whether there is any, and whether it holds a line break.
+    fn gap_after_next(&self) -> (bool, bool) {
+        let (index, mut offset) = self.next_significant();
+        offset += self.tokens.get(index).map_or(0, |token| token.len);
+        let (mut spaced, mut broken) = (false, false);
+        for token in self.tokens.iter().skip(index + 1) {
+            if !token.kind.is_trivia() {
+                break;
+            }
+            spaced = true;
+            let text = &self.text[offset as usize..(offset + token.len) as usize];
+            if token.kind == SyntaxKind::Whitespace && line_breaks(text) > 0 {
+                broken = true;
+            }
+            offset += token.len;
+        }
+        (spaced, broken)
+    }
+
+    /// `impl Trait for Type { … }` or `impl Type { … }`, with type
+    /// parameters after `impl` if it has any, as in `impl<T> Describe for
+    /// List<T> { … }`. Returns its depth.
+    fn impl_decl(&mut self) -> u32 {
+        use SyntaxKind as K;
+        self.start(K::ImplDecl);
+        let keyword = self.current_range();
+        // The word `impl`.
+        self.bump();
+        let mut depth = 1;
+        if self.current() == K::Lt {
+            depth = depth.max(self.type_param_list());
+        }
+        depth = depth.max(self.nested_type(keyword) + 1);
+        if self.current() == K::ForKw {
+            let word = self.current_range();
+            self.bump();
+            depth = depth.max(self.nested_type(word) + 1);
+        }
+        if self.too_deep {
+            self.finish();
+            return depth;
+        }
+        if self.current() == K::LBrace {
+            depth = depth.max(self.member_list(false) + 1);
+        } else {
+            let span = self.current_span();
+            let found = self.current().describe();
+            self.report(
+                Diagnostic::error(format!("expected `{{`, found {found}"), span)
+                    .with_label(self.span(keyword), "`impl` needs its methods in braces"),
+            );
+        }
+        self.finish();
+        depth
+    }
+
+    /// `{ fn … }`: the members of a trait, if `in_trait` is set, or of an
+    /// `impl` block, separated as statements are. Each is a definition,
+    /// perhaps `static`; a trait's need no bodies. Returns its depth.
+    fn member_list(&mut self, in_trait: bool) -> u32 {
+        use SyntaxKind as K;
+        let open = self.current_range();
+        self.start(K::MemberList);
+        self.bump();
+        let inner = self.bracketed(K::RBrace, true, |parser| {
+            parser.nested(|parser| {
+                let mut deepest = 0;
+                while !parser.too_deep {
+                    match parser.current() {
+                        K::Eof | K::RBrace => break,
+                        K::Semicolon => {
+                            parser.bump();
+                            continue;
+                        }
+                        K::Comma => {
+                            parser.comma_separator();
+                            continue;
+                        }
+                        kind if is_closing(kind) => break,
+                        _ => {}
+                    }
+                    let before = parser.index;
+                    let is_static = parser.current() == K::Ident
+                        && parser.current_text() == "static"
+                        && parser.nth(1) == K::FnKw;
+                    if parser.current() == K::FnKw || is_static {
+                        deepest = deepest.max(parser.fn_def(!in_trait));
+                    } else {
+                        let span = parser.current_span();
+                        let holder = if in_trait {
+                            "a trait"
+                        } else {
+                            "an `impl` block"
+                        };
+                        parser.report(
+                            Diagnostic::error(
+                                format!("{holder} holds only definitions, written with `fn`"),
+                                span,
+                            )
+                            .with_note(format!(
+                                "found {}, where a definition belongs",
+                                parser.current().describe()
+                            )),
+                        );
+                        parser.skip_rest_of_statement();
+                    }
+                    if parser.index == before {
+                        parser.bump_error();
+                    }
+                    parser.end_of_statement();
+                }
+                Some(deepest)
+            })
+        });
+        if !self.too_deep {
+            self.close(open, K::RBrace);
+        }
+        self.finish();
+        inner.unwrap_or(0) + 1
+    }
+
     /// `fn name(params): Type { … }`, with `-> Type` or `->` for a callable
     /// that may have effects, and the result's type left out if it is
-    /// inferred. Returns its depth.
-    fn fn_def(&mut self) -> u32 {
+    /// inferred, perhaps after `static`. A trait's members can leave out
+    /// their bodies, so a body is reported missing only if `needs_body` is
+    /// set. Returns its depth.
+    fn fn_def(&mut self, needs_body: bool) -> u32 {
         use SyntaxKind as K;
         self.start(K::FnDef);
+        if self.current() == K::Ident {
+            // The word `static`.
+            self.bump();
+        }
         let keyword = self.current_range();
         self.bump();
         if self.current().is_name() {
@@ -1627,7 +1778,7 @@ impl Parser<'_> {
         }
         if self.current() == K::LBrace {
             depth = depth.max(self.block().unwrap_or(0));
-        } else {
+        } else if needs_body {
             let span = self.current_span();
             let found = self.current().describe();
             self.report(

@@ -1,0 +1,24 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"static fn parse() { 1 }\")"
+---
+Root@0..23
+  FnDef@0..23
+    Ident@0..6 "static"
+    Whitespace@6..7 " "
+    FnKw@7..9 "fn"
+    Whitespace@9..10 " "
+    Name@10..15
+      Ident@10..15 "parse"
+    ParamList@15..17
+      LParen@15..16 "("
+      RParen@16..17 ")"
+    Whitespace@17..18 " "
+    BlockExpr@18..23
+      LBrace@18..19 "{"
+      Whitespace@19..20 " "
+      ExprStmt@20..21
+        Literal@20..21
+          IntNumber@20..21 "1"
+      Whitespace@21..22 " "
+      RBrace@22..23 "}"

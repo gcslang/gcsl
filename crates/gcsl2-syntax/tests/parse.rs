@@ -233,6 +233,14 @@ cases! {
     list_pattern_without_let_is_not_a_key: "[a, b] = pair",
     computed_definition_name: "fn $name() { 1 }",
     member_in_a_match: "match t { Toolchain::C => 1; else => 2 }",
+    trait_with_a_default_method: "type Ordered = trait {\n    fn compare(other: This): Int\n    fn max(other: This): This { this }\n}",
+    impl_of_a_trait: "impl ToString for Version {\n    fn toString(): String { \"v\" }\n}",
+    impl_with_type_parameters_and_a_static_fn: "impl<T> List<T> {\n    static fn empty(): List<T> { [] }\n    fn first(): T { this[0] }\n}",
+    impl_for_an_object_type: "impl Describe for { [Any]: Any } { fn describe(): String { \"x\" } }",
+    impl_as_an_ordinary_name: "impl = 1\nx = impl{ 1 }\ny = impl[0]",
+    impl_without_a_body: "impl Version",
+    statement_in_an_impl: "impl Version {\n    x = 1\n    fn a() { 1 }\n}",
+    static_fn_outside_an_impl: "static fn parse() { 1 }",
 }
 
 #[test]

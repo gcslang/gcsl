@@ -1,0 +1,48 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"impl Version {\\n    x = 1\\n    fn a() { 1 }\\n}\")"
+---
+Root@0..43
+  ImplDecl@0..43
+    Ident@0..4 "impl"
+    Whitespace@4..5 " "
+    NameRef@5..12
+      Ident@5..12 "Version"
+    Whitespace@12..13 " "
+    MemberList@13..43
+      LBrace@13..14 "{"
+      Whitespace@14..19 "\n    "
+      Error@19..24
+        Ident@19..20 "x"
+        Whitespace@20..21 " "
+        Eq@21..22 "="
+        Whitespace@22..23 " "
+        IntNumber@23..24 "1"
+      Whitespace@24..29 "\n    "
+      FnDef@29..41
+        FnKw@29..31 "fn"
+        Whitespace@31..32 " "
+        Name@32..33
+          Ident@32..33 "a"
+        ParamList@33..35
+          LParen@33..34 "("
+          RParen@34..35 ")"
+        Whitespace@35..36 " "
+        BlockExpr@36..41
+          LBrace@36..37 "{"
+          Whitespace@37..38 " "
+          ExprStmt@38..39
+            Literal@38..39
+              IntNumber@38..39 "1"
+          Whitespace@39..40 " "
+          RBrace@40..41 "}"
+      Whitespace@41..42 "\n"
+      RBrace@42..43 "}"
+
+error: an `impl` block holds only definitions, written with `fn`
+  ╭▸ input:2:5
+  │
+2 │     x = 1
+  │     ━
+  │
+  ╰ note: found a name, where a definition belongs

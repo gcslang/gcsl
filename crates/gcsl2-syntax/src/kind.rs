@@ -244,6 +244,10 @@ kinds! {
     KeyName,
     /// `$name`, a field's name computed from a string.
     ComputedName,
+    /// `{ fn … }`: the members of a trait or of an `impl` block.
+    MemberList,
+    /// `impl Trait for Type { … }` or `impl Type { … }`.
+    ImplDecl,
     /// Source the parser could not make sense of.
     Error,
 
@@ -402,6 +406,8 @@ impl SyntaxKind {
             | K::ObjectTypeRest
             | K::ObjectTypeSpread => "a type",
             K::TypeDecl => "a type declaration",
+            K::MemberList => "members",
+            K::ImplDecl => "an `impl` block",
             K::TypeParamList | K::TypeParam => "type parameters",
             K::ObjectPattern | K::ListPattern | K::RestPattern => "a pattern",
             K::ArgList | K::NamedArg => "arguments",

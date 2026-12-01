@@ -1,0 +1,85 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"impl<T> List<T> {\\n    static fn empty(): List<T> { [] }\\n    fn first(): T { this[0] }\\n}\")"
+---
+Root@0..87
+  ImplDecl@0..87
+    Ident@0..4 "impl"
+    TypeParamList@4..7
+      Lt@4..5 "<"
+      TypeParam@5..6
+        Name@5..6
+          Ident@5..6 "T"
+      Gt@6..7 ">"
+    Whitespace@7..8 " "
+    GenericType@8..15
+      NameRef@8..12
+        Ident@8..12 "List"
+      Lt@12..13 "<"
+      TypeList@13..14
+        NameRef@13..14
+          Ident@13..14 "T"
+      Gt@14..15 ">"
+    Whitespace@15..16 " "
+    MemberList@16..87
+      LBrace@16..17 "{"
+      Whitespace@17..22 "\n    "
+      FnDef@22..55
+        Ident@22..28 "static"
+        Whitespace@28..29 " "
+        FnKw@29..31 "fn"
+        Whitespace@31..32 " "
+        Name@32..37
+          Ident@32..37 "empty"
+        ParamList@37..39
+          LParen@37..38 "("
+          RParen@38..39 ")"
+        Colon@39..40 ":"
+        Whitespace@40..41 " "
+        GenericType@41..48
+          NameRef@41..45
+            Ident@41..45 "List"
+          Lt@45..46 "<"
+          TypeList@46..47
+            NameRef@46..47
+              Ident@46..47 "T"
+          Gt@47..48 ">"
+        Whitespace@48..49 " "
+        BlockExpr@49..55
+          LBrace@49..50 "{"
+          Whitespace@50..51 " "
+          ExprStmt@51..53
+            ListExpr@51..53
+              LBracket@51..52 "["
+              RBracket@52..53 "]"
+          Whitespace@53..54 " "
+          RBrace@54..55 "}"
+      Whitespace@55..60 "\n    "
+      FnDef@60..85
+        FnKw@60..62 "fn"
+        Whitespace@62..63 " "
+        Name@63..68
+          Ident@63..68 "first"
+        ParamList@68..70
+          LParen@68..69 "("
+          RParen@69..70 ")"
+        Colon@70..71 ":"
+        Whitespace@71..72 " "
+        NameRef@72..73
+          Ident@72..73 "T"
+        Whitespace@73..74 " "
+        BlockExpr@74..85
+          LBrace@74..75 "{"
+          Whitespace@75..76 " "
+          ExprStmt@76..83
+            IndexExpr@76..83
+              ThisExpr@76..80
+                ThisKw@76..80 "this"
+              LBracket@80..81 "["
+              Literal@81..82
+                IntNumber@81..82 "0"
+              RBracket@82..83 "]"
+          Whitespace@83..84 " "
+          RBrace@84..85 "}"
+      Whitespace@85..86 "\n"
+      RBrace@86..87 "}"

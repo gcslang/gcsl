@@ -35,6 +35,8 @@ pub enum Stmt {
     FnDef(FnDef),
     /// `type Size = …`.
     TypeDecl(TypeDecl),
+    /// `impl Trait for Type { … }` or `impl Type { … }`.
+    Impl(ImplDecl),
     /// An expression used as a statement.
     Expr(ExprStmt),
 }
@@ -48,6 +50,7 @@ impl Stmt {
             SyntaxKind::Spread => Stmt::Spread(Spread(node)),
             SyntaxKind::FnDef => Stmt::FnDef(FnDef(node)),
             SyntaxKind::TypeDecl => Stmt::TypeDecl(TypeDecl(node)),
+            SyntaxKind::ImplDecl => Stmt::Impl(ImplDecl(node)),
             SyntaxKind::ExprStmt => Stmt::Expr(ExprStmt(node)),
             _ => return None,
         })
@@ -61,6 +64,7 @@ impl Stmt {
             Stmt::Spread(stmt) => &stmt.0,
             Stmt::FnDef(stmt) => &stmt.0,
             Stmt::TypeDecl(stmt) => &stmt.0,
+            Stmt::Impl(stmt) => &stmt.0,
             Stmt::Expr(stmt) => &stmt.0,
         }
     }
@@ -1139,6 +1143,17 @@ impl FnDef {
         self.0.children().find_map(Name::cast)
     }
 
+    /// The word `static`, if it is written: a function that belongs to a
+    /// type and is not called on a value.
+    pub fn static_token(&self) -> Option<SyntaxToken> {
+        tokens(&self.0).find(|token| token.kind() == SyntaxKind::Ident && token.text() == "static")
+    }
+
+    /// The `fn` that starts it.
+    pub fn fn_token(&self) -> Option<SyntaxToken> {
+        token(&self.0, SyntaxKind::FnKw)
+    }
+
     /// Its parameters.
     pub fn params(&self) -> Option<ParamList> {
         self.0.children().find_map(ParamList::cast)
@@ -1699,6 +1714,82 @@ impl TypeDecl {
     /// The type written, if any.
     pub fn ty(&self) -> Option<TypeExpr> {
         self.0.children().find_map(TypeExpr::cast)
+    }
+
+    /// The members of the trait it declares, if it declares one, as in
+    /// `type ToString = trait { fn toString(): String }`.
+    pub fn trait_members(&self) -> Option<MemberList> {
+        self.0.children().find_map(MemberList::cast)
+    }
+}
+
+/// `{ fn … }`: the members of a trait or of an `impl` block.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct MemberList(SyntaxNode);
+
+impl MemberList {
+    fn cast(node: SyntaxNode) -> Option<Self> {
+        (node.kind() == SyntaxKind::MemberList).then_some(Self(node))
+    }
+
+    /// The definitions, in order.
+    pub fn members(&self) -> impl Iterator<Item = FnDef> {
+        self.0
+            .children()
+            .filter(|node| node.kind() == SyntaxKind::FnDef)
+            .map(FnDef)
+    }
+
+    /// The underlying node.
+    pub fn syntax(&self) -> &SyntaxNode {
+        &self.0
+    }
+}
+
+/// `impl Trait for Type { … }` or `impl Type { … }`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ImplDecl(SyntaxNode);
+
+impl ImplDecl {
+    /// The underlying node.
+    pub fn syntax(&self) -> &SyntaxNode {
+        &self.0
+    }
+
+    /// Its type parameters, if it has any.
+    pub fn type_params(&self) -> Option<TypeParamList> {
+        self.0.children().find_map(TypeParamList::cast)
+    }
+
+    /// The `for` between the trait and the type, if it is written.
+    pub fn for_token(&self) -> Option<SyntaxToken> {
+        token(&self.0, SyntaxKind::ForKw)
+    }
+
+    /// The trait it implements, if it implements one: the type before
+    /// `for`.
+    pub fn trait_ty(&self) -> Option<TypeExpr> {
+        let for_token = self.for_token()?;
+        self.0
+            .children()
+            .filter_map(TypeExpr::cast)
+            .find(|ty| ty.syntax().text_range().end() <= for_token.text_range().start())
+    }
+
+    /// The type it gives methods to: the type after `for`, or the only one.
+    pub fn self_ty(&self) -> Option<TypeExpr> {
+        let after = self
+            .for_token()
+            .map_or(0.into(), |for_token| for_token.text_range().end());
+        self.0
+            .children()
+            .filter_map(TypeExpr::cast)
+            .find(|ty| ty.syntax().text_range().start() >= after)
+    }
+
+    /// Its methods.
+    pub fn members(&self) -> Option<MemberList> {
+        self.0.children().find_map(MemberList::cast)
     }
 }
 
