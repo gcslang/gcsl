@@ -19,6 +19,20 @@ pub use text_size::{TextRange, TextSize};
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct FileId(u32);
 
+impl FileId {
+    /// The identifier that the file added to a [`SourceMap`] after `index`
+    /// others gets: for a program that gives files their identifiers before
+    /// it adds them, in the same order.
+    pub fn from_index(index: u32) -> Self {
+        Self(index)
+    }
+
+    /// How many files were added to its [`SourceMap`] before it.
+    pub fn index(self) -> u32 {
+        self.0
+    }
+}
+
 /// A file's name and text.
 #[derive(Debug)]
 pub struct SourceFile {
@@ -62,6 +76,16 @@ impl SourceMap {
             text: text.into(),
         });
         id
+    }
+
+    /// How many files it holds.
+    pub fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    /// Whether it holds no files.
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
     }
 
     /// The file `id` identifies.

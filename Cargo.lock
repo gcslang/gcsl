@@ -172,6 +172,7 @@ version = "0.0.0"
 dependencies = [
  "gcsl2-check",
  "gcsl2-diagnostics",
+ "gcsl2-engine",
  "gcsl2-runtime",
  "gcsl2-syntax",
  "insta",

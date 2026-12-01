@@ -31,7 +31,11 @@ pub struct DirEntry {
 
 /// Where a program's files come from. Provisional: see the [module
 /// documentation](self).
-pub trait Host {
+///
+/// Files can be read on several threads at once, those of the host's jobs,
+/// so a host is shared between threads. Each method answers at once from
+/// what the host has: see [`gcsl2_engine`] on waiting for the host.
+pub trait Host: Send + Sync {
     /// The entries of the directory at `path`.
     ///
     /// # Errors

@@ -3,6 +3,7 @@
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use gcsl2::diagnostics::{Color, render};
@@ -85,8 +86,8 @@ fn main() -> ExitCode {
             let outcome = match program {
                 Program::Text { name, text } => run(&mut sources, &name, &text),
                 Program::File(path) => {
-                    let host = DiskHost::new();
-                    match run_file(&mut sources, &host, &Options::new(), &path) {
+                    let host = Arc::new(DiskHost::new());
+                    match run_file(&mut sources, host.clone(), &Options::new(), &path) {
                         Ok(outcome) => outcome,
                         Err(error) => {
                             eprintln!("error: cannot read `{}`: {error}", host.display(&path));

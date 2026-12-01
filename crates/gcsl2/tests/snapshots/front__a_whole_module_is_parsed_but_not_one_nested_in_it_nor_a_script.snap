@@ -1,0 +1,25 @@
+---
+source: crates/gcsl2/tests/front.rs
+expression: "render(&parsed.diagnostics, &sources, Color::Never)"
+---
+error: expected an expression, found the end of the input
+  ╭▸ /proj/b.gcsl:2:13
+  │
+2 │ third = (1 +
+  │            ┬━
+  │            │
+  ╰╴           `+` needs an expression after it
+
+error: expected `)`
+  ╭▸ /proj/b.gcsl:2:13
+  │
+2 │ third = (1 +
+  │         ┬   ━
+  │         │
+  ╰╴        to close this
+
+error: expected an expression, found `]`
+  ╭▸ /proj/libs/helpers/i.gcsl:1:5
+  │
+1 │ x = ]
+  ╰╴    ━

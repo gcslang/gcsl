@@ -10,6 +10,7 @@ license.workspace = true
 [dependencies]
 gcsl2-check = { path = "../gcsl2-check" }
 gcsl2-diagnostics = { path = "../gcsl2-diagnostics" }
+gcsl2-engine = { path = "../gcsl2-engine" }
 gcsl2-runtime = { path = "../gcsl2-runtime" }
 gcsl2-syntax = { path = "../gcsl2-syntax" }
 

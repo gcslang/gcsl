@@ -8,15 +8,27 @@
 //! [`run`] runs text that stands alone. [`run_file`] runs a file, with the
 //! module it is in and what it imports, which a [`Host`] supplies: see
 //! [`host`] for that interface, which is provisional, and [`load`] for
-//! what is read.
+//! what is read. [`parse_module`] parses every file of a module.
+//!
+//! Files are read and parsed as questions with remembered answers, which
+//! the front end is being rebuilt around: see [`gcsl2_engine`] and
+//! [`files`]. A program that embeds GCSL can give a way to run [`Jobs`] on
+//! its own threads, with [`run_file_with`] and [`parse_module`], so that
+//! many files are parsed at once. Without one, everything runs on the
+//! calling thread. The language starts no thread of its own.
 
+mod files;
 mod host;
 mod load;
 
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
 pub use gcsl2_check::{MAX_CHECK_DEPTH, ObjectTy, Ty};
-pub use gcsl2_diagnostics::{self as diagnostics, Diagnostic, SourceMap};
+pub use gcsl2_diagnostics::{self as diagnostics, Diagnostic, FileId, SourceMap};
+pub use gcsl2_engine::{Jobs, Sequential};
 pub use gcsl2_runtime::{Float, Int, Object, Value};
-pub use gcsl2_syntax::MAX_NESTING;
+pub use gcsl2_syntax::{MAX_NESTING, Parse};
 pub use host::{DirEntry, Extension, Host, MemoryHost, Options};
 
 /// The result of running a program.
@@ -60,16 +72,38 @@ pub fn run(sources: &mut SourceMap, name: &str, text: &str) -> Outcome {
 /// script anywhere, stand alone. `options` adds the host's extensions.
 /// The program's value is the file's own.
 ///
+/// Everything runs on the calling thread: [`run_file_with`] can use the
+/// host's.
+///
 /// # Errors
 ///
 /// If the file at `path` cannot be read.
 pub fn run_file(
     sources: &mut SourceMap,
-    host: &dyn Host,
+    host: Arc<dyn Host>,
     options: &Options,
-    path: &std::path::Path,
+    path: &Path,
 ) -> std::io::Result<Outcome> {
-    let loaded = load::load(host, options, sources, path)?;
+    run_file_with(sources, host, options, &Sequential, path)
+}
+
+/// Runs the file at `path` as [`run_file`] does, parsing the files of each
+/// directory it loads as jobs that `jobs` runs.
+///
+/// # Errors
+///
+/// If the file at `path` cannot be read.
+pub fn run_file_with(
+    sources: &mut SourceMap,
+    host: Arc<dyn Host>,
+    options: &Options,
+    jobs: &dyn Jobs,
+    path: &Path,
+) -> std::io::Result<Outcome> {
+    let front = files::Front::new(files::Env::new(host, options.clone(), sources));
+    let loaded = load::load(&front, jobs, path);
+    files::add_files(&front, sources);
+    let loaded = loaded?;
     let prelude_file = sources.add("<prelude>", gcsl2_check::PRELUDE);
     let prelude = gcsl2_syntax::parse(prelude_file, gcsl2_check::PRELUDE);
     let mut diagnostics = loaded.diagnostics;
@@ -94,14 +128,7 @@ fn finish(
     mut diagnostics: Vec<Diagnostic>,
     program: Option<gcsl2_runtime::ir::Program>,
 ) -> Outcome {
-    // In the order of the source, so that they read from top to bottom,
-    // file by file.
-    diagnostics.sort_by_key(|diagnostic| {
-        (
-            diagnostic.primary.span.file,
-            diagnostic.primary.span.range.start(),
-        )
-    });
+    sort_diagnostics(&mut diagnostics);
     let program = match program {
         Some(program) if !diagnostics.iter().any(Diagnostic::is_error) => program,
         _ => {
@@ -134,4 +161,113 @@ fn finish(
             }
         }
     }
+}
+
+/// Every file of a module, parsed: what [`parse_module`] gives.
+#[derive(Debug)]
+pub struct ParsedModule {
+    /// The module's top directory.
+    pub top: PathBuf,
+    /// Its files: those of its top directory, then those of each level of
+    /// directories below it in turn, and in each directory its marker file
+    /// first, then the rest by name.
+    pub files: Vec<ParsedFile>,
+    /// The problems found parsing them, in the order of the source.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// A file of a module, parsed.
+#[derive(Debug)]
+pub struct ParsedFile {
+    /// Where it is.
+    pub path: PathBuf,
+    /// The file, in the source map it was added to.
+    pub file: FileId,
+    /// Its syntax tree.
+    pub parse: Parse,
+}
+
+/// Parses every file of the module that the directory or file at `path` is
+/// in, adding each to `sources`: the files that are members of its top
+/// directory and of every directory below it, but not of a module nested
+/// inside it, nor scripts. The directories are listed, and the files read
+/// and parsed, as jobs that `jobs` runs, so that a host can parse a large
+/// module on its own threads.
+///
+/// This is what listing a module's definitions needs.
+///
+/// # Errors
+///
+/// If `path` is in no module.
+pub fn parse_module(
+    sources: &mut SourceMap,
+    host: Arc<dyn Host>,
+    options: &Options,
+    jobs: &dyn Jobs,
+    path: &Path,
+) -> std::io::Result<ParsedModule> {
+    use files::{Listing, Parsed, Source, Text};
+
+    let front = files::Front::new(files::Env::new(host, options.clone(), sources));
+    let path = host::normalize(path);
+    let dir = if front.ask(&Listing(path.clone())).readable {
+        path.clone()
+    } else {
+        path.parent().map(Path::to_path_buf).unwrap_or_default()
+    };
+    let Some(top) = files::find_top(&front, &dir) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("`{}` is in no module", front.env().host.display(&path)),
+        ));
+    };
+    let paths = files::module_files(&front, jobs, &top);
+    let texts: Vec<Text> = paths
+        .iter()
+        .map(|path| Text(Source::Path(path.clone())))
+        .collect();
+    let texts = front.ask_all(jobs, &texts);
+    // Identifiers in order, before any file is parsed.
+    let found: Vec<(PathBuf, FileId)> = paths
+        .into_iter()
+        .zip(texts)
+        .filter(|(_, text)| text.is_ok())
+        .map(|(path, _)| {
+            let file = front.env().file(&Source::Path(path.clone()));
+            (path, file)
+        })
+        .collect();
+    let parses: Vec<Parsed> = found.iter().map(|(_, file)| Parsed(*file)).collect();
+    let parses = front.ask_all(jobs, &parses);
+    files::add_files(&front, sources);
+    let mut diagnostics: Vec<Diagnostic> = parses
+        .iter()
+        .flat_map(|parse| parse.diagnostics().iter().cloned())
+        .collect();
+    sort_diagnostics(&mut diagnostics);
+    let files = found
+        .into_iter()
+        .zip(parses)
+        .map(|((path, file), parse)| ParsedFile {
+            path,
+            file,
+            parse: (*parse).clone(),
+        })
+        .collect();
+    Ok(ParsedModule {
+        top,
+        files,
+        diagnostics,
+    })
+}
+
+/// Puts `diagnostics` in the order of the source, so that they read from
+/// top to bottom, file by file.
+fn sort_diagnostics(diagnostics: &mut [Diagnostic]) {
+    diagnostics.sort_by_key(|diagnostic| {
+        (
+            diagnostic.primary.span.file,
+            diagnostic.primary.span.range.start(),
+        )
+    });
 }

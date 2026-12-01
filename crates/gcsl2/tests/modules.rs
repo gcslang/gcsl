@@ -2,6 +2,8 @@
 //! see, imports, and running a file, from trees of files held in memory.
 
 use gcsl2::diagnostics::{Color, render};
+use std::sync::Arc;
+
 use gcsl2::{MemoryHost, Options, SourceMap, run_file};
 
 /// A host holding `files`, each a path and its text.
@@ -15,8 +17,13 @@ fn host(files: &[(&str, &str)]) -> MemoryHost {
 /// must run without any diagnostic, not even a warning.
 fn value(files: &[(&str, &str)], path: &str) -> String {
     let mut sources = SourceMap::new();
-    let outcome = run_file(&mut sources, &host(files), &Options::new(), path.as_ref())
-        .expect("the file can be read");
+    let outcome = run_file(
+        &mut sources,
+        Arc::new(host(files)),
+        &Options::new(),
+        path.as_ref(),
+    )
+    .expect("the file can be read");
     match outcome.value {
         Some(value) if outcome.diagnostics.is_empty() => value.to_string(),
         _ => panic!(
@@ -30,8 +37,13 @@ fn value(files: &[(&str, &str)], path: &str) -> String {
 /// which must fail.
 fn failure(files: &[(&str, &str)], path: &str) -> String {
     let mut sources = SourceMap::new();
-    let outcome = run_file(&mut sources, &host(files), &Options::new(), path.as_ref())
-        .expect("the file can be read");
+    let outcome = run_file(
+        &mut sources,
+        Arc::new(host(files)),
+        &Options::new(),
+        path.as_ref(),
+    )
+    .expect("the file can be read");
     match outcome.value {
         Some(value) => panic!("running `{path}` should fail, but gave {value}"),
         None => render(&outcome.diagnostics, &sources, Color::Never),
@@ -367,7 +379,7 @@ fn quoted_paths() {
     let host = host(&host_files).with_module("github.com/gcslib/ppk", "/libs/ppk");
     let outcome = run_file(
         &mut sources,
-        &host,
+        Arc::new(host),
         &Options::new(),
         "/proj/main.gcsl".as_ref(),
     )
@@ -560,8 +572,13 @@ fn a_value_changes_only_in_its_own_file() {
 /// must run.
 fn warnings(files: &[(&str, &str)], path: &str) -> String {
     let mut sources = SourceMap::new();
-    let outcome = run_file(&mut sources, &host(files), &Options::new(), path.as_ref())
-        .expect("the file can be read");
+    let outcome = run_file(
+        &mut sources,
+        Arc::new(host(files)),
+        &Options::new(),
+        path.as_ref(),
+    )
+    .expect("the file can be read");
     let rendered = render(&outcome.diagnostics, &sources, Color::Never);
     assert!(
         outcome.value.is_some(),
@@ -740,7 +757,7 @@ fn a_hosts_extension_has_its_own_prelude_and_marker() {
     let mut sources = SourceMap::new();
     let outcome = run_file(
         &mut sources,
-        &host(&files),
+        Arc::new(host(&files)),
         &jig,
         "/proj/build.jig".as_ref(),
     )
@@ -757,7 +774,7 @@ fn a_hosts_extension_has_its_own_prelude_and_marker() {
     let mut sources = SourceMap::new();
     let outcome = run_file(
         &mut sources,
-        &host(&files),
+        Arc::new(host(&files)),
         &jig,
         "/proj/plain/a.gcsl".as_ref(),
     )
@@ -768,7 +785,7 @@ fn a_hosts_extension_has_its_own_prelude_and_marker() {
     let mut sources = SourceMap::new();
     let outcome = run_file(
         &mut sources,
-        &host(&files),
+        Arc::new(host(&files)),
         &Options::new(),
         "/proj/build.jig".as_ref(),
     )

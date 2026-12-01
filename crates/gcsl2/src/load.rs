@@ -29,14 +29,25 @@
 //!
 //! Paths that lead to one directory, however they are written, give one
 //! unit.
+//!
+//! # Reading and parsing
+//!
+//! Files are read and parsed through the engine's questions: see
+//! [`files`](crate::files). Loading asks for them in the order it finds
+//! them, so that files and units get the same identifiers whatever runs
+//! the parsing. The files of a directory are read and parsed as a set of
+//! jobs, which run on the host's threads if it gives a way to run them.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gcsl2_check::{Modules, Unit, UnitFile, UnitId};
-use gcsl2_diagnostics::{Diagnostic, FileId, SourceMap, Span, TextRange};
+use gcsl2_diagnostics::{Diagnostic, FileId, Span, TextRange};
+use gcsl2_engine::Jobs;
 use gcsl2_syntax::ast::{Import, ImportPath, StringPart};
 
+use crate::files::{Entries, Front, Listing, Parsed, Source, Text, io_error};
 use crate::host::{DirEntry, FileKind, Host, Options, normalize};
 
 /// A program, loaded: its units, where its imports lead, the file run and
@@ -57,13 +68,12 @@ struct UnitInfo {
 }
 
 struct Loader<'a> {
+    front: &'a Front,
+    jobs: &'a dyn Jobs,
     host: &'a dyn Host,
     options: &'a Options,
-    sources: &'a mut SourceMap,
     modules: Modules,
     diagnostics: Vec<Diagnostic>,
-    /// What each directory read holds, or `None` if it cannot be read.
-    dirs: HashMap<PathBuf, Option<Vec<DirEntry>>>,
     /// The unit of each directory loaded, by its path.
     dir_units: HashMap<PathBuf, UnitId>,
     /// The unit of each file loaded to stand alone, by its path.
@@ -77,28 +87,26 @@ struct Loader<'a> {
     pending: Vec<UnitId>,
 }
 
-/// Loads the program whose file run is at `path`, adding its files to
-/// `sources`.
+/// Loads the program whose file run is at `path`, asking `front` for its
+/// files, and parsing many at once as jobs that `jobs` runs.
 ///
 /// # Errors
 ///
 /// If the file at `path` cannot be read.
-pub(crate) fn load(
-    host: &dyn Host,
-    options: &Options,
-    sources: &mut SourceMap,
-    path: &Path,
-) -> std::io::Result<Loaded> {
+pub(crate) fn load(front: &Front, jobs: &dyn Jobs, path: &Path) -> std::io::Result<Loaded> {
     let path = normalize(path);
     // Read first, so that a file that cannot be read is reported as such.
-    host.read_file(&path)?;
+    if let Err(error) = front.ask(&Text(Source::Path(path.clone()))) {
+        return Err(io_error(&error));
+    }
+    let env = front.env();
     let mut loader = Loader {
-        host,
-        options,
-        sources,
+        front,
+        jobs,
+        host: &*env.host,
+        options: &env.options,
         modules: Modules::new(),
         diagnostics: Vec::new(),
-        dirs: HashMap::new(),
         dir_units: HashMap::new(),
         file_units: HashMap::new(),
         preludes: HashMap::new(),
@@ -107,7 +115,7 @@ pub(crate) fn load(
     };
     let name = file_name(&path);
     // A file the language has no extension for runs as a `.gcsl` file.
-    let kind = options.kind_of(&name).unwrap_or(FileKind {
+    let kind = loader.options.kind_of(&name).unwrap_or(FileKind {
         extension: None,
         member: true,
     });
@@ -144,52 +152,55 @@ fn file_name(path: &Path) -> String {
 impl Loader<'_> {
     /// What the directory at `path` holds, or `None` if it cannot be
     /// read.
-    fn entries(&mut self, path: &Path) -> Option<&[DirEntry]> {
-        if !self.dirs.contains_key(path) {
-            let entries = self.host.read_dir(path).ok();
-            self.dirs.insert(path.to_path_buf(), entries);
-        }
-        self.dirs[path].as_deref()
+    fn entries(&self, path: &Path) -> Option<Arc<[DirEntry]>> {
+        self.front.ask(&Entries(path.to_path_buf()))
     }
 
-    /// The marker files in the directory at `path`.
-    fn markers(&mut self, path: &Path) -> Vec<String> {
-        let options = self.options;
-        self.entries(path)
-            .map(|entries| {
-                entries
-                    .iter()
-                    .filter(|entry| !entry.is_dir && options.is_marker(&entry.name))
-                    .map(|entry| entry.name.clone())
-                    .collect()
-            })
-            .unwrap_or_default()
+    /// The marker files in the directory at `path`, in order.
+    fn markers(&self, path: &Path) -> Vec<String> {
+        self.front.ask(&Listing(path.to_path_buf())).markers.clone()
     }
 
     /// The top of the module the directory at `path` is in: the nearest
     /// directory, at or above it, with a marker file.
-    fn find_top(&mut self, path: &Path) -> Option<PathBuf> {
-        let mut at = Some(path.to_path_buf());
-        while let Some(dir) = at {
-            if !self.markers(&dir).is_empty() {
-                return Some(dir);
-            }
-            at = dir.parent().map(Path::to_path_buf);
-        }
-        None
+    fn find_top(&self, path: &Path) -> Option<PathBuf> {
+        crate::files::find_top(self.front, path)
     }
 
-    /// Reads, parses and adds the file at `path`, of kind `kind`.
-    fn add_file(&mut self, path: &Path, kind: FileKind) -> Option<UnitFile> {
-        let text = self.host.read_file(path).ok()?;
-        let file = self.sources.add(self.host.display(path), text.as_str());
-        let parse = gcsl2_syntax::parse(file, &text);
-        let prelude = kind.extension.and_then(|index| self.prelude(index));
-        Some(UnitFile {
-            file,
-            parse,
-            prelude,
-        })
+    /// Reads, parses and adds each file of `files`, a path and what the
+    /// file is, as jobs, leaving out those that cannot be read; with the
+    /// path of each added.
+    fn add_files(&mut self, files: &[(PathBuf, FileKind)]) -> (Vec<UnitFile>, Vec<PathBuf>) {
+        let texts: Vec<Text> = files
+            .iter()
+            .map(|(path, _)| Text(Source::Path(path.clone())))
+            .collect();
+        let texts = self.front.ask_all(self.jobs, &texts);
+        // Identifiers in the order the files are found, each followed by
+        // its extension's prelude's the first time one is needed.
+        let mut found = Vec::new();
+        for ((path, kind), text) in files.iter().zip(texts) {
+            if text.is_err() {
+                continue;
+            }
+            let file = self.front.env().file(&Source::Path(path.clone()));
+            let prelude = kind.extension.and_then(|index| self.prelude(index));
+            found.push((file, prelude, path.clone()));
+        }
+        let parses: Vec<Parsed> = found.iter().map(|(file, _, _)| Parsed(*file)).collect();
+        let parses = self.front.ask_all(self.jobs, &parses);
+        found
+            .into_iter()
+            .zip(parses)
+            .map(|((file, prelude, path), parse)| {
+                let unit_file = UnitFile {
+                    file,
+                    parse: (*parse).clone(),
+                    prelude,
+                };
+                (unit_file, path)
+            })
+            .unzip()
     }
 
     /// The unit holding the prelude of the extension at `index` of the
@@ -199,15 +210,15 @@ impl Loader<'_> {
             return Some(*unit);
         }
         let extension = &self.options.extensions[index];
-        let text = extension.prelude.clone()?;
+        extension.prelude.as_ref()?;
         let name = format!("<prelude of .{}>", extension.name);
-        let file = self.sources.add(name.clone(), text.as_str());
-        let parse = gcsl2_syntax::parse(file, &text);
+        let file = self.front.env().file(&Source::Prelude(index));
+        let parse = self.front.ask(&Parsed(file));
         let unit = self.modules.add(Unit {
             name,
             files: vec![UnitFile {
                 file,
-                parse,
+                parse: (*parse).clone(),
                 prelude: None,
             }],
             parent: None,
@@ -233,7 +244,7 @@ impl Loader<'_> {
             extension: None,
             member: false,
         });
-        let files: Vec<UnitFile> = self.add_file(path, kind).into_iter().collect();
+        let (files, _) = self.add_files(&[(path.to_path_buf(), kind)]);
         let unit = self.modules.add(Unit {
             name: self.host.display(path),
             files,
@@ -255,8 +266,8 @@ impl Loader<'_> {
         if let Some(unit) = self.dir_units.get(path) {
             return *unit;
         }
-        let mut markers = self.markers(path);
-        markers.sort();
+        let listing = self.front.ask(&Listing(path.to_path_buf()));
+        let markers = &listing.markers;
         let parent = if markers.is_empty() {
             path.parent().map(|parent| self.load_dir(parent))
         } else {
@@ -269,33 +280,15 @@ impl Loader<'_> {
             Some(_) => file_name(path),
             None => self.host.display(path),
         };
-        let options = self.options;
-        let mut members: Vec<(String, FileKind)> = self
-            .entries(path)
-            .map(|entries| {
-                entries
-                    .iter()
-                    .filter(|entry| !entry.is_dir)
-                    .filter_map(|entry| {
-                        let kind = options.kind_of(&entry.name)?;
-                        kind.member.then(|| (entry.name.clone(), kind))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
         // The marker first, then the rest by name.
-        members.sort_by(|(a, _), (b, _)| (!markers.contains(a), a).cmp(&(!markers.contains(b), b)));
-        let mut files = Vec::new();
-        let mut paths = Vec::new();
-        for (name, kind) in members {
-            let file_path = path.join(&name);
-            if let Some(file) = self.add_file(&file_path, kind) {
-                files.push(file);
-                paths.push(file_path);
-            }
-        }
+        let members: Vec<(PathBuf, FileKind)> = listing
+            .members
+            .iter()
+            .map(|(name, kind)| (path.join(name), *kind))
+            .collect();
+        let (files, paths) = self.add_files(&members);
         if markers.len() > 1 {
-            self.report_markers(&files, &paths, &markers);
+            self.report_markers(&files, &paths, markers);
         }
         let top = if markers.is_empty() {
             parent.and_then(|parent| self.info[parent.index()].top.clone())
@@ -464,7 +457,7 @@ impl Loader<'_> {
     /// each segment exactly a directory's name; the number of the first
     /// segment that leads nowhere, if one does.
     fn walk<'s>(
-        &mut self,
+        &self,
         from: &Path,
         segments: impl Iterator<Item = &'s str>,
     ) -> Result<PathBuf, usize> {

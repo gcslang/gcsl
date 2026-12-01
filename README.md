@@ -48,8 +48,13 @@ $ gcsl2 run build/pkgs/curl/package.gcsl
   programs.
 - `crates/gcsl2-runtime`: values, the programs the checker produces, and
   the evaluator that runs them.
+- `crates/gcsl2-engine`: questions with remembered answers, computed on
+  demand, once, and shared between threads, which the front end is being
+  rebuilt around. Its module documentation is the design.
 - `crates/gcsl2`: the stages run in order, for programs that embed GCSL,
-  with loading a file's module and imports through a provisional `Host`.
+  with loading a file's module and imports through a provisional `Host`,
+  reading and parsing files through the engine, on the host's threads if
+  it gives a way to run jobs.
 - `crates/gcsl2-cli`: the `gcsl2` command.
 - `docs/learn`: the Learn documentation, a Trail site of its own. It is not
   merged into the Peios Learn site yet.

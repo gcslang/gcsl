@@ -1,0 +1,310 @@
+//! Reading and parsing, as questions with remembered answers.
+//!
+//! A program's files are read and parsed through the engine: see
+//! [`gcsl2_engine`]. Each is a question asked when something first needs
+//! its answer, which is then remembered and shared between threads:
+//!
+//! - [`Text`]: a file's text, as the host reads it, or as an extension's
+//!   prelude is given. It is an input, so it can be replaced, as an
+//!   editor's unsaved text is, or read again.
+//! - [`Entries`]: what a directory holds, as the host lists it. An input
+//!   too.
+//! - [`Listing`]: a directory's files and directories, by what each is to
+//!   the language: its marker files, its member files, and the directories
+//!   below it.
+//! - [`Parsed`]: a file's syntax tree. Each file parses alone, so files
+//!   can be parsed on several threads at once.
+//!
+//! [`module_files`] lists every file of a module, a level of directories
+//! at a time, each level as a set of jobs, for parsing a whole module.
+//!
+//! A file's [`FileId`] is given by the request that first finds it, in
+//! the order it finds files, before the file is parsed: a parse's
+//! diagnostics point into its file, and the order of the identifiers is
+//! the order diagnostics are shown in. So parsing many files at once on
+//! the host's threads gives the same identifiers, and the same
+//! diagnostics, as parsing them one at a time.
+
+use std::collections::HashMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use gcsl2_diagnostics::{FileId, SourceMap};
+use gcsl2_engine::{Cx, Cycle, Engine, Input, Jobs, Question};
+use gcsl2_syntax::Parse;
+
+use crate::host::{DirEntry, FileKind, Host, Options};
+
+/// Where a file's text comes from.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum Source {
+    /// A file the host has, at this path.
+    Path(PathBuf),
+    /// The prelude of the extension at this place in the options.
+    Prelude(usize),
+}
+
+/// What the front end's questions are asked in: the host, the options,
+/// and the files found so far.
+pub(crate) struct Env {
+    pub(crate) host: Arc<dyn Host>,
+    pub(crate) options: Options,
+    files: Mutex<Files>,
+}
+
+/// The files found, each with its identifier.
+struct Files {
+    /// The identifier of the first, which follows those of the source map
+    /// the files are added to.
+    first: u32,
+    /// Each file's source and the name it is shown by, by its identifier.
+    found: Vec<(Source, String)>,
+    /// Each file's identifier, by its source.
+    ids: HashMap<Source, FileId>,
+}
+
+/// The engine the front end's questions are asked of.
+pub(crate) type Front = Engine<Env>;
+
+impl Env {
+    /// An environment for `host` and `options`, whose files are to be
+    /// added to `sources`, after those it holds.
+    pub(crate) fn new(host: Arc<dyn Host>, options: Options, sources: &SourceMap) -> Self {
+        Self {
+            host,
+            options,
+            files: Mutex::new(Files {
+                first: u32::try_from(sources.len()).expect("fewer than 2 ** 32 files"),
+                found: Vec::new(),
+                ids: HashMap::new(),
+            }),
+        }
+    }
+
+    fn files(&self) -> std::sync::MutexGuard<'_, Files> {
+        self.files.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The identifier of the file `source`, given the next one if it has
+    /// none yet.
+    pub(crate) fn file(&self, source: &Source) -> FileId {
+        let mut files = self.files();
+        if let Some(id) = files.ids.get(source) {
+            return *id;
+        }
+        let index = u32::try_from(files.found.len()).expect("fewer than 2 ** 32 files");
+        let id = FileId::from_index(files.first + index);
+        let name = match source {
+            Source::Path(path) => self.host.display(path),
+            Source::Prelude(index) => {
+                format!("<prelude of .{}>", self.options.extensions[*index].name)
+            }
+        };
+        files.found.push((source.clone(), name));
+        files.ids.insert(source.clone(), id);
+        id
+    }
+
+    /// Where the text of file `id` comes from.
+    fn source(&self, id: FileId) -> Source {
+        let files = self.files();
+        let index = (id.index() - files.first) as usize;
+        files.found[index].0.clone()
+    }
+}
+
+/// Adds every file `front` has found to `sources`, in the order of their
+/// identifiers, which follow those `sources` held when it was made.
+pub(crate) fn add_files(front: &Front, sources: &mut SourceMap) {
+    let found = front.env().files().found.clone();
+    for (source, name) in found {
+        let text = front.ask(&Text(source)).unwrap_or_else(|_| Arc::from(""));
+        sources.add(name, text);
+    }
+}
+
+/// The text of a file: an input.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct Text(pub(crate) Source);
+
+/// A file's text, or why it cannot be read.
+pub(crate) type TextAnswer = Result<Arc<str>, Arc<io::Error>>;
+
+impl Question<Env> for Text {
+    type Answer = TextAnswer;
+
+    fn compute(&self, cx: &Cx<'_, Env>) -> TextAnswer {
+        match &self.0 {
+            Source::Path(path) => cx
+                .env()
+                .host
+                .read_file(path)
+                .map(Arc::from)
+                .map_err(Arc::new),
+            Source::Prelude(index) => Ok(cx.env().options.extensions[*index]
+                .prelude
+                .as_deref()
+                .unwrap_or_default()
+                .into()),
+        }
+    }
+
+    fn recover(&self, _: &Cycle) -> TextAnswer {
+        unreachable!("reading a file asks for nothing")
+    }
+
+    fn same(old: &TextAnswer, new: &TextAnswer) -> bool {
+        matches!((old, new), (Ok(old), Ok(new)) if old == new)
+    }
+}
+
+impl Input<Env> for Text {}
+
+/// The error reading a file gave, to give again.
+pub(crate) fn io_error(error: &io::Error) -> io::Error {
+    io::Error::new(error.kind(), error.to_string())
+}
+
+/// What a directory holds: an input. `None` if it cannot be read.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct Entries(pub(crate) PathBuf);
+
+impl Question<Env> for Entries {
+    type Answer = Option<Arc<[DirEntry]>>;
+
+    fn compute(&self, cx: &Cx<'_, Env>) -> Self::Answer {
+        cx.env().host.read_dir(&self.0).ok().map(Arc::from)
+    }
+
+    fn recover(&self, _: &Cycle) -> Self::Answer {
+        unreachable!("reading a directory asks for nothing")
+    }
+
+    fn same(old: &Self::Answer, new: &Self::Answer) -> bool {
+        old == new
+    }
+}
+
+impl Input<Env> for Entries {}
+
+/// A directory's files and directories, by what each is to the language.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct Listing(pub(crate) PathBuf);
+
+/// What [`Listing`] gives.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub(crate) struct DirListing {
+    /// Whether it can be read.
+    pub(crate) readable: bool,
+    /// Its marker files, by name, in order.
+    pub(crate) markers: Vec<String>,
+    /// The files that are members of it, with what each is: a marker file
+    /// first, then the rest by name.
+    pub(crate) members: Vec<(String, FileKind)>,
+    /// The directories in it, by name, in order.
+    pub(crate) dirs: Vec<String>,
+}
+
+impl Question<Env> for Listing {
+    type Answer = Arc<DirListing>;
+
+    fn compute(&self, cx: &Cx<'_, Env>) -> Self::Answer {
+        let Some(entries) = cx.ask(&Entries(self.0.clone())) else {
+            return Arc::default();
+        };
+        let options = &cx.env().options;
+        let mut markers: Vec<String> = entries
+            .iter()
+            .filter(|entry| !entry.is_dir && options.is_marker(&entry.name))
+            .map(|entry| entry.name.clone())
+            .collect();
+        markers.sort();
+        let mut members: Vec<(String, FileKind)> = entries
+            .iter()
+            .filter(|entry| !entry.is_dir)
+            .filter_map(|entry| {
+                let kind = options.kind_of(&entry.name)?;
+                kind.member.then(|| (entry.name.clone(), kind))
+            })
+            .collect();
+        members.sort_by(|(a, _), (b, _)| (!markers.contains(a), a).cmp(&(!markers.contains(b), b)));
+        let mut dirs: Vec<String> = entries
+            .iter()
+            .filter(|entry| entry.is_dir)
+            .map(|entry| entry.name.clone())
+            .collect();
+        dirs.sort();
+        Arc::new(DirListing {
+            readable: true,
+            markers,
+            members,
+            dirs,
+        })
+    }
+
+    fn recover(&self, _: &Cycle) -> Self::Answer {
+        unreachable!("listing a directory asks only for its entries")
+    }
+
+    fn same(old: &Self::Answer, new: &Self::Answer) -> bool {
+        old == new
+    }
+}
+
+/// A file's syntax tree, by the file's identifier.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct Parsed(pub(crate) FileId);
+
+impl Question<Env> for Parsed {
+    type Answer = Arc<Parse>;
+
+    fn compute(&self, cx: &Cx<'_, Env>) -> Arc<Parse> {
+        let text = cx
+            .ask(&Text(cx.env().source(self.0)))
+            .unwrap_or_else(|_| Arc::from(""));
+        Arc::new(gcsl2_syntax::parse(self.0, &text))
+    }
+
+    fn recover(&self, _: &Cycle) -> Arc<Parse> {
+        unreachable!("parsing a file asks only for its text")
+    }
+}
+
+/// The top of the module the directory at `dir` is in: the nearest
+/// directory, at or above it, with a marker file.
+pub(crate) fn find_top(front: &Front, dir: &Path) -> Option<PathBuf> {
+    let mut at = Some(dir.to_path_buf());
+    while let Some(dir) = at {
+        if !front.ask(&Listing(dir.clone())).markers.is_empty() {
+            return Some(dir);
+        }
+        at = dir.parent().map(Path::to_path_buf);
+    }
+    None
+}
+
+/// The path of every file of the module whose top is the directory at
+/// `top`: the member files of it and of each directory below it, but not
+/// of a module nested inside it. Directories are listed as jobs, a level
+/// at a time; the files are in the order of their directories, a level at
+/// a time, and in each directory as [`DirListing::members`] has them.
+pub(crate) fn module_files(front: &Front, jobs: &dyn Jobs, top: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut level = vec![top.to_path_buf()];
+    while !level.is_empty() {
+        let listings: Vec<Listing> = level.iter().cloned().map(Listing).collect();
+        let listings = front.ask_all(jobs, &listings);
+        let mut next = Vec::new();
+        for (dir, listing) in level.iter().zip(listings) {
+            // A directory with its own marker is a module of its own.
+            if dir != top && !listing.markers.is_empty() {
+                continue;
+            }
+            files.extend(listing.members.iter().map(|(name, _)| dir.join(name)));
+            next.extend(listing.dirs.iter().map(|name| dir.join(name)));
+        }
+        level = next;
+    }
+    files
+}
