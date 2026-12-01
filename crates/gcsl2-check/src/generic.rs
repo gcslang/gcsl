@@ -220,6 +220,7 @@ impl Checker {
         };
         let lambda = self.builder.begin_body(0);
         self.builder.end_body();
+        self.builder.set_shape(lambda, Arc::new(shape.clone()));
         let id = (span.range, self.builder.current_body());
         let ty = LambdaTy {
             id,

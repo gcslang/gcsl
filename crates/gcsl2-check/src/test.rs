@@ -211,8 +211,9 @@ impl Checker {
         for member in scrutinee.members() {
             let undecided = match member {
                 Ty::Function(function) => !function.fits(pattern) && function.shape().fits(&shape),
-                // Its parameters' types are known only at each call.
-                Ty::Lambda(lambda) => !pattern.decided_by_shape() && lambda.shape.fits(&shape),
+                // Its parameters' types are known only at each call, so no
+                // callable type can be decided for it.
+                Ty::Lambda(_) => true,
                 Ty::Any => !pattern.decided_by_shape(),
                 _ => false,
             };
@@ -232,6 +233,11 @@ impl Checker {
                     .with_help(
                         "give the value its callable type where it is made, rather than `Any`",
                     ),
+                Ty::Lambda(_) => diagnostic
+                    .with_note(format!(
+                        "the value can be `{member}`, a lambda whose parameters' types each call decides"
+                    ))
+                    .with_help("write the types of the lambda's parameters"),
                 other => diagnostic
                     .with_note(format!("the value can also be `{other}`, which is called the same way"))
                     .with_note(

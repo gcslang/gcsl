@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let f = if true { (a, b) => a + b } else { 1 }\\nmatch f { (Never, Never): Any => \\\"fn\\\"; else => \\\"other\\\" }\")"
+---
+error: whether a value is `(Never, Never): Any` cannot be decided while the program runs
+  ╭▸ input:2:11
+  │
+2 │ match f { (Never, Never): Any => "fn"; else => "other" }
+  │           ━━━━━━━━━━━━━━━━━━━
+  │
+  ├ note: the value can be `(a, b) => …`, a lambda whose parameters' types each call decides
+  ╰ help: write the types of the lambda's parameters
