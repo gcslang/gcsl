@@ -65,6 +65,8 @@ fn nothing_is_kept_once_the_value_is_dropped() {
         // Values nobody needs are never computed, and still freed.
         "let mut total = 0\nlet mut n = 0\nfor i in 0..1000 { total += i; n += 1 }\nn",
         "o = { a = 1; b = [1, 2, { c = 3 }] }\nx = for k, v in o { [k, v] }",
+        // Converted values share the originals', and are freed with them.
+        "let xs: List<{ a: Float }> = for i in 0..1000 { { a = i; b = i * 2 } }\nxs",
     ] {
         let (_, left) = measure(program);
         assert_eq!(left, 0, "`{program}` left {left} values alive");

@@ -322,7 +322,13 @@ impl Ty {
     /// Whether every value of this type is a value of `other`. An error
     /// fits anything, and anything fits an error.
     pub fn fits(&self, other: &Ty) -> bool {
-        self.fits_in(other, false)
+        self.fits_in(other, false, false)
+    }
+
+    /// Whether every value of this type is a value of `other` once an
+    /// integer where a float is expected is converted to one.
+    pub fn fits_converting(&self, other: &Ty) -> bool {
+        self.fits_in(other, false, true)
     }
 
     /// Whether every value of this type is a value of `other`, where an
@@ -330,26 +336,27 @@ impl Ty {
     /// union can drop this member in favor of `other` without losing what
     /// tells its members apart.
     pub fn fits_strictly(&self, other: &Ty) -> bool {
-        self.fits_in(other, true)
+        self.fits_in(other, true, false)
     }
 
-    fn fits_in(&self, other: &Ty, strict: bool) -> bool {
+    fn fits_in(&self, other: &Ty, strict: bool, convert: bool) -> bool {
+        let fits = |a: &Ty, b: &Ty| a.fits_in(b, strict, convert);
         match (self, other) {
             (Ty::Error, _) | (_, Ty::Error) | (Ty::Never, _) | (_, Ty::Any) => true,
-            (Ty::Union(members), _) => members.iter().all(|member| member.fits_in(other, strict)),
-            (_, Ty::Union(members)) => members.iter().any(|member| self.fits_in(member, strict)),
+            (Ty::Union(members), _) => members.iter().all(|member| fits(member, other)),
+            (_, Ty::Union(members)) => members.iter().any(|member| fits(self, member)),
             (Ty::Literal(literal), _) if literal.base() == *other => true,
-            (Ty::List(a), Ty::List(b)) => a.fits_in(b, strict),
+            (Ty::Int | Ty::Literal(Literal::Int(_)), Ty::Float) => convert,
+            (Ty::List(a), Ty::List(b)) => fits(a, b),
             (Ty::Tuple(a), Ty::Tuple(b)) => {
-                a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| a.fits_in(b, strict))
+                a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| fits(a, b))
             }
-            (Ty::Tuple(a), Ty::List(b)) => a.iter().all(|item| item.fits_in(b, strict)),
+            (Ty::Tuple(a), Ty::List(b)) => a.iter().all(|item| fits(item, b)),
             (Ty::Object(a), Ty::Object(b)) => {
                 (!strict || a.fields.len() == b.fields.len())
-                    && b.fields.iter().all(|(name, b_ty)| {
-                        a.field(name)
-                            .is_some_and(|(_, a_ty)| a_ty.fits_in(b_ty, strict))
-                    })
+                    && b.fields
+                        .iter()
+                        .all(|(name, b_ty)| a.field(name).is_some_and(|(_, a_ty)| fits(a_ty, b_ty)))
             }
             (Ty::Function(a), Ty::Function(b)) => a.fits(b),
             _ => self == other,

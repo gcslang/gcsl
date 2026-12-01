@@ -34,6 +34,7 @@
 
 mod block;
 mod control;
+mod convert;
 mod expr;
 mod flow;
 mod list;
@@ -224,21 +225,72 @@ impl Checker {
         }
     }
 
-    /// `typed` converted to `expected`, if it fits: unchanged, or an `Int`
-    /// converted to a `Float`. `None` if it does not fit.
+    /// `typed` converted to `expected`, if it fits once integers are
+    /// converted to floats: an integer where a float is expected becomes
+    /// one, and an object loses the fields `expected` does not list. `None`
+    /// if it does not fit. See [`convert`](crate::convert).
     fn convert(&mut self, typed: Typed, expected: &Ty, span: Span) -> Option<Typed> {
-        if typed.ty.fits(expected) {
+        self.convert_with(typed, expected, span, true)
+    }
+
+    /// `typed` converted to `expected` as [`convert`](Self::convert) does,
+    /// but without losing fields: for a value that replaces a field, which
+    /// keeps its own type.
+    fn promote(&mut self, typed: Typed, expected: &Ty, span: Span) -> Option<Typed> {
+        self.convert_with(typed, expected, span, false)
+    }
+
+    fn convert_with(
+        &mut self,
+        typed: Typed,
+        expected: &Ty,
+        span: Span,
+        strip: bool,
+    ) -> Option<Typed> {
+        if !typed.ty.fits_converting(expected) {
+            return None;
+        }
+        let Some(coercion) = convert::coercion(&typed.ty, expected, strip) else {
             return Some(typed);
-        }
-        if typed.ty.num_kind() == Some(gcsl2_runtime::ir::NumKind::Int) && *expected == Ty::Float {
-            let node = typed
-                .node
-                .map(|node| self.add(NodeKind::IntToFloat(node), span));
-            return Some(Typed {
-                node,
-                ty: Ty::Float,
-            });
-        }
-        None
+        };
+        let ty = if strip {
+            expected.clone()
+        } else {
+            promoted(&typed.ty, expected)
+        };
+        let node = typed.node.map(|node| {
+            let kind = match coercion {
+                // The common case, which needs nothing shared.
+                gcsl2_runtime::ir::Coercion::Float
+                    if typed.ty.num_kind() == Some(gcsl2_runtime::ir::NumKind::Int) =>
+                {
+                    NodeKind::IntToFloat(node)
+                }
+                coercion => NodeKind::Coerce(node, std::sync::Arc::new(coercion)),
+            };
+            self.add(kind, span)
+        });
+        Some(Typed { node, ty })
+    }
+}
+
+/// `ty` with its integers that `expected` takes as floats made floats.
+fn promoted(ty: &Ty, expected: &Ty) -> Ty {
+    match (ty, expected) {
+        (Ty::Int | Ty::Literal(ty::Literal::Int(_)), _) if !Ty::Int.fits(expected) => Ty::Float,
+        (Ty::Object(object), Ty::Object(target)) => Ty::Object(std::sync::Arc::new(ObjectTy::new(
+            object
+                .fields()
+                .iter()
+                .map(|(name, field)| {
+                    let field = match target.field(name) {
+                        Some((_, target)) => promoted(field, target),
+                        None => field.clone(),
+                    };
+                    (name.clone(), field)
+                })
+                .collect(),
+        ))),
+        _ => ty.clone(),
     }
 }

@@ -381,6 +381,37 @@ pub enum TypeTest {
     Literal(Value),
 }
 
+/// How a value is converted to a type it fits, so that it has exactly that
+/// type: an integer becomes a float where a float is expected, and an
+/// object loses the fields the type does not list. A conversion is driven
+/// by the type alone, so it can be applied to any value the checker lets
+/// through; a value it does not apply to is left as it is.
+///
+/// What is converted shares what it can with the original: a new object
+/// holds the original's lazy values, and a field or item that needs
+/// converting itself is converted only when it is first needed.
+#[derive(Clone, Debug)]
+pub enum Coercion {
+    /// An integer to the nearest float.
+    Float,
+    /// An object to one with exactly these fields, found by name, each
+    /// converted if it says.
+    Object {
+        /// The new object's shape.
+        shape: Arc<Shape>,
+        /// How each field is converted, in the shape's order.
+        fields: Vec<Option<Arc<Coercion>>>,
+    },
+    /// Each item of a list.
+    List(Arc<Coercion>),
+    /// The items of a list of known length, each converted if it says.
+    Tuple(Vec<Option<Arc<Coercion>>>),
+    /// One of several, chosen by the value: `Float` for an integer; for a
+    /// list, a `Tuple` of its length, otherwise a `List`; for an object, the
+    /// `Object` with the most fields that the object has every one of.
+    Union(Vec<Coercion>),
+}
+
 /// How an arm of a `match` decides whether it takes a value.
 #[derive(Clone, Debug)]
 pub enum ArmTest {
@@ -516,6 +547,8 @@ pub enum NodeKind {
         /// Where the field usually is.
         hint: u32,
     },
+    /// A value converted to the type it is given; see [`Coercion`].
+    Coerce(NodeId, Arc<Coercion>),
     /// Whether a list has `len` items.
     HasLength {
         /// The list.
@@ -559,6 +592,7 @@ impl NodeKind {
             | NodeKind::Is(_, operand)
             | NodeKind::CheckLength { list: operand, .. }
             | NodeKind::HasLength { list: operand, .. }
+            | NodeKind::Coerce(operand, _)
             | NodeKind::FieldNamed {
                 object: operand, ..
             }

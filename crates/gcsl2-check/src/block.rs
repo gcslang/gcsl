@@ -514,7 +514,7 @@ impl Checker {
             typed.node = None;
         }
         if let Some(expected) = &spread_ty {
-            match self.convert(typed.clone(), expected, value_span) {
+            match self.promote(typed.clone(), expected, value_span) {
                 Some(converted) => typed = converted,
                 None => {
                     let spread = self.scopes.current().fields[replaced.expect("replaced")]

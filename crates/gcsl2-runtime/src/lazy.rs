@@ -31,7 +31,9 @@
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::ir::{BodyId, Slot, SlotRef};
+use gcsl2_diagnostics::Span;
+
+use crate::ir::{BodyId, Coercion, Slot, SlotRef};
 use crate::value::Value;
 
 /// A value that may not be computed yet. Clones share it: computing one
@@ -53,6 +55,14 @@ pub(crate) enum State {
         slot: Slot,
         env: Box<[Lazy]>,
     },
+    /// Not computed: `source` converted, once it is computed, with
+    /// `coercion`. A failure to convert is reported at `span`. `source` is
+    /// only taken out to be dropped or computed.
+    Coerce {
+        source: Option<Lazy>,
+        coercion: Arc<Coercion>,
+        span: Span,
+    },
     /// Being computed.
     Running,
     /// Computed.
@@ -61,8 +71,10 @@ pub(crate) enum State {
 
 impl Drop for State {
     fn drop(&mut self) {
-        if let State::Pending { env, .. } = self {
-            dismantle(std::mem::take(env).into_vec());
+        match self {
+            State::Pending { env, .. } => dismantle(std::mem::take(env).into_vec()),
+            State::Coerce { source, .. } => dismantle(source.take().into_iter().collect()),
+            State::Running | State::Done(_) => {}
         }
     }
 }
@@ -86,6 +98,15 @@ impl Lazy {
         Self::new(State::Done(value))
     }
 
+    /// `source`, converted with `coercion` when it is first needed.
+    pub(crate) fn coerce(source: Lazy, coercion: Arc<Coercion>, span: Span) -> Self {
+        Self::new(State::Coerce {
+            source: Some(source),
+            coercion,
+            span,
+        })
+    }
+
     /// The state, locked.
     pub(crate) fn lock(&self) -> MutexGuard<'_, State> {
         // A lock is only held to read or replace the state, which cannot
@@ -100,7 +121,7 @@ impl Lazy {
     pub(crate) fn value(&self) -> Option<Value> {
         match &*self.lock() {
             State::Done(value) => Some(value.clone()),
-            State::Pending { .. } | State::Running => None,
+            State::Pending { .. } | State::Coerce { .. } | State::Running => None,
         }
     }
 
@@ -127,6 +148,7 @@ impl fmt::Debug for Lazy {
         match self.0.state.try_lock().as_deref() {
             Ok(State::Done(value)) => write!(f, "Lazy({value:?})"),
             Ok(State::Pending { slot, .. }) => write!(f, "Lazy(pending {slot:?})"),
+            Ok(State::Coerce { .. }) => f.write_str("Lazy(converting)"),
             Ok(State::Running) => f.write_str("Lazy(running)"),
             Err(_) => f.write_str("Lazy(locked)"),
         }
@@ -150,6 +172,7 @@ pub(crate) fn dismantle(mut values: Vec<Lazy>) {
             .expect("a lazy value's lock is never poisoned");
         match state {
             State::Pending { env, .. } => values.extend(std::mem::take(env).into_vec()),
+            State::Coerce { source, .. } => values.extend(source.take()),
             State::Done(value) => {
                 values.extend(std::mem::replace(value, Value::None).into_parts());
             }

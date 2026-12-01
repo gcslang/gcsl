@@ -529,6 +529,56 @@ fn written_types() {
 }
 
 #[test]
+fn extra_fields_are_stripped() {
+    programs(&[
+        (
+            "let c: { width: Int } = { width = 2; height = 3 }\nc",
+            "{ width = 2 }",
+        ),
+        // A value always has exactly the fields its type says.
+        (
+            "let c: { width: Int } = { width = 2; height = 3 }\nfor k, _v in c { k }",
+            "[\"width\"]",
+        ),
+        (
+            "let c: { width: Int } = { width = 2; height = 3 }\n{ ...c; depth = 1 }",
+            "{ width = 2; depth = 1 }",
+        ),
+        // Inside lists and other objects too.
+        (
+            "let xs: List<{ a: Int }> = [{ a = 1; b = 2 }, { a = 3; c = 4 }]\nxs",
+            "[{ a = 1 }, { a = 3 }]",
+        ),
+        (
+            "let o: { inner: { a: Int } } = { inner = { a = 1; b = 2 }; other = 3 }\no",
+            "{ inner = { a = 1 } }",
+        ),
+        // Into the member of a union that the object fits best.
+        (
+            "let s: { kind: \"git\"; url: String } | { kind: \"tar\"; path: String } = { kind = \"tar\"; path = \"p\"; extra = 1 }\ns",
+            "{ kind = \"tar\"; path = \"p\" }",
+        ),
+        // An integer where a float is expected becomes one, anywhere.
+        ("let f: Float? = 1\nf", "1.0"),
+        ("let p: [Float, Int] = [1, 2]\np", "[1.0, 2]"),
+        ("let v: Int | Float = 1\nv", "1"),
+        // A changed binding with a written type keeps it.
+        (
+            "let mut c: { a: Int } = { a = 1 }\nlet before = c\nc := { a = 2; b = 3 }\n[before, c]",
+            "[{ a = 1 }, { a = 2 }]",
+        ),
+        // Stripping computes nothing: the object shares the original's
+        // values.
+        ("let o: { a: Int } = { a = 1; b = 1 // 0 }\no", "{ a = 1 }"),
+        // A field replaced by a spread keeps the new value's own fields.
+        (
+            "{ ...{ config = { a = 1 } }; config = { a = 2; b = 3 } }",
+            "{ config = { a = 2; b = 3 } }",
+        ),
+    ]);
+}
+
+#[test]
 fn testing_against_object_and_tuple_types() {
     programs(&[
         (

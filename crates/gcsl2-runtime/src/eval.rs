@@ -20,12 +20,14 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
+use gcsl2_diagnostics::Span;
+
 use crate::error::{ArithError, ErrorKind, EvalError, Sequence};
 use crate::float::Float;
 use crate::int::Int;
 use crate::ir::{
-    ArithOp, ArmTest, BodyId, CmpKind, CmpOp, ContainsKind, ExitKind, FieldSource, Iterate,
-    JoinKind, ListSource, NodeId, NodeKind, NumKind, Program, Slot, TypeTest,
+    ArithOp, ArmTest, BodyId, CmpKind, CmpOp, Coercion, ContainsKind, ExitKind, FieldSource,
+    Iterate, JoinKind, ListSource, NodeId, NodeKind, NumKind, Program, Slot, TypeTest,
 };
 use crate::lazy::{Env, Lazy, State, capture};
 use crate::value::{FieldName, List, Object, Range, Shape, Value};
@@ -110,6 +112,9 @@ enum Task {
     /// Take the object on the top of the value stack and push the value of
     /// the field that node `NodeId`, a `FieldNamed`, reads.
     GetFieldNamed(NodeId),
+    /// Take the value on the top of the value stack and push it converted,
+    /// reporting a failure at the span.
+    Convert(Arc<Coercion>, Span),
 }
 
 /// A loop being run.
@@ -281,6 +286,11 @@ impl<'p> Machine<'p> {
                     self.force(&lazy);
                 }
                 Task::MatchFrom(id, from, value) => self.match_from(id, from, value),
+                Task::Convert(coercion, span) => {
+                    let value = self.pop();
+                    let value = convert(&coercion, value, span)?;
+                    self.values.push(value);
+                }
                 Task::MatchGuard(id, arm, value) => {
                     if boolean(self.pop()) {
                         let NodeKind::Match { arms, .. } = &self.program.node(id).kind else {
@@ -590,6 +600,21 @@ impl<'p> Machine<'p> {
                     captures: body.captures(slot),
                     values,
                 });
+            }
+            State::Coerce {
+                source,
+                coercion,
+                span,
+            } => {
+                let source = source
+                    .take()
+                    .expect("a value being converted has its source");
+                let (coercion, span) = (coercion.clone(), *span);
+                *state = State::Running;
+                drop(state);
+                self.tasks.push(Task::Fill(lazy.clone()));
+                self.tasks.push(Task::Convert(coercion, span));
+                self.force(&source);
             }
             State::Running => {
                 unreachable!("a value never depends on itself: bindings refer only to earlier ones")
@@ -937,6 +962,10 @@ impl<'p> Machine<'p> {
                     .collect();
                 Ok(Value::Object(Object::new(object.shape.clone(), fields)))
             }
+            NodeKind::Coerce(_, coercion) => {
+                let value = self.pop();
+                convert(coercion, value, node.span)
+            }
             NodeKind::Not(_) => Ok(Value::Bool(!boolean(self.pop()))),
             NodeKind::Neg(NumKind::Int, _) => Ok(Value::Int(int(self.pop()).neg())),
             NodeKind::Neg(NumKind::Float, _) => Ok(Value::Float(float(self.pop()).neg())),
@@ -1018,6 +1047,96 @@ fn run<'p>(
         values: capture(captures, &slots, outer_captures, outer),
     };
     (slots.into_boxed_slice(), env)
+}
+
+/// `value` converted with `coercion`, which leaves a value it does not
+/// apply to as it is. A failure is reported at `span`.
+fn convert(coercion: &Coercion, value: Value, span: Span) -> Result<Value, EvalError> {
+    Ok(match (coercion, value) {
+        (Coercion::Float, Value::Int(value)) => {
+            let value = value.to_f64().map_err(|kind| EvalError {
+                kind: kind.into(),
+                span,
+            })?;
+            Value::Float(Float::new(value).expect("conversion gives a finite float"))
+        }
+        (Coercion::Object { shape, fields }, Value::Object(object)) => {
+            let lazies: Vec<Lazy> = shape
+                .fields()
+                .iter()
+                .zip(fields)
+                .enumerate()
+                .map(|(hint, (name, field))| {
+                    let hint = u32::try_from(hint).expect("fewer than 2 ** 32 fields");
+                    let index = field_index(&object, &name.name, hint)
+                        .expect("the checker guarantees the field");
+                    let lazy = object.fields()[index].clone();
+                    match field {
+                        Some(field) => Lazy::coerce(lazy, field.clone(), span),
+                        None => lazy,
+                    }
+                })
+                .collect();
+            Value::Object(Object::new(shape.clone(), lazies.into_boxed_slice()))
+        }
+        (Coercion::List(item), Value::List(list)) => Value::List(List::new(
+            list.items()
+                .iter()
+                .map(|lazy| Lazy::coerce(lazy.clone(), item.clone(), span))
+                .collect::<Vec<_>>(),
+        )),
+        (Coercion::Tuple(items), Value::List(list)) if items.len() == list.len() => {
+            Value::List(List::new(
+                list.items()
+                    .iter()
+                    .zip(items)
+                    .map(|(lazy, item)| match item {
+                        Some(item) => Lazy::coerce(lazy.clone(), item.clone(), span),
+                        None => lazy.clone(),
+                    })
+                    .collect::<Vec<_>>(),
+            ))
+        }
+        (Coercion::Union(members), value) => match choose_coercion(members, &value) {
+            Some(member) => return convert(member, value, span),
+            None => value,
+        },
+        (_, value) => value,
+    })
+}
+
+/// Which of a union's conversions applies to `value`, if any.
+fn choose_coercion<'c>(members: &'c [Coercion], value: &Value) -> Option<&'c Coercion> {
+    match value {
+        Value::Int(_) => members
+            .iter()
+            .find(|member| matches!(member, Coercion::Float)),
+        Value::List(list) => members
+            .iter()
+            .find(|member| matches!(member, Coercion::Tuple(items) if items.len() == list.len()))
+            .or_else(|| {
+                members
+                    .iter()
+                    .find(|member| matches!(member, Coercion::List(_)))
+            }),
+        // The first of those with the most fields: reversed, since
+        // `max_by_key` keeps the last.
+        Value::Object(object) => members
+            .iter()
+            .rev()
+            .filter(|member| match member {
+                Coercion::Object { shape, .. } => shape
+                    .fields()
+                    .iter()
+                    .all(|name| field_index(object, &name.name, 0).is_some()),
+                _ => false,
+            })
+            .max_by_key(|member| match member {
+                Coercion::Object { shape, .. } => shape.fields().len(),
+                _ => 0,
+            }),
+        _ => None,
+    }
 }
 
 /// Where the field `name` is in `object`, looking first at `hint`.
