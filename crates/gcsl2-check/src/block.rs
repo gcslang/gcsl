@@ -307,6 +307,9 @@ impl Checker {
         // The guards that run before the block gives its value, unless the
         // control plan runs them.
         let mut guards: Vec<SlotAt> = Vec::new();
+        // Where the narrowings that guards taught were added, and how many:
+        // they hold only in this block, which runs its guards.
+        let mut taught: Vec<(usize, usize)> = Vec::new();
         for (index, statement) in statements.iter().enumerate() {
             if self.diverging && !diverging_before && !unreachable_reported {
                 let end = statements
@@ -352,7 +355,16 @@ impl Checker {
                     self.begin_errors();
                     self.guard_facts = None;
                     let typed = stmt.expr().map_or(Typed::ERROR, |expr| self.expr(&expr));
-                    let guard_facts = self.guard_facts.take();
+                    // Only an `if` or an `assert` that is the statement
+                    // itself teaches what holds after it: one inside
+                    // another expression may never run.
+                    let guard_facts = self.guard_facts.take().filter(|_| {
+                        matches!(
+                            stmt.expr()
+                                .map(|expr| crate::function::unparenthesized(&expr)),
+                            Some(Expr::If(_) | Expr::Assert(_))
+                        )
+                    });
                     let errors = self.end_errors();
                     self.control = false;
                     let throws = errors.can_throw();
@@ -384,6 +396,7 @@ impl Checker {
                             guards.push(slot);
                         }
                         if let Some(facts) = guard_facts {
+                            taught.push((self.narrowings.len(), facts.len()));
                             self.assume(&facts);
                         }
                     }
@@ -435,6 +448,13 @@ impl Checker {
         // A block that always leaves a loop's iteration gives no value.
         if self.diverging && !diverging_before {
             typed.ty = Ty::Never;
+        }
+        // What its guards taught holds only in it: code after it may run
+        // though it never does.
+        for (start, count) in taught.into_iter().rev() {
+            if start + count <= self.narrowings.len() {
+                self.narrowings.drain(start..start + count);
+            }
         }
         typed
     }

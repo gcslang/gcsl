@@ -318,3 +318,17 @@ fn definitions_that_call_each_other_throw_what_each_throws() {
         "{program}b = try odd(1) catch err {{ Error::Message => false }}"
     )));
 }
+
+#[test]
+fn narrowing_holds_only_where_the_guard_has_run() {
+    // A block whose guard teaches `x != none` may never run, so after it
+    // nothing is known.
+    insta::assert_snapshot!(failure(
+        "fn f(x: Int?): Int { let _v = { assert x != none; 1 }; x + 1 }\ny = f(none)"
+    ));
+    // Nor does an `if` inside another expression teach anything: an
+    // argument is computed only if the callee needs it.
+    insta::assert_snapshot!(failure(
+        "fn g(v: Int): {} { assert v >= 0 }\nfn f(x: Int?): Int { g(if x == none { throw \"no\" } else { 1 }); x + 1 }\ny = f(none)"
+    ));
+}

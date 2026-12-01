@@ -132,6 +132,7 @@ impl Checker {
     /// `assert condition`, perhaps with a message, or an error to throw in
     /// place of `Error::Assertion`, after a comma.
     pub(crate) fn assert_expr(&mut self, expr: &AssertExpr) -> Typed {
+        self.guard_facts = None;
         let span = self.span(expr.syntax());
         let Some(condition_expr) = expr.condition() else {
             return Typed::ERROR;

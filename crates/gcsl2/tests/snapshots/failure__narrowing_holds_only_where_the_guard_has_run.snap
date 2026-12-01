@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/failure.rs
+expression: "failure(\"fn f(x: Int?): Int { let _v = { assert x != none; 1 }; x + 1 }\\ny = f(none)\")"
+---
+error: `+` works on numbers, strings and lists, not `Int | None`
+  ╭▸ input:1:56
+  │
+1 │ fn f(x: Int?): Int { let _v = { assert x != none; 1 }; x + 1 }
+  ╰╴                                                       ━ this is `Int | None`
