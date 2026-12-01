@@ -161,6 +161,7 @@ pub fn check(file: FileId, parse: &Parse, prelude: Option<(FileId, &Parse)>) -> 
         dispatches: std::collections::HashMap::new(),
         prelude_span: Span::new(file, gcsl2_diagnostics::TextRange::default()),
         method_callee: None,
+        pending_bounds: Vec::new(),
     };
     let statements: Vec<_> = root.statements().collect();
     let span = checker.span(root.syntax());
@@ -343,6 +344,23 @@ pub(crate) struct Checker {
     prelude_span: Span,
     /// Where a method is read as what a call calls.
     method_callee: Option<Span>,
+    /// The bounds that hold a trait that types given in type declarations
+    /// must fit, checked once every `impl` is known.
+    pending_bounds: Vec<PendingBound>,
+}
+
+/// A type given to a type parameter whose bound holds a trait, before the
+/// trait's meaning is known: it is checked once every `impl` is.
+pub(crate) struct PendingBound {
+    /// The type parameter.
+    param: std::sync::Arc<str>,
+    /// The type it is a parameter of.
+    owner: std::sync::Arc<str>,
+    /// The type given, and the bound it must fit.
+    arg: Ty,
+    bound: Ty,
+    /// Where the type given is written.
+    span: Span,
 }
 
 impl Checker {

@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"type Box<T: ToString> = { v: T }\\ntype B = Box<{ a: Int }>\\ntype C = Box<Int>\\nlet c: C = { v = 1 }\\nc\")"
+---
+error: `T` must fit inside `ToString`, but this is `{ a: Int }`
+  ╭▸ input:2:14
+  │
+2 │ type B = Box<{ a: Int }>
+  │              ━━━━━━━━━━
+  │
+  ╰ note: it is a type parameter of `Box`

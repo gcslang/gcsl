@@ -627,21 +627,24 @@ impl Checker {
                 let mut ok = true;
                 for ((param, arg), written) in def.params.iter().zip(&checked).zip(args) {
                     let bound = param.bound().substitute(&map);
+                    let at = self.span(written.syntax());
+                    // A trait's meaning is known once every `impl` is: a
+                    // bound that holds one is checked then.
+                    if !self.traits_ready && holds_trait(&bound) {
+                        if report {
+                            self.pending_bounds.push(crate::PendingBound {
+                                param: param.name.clone(),
+                                owner: def.name.clone(),
+                                arg: arg.clone(),
+                                bound,
+                                span: at,
+                            });
+                        }
+                        continue;
+                    }
                     if !arg.fits(&bound) {
                         if report {
-                            self.report(
-                                Diagnostic::error(
-                                    format!(
-                                        "{} must fit inside `{bound}`, but this is `{arg}`",
-                                        quoted(&param.name)
-                                    ),
-                                    self.span(written.syntax()),
-                                )
-                                .with_note(format!(
-                                    "it is a type parameter of {}",
-                                    quoted(&def.name)
-                                )),
-                            );
+                            self.report_bound(&param.name, &def.name, arg, &bound, at);
                         }
                         ok = false;
                     }
@@ -650,6 +653,28 @@ impl Checker {
             }
             _ => unreachable!("only types that take types get here"),
         }
+    }
+
+    /// Reports that `arg`, written at `span`, does not fit `bound`, the
+    /// bound of the type parameter `param` of `owner`.
+    pub(crate) fn report_bound(
+        &mut self,
+        param: &str,
+        owner: &str,
+        arg: &Ty,
+        bound: &Ty,
+        span: Span,
+    ) {
+        self.report(
+            Diagnostic::error(
+                format!(
+                    "{} must fit inside `{bound}`, but this is `{arg}`",
+                    quoted(param)
+                ),
+                span,
+            )
+            .with_note(format!("it is a type parameter of {}", quoted(owner))),
+        );
     }
 
     /// The enum `name`, written at `span`; `None`, having reported it, if it
@@ -1165,6 +1190,32 @@ pub(crate) fn shown_name(name: &str) -> String {
         .map(|part| name::display(part).into_owned())
         .collect::<Vec<_>>()
         .join("::")
+}
+
+/// Whether `ty` holds a trait anywhere in its structure.
+fn holds_trait(ty: &Ty) -> bool {
+    match ty {
+        Ty::Named(named) => named.def.is_trait() || named.args.iter().any(holds_trait),
+        Ty::Union(members) | Ty::Tuple(members) => members.iter().any(holds_trait),
+        Ty::List(element) | Ty::Type(element) | Ty::Exact(element) => holds_trait(element),
+        Ty::Object(object) => {
+            object.fields().iter().any(|(_, field)| holds_trait(field))
+                || object
+                    .keyed_fields()
+                    .iter()
+                    .any(|(_, field)| holds_trait(field))
+                || object
+                    .rests()
+                    .iter()
+                    .any(|(key, value)| holds_trait(key) || holds_trait(value))
+        }
+        Ty::Function(function) => {
+            function.params.iter().any(|param| holds_trait(&param.ty))
+                || holds_trait(&function.result)
+        }
+        Ty::Var(var) => holds_trait(var.bound()),
+        _ => false,
+    }
 }
 
 /// Whether `ty` refers, outside any structure, to a declaration on `path`,

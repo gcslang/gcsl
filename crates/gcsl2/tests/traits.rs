@@ -470,6 +470,7 @@ failures! {
     method_that_not_every_value_has: "impl Int { fn twice(): Int { this * 2 } }\nlet x: Int | String = 1\nx.twice()",
     method_on_any: "let x: Any = 1\nx.toString()",
     constructing_a_trait: "ToString{ 3 }",
+    type_given_in_a_declaration_that_does_not_implement_a_bound: "type Box<T: ToString> = { v: T }\ntype B = Box<{ a: Int }>\ntype C = Box<Int>\nlet c: C = { v = 1 }\nc",
     trait_whose_impls_are_for_itself: "type A = trait { fn a(): Int }\ntype B = trait { fn b(): Int }\nimpl A for B { fn a(): Int { 1 } }\nimpl B for A { fn b(): Int { 2 } }\n1",
     method_that_takes_this_read_without_a_call: "type Ordered = trait { fn compare(other: This): Int }\nimpl Ordered for Int { fn compare(_other: This): Int { 0 } }\nimpl Ordered for String { fn compare(_other: This): Int { 0 } }\nfn f<T: Ordered>(a: T) { a.compare }\nf(1)",
 }

@@ -634,6 +634,17 @@ impl Checker {
             for (member, span) in members {
                 self.check_member_implements(&member, span);
             }
+            for pending in std::mem::take(&mut self.pending_bounds) {
+                if !pending.arg.fits(&pending.bound) {
+                    self.report_bound(
+                        &pending.param,
+                        &pending.owner,
+                        &pending.arg,
+                        &pending.bound,
+                        pending.span,
+                    );
+                }
+            }
         } else {
             self.index_methods();
         }
