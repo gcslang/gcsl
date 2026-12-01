@@ -176,6 +176,42 @@ x",
 }
 
 #[test]
+fn a_trait_has_its_members_whatever_its_impls() {
+    values(&[
+        // A default method can call another member before any `impl`.
+        (
+            "type Ordered = trait {
+    fn compare(other: This): Int
+    fn max(other: This): This { if this.compare(other) > 0 { this } else { other } }
+}
+let x = 1
+x",
+            "1",
+        ),
+        // Through the trait, the trait's method is called, not another of
+        // the same name.
+        (
+            "type Named = trait { fn name(): String }
+impl Named for { id: Int } { fn name(): String { \"named\" } }
+type Tagged = distinct { id: Int }
+impl Tagged { fn name(): String { \"tagged\" } }
+fn call(x: Named): String { x.name() }
+let x = [call({ id = 1 }), Tagged{ id = 1 }.name()]
+x",
+            r#"["named", "tagged"]"#,
+        ),
+        // A generic member.
+        (
+            "type Mapper = trait { fn apply<U>(f: (Int): U): U }
+impl Mapper for Int { fn apply<U>(f: (Int): U): U { f(this) } }
+let x = 3.apply(n => \"n{n}\")
+x",
+            r#""n3""#,
+        ),
+    ]);
+}
+
+#[test]
 fn a_trait_as_a_type() {
     values(&[
         // Any value whose type implements it, whose method is found when

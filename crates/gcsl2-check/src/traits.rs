@@ -44,6 +44,12 @@
 //! whether that is a distinct type, an enum's member, an object told by
 //! its fields or a built-in type.
 //!
+//! A value whose type is a trait, or a type parameter or an enum bounded by
+//! one, has the trait's members, typed as the trait writes them, whatever
+//! `impl`s there are, and a call finds the method among that trait's
+//! `impl`s alone. So a default method can call another member before any
+//! `impl` is written.
+//!
 //! A method of a trait that takes `This` is given a value of the type of
 //! the value it is called on. When the call is found while the program
 //! runs, the type parameter the call was checked with can stand for a
