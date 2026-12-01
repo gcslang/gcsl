@@ -299,6 +299,9 @@ pub enum ExitKind {
     Skip,
     /// It stops the loop, as `break` does.
     Stop,
+    /// It stops the loop and returns from the callable around it, as
+    /// `return` does: its value is the one returned.
+    Return,
 }
 
 /// One way an iteration of a loop can end.
@@ -327,7 +330,8 @@ pub struct Exit {
 ///
 /// The loop's value is an object whose fields are the carried bindings'
 /// values when it stopped, in order, then the list of values it collected
-/// if it collects.
+/// if it collects, then, if it can return, whether it returned and the
+/// value it returned, or `none`.
 #[derive(Clone, Debug)]
 pub struct LoopNode {
     /// What it iterates.
@@ -346,6 +350,8 @@ pub struct LoopNode {
     pub exits: Vec<Exit>,
     /// Whether it collects values into a list.
     pub collect: bool,
+    /// Whether an exit can return from the callable around it.
+    pub returns: bool,
 }
 
 /// A node: what it computes and where it came from.

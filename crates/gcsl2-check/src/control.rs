@@ -457,7 +457,7 @@ impl Checker {
     }
 
     /// `for x in xs if c { … }`.
-    pub(crate) fn for_expr(&mut self, expr: &ForExpr) -> Typed {
+    pub(crate) fn for_expr(&mut self, expr: &ForExpr, statement: bool) -> Typed {
         let span = self.span(expr.syntax());
         let patterns = expr.patterns();
         let iterable_expr = expr.iterable();
@@ -548,16 +548,16 @@ impl Checker {
             items,
             filter: expr.filter(),
         };
-        self.run_loop(spec, expr.body(), span)
+        self.run_loop(spec, expr.body(), span, statement)
     }
 
     /// `while c { … }`.
-    pub(crate) fn while_expr(&mut self, expr: &WhileExpr) -> Typed {
+    pub(crate) fn while_expr(&mut self, expr: &WhileExpr, statement: bool) -> Typed {
         let span = self.span(expr.syntax());
         let spec = LoopSpec::While {
             condition: expr.condition(),
         };
-        self.run_loop(spec, expr.body(), span)
+        self.run_loop(spec, expr.body(), span, statement)
     }
 
     /// The bindings from outside `nodes` that code in them assigns to:
@@ -616,7 +616,17 @@ impl Checker {
     /// is far more than a loop whose types do stop needs, unless it chains
     /// that many bindings through one another. A binding still growing
     /// then is reported, and has the type of an error.
-    fn run_loop(&mut self, spec: LoopSpec, body: Option<BlockExpr>, span: Span) -> Typed {
+    ///
+    /// A `return` in the body stops the loop, and returns from the callable
+    /// around it: after the loop, which must be a statement there, the
+    /// callable's body, or the loop around this one, ends too if it did.
+    fn run_loop(
+        &mut self,
+        spec: LoopSpec,
+        body: Option<BlockExpr>,
+        span: Span,
+        statement: bool,
+    ) -> Typed {
         let mut parts: Vec<&SyntaxNode> = body.iter().map(BlockExpr::syntax).collect();
         let filter = match &spec {
             LoopSpec::For { filter, .. } => filter.as_ref(),
@@ -746,6 +756,7 @@ impl Checker {
             version.read = true;
             self.set_version(*id, version);
         }
+        self.after_returns(&context, loop_slot, collect, statement, span);
 
         if !collect {
             return self.empty_object(span);
@@ -757,6 +768,64 @@ impl Checker {
         let load = self.load(loop_slot, span);
         let field = u32::try_from(context.carried.len()).expect("fewer than 2 ** 32 bindings");
         Typed::new(self.add(NodeKind::Field(load, field), span), ty)
+    }
+
+    /// After a loop at `span` whose iterations can return, in `context`,
+    /// whose value is in `loop_slot`: if it returned, what is around it
+    /// returns too, with the value it returned. The loop must be a
+    /// `statement` for that.
+    fn after_returns(
+        &mut self,
+        context: &LoopContext,
+        loop_slot: Option<SlotAt>,
+        collect: bool,
+        statement: bool,
+        span: Span,
+    ) {
+        let returns: Vec<&ExitPlan> = context
+            .exits
+            .iter()
+            .filter(|exit| exit.kind == ExitKind::Return)
+            .collect();
+        if returns.is_empty() {
+            return;
+        }
+        if !statement {
+            for exit in &returns {
+                self.report(
+                    Diagnostic::error(
+                        "`return` can only leave a loop that is a statement",
+                        exit.span,
+                    )
+                    .with_label(span, "this loop is used as a value")
+                    .with_help("collect the loop's values first, then return after it"),
+                );
+            }
+            return;
+        }
+        let ty = Ty::union(returns.iter().map(|exit| exit.ty.clone()));
+        let at = u32::try_from(context.carried.len() + usize::from(collect))
+            .expect("fewer than 2 ** 32 bindings");
+        let field = |this: &mut Self, index: u32| {
+            loop_slot.map(|loop_slot| {
+                let load = this.load(loop_slot, span);
+                let node = this.add(NodeKind::Field(load, index), span);
+                this.slot(node)
+            })
+        };
+        let returned = field(self, at);
+        let value = field(self, at + 1);
+        // What is around the loop: a callable's body, which ends there, or
+        // another loop, which returns too.
+        let kind = if self.loops.last().is_some_and(|outer| outer.callable) {
+            ExitKind::Stop
+        } else {
+            ExitKind::Return
+        };
+        self.plan_open(true);
+        self.exit(kind, Some(value), ty, span);
+        let then = self.plan_close(true);
+        self.plan_branch(true, returned.map(Selector::If), vec![then, Vec::new()]);
     }
 
     /// Reports a binding the loop at `span` carries, whose type still grew
@@ -997,6 +1066,10 @@ impl Checker {
             control: control?,
             exits: exits?,
             collect,
+            returns: context
+                .exits
+                .iter()
+                .any(|exit| exit.kind == ExitKind::Return),
         };
         Some(self.add(NodeKind::Loop(Box::new(node)), span))
     }

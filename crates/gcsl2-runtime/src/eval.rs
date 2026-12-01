@@ -140,6 +140,8 @@ struct Looping {
     carried: Vec<Lazy>,
     /// The values collected so far.
     collected: Vec<Lazy>,
+    /// The value returned, if an iteration returned.
+    returned: Option<Lazy>,
 }
 
 /// What a loop has left to iterate.
@@ -583,6 +585,7 @@ impl<'p> Machine<'p> {
             items,
             carried,
             collected: Vec::new(),
+            returned: None,
         })));
     }
 
@@ -624,11 +627,16 @@ impl<'p> Machine<'p> {
             .map(|slot| slots[slot.index()].clone())
             .collect();
         if let Some(value) = exit.value {
-            looping.collected.push(slots[value.index()].clone());
+            let value = slots[value.index()].clone();
+            if exit.kind == ExitKind::Return {
+                looping.returned = Some(value);
+            } else {
+                looping.collected.push(value);
+            }
         }
         match exit.kind {
             ExitKind::Next | ExitKind::Skip => self.tasks.push(Task::LoopNext(looping)),
-            ExitKind::Stop => self.loop_finish(*looping),
+            ExitKind::Stop | ExitKind::Return => self.loop_finish(*looping),
         }
     }
 
@@ -642,6 +650,10 @@ impl<'p> Machine<'p> {
         let mut fields = looping.carried;
         if node.collect {
             fields.push(Lazy::done(Value::List(List::new(looping.collected))));
+        }
+        if node.returns {
+            fields.push(Lazy::done(Value::Bool(looping.returned.is_some())));
+            fields.push(looping.returned.unwrap_or_else(|| Lazy::done(Value::None)));
         }
         let names: Vec<FieldName> = (0..fields.len())
             .map(|index| {

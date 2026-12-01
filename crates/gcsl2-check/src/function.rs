@@ -1373,23 +1373,19 @@ impl Checker {
             Some(value) => self.expr(value),
             None => self.empty_object(span),
         };
-        match self.loops.last() {
-            None => {
-                self.report(Diagnostic::error(
-                    "`return` can only be used in a function or a lambda",
-                    span,
-                ));
-                return Typed::ERROR;
-            }
-            Some(context) if !context.callable => {
-                self.report(
-                    Diagnostic::error("`return` inside a loop is not available yet", span)
-                        .with_help("set a binding in the loop, and return after it"),
-                );
-                return Typed::ERROR;
-            }
-            Some(_) => {}
+        if !self.loops.iter().any(|context| context.callable) {
+            self.report(Diagnostic::error(
+                "`return` can only be used in a function or a lambda",
+                span,
+            ));
+            return Typed::ERROR;
         }
+        // In a loop, it ends the iteration, and the loop, which returns.
+        let kind = if self.loops.last().is_some_and(|context| context.callable) {
+            ExitKind::Stop
+        } else {
+            ExitKind::Return
+        };
         if !control {
             self.report(
                 Diagnostic::error("`return` can only be used as a statement", span).with_note(
@@ -1402,7 +1398,7 @@ impl Checker {
             .as_ref()
             .map_or(span, |value| self.span(value.syntax()));
         let slot = typed.node.map(|node| self.slot(node));
-        self.exit(ExitKind::Stop, Some(slot), typed.ty, value_span);
+        self.exit(kind, Some(slot), typed.ty, value_span);
         self.diverging = true;
         Typed::new(self.add(NodeKind::Unreachable, span), Ty::Never)
     }

@@ -745,6 +745,19 @@ fn results() {
             "[-1, 0, 1]",
         ),
         ("fn f() { return }\n[f()]", "[{}]"),
+        // `return` in a loop leaves the loop and the function.
+        (
+            "fn first-big(xs: List<Int>) { for x in xs { if x > 2 { return x } }\nnone }\n[first-big([1, 5, 7]), first-big([1])]",
+            "[5, none]",
+        ),
+        (
+            "fn find(grid: List<List<Int>>) { for row in grid { for x in row { if x < 0 { return x } } }\n0 }\n[find([[1, 2], [3, -4], [-5]]), find([[1]])]",
+            "[-4, 0]",
+        ),
+        (
+            "fn count-until(xs: List<Int>) { let mut n = 0\nfor x in xs { if x == 0 { return n }\nn += 1 }\n-1 }\n[count-until([3, 4, 0, 5]), count-until([1])]",
+            "[2, -1]",
+        ),
         // A declared result is exactly its type.
         ("fn f(): { a: Int } { { a = 1; b = 2 } }\nf()", "{ a = 1 }"),
         ("fn f(): Float { 1 }\nf()", "1.0"),
@@ -1457,7 +1470,7 @@ failures! {
     result_of_the_wrong_type: "fn f(): Int { \"a\" }",
     return_outside_a_function: "let x = return 1",
     return_in_an_expression: "fn f() { let x = return 1\nx }",
-    return_in_a_loop: "fn f() { for x in [1] { return x }\n0 }",
+    return_from_a_loop_used_as_a_value: "fn f(xs: List<Int>) { let ys = for x in xs { if x > 1 { return x }\nx }\nys }\nf([1])",
     break_in_a_function_in_a_loop: "for _i in [1] { fn g() { break } }",
     calling_a_number: "1(2)",
     definition_declared_twice: "fn f() { 1 }\nfn f() { 2 }\nf()",

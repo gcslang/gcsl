@@ -140,8 +140,19 @@ fn sign(x: Int) {
 [sign(-5), sign(0), sign(9)]    # [-1, 0, 1]
 ```
 
-`return` is a statement: it stands on its own in a body, or in a branch of
-an `if` or a `match` that does. It can't be used inside a loop yet.
+`return` is a statement: it stands on its own in a body, in a loop's body,
+or in a branch of an `if` or a `match` that does. In a loop, it leaves the
+loop and the function, so the loop must itself be a statement:
+
+```gcsl
+fn first-negative(numbers: List<Int>) {
+    for n in numbers {
+        if n < 0 { return n }
+    }
+    none
+}
+first-negative([3, -1, -7])    # -1
+```
 
 A function that calls itself, or calls another function that calls it,
 needs its result type written:
