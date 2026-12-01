@@ -132,8 +132,8 @@ first difference decides, and the items after it are never computed:
 ```
 
 Two lists of different item types can be compared, because both can be
-empty. Lists whose items are objects can't be compared yet, because
-objects can't.
+empty. Lists whose items are objects compare the objects by their fields;
+see [Objects](~gcsl2/language/objects).
 
 ## Looking for an item
 

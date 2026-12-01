@@ -79,7 +79,9 @@ let fetch = match source {
 Arms are separated by line breaks or `;`. An arm's type can be any type,
 such as:
 
-- a type name: `Int`, `Float`, `Bool`, `String`, or `None`;
+- a type name: `Int`, `Float`, `Bool`, `String`, `None`, or a declared
+  type's name, such as a distinct type or an enum's member,
+  `Toolchain::C`; see [Enums](~gcsl2/language/enums);
 - a literal: a number, a string, `true`, `false`, or `none`;
 - an object type, which takes objects with those fields, of those types:
   `{ kind: "git" }`;
@@ -137,7 +139,9 @@ error: this `match` does not handle every value
 
 An `Int` or a `String` matched against some literals still needs an arm
 for the rest, such as `Int` or `else`. Objects are handled member by
-member: with the sources above, an arm for each `kind` is enough.
+member: with the sources above, an arm for each `kind` is enough. A value
+of an enum's type always needs an `else` arm, because code elsewhere can
+add members to the enum.
 
 An arm that can never run, because the value is never of its type or the
 arms above took all of it, is a warning. An arm is not warned about when

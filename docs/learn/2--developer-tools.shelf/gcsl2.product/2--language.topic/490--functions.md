@@ -3,7 +3,8 @@ title: Functions
 type: reference
 description: How GCSL 2 defines functions with fn, passes arguments by
   position and by name, gives results and returns early, writes lambdas and
-  trailing blocks, and keeps calls lazy.
+  trailing blocks, takes types as parameters in generic functions, and keeps
+  calls lazy.
 related:
   - gcsl2/language/bindings
   - gcsl2/language/types
@@ -324,6 +325,63 @@ let r = apply(f => { seen += 1; f(1) + f(2) })
 
 Each lambda changes the bindings of the code that gives it: the one given
 to `apply` changes `seen`, and the one `apply` gives `g` changes `calls`.
+
+## Generic functions
+
+A function can take types as well as values. Its type parameters go in
+angle brackets after its name, and each call gives them types, worked out
+from the arguments. A generic function gives back what it was given, with
+every field and literal type it had:
+
+```gcsl
+fn ensure-jobs<T: { jobs: Int }>(package: T): T { package }
+let zlib = ensure-jobs({ name = "zlib"; jobs = 4 })
+zlib.name    # "zlib"
+```
+
+The same function written with `{ jobs: Int }` in place of `T` would
+give back an object with only `jobs`, since an argument becomes exactly
+its parameter's type.
+
+A type parameter can have a bound, written after a `:`. Each call's type
+for it must fit inside the bound, and the body can use a value of the
+parameter only as the bound allows. Without a bound, a parameter takes any
+type, and the body can only hold and pass on its values:
+
+```text
+error: `+` works on numbers, strings and lists, not `T`
+  ╭▸ input.gcsl:1:17
+  │
+1 │ fn f<T>(x: T) { x + 1 }
+  ╰╴                ━ this is a `T`
+```
+
+The body is checked once, against the bounds, rather than for each call,
+so a mistake in it is reported once, and a call never fails because of
+what its body does with the types it was given.
+
+A call can write the types instead, in angle brackets before its
+arguments: `id<Int>(2)`. A type that is worked out is the union of what
+the arguments give it, so `pair(1, "a")`, for
+`fn pair<T>(a: T, b: T): List<T>`, gives a `List<1 | "a">`.
+
+A result type can spread a type parameter, to give back what it was given
+with fields added or replaced:
+
+```gcsl
+fn mark-built<T>(package: T): { ...T; built: Bool } { { ...package; built = true } }
+mark-built({ name = "zlib"; jobs = 4 })    # { name = "zlib"; jobs = 4; built = true }
+```
+
+A spread type parameter takes only objects. An object made in the body
+isn't the type parameter itself, even if it spreads a value of it, so a
+function that adds a field must say so in its result type, as `mark-built`
+does.
+
+A generic function can only be called, or given its types: `id` alone
+isn't a value, but `id<Int>` is. A type parameter isn't a value either,
+and a value can't be tested against one with `is`, because the types a
+call gives aren't kept while the program runs.
 
 ## Calls are lazy
 

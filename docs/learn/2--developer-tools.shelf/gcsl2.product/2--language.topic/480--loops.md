@@ -33,9 +33,17 @@ file that ends in such a loop shows nothing.
 | A list | Each position and item | `for i, name in names` |
 | A range | Each integer | `for i in 0..10` |
 | A string | Each code point, as a string | `for c in "abc"` |
-| An object | Each field's name and value | `for key, value in config` |
+| An object | Each field's key and value | `for key, value in config` |
 
 An object needs both names. A range and a string take one name.
+
+An object's fields are taken in order. A field declared with a name has
+that name, as a string, for its key, and any other field has the value it
+was declared with, as [Objects](~gcsl2/language/objects#keys) explains:
+
+```gcsl
+for key, value in ({ [80] = "http"; name = "web" }) { [key, value] }    # [[80, "http"], ["name", "web"]]
+```
 
 A `{` after what is iterated always starts the body, so iterate a block
 written in place by putting it in parentheses:

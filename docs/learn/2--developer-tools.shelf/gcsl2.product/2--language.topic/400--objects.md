@@ -56,7 +56,7 @@ is its object, so the expression would never be used, and that is an
 error.
 
 Read a field with `.`: `window.width`. `"width" in window` tells whether
-an object has a field, and `for name, value in window` goes through its
+an object has a field, and `for key, value in window` goes through its
 fields in order; see [Loops](~gcsl2/language/loops). A `let` can take an
 object's fields as locals; see [Bindings](~gcsl2/language/bindings).
 
@@ -167,9 +167,71 @@ An object given a type with fewer fields keeps the functions the type
 lists, and they still read the fields they need from the object they came
 from.
 
+## Keys
+
+Each field has a key. A field declared with a name, such as `width`, has
+that name, as a string, for its key. Any other value that can be compared
+can be a key too, written in brackets:
+
+```gcsl
+let ports = { [80] = "http"; [443] = "https"; ["80"] = "text" }
+[ports[80], ports["80"], 443 in ports]    # ["http", "text", true]
+```
+
+`80` and `"80"` are different keys, as they are different values. A float
+that is an integer is the same key as that integer, as `1.0 == 1`. Numbers,
+strings, booleans, `none`, and lists and objects of them can be keys.
+Callables and types can't, and a key declared twice in one block is an
+error.
+
+A string key is a name: `["two words"] = 1` declares the same field as
+`` `two words` = 1 ``, and the object shows it as a name.
+
+### Reading a field by its key
+
+`object[key]` reads the field whose key is `key`, and `object.$name` reads
+the field named by the string `name`. In a block, `$name = value` declares
+a field named by a string, and `$(…)` computes the name from any
+expression:
+
+```gcsl
+let setting = "jobs"
+let config = { $setting = 4; $("max-" + setting) = 8 }
+[config, config.$setting, config["max-jobs"]]    # [{ jobs = 4; max-jobs = 8 }, 4, 8]
+```
+
+A key known before the program runs, such as a literal or a binding that
+always holds one value, reads that field. Reading a field the object
+doesn't have is an error, as `.` is.
+
+A key known only while the program runs might not be one of the object's,
+so reading with it gives an optional value, `none` if the field is
+missing. Give a value for that case with `??`:
+
+```gcsl
+let config = { jobs = 4 }
+let setting: String = "threads"
+config[setting] ?? 1    # 1
+```
+
+An object type can give a type to fields beyond those it lists, which
+lets an object hold fields whose keys are worked out while the program
+runs. See [Types](~gcsl2/language/types#object-types).
+
 ## Objects are values
 
 An object never changes once its block has finished, and it has no
 identity of its own: it is nothing but its fields. A copy made by a spread
 shares the original's fields, so a field computed for one is computed for
-both. Comparing objects isn't supported yet.
+both.
+
+`==` compares two objects by their fields: they are equal if they have the
+same keys, and the values for each key are equal. The order of the fields
+doesn't matter:
+
+```gcsl
+[{ a = 1; b = 2 } == { b = 2; a = 1 }, { a = 1 } == { a = 1.0 }, { a = 1 } == { b = 1 }]    # [true, true, false]
+```
+
+Comparing two objects whose fields can never be equal, such as `{ a = 1 }`
+and `{ a = "x" }`, is an error, as comparing an `Int` with a `String` is.

@@ -2,13 +2,14 @@
 title: Types
 type: concept
 description: How GCSL 2 types values as sets, how to write a type, what
-  none, unions, optional values, object types, and literal types are, why an
-  inferred type never constrains, how objects lose extra fields, and how is,
-  ==, and match narrow a value's type.
+  none, unions, optional values, object types, types for other fields, and
+  literal types are, why an inferred type never constrains, how objects lose
+  extra fields, and how is, ==, and match narrow a value's type.
 related:
   - gcsl2/language/if-and-match
   - gcsl2/language/bindings
-  - gcsl2/language/expressions
+  - gcsl2/language/declaring-types
+  - gcsl2/language/types-as-values
 ---
 
 Every expression in GCSL 2 has a type, worked out before the program runs.
@@ -29,15 +30,20 @@ number to a boolean are found without running anything.
 | `[A, B]` | Lists of two items, the first an `A` and the second a `B` |
 | A range | Ranges of integers, such as `0..10` |
 | `{ a: Int; b: Bool }` | Objects with at least those fields. See [Object types](#object-types). |
+| `{ [String]: Int }` | Objects whose fields have string keys and `Int` values. See [Object types](#object-types). |
 | `(Int): Int` | Pure functions of an `Int` giving an `Int`. See [Functions](~gcsl2/language/functions). |
 | `(Int) -> Int` | Functions of an `Int` giving an `Int` that can have effects |
 | `A \| B` | The values of `A` and those of `B`. See [Unions](#unions). |
 | `T?` | `T` or `none`. See [Optional values](#optional-values). |
 | `Any` | Every value |
 | `Never` | No values |
+| `Type`, `Type<T>` | Types, or the types that fit inside `T`. See [Types as Values](~gcsl2/language/types-as-values). |
 
 A literal, such as `"debug"` or `3`, is a type too. See
-[Literal types](#literal-types).
+[Literal types](#literal-types). A type can be given a name, and a
+distinct type or an enum makes values of its own; see
+[Declaring Types](~gcsl2/language/declaring-types) and
+[Enums](~gcsl2/language/enums).
 
 ## Writing a type
 
@@ -155,6 +161,37 @@ points    # [{ x = 1.0 }, { x = 2.5 }]
 An object given a union of object types takes the fields of the member it
 has the most fields of.
 
+### Types for other fields
+
+An object type can give a type to the fields it doesn't list: a key type
+in brackets, then `:`, then the type of those fields' values. An object
+given the type keeps every field whose key is in the key type, so it can
+hold fields whose keys are worked out while the program runs:
+
+```gcsl
+let mut squares: { [Int]: Int } = {}
+for i in 1..4 { squares := { ...squares; [i] = i * i } }
+[squares, squares[3], squares[9]]    # [{ [1] = 1; [2] = 4; [3] = 9 }, 9, none]
+```
+
+A field the type doesn't list might be missing, so reading one gives an
+optional value, as `squares[9]` does. A field it does list is read as
+usual:
+
+```gcsl
+let scores: { best: Int; [String]: Int } = { best = 3; zlib = 1 }
+[scores.best, scores.zlib ?? 0, scores.curl ?? 0]    # [3, 1, 0]
+```
+
+A key type made only of literals lists exactly those keys, and an object
+given it must have each one: `{ ["debug" | "release"]: List<String> }`
+needs a `debug` field and a `release` field, and reads them as usual. See
+[Objects](~gcsl2/language/objects#keys) for keys that aren't names.
+
+A value can't be tested with `is` against a type for other fields: the
+test would have to compute every field. Test against the fields a type
+lists, then read the others.
+
 ## Literal types
 
 A literal is a type of its own, holding only that value: `"debug"`, `1`,
@@ -239,9 +276,11 @@ can be the value:
 let source = if false { { kind = "git"; url = "https://example.com/a.git" } } else { { kind = "tarball"; path = "a.tar" } }
 let place = if source.kind == "git" { source.url } else { source.path }
 place    # "a.tar"
-``` `not` swaps what a
-condition tells. In `a and b`, what `a` tells when true holds while `b` is
-checked, and in `a or b`, what `a` tells when false does:
+```
+
+`not` swaps what a condition tells. In `a and b`, what `a` tells when true
+holds while `b` is checked, and in `a or b`, what `a` tells when false
+does:
 
 ```gcsl
 let found = if true { 3 } else { none }
@@ -279,7 +318,9 @@ found is Int | String    # true
 ```
 
 A test looks at the value alone: `1 is Float` is `false`, though `1` can be
-used where a `Float` is expected.
+used where a `Float` is expected. The type can also be held in a binding,
+and the test then uses whichever type the binding holds; see
+[Types as Values](~gcsl2/language/types-as-values).
 
 A test against an object type looks at the object's fields: the object
 must have each one, and its value must be in the field's type. A test
