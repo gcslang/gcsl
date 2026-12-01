@@ -51,7 +51,8 @@ use gcsl2_diagnostics::{Diagnostic, Span, TextRange};
 use gcsl2_runtime::ir::{BodyId, Coercion, ExitKind, ListNode, ListSource, NodeKind};
 use gcsl2_runtime::{Int, Sequence, Value};
 use gcsl2_syntax::ast::{
-    Arg, BlockExpr, CallExpr, Expr, FnDef, LambdaExpr, ParamList, Pattern, ReturnExpr, Stmt,
+    Arg, Assignment, BlockExpr, CallExpr, Expr, FnDef, LambdaExpr, ParamList, Pattern, ReturnExpr,
+    Stmt,
 };
 use gcsl2_syntax::name;
 
@@ -149,11 +150,25 @@ pub(crate) struct This {
 }
 
 /// What a callable's body is.
+#[derive(Clone)]
 enum BodySyntax {
     /// A definition's block.
     Block(BlockExpr),
     /// A lambda's body, a block or an expression, or a trailing block.
     Expr(Expr),
+    /// A lambda's body that is an assignment, which acts as a block that
+    /// holds only it: `x => total += x` is `x => { total += x }`.
+    Assignment(Assignment),
+}
+
+impl BodySyntax {
+    fn syntax(&self) -> &gcsl2_syntax::SyntaxNode {
+        match self {
+            BodySyntax::Block(block) => block.syntax(),
+            BodySyntax::Expr(expr) => expr.syntax(),
+            BodySyntax::Assignment(assignment) => assignment.syntax(),
+        }
+    }
 }
 
 /// What checking a lambda's body on trial found about the parameters
@@ -912,13 +927,17 @@ impl Checker {
                 };
             }
 
-            let body_expr = match &spec.body {
-                BodySyntax::Block(block) => Expr::Block(block.clone()),
-                BodySyntax::Expr(expr) => expr.clone(),
-            };
-            let body_span = this.span(body_expr.syntax());
+            let body_span = this.span(spec.body.syntax());
             this.control = true;
-            let mut value = this.expr(&body_expr);
+            let mut value = match &spec.body {
+                BodySyntax::Block(block) => this.expr(&Expr::Block(block.clone())),
+                BodySyntax::Expr(expr) => this.expr(expr),
+                BodySyntax::Assignment(assignment) => {
+                    this.control = false;
+                    this.assignment(assignment);
+                    this.empty_object(body_span)
+                }
+            };
             this.control = false;
             // A lambda given where a callable that gives `{}` is expected has
             // nothing to give: its last value is not used.
@@ -1173,7 +1192,7 @@ impl Checker {
 
     /// A lambda, given where a callable of type `expected` is, if it is.
     pub(crate) fn lambda(&mut self, lambda: &LambdaExpr, expected: Option<&Ty>) -> Typed {
-        let Some(body) = lambda.body() else {
+        let Some(body) = lambda_body(lambda) else {
             return Typed::ERROR;
         };
         let span = self.span(lambda.syntax());
@@ -1193,7 +1212,7 @@ impl Checker {
     fn lambda_from(
         &mut self,
         params: Option<ParamList>,
-        body: Expr,
+        body: BodySyntax,
         expected: Option<&Ty>,
         span: Span,
         in_place: bool,
@@ -1270,7 +1289,7 @@ impl Checker {
     fn lambda_round(
         &mut self,
         params: Option<ParamList>,
-        body: Expr,
+        body: BodySyntax,
         expected: Option<Arc<FnTy>>,
         span: Span,
         carried: Vec<(BindingId, Ty)>,
@@ -1297,7 +1316,7 @@ impl Checker {
                 expected: expected.clone(),
                 result: None,
                 pure: true,
-                body: BodySyntax::Expr(body.clone()),
+                body: body.clone(),
                 def: None,
                 inferred: Vec::new(),
                 probing: true,
@@ -1321,7 +1340,7 @@ impl Checker {
             expected,
             result: None,
             pure: true,
-            body: BodySyntax::Expr(body),
+            body,
             def: None,
             inferred,
             probing: false,
@@ -1954,7 +1973,7 @@ impl Checker {
                             Arg::Spread(_) => None,
                         };
                         let typed = match value.as_ref().map(unparenthesized) {
-                            Some(Expr::Lambda(lambda)) if call_only => match lambda.body() {
+                            Some(Expr::Lambda(lambda)) if call_only => match lambda_body(&lambda) {
                                 Some(body) => {
                                     let span = self.span(lambda.syntax());
                                     let (typed, carried) = self.lambda_from(
@@ -2000,7 +2019,7 @@ impl Checker {
                 let typed = if matches!(param.ty, Ty::Function(_)) {
                     let (typed, carried) = self.lambda_from(
                         block.params(),
-                        Expr::Block(block.clone()),
+                        BodySyntax::Expr(Expr::Block(block.clone())),
                         Some(&param.ty),
                         span,
                         call_only,
@@ -2298,6 +2317,14 @@ enum StateArg {
 /// `escaping`. A callable given to one runs in place.
 fn is_call_only(param: &ParamTy) -> bool {
     matches!(param.ty, Ty::Function(_)) && !param.escaping && !param.rest
+}
+
+/// A lambda's body, if it has one.
+fn lambda_body(lambda: &LambdaExpr) -> Option<BodySyntax> {
+    match lambda.assignment() {
+        Some(assignment) => Some(BodySyntax::Assignment(assignment)),
+        None => lambda.body().map(BodySyntax::Expr),
+    }
 }
 
 /// `expr` without the parentheses around it.

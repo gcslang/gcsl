@@ -35,7 +35,7 @@ impl Outcome {
 pub fn run(sources: &mut SourceMap, name: &str, text: &str) -> Outcome {
     let file = sources.add(name, text);
     let parse = gcsl2_syntax::parse(file, text);
-    let checked = gcsl2_check::check(file, &parse.root());
+    let checked = gcsl2_check::check(file, &parse);
 
     let mut diagnostics = parse.diagnostics().to_vec();
     diagnostics.extend(checked.diagnostics);

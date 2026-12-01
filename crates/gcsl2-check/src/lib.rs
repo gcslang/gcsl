@@ -46,8 +46,7 @@ mod ty;
 
 use gcsl2_diagnostics::{Diagnostic, FileId, Span};
 use gcsl2_runtime::ir::{NodeId, NodeKind, Program, ProgramBuilder, Slot, SlotRef};
-use gcsl2_syntax::SyntaxNode;
-use gcsl2_syntax::ast::Root;
+use gcsl2_syntax::{Parse, SyntaxNode};
 
 pub use ty::{FnTy, Literal, ObjectTy, ParamTy, Ty};
 
@@ -66,17 +65,27 @@ pub struct Checked {
     pub diagnostics: Vec<Diagnostic>,
 }
 
-/// Checks `root`, parsed from `file`, and lowers it to a program.
+/// Checks `parse`, the tree parsed from `file`, and lowers it to a
+/// program.
 ///
 /// A file is a block: its value is an object of the fields it declares,
 /// unless it declares none and ends in an expression, whose value it is.
 ///
-/// The tree may hold syntax errors; they are assumed to have been reported
-/// already, and only produce [`Ty::Error`] here.
-pub fn check(file: FileId, root: &Root) -> Checked {
+/// The tree may hold syntax errors. They are not reported again: they only
+/// produce [`Ty::Error`] here. A block with a syntax error in it may have
+/// lost the code that uses or changes its bindings, so its bindings are
+/// not reported as unused or unchanged.
+pub fn check(file: FileId, parse: &Parse) -> Checked {
+    let root = parse.root();
     let mut checker = Checker {
         file,
         source: root.syntax().clone(),
+        syntax_errors: parse
+            .diagnostics()
+            .iter()
+            .filter(|diagnostic| diagnostic.is_error())
+            .map(|diagnostic| diagnostic.primary.span.range)
+            .collect(),
         builder: ProgramBuilder::new(),
         diagnostics: Vec::new(),
         scopes: Scopes::default(),
@@ -147,6 +156,8 @@ pub(crate) struct Checker {
     file: FileId,
     /// The file's syntax tree, for reading the source around a node.
     source: SyntaxNode,
+    /// Where the syntax errors are.
+    syntax_errors: Vec<gcsl2_diagnostics::TextRange>,
     builder: ProgramBuilder,
     diagnostics: Vec<Diagnostic>,
     scopes: Scopes,

@@ -439,6 +439,9 @@ impl Checker {
         let scope = self.scopes.scopes.pop().expect("a block is being checked");
         let mut warnings = Vec::new();
         for id in scope.declared {
+            if self.near_syntax_error(self.scopes.bindings[id.0].name_span) {
+                continue;
+            }
             let binding = &self.scopes.bindings[id.0];
             let name = &binding.name;
             let shown = quoted(name);
@@ -478,6 +481,24 @@ impl Checker {
             }
         }
         self.diagnostics.extend(warnings);
+    }
+
+    /// Whether the block around the name declared at `span` has a syntax
+    /// error in it. The parser may then have lost code that uses or changes
+    /// the binding, so it is not reported as unused or unchanged.
+    fn near_syntax_error(&self, span: Span) -> bool {
+        if self.syntax_errors.is_empty() {
+            return false;
+        }
+        let block = self
+            .source
+            .covering_element(span.range)
+            .ancestors()
+            .find(|node| matches!(node.kind(), SyntaxKind::BlockExpr | SyntaxKind::Root));
+        let range = block.map_or_else(|| self.source.text_range(), |block| block.text_range());
+        self.syntax_errors
+            .iter()
+            .any(|error| range.contains_range(*error))
     }
 
     /// `x = 1`, `let x = 1`, and their `mut` forms.
@@ -1095,6 +1116,7 @@ impl Checker {
             && !binding.current.read
             && slot.is_some()
             && binding.current.seq >= self.branch_start
+            && !self.near_syntax_error(binding.name_span)
         {
             let shown = quoted(&name);
             let span = binding.current.span;

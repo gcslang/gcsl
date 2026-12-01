@@ -1,0 +1,32 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"each(xs, x => total += x)\")"
+---
+Root@0..25
+  ExprStmt@0..25
+    CallExpr@0..25
+      NameRef@0..4
+        Ident@0..4 "each"
+      ArgList@4..25
+        LParen@4..5 "("
+        NameRef@5..7
+          Ident@5..7 "xs"
+        Comma@7..8 ","
+        Whitespace@8..9 " "
+        LambdaExpr@9..24
+          ParamList@9..10
+            Param@9..10
+              Name@9..10
+                Ident@9..10 "x"
+          Whitespace@10..11 " "
+          FatArrow@11..13 "=>"
+          Whitespace@13..14 " "
+          Assignment@14..24
+            NameRef@14..19
+              Ident@14..19 "total"
+            Whitespace@19..20 " "
+            PlusEq@20..22 "+="
+            Whitespace@22..23 " "
+            NameRef@23..24
+              Ident@23..24 "x"
+        RParen@24..25 ")"

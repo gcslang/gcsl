@@ -1260,9 +1260,17 @@ impl LambdaExpr {
         self.0.children().find_map(ParamList::cast)
     }
 
-    /// Its body.
+    /// Its body, unless it is an assignment.
     pub fn body(&self) -> Option<Expr> {
         self.0.children().find_map(Expr::cast)
+    }
+
+    /// Its body, if it is an assignment: `x => total += x`.
+    pub fn assignment(&self) -> Option<Assignment> {
+        self.0.children().find_map(|node| match Stmt::cast(node)? {
+            Stmt::Assignment(assignment) => Some(assignment),
+            _ => None,
+        })
     }
 }
 

@@ -834,6 +834,15 @@ fn callables_given_to_call_only_parameters_run_in_place() {
             &format!("{each}let mut total = 0\neach([1, 2, 3]) {{ x => total += x }}\ntotal"),
             "6",
         ),
+        // A lambda's body can be an assignment, as if in braces.
+        (
+            &format!("{each}let mut total = 0\neach([1, 2, 3], x => total += x)\ntotal"),
+            "6",
+        ),
+        (
+            &format!("{each}let mut last = 0\neach([4, 5], x => last := x * 2)\nlast"),
+            "10",
+        ),
         (
             "fn twice(body: (): {}) { body()\nbody() }\nlet mut n = 0\ntwice() { n += 1 }\nn",
             "2",
@@ -1462,6 +1471,9 @@ failures! {
     call_only_parameter_given_to_an_escaping_parameter: "fn store(escaping f: (): Int) { f }\nfn g(h: (): Int) { store(h) }",
     stored_lambda_changing_a_binding: "fn store(escaping f: (): Int) { f }\nlet mut n = 0\nlet f = store(() => { n += 1\nn })\nf()",
     in_place_change_runs_when_it_is_read: "fn each(xs: List<Int>, body: (Int): {}) { for x in xs { body(x) } }\nlet mut total = 0\neach([1, 1 // 0]) { x => total += x }\ntotal",
+    stored_lambda_with_an_assignment_body: "let mut n = 0\nlet f = x => n += x\nf(1)",
+    syntax_error_in_a_lambda_body: "fn each(xs: List<Int>, body: (Int): {}) { for x in xs { body(x) } }\nlet mut total = 0\neach([1], x => total += )\ntotal",
+    syntax_error_after_a_lambda_body: "fn each(xs: List<Int>, body: (Int): {}) { for x in xs { body(x) } }\nlet mut total = 0\neach([1], x => total ++ x)\ntotal",
     lambda_given_the_wrong_type: "let f = x => x * 2\nf(\"a\")",
     lambda_reading_a_field_of_any: "let f = x => x.name\nf({ name = 1 })",
     trailing_block_without_a_parameter_for_it: "fn f(x: Int) { x }\nf(1) { 2 }",

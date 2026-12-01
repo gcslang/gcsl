@@ -162,6 +162,7 @@ cases! {
     no_trailing_block_after_a_condition: "if f(x) { 1 }",
     trailing_block_on_the_next_line: "f(x)\n{ 1 }",
     lambdas: "let f = x => x * 2\nlet g = (a, b) => { a + b }\nlet h = () => 1",
+    lambda_with_an_assignment_body: "each(xs, x => total += x)",
     parenthesized_expression_is_not_a_lambda: "(a, b)",
     return_with_and_without_a_value: "fn f() { return\n}\nfn g() { return 1 }",
     this: "this.width",

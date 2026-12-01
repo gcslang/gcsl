@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"fn each(xs: List<Int>, body: (Int): {}) { for x in xs { body(x) } }\\nlet mut total = 0\\neach([1], x => total ++ x)\\ntotal\")"
+---
+error: expected an expression, found `+`
+  ╭▸ input:3:23
+  │
+3 │ each([1], x => total ++ x)
+  ╰╴                      ━

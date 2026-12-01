@@ -1295,8 +1295,8 @@ impl Parser<'_> {
             .is_some_and(|token| token.kind == SyntaxKind::FatArrow)
     }
 
-    /// `x => body` or `(a, b) => body`, where the body is an expression or
-    /// a block. Returns its depth.
+    /// `x => body` or `(a, b) => body`, where the body is an expression, a
+    /// block, or an assignment to a name. Returns its depth.
     fn lambda(&mut self) -> u32 {
         use SyntaxKind as K;
         self.start(K::LambdaExpr);
@@ -1317,7 +1317,12 @@ impl Parser<'_> {
         self.check_spacing(arrow);
         self.bump();
         self.depth += 1;
-        let body = self.nested(|parser| parser.expression(0));
+        // An assignment to a name can be a body too: `x => total += x`.
+        let body = if self.current().is_name() && is_assignment_operator(self.nth(1)) {
+            self.nested(|parser| Some(parser.assignment()))
+        } else {
+            self.nested(|parser| parser.expression(0))
+        };
         self.depth -= 1;
         if body.is_none() && !self.too_deep {
             self.expected_operand(arrow);
