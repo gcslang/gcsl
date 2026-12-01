@@ -988,6 +988,31 @@ fn calls_are_lazy() {
 }
 
 #[test]
+fn callables_are_told_apart_by_how_they_are_called() {
+    programs(&[
+        // By their number of parameters…
+        (
+            "fn pick(b: Bool) { if b { (n: Int) => n } else { (a: Int, b: Int) => a + b } }\nlet f = pick(false)\nif f is (Int): Int { f(5) } else { f(1, 2) }",
+            "3",
+        ),
+        // …and, for a value that can be anything, only by that and purity.
+        (
+            "let x: Any = (n: Int) => n\n[x is (Never): Any, x is (Never, Never): Any, x is () -> Any]",
+            "[true, false, false]",
+        ),
+        (
+            "let x: Any = 1\nmatch x { (Never) -> Any => \"callable\"; Int => \"int\"; else => \"other\" }",
+            "\"int\"",
+        ),
+        // A parameter with a default can be left out.
+        (
+            "fn f(a: Int, b = 1) { a + b }\nlet x: Any = f\nx is (Never): Any",
+            "true",
+        ),
+    ]);
+}
+
+#[test]
 fn conditions_narrow_types() {
     programs(&[
         (
@@ -1510,6 +1535,8 @@ failures! {
     escaping_non_callable_in_a_callable_type: "let t: (escaping Int): Int = x => x",
     escaping_outside_a_callable_type: "let t: (escaping (Int): Int) = 1",
     escaping_and_call_only_callable_types_differ: "fn f(g: (Int): Int) { g(1) }\nlet k: (escaping (Int): Int): Int = f\nk(x => x)",
+    callable_type_tested_on_any: "let x: Any = (n: Int) => n\nif x is (Int): Int { x(1) } else { 0 }",
+    callables_called_the_same_way: "fn pick(b: Bool) { if b { (n: Int) => n } else { (_s: String) => 1 } }\nlet f = pick(true)\nif f is (Int): Int { f(5) } else { 0 }",
     lambda_given_the_wrong_type: "let f = x => x * 2\nf(\"a\")",
     lambda_reading_a_field_of_any: "let f = x => x.name\nf({ name = 1 })",
     trailing_block_without_a_parameter_for_it: "fn f(x: Int) { x }\nf(1) { 2 }",

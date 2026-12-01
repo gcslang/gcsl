@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"fn pick(b: Bool) { if b { (n: Int) => n } else { (_s: String) => 1 } }\\nlet f = pick(true)\\nif f is (Int): Int { f(5) } else { 0 }\")"
+---
+error: whether a value is `(Int): Int` cannot be decided while the program runs
+  ╭▸ input:3:9
+  │
+3 │ if f is (Int): Int { f(5) } else { 0 }
+  │         ━━━━━━━━━━
+  │
+  ├ note: the value can also be `(_s: String): 1`, which is called the same way
+  ├ note: a test can tell how a callable is called, not the types of its parameters or its result
+  ╰ help: test against the type of every callable it can be

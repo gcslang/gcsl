@@ -22,7 +22,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
-use gcsl2_runtime::ir::{NumKind, TypeTest};
+use gcsl2_runtime::ir::{CallShape, NumKind, ParamShape, TypeTest};
 use gcsl2_runtime::{FieldName, Int, Shape, Value};
 use gcsl2_syntax::name;
 
@@ -186,7 +186,7 @@ impl FnTy {
     /// `other` is expected. Parameters fit the other way round: every
     /// argument the other takes must fit this one's parameter. This one
     /// may have more parameters, if they have defaults.
-    fn fits(&self, other: &FnTy) -> bool {
+    pub(crate) fn fits(&self, other: &FnTy) -> bool {
         if !self.pure && other.pure {
             return false;
         }
@@ -214,6 +214,34 @@ impl FnTy {
                     }
                 });
         params_fit && self.result.fits(&other.result)
+    }
+
+    /// How a callable of this type is called, as a test of its type can
+    /// tell while the program runs.
+    pub(crate) fn shape(&self) -> CallShape {
+        CallShape {
+            params: self
+                .params
+                .iter()
+                .map(|param| ParamShape {
+                    default: param.default,
+                    rest: param.rest,
+                    escaping: param.escaping,
+                    call_only: matches!(param.ty, Ty::Function(_))
+                        && !param.escaping
+                        && !param.rest,
+                })
+                .collect(),
+            pure: self.pure,
+        }
+    }
+
+    /// Whether every callable whose shape fits this type's fits this type:
+    /// whether a test of a callable's shape decides whether it is of this
+    /// type. It does when the parameters take `Never`, which fits every
+    /// type, and the result is `Any`.
+    pub(crate) fn decided_by_shape(&self) -> bool {
+        self.params.iter().all(|param| param.ty == Ty::Never) && self.result == Ty::Any
     }
 }
 
@@ -615,7 +643,7 @@ impl Ty {
                 Ty::List(_) | Ty::Tuple(_) => TypeTest::List,
                 Ty::Range => TypeTest::Range,
                 Ty::Object(_) => TypeTest::Object,
-                Ty::Function(_) => TypeTest::Function,
+                Ty::Function(function) => TypeTest::Callable(Arc::new(function.shape())),
                 Ty::Any => return None,
                 Ty::Union(_) | Ty::Never | Ty::Error => {
                     unreachable!("a union's members are none of these")

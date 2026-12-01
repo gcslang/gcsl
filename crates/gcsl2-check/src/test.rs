@@ -18,6 +18,7 @@ use gcsl2_diagnostics::{Diagnostic, Span};
 use gcsl2_runtime::ir::{ContainsKind, NodeId, NodeKind, TypeTest};
 use gcsl2_runtime::{Int, Sequence, Value};
 
+use crate::ty::FnTy;
 use crate::{Checker, SlotAt, Ty};
 
 /// How a test of a value's type is made.
@@ -153,37 +154,91 @@ impl Checker {
     /// a callable's parameters differ. Returns whether it did.
     pub(crate) fn report_indistinct(&mut self, scrutinee: &Ty, pattern: &Ty, span: Span) -> bool {
         for part in pattern.members() {
-            let kind = match part {
-                Ty::List(element) if **element != Ty::Any => "lists",
-                Ty::Function(_) => "functions",
-                _ => continue,
+            if let Ty::Function(function) = part {
+                if self.report_undecided_callable(scrutinee, function, span) {
+                    return true;
+                }
+                continue;
+            }
+            let Ty::List(element) = part else {
+                continue;
             };
+            if **element == Ty::Any {
+                continue;
+            }
             let confused = scrutinee.members().iter().find(|member| {
-                let same_kind = match part {
-                    Ty::List(_) => matches!(member, Ty::List(_) | Ty::Tuple(_) | Ty::Any),
-                    _ => matches!(member, Ty::Function(_) | Ty::Any),
-                };
-                same_kind && !member.fits(part) && member.intersect(part) != Ty::Never
+                matches!(member, Ty::List(_) | Ty::Tuple(_) | Ty::Any)
+                    && !member.fits(part)
+                    && member.intersect(part) != Ty::Never
             });
             if let Some(confused) = confused {
-                let help = if kind == "lists" {
-                    "test against `List<Any>`, then test the items"
-                } else {
-                    "test against the type of every callable it can be"
-                };
                 self.report(
                     Diagnostic::error(
-                        format!("`{part}` cannot be told apart from other {kind} while the program runs"),
+                        format!("`{part}` cannot be told apart from other lists while the program runs"),
                         span,
                     )
                     .with_note(format!("the value can also be `{confused}`"))
                     .with_note(
-                        "a test looks at a value's kind, an object's fields and a list's length, not at the type of a list's items or a callable's parameters",
+                        "a test looks at a value's kind, an object's fields and a list's length, not at the type of a list's items",
                     )
-                    .with_help(help),
+                    .with_help("test against `List<Any>`, then test the items"),
                 );
                 return true;
             }
+        }
+        false
+    }
+
+    /// Reports, if a test against the callable type `pattern` cannot be
+    /// decided for every value of type `scrutinee`, which can be a callable.
+    /// Returns whether it did.
+    ///
+    /// A test looks at how a callable is called: how many parameters it
+    /// has, which have defaults, which are `...rest`, which take callables
+    /// that can be stored, and whether it is pure. It cannot look at the
+    /// types of its parameters or result. So it decides the test for a
+    /// value whose callable types are all known, if every one either fits
+    /// `pattern` or is called differently. For a value that can be `Any`,
+    /// it decides it only if every callable called the way `pattern`
+    /// says fits it.
+    fn report_undecided_callable(
+        &mut self,
+        scrutinee: &Ty,
+        pattern: &Arc<FnTy>,
+        span: Span,
+    ) -> bool {
+        let shape = pattern.shape();
+        for member in scrutinee.members() {
+            let undecided = match member {
+                Ty::Function(function) => !function.fits(pattern) && function.shape().fits(&shape),
+                Ty::Any => !pattern.decided_by_shape(),
+                _ => false,
+            };
+            if !undecided {
+                continue;
+            }
+            let diagnostic = Diagnostic::error(
+                format!("whether a value is `{pattern}` cannot be decided while the program runs"),
+                span,
+            );
+            let diagnostic = match member {
+                Ty::Any => diagnostic
+                    .with_note("the value can be any callable")
+                    .with_note(
+                        "a test can tell how a callable is called: how many parameters it has, how each is given, and whether it is pure; it cannot tell the types of its parameters or its result",
+                    )
+                    .with_help(
+                        "give the value its callable type where it is made, rather than `Any`",
+                    ),
+                other => diagnostic
+                    .with_note(format!("the value can also be `{other}`, which is called the same way"))
+                    .with_note(
+                        "a test can tell how a callable is called, not the types of its parameters or its result",
+                    )
+                    .with_help("test against the type of every callable it can be"),
+            };
+            self.report(diagnostic);
+            return true;
         }
         false
     }

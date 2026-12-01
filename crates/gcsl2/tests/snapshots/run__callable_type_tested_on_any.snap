@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let x: Any = (n: Int) => n\\nif x is (Int): Int { x(1) } else { 0 }\")"
+---
+error: whether a value is `(Int): Int` cannot be decided while the program runs
+  ╭▸ input:2:9
+  │
+2 │ if x is (Int): Int { x(1) } else { 0 }
+  │         ━━━━━━━━━━
+  │
+  ├ note: the value can be any callable
+  ├ note: a test can tell how a callable is called: how many parameters it has, how each is given, and whether it is pure; it cannot tell the types of its parameters or its result
+  ╰ help: give the value its callable type where it is made, rather than `Any`

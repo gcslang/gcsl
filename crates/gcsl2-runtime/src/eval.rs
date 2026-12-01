@@ -868,7 +868,7 @@ impl<'p> Machine<'p> {
             match test {
                 ArmTest::Any => {}
                 ArmTest::Kind(tests) => {
-                    if !tests.iter().any(|test| passes(test, &value)) {
+                    if !tests.iter().any(|test| passes(self.program, test, &value)) {
                         continue;
                     }
                 }
@@ -1094,7 +1094,9 @@ impl<'p> Machine<'p> {
             }
             NodeKind::Is(tests, _) => {
                 let value = self.pop();
-                Ok(Value::Bool(tests.iter().any(|test| passes(test, &value))))
+                Ok(Value::Bool(
+                    tests.iter().any(|test| passes(program, test, &value)),
+                ))
             }
             NodeKind::Object(object) => {
                 let spread_values = self
@@ -1485,9 +1487,13 @@ fn arith(op: ArithOp, kind: NumKind, left: Value, right: Value) -> Result<Value,
     result.map(Value::Float)
 }
 
-/// Whether `value` passes `test`.
-fn passes(test: &TypeTest, value: &Value) -> bool {
+/// Whether `value`, a value of `program`, passes `test`.
+fn passes(program: &Program, test: &TypeTest, value: &Value) -> bool {
     match (test, value) {
+        (TypeTest::Callable(shape), Value::Function(function)) => program
+            .body(function.body())
+            .shape()
+            .is_some_and(|own| own.fits(shape)),
         (TypeTest::Int, Value::Int(_))
         | (TypeTest::Float, Value::Float(_))
         | (TypeTest::Bool, Value::Bool(_))
@@ -1495,8 +1501,7 @@ fn passes(test: &TypeTest, value: &Value) -> bool {
         | (TypeTest::None, Value::None)
         | (TypeTest::List, Value::List(_))
         | (TypeTest::Range, Value::Range(_))
-        | (TypeTest::Object, Value::Object(_))
-        | (TypeTest::Function, Value::Function(_)) => true,
+        | (TypeTest::Object, Value::Object(_)) => true,
         // Only a value of the literal's own kind: `1` is not `1.0`.
         (TypeTest::Literal(literal), value) => {
             std::mem::discriminant(literal) == std::mem::discriminant(value)

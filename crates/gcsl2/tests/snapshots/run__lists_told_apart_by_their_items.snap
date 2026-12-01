@@ -9,5 +9,5 @@ error: `List<Int>` cannot be told apart from other lists while the program runs
   │       ━━━━━━━━━
   │
   ├ note: the value can also be `List<String>`
-  ├ note: a test looks at a value's kind, an object's fields and a list's length, not at the type of a list's items or a callable's parameters
+  ├ note: a test looks at a value's kind, an object's fields and a list's length, not at the type of a list's items
   ╰ help: test against `List<Any>`, then test the items

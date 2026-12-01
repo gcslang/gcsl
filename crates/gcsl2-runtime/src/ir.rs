@@ -115,6 +115,8 @@ pub struct Body {
     /// whose last input is their values and whose entry gives an object
     /// of its result and their new values.
     stateful: bool,
+    /// For a function's body, how the function is called.
+    shape: Option<Arc<CallShape>>,
     /// The slots each initializer can read, in order, sorted. Filled in by
     /// [`ProgramBuilder::finish`].
     captures: Vec<Box<[SlotRef]>>,
@@ -187,6 +189,11 @@ impl Body {
     /// see [`NodeKind::CallInPlace`].
     pub fn is_stateful(&self) -> bool {
         self.stateful
+    }
+
+    /// For a function's body, how the function is called.
+    pub fn shape(&self) -> Option<&CallShape> {
+        self.shape.as_deref()
     }
 }
 
@@ -430,9 +437,63 @@ pub enum TypeTest {
     List,
     Range,
     Object,
-    Function,
+    /// A callable that can be called as this shape says: see
+    /// [`CallShape::fits`].
+    Callable(Arc<CallShape>),
     /// One value: an integer, a string or a boolean.
     Literal(Value),
+}
+
+/// How a callable is called, as far as a test of its type can tell while
+/// the program runs: its parameters and whether it is pure, but not their
+/// types or its result's.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct CallShape {
+    /// Its parameters, in order.
+    pub params: Vec<ParamShape>,
+    /// Whether it is pure.
+    pub pure: bool,
+}
+
+/// How a parameter is given its argument.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ParamShape {
+    /// Whether it has a default, and so can be left out.
+    pub default: bool,
+    /// Whether it is `...rest`.
+    pub rest: bool,
+    /// Whether it is a callable that can be stored.
+    pub escaping: bool,
+    /// Whether it is a callable that can only be called, which takes a
+    /// state as well: see [`NodeKind::CallInPlace`].
+    pub call_only: bool,
+}
+
+impl CallShape {
+    /// Whether a callable of this shape can be called as one of shape
+    /// `other` is: it is pure if `other` is, it has a parameter for each of
+    /// `other`'s, given the same way, and any more it has can be left out.
+    /// This is the checker's rule for whether one callable type fits
+    /// another, without the types.
+    pub fn fits(&self, other: &CallShape) -> bool {
+        if !self.pure && other.pure {
+            return false;
+        }
+        if self.params.len() < other.params.len() {
+            return false;
+        }
+        self.params
+            .iter()
+            .enumerate()
+            .all(|(index, mine)| match other.params.get(index) {
+                Some(theirs) => {
+                    mine.rest == theirs.rest
+                        && mine.escaping == theirs.escaping
+                        && (!theirs.default || mine.default)
+                }
+                None => mine.default && !mine.call_only,
+            })
+    }
 }
 
 /// How a value is converted to a type it fits, so that it has exactly that
@@ -1087,6 +1148,12 @@ impl ProgramBuilder {
     pub fn set_method(&mut self) {
         let body = self.current_body();
         self.bodies[body.index()].method = true;
+    }
+
+    /// Records how the function whose body is `body` is called, for tests
+    /// of its type.
+    pub fn set_shape(&mut self, body: BodyId, shape: Arc<CallShape>) {
+        self.bodies[body.index()].shape = Some(shape);
     }
 
     /// Makes the current body a lambda that changes its caller's

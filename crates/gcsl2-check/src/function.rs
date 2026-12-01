@@ -1067,6 +1067,7 @@ impl Checker {
         let entry = entry.filter(|_| ok);
         if let Some(entry) = entry {
             self.builder.set_entry(body, entry);
+            self.builder.set_shape(body, Arc::new(ty.shape()));
         }
         self.pop_scope();
         self.builder.end_body();
