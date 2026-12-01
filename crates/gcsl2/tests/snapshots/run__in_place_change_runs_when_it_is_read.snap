@@ -1,9 +1,31 @@
 ---
 source: crates/gcsl2/tests/run.rs
+assertion_line: 1777
 expression: "failure(\"fn each(xs: List<Int>, body: (Int): {}) { for x in xs { body(x) } }\\nlet mut total = 0\\neach([1, 1 // 0]) { x => total += x }\\ntotal\")"
 ---
 error: division by zero
   ╭▸ input:3:15
   │
 3 │ each([1, 1 // 0]) { x => total += x }
-  ╰╴              ━ this is zero
+  │               ━ this is zero
+  ╰╴
+note: needed by this
+  ╭▸ input:1:62
+  │
+1 │ fn each(xs: List<Int>, body: (Int): {}) { for x in xs { body(x) } }
+  ╰╴                                                             ─
+note: needed by this
+  ╭▸ input:3:21
+  │
+3 │ each([1, 1 // 0]) { x => total += x }
+  ╰╴                    ─
+note: needed by this
+  ╭▸ input:3:35
+  │
+3 │ each([1, 1 // 0]) { x => total += x }
+  ╰╴                                  ─
+note: needed by this
+  ╭▸ input:4:1
+  │
+4 │ total
+  ╰╴─────

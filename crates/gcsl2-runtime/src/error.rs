@@ -5,7 +5,8 @@ use std::sync::Arc;
 use gcsl2_diagnostics::{Diagnostic, Span};
 
 use crate::int::{Int, MAX_INT_BITS};
-use crate::value::Range;
+use crate::lazy::Lazy;
+use crate::value::{FieldName, Mark, MarkId, Marked, Object, Range, Shape, Value};
 
 /// What went wrong in an arithmetic operation.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -36,6 +37,14 @@ pub enum Sequence {
 }
 
 impl Sequence {
+    /// What it is, as `Error::IndexOutOfRange` says.
+    fn name(self) -> &'static str {
+        match self {
+            Sequence::List => "list",
+            Sequence::String => "string",
+        }
+    }
+
     fn describe(self, len: usize) -> String {
         match (self, len) {
             (Sequence::List, 1) => "the list has 1 item".to_owned(),
@@ -52,7 +61,7 @@ pub enum ErrorKind {
     /// A value needed itself to be computed.
     DependsOnItself,
     /// Calls nested deeper than [`MAX_CALL_DEPTH`](crate::MAX_CALL_DEPTH)
-    /// allows, as a function that calls itself without end does.
+    /// allows, as a function that calls itself without end does. An abort.
     CallTooDeep,
     /// An arithmetic operation failed.
     Arith(ArithError),
@@ -95,12 +104,122 @@ pub enum ErrorKind {
     /// ended before it started.
     SliceOutOfRange {
         /// The range, as written.
-        range: Range,
+        range: Box<Range>,
         /// What was sliced.
         sequence: Sequence,
         /// Its length.
         len: usize,
     },
+    /// An error the program threw, which its value describes.
+    Thrown,
+}
+
+impl ErrorKind {
+    /// Whether it is an abort: a failure no `catch` can catch, because an
+    /// evaluation passed a limit on what it can use.
+    pub fn is_abort(&self) -> bool {
+        matches!(
+            self,
+            ErrorKind::CallTooDeep | ErrorKind::Arith(ArithError::IntTooLarge)
+        )
+    }
+
+    /// The member of `Error` this failure is, as a value: a value of the
+    /// enum declared with the number `family`. `None` for an abort, and
+    /// for an error the program threw, which has its value already.
+    pub fn to_value(&self, family: u64) -> Option<Value> {
+        let int = |value: usize| {
+            Value::Int(Int::from(
+                i64::try_from(value).expect("lengths are shorter than 2 ** 63"),
+            ))
+        };
+        let text = |text: &str| Value::String(text.into());
+        let (name, fields): (&str, Vec<(&str, Value)>) = match self {
+            ErrorKind::CallTooDeep | ErrorKind::Thrown => return None,
+            ErrorKind::Arith(ArithError::IntTooLarge) => return None,
+            ErrorKind::DependsOnItself => ("DependsOnItself", Vec::new()),
+            ErrorKind::Arith(ArithError::DivisionByZero) => ("DivisionByZero", Vec::new()),
+            ErrorKind::Arith(ArithError::NegativeIntExponent) => ("NegativeExponent", Vec::new()),
+            ErrorKind::Arith(arith) => ("NotFinite", vec![("reason", text(not_finite(*arith)))]),
+            ErrorKind::IndexOutOfRange {
+                index,
+                sequence,
+                len,
+            } => (
+                "IndexOutOfRange",
+                vec![
+                    ("index", Value::Int(index.clone())),
+                    ("length", int(*len)),
+                    ("sequence", text(sequence.name())),
+                ],
+            ),
+            ErrorKind::SliceOutOfRange {
+                range,
+                sequence,
+                len,
+            } => (
+                "SliceOutOfRange",
+                vec![
+                    ("range", Value::Range((**range).clone())),
+                    ("length", int(*len)),
+                    ("sequence", text(sequence.name())),
+                ],
+            ),
+            ErrorKind::PatternLength { wanted, rest, len } => (
+                "PatternLength",
+                vec![
+                    ("wanted", int(*wanted)),
+                    ("atLeast", Value::Bool(*rest)),
+                    ("length", int(*len)),
+                ],
+            ),
+            ErrorKind::DuplicateKey { key } => ("DuplicateKey", vec![("key", text(key))]),
+            ErrorKind::WrongThis { method, expected } => (
+                "WrongThis",
+                vec![("method", text(method)), ("expected", text(expected))],
+            ),
+        };
+        Some(error_member(family, name, fields))
+    }
+}
+
+/// Why a float would not be finite, as `Error::NotFinite` says.
+fn not_finite(error: ArithError) -> &'static str {
+    match error {
+        ArithError::ZeroToNegativePower => "zero raised to a negative power is infinite",
+        ArithError::NegativeToFractionalPower => {
+            "a negative number raised to a fractional power has no real value"
+        }
+        ArithError::IntTooLargeForFloat => "the integer is too large to convert to a float",
+        _ => "the result would be infinite",
+    }
+}
+
+/// The member `name` of the enum declared with the number `family`, with
+/// `fields`.
+pub(crate) fn error_member(family: u64, name: &str, fields: Vec<(&str, Value)>) -> Value {
+    let (names, values): (Vec<FieldName>, Vec<Lazy>) = fields
+        .into_iter()
+        .map(|(field, value)| {
+            let field: Arc<str> = field.into();
+            (FieldName::named(field.clone(), field), Lazy::done(value))
+        })
+        .unzip();
+    let payload = Value::Object(Object::new(
+        Arc::new(Shape::new(names)),
+        values.into_boxed_slice(),
+    ));
+    Value::Marked(Arc::new(Marked {
+        mark: Mark {
+            id: MarkId::Member {
+                family,
+                name: name.into(),
+            },
+            shown: format!("Error::{name}").into(),
+        },
+        value: payload,
+        thrown: None,
+    }))
 }
 
 impl From<ArithError> for ErrorKind {
@@ -109,25 +228,120 @@ impl From<ArithError> for ErrorKind {
     }
 }
 
-/// An error raised while evaluating, and where.
-#[derive(Clone, PartialEq, Eq, Debug)]
+/// A step of a failure's trace: a value whose computation needed what
+/// failed, or a call whose result did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TraceStep {
+    /// The code computing a value, which needed it.
+    Value(Span),
+    /// A call, whose body needed it.
+    Call(Span),
+}
+
+impl TraceStep {
+    /// Where the step is.
+    pub fn span(&self) -> Span {
+        match self {
+            TraceStep::Value(span) | TraceStep::Call(span) => *span,
+        }
+    }
+}
+
+/// An error raised while evaluating, and where: a failure, which a
+/// `catch` can catch, or an abort, which nothing can.
+#[derive(Clone, Debug)]
 pub struct EvalError {
     /// What went wrong.
     pub kind: ErrorKind,
     /// The part of the program most responsible: the zero divisor, the
-    /// negative exponent, the index out of range, or the operation whose
-    /// result did not fit.
+    /// negative exponent, the index out of range, the operation whose
+    /// result did not fit, or the `throw`.
     pub span: Span,
+    /// The error as a value, a member of `Error`, unless this is an abort.
+    pub error: Option<Box<Value>>,
+    /// What needed the value that failed, in order: each step needed the
+    /// one before.
+    pub trace: Vec<TraceStep>,
+    /// The error this one was thrown from, with `from`.
+    pub cause: Option<Arc<EvalError>>,
+}
+
+impl PartialEq for EvalError {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.span == other.span
+    }
 }
 
 impl EvalError {
-    /// The error as a diagnostic.
+    /// A failure of the language's own, at `span`, before anything has
+    /// needed it.
+    pub fn new(kind: ErrorKind, span: Span) -> Self {
+        Self {
+            kind,
+            span,
+            error: None,
+            trace: Vec::new(),
+            cause: None,
+        }
+    }
+
+    /// Whether this is an abort, which nothing can catch.
+    pub fn is_abort(&self) -> bool {
+        self.kind.is_abort()
+    }
+
+    /// The error as a diagnostic, with its trace and the errors it was
+    /// thrown from. `message` gives the message of an error the program
+    /// threw, as its `message()` method does; the language's own failures
+    /// have messages of their own.
+    pub fn to_diagnostic_with(&self, message: &dyn Fn(&EvalError) -> String) -> Diagnostic {
+        let mut diagnostic = self.own_diagnostic(message);
+        for step in &self.trace {
+            let text = match step {
+                TraceStep::Value(_) => "needed by this",
+                TraceStep::Call(_) => "in this call",
+            };
+            diagnostic = diagnostic.with_related(step.span(), text);
+        }
+        let mut cause = self.cause.as_deref();
+        while let Some(error) = cause {
+            diagnostic = diagnostic.with_related(
+                error.span,
+                format!("it was thrown from this error: {}", error.message(message)),
+            );
+            cause = error.cause.as_deref();
+        }
+        diagnostic
+    }
+
+    /// The error's message: its `message()`, as `message` gives it, for
+    /// one the program threw, or the language's for its own failures.
+    pub fn message(&self, message: &dyn Fn(&EvalError) -> String) -> String {
+        match self.kind {
+            ErrorKind::Thrown => message(self),
+            _ => self.own_diagnostic(message).message,
+        }
+    }
+
+    /// The error as a diagnostic, without its trace: see
+    /// [`to_diagnostic_with`](Self::to_diagnostic_with).
     pub fn to_diagnostic(&self) -> Diagnostic {
+        self.to_diagnostic_with(&|error| match &error.error {
+            Some(value) => value.to_string(),
+            None => "an error".to_owned(),
+        })
+    }
+
+    fn own_diagnostic(&self, message: &dyn Fn(&EvalError) -> String) -> Diagnostic {
         let error = |message: &str, label: &str| {
             Diagnostic::error(message, self.span).with_primary_label(label)
         };
         let arith = match &self.kind {
             ErrorKind::Arith(arith) => *arith,
+            ErrorKind::Thrown => {
+                return Diagnostic::error(message(self), self.span)
+                    .with_primary_label("this was thrown, and nothing caught it");
+            }
             ErrorKind::DependsOnItself => {
                 return error(
                     "this value depends on itself",

@@ -22,15 +22,29 @@
 //! A call starts a run of the function's body, with its arguments as the
 //! run's first slots, and evaluates the body's entry node; the call's
 //! value is that node's. Calls nest at most [`MAX_CALL_DEPTH`] deep, so a
-//! function that calls itself without end fails rather than using all the
-//! memory there is. A value that needs itself fails too.
+//! function that calls itself without end aborts rather than using all the
+//! memory there is. A value that needs itself fails.
+//!
+//! # Failure
+//!
+//! A failure unwinds the task stack, without recursing, to the `try` that
+//! catches it: the innermost one still running in the context of the code
+//! that failed, which is where that code is written (see [`crate::lazy`]).
+//! Each value whose computation it abandons on the way remembers the
+//! failure, and the trace records what needed each. An abort unwinds past
+//! every `try`.
+//!
+//! A `try` runs its body, then settles its result: it computes the parts
+//! of the result that its body made and that can fail, as the checker
+//! marks them, so that a failure in them is caught while the `try` still
+//! can. Then it gives its body's value, or its `catch`'s.
 
 use std::cmp::Ordering;
 use std::sync::Arc;
 
 use gcsl2_diagnostics::Span;
 
-use crate::error::{ArithError, ErrorKind, EvalError, Sequence};
+use crate::error::{ArithError, ErrorKind, EvalError, Sequence, TraceStep};
 use crate::float::Float;
 use crate::int::Int;
 use crate::ir::{
@@ -39,7 +53,7 @@ use crate::ir::{
     TypeTest,
 };
 use crate::key::{Key, KeyFilter};
-use crate::lazy::{Env, Lazy, State, capture};
+use crate::lazy::{Activation, Context, Env, Lazy, State, capture, catcher, within};
 use crate::types::{RtType, TypeDefKind};
 use crate::value::{FieldName, Function, List, Marked, Object, Range, Shape, Value};
 
@@ -52,6 +66,32 @@ use crate::value::{FieldName, Function, List, Marked, Object, Range, Shape, Valu
 pub fn evaluate(program: &Program) -> Result<Value, EvalError> {
     Machine::new(program).run()
 }
+
+/// The message of `error`, an error that was thrown and not caught, as its
+/// `message()` method gives it: `None` if the program has no way to give
+/// it, or giving it fails.
+pub fn message(program: &Program, error: &EvalError) -> Option<String> {
+    let body = program.message_body()?;
+    let value = *error.error.clone()?;
+    let (_, env) = run(program, body, vec![Some(Lazy::done(value))], &[], &None);
+    let entry = program.body(body).entry_node()?;
+    let machine = Machine {
+        program,
+        tasks: vec![Task::Complete, Task::Eval(entry)],
+        values: Vec::new(),
+        envs: vec![env],
+        calls: 0,
+        context: None,
+    };
+    match machine.run() {
+        Ok(Value::String(text)) => Some(text.to_string()),
+        _ => None,
+    }
+}
+
+/// How many steps a failure's trace records: past this, its message would
+/// be too long to read, and recording more would only cost.
+const MAX_TRACE: usize = 32;
 
 enum Task {
     /// Compute the value on the top of the value stack in full, leaving it
@@ -66,7 +106,30 @@ enum Task {
     /// off.
     CompletePopped,
     /// Record the value on the top of the value stack as a lazy value's.
-    Fill(Lazy),
+    /// If a failure unwinds past this, the lazy value failed, and the code
+    /// at the span, if one is given, needed it.
+    Fill(Lazy, Option<Span>),
+    /// Go back to running in this context, after computing a value made
+    /// in another.
+    Restore(Context),
+    /// Finish a `try` whose result is on the top of the value stack, and
+    /// which has settled it. A failure that unwinds to this is caught here
+    /// if it is this `try`'s.
+    TryEnd(Box<TryFrame>),
+    /// Compute the parts of the value on the top of the value stack that
+    /// the `try` running in the activation made and that can fail, leaving
+    /// the value there.
+    Settle(Arc<Activation>),
+    /// Compute the parts of a value that the `try` made and that can fail.
+    SettleValue(Arc<Activation>, Value),
+    /// Compute a lazy value if the `try` made it and it can fail, and then
+    /// the parts of its value that can.
+    SettleLazy(Arc<Activation>, Lazy),
+    /// Settle the value on the top of the value stack, taking it off.
+    SettlePopped(Arc<Activation>),
+    /// Fail again with the failure a value remembers, which is handled in
+    /// the context the value was made in.
+    Rethrow(Arc<EvalError>, Context),
     /// Push a lazy value, after computing it if it has not been.
     Force(Lazy),
     /// Return to the code that ran before the current code.
@@ -144,8 +207,24 @@ enum Task {
     /// Take the function on the top of the value stack and call it, as
     /// call node `NodeId` asks.
     Call(NodeId),
-    /// Return from a call to the code that made it.
-    Return,
+    /// Return from a call, made at the span, to the code that made it.
+    Return(Span),
+}
+
+/// A `try` that is running.
+struct TryFrame {
+    /// The run of its body, which code it runs runs in.
+    activation: Arc<Activation>,
+    /// The `try` node.
+    id: NodeId,
+    /// How many values, environments and calls there were when it began,
+    /// to go back to if it catches.
+    values: usize,
+    envs: usize,
+    calls: usize,
+    /// The values of the slots around it that its `catch` reads, as the
+    /// `catch`'s body's outer captures list them.
+    catch_outer: Box<[Lazy]>,
 }
 
 /// A test of whether a value is of a type, made a step at a time, so that
@@ -321,11 +400,14 @@ struct Machine<'p> {
     envs: Vec<Env<'p>>,
     /// How many calls are under way.
     calls: usize,
+    /// Where the code being run runs: the `try` whose body made it, if
+    /// any.
+    context: Context,
 }
 
 impl<'p> Machine<'p> {
     fn new(program: &'p Program) -> Self {
-        let (slots, env) = run(program, BodyId::ROOT, Vec::new(), &[]);
+        let (slots, env) = run(program, BodyId::ROOT, Vec::new(), &[], &None);
         // The root's own slots are kept by what reads them.
         drop(slots);
         Self {
@@ -334,201 +416,362 @@ impl<'p> Machine<'p> {
             values: Vec::new(),
             envs: vec![env],
             calls: 0,
+            context: None,
         }
     }
 
     fn run(mut self) -> Result<Value, EvalError> {
         while let Some(task) = self.tasks.pop() {
-            match task {
-                Task::Eval(id) => self.eval(id),
-                Task::Apply(id) => {
-                    let value = self.apply(id)?;
-                    self.values.push(value);
-                }
-                Task::Choose(id) => self.choose(id),
-                Task::ChainStep(id, index) => self.chain_step(id, index),
-                Task::GetField(index) => {
-                    let Value::Object(object) = self.pop().plain() else {
-                        unreachable!("the checker guarantees an object");
-                    };
-                    self.force(&object.fields()[index as usize]);
-                }
-                Task::GetItem(id) => self.get_item(id)?,
-                Task::GetFieldNamed(id) => {
-                    let NodeKind::FieldNamed {
-                        name, hint, bind, ..
-                    } = &self.program.node(id).kind
-                    else {
-                        unreachable!("only `FieldNamed` reads a field by name");
-                    };
-                    let Value::Object(object) = self.pop().plain() else {
-                        unreachable!("the checker guarantees an object");
-                    };
-                    let index = field_index(&object, name, *hint)
-                        .expect("the checker guarantees the field");
-                    let lazy = object.fields()[index].clone();
-                    if *bind {
-                        self.tasks
-                            .push(Task::Bind(Lazy::done(Value::Object(object))));
-                    }
-                    self.force(&lazy);
-                }
-                Task::TestType => {
-                    let Value::Type(ty) = self.pop() else {
-                        unreachable!("the checker guarantees a type");
-                    };
-                    let value = self.pop();
-                    let testing = TypeTesting {
-                        frames: vec![TestFrame::Test(Lazy::done(value), (*ty).clone())],
-                        answer: None,
-                    };
-                    self.test_type(Box::new(testing));
-                }
-                Task::TestValue(mut testing, ty) => {
-                    let value = self.pop();
-                    self.test_step(&mut testing, value, ty);
-                    self.test_type(testing);
-                }
-                Task::Lookup(id) => {
-                    let NodeKind::Lookup { filter, .. } = &self.program.node(id).kind else {
-                        unreachable!("only `Lookup` looks up a key");
-                    };
-                    let key = Key::from_value(self.pop());
-                    let Value::Object(object) = self.pop().plain() else {
-                        unreachable!("the checker guarantees an object");
-                    };
-                    match object.shape().position(&key) {
-                        Some(at) if finds(self.program, filter, &key) => {
-                            let lazy = object.fields()[at].clone();
-                            self.force(&lazy);
-                        }
-                        _ => self.values.push(Value::None),
-                    }
-                }
-                Task::Bind(object) => {
-                    let value = self.pop();
-                    let value = match &value {
-                        Value::Function(function) => {
-                            function.bind(&object).map_or(value, Value::Function)
-                        }
-                        _ => value,
-                    };
-                    self.values.push(value);
-                }
-                Task::MatchFrom(id, from, value) => self.match_from(id, from, value),
-                Task::Fail(error) => return Err(error),
-                Task::Call(id) => self.call(id)?,
-                Task::Return => {
-                    self.envs.pop();
-                    self.calls -= 1;
-                }
-                Task::Convert(coercion, span) => {
-                    let value = self.pop();
-                    let value = convert(self.program, &coercion, value, span)?;
-                    self.values.push(value);
-                }
-                Task::MatchGuard(id, arm, value) => {
-                    if boolean(self.pop()) {
-                        let NodeKind::Match { arms, .. } = &self.program.node(id).kind else {
-                            unreachable!("only a match has guards");
-                        };
-                        self.tasks.push(Task::Eval(arms[arm]));
-                    } else {
-                        self.tasks.push(Task::MatchFrom(id, arm + 1, value));
-                    }
-                }
-                Task::Equality(id) => {
-                    let NodeKind::Compare(op, _, _, _) = self.program.node(id).kind else {
-                        unreachable!("only comparisons compare for equality");
-                    };
-                    let right = Lazy::done(self.pop());
-                    let left = Lazy::done(self.pop());
-                    self.tasks.push(Task::Equal(Equal {
-                        pairs: vec![(left, right)],
-                        negate: op == CmpOp::Ne,
-                    }));
-                }
-                Task::Equal(mut equal) => match equal.pairs.pop() {
-                    Some((left, right)) => {
-                        self.tasks.push(Task::EqualStep(equal));
-                        // Forced in order, so the right is on top.
-                        self.force_later(right);
-                        self.force_later(left);
-                    }
-                    None => self.values.push(Value::Bool(!equal.negate)),
-                },
-                Task::EqualStep(equal) => self.equal_step(equal),
-                Task::Contains(id) => {
-                    let NodeKind::Contains { negate, .. } = self.program.node(id).kind else {
-                        unreachable!("only `in` looks in lists");
-                    };
-                    let Value::List(items) = self.pop().plain() else {
-                        unreachable!("the checker guarantees a list");
-                    };
-                    let needle = Lazy::done(self.pop());
-                    self.tasks.push(Task::ContainsNext(Contains {
-                        needle,
-                        items,
-                        index: 0,
-                        negate,
-                    }));
-                }
-                Task::ContainsNext(contains) => {
-                    let Some(item) = contains.items.items().get(contains.index).cloned() else {
-                        self.values.push(Value::Bool(contains.negate));
-                        continue;
-                    };
-                    let pair = (contains.needle.clone(), item);
-                    self.tasks.push(Task::ContainsCheck(contains));
-                    self.tasks.push(Task::Equal(Equal {
-                        pairs: vec![pair],
-                        negate: false,
-                    }));
-                }
-                Task::LoopStart(id) => self.loop_start(id),
-                Task::LoopNext(looping) => self.loop_next(looping),
-                Task::LoopExit(looping, slots) => self.loop_exit(looping, &slots),
-                Task::ContainsCheck(mut contains) => {
-                    if boolean(self.pop()) {
-                        self.values.push(Value::Bool(!contains.negate));
-                    } else {
-                        contains.index += 1;
-                        self.tasks.push(Task::ContainsNext(contains));
-                    }
-                }
-                Task::Force(lazy) => self.force(&lazy),
-                Task::Fill(lazy) => {
-                    let value = self.values.last().expect("a value was computed");
-                    lazy.fill(value.clone());
-                }
-                Task::Leave => {
-                    self.envs.pop();
-                }
-                Task::Complete => {
-                    let value = self.values.last().expect("a value was computed");
-                    self.tasks.push(Task::CompleteValue(value.clone()));
-                }
-                Task::CompleteValue(value) => {
-                    let parts = match value.plain_ref() {
-                        Value::Object(object) => object.fields(),
-                        Value::List(list) => list.items(),
-                        _ => &[],
-                    };
-                    self.tasks
-                        .extend(parts.iter().rev().cloned().map(Task::CompleteLazy));
-                }
-                Task::CompleteLazy(lazy) => {
-                    self.tasks.push(Task::CompletePopped);
-                    self.force(&lazy);
-                }
-                Task::CompletePopped => {
-                    let value = self.pop();
-                    self.tasks.push(Task::CompleteValue(value));
-                }
+            let failed = match task {
+                Task::Rethrow(error, context) => Err(((*error).clone(), context)),
+                task => self.step(task).map_err(|error| {
+                    let context = self.context.clone();
+                    (error, context)
+                }),
+            };
+            if let Err((error, context)) = failed {
+                self.unwind(error, &context)?;
             }
         }
         debug_assert_eq!(self.values.len(), 1, "a program computes one value");
         Ok(self.values.pop().expect("a program computes a value"))
+    }
+
+    /// Unwinds the task stack after `error`, raised by code running in
+    /// `context`, to the `try` that catches it, and goes on there. Each
+    /// value whose computation it abandons fails with it. Returns the
+    /// error, with its trace, if nothing catches it.
+    fn unwind(&mut self, mut error: EvalError, context: &Context) -> Result<(), EvalError> {
+        if error.error.is_none()
+            && let Some(family) = self.program.error_family()
+        {
+            error.error = error.kind.to_value(family).map(Box::new);
+        }
+        // An abort, or a failure where there is no `Error` to catch, goes
+        // past every `try`.
+        let target = if error.error.is_some() && !error.is_abort() {
+            catcher(context).cloned()
+        } else {
+            None
+        };
+        while let Some(task) = self.tasks.pop() {
+            match task {
+                Task::Fill(lazy, need) => {
+                    if let Some(span) = need {
+                        record(&mut error, TraceStep::Value(span));
+                    }
+                    lazy.fail(Arc::new(error.clone()));
+                }
+                Task::Leave => {
+                    self.envs.pop();
+                }
+                Task::Return(span) => {
+                    self.envs.pop();
+                    self.calls -= 1;
+                    record(&mut error, TraceStep::Call(span));
+                }
+                Task::Restore(context) => self.context = context,
+                Task::TryEnd(frame) => {
+                    frame.activation.finish();
+                    if target
+                        .as_ref()
+                        .is_some_and(|target| Arc::ptr_eq(target, &frame.activation))
+                    {
+                        self.catch(*frame, error);
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Err(error)
+    }
+
+    /// Catches `error` in the `try` of `frame`, whose task has been taken:
+    /// goes on with its `catch`, or gives the error.
+    fn catch(&mut self, frame: TryFrame, error: EvalError) {
+        let program = self.program;
+        self.values.truncate(frame.values);
+        debug_assert_eq!(self.envs.len(), frame.envs, "unwinding left its runs");
+        self.envs.truncate(frame.envs);
+        self.calls = frame.calls;
+        self.context = frame.activation.parent().clone();
+        // The value caught remembers the failure, so that throwing it
+        // again keeps its trace.
+        let caught = match error.error.as_deref().cloned() {
+            Some(Value::Marked(marked)) => Value::Marked(Arc::new(crate::value::Marked {
+                mark: marked.mark.clone(),
+                value: marked.value.clone(),
+                thrown: Some(Arc::new(error)),
+            })),
+            Some(other) => other,
+            None => unreachable!("only an error with a value is caught"),
+        };
+        let NodeKind::Try(node) = &program.node(frame.id).kind else {
+            unreachable!("only a `try` catches");
+        };
+        match node.catch {
+            Some(catch) => {
+                let (_, env) = run(
+                    program,
+                    catch,
+                    vec![Some(Lazy::done(caught))],
+                    &frame.catch_outer,
+                    &self.context,
+                );
+                self.tasks.push(Task::Leave);
+                self.tasks.push(Task::Eval(
+                    program
+                        .body(catch)
+                        .entry_node()
+                        .expect("a `catch` has an entry"),
+                ));
+                self.envs.push(env);
+            }
+            None => self.values.push(caught),
+        }
+    }
+
+    /// Runs one task.
+    fn step(&mut self, task: Task) -> Result<(), EvalError> {
+        match task {
+            Task::Eval(id) => self.eval(id),
+            Task::Apply(id) => {
+                let value = self.apply(id)?;
+                self.values.push(value);
+            }
+            Task::Choose(id) => self.choose(id),
+            Task::ChainStep(id, index) => self.chain_step(id, index),
+            Task::GetField(index) => {
+                let Value::Object(object) = self.pop().plain() else {
+                    unreachable!("the checker guarantees an object");
+                };
+                self.force(&object.fields()[index as usize]);
+            }
+            Task::GetItem(id) => self.get_item(id)?,
+            Task::GetFieldNamed(id) => {
+                let NodeKind::FieldNamed {
+                    name, hint, bind, ..
+                } = &self.program.node(id).kind
+                else {
+                    unreachable!("only `FieldNamed` reads a field by name");
+                };
+                let Value::Object(object) = self.pop().plain() else {
+                    unreachable!("the checker guarantees an object");
+                };
+                let index =
+                    field_index(&object, name, *hint).expect("the checker guarantees the field");
+                let lazy = object.fields()[index].clone();
+                if *bind {
+                    self.tasks
+                        .push(Task::Bind(Lazy::done(Value::Object(object))));
+                }
+                self.force_at(&lazy, Some(self.program.node(id).span));
+            }
+            Task::TestType => {
+                let Value::Type(ty) = self.pop() else {
+                    unreachable!("the checker guarantees a type");
+                };
+                let value = self.pop();
+                let testing = TypeTesting {
+                    frames: vec![TestFrame::Test(Lazy::done(value), (*ty).clone())],
+                    answer: None,
+                };
+                self.test_type(Box::new(testing));
+            }
+            Task::TestValue(mut testing, ty) => {
+                let value = self.pop();
+                self.test_step(&mut testing, value, ty);
+                self.test_type(testing);
+            }
+            Task::Lookup(id) => {
+                let NodeKind::Lookup { filter, .. } = &self.program.node(id).kind else {
+                    unreachable!("only `Lookup` looks up a key");
+                };
+                let key = Key::from_value(self.pop());
+                let Value::Object(object) = self.pop().plain() else {
+                    unreachable!("the checker guarantees an object");
+                };
+                match object.shape().position(&key) {
+                    Some(at) if finds(self.program, filter, &key) => {
+                        let lazy = object.fields()[at].clone();
+                        self.force_at(&lazy, Some(self.program.node(id).span));
+                    }
+                    _ => self.values.push(Value::None),
+                }
+            }
+            Task::Bind(object) => {
+                let value = self.pop();
+                let value = match &value {
+                    Value::Function(function) => {
+                        function.bind(&object).map_or(value, Value::Function)
+                    }
+                    _ => value,
+                };
+                self.values.push(value);
+            }
+            Task::MatchFrom(id, from, value) => self.match_from(id, from, value),
+            Task::Fail(error) => return Err(error),
+            Task::Call(id) => self.call(id)?,
+            Task::Return(_) => {
+                self.envs.pop();
+                self.calls -= 1;
+            }
+            Task::Convert(coercion, span) => {
+                let value = self.pop();
+                let value = convert(self.program, &coercion, value, span, &self.context)?;
+                self.values.push(value);
+            }
+            Task::MatchGuard(id, arm, value) => {
+                if boolean(self.pop()) {
+                    let NodeKind::Match { arms, .. } = &self.program.node(id).kind else {
+                        unreachable!("only a match has guards");
+                    };
+                    self.tasks.push(Task::Eval(arms[arm]));
+                } else {
+                    self.tasks.push(Task::MatchFrom(id, arm + 1, value));
+                }
+            }
+            Task::Equality(id) => {
+                let NodeKind::Compare(op, _, _, _) = self.program.node(id).kind else {
+                    unreachable!("only comparisons compare for equality");
+                };
+                let right = Lazy::done(self.pop());
+                let left = Lazy::done(self.pop());
+                self.tasks.push(Task::Equal(Equal {
+                    pairs: vec![(left, right)],
+                    negate: op == CmpOp::Ne,
+                }));
+            }
+            Task::Equal(mut equal) => match equal.pairs.pop() {
+                Some((left, right)) => {
+                    self.tasks.push(Task::EqualStep(equal));
+                    // Forced in order, so the right is on top.
+                    self.force_later(right);
+                    self.force_later(left);
+                }
+                None => self.values.push(Value::Bool(!equal.negate)),
+            },
+            Task::EqualStep(equal) => self.equal_step(equal),
+            Task::Contains(id) => {
+                let NodeKind::Contains { negate, .. } = self.program.node(id).kind else {
+                    unreachable!("only `in` looks in lists");
+                };
+                let Value::List(items) = self.pop().plain() else {
+                    unreachable!("the checker guarantees a list");
+                };
+                let needle = Lazy::done(self.pop());
+                self.tasks.push(Task::ContainsNext(Contains {
+                    needle,
+                    items,
+                    index: 0,
+                    negate,
+                }));
+            }
+            Task::ContainsNext(contains) => {
+                let Some(item) = contains.items.items().get(contains.index).cloned() else {
+                    self.values.push(Value::Bool(contains.negate));
+                    return Ok(());
+                };
+                let pair = (contains.needle.clone(), item);
+                self.tasks.push(Task::ContainsCheck(contains));
+                self.tasks.push(Task::Equal(Equal {
+                    pairs: vec![pair],
+                    negate: false,
+                }));
+            }
+            Task::LoopStart(id) => self.loop_start(id),
+            Task::LoopNext(looping) => self.loop_next(looping),
+            Task::LoopExit(looping, slots) => self.loop_exit(looping, &slots),
+            Task::ContainsCheck(mut contains) => {
+                if boolean(self.pop()) {
+                    self.values.push(Value::Bool(!contains.negate));
+                } else {
+                    contains.index += 1;
+                    self.tasks.push(Task::ContainsNext(contains));
+                }
+            }
+            Task::Force(lazy) => self.force(&lazy),
+            Task::Fill(lazy, _) => {
+                let value = self.values.last().expect("a value was computed");
+                lazy.fill(value.clone());
+            }
+            Task::Leave => {
+                self.envs.pop();
+            }
+            Task::Complete => {
+                let value = self.values.last().expect("a value was computed");
+                self.tasks.push(Task::CompleteValue(value.clone()));
+            }
+            Task::CompleteValue(value) => {
+                let parts = match value.plain_ref() {
+                    Value::Object(object) => object.fields(),
+                    Value::List(list) => list.items(),
+                    _ => &[],
+                };
+                self.tasks
+                    .extend(parts.iter().rev().cloned().map(Task::CompleteLazy));
+            }
+            Task::CompleteLazy(lazy) => {
+                self.tasks.push(Task::CompletePopped);
+                self.force(&lazy);
+            }
+            Task::CompletePopped => {
+                let value = self.pop();
+                self.tasks.push(Task::CompleteValue(value));
+            }
+            Task::Restore(context) => self.context = context,
+            Task::TryEnd(frame) => {
+                frame.activation.finish();
+                self.context = frame.activation.parent().clone();
+            }
+            Task::Settle(activation) => {
+                let value = self.values.last().expect("a value was computed");
+                self.tasks
+                    .push(Task::SettleValue(activation, value.clone()));
+            }
+            Task::SettleValue(activation, value) => {
+                let parts = match value.plain_ref() {
+                    Value::Object(object) => object.fields(),
+                    Value::List(list) => list.items(),
+                    _ => &[],
+                };
+                self.tasks.extend(
+                    parts
+                        .iter()
+                        .rev()
+                        .map(|lazy| Task::SettleLazy(activation.clone(), lazy.clone())),
+                );
+            }
+            Task::SettleLazy(activation, lazy) => self.settle_lazy(activation, &lazy),
+            Task::SettlePopped(activation) => {
+                let value = self.pop();
+                self.tasks.push(Task::SettleValue(activation, value));
+            }
+            Task::Rethrow(..) => unreachable!("handled by `run`"),
+        }
+        Ok(())
+    }
+
+    /// Settles `lazy`, a part of the result of the `try` running in
+    /// `activation`: computes it, if the `try` made it and it can fail,
+    /// then settles its value. A value made elsewhere, or that cannot
+    /// fail, is left as it is.
+    fn settle_lazy(&mut self, activation: Arc<Activation>, lazy: &Lazy) {
+        let context = lazy.context();
+        // A value computed where no code made it, such as a list a loop
+        // collected, holds what the code around it made.
+        let made_here = within(context, &activation);
+        if let Some(value) = lazy.value() {
+            if made_here || context.is_none() {
+                self.tasks.push(Task::SettleValue(activation, value));
+            }
+            return;
+        }
+        if made_here && lazy.may_fail() {
+            self.tasks.push(Task::SettlePopped(activation));
+            self.force(lazy);
+        }
     }
 
     /// The slots the current code can read.
@@ -654,7 +897,13 @@ impl<'p> Machine<'p> {
             // Any other callable changes nothing: its result is computed
             // only if it is needed, and the state goes on as it was.
             Some(state) => {
-                let result = Lazy::call(function, inputs, node.span);
+                let result = Lazy::call(
+                    function,
+                    inputs,
+                    node.span,
+                    self.context.clone(),
+                    program.node_fails(id),
+                );
                 self.values.push(pair(result, state));
                 return Ok(());
             }
@@ -672,16 +921,19 @@ impl<'p> Machine<'p> {
         span: Span,
     ) -> Result<(), EvalError> {
         if self.calls == MAX_CALL_DEPTH {
-            return Err(EvalError {
-                kind: ErrorKind::CallTooDeep,
-                span,
-            });
+            return Err(EvalError::new(ErrorKind::CallTooDeep, span));
         }
         let program = self.program;
         let body = program.body(function.body());
-        let (_, env) = run(program, function.body(), inputs, function.outer());
+        let (_, env) = run(
+            program,
+            function.body(),
+            inputs,
+            function.outer(),
+            &self.context,
+        );
         self.calls += 1;
-        self.tasks.push(Task::Return);
+        self.tasks.push(Task::Return(span));
         self.tasks.push(Task::Eval(
             body.entry_node().expect("a function's body has an entry"),
         ));
@@ -952,7 +1204,7 @@ impl<'p> Machine<'p> {
         };
         inputs.extend(looping.carried.iter().cloned());
         let inputs = inputs.into_iter().map(Some).collect();
-        let (slots, env) = run(program, node.body, inputs, &looping.outer);
+        let (slots, env) = run(program, node.body, inputs, &looping.outer, &self.context);
         // The iteration's slots are kept until its exit says which of them
         // the loop goes on with; then only what refers to them keeps them.
         self.tasks.push(Task::LoopExit(looping, slots));
@@ -1027,27 +1279,57 @@ impl<'p> Machine<'p> {
             unreachable!("the checker guarantees a list");
         };
         let Some(at) = position(&index, list.len()) else {
-            return Err(EvalError {
-                kind: ErrorKind::IndexOutOfRange {
+            return Err(EvalError::new(
+                ErrorKind::IndexOutOfRange {
                     index,
                     sequence: Sequence::List,
                     len: list.len(),
                 },
-                span: self.program.node(index_node).span,
-            });
+                self.program.node(index_node).span,
+            ));
         };
-        self.force(&list.items()[at]);
+        self.force_at(&list.items()[at], Some(self.program.node(id).span));
         Ok(())
+    }
+
+    /// Arranges for `lazy`, whose computation is starting, to be given the
+    /// value computed, and computes it in the context it was made in. The
+    /// code at `need`, if given, needed it.
+    fn begin_computing(&mut self, lazy: &Lazy, need: Option<Span>) {
+        let context = lazy.context();
+        let same = match (&self.context, context) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        if !same {
+            let outer = std::mem::replace(&mut self.context, context.clone());
+            self.tasks.push(Task::Restore(outer));
+        }
+        self.tasks.push(Task::Fill(lazy.clone(), need));
     }
 
     /// Pushes a lazy value, after computing it if it has not been.
     fn force(&mut self, lazy: &Lazy) {
+        self.force_at(lazy, None);
+    }
+
+    /// Pushes a lazy value, after computing it if it has not been. The code
+    /// at `need`, if given, needs it, as a failure's trace says.
+    fn force_at(&mut self, lazy: &Lazy, need: Option<Span>) {
         let mut state = lazy.lock();
         match &mut *state {
             State::Done(value) => {
                 let value = value.clone();
                 drop(state);
                 self.values.push(value);
+            }
+            // A value that failed fails again, where it was made.
+            State::Failed(error) => {
+                let error = error.clone();
+                drop(state);
+                self.tasks
+                    .push(Task::Rethrow(error, lazy.context().clone()));
             }
             State::Pending { body, slot, env } => {
                 let body = self.program.body(*body);
@@ -1059,7 +1341,7 @@ impl<'p> Machine<'p> {
                 // and is let go of once it has.
                 *state = State::Running(self.program.node(initializer).span);
                 drop(state);
-                self.tasks.push(Task::Fill(lazy.clone()));
+                self.begin_computing(lazy, need);
                 self.tasks.push(Task::Leave);
                 self.tasks.push(Task::Eval(initializer));
                 self.envs.push(Env {
@@ -1078,7 +1360,7 @@ impl<'p> Machine<'p> {
                 let (coercion, span) = (coercion.clone(), *span);
                 *state = State::Running(span);
                 drop(state);
-                self.tasks.push(Task::Fill(lazy.clone()));
+                self.begin_computing(lazy, need);
                 self.tasks.push(Task::Convert(coercion, span));
                 // As a task, so that a chain of conversions, as a loop that
                 // gives a typed binding a value holding the one before
@@ -1094,7 +1376,7 @@ impl<'p> Machine<'p> {
                 let (object, span) = (object.clone(), *span);
                 *state = State::Running(span);
                 drop(state);
-                self.tasks.push(Task::Fill(lazy.clone()));
+                self.begin_computing(lazy, need);
                 self.tasks.push(Task::Bind(object));
                 self.tasks.push(Task::Force(source));
             }
@@ -1108,7 +1390,7 @@ impl<'p> Machine<'p> {
                 let span = *span;
                 *state = State::Running(span);
                 drop(state);
-                self.tasks.push(Task::Fill(lazy.clone()));
+                self.begin_computing(lazy, need);
                 if let Err(error) = self.start_call(&function, inputs, span) {
                     self.tasks.push(Task::Fail(error));
                 }
@@ -1118,10 +1400,8 @@ impl<'p> Machine<'p> {
             State::Running(span) => {
                 let span = *span;
                 drop(state);
-                self.tasks.push(Task::Fail(EvalError {
-                    kind: ErrorKind::DependsOnItself,
-                    span,
-                }));
+                self.tasks
+                    .push(Task::Fail(EvalError::new(ErrorKind::DependsOnItself, span)));
             }
         }
     }
@@ -1133,7 +1413,7 @@ impl<'p> Machine<'p> {
             NodeKind::Const(value) => self.values.push(value.clone()),
             NodeKind::Load(slot) => {
                 let lazy = self.env().slot(*slot).clone();
-                self.force(&lazy);
+                self.force_at(&lazy, Some(program.node(id).span));
             }
             NodeKind::Field(object, index) => {
                 self.tasks.push(Task::GetField(*index));
@@ -1159,10 +1439,21 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::Eval(*first));
             }
             NodeKind::Unreachable => unreachable!("the checker guarantees nothing needs this"),
-            NodeKind::Fail(kind) => self.tasks.push(Task::Fail(EvalError {
-                kind: kind.clone(),
-                span: program.node(id).span,
-            })),
+            NodeKind::Fail(kind) => self.tasks.push(Task::Fail(EvalError::new(
+                kind.clone(),
+                program.node(id).span,
+            ))),
+            NodeKind::Try(node) => self.start_try(id, node),
+            // The error is computed in full, then thrown.
+            &NodeKind::Throw(error, cause) => {
+                self.tasks.push(Task::Apply(id));
+                if let Some(cause) = cause {
+                    self.tasks.push(Task::Complete);
+                    self.tasks.push(Task::Eval(cause));
+                }
+                self.tasks.push(Task::Complete);
+                self.tasks.push(Task::Eval(error));
+            }
             // The value is computed in full, then shown.
             &NodeKind::DebugString(value) => {
                 self.tasks.push(Task::Apply(id));
@@ -1237,6 +1528,44 @@ impl<'p> Machine<'p> {
                 self.tasks.extend(kind.operands().rev().map(Task::Eval));
             }
         }
+    }
+
+    /// Starts `try` node `id`: a run of its body, in an activation of its
+    /// own, whose result is settled before the `try` gives it.
+    fn start_try(&mut self, id: NodeId, node: &crate::ir::TryNode) {
+        let program = self.program;
+        let env = self.env();
+        let captured = |body: BodyId| -> Box<[Lazy]> {
+            program
+                .body(body)
+                .outer_captures()
+                .iter()
+                .map(|slot| env.slot(*slot).clone())
+                .collect()
+        };
+        let outer = captured(node.body);
+        let catch_outer = node.catch.map(captured).unwrap_or_default();
+        let activation = Activation::start(self.context.clone());
+        let context = Some(activation.clone());
+        let (_, env) = run(program, node.body, Vec::new(), &outer, &context);
+        self.tasks.push(Task::TryEnd(Box::new(TryFrame {
+            activation: activation.clone(),
+            id,
+            values: self.values.len(),
+            envs: self.envs.len(),
+            calls: self.calls,
+            catch_outer,
+        })));
+        self.tasks.push(Task::Settle(activation));
+        self.tasks.push(Task::Leave);
+        self.tasks.push(Task::Eval(
+            program
+                .body(node.body)
+                .entry_node()
+                .expect("a `try`'s body has an entry"),
+        ));
+        self.envs.push(env);
+        self.context = context;
     }
 
     /// Tries the arms of match node `id` on `value`, from arm `from`: runs
@@ -1324,10 +1653,8 @@ impl<'p> Machine<'p> {
     fn apply(&mut self, id: NodeId) -> Result<Value, EvalError> {
         let program = self.program;
         let node = program.node(id);
-        let fail = |kind: ArithError, at: NodeId| EvalError {
-            kind: kind.into(),
-            span: program.node(at).span,
-        };
+        let fail =
+            |kind: ArithError, at: NodeId| EvalError::new(kind.into(), program.node(at).span);
         match &node.kind {
             NodeKind::Const(_)
             | NodeKind::And(..)
@@ -1339,6 +1666,7 @@ impl<'p> Machine<'p> {
             | NodeKind::Chain(..)
             | NodeKind::Load(_)
             | NodeKind::Fail(_)
+            | NodeKind::Try(_)
             | NodeKind::Field(..)
             | NodeKind::FieldNamed { .. }
             | NodeKind::Call { .. }
@@ -1394,14 +1722,14 @@ impl<'p> Machine<'p> {
                 let len = text.chars().count();
                 match position(&index, len).and_then(|at| text.chars().nth(at)) {
                     Some(c) => Ok(Value::String(c.to_string().into())),
-                    None => Err(EvalError {
-                        kind: ErrorKind::IndexOutOfRange {
+                    None => Err(EvalError::new(
+                        ErrorKind::IndexOutOfRange {
                             index,
                             sequence: Sequence::String,
                             len,
                         },
-                        span: program.node(index_node).span,
-                    }),
+                        program.node(index_node).span,
+                    )),
                 }
             }
             &NodeKind::Slice(sequence, _, range_node) => {
@@ -1415,14 +1743,14 @@ impl<'p> Machine<'p> {
                     _ => unreachable!("the checker guarantees a list or a string"),
                 };
                 let Some((from, to)) = slice_bounds(&range, len) else {
-                    return Err(EvalError {
-                        kind: ErrorKind::SliceOutOfRange {
-                            range,
+                    return Err(EvalError::new(
+                        ErrorKind::SliceOutOfRange {
+                            range: Box::new(range),
                             sequence,
                             len,
                         },
-                        span: program.node(range_node).span,
-                    });
+                        program.node(range_node).span,
+                    ));
                 };
                 Ok(match base {
                     Value::List(list) => Value::List(List::new(list.items()[from..to].to_vec())),
@@ -1468,14 +1796,14 @@ impl<'p> Machine<'p> {
                 if fits {
                     Ok(Value::List(list))
                 } else {
-                    Err(EvalError {
-                        kind: ErrorKind::PatternLength {
+                    Err(EvalError::new(
+                        ErrorKind::PatternLength {
                             wanted: count,
                             rest,
                             len: list.len(),
                         },
-                        span: node.span,
-                    })
+                        node.span,
+                    ))
                 }
             }
             NodeKind::Is(tests, _) => {
@@ -1530,12 +1858,12 @@ impl<'p> Machine<'p> {
                     {
                         Some(entry) => {
                             if let (Some(at), true) = (at, entry.2) {
-                                return Err(EvalError {
-                                    kind: ErrorKind::DuplicateKey {
+                                return Err(EvalError::new(
+                                    ErrorKind::DuplicateKey {
                                         key: name.written.clone(),
                                     },
-                                    span: program.node(at).span,
-                                });
+                                    program.node(at).span,
+                                ));
                             }
                             *entry = (name, value, declared || entry.2);
                         }
@@ -1621,7 +1949,7 @@ impl<'p> Machine<'p> {
             }
             NodeKind::Coerce(_, coercion) => {
                 let value = self.pop();
-                convert(program, coercion, value, node.span)
+                convert(program, coercion, value, node.span, &self.context)
             }
             NodeKind::TypeUnion(..) => {
                 let (Value::Type(right), Value::Type(left)) = (self.pop(), self.pop()) else {
@@ -1637,7 +1965,22 @@ impl<'p> Machine<'p> {
                 Ok(Value::Marked(Arc::new(Marked {
                     mark: (**mark).clone(),
                     value,
+                    thrown: None,
                 })))
+            }
+            &NodeKind::Throw(_, cause) => {
+                let cause = cause.map(|cause| {
+                    let value = self.pop();
+                    Arc::new(thrown(value, program.node(cause).span))
+                });
+                let error = self.pop();
+                let mut error = thrown(error, node.span);
+                // An error thrown from another keeps its own trace; it is
+                // given the cause if it has none.
+                if cause.is_some() {
+                    error.cause = cause;
+                }
+                Err(error)
             }
             NodeKind::Specialize { body, .. } => {
                 let Value::Function(function) = self.pop().plain() else {
@@ -1708,12 +2051,13 @@ impl<'p> Machine<'p> {
 /// captures list them. An input left out, `None`, takes the value of its
 /// default slot, which is made before the slots that can read it. Returns
 /// its slots, each pending one holding what its initializer can read, and
-/// what its entry node can read.
+/// what its entry node can read. Its values are made in `context`.
 fn run<'p>(
     program: &'p Program,
     body: BodyId,
     inputs: Vec<Option<Lazy>>,
     outer: &[Lazy],
+    context: &Context,
 ) -> (Box<[Lazy]>, Env<'p>) {
     let code = program.body(body);
     debug_assert_eq!(inputs.len(), code.input_count(), "an input for each");
@@ -1736,7 +2080,7 @@ fn run<'p>(
     for index in code.input_count()..code.slot_count() {
         let slot = Slot::new(index);
         let env = capture(code.captures(slot), &slots, outer_captures, outer);
-        let lazy = Lazy::pending(body, slot, env);
+        let lazy = Lazy::pending(body, slot, env, context.clone(), code.slot_fails(slot));
         for (input, _) in missing.iter().filter(|(_, default)| *default == slot) {
             slots[*input] = lazy.clone();
         }
@@ -1773,6 +2117,7 @@ fn convert(
     coercion: &Coercion,
     value: Value,
     span: Span,
+    context: &Context,
 ) -> Result<Value, EvalError> {
     // A value given a type it fits loses the mark of its own type, with the
     // fields it loses.
@@ -1791,17 +2136,16 @@ fn convert(
                 return Ok(value);
             }
             return Ok(
-                match convert(program, program.coercion(*index), value, span)? {
+                match convert(program, program.coercion(*index), value, span, context)? {
                     Value::Object(object) => Value::Object(object.mark_converted(*index)),
                     other => other,
                 },
             );
         }
         (Coercion::Float, Value::Int(value)) => {
-            let value = value.to_f64().map_err(|kind| EvalError {
-                kind: kind.into(),
-                span,
-            })?;
+            let value = value
+                .to_f64()
+                .map_err(|kind| EvalError::new(kind.into(), span))?;
             Value::Float(Float::new(value).expect("conversion gives a finite float"))
         }
         (
@@ -1825,10 +2169,13 @@ fn convert(
                     match field {
                         // A function in the object keeps reading the object
                         // it is taken from.
-                        Some(field) if matches!(**field, Coercion::Method) => {
-                            Lazy::bind(lazy, Lazy::done(Value::Object(object.clone())), span)
-                        }
-                        Some(field) => Lazy::coerce(lazy, field.clone(), span),
+                        Some(field) if matches!(**field, Coercion::Method) => Lazy::bind(
+                            lazy,
+                            Lazy::done(Value::Object(object.clone())),
+                            span,
+                            context.clone(),
+                        ),
+                        Some(field) => coerce(program, lazy, field, span, context),
                         None => lazy,
                     }
                 })
@@ -1859,7 +2206,7 @@ fn convert(
                 };
                 names.push(name.clone());
                 lazies.push(match &rest.coercion {
-                    Some(coercion) => Lazy::coerce(lazy.clone(), coercion.clone(), span),
+                    Some(coercion) => coerce(program, lazy.clone(), coercion, span, context),
                     None => lazy.clone(),
                 });
             }
@@ -1879,7 +2226,9 @@ fn convert(
                         .iter()
                         .find(|(converted, _)| name.key.is(converted))
                     {
-                        Some((_, coercion)) => Lazy::coerce(lazy.clone(), coercion.clone(), span),
+                        Some((_, coercion)) => {
+                            coerce(program, lazy.clone(), coercion, span, context)
+                        }
                         None => lazy.clone(),
                     }
                 })
@@ -1892,7 +2241,7 @@ fn convert(
         (Coercion::List(item), Value::List(list)) => Value::List(List::new(
             list.items()
                 .iter()
-                .map(|lazy| Lazy::coerce(lazy.clone(), item.clone(), span))
+                .map(|lazy| coerce(program, lazy.clone(), item, span, context))
                 .collect::<Vec<_>>(),
         )),
         (Coercion::Tuple(items), Value::List(list)) if items.len() == list.len() => {
@@ -1901,7 +2250,7 @@ fn convert(
                     .iter()
                     .zip(items)
                     .map(|(lazy, item)| match item {
-                        Some(item) => Lazy::coerce(lazy.clone(), item.clone(), span),
+                        Some(item) => coerce(program, lazy.clone(), item, span, context),
                         None => lazy.clone(),
                     })
                     .collect::<Vec<_>>(),
@@ -1918,12 +2267,95 @@ fn convert(
                 })
                 .collect();
             match choose_coercion(&members, &value) {
-                Some(member) => return convert(program, member, value, span),
+                Some(member) => return convert(program, member, value, span, context),
                 None => value,
             }
         }
         (_, value) => value,
     })
+}
+
+/// `source`, converted with `coercion` when it is first needed, made in
+/// `context`.
+fn coerce(
+    program: &Program,
+    source: Lazy,
+    coercion: &Arc<Coercion>,
+    span: Span,
+    context: &Context,
+) -> Lazy {
+    let fails = coercion_fails(program, coercion, &mut Vec::new());
+    Lazy::coerce(source, coercion.clone(), span, context.clone(), fails)
+}
+
+/// Whether converting a value with `coercion` can fail: whether it can
+/// convert an integer to a float, which fails for one too large. `seen`
+/// holds the conversions of the table already looked at.
+fn coercion_fails(program: &Program, coercion: &Coercion, seen: &mut Vec<u32>) -> bool {
+    match coercion {
+        Coercion::Float => true,
+        Coercion::Method => false,
+        Coercion::Object { fields, rests, .. } => {
+            fields
+                .iter()
+                .flatten()
+                .any(|field| coercion_fails(program, field, seen))
+                || rests
+                    .iter()
+                    .filter_map(|rest| rest.coercion.as_ref())
+                    .any(|rest| coercion_fails(program, rest, seen))
+        }
+        Coercion::List(item) => coercion_fails(program, item, seen),
+        Coercion::Tuple(items) => items
+            .iter()
+            .flatten()
+            .any(|item| coercion_fails(program, item, seen)),
+        Coercion::Union(members) => members
+            .iter()
+            .any(|member| coercion_fails(program, member, seen)),
+        Coercion::Recursive(index) => {
+            if seen.contains(index) {
+                return false;
+            }
+            seen.push(*index);
+            coercion_fails(program, program.coercion(*index), seen)
+        }
+        Coercion::Keep(converted) => converted
+            .iter()
+            .any(|(_, coercion)| coercion_fails(program, coercion, seen)),
+    }
+}
+
+/// The failure of throwing `error`, a member of `Error`, at `span`: the
+/// failure it was thrown as before, if it was caught, which keeps its
+/// trace, or a new one.
+fn thrown(error: Value, span: Span) -> EvalError {
+    if let Value::Marked(marked) = &error
+        && let Some(thrown) = &marked.thrown
+    {
+        return (**thrown).clone();
+    }
+    EvalError {
+        kind: ErrorKind::Thrown,
+        span,
+        error: Some(Box::new(error)),
+        trace: Vec::new(),
+        cause: None,
+    }
+}
+
+/// Records `step` in `error`'s trace, unless the trace is full, or the
+/// step is where the error is or holds the step before.
+fn record(error: &mut EvalError, step: TraceStep) {
+    let span = step.span();
+    let before = error.trace.last().map_or(error.span, TraceStep::span);
+    let holds = |outer: Span, inner: Span| {
+        outer.file == inner.file && outer.range.contains_range(inner.range)
+    };
+    if error.trace.len() >= MAX_TRACE || holds(span, before) {
+        return;
+    }
+    error.trace.push(step);
 }
 
 /// Which of a union's conversions applies to `value`, if any.

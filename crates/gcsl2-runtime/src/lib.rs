@@ -17,8 +17,8 @@ mod lazy;
 pub mod types;
 mod value;
 
-pub use error::{ArithError, ErrorKind, EvalError, Sequence};
-pub use eval::{MAX_CALL_DEPTH, evaluate};
+pub use error::{ArithError, ErrorKind, EvalError, Sequence, TraceStep};
+pub use eval::{MAX_CALL_DEPTH, evaluate, message};
 pub use float::Float;
 pub use int::{Int, MAX_INT_BITS};
 pub use key::{Key, KeyFilter, written_name};

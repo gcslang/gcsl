@@ -28,6 +28,13 @@ pub fn render(diagnostics: &[Diagnostic], sources: &SourceMap, color: Color) -> 
         let mut report = vec![group(diagnostic, sources)];
         report.extend(
             diagnostic
+                .secondary
+                .iter()
+                .filter(|label| label.related)
+                .map(|label| related(label, sources)),
+        );
+        report.extend(
+            diagnostic
                 .suggestions
                 .iter()
                 .map(|suggestion| suggested(suggestion, sources)),
@@ -64,6 +71,17 @@ fn suggested<'a>(suggestion: &'a Suggestion, sources: &'a SourceMap) -> Group<'a
         group = group.element(snippet);
     }
     group
+}
+
+/// A note that points at a place of its own.
+fn related<'a>(label: &'a Label, sources: &'a SourceMap) -> Group<'a> {
+    let source = sources.file(label.span.file);
+    let range = label.span.range;
+    Group::with_title(Level::NOTE.secondary_title(label.message.as_str())).element(
+        Snippet::source(&**source.text())
+            .path(source.name())
+            .annotation(AnnotationKind::Context.span(range.start().into()..range.end().into())),
+    )
 }
 
 fn group<'a>(diagnostic: &'a Diagnostic, sources: &'a SourceMap) -> Group<'a> {
@@ -111,7 +129,8 @@ fn group<'a>(diagnostic: &'a Diagnostic, sources: &'a SourceMap) -> Group<'a> {
 }
 
 fn labels(diagnostic: &Diagnostic) -> impl Iterator<Item = &Label> {
-    std::iter::once(&diagnostic.primary).chain(&diagnostic.secondary)
+    std::iter::once(&diagnostic.primary)
+        .chain(diagnostic.secondary.iter().filter(|label| !label.related))
 }
 
 #[cfg(test)]
@@ -153,6 +172,34 @@ error: expected `)`
   │
   ├ note: a note
   ╰ help: some help
+
+"
+        );
+    }
+
+    #[test]
+    fn renders_notes_that_point_into_the_source() {
+        let mut sources = SourceMap::new();
+        let file = sources.add("example", "x = [1][5]\ny = x + 1");
+        let diagnostic = Diagnostic::error("this index is out of range", span(file, 8, 9))
+            .with_related(span(file, 15, 16), "`x` was needed here");
+
+        let text = render(&[diagnostic], &sources, Color::Never);
+
+        assert_eq!(
+            text,
+            "\
+error: this index is out of range
+  ╭▸ example:1:9
+  │
+1 │ x = [1][5]
+  │         ━
+  ╰╴
+note: `x` was needed here
+  ╭▸ example:2:5
+  │
+2 │ y = x + 1
+  ╰╴    ─
 
 "
         );

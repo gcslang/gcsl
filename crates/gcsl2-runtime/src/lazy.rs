@@ -32,15 +32,94 @@
 //! each holding the one before. Dropping one takes the chain apart without
 //! recursing; see [`dismantle`].
 //!
+//! # Where a value's failure is handled
+//!
+//! A failure is handled where its code is written, however late the value
+//! is computed. So each lazy value records its context: the `try` that was
+//! running where it was made, as an [`Activation`], or none at the top
+//! level. Its code runs in that context whenever it is computed, and a
+//! failure in it goes to the innermost `try` of that context that is still
+//! running. A `try` that was running where a value was made, and has
+//! since finished, cannot take it; the `try` around that one can.
+//!
+//! A value whose computation fails remembers its failure: needing it again
+//! gives the same error.
+//!
 //! [`Body::captures`]: crate::ir::Body::captures
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use gcsl2_diagnostics::Span;
 
+use crate::error::EvalError;
 use crate::ir::{BodyId, Coercion, Slot, SlotRef};
 use crate::value::{Function, Value};
+
+/// A run of a `try`'s body: where failures in the code it runs go while
+/// it is running.
+#[derive(Debug)]
+pub(crate) struct Activation {
+    /// The context the `try` itself ran in.
+    parent: Context,
+    /// Whether the `try` is still running, so that it can catch.
+    active: AtomicBool,
+}
+
+/// Where code runs: in a run of a `try`'s body, or, if `None`, at the top
+/// level, where nothing catches.
+pub(crate) type Context = Option<Arc<Activation>>;
+
+impl Activation {
+    /// A run of a `try`'s body that the code running in `parent` starts.
+    pub(crate) fn start(parent: Context) -> Arc<Self> {
+        Arc::new(Self {
+            parent,
+            active: AtomicBool::new(true),
+        })
+    }
+
+    /// The context the `try` ran in.
+    pub(crate) fn parent(&self) -> &Context {
+        &self.parent
+    }
+
+    /// Records that the `try` has finished, so that it catches nothing
+    /// more.
+    pub(crate) fn finish(&self) {
+        self.active.store(false, Ordering::Relaxed);
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::Relaxed)
+    }
+}
+
+/// The `try` that catches a failure in code that runs in `context`: the
+/// innermost one of it that is still running, if any.
+pub(crate) fn catcher(context: &Context) -> Option<&Arc<Activation>> {
+    let mut context = context.as_ref();
+    while let Some(activation) = context {
+        if activation.is_active() {
+            return Some(activation);
+        }
+        context = activation.parent.as_ref();
+    }
+    None
+}
+
+/// Whether code running in `context` runs inside `activation`'s `try`.
+pub(crate) fn within(context: &Context, activation: &Arc<Activation>) -> bool {
+    let mut context = context.as_ref();
+    while let Some(inner) = context {
+        if Arc::ptr_eq(inner, activation) {
+            return true;
+        }
+        context = inner.parent.as_ref();
+    }
+    false
+}
 
 /// A value that may not be computed yet. Clones share it: computing one
 /// computes them all.
@@ -50,6 +129,11 @@ pub(crate) struct Lazy(Arc<Cell>);
 /// What a [`Lazy`] shares.
 struct Cell {
     state: Mutex<State>,
+    /// Where it was made, which its code runs in.
+    context: Context,
+    /// Whether computing it in full can fail, as far as the checker knows:
+    /// whether a `try` that made it must compute it before choosing a side.
+    fails: bool,
 }
 
 pub(crate) enum State {
@@ -86,6 +170,8 @@ pub(crate) enum State {
     Running(Span),
     /// Computed.
     Done(Value),
+    /// Computing it failed, with this error, which needing it again gives.
+    Failed(Arc<EvalError>),
 }
 
 impl Drop for State {
@@ -97,23 +183,32 @@ impl Drop for State {
                 dismantle(std::mem::take(inputs).into_iter().flatten().collect());
             }
             State::Bind { source, .. } => dismantle(source.take().into_iter().collect()),
-            State::Running(_) | State::Done(_) => {}
+            State::Running(_) | State::Done(_) | State::Failed(_) => {}
         }
     }
 }
 
 impl Lazy {
-    fn new(state: State) -> Self {
+    fn new(state: State, context: Context, fails: bool) -> Self {
         #[cfg(any(test, feature = "count-cells"))]
         count::made();
         Self(Arc::new(Cell {
             state: Mutex::new(state),
+            context,
+            fails,
         }))
     }
 
-    /// A value that slot `slot` of a run of `body` computes, reading `env`.
-    pub(crate) fn pending(body: BodyId, slot: Slot, env: Box<[Lazy]>) -> Self {
-        Self::new(State::Pending { body, slot, env })
+    /// A value that slot `slot` of a run of `body` computes, reading `env`,
+    /// made in `context`. `fails` says whether computing it can fail.
+    pub(crate) fn pending(
+        body: BodyId,
+        slot: Slot,
+        env: Box<[Lazy]>,
+        context: Context,
+        fails: bool,
+    ) -> Self {
+        Self::new(State::Pending { body, slot, env }, context, fails)
     }
 
     /// A value that stands in for an argument left out, until the default
@@ -124,36 +219,78 @@ impl Lazy {
 
     /// A value already computed.
     pub(crate) fn done(value: Value) -> Self {
-        Self::new(State::Done(value))
+        Self::new(State::Done(value), None, false)
     }
 
-    /// A call of `function` with `inputs`, made at `span`, run when its
-    /// result is first needed.
-    pub(crate) fn call(function: Function, inputs: Vec<Option<Lazy>>, span: Span) -> Self {
-        Self::new(State::Call {
-            function,
-            inputs,
-            span,
-        })
+    /// A call of `function` with `inputs`, made at `span` in `context`, run
+    /// when its result is first needed. `fails` says whether it can fail.
+    pub(crate) fn call(
+        function: Function,
+        inputs: Vec<Option<Lazy>>,
+        span: Span,
+        context: Context,
+        fails: bool,
+    ) -> Self {
+        Self::new(
+            State::Call {
+                function,
+                inputs,
+                span,
+            },
+            context,
+            fails,
+        )
     }
 
     /// `source`, bound to `object` if it is a function in an object that is
-    /// not bound, when it is first needed.
-    pub(crate) fn bind(source: Lazy, object: Lazy, span: Span) -> Self {
-        Self::new(State::Bind {
-            source: Some(source),
-            object,
-            span,
-        })
+    /// not bound, when it is first needed. Made in `context`.
+    pub(crate) fn bind(source: Lazy, object: Lazy, span: Span, context: Context) -> Self {
+        let fails = source.may_fail();
+        Self::new(
+            State::Bind {
+                source: Some(source),
+                object,
+                span,
+            },
+            context,
+            fails,
+        )
     }
 
-    /// `source`, converted with `coercion` when it is first needed.
-    pub(crate) fn coerce(source: Lazy, coercion: Arc<Coercion>, span: Span) -> Self {
-        Self::new(State::Coerce {
-            source: Some(source),
-            coercion,
-            span,
-        })
+    /// `source`, converted with `coercion` when it is first needed. Made in
+    /// `context`; `converting_fails` says whether converting can fail.
+    pub(crate) fn coerce(
+        source: Lazy,
+        coercion: Arc<Coercion>,
+        span: Span,
+        context: Context,
+        converting_fails: bool,
+    ) -> Self {
+        let fails = converting_fails || source.may_fail();
+        Self::new(
+            State::Coerce {
+                source: Some(source),
+                coercion,
+                span,
+            },
+            context,
+            fails,
+        )
+    }
+
+    /// Where it was made, which its code runs in.
+    pub(crate) fn context(&self) -> &Context {
+        &self.0.context
+    }
+
+    /// Whether computing it can fail, as far as the checker knows: a value
+    /// that has failed can, and one computed can only in its parts.
+    pub(crate) fn may_fail(&self) -> bool {
+        match &*self.lock() {
+            State::Done(_) => false,
+            State::Failed(_) => true,
+            _ => self.0.fails,
+        }
     }
 
     /// The state, locked.
@@ -179,7 +316,8 @@ impl Lazy {
             | State::Coerce { .. }
             | State::Call { .. }
             | State::Bind { .. }
-            | State::Running(_) => None,
+            | State::Running(_)
+            | State::Failed(_) => None,
         }
     }
 
@@ -191,6 +329,16 @@ impl Lazy {
             "only a value being computed is filled"
         );
         *state = State::Done(value);
+    }
+
+    /// Records that computing it failed with `error`.
+    pub(crate) fn fail(&self, error: Arc<EvalError>) {
+        let mut state = self.lock();
+        debug_assert!(
+            matches!(*state, State::Running(_)),
+            "only a value being computed fails"
+        );
+        *state = State::Failed(error);
     }
 }
 
@@ -210,6 +358,7 @@ impl fmt::Debug for Lazy {
             Ok(State::Call { .. }) => f.write_str("Lazy(call)"),
             Ok(State::Bind { .. }) => f.write_str("Lazy(binding)"),
             Ok(State::Running(_)) => f.write_str("Lazy(running)"),
+            Ok(State::Failed(_)) => f.write_str("Lazy(failed)"),
             Err(_) => f.write_str("Lazy(locked)"),
         }
     }
@@ -240,7 +389,7 @@ pub(crate) fn dismantle(mut values: Vec<Lazy>) {
             State::Done(value) => {
                 values.extend(std::mem::replace(value, Value::None).into_parts());
             }
-            State::Running(_) => {}
+            State::Running(_) | State::Failed(_) => {}
         }
     }
 }

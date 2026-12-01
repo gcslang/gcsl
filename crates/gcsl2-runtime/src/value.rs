@@ -46,6 +46,10 @@ pub struct Marked {
     /// Its payload, which may be marked itself, for a distinct type of a
     /// distinct type.
     pub value: Value,
+    /// For an error that was thrown and caught, the failure it was thrown
+    /// as, whose trace throwing it again keeps. Equality and the debug
+    /// form ignore it.
+    pub thrown: Option<Arc<crate::EvalError>>,
 }
 
 /// The mark of a distinct type or an enum's member: which type it is, and

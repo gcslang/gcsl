@@ -2040,6 +2040,18 @@ impl Parser<'_> {
         operand.unwrap_or(0)
     }
 
+    /// `throw`, `try` or `assert`, whichever is next. Kept out of
+    /// [`primary`](Self::primary), which nests, so that its frame stays
+    /// small. Returns its depth.
+    #[inline(never)]
+    fn failure_expr(&mut self) -> u32 {
+        match self.current() {
+            SyntaxKind::ThrowKw => self.throw_expr(),
+            SyntaxKind::TryKw => self.try_expr(),
+            _ => self.assert_expr(),
+        }
+    }
+
     /// `throw error`, and `from cause` after it on its line. `from` is a
     /// keyword only there. Returns its depth.
     fn throw_expr(&mut self) -> u32 {
@@ -2345,9 +2357,7 @@ impl Parser<'_> {
             K::LParen if self.parenthesized_params() => Some(self.lambda()),
             K::LParen => self.parenthesized(),
             K::ReturnKw => Some(self.return_expr()),
-            K::ThrowKw => Some(self.throw_expr()),
-            K::TryKw => Some(self.try_expr()),
-            K::AssertKw => Some(self.assert_expr()),
+            K::ThrowKw | K::TryKw | K::AssertKw => Some(self.failure_expr()),
             K::ThisKw => {
                 self.start(K::ThisExpr);
                 self.bump();

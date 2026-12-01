@@ -1,5 +1,6 @@
 ---
 source: crates/gcsl2/tests/run.rs
+assertion_line: 1777
 expression: "failure(\"let xs: List<Int> = [1, 2, 3]\\nlet [a, b] = xs\\na + b\")"
 ---
 error: this pattern does not fit the list
@@ -9,3 +10,13 @@ error: this pattern does not fit the list
   │     ━━━━━━ this takes 2 items, but the list has 3 items
   │
   ╰ help: to take the items left as a list, end the pattern with `...rest`
+note: needed by this
+  ╭▸ input:2:6
+  │
+2 │ let [a, b] = xs
+  ╰╴     ─
+note: needed by this
+  ╭▸ input:3:1
+  │
+3 │ a + b
+  ╰╴─

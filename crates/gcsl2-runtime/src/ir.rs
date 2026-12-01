@@ -38,6 +38,18 @@
 //! which never runs. Its value captures what any instance reads, and a call
 //! runs the instance for its types with those captures: see
 //! [`NodeKind::Specialize`].
+//!
+//! # Failure
+//!
+//! A `try`'s body, and its `catch`, are bodies of their own, each run once
+//! when the `try` is first needed: so the values a `try`'s body makes are
+//! made while it runs, and a failure in them is its to catch. See
+//! [`NodeKind::Try`].
+//!
+//! The checker marks each node whose value, computed in full, can fail:
+//! see [`ProgramBuilder::set_fails`]. A `try` computes the parts of its
+//! result that can fail before it chooses a side, and leaves the rest
+//! lazy.
 
 use std::sync::Arc;
 
@@ -140,6 +152,9 @@ pub struct Body {
     /// The slots of the bodies around this one that its code can read, as
     /// the code of the body around it refers to them, sorted.
     outer: Box<[SlotRef]>,
+    /// Whether each initializer's value, computed in full, can fail, in
+    /// order. Filled in by [`ProgramBuilder::finish`].
+    fails: Vec<bool>,
 }
 
 impl Body {
@@ -165,6 +180,15 @@ impl Body {
         match slot.index().checked_sub(self.inputs as usize) {
             Some(index) => &self.captures[index],
             None => &[],
+        }
+    }
+
+    /// Whether `slot`'s value, computed in full, can fail. An input's is
+    /// its own to say.
+    pub fn slot_fails(&self, slot: Slot) -> bool {
+        match slot.index().checked_sub(self.inputs as usize) {
+            Some(index) => self.fails.get(index).copied().unwrap_or(true),
+            None => false,
         }
     }
 
@@ -409,6 +433,24 @@ pub struct LoopNode {
     /// For a loop over an object, the keys it takes: an object can have
     /// fields its type does not list, whose values could be of any type.
     pub keys: Option<Arc<KeyFilter>>,
+}
+
+/// How to run a `try`.
+///
+/// Its body is run, with no inputs, when the `try`'s value is first
+/// needed. The values the run makes are made in the `try`, and a failure
+/// in any of them, however late it is computed, is the `try`'s to catch
+/// while it runs: see [`crate::lazy`]. Once the body gives its value, the
+/// `try` computes the parts of the value it made that can fail. Then it
+/// gives the value, or, if any of that failed, its `catch`'s.
+#[derive(Clone, Debug)]
+pub struct TryNode {
+    /// The body tried.
+    pub body: BodyId,
+    /// The `catch`: a body whose one input is the error, run in the
+    /// context the `try` was in. Without one, the `try` gives the error
+    /// itself.
+    pub catch: Option<BodyId>,
 }
 
 /// A node: what it computes and where it came from.
@@ -853,6 +895,15 @@ pub enum NodeKind {
     DebugString(NodeId),
     /// A failure, raised when the node is evaluated.
     Fail(crate::error::ErrorKind),
+    /// The value of a `try`: its body's value, computed when it is first
+    /// needed, with the parts of it that can fail computed too, or, if
+    /// anything the body runs fails, the error's: see [`TryNode`].
+    Try(Box<TryNode>),
+    /// A failure: the error the first node gives, a member of `Error`,
+    /// computed in full, is thrown, with the error the second gives, if
+    /// there is one, as its cause. An error that was caught keeps the
+    /// trace it was first thrown with.
+    Throw(NodeId, Option<NodeId>),
     /// An operation on a value that never comes: the operands are
     /// evaluated in order, and one of them never gives a value, because it
     /// fails or is in code that never runs. So this never gives one
@@ -876,7 +927,9 @@ impl NodeKind {
             | NodeKind::Load(_)
             | NodeKind::Unreachable
             | NodeKind::Fail(_)
+            | NodeKind::Try(_)
             | NodeKind::Closure { .. } => (None, None, &[]),
+            NodeKind::Throw(error, cause) => (Some(*error), *cause, &[]),
             NodeKind::Call { callee, .. } | NodeKind::CallInPlace { callee, .. } => {
                 (Some(*callee), None, &[])
             }
@@ -944,6 +997,14 @@ pub struct Program {
     root: NodeId,
     coercions: Vec<Coercion>,
     types: Vec<crate::types::TypeDef>,
+    /// Whether each node's value, computed in full, can fail.
+    fails: Vec<bool>,
+    /// The number of the prelude's `Error`, whose members the language's
+    /// own failures are.
+    error_family: Option<u64>,
+    /// A body whose one input is an error, and whose entry gives its
+    /// message.
+    message: Option<BodyId>,
 }
 
 impl Program {
@@ -973,6 +1034,21 @@ impl Program {
     /// as a value refers to.
     pub fn type_def(&self, index: u32) -> &crate::types::TypeDef {
         &self.types[index as usize]
+    }
+
+    /// Whether node `id`'s value, computed in full, can fail.
+    pub fn node_fails(&self, id: NodeId) -> bool {
+        self.fails[id.0 as usize]
+    }
+
+    /// The number of the prelude's `Error`, if the program has one.
+    pub fn error_family(&self) -> Option<u64> {
+        self.error_family
+    }
+
+    /// The body that gives an error's message, if the program has one.
+    pub fn message_body(&self) -> Option<BodyId> {
+        self.message
     }
 }
 
@@ -1006,6 +1082,10 @@ pub struct ProgramBuilder {
     coercions: Vec<Coercion>,
     /// The type declarations that types as values refer to.
     types: Vec<crate::types::TypeDef>,
+    /// Whether each node's value, computed in full, can fail.
+    fails: Vec<bool>,
+    error_family: Option<u64>,
+    message: Option<BodyId>,
 }
 
 impl Default for ProgramBuilder {
@@ -1017,6 +1097,9 @@ impl Default for ProgramBuilder {
             open: vec![BodyId::ROOT],
             coercions: Vec::new(),
             types: Vec::new(),
+            fails: Vec::new(),
+            error_family: None,
+            message: None,
         }
     }
 }
@@ -1141,7 +1224,25 @@ impl ProgramBuilder {
         let id = NodeId(u32::try_from(len).expect("too many nodes"));
         self.nodes.push(Node { kind, span });
         self.node_bodies.push(body);
+        self.fails.push(false);
         id
+    }
+
+    /// Records whether node `id`'s value, computed in full, can fail. A
+    /// node cannot until this says it can.
+    pub fn set_fails(&mut self, id: NodeId, fails: bool) {
+        self.fails[id.0 as usize] = fails;
+    }
+
+    /// Records the number of the prelude's `Error`.
+    pub fn set_error_family(&mut self, family: u64) {
+        self.error_family = Some(family);
+    }
+
+    /// Records the body that gives an error's message: one whose one input
+    /// is the error.
+    pub fn set_message_body(&mut self, body: BodyId) {
+        self.message = Some(body);
     }
 
     /// Asserts that a loop's body is ended, and that its parts exist.
@@ -1245,6 +1346,7 @@ impl ProgramBuilder {
         );
         self.nodes.truncate(checkpoint.nodes);
         self.node_bodies.truncate(checkpoint.nodes);
+        self.fails.truncate(checkpoint.nodes);
         self.bodies.truncate(checkpoint.bodies);
         for (body, initializers) in checkpoint.open {
             self.bodies[body.index()]
@@ -1452,12 +1554,22 @@ impl ProgramBuilder {
             "root must be a node of the root body"
         );
         self.find_captures(root);
+        for body in &mut self.bodies {
+            body.fails = body
+                .initializers
+                .iter()
+                .map(|node| self.fails[node.0 as usize])
+                .collect();
+        }
         Program {
             nodes: self.nodes,
             bodies: self.bodies,
             root,
             coercions: self.coercions,
             types: self.types,
+            fails: self.fails,
+            error_family: self.error_family,
+            message: self.message,
         }
     }
 
@@ -1583,6 +1695,11 @@ impl ProgramBuilder {
                         slot: slot.slot,
                     }));
                     slots.extend(this);
+                }
+                NodeKind::Try(node) => {
+                    for body in std::iter::once(node.body).chain(node.catch) {
+                        slots.extend(&self.bodies[body.index()].outer);
+                    }
                 }
                 NodeKind::Call { args, .. } => slots.extend(args.iter().flatten()),
                 NodeKind::CallInPlace { args, state, .. } => {

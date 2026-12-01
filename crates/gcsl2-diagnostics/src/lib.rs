@@ -112,6 +112,10 @@ pub struct Label {
     pub span: Span,
     /// What it says about it; empty for none.
     pub message: String,
+    /// Whether it is a note of its own, shown after the problem with the
+    /// source at its span, such as a step of a failure's trace, rather
+    /// than a label in the problem's own snippet.
+    pub related: bool,
 }
 
 /// A replacement of a span of source text.
@@ -170,7 +174,8 @@ pub struct Diagnostic {
     pub message: String,
     /// Where the problem is.
     pub primary: Label,
-    /// Related places.
+    /// Related places: labels in the problem's snippet, and notes that
+    /// point at places of their own, in order.
     pub secondary: Vec<Label>,
     /// Context that has no place of its own in the source.
     pub notes: Vec<String>,
@@ -198,6 +203,7 @@ impl Diagnostic {
             primary: Label {
                 span,
                 message: String::new(),
+                related: false,
             },
             secondary: Vec::new(),
             notes: Vec::new(),
@@ -219,6 +225,7 @@ impl Diagnostic {
         self.secondary.push(Label {
             span,
             message: message.into(),
+            related: false,
         });
         self
     }
@@ -227,6 +234,17 @@ impl Diagnostic {
     #[must_use]
     pub fn with_note(mut self, note: impl Into<String>) -> Self {
         self.notes.push(note.into());
+        self
+    }
+
+    /// Adds a note that points at `span`, shown with the source there.
+    #[must_use]
+    pub fn with_related(mut self, span: Span, message: impl Into<String>) -> Self {
+        self.secondary.push(Label {
+            span,
+            message: message.into(),
+            related: true,
+        });
         self
     }
 
