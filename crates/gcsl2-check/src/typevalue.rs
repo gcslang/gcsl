@@ -1,0 +1,331 @@
+//! Types as values.
+//!
+//! A type is a value like any other. A type's name, a type given types,
+//! as in `List<Int>`, an enum's member and a union of these are values as
+//! they are written; any other type is written as one after `type`, as in
+//! `type { width: Int }`. `typeof e` is the type of `e`. The type of the
+//! value `X` is `typeof X`, the one type `X`, which fits inside `Type<X>`,
+//! the type of every type that fits inside `X`.
+//!
+//! While the program runs, a type is a [`RtType`], made from the checker's
+//! type as it is written, and a declared type is in the program's table,
+//! which each use refers to by its number. A type parameter's type is not
+//! kept while the program runs, so it cannot be a value.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use gcsl2_diagnostics::{Diagnostic, Span};
+use gcsl2_runtime::Value;
+use gcsl2_runtime::ir::NodeKind;
+use gcsl2_runtime::types::{
+    RtCallable, RtImplicit, RtNamed, RtObject, RtType, TypeDef, TypeDefKind,
+};
+
+use crate::named::{TypeBinding, shown_name};
+use crate::ty::{DefKind, NamedTy};
+use crate::{Checker, Ty, Typed};
+
+/// What a type parameter is, while a declaration's meaning is made: its
+/// place among the declaration's parameters.
+type Params = HashMap<usize, u32>;
+
+impl Checker {
+    /// `ty` as a value, at `span`: a constant, whose type is the one type
+    /// `ty`. An error, having reported it, if `ty` cannot be kept while the
+    /// program runs.
+    pub(crate) fn type_value(&mut self, ty: &Ty, span: Span) -> Typed {
+        match self.rt_type(ty, &Params::new()) {
+            Some(rt) => {
+                let node = self.add(NodeKind::Const(Value::Type(Arc::new(rt))), span);
+                Typed::new(node, Ty::Exact(Arc::new(ty.clone())))
+            }
+            None => {
+                self.report(
+                    Diagnostic::error(format!("`{ty}` cannot be a value"), span).with_note(
+                        "a type parameter's type, and a lambda's whose parameters' types each call decides, are not kept while the program runs",
+                    ),
+                );
+                Typed::ERROR
+            }
+        }
+    }
+
+    /// `ty` as the program keeps it while it runs, with the type
+    /// parameters in `params` as the parameters of the declaration whose
+    /// meaning it is. `None` if it cannot be kept.
+    pub(crate) fn rt_type(&mut self, ty: &Ty, params: &Params) -> Option<RtType> {
+        let each = |this: &mut Self, ty: &Ty| this.rt_type(ty, params);
+        Some(match ty {
+            Ty::Int => RtType::Int,
+            Ty::Float => RtType::Float,
+            Ty::Bool => RtType::Bool,
+            Ty::String => RtType::String,
+            Ty::None => RtType::None,
+            Ty::Range => RtType::Range,
+            Ty::Any => RtType::Any,
+            Ty::Never => RtType::Never,
+            Ty::Literal(literal) => RtType::Literal(literal.value()),
+            Ty::List(element) => RtType::List(Arc::new(each(self, element)?)),
+            Ty::Tuple(items) => {
+                let items: Option<Vec<RtType>> =
+                    items.iter().map(|item| each(self, item)).collect();
+                RtType::Tuple(items?.into())
+            }
+            Ty::Union(members) => {
+                let members: Option<Vec<RtType>> =
+                    members.iter().map(|member| each(self, member)).collect();
+                RtType::Union(members?.into())
+            }
+            Ty::Object(object) => {
+                if !object.spreads().is_empty() {
+                    return None;
+                }
+                let mut fields = Vec::new();
+                for (name, field) in object.fields() {
+                    let written = crate::ty::field_name(name).written;
+                    fields.push((
+                        gcsl2_runtime::Key::Name(name.clone()),
+                        written,
+                        each(self, field)?,
+                    ));
+                }
+                for (key, field) in object.keyed_fields() {
+                    let name = crate::ty::key_field_name(key);
+                    fields.push((name.key, name.written, each(self, field)?));
+                }
+                let mut rests = Vec::new();
+                for (key, value) in object.rests() {
+                    rests.push((each(self, key)?, each(self, value)?));
+                }
+                RtType::Object(Arc::new(RtObject { fields, rests }))
+            }
+            Ty::Function(function) => {
+                let mut types = Vec::new();
+                for param in &function.params {
+                    types.push(each(self, &param.ty)?);
+                }
+                RtType::Callable(Arc::new(RtCallable {
+                    shape: Arc::new(function.shape()),
+                    params: types,
+                    result: each(self, &function.result)?,
+                    written: function.to_string().into(),
+                }))
+            }
+            Ty::Named(named) if named.def.is_implicit() => {
+                let family = named.def.family().expect("a member has an enum").clone();
+                let family = self.rt_def(&family);
+                RtType::Implicit(Arc::new(RtImplicit {
+                    family,
+                    mark: named.mark().id,
+                    name: shown_name(&named.def.name).into(),
+                    payload: each(self, named.payload())?,
+                }))
+            }
+            Ty::Named(named) => {
+                let def = self.rt_def(&named.def);
+                let mut args = Vec::new();
+                for arg in &named.args {
+                    args.push(each(self, arg)?);
+                }
+                RtType::Named(Arc::new(RtNamed {
+                    def,
+                    name: shown_name(&named.def.name).into(),
+                    args,
+                }))
+            }
+            Ty::Var(var) => RtType::Param(*params.get(&var.id())?),
+            Ty::Type(inner) => RtType::Type(Arc::new(each(self, inner)?)),
+            Ty::Exact(inner) => RtType::Exact(Arc::new(each(self, inner)?)),
+            Ty::Lambda(_) | Ty::Error => return None,
+        })
+    }
+
+    /// The place in the program's table of `def`, a type declaration,
+    /// putting it there if it is not yet.
+    fn rt_def(&mut self, def: &Arc<crate::ty::TypeDef>) -> u32 {
+        if let Some(index) = self.rt_defs.get(&def.id()) {
+            return *index;
+        }
+        let kind = match &def.kind {
+            DefKind::Alias => TypeDefKind::Alias,
+            DefKind::Distinct => {
+                TypeDefKind::Distinct(NamedTy::new(def.clone(), Vec::new()).mark().id)
+            }
+            DefKind::Enum { .. } => TypeDefKind::Enum(def.id() as u64),
+            DefKind::Member { family, .. } => {
+                let family_index = self.rt_def(family);
+                TypeDefKind::Member {
+                    mark: def.member_mark(family),
+                    family: family_index,
+                }
+            }
+        };
+        let index = self.builder.add_type_def(TypeDef {
+            name: shown_name(&def.name).into(),
+            kind,
+            target: RtType::Any,
+        });
+        self.rt_defs.insert(def.id(), index);
+        // Its meaning can refer to itself, which is now in the table.
+        let params: Params = def
+            .params
+            .iter()
+            .enumerate()
+            .map(|(position, param)| (param.id(), u32::try_from(position).expect("few parameters")))
+            .collect();
+        let target = self.rt_type(&def.target(), &params).unwrap_or(RtType::Any);
+        self.builder.set_type_def(index, target);
+        index
+    }
+
+    /// A name that names a type, used as a value, at `span`.
+    pub(crate) fn type_name_value(
+        &mut self,
+        binding: &TypeBinding,
+        name: &str,
+        span: Span,
+    ) -> Typed {
+        match binding {
+            TypeBinding::Plain(ty) => self.type_value(&ty.clone(), span),
+            TypeBinding::Type => self.type_value(&Ty::Type(Arc::new(Ty::Any)), span),
+            TypeBinding::List => {
+                self.report(
+                    Diagnostic::error("`List` needs the type of its items", span).with_suggestion(
+                        "for a list of anything, write `List<Any>`",
+                        span,
+                        "List<Any>",
+                    ),
+                );
+                Typed::ERROR
+            }
+            TypeBinding::Decl(def) if !def.params.is_empty() => {
+                self.report(Diagnostic::error(
+                    format!(
+                        "`{}` needs {} to be a type",
+                        shown_name(name),
+                        if def.params.len() == 1 {
+                            "a type".to_owned()
+                        } else {
+                            format!("{} types", def.params.len())
+                        }
+                    ),
+                    span,
+                ));
+                Typed::ERROR
+            }
+            TypeBinding::Decl(def) => {
+                let ty = Ty::Named(Arc::new(NamedTy::new(def.clone(), Vec::new())));
+                self.type_value(&ty, span)
+            }
+        }
+    }
+
+    /// `typeof e`: the type of `e`, as a value.
+    pub(crate) fn typeof_expr(&mut self, expr: &gcsl2_syntax::ast::TypeofExpr) -> Typed {
+        let span = self.span(expr.syntax());
+        let Some(operand) = expr.operand() else {
+            return Typed::ERROR;
+        };
+        let typed = self.expr(&operand);
+        if typed.ty == Ty::Error {
+            return Typed::ERROR;
+        }
+        self.type_value(&typed.ty, span)
+    }
+
+    /// `A | B`, the union of two types as values, at `span`.
+    pub(crate) fn type_union(
+        &mut self,
+        left: &crate::expr::Operand,
+        right: &crate::expr::Operand,
+        span: Span,
+    ) -> Option<Typed> {
+        let is_type = |ty: &Ty| {
+            !ty.members().is_empty()
+                && ty
+                    .members()
+                    .iter()
+                    .all(|member| matches!(member, Ty::Type(_) | Ty::Exact(_)))
+        };
+        if !is_type(&left.ty) || !is_type(&right.ty) {
+            return None;
+        }
+        // Two types known before the program runs make one.
+        if let (Ty::Exact(a), Ty::Exact(b)) = (&left.ty, &right.ty) {
+            let union = Ty::written_union([(**a).clone(), (**b).clone()]);
+            return Some(self.type_value(&union, span));
+        }
+        let bound = |ty: &Ty| {
+            Ty::union(ty.members().iter().map(|member| match member {
+                Ty::Type(inner) | Ty::Exact(inner) => (**inner).clone(),
+                _ => Ty::Never,
+            }))
+        };
+        let ty = Ty::Type(Arc::new(Ty::union([bound(&left.ty), bound(&right.ty)])));
+        let node = self.add(NodeKind::TypeUnion(left.node, right.node), span);
+        Some(Typed::new(node, ty))
+    }
+
+    /// The types the value of `name` can be, if it is a variable holding a
+    /// type that is not known before the program runs: the union of what
+    /// they fit inside.
+    pub(crate) fn dynamic_type(&self, name: &gcsl2_syntax::ast::NameRef) -> Option<Ty> {
+        let text = name.text()?;
+        let (id, _) = self.scopes.lookup(&text)?;
+        if self.scopes.bindings[id.0].ty_binding.is_some() {
+            return None;
+        }
+        let ty = self.narrowed(id);
+        if matches!(ty, Ty::Exact(_)) {
+            return None;
+        }
+        Self::dynamic_bound(&ty)
+    }
+
+    /// Reports, if a test against a type held in a variable, which fits
+    /// inside `bound`, cannot be decided for every value of type
+    /// `scrutinee`: if it can hold a callable type, whose parameters' types
+    /// a test cannot tell, or a type parameter. Returns whether it did.
+    pub(crate) fn report_untestable(&mut self, scrutinee: &Ty, bound: &Ty, span: Span) -> bool {
+        let callable =
+            bound.members().iter().any(
+                |member| matches!(member, Ty::Function(function) if !function.decided_by_shape()),
+            ) && scrutinee
+                .members()
+                .iter()
+                .any(|member| matches!(member, Ty::Function(_) | Ty::Lambda(_) | Ty::Any));
+        if callable {
+            self.report(
+                Diagnostic::error(
+                    "whether a value is of this type cannot always be decided while the program runs",
+                    span,
+                )
+                .with_note(
+                    "the type can be a callable type, and the value can be a callable, whose parameters' types a test cannot tell",
+                )
+                .with_help("narrow the value to what is not a callable first"),
+            );
+            return true;
+        }
+        false
+    }
+
+    /// The type a value of type `ty`, a type held in a variable, can be:
+    /// the union of the types it fits inside, if every value of it is a
+    /// type.
+    pub(crate) fn dynamic_bound(ty: &Ty) -> Option<Ty> {
+        let members = ty.members();
+        if members.is_empty() {
+            return None;
+        }
+        let bounds: Option<Vec<Ty>> = members
+            .iter()
+            .map(|member| match member {
+                Ty::Type(inner) | Ty::Exact(inner) => Some((**inner).clone()),
+                _ => None,
+            })
+            .collect();
+        Some(Ty::union(bounds?))
+    }
+}

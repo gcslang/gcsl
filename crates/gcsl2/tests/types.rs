@@ -105,6 +105,11 @@ let tree: Tree = { value = 1; children = [{ value = 2; children = [] }, { value 
 [total(tree), tree]",
         "[10, { value = 1; children = [{ value = 2; children = [] }, { value = 3; children = [{ value = 4; children = [] }] }] }]",
     )]);
+    // A test follows the value as deep as it goes.
+    values(&[(
+        "type Node = { next: Node? }\nlet good: Any = { next = { next = none } }\nlet bad: Any = { next = { next = 1 } }\n[good is Node, bad is Node, 1 is Node]",
+        "[true, false, false]",
+    )]);
     // Through each other, and through a field that can be `none`.
     values(&[(
         "type Node = { name: String; next: Link }
@@ -538,6 +543,86 @@ fn implicit_enums_create_members_by_making_them() {
     )]);
 }
 
+#[test]
+fn types_are_values() {
+    values(&[
+        // A type's debug form is the type as written.
+        (
+            "type Version = distinct String\ntype Toolchain = enum\ntype Toolchain::C = { root: Int }\nlet s: { width: Int } = { width = 1 }\n[Int, List<Int>, Version, Toolchain::C, Int | String, type { width: Int }, type [Int, Int], typeof s, Type, Type<Int>]",
+            "[Int, List<Int>, Version, Toolchain::C, Int | String, { width: Int }, [Int, Int], { width: Int }, Type, Type<Int>]",
+        ),
+        // `==` compares types by their values: an alias equals what it
+        // names, and a distinct type does not.
+        (
+            "type Size = { width: Int }\ntype Version = distinct String\n[Size == type { width: Int }, Version == String, Int | String == String | Int, Int == type 1 | Int, type 1 | 2 == Int]",
+            "[true, false, true, true, false]",
+        ),
+        // A type held in a variable can be tested against.
+        (
+            "type Version = distinct String\nfn holds(x: Any, t: Type): Bool { x is t }\n[holds(1, Int), holds(\"a\", Int), holds(Version{ \"1\" }, Version), holds(\"1\", Version), holds([1, 2], List<Int>), holds([1, \"x\"], List<Int>)]",
+            "[true, false, true, false, true, false]",
+        ),
+        // And narrows to the types it can be.
+        (
+            "fn twice(x: Any, t: Type<Int>): Int { if x is t { x * 2 } else { 0 } }\n[twice(4, Int), twice(\"a\", Int), twice(4, type 4)]",
+            "[8, 0, 8]",
+        ),
+        // A value of `Type<X>` is any type that fits inside `X`.
+        (
+            "type Toolchain = enum\ntype Toolchain::C = { root: Int }\ntype Toolchain::Rust = { root: Int }\nfn name(kind: Type<Toolchain>): String { if kind == Toolchain::C { \"c\" } else { \"other\" } }\n[name(Toolchain::C), name(Toolchain::Rust)]",
+            "[\"c\", \"other\"]",
+        ),
+        // A type parameter can take a type from a type given as a value.
+        (
+            "type Toolchain = enum\ntype Toolchain::C = { root: Int }\nfn pick<T: Toolchain>(_kind: Type<T>, items: List<Toolchain>): List<Toolchain> { items }\npick(Toolchain::C, [Toolchain::C{ root = 1 }])",
+            "[Toolchain::C{ root = 1 }]",
+        ),
+        // `typeof` in a type.
+        (
+            "let config = { jobs = 4 }\nlet copy: typeof config = { jobs = 4; extra = 1 }\ncopy",
+            "{ jobs = 4 }",
+        ),
+        // A binding of one type known before the program runs names it.
+        ("let T = Int\nlet x: T = 3\nx", "3"),
+    ]);
+}
+
+#[test]
+fn types_are_fields_and_functions_are_attached_to_them() {
+    values(&[
+        // A type declared in an object block is a field of it, unless it
+        // is declared with `let`.
+        (
+            "type Size = Int\nlet type Hidden = Int\nwidth: Size = 3",
+            "{ Size = Size; width = 3 }",
+        ),
+        // Calling a type calls the function of its name beside it.
+        (
+            "type Version = distinct String\nfn Version(text: String): Version { Version{ if text == \"\" { \"0\" } else { text } } }\nlet v = Version(\"\")\n[v, Version(\"1.3\"), Version{ \"raw\" }]",
+            "[Version{ \"0\" }, Version{ \"1.3\" }, Version{ \"raw\" }]",
+        ),
+    ]);
+}
+
+#[test]
+fn deep_values_are_tested_against_types_without_overflowing() {
+    // A test of a type that refers to itself follows the value as deep as
+    // it goes, on explicit stacks, and converting it does not grow with
+    // its depth.
+    let text = "type Node = { next: Node? }\nlet mut node: Node? = none\nfor _i in 0..100000 { node := { next = node } }\nlet a: Any = node\na is Node";
+    assert_eq!(value(text), "true");
+}
+
+failures! {
+    calling_a_type_without_a_function: "Int(3)",
+    type_parameter_as_a_value: "fn f<T>(x: T) { typeof x }\nf(1)",
+    generic_type_as_a_value_without_its_types: "type Pair<A, B> = { a: A; b: B }\nlet p = Pair\np",
+    list_as_a_value_without_its_items: "let l = List\nl",
+    union_of_values_that_are_not_types: "\"a\" | 1",
+    test_that_cannot_tell_callables_apart: "fn check(x: Any, t: Type<(Int): Int>) { x is t }\ncheck(1, type (Int): Int)",
+    value_of_a_type_given_a_type_it_does_not_fit: "fn f(t: Type<Int>) { t }\nf(String)",
+}
+
 failures! {
     implicit_members_of_one_name_with_different_fields: "type Problem = enum implicit\nfn f(c: Bool) { if c { Problem::A{ x = 1 } } else { Problem::A{ y = 2 } } }\nf(true)",
     implicit_member_named_outside_a_match: "type Problem = enum implicit\nlet p: Problem::NoPort = Problem::NoPort{ reason = \"x\" }\np",
@@ -621,5 +706,4 @@ failures! {
     type_declared_twice: "type T = Int\ntype T = String\n1",
     value_used_as_a_type: "let n = 3\nlet _x: n = 1",
     type_parameter_outside_its_declaration: "type Box<T> = { v: T }\nlet _x: T = 1",
-    test_against_a_type_that_refers_to_itself_through_fields: "type Node = { next: Node? }\nlet x: Any = 1\nx is Node",
 }

@@ -98,6 +98,7 @@ impl Checker {
             def: None,
             call_only: None,
             ty_binding: Some(binding),
+            attached: None,
         });
         self.scopes.current().names.insert(name, id);
         id
@@ -282,6 +283,39 @@ impl Checker {
                 def.set_recursive();
             }
         }
+    }
+
+    /// `type X = …` where it is declared, which was declared where its
+    /// block began: in an object block, unless it is declared with `let`,
+    /// the type is a field of the object, as a definition is. A generic
+    /// type is not a value, and an enum's member is not a field.
+    pub(crate) fn type_decl_statement(&mut self, decl: &TypeDecl) {
+        if !self.scopes.current().object || decl.let_token().is_some() {
+            return;
+        }
+        let names = decl.names();
+        let [name_node] = &names[..] else {
+            return;
+        };
+        let Some(name) = name_node.text() else {
+            return;
+        };
+        let Some(&id) = self.scopes.current().names.get(name.as_str()) else {
+            return;
+        };
+        let Some(TypeBinding::Decl(def)) = self.scopes.bindings[id.0].ty_binding.clone() else {
+            return;
+        };
+        if !def.params.is_empty() {
+            return;
+        }
+        let span = self.span(name_node.syntax());
+        let ty = Ty::Named(Arc::new(NamedTy::new(def, Vec::new())));
+        let typed = self.type_value(&ty, span);
+        let slot = typed.node.map(|node| self.slot(node));
+        let version = self.version(slot, typed.ty, span);
+        self.scopes.bindings[id.0].current = version;
+        self.add_field(name.into(), id, span);
     }
 
     /// A type parameter for each that `list` declares.

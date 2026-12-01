@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"\\\"a\\\" | 1\")"
+---
+error: `|` joins types into a union, not a `String`
+  ╭▸ input:1:1
+  │
+1 │ "a" | 1
+  ╰╴━━━ this is a `String`

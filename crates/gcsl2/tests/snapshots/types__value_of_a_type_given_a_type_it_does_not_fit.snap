@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"fn f(t: Type<Int>) { t }\\nf(String)\")"
+---
+error: this is the type `String`, but the parameter `t` is `Type<Int>`
+  ╭▸ input:2:3
+  │
+2 │ f(String)
+  ╰╴  ━━━━━━ this is the type `String`

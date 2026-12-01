@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"Int(3)\")"
+---
+error: `Int` is a type, which has no function to call
+  ╭▸ input:1:1
+  │
+1 │ Int(3)
+  │ ━━━
+  │
+  ├ note: calling a type calls the function of its name declared beside it, `fn Int(…)`
+  ╰ help: to make a value of it, write `Int{ … }`

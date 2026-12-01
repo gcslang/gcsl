@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"fn check(x: Any, t: Type<(Int): Int>) { x is t }\\ncheck(1, type (Int): Int)\")"
+---
+error: whether a value is of this type cannot always be decided while the program runs
+  ╭▸ input:1:46
+  │
+1 │ fn check(x: Any, t: Type<(Int): Int>) { x is t }
+  │                                              ━
+  │
+  ├ note: the type can be a callable type, and the value can be a callable, whose parameters' types a test cannot tell
+  ╰ help: narrow the value to what is not a callable first

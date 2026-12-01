@@ -188,7 +188,7 @@ fn encode(value: &Value) -> Vec<u8> {
                     work.push(Work::Value(marked.value.clone()));
                 }
                 // The checker guarantees these are never keys.
-                Value::Range(_) | Value::Function(_) => {
+                Value::Range(_) | Value::Function(_) | Value::Type(_) => {
                     made.push(tagged(b'?', &[]));
                 }
             },

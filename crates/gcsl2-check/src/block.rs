@@ -121,6 +121,9 @@ pub(crate) struct BindingInfo {
     pub(crate) call_only: Option<BindingId>,
     /// The type it names, if it names one.
     pub(crate) ty_binding: Option<crate::named::TypeBinding>,
+    /// For a type, the definition of its name declared beside it, which
+    /// calling the type calls.
+    pub(crate) attached: Option<crate::function::DefId>,
 }
 
 /// Where a field of a block's object comes from.
@@ -310,7 +313,7 @@ impl Checker {
                 Stmt::Spread(spread) => self.spread(spread),
                 Stmt::FnDef(def) => self.fn_def_statement(def),
                 // Declared where its block begins.
-                Stmt::TypeDecl(_) => {}
+                Stmt::TypeDecl(decl) => self.type_decl_statement(decl),
                 Stmt::Expr(stmt) => {
                     let bindings_before = self.scopes.bindings.len();
                     let changes_before = self.changes.len();
@@ -817,6 +820,7 @@ impl Checker {
             def: None,
             call_only: None,
             ty_binding: None,
+            attached: None,
         });
         let scope = self.scopes.current();
         scope.names.insert(name.clone(), id);
@@ -1142,6 +1146,7 @@ impl Checker {
             def: None,
             call_only: None,
             ty_binding: None,
+            attached: None,
         });
         let scope = self.scopes.current();
         scope.names.insert(name, id);
@@ -1603,6 +1608,7 @@ impl Checker {
             def: None,
             call_only: None,
             ty_binding: None,
+            attached: None,
         });
         let entry = FieldEntry {
             name,
@@ -1757,9 +1763,32 @@ impl Checker {
             return Typed::ERROR;
         };
         self.warn_if_spread_differs(&name, id, found, span);
-        if self.scopes.bindings[id.0].ty_binding.is_some() {
+        if let Some(binding) = self.scopes.bindings[id.0].ty_binding.clone() {
             self.scopes.bindings[id.0].read = true;
-            return self.not_built(name_ref.syntax(), "types as values");
+            // Calling a type calls the definition of its name beside it.
+            if self.generic_ok == Some(name_ref.syntax().text_range()) {
+                return match self.scopes.bindings[id.0].attached {
+                    Some(def) => self.def_ref(def, span),
+                    None => {
+                        self.report(
+                            Diagnostic::error(
+                                format!("{} is a type, which has no function to call", quoted(&name)),
+                                span,
+                            )
+                            .with_note(format!(
+                                "calling a type calls the function of its name declared beside it, `fn {}(…)`",
+                                name::display(&name)
+                            ))
+                            .with_help(format!(
+                                "to make a value of it, write `{}{{ … }}`",
+                                name::display(&name)
+                            )),
+                        );
+                        Typed::ERROR
+                    }
+                };
+            }
+            return self.type_name_value(&binding, &name, span);
         }
         if let Some(def) = self.scopes.bindings[id.0].def {
             self.scopes.bindings[id.0].read = true;

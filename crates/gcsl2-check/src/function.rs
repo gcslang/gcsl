@@ -95,6 +95,9 @@ pub(crate) struct Def {
     state: DefState,
     /// The bindings from outside it that its body read.
     reads: Vec<OuterRead>,
+    /// Whether it is attached to a type of its name, declared beside it,
+    /// which its name names.
+    attached: bool,
 }
 
 /// Where checking a definition has got to.
@@ -305,6 +308,23 @@ impl Checker {
                 continue;
             }
             declared.insert(name.clone(), name_span);
+            // A definition of a type's name declared beside it is attached
+            // to the type: calling the type calls it.
+            let type_binding = self
+                .scopes
+                .current()
+                .names
+                .get(&name)
+                .copied()
+                .filter(|id| {
+                    matches!(
+                        self.scopes.bindings[id.0].ty_binding,
+                        Some(crate::named::TypeBinding::Decl(_))
+                    )
+                });
+            if let Some(type_binding) = type_binding {
+                self.scopes.bindings[type_binding.0].attached = Some(DefId(self.defs.len()));
+            }
             let binding = BindingId(self.scopes.bindings.len());
             let current = self.version(None, Ty::Error, name_span);
             self.scopes.bindings.push(BindingInfo {
@@ -320,6 +340,7 @@ impl Checker {
                 def: Some(DefId(self.defs.len())),
                 call_only: None,
                 ty_binding: None,
+                attached: None,
             });
             self.def_at
                 .insert(def.syntax().text_range(), DefId(self.defs.len()));
@@ -333,8 +354,11 @@ impl Checker {
                 narrowings: self.narrowings.len(),
                 state: DefState::Unchecked,
                 reads: Vec::new(),
+                attached: type_binding.is_some(),
             });
-            self.scopes.current().names.insert(name, binding);
+            if type_binding.is_none() {
+                self.scopes.current().names.insert(name, binding);
+            }
         }
     }
 
@@ -350,10 +374,14 @@ impl Checker {
         let checked = self.ensure_checked(id, None);
         let binding = self.defs[id.0].binding;
         let name = self.defs[id.0].name.clone();
-        self.scopes.current().names.insert(name.clone(), binding);
+        let attached = self.defs[id.0].attached;
+        if !attached {
+            self.scopes.current().names.insert(name.clone(), binding);
+        }
         self.verify_reads(id);
-        // A definition in an object block is a field of its object.
-        if self.scopes.current().object {
+        // A definition in an object block is a field of its object, unless
+        // it is attached to a type, which is.
+        if self.scopes.current().object && !attached {
             let name_span = self.scopes.bindings[binding.0].name_span;
             let (slot, ty) = match checked {
                 Some((body, ty)) => {
@@ -1274,6 +1302,7 @@ impl Checker {
             def: None,
             call_only: None,
             ty_binding: None,
+            attached: None,
         });
         self.scopes.bindings[param.0].call_only = Some(id);
         id

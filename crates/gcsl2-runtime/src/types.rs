@@ -1,0 +1,431 @@
+//! Types as values.
+//!
+//! A type is a value like any other: it can be bound, passed and stored,
+//! compared with `==`, and a value can be tested against one held in a
+//! variable. While the program runs a type is an [`RtType`], which the
+//! checker makes from the type it knows, kept as it was written so that its
+//! debug form is too. A declared type is a [`TypeDef`] in the program's
+//! table, which its uses refer to, so that a type can refer to itself.
+//!
+//! Two types are equal when they have the same values: an alias equals the
+//! type it names, and a distinct type does not equal its payload.
+//!
+//! The operations here recurse over a type's structure. A type is written
+//! in the program, or worked out by the checker from what is written, so
+//! its depth is bounded by the parser's, and the unions made while the
+//! program runs are flattened. A test of a value against a type follows
+//! the value, whose depth nothing bounds, so it runs on the evaluator's
+//! explicit stacks instead.
+
+use std::fmt;
+use std::sync::Arc;
+
+use crate::ir::{CallShape, Program};
+use crate::key::Key;
+use crate::value::{MarkId, Value};
+
+/// A type, as a value.
+#[derive(Clone, Debug)]
+pub enum RtType {
+    /// Every value.
+    Any,
+    /// No value.
+    Never,
+    /// Integers.
+    Int,
+    /// Floats.
+    Float,
+    /// `true` and `false`.
+    Bool,
+    /// Text.
+    String,
+    /// `none`.
+    None,
+    /// Ranges of integers.
+    Range,
+    /// One value: an integer, a string or a boolean, without a mark.
+    Literal(Value),
+    /// Lists whose items are of the type.
+    List(Arc<RtType>),
+    /// Lists of a known length, with a type for each item.
+    Tuple(Arc<[RtType]>),
+    /// Objects with these fields.
+    Object(Arc<RtObject>),
+    /// Callables called this way.
+    Callable(Arc<RtCallable>),
+    /// The values of each member.
+    Union(Arc<[RtType]>),
+    /// A declared type, given types for its parameters.
+    Named(Arc<RtNamed>),
+    /// A member of an implicit enum, which has no declaration: its enum,
+    /// its name and the type of its fields.
+    Implicit(Arc<RtImplicit>),
+    /// `Type<X>`: every type that fits inside `X`.
+    Type(Arc<RtType>),
+    /// `typeof X`: the one type `X`.
+    Exact(Arc<RtType>),
+    /// A parameter of the declaration whose meaning this is part of, by
+    /// its position.
+    Param(u32),
+}
+
+/// An object type: its fields, by key, and the types of its other fields.
+#[derive(Clone, Debug)]
+pub struct RtObject {
+    /// Each field's key, as written, and type.
+    pub fields: Vec<(Key, Arc<str>, RtType)>,
+    /// The type of every other field whose key is of a type.
+    pub rests: Vec<(RtType, RtType)>,
+}
+
+/// A callable type: how it is called, and its parameters' and result's
+/// types, as written.
+#[derive(Clone, Debug)]
+pub struct RtCallable {
+    /// How a callable of the type is called.
+    pub shape: Arc<CallShape>,
+    /// The parameters' types.
+    pub params: Vec<RtType>,
+    /// The result's type.
+    pub result: RtType,
+    /// The type as it is written.
+    pub written: Arc<str>,
+}
+
+/// A use of a declared type.
+#[derive(Clone, Debug)]
+pub struct RtNamed {
+    /// The declaration's place in the program's table.
+    pub def: u32,
+    /// Its name, as it is written.
+    pub name: Arc<str>,
+    /// The types its parameters are given.
+    pub args: Vec<RtType>,
+}
+
+/// A member of an implicit enum.
+#[derive(Clone, Debug)]
+pub struct RtImplicit {
+    /// The enum's place in the program's table.
+    pub family: u32,
+    /// Its mark.
+    pub mark: MarkId,
+    /// Its name, as in `Problem::NoPort`.
+    pub name: Arc<str>,
+    /// The type of its payload.
+    pub payload: RtType,
+}
+
+/// A type declaration in the program's table.
+#[derive(Clone, Debug)]
+pub struct TypeDef {
+    /// Its name, as it is written.
+    pub name: Arc<str>,
+    /// What kind of type it declares.
+    pub kind: TypeDefKind,
+    /// Its meaning: what an alias names, a distinct type's or a member's
+    /// payload, or an enum's bound.
+    pub target: RtType,
+}
+
+/// What a type declaration declares.
+#[derive(Clone, Debug)]
+pub enum TypeDefKind {
+    /// Another name for a type.
+    Alias,
+    /// A type whose values carry this mark.
+    Distinct(MarkId),
+    /// An enum, whose members' marks name this family.
+    Enum(u64),
+    /// A member of an enum, whose values carry this mark.
+    Member {
+        /// The mark.
+        mark: MarkId,
+        /// The enum's place in the program's table.
+        family: u32,
+    },
+}
+
+impl RtType {
+    /// The type with each parameter replaced by the type `args` gives it.
+    pub fn substitute(&self, args: &[RtType]) -> RtType {
+        if args.is_empty() {
+            return self.clone();
+        }
+        let each = |ty: &RtType| ty.substitute(args);
+        match self {
+            RtType::Param(index) => args.get(*index as usize).cloned().unwrap_or(RtType::Any),
+            RtType::List(element) => RtType::List(Arc::new(each(element))),
+            RtType::Tuple(items) => RtType::Tuple(items.iter().map(each).collect()),
+            RtType::Union(members) => RtType::Union(members.iter().map(each).collect()),
+            RtType::Object(object) => RtType::Object(Arc::new(RtObject {
+                fields: object
+                    .fields
+                    .iter()
+                    .map(|(key, written, ty)| (key.clone(), written.clone(), each(ty)))
+                    .collect(),
+                rests: object
+                    .rests
+                    .iter()
+                    .map(|(key, ty)| (each(key), each(ty)))
+                    .collect(),
+            })),
+            RtType::Named(named) => RtType::Named(Arc::new(RtNamed {
+                def: named.def,
+                name: named.name.clone(),
+                args: named.args.iter().map(each).collect(),
+            })),
+            RtType::Type(inner) => RtType::Type(Arc::new(each(inner))),
+            RtType::Exact(inner) => RtType::Exact(Arc::new(each(inner))),
+            other => other.clone(),
+        }
+    }
+
+    /// The union of `members`, flattened.
+    pub fn union(members: impl IntoIterator<Item = RtType>) -> RtType {
+        let mut flat = Vec::new();
+        for member in members {
+            match member {
+                RtType::Union(inner) => flat.extend(inner.iter().cloned()),
+                other => flat.push(other),
+            }
+        }
+        match flat.len() {
+            0 => RtType::Never,
+            1 => flat.pop().expect("one member"),
+            _ => RtType::Union(flat.into()),
+        }
+    }
+}
+
+impl Program {
+    /// The meaning of `named`, a use of a declared type: its declaration's
+    /// meaning, given its types.
+    pub fn payload(&self, named: &RtNamed) -> RtType {
+        self.type_def(named.def).target.substitute(&named.args)
+    }
+
+    /// Whether every value of type `a` is a value of type `b`.
+    pub fn type_fits(&self, a: &RtType, b: &RtType) -> bool {
+        Fitting {
+            program: self,
+            assumed: Vec::new(),
+        }
+        .fits(a, b)
+    }
+
+    /// Whether two types have the same values.
+    pub fn same_type(&self, a: &RtType, b: &RtType) -> bool {
+        self.type_fits(a, b) && self.type_fits(b, a)
+    }
+}
+
+/// Working out whether one type fits another, with the pairs of declared
+/// types under comparison taken to fit, so that types that refer to
+/// themselves can be compared.
+struct Fitting<'p> {
+    program: &'p Program,
+    assumed: Vec<(u32, u32)>,
+}
+
+impl Fitting<'_> {
+    fn fits(&mut self, a: &RtType, b: &RtType) -> bool {
+        use RtType as T;
+        match (a, b) {
+            (_, T::Any) | (T::Never, _) => return true,
+            _ => {}
+        }
+        if let (T::Named(mine), T::Named(theirs)) = (a, b) {
+            let pair = (mine.def, theirs.def);
+            if self.assumed.contains(&pair) && mine.args.len() == theirs.args.len() {
+                return true;
+            }
+            self.assumed.push(pair);
+        }
+        let alias = |ty: &RtType| match ty {
+            T::Named(named) => matches!(self.program.type_def(named.def).kind, TypeDefKind::Alias),
+            _ => false,
+        };
+        if alias(a) {
+            let T::Named(named) = a else {
+                unreachable!("checked above")
+            };
+            let payload = self.program.payload(named);
+            return self.fits(&payload, b);
+        }
+        if alias(b) {
+            let T::Named(named) = b else {
+                unreachable!("checked above")
+            };
+            let payload = self.program.payload(named);
+            return self.fits(a, &payload);
+        }
+        match (a, b) {
+            (T::Union(members), _) => members.iter().all(|member| self.fits(member, b)),
+            (_, T::Union(members)) => members.iter().any(|member| self.fits(a, member)),
+            (T::Named(mine), T::Named(theirs)) if mine.def == theirs.def => mine
+                .args
+                .iter()
+                .zip(&theirs.args)
+                .all(|(mine, theirs)| self.fits(mine, theirs)),
+            // A member fits its enum.
+            (T::Named(mine), T::Named(theirs))
+                if matches!(self.program.type_def(mine.def).kind,
+                    TypeDefKind::Member { family, .. } if family == theirs.def) =>
+            {
+                true
+            }
+            (T::Implicit(mine), T::Named(theirs)) if mine.family == theirs.def => true,
+            (T::Implicit(mine), T::Implicit(theirs)) if mine.mark == theirs.mark => {
+                self.fits(&mine.payload, &theirs.payload)
+            }
+            (T::Named(named), _) => {
+                let payload = self.program.payload(named);
+                self.fits(&payload, b)
+            }
+            (T::Implicit(member), _) => self.fits(&member.payload, b),
+            (_, T::Named(_) | T::Implicit(_)) => false,
+            (T::Exact(mine), T::Exact(theirs)) => {
+                self.fits(mine, theirs) && self.fits(theirs, mine)
+            }
+            (T::Exact(mine) | T::Type(mine), T::Type(theirs)) => self.fits(mine, theirs),
+            (T::Literal(literal), T::Literal(other)) => crate::eval::values_equal(literal, other),
+            (T::Literal(literal), base) => matches!(
+                (literal, base),
+                (Value::Int(_), T::Int) | (Value::String(_), T::String) | (Value::Bool(_), T::Bool)
+            ),
+            (T::List(mine), T::List(theirs)) => self.fits(mine, theirs),
+            (T::Tuple(mine), T::Tuple(theirs)) => {
+                mine.len() == theirs.len()
+                    && mine
+                        .iter()
+                        .zip(theirs.iter())
+                        .all(|(mine, theirs)| self.fits(mine, theirs))
+            }
+            (T::Tuple(items), T::List(element)) => {
+                items.iter().all(|item| self.fits(item, element))
+            }
+            (T::Object(mine), T::Object(theirs)) => {
+                let listed = theirs.fields.iter().all(|(key, _, theirs)| {
+                    mine.fields
+                        .iter()
+                        .find(|(other, _, _)| other.same(key))
+                        .is_some_and(|(_, _, mine)| self.fits(mine, theirs))
+                });
+                listed
+                    && theirs.rests.iter().all(|(key, value)| {
+                        mine.rests
+                            .iter()
+                            .all(|(other, ty)| !self.overlap(other, key) || self.fits(ty, value))
+                    })
+            }
+            (T::Callable(mine), T::Callable(theirs)) => {
+                mine.shape.fits(&theirs.shape)
+                    && mine
+                        .params
+                        .iter()
+                        .zip(&theirs.params)
+                        .all(|(mine, theirs)| self.fits(theirs, mine))
+                    && self.fits(&mine.result, &theirs.result)
+            }
+            (T::Int, T::Int)
+            | (T::Float, T::Float)
+            | (T::Bool, T::Bool)
+            | (T::String, T::String)
+            | (T::None, T::None)
+            | (T::Range, T::Range) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether some key is of both types.
+    fn overlap(&mut self, a: &RtType, b: &RtType) -> bool {
+        self.fits(a, b) || self.fits(b, a)
+    }
+}
+
+/// A type, as it is written.
+impl fmt::Display for RtType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RtType::Any => f.write_str("Any"),
+            RtType::Never => f.write_str("Never"),
+            RtType::Int => f.write_str("Int"),
+            RtType::Float => f.write_str("Float"),
+            RtType::Bool => f.write_str("Bool"),
+            RtType::String => f.write_str("String"),
+            RtType::None => f.write_str("None"),
+            RtType::Range => f.write_str("Range"),
+            RtType::Literal(value) => write!(f, "{value}"),
+            RtType::List(element) => write!(f, "List<{element}>"),
+            RtType::Tuple(items) => {
+                f.write_str("[")?;
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{item}")?;
+                }
+                f.write_str("]")
+            }
+            RtType::Object(object) if object.fields.is_empty() && object.rests.is_empty() => {
+                f.write_str("{}")
+            }
+            RtType::Object(object) => {
+                f.write_str("{ ")?;
+                let mut first = true;
+                for (_, written, ty) in &object.fields {
+                    if !first {
+                        f.write_str("; ")?;
+                    }
+                    first = false;
+                    write!(f, "{written}: {ty}")?;
+                }
+                for (key, ty) in &object.rests {
+                    if !first {
+                        f.write_str("; ")?;
+                    }
+                    first = false;
+                    write!(f, "[{key}]: {ty}")?;
+                }
+                f.write_str(" }")
+            }
+            RtType::Callable(callable) => f.write_str(&callable.written),
+            RtType::Union(members) => {
+                for (index, member) in members.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str(" | ")?;
+                    }
+                    match member {
+                        RtType::Callable(_) => write!(f, "({member})")?,
+                        _ => write!(f, "{member}")?,
+                    }
+                }
+                Ok(())
+            }
+            RtType::Named(named) => {
+                f.write_str(&named.name)?;
+                write_args(f, &named.args)
+            }
+            RtType::Implicit(member) => f.write_str(&member.name),
+            RtType::Type(inner) if matches!(**inner, RtType::Any) => f.write_str("Type"),
+            RtType::Type(inner) => write!(f, "Type<{inner}>"),
+            RtType::Exact(inner) => write!(f, "typeof {inner}"),
+            RtType::Param(index) => write!(f, "#{index}"),
+        }
+    }
+}
+
+fn write_args(f: &mut fmt::Formatter<'_>, args: &[RtType]) -> fmt::Result {
+    if args.is_empty() {
+        return Ok(());
+    }
+    f.write_str("<")?;
+    for (index, arg) in args.iter().enumerate() {
+        if index > 0 {
+            f.write_str(", ")?;
+        }
+        write!(f, "{arg}")?;
+    }
+    f.write_str(">")
+}

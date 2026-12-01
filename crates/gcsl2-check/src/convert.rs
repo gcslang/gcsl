@@ -33,11 +33,27 @@ impl Checker {
             }
         }
         if recursive(source) || recursive(target) {
-            return if strip && source != target {
-                self.full_coercion(target)
-            } else {
-                None
+            if source == target {
+                return None;
+            }
+            // Followed through the types' structures, until a pair comes
+            // round again, which converts as the target's type does.
+            let pair = (source.clone(), target.clone());
+            if self.coercing.contains(&pair) {
+                return if strip {
+                    self.full_coercion(target)
+                } else {
+                    None
+                };
+            }
+            self.coercing.push(pair);
+            let unfolded = match target {
+                Ty::Named(named) if named.def.is_alias() => named.payload().clone(),
+                other => other.clone(),
             };
+            let coercion = self.coercion(source, &unfolded, strip);
+            self.coercing.pop();
+            return coercion;
         }
         // A distinct type's value, or a type parameter's, converts as its
         // payload or its bound does, and a value given another type loses

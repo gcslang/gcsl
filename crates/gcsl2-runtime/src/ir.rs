@@ -497,6 +497,10 @@ pub enum TypeTest {
     Mark(MarkId),
     /// A value of any member of the enum declared with this number.
     Family(u64),
+    /// A type that fits inside this one.
+    Type(Arc<crate::types::RtType>),
+    /// This type.
+    Exact(Arc<crate::types::RtType>),
 }
 
 /// How a callable is called, as far as a test of its type can tell while
@@ -770,6 +774,18 @@ pub enum NodeKind {
     /// A value of a distinct type or an enum's member, made from its
     /// payload.
     Mark(NodeId, Arc<Mark>),
+    /// Whether the first value is of the second, a type: a test that
+    /// computes what it needs of the value, however deep, as a test of a
+    /// type known only while the program runs, or of one that refers to
+    /// itself, does.
+    TestType {
+        /// The value.
+        value: NodeId,
+        /// The type.
+        ty: NodeId,
+    },
+    /// The union of two types.
+    TypeUnion(NodeId, NodeId),
     /// The function `function` gives, a lambda checked at each call, with
     /// its body for one call's types of arguments: `body`, one of the
     /// lambda's instances. It keeps its captured values, which are those
@@ -882,6 +898,8 @@ impl NodeKind {
             | NodeKind::Field(operand, _) => (Some(*operand), None, &[]),
             NodeKind::Object(object) => (None, None, &object.spreads),
             NodeKind::Lookup { object, key, .. } => (Some(*object), Some(*key), &[]),
+            NodeKind::TestType { value, ty } => (Some(*value), Some(*ty), &[]),
+            NodeKind::TypeUnion(left, right) => (Some(*left), Some(*right), &[]),
             NodeKind::Arith(_, _, lhs, rhs)
             | NodeKind::Compare(_, _, lhs, rhs)
             | NodeKind::And(lhs, rhs)
@@ -918,6 +936,7 @@ pub struct Program {
     bodies: Vec<Body>,
     root: NodeId,
     coercions: Vec<Coercion>,
+    types: Vec<crate::types::TypeDef>,
 }
 
 impl Program {
@@ -941,6 +960,12 @@ impl Program {
     /// [`Coercion::Recursive`] refers to.
     pub fn coercion(&self, index: u32) -> &Coercion {
         &self.coercions[index as usize]
+    }
+
+    /// The type declaration numbered `index` in the table, which a type
+    /// as a value refers to.
+    pub fn type_def(&self, index: u32) -> &crate::types::TypeDef {
+        &self.types[index as usize]
     }
 }
 
@@ -972,6 +997,8 @@ pub struct ProgramBuilder {
     open: Vec<BodyId>,
     /// The conversions [`Coercion::Recursive`] refers to.
     coercions: Vec<Coercion>,
+    /// The type declarations that types as values refer to.
+    types: Vec<crate::types::TypeDef>,
 }
 
 impl Default for ProgramBuilder {
@@ -982,6 +1009,7 @@ impl Default for ProgramBuilder {
             bodies: vec![Body::default()],
             open: vec![BodyId::ROOT],
             coercions: Vec::new(),
+            types: Vec::new(),
         }
     }
 }
@@ -1329,6 +1357,20 @@ impl ProgramBuilder {
         index
     }
 
+    /// Adds a type declaration to the table, whose meaning
+    /// [`set_type_def`](Self::set_type_def) can set later, and returns its
+    /// number.
+    pub fn add_type_def(&mut self, def: crate::types::TypeDef) -> u32 {
+        let index = u32::try_from(self.types.len()).expect("fewer than 2 ** 32 types");
+        self.types.push(def);
+        index
+    }
+
+    /// Sets the meaning of type declaration `index`.
+    pub fn set_type_def(&mut self, index: u32, target: crate::types::RtType) {
+        self.types[index as usize].target = target;
+    }
+
     /// Fills place `index` in the table of conversions.
     pub fn set_coercion(&mut self, index: u32, coercion: Coercion) {
         self.coercions[index as usize] = coercion;
@@ -1408,6 +1450,7 @@ impl ProgramBuilder {
             bodies: self.bodies,
             root,
             coercions: self.coercions,
+            types: self.types,
         }
     }
 

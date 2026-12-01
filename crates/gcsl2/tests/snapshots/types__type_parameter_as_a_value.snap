@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"fn f<T>(x: T) { typeof x }\\nf(1)\")"
+---
+error: `T` cannot be a value
+  ╭▸ input:1:17
+  │
+1 │ fn f<T>(x: T) { typeof x }
+  │                 ━━━━━━━━
+  │
+  ╰ note: a type parameter's type, and a lambda's whose parameters' types each call decides, are not kept while the program runs

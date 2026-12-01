@@ -50,6 +50,7 @@ mod string;
 mod suggest;
 mod test;
 mod ty;
+mod typevalue;
 
 use gcsl2_diagnostics::{Diagnostic, FileId, Span};
 use gcsl2_runtime::ir::{NodeId, NodeKind, Program, ProgramBuilder, Slot, SlotRef};
@@ -120,6 +121,8 @@ pub fn check(file: FileId, parse: &Parse) -> Checked {
         generic_ok: None,
         implicit_scope: None,
         reported_clashes: Vec::new(),
+        rt_defs: std::collections::HashMap::new(),
+        coercing: Vec::new(),
     };
     let statements: Vec<_> = root.statements().collect();
     let span = checker.span(root.syntax());
@@ -252,6 +255,12 @@ pub(crate) struct Checker {
     /// The members of implicit enums whose clashes have been reported, by
     /// where each was made.
     reported_clashes: Vec<(Option<Span>, Option<Span>)>,
+    /// Where each type declaration is in the program's table, by its
+    /// identity.
+    rt_defs: std::collections::HashMap<usize, u32>,
+    /// The pairs of types whose conversion is being worked out, for types
+    /// that refer to themselves.
+    coercing: Vec<(Ty, Ty)>,
 }
 
 impl Checker {

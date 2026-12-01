@@ -14,6 +14,7 @@ mod int;
 pub mod ir;
 mod key;
 mod lazy;
+pub mod types;
 mod value;
 
 pub use error::{ArithError, ErrorKind, EvalError, Sequence};

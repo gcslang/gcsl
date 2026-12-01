@@ -34,6 +34,8 @@ pub enum Value {
     /// mark that says which type it is of. Everything but a test of its
     /// type, equality and its debug form sees the payload.
     Marked(Arc<Marked>),
+    /// A type.
+    Type(Arc<crate::types::RtType>),
 }
 
 /// A value of a distinct type or an enum's member.
@@ -288,6 +290,9 @@ pub struct Object(Arc<ObjectData>);
 struct ObjectData {
     shape: Arc<Shape>,
     fields: Box<[Lazy]>,
+    /// The conversion in the program's table that made it, if one did:
+    /// converting it with that one again changes nothing.
+    converted: Option<u32>,
 }
 
 impl Drop for ObjectData {
@@ -399,7 +404,25 @@ impl fmt::Display for Range {
 impl Object {
     pub(crate) fn new(shape: Arc<Shape>, fields: Box<[Lazy]>) -> Self {
         debug_assert_eq!(shape.fields().len(), fields.len(), "one value per field");
-        Self(Arc::new(ObjectData { shape, fields }))
+        Self(Arc::new(ObjectData {
+            shape,
+            fields,
+            converted: None,
+        }))
+    }
+
+    /// The conversion in the program's table that made it, if one did.
+    pub(crate) fn converted(&self) -> Option<u32> {
+        self.0.converted
+    }
+
+    /// The object, recorded as made by conversion `index` of the program's
+    /// table, if nothing else holds it yet.
+    pub(crate) fn mark_converted(mut self, index: u32) -> Self {
+        if let Some(data) = Arc::get_mut(&mut self.0) {
+            data.converted = Some(index);
+        }
+        self
     }
 
     /// The object's shape.
@@ -454,7 +477,8 @@ impl Value {
             | Value::Range(_)
             | Value::Object(_)
             | Value::Function(_)
-            | Value::Marked(_) => None,
+            | Value::Marked(_)
+            | Value::Type(_) => None,
         }
     }
 }
@@ -513,6 +537,7 @@ impl fmt::Display for Value {
                 Value::None => f.write_str("none")?,
                 Value::Range(range) => write!(f, "{range}")?,
                 Value::Function(function) => write!(f, "<fn {}>", function.name())?,
+                Value::Type(ty) => write!(f, "{ty}")?,
                 // As it is made: `Version{ "1.3" }`, `Rectangle{ width = 3 }`.
                 Value::Marked(marked) => {
                     f.write_str(&marked.mark.shown)?;

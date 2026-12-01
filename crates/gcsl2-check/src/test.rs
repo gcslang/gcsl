@@ -11,6 +11,15 @@
 //! The items of a `List<T>` and the parameters of a callable are not
 //! tested: that would compute every item, or cannot be done at all. A
 //! value whose type could be told apart only by them is reported.
+//!
+//! A type that refers to itself through what a test looks at, or that
+//! holds types as values, is tested while the program runs, by the type
+//! itself, and so is a type held in a variable: see
+//! [`NodeKind::TestType`]. Such a test follows the value as deep as it
+//! goes, computing what it needs, and runs on the evaluator's explicit
+//! stacks.
+//!
+//! [`NodeKind::TestType`]: gcsl2_runtime::ir::NodeKind::TestType
 
 use std::sync::Arc;
 
@@ -42,6 +51,18 @@ enum Path {
 impl Checker {
     /// The test of whether the value in `slot` is of type `ty`.
     pub(crate) fn type_test(&mut self, slot: SlotAt, ty: &Ty, span: Span) -> Test {
+        // A type that refers to itself through what a test looks at, or that
+        // holds types, is tested while the program runs, by the type itself.
+        if (endless(ty, &mut Vec::new()) || holds_types(ty))
+            && let Some(rt) = self.rt_type(ty, &std::collections::HashMap::new())
+        {
+            let value = self.load(slot, span);
+            let ty = self.add(
+                NodeKind::Const(gcsl2_runtime::Value::Type(Arc::new(rt))),
+                span,
+            );
+            return Test::Node(self.add(NodeKind::TestType { value, ty }, span));
+        }
         if looks_inside(ty) {
             return Test::Node(self.test_node(&Path::Slot(slot), ty, span));
         }
@@ -178,18 +199,6 @@ impl Checker {
                     crate::expr::quoted(&var)
                 ))
                 .with_help("test against the types it can be given, or its bound"),
-            );
-            return true;
-        }
-        if endless(pattern, &mut Vec::new()) {
-            self.report(
-                Diagnostic::error(
-                    format!("a value cannot be tested against `{pattern}` yet"),
-                    span,
-                )
-                .with_note(
-                    "the type refers to itself through its fields, and such a test is not built yet",
-                ),
             );
             return true;
         }
@@ -362,6 +371,36 @@ fn endless(ty: &Ty, path: &mut Vec<usize>) -> bool {
             .fields()
             .iter()
             .any(|(_, field)| endless(field, path)),
+        _ => false,
+    }
+}
+
+/// Whether a test against `ty` looks at a type held in a value: whether it
+/// holds `Type<X>` or `typeof X` where a test looks.
+fn holds_types(ty: &Ty) -> bool {
+    let mut seen = Vec::new();
+    holds_types_in(ty, &mut seen)
+}
+
+fn holds_types_in(ty: &Ty, seen: &mut Vec<usize>) -> bool {
+    match ty {
+        Ty::Type(_) | Ty::Exact(_) => true,
+        Ty::Named(named) if named.def.is_alias() => {
+            if seen.contains(&named.def.id()) {
+                return false;
+            }
+            seen.push(named.def.id());
+            holds_types_in(named.payload(), seen)
+        }
+        Ty::Union(members) | Ty::Tuple(members) => {
+            members.iter().any(|member| holds_types_in(member, seen))
+        }
+        Ty::Object(object) => object
+            .fields()
+            .iter()
+            .map(|(_, field)| field)
+            .chain(object.keyed_fields().iter().map(|(_, field)| field))
+            .any(|field| holds_types_in(field, seen)),
         _ => false,
     }
 }

@@ -66,11 +66,23 @@ impl Checker {
             Expr::Lambda(lambda) => self.lambda(lambda, None),
             Expr::Return(expr) => self.return_expr(expr, control),
             Expr::This(expr) => self.this_expr(self.span(expr.syntax())),
-            Expr::Path(expr) => self.not_built(expr.syntax(), "enum members"),
+            Expr::Path(expr) => {
+                let span = self.span(expr.syntax());
+                match self.path_type(expr, true) {
+                    Some(ty) => self.type_value(&ty, span),
+                    None => Typed::ERROR,
+                }
+            }
             Expr::Generic(expr) => self.generic_expr(expr),
             Expr::Construct(expr) => self.construct(expr),
-            Expr::TypeValue(expr) => self.not_built(expr.syntax(), "types as values"),
-            Expr::Typeof(expr) => self.not_built(expr.syntax(), "`typeof` expressions"),
+            Expr::TypeValue(expr) => {
+                let span = self.span(expr.syntax());
+                match expr.ty().and_then(|ty| self.type_expr(&ty, true)) {
+                    Some(ty) => self.type_value(&ty, span),
+                    None => Typed::ERROR,
+                }
+            }
+            Expr::Typeof(expr) => self.typeof_expr(expr),
             Expr::Ascribe(expr) => self.ascribe(expr),
         }
     }
@@ -90,7 +102,10 @@ impl Checker {
             .and_then(|text| self.scopes.lookup(&text))
             .is_some_and(|(id, _)| self.scopes.bindings[id.0].ty_binding.is_some());
         if is_type {
-            return self.not_built(expr.syntax(), "types as values");
+            return match self.applied_type(&name, &expr.args(), span, true) {
+                Some(ty) => self.type_value(&ty, span),
+                None => Typed::ERROR,
+            };
         }
         self.generic_ok = Some(name.syntax().text_range());
         let typed = self.name_ref(&name);
@@ -533,10 +548,23 @@ impl Checker {
             BinaryOp::In | BinaryOp::NotIn => return self.contains(op, operands, span),
             BinaryOp::Coalesce => return self.coalesce(operands, span),
             BinaryOp::Union => {
-                self.report(Diagnostic::error(
-                    "unions of types as values are not available yet",
-                    span,
-                ));
+                if let Some(union) = self.type_union(left, right, span) {
+                    return union;
+                }
+                let culprit = if Self::dynamic_bound(&left.ty).is_some() {
+                    right
+                } else {
+                    left
+                };
+                let diagnostic = Diagnostic::error(
+                    format!(
+                        "`|` joins types into a union, not {}",
+                        culprit.ty.with_article()
+                    ),
+                    culprit.span,
+                )
+                .with_primary_label(format!("this is {}", culprit.ty.with_article()));
+                self.report(self.blame(diagnostic, &[culprit.span]));
                 return Typed::ERROR;
             }
         };

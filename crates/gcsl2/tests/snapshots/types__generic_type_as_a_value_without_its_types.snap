@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"type Pair<A, B> = { a: A; b: B }\\nlet p = Pair\\np\")"
+---
+error: `Pair` needs 2 types to be a type
+  ╭▸ input:2:9
+  │
+2 │ let p = Pair
+  ╰╴        ━━━━

@@ -408,6 +408,29 @@ impl Checker {
         let operand = expr
             .operand()
             .map_or(Typed::ERROR, |operand| self.expr(&operand));
+        // A type held in a variable is tested while the program runs.
+        if let Some(TypeExpr::Name(name)) = expr.ty()
+            && self.dynamic_type(&name).is_some()
+        {
+            let span = self.span(expr.syntax());
+            let ty_span = self.span(name.syntax());
+            let held = self.name_ref(&name);
+            let bound = Self::dynamic_bound(&held.ty).unwrap_or(Ty::Error);
+            if self.report_untestable(&operand.ty, &bound, ty_span) {
+                return Typed {
+                    node: None,
+                    ty: Ty::Bool,
+                };
+            }
+            let (Some(value), Some(ty)) = (operand.node, held.node) else {
+                return Typed {
+                    node: None,
+                    ty: Ty::Bool,
+                };
+            };
+            let node = self.add(NodeKind::TestType { value, ty }, span);
+            return Typed::new(node, Ty::Bool);
+        }
         let outer = self.implicit_scope.replace(operand.ty.clone());
         let pattern = expr.ty().and_then(|ty| self.type_expr(&ty, true));
         self.implicit_scope = outer;
@@ -483,7 +506,12 @@ impl Checker {
                 let outer = self
                     .implicit_scope
                     .replace(narrow_path(&read.ty, &path, &|ty| ty.clone()));
-                let pattern = self.type_expr(&ty, false);
+                let pattern = match &ty {
+                    TypeExpr::Name(name) if self.dynamic_type(name).is_some() => {
+                        self.dynamic_type(name)
+                    }
+                    _ => self.type_expr(&ty, false),
+                };
                 self.implicit_scope = outer;
                 let Some(pattern) = pattern else {
                     return Facts::default();
@@ -898,10 +926,8 @@ impl Checker {
             }
             TypeExpr::Path(path) => self.path_type(path, report),
             TypeExpr::Typeof(typeof_type) => {
-                if report {
-                    self.not_built(typeof_type.syntax(), "`typeof` types");
-                }
-                None
+                let typed = self.expr(&typeof_type.operand()?);
+                (typed.ty != Ty::Error).then_some(typed.ty)
             }
             TypeExpr::Literal(literal) => {
                 if let Some(string) = literal.string() {
