@@ -582,8 +582,13 @@ fn types_are_values() {
             "let config = { jobs = 4 }\nlet copy: typeof config = { jobs = 4; extra = 1 }\ncopy",
             "{ jobs = 4 }",
         ),
-        // A binding of one type known before the program runs names it.
+        // A binding of one type known before the program runs names it,
+        // which uses the binding's value.
         ("let T = Int\nlet x: T = 3\nx", "3"),
+        (
+            "let mut t = Int\nlet x: Any = 1\nlet first = x is t\nt := String\n[first, x is t]",
+            "[true, false]",
+        ),
     ]);
 }
 

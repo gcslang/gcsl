@@ -451,6 +451,11 @@ impl Checker {
                 // runs names that type.
                 let ty = self.narrowed(id);
                 if let Ty::Exact(inner) = ty {
+                    // Its value is not needed while the program runs, but it
+                    // is used.
+                    let binding = &mut self.scopes.bindings[id.0];
+                    binding.read = true;
+                    binding.current.read = true;
                     return Some((*inner).clone());
                 }
                 if report && ty != Ty::Error {
