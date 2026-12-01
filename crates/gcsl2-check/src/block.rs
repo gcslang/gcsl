@@ -411,9 +411,21 @@ impl Checker {
     /// A unit's object, of every field its files declare, whose scope is
     /// the current one.
     pub(crate) fn unit_object(&mut self, span: Span) -> Typed {
-        let object = self.fields_object(span, None);
-        self.warn_fields_named_as_methods(&object.ty);
-        object
+        self.fields_object(span, None)
+    }
+
+    /// The type of an object of the current block's fields that have
+    /// names, without making one.
+    fn fields_ty(&self) -> Ty {
+        let scope = self.scopes.scopes.last().expect("a block is being checked");
+        Ty::Object(Arc::new(ObjectTy::new(
+            scope
+                .fields
+                .iter()
+                .filter(|field| !field.hidden && field.key.is_none())
+                .map(|field| (field.name.clone(), self.field_ty(field)))
+                .collect(),
+        )))
     }
 
     /// Checks a block's statements, or, if `files` is given, a unit's,
@@ -625,6 +637,10 @@ impl Checker {
         }
 
         if files.is_some() {
+            // A field that shares a method's name is reported once, when its
+            // unit is checked.
+            let fields_ty = self.fields_ty();
+            self.warn_fields_named_as_methods(&fields_ty);
             let values = unit.is_some_and(|(_, values)| values);
             let file_values = if values {
                 self.unit_values(&guards, file_ends, file_values)

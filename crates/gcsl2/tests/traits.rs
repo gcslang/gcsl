@@ -371,6 +371,15 @@ x = [o.size(), o[\"size\"]]",
         rendered.starts_with("warning: the field `size` shares its name with a method"),
         "{rendered}"
     );
+    // So is one at a file's top level.
+    let rendered = warnings(
+        "impl { [Any]: Any } { fn size(): String { \"method\" } }
+size = 1",
+    );
+    assert!(
+        rendered.starts_with("warning: the field `size` shares its name with a method"),
+        "{rendered}"
+    );
 }
 
 #[test]

@@ -254,9 +254,12 @@ pub(crate) struct UnitState {
     /// wrong, and the object's type.
     pub(crate) object: Option<(SlotAt, crate::Ty)>,
     /// The names its files declare publicly at their top level, found
-    /// from their syntax, and where: those a read can find once it is
-    /// checked.
+    /// from their syntax, and where, with those its `export`s share: those
+    /// a read can find once it is checked.
     pub(crate) public: HashMap<Arc<str>, Span>,
+    /// The names its files declare themselves, without those its exports
+    /// share: they hide names an `import *` brings.
+    pub(crate) declared: HashSet<Arc<str>>,
     /// Its statements, each with the file it is in, in the order they are
     /// checked.
     pub(crate) statements: Vec<(FileId, Stmt)>,
@@ -759,7 +762,7 @@ impl Checker {
                 .iter()
                 .map(|file| (file.file, file.parse.root().statements().collect()))
                 .collect();
-            let public = files
+            let public: HashMap<Arc<str>, Span> = files
                 .iter()
                 .flat_map(|(file, statements)| {
                     statements.iter().filter_map(|statement| {
@@ -768,6 +771,7 @@ impl Checker {
                     })
                 })
                 .collect();
+            let declared = public.keys().cloned().collect();
             let mut scope = Scope::default();
             scope.unit = true;
             // A directory's object holds every public declaration of its
@@ -778,6 +782,7 @@ impl Checker {
                 progress: Progress::Unchecked,
                 object: None,
                 public,
+                declared,
                 statements: order(&files),
                 guards: Vec::new(),
                 exports: Vec::new(),
@@ -982,7 +987,7 @@ impl Checker {
             let own = self.unit_at(self.scopes.scopes.len() - 1);
             for name in names {
                 // The unit's own names hide those it imports this way.
-                if own.is_some_and(|own| self.units[own.index()].public.contains_key(&name)) {
+                if own.is_some_and(|own| self.units[own.index()].declared.contains(&name)) {
                     continue;
                 }
                 let imported = Imported::Name(target, name.clone());

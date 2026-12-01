@@ -306,6 +306,51 @@ fn a_directory_exports_those_below_it_that_read_its_names() {
 }
 
 #[test]
+fn a_directory_first_needed_in_a_loop() {
+    // A loop's body is checked on trial, then again: a directory first
+    // checked in it, and its object first made there, are checked again
+    // with it.
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        (
+            "/proj/libs/helpers/a.gcsl",
+            "fn label(name: String): String { \"<{name}>\" }\ncount = 3",
+        ),
+        (
+            "/proj/main.gcsl",
+            "import libs/helpers\nlet mut total = 0\nfor _name in [\"a\", \"b\"] { total += helpers.count }\nlabels = for name in [\"a\", \"b\"] { helpers.label(name) }\nobjects = for _name in [\"a\"] { let h = helpers; h.count }\nsum = total",
+        ),
+    ];
+    assert_eq!(
+        value(&files, "/proj/main.gcsl"),
+        "{ labels = [\"<a>\", \"<b>\"]; objects = [3]; sum = 6 }"
+    );
+}
+
+#[test]
+fn export_of_everything_a_directory_shares() {
+    let files = [
+        ("/proj/mod.gcsl", "version = \"1\"\nexport pkgs/zlib"),
+        ("/proj/pkgs/zlib/a.gcsl", "label = \"zlib-{version}\""),
+        ("/proj/libs/all/a.gcsl", "export * from libs/base\nown = 1"),
+        (
+            "/proj/libs/base/a.gcsl",
+            "base = 2\nfn twice(n: Int): Int { n * 2 }",
+        ),
+        (
+            "/proj/main.gcsl",
+            "import libs/all\n[all.own, all.base, all.twice(2)]",
+        ),
+    ];
+    assert_eq!(value(&files, "/proj/main.gcsl"), "[1, 2, 4]");
+    // Running the top directory's own file, whose export reads its names.
+    assert_eq!(
+        value(&files, "/proj/mod.gcsl"),
+        "{ version = \"1\"; zlib = { label = \"zlib-1\" } }"
+    );
+}
+
+#[test]
 fn quoted_paths() {
     let host_files = [
         ("/proj/mod.gcsl", ""),
@@ -486,6 +531,10 @@ fn a_name_declared_whole_and_in_parts_is_reported() {
     insta::assert_snapshot!(gcsl2_failure(
         "dev.a = 1\ndev.a.b = 2\ndev.c = 3\ndev.c = 4"
     ));
+    assert!(
+        gcsl2_failure("mut dev.x = 1")
+            .starts_with("error: a part of a dotted declaration cannot be `mut`")
+    );
 }
 
 #[test]

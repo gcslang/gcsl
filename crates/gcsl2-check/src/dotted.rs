@@ -278,6 +278,20 @@ impl Checker {
     fn dotted_value(&mut self, statement: &Stmt) -> Typed {
         match statement {
             Stmt::Binding(binding) => {
+                if let Some(token) = binding.mut_token() {
+                    let span = Span::new(self.file, token.text_range());
+                    let removed = match token.next_token() {
+                        Some(space) if space.kind() == gcsl2_syntax::SyntaxKind::Whitespace => {
+                            Span::new(self.file, token.text_range().cover(space.text_range()))
+                        }
+                        _ => span,
+                    };
+                    self.report(
+                        Diagnostic::error("a part of a dotted declaration cannot be `mut`", span)
+                            .with_note("its value is part of an object, made once its last part is declared")
+                            .with_suggestion("remove `mut`", removed, ""),
+                    );
+                }
                 let value = binding
                     .value()
                     .map_or(Typed::ERROR, |value| self.expr(&value));
