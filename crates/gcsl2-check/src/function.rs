@@ -1593,8 +1593,20 @@ impl Checker {
         // and of their values, as one object: see `NodeKind::CallInPlace`.
         let coercion = written
             .as_ref()
-            .and_then(|(written, _)| self.full_coercion(written))
-            .map(Arc::new);
+            .and_then(|(written, _)| self.full_coercion(written));
+        // A distinct value given as a result of its payload's type loses its
+        // mark.
+        let unmark = written.as_ref().is_some_and(|(written, _)| {
+            exits
+                .iter()
+                .any(|exit| crate::convert::loses_mark(&exit.ty, written))
+        });
+        let coercion = if unmark {
+            Some(gcsl2_runtime::ir::Coercion::Plain(coercion.map(Arc::new)))
+        } else {
+            coercion
+        }
+        .map(Arc::new);
         let wrapped = stateful || states > 0;
         let span = spec.span;
         let entry = self.plan_node(&plan, end, span, &mut |this, index| {

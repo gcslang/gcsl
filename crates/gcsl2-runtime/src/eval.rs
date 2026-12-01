@@ -2156,6 +2156,11 @@ fn convert(
         (_, value) => value.plain(),
     };
     Ok(match (coercion, value) {
+        // Unmarked above.
+        (Coercion::Plain(inner), value) => match inner {
+            Some(inner) => return convert(program, inner, value, span, context),
+            None => value,
+        },
         // Converting the value takes one step of the conversion; what it
         // holds is converted when it is first needed.
         (Coercion::Recursive(index), value) => {
@@ -2353,6 +2358,9 @@ fn coercion_fails(program: &Program, coercion: &Coercion, seen: &mut Vec<u32>) -
         Coercion::Keep(converted) => converted
             .iter()
             .any(|(_, coercion)| coercion_fails(program, coercion, seen)),
+        Coercion::Plain(inner) => inner
+            .as_ref()
+            .is_some_and(|inner| coercion_fails(program, inner, seen)),
     }
 }
 

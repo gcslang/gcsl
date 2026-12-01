@@ -16,12 +16,71 @@ use gcsl2_runtime::ir::Coercion;
 
 use crate::{Checker, Ty};
 
+/// Whether a value of type `source`, given type `target`, loses its mark:
+/// whether it can be of a distinct type or an enum's member that `target`
+/// does not hold as itself, as its enum, or as a trait, a type parameter or
+/// `Any`, which keep a value as it is. A value given its payload's type
+/// becomes a plain value of that type, as an object given a type with fewer
+/// fields loses the others.
+pub(crate) fn loses_mark(source: &Ty, target: &Ty) -> bool {
+    let targets = target.unfold().members();
+    let keeps = |def: &crate::TypeDef| {
+        targets.iter().any(|member| match member.unfold() {
+            Ty::Any | Ty::Var(_) => true,
+            Ty::Named(named) => {
+                named.def.is_trait()
+                    || named.def.id() == def.id()
+                    || def
+                        .family()
+                        .is_some_and(|family| family.id() == named.def.id())
+            }
+            _ => false,
+        })
+    };
+    // A type parameter's value is of its bound, as `this` in a method is.
+    let mut pending = vec![source.clone()];
+    let mut vars: Vec<usize> = Vec::new();
+    while let Some(ty) = pending.pop() {
+        for member in ty.members().iter() {
+            match member {
+                Ty::Var(var) if !vars.contains(&var.id()) => {
+                    vars.push(var.id());
+                    pending.push(var.bound().clone());
+                }
+                Ty::Named(named)
+                    if matches!(
+                        named.def.kind,
+                        crate::DefKind::Distinct | crate::DefKind::Member { .. }
+                    ) && !keeps(&named.def) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 impl Checker {
     /// How to convert a value of type `source`, which fits `target` once
     /// integers are converted to floats, to exactly `target`; `None` if it
     /// needs no converting. If `strip` is not set, objects keep their
-    /// fields, and only integers are converted.
+    /// fields, and only integers are converted. A value given a type that
+    /// keeps no mark for it loses its mark: see [`loses_mark`].
     pub(crate) fn coercion(&mut self, source: &Ty, target: &Ty, strip: bool) -> Option<Coercion> {
+        let inner = self.marked_coercion(source, target, strip);
+        if strip && loses_mark(source, target) {
+            return Some(Coercion::Plain(inner.map(Arc::new)));
+        }
+        inner
+    }
+
+    /// How to convert a value of type `source` to exactly `target`, as
+    /// [`coercion`](Self::coercion) does, but keeping its mark if it has
+    /// one: for a member of a union, which the union as a whole decides
+    /// that for.
+    fn marked_coercion(&mut self, source: &Ty, target: &Ty, strip: bool) -> Option<Coercion> {
         // A type that refers to itself is converted by a conversion that
         // refers to itself, whatever the value's own type, unless it is
         // that type already.
@@ -226,7 +285,7 @@ impl Checker {
                     if takes_ints && member.unfold() == &Ty::Float {
                         continue;
                     }
-                    coercions.extend(self.coercion(source, member, strip));
+                    coercions.extend(self.marked_coercion(source, member, strip));
                 }
                 match coercions.len() {
                     0 => None,

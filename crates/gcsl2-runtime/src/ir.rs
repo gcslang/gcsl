@@ -670,6 +670,10 @@ pub enum Coercion {
     /// converted: for a type that holds every field of a type parameter's
     /// value, which the checker cannot list.
     Keep(Vec<(Arc<str>, Arc<Coercion>)>),
+    /// A value of a distinct type or an enum's member, given a type that
+    /// keeps no mark for it, as its payload's: its payload, unmarked, then
+    /// converted, if it says how.
+    Plain(Option<Arc<Coercion>>),
 }
 
 /// Which of an object's other fields a conversion keeps, and how: those

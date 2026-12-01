@@ -44,7 +44,7 @@ type Error = enum implicit trait {
 type Error::Message = String
 
 impl Error for Error::Message {
-    fn message(): String { "{this}" }
+    fn message(): String { this }
 }
 
 # The language's own failures.

@@ -803,6 +803,7 @@ fn converts_to_float(coercion: &Coercion) -> bool {
         Coercion::Keep(converted) => converted
             .iter()
             .any(|(_, coercion)| converts_to_float(coercion)),
+        Coercion::Plain(inner) => inner.as_deref().is_some_and(converts_to_float),
     }
 }
 

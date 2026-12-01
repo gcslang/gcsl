@@ -282,6 +282,20 @@ fn distinct_types_are_their_own() {
         ),
         // A generic returns the value with its mark.
         ("fn id<T>(x: T): T { x }\nid(Port{ 1 })", "Port{ 1 }"),
+        // A value given its payload's type becomes a plain value of it, as
+        // an object given a type with fewer fields loses the others. A
+        // trait or a type parameter keeps it as it is.
+        (
+            "fn plain(s: String): Bool { s is Version }\nplain(Version{ \"1\" })",
+            "false",
+        ),
+        ("let s: String = Version{ \"1\" }\ns", "\"1\""),
+        ("fn text(): String { Version{ \"1\" } }\ntext()", "\"1\""),
+        (
+            "type Shown = trait { fn shown(): String }\nimpl Shown for Version { fn shown(): String { \"a version\" } }\nfn show(x: Shown): String { x.shown() }\nshow(Version{ \"1\" })",
+            "\"a version\"",
+        ),
+        ("let ports: List<Int> = [Port{ 1 }, 2]\nports", "[1, 2]"),
         (
             "type Names = distinct List<String>\nfor name in (Names{ [\"a\", \"b\"] }) { name + \"!\" }",
             "[\"a!\", \"b!\"]",
