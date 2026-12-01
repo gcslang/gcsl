@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"impl { x: Int } { fn a(): Int { 1 } }\\nimpl { y: Int } { fn a(): Int { 2 } }\\n1\")"
+---
+error: two methods `a` apply to some of the same values
+  ╭▸ input:2:22
+  │
+1 │ impl { x: Int } { fn a(): Int { 1 } }
+  │                      ─ the other method
+2 │ impl { y: Int } { fn a(): Int { 2 } }
+  │                      ━
+  │
+  ╰ note: `{ x: Int }` and `{ y: Int }` share values, and neither fits inside the other, so neither method is more specific

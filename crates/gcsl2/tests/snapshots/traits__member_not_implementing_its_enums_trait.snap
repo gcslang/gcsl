@@ -1,0 +1,20 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"type Shape = enum trait { fn area(): Float }\\ntype Shape::Square = { side: Float }\\n1\")"
+---
+error: `Shape::Square` must implement `Shape`
+  ╭▸ input:2:13
+  │
+2 │ type Shape::Square = { side: Float }
+  │             ━━━━━━
+  │
+  ╰ note: `Shape` is bounded by a trait, which every member must implement, and it has no default for `area`
+help: write an `impl` for it
+  ╭╴
+2 ± type Shape::Square = { side: Float }
+3 + 
+4 + impl Shape for Shape::Square {
+5 +     fn area(): Float {
+6 +     }
+7 + }
+  ╰╴

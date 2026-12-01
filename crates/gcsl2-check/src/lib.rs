@@ -33,6 +33,15 @@
 //! Types and values share one namespace. A type declaration declares a
 //! name, as a definition does, that can be used anywhere in its block.
 //!
+//! # The prelude
+//!
+//! Every file sees the prelude, [`PRELUDE`], which is GCSL: a scope around
+//! the file's, whose names a file's own hide. It holds declarations only,
+//! traits and `impl` blocks, which are gathered before the file is
+//! checked, and a method of it is checked where it is first used. So
+//! nothing in it is checked or run unless a program needs it. See
+//! [`traits`](crate::traits).
+//!
 //! [`ir::Program`]: gcsl2_runtime::ir::Program
 
 mod block;
@@ -49,6 +58,7 @@ mod named;
 mod string;
 mod suggest;
 mod test;
+mod traits;
 mod ty;
 mod typevalue;
 
@@ -68,6 +78,9 @@ use crate::flow::{Narrowing, Read};
 /// runs before checking and for the deepest expression's own work.
 pub const MAX_CHECK_DEPTH: usize = 1100;
 
+/// The prelude: GCSL that every file sees, around its own scope.
+pub const PRELUDE: &str = include_str!("prelude.gcsl");
+
 /// The result of checking.
 #[derive(Debug)]
 pub struct Checked {
@@ -80,7 +93,8 @@ pub struct Checked {
 }
 
 /// Checks `parse`, the tree parsed from `file`, and lowers it to a
-/// program.
+/// program. `prelude` is the tree parsed from [`PRELUDE`], and the file it
+/// is in, if the file is to see it.
 ///
 /// A file is a block: its value is an object of the fields it declares,
 /// unless it declares none and ends in an expression, whose value it is.
@@ -89,7 +103,7 @@ pub struct Checked {
 /// produce [`Ty::Error`] here. A block with a syntax error in it may have
 /// lost the code that uses or changes its bindings, so its bindings are
 /// not reported as unused or unchanged.
-pub fn check(file: FileId, parse: &Parse) -> Checked {
+pub fn check(file: FileId, parse: &Parse, prelude: Option<(FileId, &Parse)>) -> Checked {
     let root = parse.root();
     let mut checker = Checker {
         file,
@@ -133,13 +147,33 @@ pub fn check(file: FileId, parse: &Parse) -> Checked {
         // Input the parser found nested too deeply was reported once, by
         // it.
         too_deep: parse.nested_too_deeply(),
+        traits: std::collections::HashMap::new(),
+        impls: Vec::new(),
+        methods: std::collections::HashMap::new(),
+        enum_traits: std::collections::HashMap::new(),
+        traits_ready: false,
+        members_to_check: Vec::new(),
+        prelude: traits::Prelude::default(),
+        in_prelude: false,
+        file_scope: 0,
+        root_depth: 0,
+        native_bodies: std::collections::HashMap::new(),
+        dispatches: std::collections::HashMap::new(),
+        prelude_span: Span::new(file, gcsl2_diagnostics::TextRange::default()),
+        method_callee: None,
     };
     let statements: Vec<_> = root.statements().collect();
     let span = checker.span(root.syntax());
-    // The built-in types are in a scope around the file's.
+    checker.root_depth = checker.builder.depth();
+    // The built-in types are in a scope around the prelude's, which is
+    // around the file's.
     checker.scopes.push();
     checker.declare_prelude();
+    if let Some((prelude_file, prelude)) = prelude {
+        checker.load_prelude(prelude_file, prelude);
+    }
     checker.scopes.push();
+    checker.file_scope = checker.scopes.scopes.len() - 1;
     let typed = checker.block(&statements, span, false);
     checker.pop_scope();
     // A type that refers to itself does so through its declaration, which
@@ -221,11 +255,11 @@ pub(crate) struct Checker {
     /// takes this when it is checked, so it applies to one expression.
     control: bool,
     /// What each name checked read, by the name's place in the source.
-    reads: std::collections::HashMap<gcsl2_diagnostics::TextRange, Read>,
+    reads: std::collections::HashMap<Span, Read>,
     /// Every definition declared so far.
     defs: Vec<function::Def>,
     /// The definition declared by each `fn`, by its place in the source.
-    def_at: std::collections::HashMap<gcsl2_diagnostics::TextRange, function::DefId>,
+    def_at: std::collections::HashMap<Span, function::DefId>,
     /// The definitions being checked before their declarations, innermost
     /// last.
     on_demand: Vec<function::DefId>,
@@ -233,7 +267,7 @@ pub(crate) struct Checker {
     callables: Vec<function::Callable>,
     /// The names of bindings that are not to be reported unused, where
     /// they are declared, because a use of them was reported already.
-    excused: std::collections::HashSet<gcsl2_diagnostics::TextRange>,
+    excused: std::collections::HashSet<Span>,
     /// What checking a lambda's body on trial has found about its
     /// parameters' types, while one is.
     probe: Option<function::Probe>,
@@ -276,9 +310,72 @@ pub(crate) struct Checker {
     depth: usize,
     /// Whether checking has nested too deeply, which is reported once.
     too_deep: bool,
+    /// The traits declared, by their declarations' identities.
+    traits: std::collections::HashMap<usize, traits::TraitInfo>,
+    /// Every `impl`: the prelude's, then the file's.
+    impls: Vec<traits::ImplInfo>,
+    /// The `impl`s that give a method of each name, once every `impl` is
+    /// known.
+    methods: std::collections::HashMap<std::sync::Arc<str>, Vec<traits::Candidate>>,
+    /// The trait each enum bounded by one is bounded by, by the enum's
+    /// identity.
+    enum_traits: std::collections::HashMap<usize, std::sync::Arc<ty::TypeDef>>,
+    /// Whether every `impl` is known, and so what each trait means.
+    traits_ready: bool,
+    /// The members of enums declared before that, to check then.
+    members_to_check: Vec<(std::sync::Arc<ty::TypeDef>, Span)>,
+    /// The prelude's traits, which the language uses.
+    prelude: traits::Prelude,
+    /// Whether the prelude's declarations are being made.
+    in_prelude: bool,
+    /// The index of the scope of the file's top level, where `impl`s are
+    /// written.
+    file_scope: usize,
+    /// How many bodies are open in the file's body.
+    root_depth: usize,
+    /// The bodies of the methods the language provides, once made.
+    native_bodies: std::collections::HashMap<traits::Native, gcsl2_runtime::ir::BodyId>,
+    /// The methods found while the program runs whose calls must check
+    /// their arguments, by where each is read.
+    dispatches: std::collections::HashMap<Span, traits::Dispatch>,
+    /// Where the prelude declares `Debug`, which its native method is
+    /// shown at.
+    prelude_span: Span,
+    /// Where a method is read as what a call calls.
+    method_callee: Option<Span>,
 }
 
 impl Checker {
+    /// Declares the prelude, which `parse` holds, in a scope of its own,
+    /// inside the one that is open: its types, and its `impl`s.
+    fn load_prelude(&mut self, file: FileId, parse: &Parse) {
+        let file = std::mem::replace(&mut self.file, file);
+        let source = std::mem::replace(&mut self.source, parse.root().syntax().clone());
+        self.in_prelude = true;
+        self.scopes.push();
+        self.file_scope = self.scopes.scopes.len() - 1;
+        let statements: Vec<_> = parse.root().statements().collect();
+        self.declare_types(&statements);
+        let find = |this: &Self, name: &str| match this.scopes.lookup(name) {
+            Some((id, _)) => match &this.scopes.bindings[id.0].ty_binding {
+                Some(named::TypeBinding::Decl(def)) if def.is_trait() => Some(def.clone()),
+                _ => None,
+            },
+            None => None,
+        };
+        self.prelude.to_string = find(self, "ToString");
+        self.prelude.debug = find(self, "Debug");
+        if let Some(debug) = self.prelude.debug.clone() {
+            let span = self.traits[&debug.id()].span;
+            self.prelude_span = span;
+            self.declare_native_debug(debug, span);
+        }
+        self.collect_impls(&statements);
+        self.in_prelude = false;
+        self.file = file;
+        self.source = source;
+    }
+
     fn span(&self, node: &SyntaxNode) -> Span {
         Span::new(self.file, node.text_range())
     }

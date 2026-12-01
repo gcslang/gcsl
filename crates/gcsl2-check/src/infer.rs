@@ -35,7 +35,7 @@ use crate::{Checker, Ty, Typed};
 
 /// What a call's arguments say about a type parameter: each type found,
 /// and where.
-type Found = HashMap<usize, Vec<(Ty, Span)>>;
+pub(crate) type Found = HashMap<usize, Vec<(Ty, Span)>>;
 
 impl Checker {
     /// The argument at `range`, if it was checked already to work out a
@@ -367,7 +367,7 @@ fn substitute_known(ty: &Ty, vars: &[Arc<TypeVar>], found: &Found) -> Ty {
 /// Records in `found` the types `arg`, a value's type, gives the type
 /// parameters among `vars` that `param`, the type it is given where,
 /// mentions. The argument is at `at`.
-fn unify(param: &Ty, arg: &Ty, vars: &[Arc<TypeVar>], found: &mut Found, at: Span) {
+pub(crate) fn unify(param: &Ty, arg: &Ty, vars: &[Arc<TypeVar>], found: &mut Found, at: Span) {
     if matches!(arg, Ty::Error) {
         return;
     }

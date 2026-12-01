@@ -275,9 +275,10 @@ impl Checker {
                     ty: base,
                     span: object.span,
                 };
-                let Some(read) = self.read_field(&operand, &field_name, &name_ref, span) else {
+                let Some(read) = self.member(&operand, &field_name, &name_ref, span) else {
                     return Typed::ERROR;
                 };
+                self.report_uncalled_dispatch(span);
                 let value = self.load(slot, object.span);
                 let is_none = self.add(NodeKind::Is(vec![TypeTest::None], value), span);
                 let none = self.add(NodeKind::Const(Value::None), span);
@@ -291,8 +292,13 @@ impl Checker {
                 return Typed::new(node, Ty::union([read.ty, Ty::None]));
             }
         }
-        self.read_field(&object, &field_name, &name_ref, span)
-            .unwrap_or(Typed::ERROR)
+        let typed = self
+            .member(&object, &field_name, &name_ref, span)
+            .unwrap_or(Typed::ERROR);
+        if self.method_callee != Some(span) {
+            self.report_uncalled_dispatch(span);
+        }
+        typed
     }
 
     /// The field `name` of `object`, which `name_ref` names, read at

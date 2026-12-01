@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"fn f() {\\n    impl Int { fn a(): Int { 1 } }\\n    1\\n}\\nf()\")"
+---
+error: an `impl` can only be written at the top level of a file
+  ╭▸ input:2:5
+  │
+2 │     impl Int { fn a(): Int { 1 } }
+  │     ━━━━
+  │
+  ╰ note: every `impl` is known before any code is checked, so that a value's methods do not depend on where it is used

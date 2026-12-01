@@ -1,0 +1,16 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"static fn f() { 1 }\\nf()\")"
+---
+error: a `static fn` belongs in an `impl` block
+  ╭▸ input:1:1
+  │
+1 │ static fn f() { 1 }
+  │ ━━━━━━
+  │
+  ╰ note: a `static fn` belongs to a type, as in `impl Version { static fn parse(text: String): Version { … } }`
+help: remove `static`
+  ╭╴
+1 - static fn f() { 1 }
+1 + fn f() { 1 }
+  ╰╴

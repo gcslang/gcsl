@@ -1,0 +1,16 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"\\\"{[1] + [2]}\\\"\")"
+---
+error: this value cannot be interpolated into a string
+  ╭▸ input:1:3
+  │
+1 │ "{[1] + [2]}"
+  │   ━━━━━━━━━ this is a list, `[1, 2]`
+  │
+  ╰ note: a value can be interpolated if its type implements `ToString`, as strings, numbers and booleans do
+help: to show its debug form, call `debugString()`
+  ╭╴
+1 - "{[1] + [2]}"
+1 + "{([1] + [2]).debugString()}"
+  ╰╴

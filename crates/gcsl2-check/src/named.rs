@@ -70,7 +70,7 @@ impl Checker {
 
     /// Declares `name`, at `span`, as naming a type, in the current scope,
     /// without its being reported if it is never used.
-    fn declare_type_binding(
+    pub(crate) fn declare_type_binding(
         &mut self,
         name: Arc<str>,
         span: Span,
@@ -110,6 +110,8 @@ impl Checker {
         let mut declared: Vec<(Arc<TypeDef>, TypeDecl)> = Vec::new();
         let mut seen: HashMap<Arc<str>, Span> = HashMap::new();
         let mut members: Vec<TypeDecl> = Vec::new();
+        // The traits written inline as enums' bounds, by their enums.
+        let mut inline_traits: HashMap<usize, Arc<TypeDef>> = HashMap::new();
         for statement in statements {
             let Stmt::TypeDecl(decl) = statement else {
                 continue;
@@ -125,10 +127,13 @@ impl Checker {
             };
             let name: Arc<str> = name.into();
             let span = self.span(name_node.syntax());
+            let trait_members = decl.trait_members();
             let kind = if decl.word("enum").is_some() {
                 DefKind::Enum {
                     implicit: decl.word("implicit").is_some(),
                 }
+            } else if trait_members.is_some() {
+                DefKind::Trait
             } else if decl.word("distinct").is_some() {
                 DefKind::Distinct
             } else {
@@ -145,21 +150,37 @@ impl Checker {
                 continue;
             }
             seen.insert(name.clone(), span);
-            if matches!(kind, DefKind::Enum { .. })
-                && let Some(params) = decl.type_params()
-            {
+            let unparameterized = match kind {
+                DefKind::Enum { .. } => Some("an enum"),
+                DefKind::Trait => Some("a trait"),
+                _ => None,
+            };
+            if let (Some(what), Some(params)) = (unparameterized, decl.type_params()) {
                 self.report(Diagnostic::error(
-                    "an enum cannot take type parameters yet",
+                    format!("{what} cannot take type parameters yet"),
                     self.span(params.syntax()),
                 ));
             }
-            let params = if matches!(kind, DefKind::Enum { .. }) {
+            let params = if unparameterized.is_some() {
                 Vec::new()
             } else {
                 self.type_vars(decl.type_params().as_ref())
             };
+            let is_enum = matches!(kind, DefKind::Enum { .. });
             let def = Arc::new(TypeDef::new(name.clone(), params, kind));
             self.type_defs.push(def.clone());
+            if let Some(list) = &trait_members {
+                if is_enum {
+                    // A trait written as an enum's bound, which the enum's
+                    // name stands for in an `impl`.
+                    let bound = Arc::new(TypeDef::new(name.clone(), Vec::new(), DefKind::Trait));
+                    self.type_defs.push(bound.clone());
+                    self.declare_trait(&bound, list, span);
+                    inline_traits.insert(def.id(), bound);
+                } else {
+                    self.declare_trait(&def, list, span);
+                }
+            }
             self.declare_type_binding(name, span, TypeBinding::Decl(def.clone()));
             declared.push((def, decl.clone()));
         }
@@ -225,7 +246,15 @@ impl Checker {
         }
 
         // What each means, now that every name is declared.
+        let mut traits_declared = false;
         for (def, decl) in &declared {
+            if def.is_trait() {
+                // A trait means the union of its `impl`s' types, which is
+                // known once they are.
+                self.resolve_trait(def);
+                traits_declared = true;
+                continue;
+            }
             self.scopes.push();
             self.declare_type_params(&def.params, decl.type_params().as_ref());
             let target = match decl.ty() {
@@ -235,7 +264,30 @@ impl Checker {
                 None => Ty::Error,
             };
             self.scopes.scopes.pop();
+            // An enum bounded by a trait: its members need not fit the
+            // trait's types, but must implement it.
+            let span = decl
+                .names()
+                .first()
+                .map_or_else(|| self.span(decl.syntax()), |name| self.span(name.syntax()));
+            let bound_trait = match (inline_traits.get(&def.id()), &target) {
+                (Some(bound), _) => {
+                    self.resolve_trait(bound);
+                    traits_declared = true;
+                    Some(bound.clone())
+                }
+                (None, Ty::Named(named)) if named.def.is_trait() => Some(named.def.clone()),
+                _ => None,
+            };
+            if let (Some(bound), DefKind::Enum { .. }) = (bound_trait, &def.kind) {
+                def.set_target(Ty::Any);
+                self.bound_enum_by_trait(def, bound, span);
+                continue;
+            }
             def.set_target(target);
+        }
+        if traits_declared && self.traits_ready {
+            self.finish_traits();
         }
         // A member must fit its enum's bound.
         for (def, decl) in &declared {
@@ -281,6 +333,16 @@ impl Checker {
         for (def, _) in &declared {
             if refers_to(&def.target(), def.id(), &mut Vec::new()) {
                 def.set_recursive();
+            }
+        }
+        // A member of an enum bounded by a trait must implement it.
+        for (def, decl) in &declared {
+            if def.family().is_some() {
+                let span = decl
+                    .names()
+                    .get(1)
+                    .map_or_else(|| self.span(decl.syntax()), |name| self.span(name.syntax()));
+                self.check_member_implements(def, span);
             }
         }
     }
@@ -740,6 +802,18 @@ impl Checker {
             || ty.to_string(),
             |target| target.syntax().text().to_string(),
         );
+        if let Ty::Named(named) = &ty
+            && named.def.is_trait()
+        {
+            self.report(
+                Diagnostic::error(
+                    format!("a trait is not made itself: `{shown}` is every value whose type implements it"),
+                    span,
+                )
+                .with_note("make a value of a type that implements it"),
+            );
+            return Typed { node: None, ty };
+        }
         let (target, mark) = match ty.unfold() {
             Ty::Named(named) if matches!(named.def.kind, DefKind::Enum { .. }) => {
                 self.report(
@@ -898,6 +972,30 @@ impl Checker {
             );
             return Typed::ERROR;
         }
+        // A member made this way has no declaration to write an `impl` for,
+        // so it can only take its enum's trait's defaults.
+        if let Some(required) = self.required_without_default(&family) {
+            self.report(
+                Diagnostic::error(
+                    format!(
+                        "`{}::{member}` is not declared, so it cannot implement `{}`",
+                        shown_name(&family.name),
+                        shown_name(&family.name)
+                    ),
+                    span,
+                )
+                .with_note(format!(
+                    "the trait `{}` is bounded by has no default for {}, and a member made without a declaration has no `impl`",
+                    shown_name(&family.name),
+                    quoted(&required)
+                ))
+                .with_help(format!(
+                    "declare the member, as in `type {}::{member} = …`, and write an `impl` for it",
+                    shown_name(&family.name)
+                )),
+            );
+            return Typed::ERROR;
+        }
         let def = TypeDef::implicit_member(family, &member, typed.ty.clone(), Some(span));
         let named = NamedTy::new(def, Vec::new());
         let mark = named.mark();
@@ -1053,7 +1151,7 @@ pub(crate) fn shown_name(name: &str) -> String {
 /// Whether `ty` refers, outside any structure, to a declaration on `path`,
 /// the declarations it was reached through: whether unfolding it would
 /// never end.
-fn unguarded(ty: &Ty, path: &mut Vec<usize>) -> bool {
+pub(crate) fn unguarded(ty: &Ty, path: &mut Vec<usize>) -> bool {
     match ty {
         Ty::Union(members) => members.iter().any(|member| unguarded(member, path)),
         Ty::Named(named) => {
@@ -1074,7 +1172,7 @@ fn unguarded(ty: &Ty, path: &mut Vec<usize>) -> bool {
 
 /// Whether `ty` refers to the declaration `id` anywhere, through the
 /// declarations it names, none of which is on `path` twice.
-fn refers_to(ty: &Ty, id: usize, path: &mut Vec<usize>) -> bool {
+pub(crate) fn refers_to(ty: &Ty, id: usize, path: &mut Vec<usize>) -> bool {
     let mut each = |ty: &Ty| refers_to(ty, id, path);
     match ty {
         Ty::Named(named) => {

@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"type Ordered = trait { fn compare(other: This): Int }\\nimpl Ordered for Int { fn compare(_other: This): Int { 0 } }\\nimpl Ordered for String { fn compare(_other: This): Int { 0 } }\\nfn f<T: Ordered>(a: T) { a.compare }\\nf(1)\")"
+---
+error: `Ordered.compare` can only be called here
+  ╭▸ input:4:26
+  │
+4 │ fn f<T: Ordered>(a: T) { a.compare }
+  │                          ━━━━━━━━━
+  │
+  ╰ note: it takes `This`, and the method it calls is found while the program runs, so the call checks what it is given

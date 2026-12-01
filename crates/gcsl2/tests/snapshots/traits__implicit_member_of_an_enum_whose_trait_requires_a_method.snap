@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"type Bad = enum implicit trait { fn need(): Int }\\nlet b = Bad::X{ a = 1 }\\nb\")"
+---
+error: `Bad::X` is not declared, so it cannot implement `Bad`
+  ╭▸ input:2:9
+  │
+2 │ let b = Bad::X{ a = 1 }
+  │         ━━━━━━━━━━━━━━━
+  │
+  ├ note: the trait `Bad` is bounded by has no default for `need`, and a member made without a declaration has no `impl`
+  ╰ help: declare the member, as in `type Bad::X = …`, and write an `impl` for it

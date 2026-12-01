@@ -142,6 +142,10 @@ pub enum DefKind {
         /// Whether constructing a member creates it.
         implicit: bool,
     },
+    /// A trait: the set of every value whose type implements it. Its
+    /// meaning is the union, as written, of the types its `impl`s are
+    /// for, so that it is another name for them, as an alias is.
+    Trait,
     /// A member of an enum.
     Member {
         /// The enum.
@@ -277,9 +281,16 @@ impl TypeDef {
         self.recursive.store(true, Ordering::Relaxed);
     }
 
-    /// Whether it is an alias: another name for a type.
+    /// Whether it is another name for a type: an alias, or a trait,
+    /// which names the union of the types its `impl`s are for. Every
+    /// question about it is answered by that type.
     pub fn is_alias(&self) -> bool {
-        matches!(self.kind, DefKind::Alias)
+        matches!(self.kind, DefKind::Alias | DefKind::Trait)
+    }
+
+    /// Whether it is a trait.
+    pub fn is_trait(&self) -> bool {
+        matches!(self.kind, DefKind::Trait)
     }
 
     /// The mark of the member of `family` this declares, which is known by
@@ -1049,9 +1060,10 @@ impl Ty {
     pub fn widen(&self) -> Ty {
         match self {
             // An alias keeps its name unless what it names widens. One that
-            // refers to itself is kept as it is.
+            // refers to itself is kept as it is, and so is a trait, whose
+            // meaning holds no literal types worth widening.
             Ty::Named(named) if named.def.is_alias() => {
-                if named.def.is_recursive() {
+                if named.def.is_recursive() || named.def.is_trait() {
                     return self.clone();
                 }
                 let payload = named.payload();
@@ -1439,6 +1451,16 @@ impl Fitting {
                 return true;
             }
             self.assumed.push(pair);
+        }
+        // A type parameter fits its bound as written, before the bound is
+        // taken as what it stands for: `T: ToString` fits `ToString`.
+        if let (Ty::Var(var), Ty::Named(named)) = (a, b)
+            && named.def.is_alias()
+        {
+            let bound = var.bound().clone();
+            if self.fits(&bound, b) {
+                return true;
+            }
         }
         match (a, b) {
             (Ty::Named(named), _) if named.def.is_alias() => {

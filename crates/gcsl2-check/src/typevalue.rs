@@ -148,7 +148,8 @@ impl Checker {
             return *index;
         }
         let kind = match &def.kind {
-            DefKind::Alias => TypeDefKind::Alias,
+            // A trait is the union of the types its `impl`s are for.
+            DefKind::Alias | DefKind::Trait => TypeDefKind::Alias,
             DefKind::Distinct => {
                 TypeDefKind::Distinct(NamedTy::new(def.clone(), Vec::new()).mark().id)
             }

@@ -1,8 +1,9 @@
 ---
 source: crates/gcsl2/tests/run.rs
+assertion_line: 1734
 expression: "failure(\"x = this\")"
 ---
-error: `this` can only be used in a definition in an object
+error: `this` can only be used in a definition in an object or in an `impl`
   ╭▸ input:1:5
   │
 1 │ x = this

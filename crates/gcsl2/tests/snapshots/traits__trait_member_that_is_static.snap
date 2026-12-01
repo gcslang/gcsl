@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"type T = trait { static fn a(): Int }\\n1\")"
+---
+error: a trait cannot require a `static fn` yet
+  ╭▸ input:1:18
+  │
+1 │ type T = trait { static fn a(): Int }
+  │                  ━━━━━━
+  │
+  ╰ note: a trait's members are methods, called on a value

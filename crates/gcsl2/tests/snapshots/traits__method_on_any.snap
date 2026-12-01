@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"let x: Any = 1\\nx.toString()\")"
+---
+error: `.` reads a field of an object, not of `Any`
+  ╭▸ input:2:3
+  │
+2 │ x.toString()
+  │ ┬ ━━━━━━━━
+  │ │
+  │ this is `Any`
+  │
+  ╰ help: a value of type `Any` can only be passed on until `is` tells its type, as in `if x is { name: String } { … }`

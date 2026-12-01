@@ -1,0 +1,16 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"type Shape = trait { fn area(): Float; fn name(): String }\\nimpl Shape for Int {\\n    fn area(): Float { 1.0 }\\n}\\n1\")"
+---
+error: this `impl` of `Shape` lacks `name`
+  ╭▸ input:2:1
+  │
+2 │ impl Shape for Int {
+  │ ━━━━━━━━━━━━━━━━━━
+  │
+  ╰ note: `Shape` has no default for it, so every `impl` must give it
+help: add it
+  ╭╴
+4 +     fn name(): String {
+5 +     }
+  ╰╴

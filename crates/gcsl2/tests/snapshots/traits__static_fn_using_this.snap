@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"impl Int { static fn make(): Int { this } }\\nInt.make()\")"
+---
+error: a `static fn` cannot use `this`
+  ╭▸ input:1:36
+  │
+1 │ impl Int { static fn make(): Int { this } }
+  │                                    ━━━━
+  │
+  ╰ note: a `static fn` belongs to its type and is not called on a value, as in `Version.parse("1.3")`

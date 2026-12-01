@@ -1,5 +1,6 @@
 ---
 source: crates/gcsl2/tests/run.rs
+assertion_line: 1734
 expression: "failure(\"let o = { a = 1 }\\n\\\"{o}\\\"\")"
 ---
 error: this value cannot be interpolated into a string
@@ -8,4 +9,8 @@ error: this value cannot be interpolated into a string
 2 │ "{o}"
   │   ━ this is an object, `{ a: 1 }`
   │
-  ╰ note: only strings, numbers and booleans can be interpolated so far
+  ╰ note: a value can be interpolated if its type implements `ToString`, as strings, numbers and booleans do
+help: to show its debug form, call `debugString()`
+  ╭╴
+2 │ "{o.debugString()}"
+  ╰╴   ++++++++++++++

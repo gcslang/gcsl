@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"impl Int { fn twice(): Int { this * 2 } }\\nlet x: Int | String = 1\\nx.twice()\")"
+---
+error: not every value this can be has a method `twice`
+  ╭▸ input:3:3
+  │
+3 │ x.twice()
+  │ ┬ ━━━━━
+  │ │
+  │ this can be a `String`
+  │
+  ╰ help: narrow the value first, with `is` or `match`

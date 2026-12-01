@@ -589,7 +589,7 @@ impl Checker {
         const MOST: usize = 3;
         let mut labelled = Vec::new();
         for span in spans {
-            let Some(read) = self.reads.get(&span.range) else {
+            let Some(read) = self.reads.get(span) else {
                 continue;
             };
             let binding = &self.scopes.bindings[read.binding.0];
@@ -619,7 +619,7 @@ impl Checker {
     /// What `name`, already checked, read: a fact about a name holds for
     /// the version it read, even if the binding changed after.
     pub(crate) fn read_of(&self, name: &NameRef) -> Option<Read> {
-        self.reads.get(&name.syntax().text_range()).cloned()
+        self.reads.get(&self.span(name.syntax())).cloned()
     }
 
     /// The literal type of `expr`, if it is a literal: a number, perhaps

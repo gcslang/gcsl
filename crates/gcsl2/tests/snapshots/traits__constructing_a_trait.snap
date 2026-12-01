@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"ToString{ 3 }\")"
+---
+error: a trait is not made itself: `ToString` is every value whose type implements it
+  ╭▸ input:1:1
+  │
+1 │ ToString{ 3 }
+  │ ━━━━━━━━━━━━━
+  │
+  ╰ note: make a value of a type that implements it

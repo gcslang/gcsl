@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"impl Int for Bool { }\\n1\")"
+---
+error: `Int` is not a trait
+  ╭▸ input:1:6
+  │
+1 │ impl Int for Bool { }
+  │      ━━━
+  │
+  ├ note: `impl Trait for Type` implements a trait; `impl Type` adds other methods
+  ╰ note: it is an `Int`

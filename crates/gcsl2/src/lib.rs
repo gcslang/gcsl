@@ -33,9 +33,11 @@ impl Outcome {
 /// The program is only run when parsing and checking found no errors.
 /// Warnings do not stop it.
 pub fn run(sources: &mut SourceMap, name: &str, text: &str) -> Outcome {
+    let prelude_file = sources.add("<prelude>", gcsl2_check::PRELUDE);
+    let prelude = gcsl2_syntax::parse(prelude_file, gcsl2_check::PRELUDE);
     let file = sources.add(name, text);
     let parse = gcsl2_syntax::parse(file, text);
-    let checked = gcsl2_check::check(file, &parse);
+    let checked = gcsl2_check::check(file, &parse, Some((prelude_file, &prelude)));
 
     let mut diagnostics = parse.diagnostics().to_vec();
     diagnostics.extend(checked.diagnostics);

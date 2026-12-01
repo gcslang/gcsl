@@ -98,6 +98,23 @@ pub(crate) struct Def {
     /// Whether it is attached to a type of its name, declared beside it,
     /// which its name names.
     attached: bool,
+    /// What it is a method of, if it is one.
+    pub(crate) owner: Option<Owner>,
+    /// The file it is written in, and that file's syntax tree: a method
+    /// of the prelude is checked where it is first used, in another file.
+    file: gcsl2_diagnostics::FileId,
+    source: gcsl2_syntax::SyntaxNode,
+}
+
+/// What a method belongs to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Owner {
+    /// The `impl` block numbered `index`: a method, or, if `is_static` is
+    /// set, a `static fn`, which is not called on a value.
+    Impl { index: usize, is_static: bool },
+    /// The trait declared by the type declaration with this identity: a
+    /// default method.
+    Trait(usize),
 }
 
 /// Where checking a definition has got to.
@@ -146,6 +163,8 @@ pub(crate) struct Callable {
     def: bool,
     /// For a definition in an object block, the object it is called on.
     this: Option<This>,
+    /// Whether it is a `static fn`, which has no `this`.
+    static_fn: bool,
 }
 
 /// The object a function in an object is called on, as its body sees it.
@@ -170,6 +189,18 @@ pub(crate) enum BodySyntax {
     /// A lambda's body that is an assignment, which acts as a block that
     /// holds only it: `x => total += x` is `x => { total += x }`.
     Assignment(Assignment),
+}
+
+impl This {
+    /// The value a method in an `impl` block or a trait is called on, of
+    /// type `ty`, in `slot`. It belongs to no object block.
+    fn method(slot: SlotAt, ty: Ty) -> Self {
+        Self {
+            scope: usize::MAX,
+            slot,
+            ty,
+        }
+    }
 }
 
 impl BodySyntax {
@@ -215,6 +246,11 @@ pub(crate) struct FunctionSpec {
     pub(crate) probing: bool,
     /// For a definition in an object block, the scope of the block.
     pub(crate) method: Option<usize>,
+    /// For a method in an `impl` block or a trait, the type of `this`, the
+    /// value it is called on, which is its first input.
+    pub(crate) receiver: Option<Ty>,
+    /// Whether it is a `static fn`, which has no `this`.
+    pub(crate) static_fn: bool,
     /// For a lambda given to a call-only parameter that changes bindings
     /// from outside it, those bindings, with their types at its start.
     /// Their values are its last input, and it gives their new ones with
@@ -292,6 +328,26 @@ impl Checker {
                 self.not_built(computed.syntax(), "computed definition names");
                 continue;
             }
+            if let Some(word) = def.static_token() {
+                self.report(
+                    Diagnostic::error(
+                        "a `static fn` belongs in an `impl` block",
+                        Span::new(self.file, word.text_range()),
+                    )
+                    .with_note("a `static fn` belongs to a type, as in `impl Version { static fn parse(text: String): Version { … } }`")
+                    .with_suggestion(
+                        "remove `static`",
+                        Span::new(
+                            self.file,
+                            TextRange::new(
+                                word.text_range().start(),
+                                def.fn_token().map_or(word.text_range().end(), |token| token.text_range().start()),
+                            ),
+                        ),
+                        "",
+                    ),
+                );
+            }
             let Some(name_node) = def.name() else {
                 continue;
             };
@@ -343,7 +399,7 @@ impl Checker {
                 attached: None,
             });
             self.def_at
-                .insert(def.syntax().text_range(), DefId(self.defs.len()));
+                .insert(self.span(def.syntax()), DefId(self.defs.len()));
             self.defs.push(Def {
                 syntax: def.clone(),
                 name: name.clone(),
@@ -355,6 +411,9 @@ impl Checker {
                 state: DefState::Unchecked,
                 reads: Vec::new(),
                 attached: type_binding.is_some(),
+                owner: None,
+                file: self.file,
+                source: self.source.clone(),
             });
             if type_binding.is_none() {
                 self.scopes.current().names.insert(name, binding);
@@ -366,7 +425,7 @@ impl Checker {
     /// it before, and otherwise makes sure that what it read is still what
     /// it would read here.
     pub(crate) fn fn_def_statement(&mut self, def: &FnDef) {
-        let Some(&id) = self.def_at.get(&def.syntax().text_range()) else {
+        let Some(&id) = self.def_at.get(&self.span(def.syntax())) else {
             // A definition that is not declared, because it is wrong, is
             // still checked for its own errors.
             return;
@@ -409,7 +468,7 @@ impl Checker {
 
     /// Reports each binding definition `id`'s body read that, where it is
     /// declared, has another value, or that its name no longer means.
-    fn verify_reads(&mut self, id: DefId) {
+    pub(crate) fn verify_reads(&mut self, id: DefId) {
         let reads = std::mem::take(&mut self.defs[id.0].reads);
         let def_name = self.defs[id.0].name.clone();
         let def_span = self.scopes.bindings[self.defs[id.0].binding.0].name_span;
@@ -450,7 +509,11 @@ impl Checker {
     /// The body and type of definition `id`, checking it if it has not
     /// been; `None` if it is wrong, having reported it. `used` is where it
     /// is used, if it is used rather than declared.
-    fn ensure_checked(&mut self, id: DefId, used: Option<Span>) -> Option<(BodyId, Arc<FnTy>)> {
+    pub(crate) fn ensure_checked(
+        &mut self,
+        id: DefId,
+        used: Option<Span>,
+    ) -> Option<(BodyId, Arc<FnTy>)> {
         match self.defs[id.0].state.clone() {
             DefState::Checked { body, ty } => Some((body, ty)),
             DefState::Failed { .. } => None,
@@ -506,6 +569,9 @@ impl Checker {
             return None;
         };
         let (parent, scope, narrowings) = (def.parent, def.scope, def.narrowings);
+        let owner = def.owner;
+        let file = std::mem::replace(&mut self.file, def.file);
+        let source = std::mem::replace(&mut self.source, def.source.clone());
         // What the code that first used it sees is hidden from it.
         let suspended = self.builder.suspend_to(parent);
         let hidden_scopes = self.scopes.scopes.split_off(scope + 1);
@@ -517,6 +583,16 @@ impl Checker {
         let declaring = self.declaring.take();
         let control = std::mem::take(&mut self.control);
         self.on_demand.push(id);
+        // A method sees its `impl`'s or its trait's type parameters, and
+        // `This`.
+        let receiver = owner.map(|owner| self.enter_owner(owner));
+        let static_fn = matches!(
+            owner,
+            Some(Owner::Impl {
+                is_static: true,
+                ..
+            })
+        );
 
         let spec = FunctionSpec {
             params: syntax.params(),
@@ -527,12 +603,17 @@ impl Checker {
             def: Some(id),
             inferred: Vec::new(),
             probing: false,
-            method: self.scopes.scopes[scope].object.then_some(scope),
+            method: (self.scopes.scopes[scope].object && owner.is_none()).then_some(scope),
+            receiver: receiver.flatten(),
+            static_fn,
             carried: Vec::new(),
             type_params: syntax.type_params(),
             span: self.span(syntax.syntax()),
         };
         let (checked, reads, _) = self.function(spec);
+        if owner.is_some() {
+            self.scopes.scopes.pop();
+        }
 
         self.on_demand.pop();
         self.control = control;
@@ -542,6 +623,8 @@ impl Checker {
         self.narrowings.extend(hidden_narrowings);
         self.scopes.scopes.extend(hidden_scopes);
         self.builder.reopen(suspended);
+        self.file = file;
+        self.source = source;
 
         let def = &mut self.defs[id.0];
         def.reads = reads;
@@ -561,6 +644,93 @@ impl Checker {
         self.scopes.bindings[binding.0].declared = ty.clone();
         self.scopes.bindings[binding.0].current.ty = ty;
         checked.ok()
+    }
+
+    /// Declares `syntax`, a method of `owner`, in the current block: a
+    /// definition that no name refers to, which is reached through the
+    /// values it is called on, or, for a `static fn`, through its type.
+    /// `None`, having reported it, if its name is computed.
+    pub(crate) fn declare_method(&mut self, syntax: &FnDef, owner: Owner) -> Option<DefId> {
+        if let Some(computed) = syntax.computed() {
+            self.not_built(computed.syntax(), "computed method names");
+            return None;
+        }
+        let name_node = syntax.name()?;
+        let name: Arc<str> = name_node.text()?.into();
+        let name_span = self.span(name_node.syntax());
+        let id = DefId(self.defs.len());
+        let binding = BindingId(self.scopes.bindings.len());
+        let current = self.version(None, Ty::Error, name_span);
+        self.scopes.bindings.push(BindingInfo {
+            name: name.clone(),
+            name_span,
+            local: true,
+            mut_range: None,
+            written: None,
+            declared: Ty::Error,
+            current,
+            read: true,
+            assigned: false,
+            def: Some(id),
+            call_only: None,
+            ty_binding: None,
+            attached: None,
+        });
+        self.defs.push(Def {
+            syntax: syntax.clone(),
+            name,
+            binding,
+            scope: self.scopes.scopes.len() - 1,
+            parent: self.builder.current_body(),
+            depth: self.builder.depth(),
+            narrowings: self.narrowings.len(),
+            state: DefState::Unchecked,
+            reads: Vec::new(),
+            attached: false,
+            owner: Some(owner),
+            file: self.file,
+            source: self.source.clone(),
+        });
+        Some(id)
+    }
+
+    /// The type of method `id`, checking it if it has not been; `None` if
+    /// it is wrong, having reported it. It is used at `span`.
+    pub(crate) fn method_type(&mut self, id: DefId, span: Span) -> Option<Arc<FnTy>> {
+        self.ensure_checked(id, Some(span)).map(|(_, ty)| ty)
+    }
+
+    /// A reference, at `span`, to method `id`: a new function value, bound
+    /// to the value in `this` unless it is a `static fn`. `None` if it is
+    /// wrong, having reported it.
+    pub(crate) fn method_ref(
+        &mut self,
+        id: DefId,
+        this: Option<SlotAt>,
+        span: Span,
+    ) -> Option<(gcsl2_runtime::ir::NodeId, Arc<FnTy>)> {
+        let (body, ty) = self.ensure_checked(id, Some(span))?;
+        let up = self
+            .builder
+            .depth()
+            .checked_sub(self.defs[id.0].depth)
+            .expect("a method is used inside the block of its `impl`");
+        let this = this.map(|slot| self.slot_ref(slot));
+        let node = self.add(
+            NodeKind::Closure {
+                body,
+                up: u32::try_from(up).expect("bodies nest fewer than 2 ** 32 deep"),
+                name: self.defs[id.0].name.clone(),
+                this,
+            },
+            span,
+        );
+        Some((node, ty))
+    }
+
+    /// The name of definition `id`.
+    pub(crate) fn def_name(&self, id: DefId) -> Arc<str> {
+        self.defs[id.0].name.clone()
     }
 
     /// A reference, at `span`, to definition `id`: a new function value.
@@ -723,7 +893,7 @@ impl Checker {
         let Some(declared) = declared else {
             return diagnostic;
         };
-        self.excused.insert(declared);
+        self.excused.insert(Span::new(self.file, declared));
         diagnostic
             .with_label(
                 Span::new(self.file, declared),
@@ -788,21 +958,31 @@ impl Checker {
             .collect();
         let states = call_only.iter().filter(|call_only| **call_only).count();
         let stateful = !spec.carried.is_empty();
-        // A function in an object takes the object it is called on first.
-        let first = usize::from(spec.method.is_some());
+        // A function in an object takes the object it is called on first,
+        // and so does a method.
+        let first = usize::from(spec.method.is_some() || spec.receiver.is_some());
         let body = self
             .builder
             .begin_body(first + params.len() + states + usize::from(stateful));
         if stateful {
             self.builder.set_stateful();
         }
-        if spec.method.is_some() {
+        if first == 1 {
             self.builder.set_method();
         }
         let depth = self.builder.depth();
         let this = spec
             .method
-            .map(|scope| self.this_input(scope, depth, spec.span));
+            .map(|scope| self.this_input(scope, depth, spec.span))
+            .or_else(|| {
+                // A method's `this` is always given: it is called on a value.
+                let ty = spec.receiver.clone()?;
+                let slot = SlotAt {
+                    depth,
+                    slot: self.builder.input(0),
+                };
+                Some((This::method(slot, ty), Vec::new()))
+            });
         self.scopes.push();
         let scope = self.scopes.scopes.len() - 1;
         self.callables.push(Callable {
@@ -814,6 +994,7 @@ impl Checker {
             in_place: stateful,
             def: spec.def.is_some(),
             this: this.map(|(this, _)| this),
+            static_fn: spec.static_fn,
         });
         let outer_loops =
             std::mem::replace(&mut self.loops, vec![LoopContext::callable(Vec::new())]);
@@ -1242,10 +1423,23 @@ impl Checker {
     /// `this`.
     pub(crate) fn this_expr(&mut self, span: Span) -> Typed {
         let Some(this) = self.this().cloned() else {
-            self.report(Diagnostic::error(
-                "`this` can only be used in a definition in an object",
-                span,
-            ));
+            let in_static = self
+                .callables
+                .iter()
+                .rev()
+                .find(|callable| callable.def)
+                .is_some_and(|callable| callable.static_fn);
+            let diagnostic = if in_static {
+                Diagnostic::error("a `static fn` cannot use `this`", span).with_note(
+                    "a `static fn` belongs to its type and is not called on a value, as in `Version.parse(\"1.3\")`",
+                )
+            } else {
+                Diagnostic::error(
+                    "`this` can only be used in a definition in an object or in an `impl`",
+                    span,
+                )
+            };
+            self.report(diagnostic);
             return Typed::ERROR;
         };
         Typed::new(self.load(this.slot, span), this.ty)
@@ -1456,6 +1650,8 @@ impl Checker {
                 inferred: Vec::new(),
                 probing: true,
                 method: None,
+                receiver: None,
+                static_fn: false,
                 carried: carried.clone(),
                 type_params: None,
                 span,
@@ -1494,6 +1690,8 @@ impl Checker {
             inferred,
             probing: false,
             method: None,
+            receiver: None,
+            static_fn: false,
             carried,
             type_params: None,
             span,
@@ -1620,7 +1818,12 @@ impl Checker {
         if let Expr::Name(name) = &callee_expr {
             self.generic_ok = Some(name.syntax().text_range());
         }
+        // So can a method whose call checks what it is given.
+        let method_callee = matches!(callee_expr, Expr::Field(_)).then_some(callee_span);
+        let outer_method_callee = std::mem::replace(&mut self.method_callee, method_callee);
         let callee = self.expr(&callee_expr);
+        self.method_callee = outer_method_callee;
+        let dispatch = method_callee.and_then(|span| self.take_dispatch(span));
         self.call_only_ok = None;
         self.generic_ok = None;
         let function = match callee.ty.unfold() {
@@ -1727,7 +1930,8 @@ impl Checker {
         if !ok {
             return Typed { node: None, ty };
         }
-        let callee_node = callee.node.expect("checked above");
+        let mut callee_node = callee.node.expect("checked above");
+        let given_slots = slots.clone();
         let mut args: Vec<Option<gcsl2_runtime::ir::SlotRef>> = slots
             .into_iter()
             .zip(omitted)
@@ -1739,6 +1943,11 @@ impl Checker {
                 }
             })
             .collect();
+        // A method found while the program runs that takes `This` checks
+        // that what it is given is of the type of the one it found.
+        if let Some(dispatch) = dispatch {
+            callee_node = self.checked_dispatch(dispatch, &args, &given_slots, span);
+        }
         // A function with call-only parameters takes the state of each,
         // and gives its result with the states its calls of them left.
         for state in &states {
@@ -2445,7 +2654,7 @@ impl Checker {
         if matches!(wanted, Ty::Error | Ty::Never) {
             return;
         }
-        let Some(read) = self.reads.get(&span.range) else {
+        let Some(read) = self.reads.get(&span) else {
             return;
         };
         if let Some(param) = probe

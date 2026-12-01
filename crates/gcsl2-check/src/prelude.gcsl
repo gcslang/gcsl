@@ -1,0 +1,34 @@
+# The prelude: what every file sees, in a scope around its own. A name a
+# file declares hides the prelude's.
+#
+# It holds declarations only. Nothing in it is checked or run unless a
+# program uses it.
+
+# What can be interpolated into a plain string. Strings, numbers and
+# booleans implement it, and so can any type, with an `impl`.
+type ToString = trait {
+    fn toString(): String
+}
+
+# The debug form every value has, such as `{ name = "zlib"; jobs = 4 }`,
+# which `gcsl2 run` prints. The language gives it to every value, so it
+# cannot be implemented.
+type Debug = trait {
+    fn debugString(): String
+}
+
+impl ToString for String {
+    fn toString(): String { this }
+}
+
+impl ToString for Int {
+    fn toString(): String { "{this}" }
+}
+
+impl ToString for Float {
+    fn toString(): String { "{this}" }
+}
+
+impl ToString for Bool {
+    fn toString(): String { "{this}" }
+}

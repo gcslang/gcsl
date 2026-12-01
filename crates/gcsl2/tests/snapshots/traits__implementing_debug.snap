@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"impl Debug for Int { fn debugString(): String { \\\"\\\" } }\\n1\")"
+---
+error: `Debug` cannot be implemented
+  ╭▸ input:1:1
+  │
+1 │ impl Debug for Int { fn debugString(): String { "" } }
+  │ ━━━━━━━━━━━━━━━━━━
+  │
+  ╰ note: the language gives every value its debug form, which `debugString()` gives

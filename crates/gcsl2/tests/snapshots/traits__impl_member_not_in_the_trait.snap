@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"type Shape = trait { fn area(): Float }\\nimpl Shape for Int {\\n    fn area(): Float { 1.0 }\\n    fn extra(): Int { 1 }\\n}\\n1\")"
+---
+error: `extra` is not a member of `Shape`
+  ╭▸ input:4:8
+  │
+4 │     fn extra(): Int { 1 }
+  │        ━━━━━
+  │
+  ╰ note: `impl Shape for …` gives the members of `Shape`; other methods go in an `impl` of their own, as in `impl Int { … }`

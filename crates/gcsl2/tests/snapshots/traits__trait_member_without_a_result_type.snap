@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"type T = trait { fn a() }\\n1\")"
+---
+error: a trait's member needs its result's type written
+  ╭▸ input:1:21
+  │
+1 │ type T = trait { fn a() }
+  │                     ━
+  │
+  ├ note: a trait is an interface, so its members' types are written
+  ╰ help: write the result's type after the parameters, as in `fn area(): Float`

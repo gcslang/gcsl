@@ -644,7 +644,6 @@ failures! {
     member_of_a_type_that_is_not_an_enum: "type Size = Int\ntype Size::C = Int\n1",
     member_declared_twice: "type E = enum\ntype E::A = Int\ntype E::A = String\n1",
     member_seen_outside_its_block: "type T = enum\nlet x = { type T::Local = Int\nT::Local{ 1 } }\nlet y: T::Local = x\ny",
-    enum_bound_by_a_trait: "type Shape = enum trait { fn area(): Float }\n1",
     plain_object_given_a_member: "type T = enum\ntype T::A = { a: Int }\nlet x: T::A = { a = 1 }\nx",
 }
 

@@ -198,6 +198,16 @@ pub(crate) struct Scope {
 }
 
 impl Scope {
+    /// The fields the block declares, with names, and where each is
+    /// declared.
+    pub(crate) fn declared_fields(&self) -> Vec<(Arc<str>, Span)> {
+        self.fields
+            .iter()
+            .filter(|field| field.key.is_none())
+            .filter_map(|field| Some((field.name.clone(), field.declared?)))
+            .collect()
+    }
+
     fn field(&self, name: &str) -> Option<usize> {
         self.fields
             .iter()
@@ -286,6 +296,11 @@ impl Checker {
     pub(crate) fn block(&mut self, statements: &[Stmt], span: Span, control: bool) -> Typed {
         self.declare_types(statements);
         self.declare_definitions(statements);
+        // A file's `impl`s are known before any of its code is checked.
+        if self.scopes.scopes.len() - 1 == self.file_scope && !self.traits_ready {
+            self.collect_impls(statements);
+            self.finish_traits();
+        }
         let diverging_before = self.diverging;
         let mut unreachable_reported = false;
         let mut exprs = Vec::new();
@@ -320,7 +335,12 @@ impl Checker {
                 Stmt::Spread(spread) => self.spread(spread),
                 Stmt::FnDef(def) => self.fn_def_statement(def),
                 // Declared where its block begins.
-                Stmt::TypeDecl(decl) => self.type_decl_statement(decl),
+                Stmt::TypeDecl(decl) => {
+                    self.type_decl_statement(decl);
+                    self.trait_statement(decl);
+                }
+                // Gathered where its file begins.
+                Stmt::Impl(decl) => self.impl_statement(decl),
                 Stmt::Expr(stmt) => {
                     let bindings_before = self.scopes.bindings.len();
                     let changes_before = self.changes.len();
@@ -361,7 +381,9 @@ impl Checker {
         }
 
         let mut typed = if exports {
-            self.object(span)
+            let object = self.object(span);
+            self.warn_fields_named_as_methods(&object.ty);
+            object
         } else if let Some(value) = value {
             value
         } else {
@@ -817,7 +839,7 @@ impl Checker {
         let slot = typed.node.map(|node| self.slot(node));
         let current = self.version(slot, ty.clone(), value_span);
         // A binding a definition read too early has been reported already.
-        let read = self.excused.contains(&name_span.range);
+        let read = self.excused.contains(&name_span);
         self.scopes.bindings.push(BindingInfo {
             name: name.clone(),
             name_span,
@@ -1245,7 +1267,7 @@ impl Checker {
                 // Int { x += 1 }`, `x` is an `Int`.
                 let ty = self.narrowed(id);
                 self.reads.insert(
-                    target.syntax().text_range(),
+                    self.span(target.syntax()),
                     Read::of(&self.scopes.bindings[id.0].current, id, ty.clone()),
                 );
                 let binding = &mut self.scopes.bindings[id.0];
@@ -1839,7 +1861,7 @@ impl Checker {
         self.note_outer_read(&name, id, found, span);
         let ty = self.narrowed(id);
         let read = Read::of(&self.scopes.bindings[id.0].current, id, ty.clone());
-        self.reads.insert(name_ref.syntax().text_range(), read);
+        self.reads.insert(self.span(name_ref.syntax()), read);
         let binding = &mut self.scopes.bindings[id.0];
         binding.read = true;
         binding.current.read = true;

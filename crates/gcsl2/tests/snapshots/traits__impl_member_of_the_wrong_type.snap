@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"type Shape = trait { fn area(): Float }\\nimpl Shape for Int { fn area(): String { \\\"\\\" } }\\n1\")"
+---
+error: `area` does not fit `Shape`'s member
+  ╭▸ input:2:25
+  │
+2 │ impl Shape for Int { fn area(): String { "" } }
+  │                         ━━━━
+  │
+  ├ note: this is `(): String`
+  ╰ note: `Shape` wants `(): Float`

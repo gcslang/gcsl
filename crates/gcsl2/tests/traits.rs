@@ -1,0 +1,378 @@
+//! Traits, `impl` blocks and methods, and the prelude: running programs
+//! that use them, to a value or diagnostics.
+
+use gcsl2::diagnostics::{Color, render};
+use gcsl2::{SourceMap, run};
+
+/// The value of `text`, as it is shown. The program must run without any
+/// diagnostic, not even a warning.
+fn value(text: &str) -> String {
+    let mut sources = SourceMap::new();
+    let outcome = run(&mut sources, "input", text);
+    match outcome.value {
+        Some(value) if outcome.diagnostics.is_empty() => value.to_string(),
+        _ => panic!(
+            "`{text}` failed or warned:\n{}",
+            render(&outcome.diagnostics, &sources, Color::Never)
+        ),
+    }
+}
+
+/// The rendered diagnostics for `text`, which must fail.
+fn failure(text: &str) -> String {
+    let mut sources = SourceMap::new();
+    let outcome = run(&mut sources, "input", text);
+    match outcome.value {
+        Some(value) => panic!("`{text}` should fail, but gave {value}"),
+        None => render(&outcome.diagnostics, &sources, Color::Never),
+    }
+}
+
+/// The rendered diagnostics for `text`, which must run, with warnings.
+fn warnings(text: &str) -> String {
+    let mut sources = SourceMap::new();
+    let outcome = run(&mut sources, "input", text);
+    assert!(outcome.value.is_some(), "`{text}` should run");
+    render(&outcome.diagnostics, &sources, Color::Never)
+}
+
+/// Checks each program's value.
+fn values(cases: &[(&str, &str)]) {
+    for (text, expected) in cases {
+        assert_eq!(value(text), *expected, "`{text}`");
+    }
+}
+
+const ORDERED: &str = "type Ordered = trait {
+    fn compare(other: This): Int
+    fn max(other: This): This { if this.compare(other) > 0 { this } else { other } }
+}
+impl Ordered for Int {
+    fn compare(other: This): Int { if this < other { -1 } else if this > other { 1 } else { 0 } }
+}
+";
+
+#[test]
+fn methods_of_a_trait_and_its_defaults() {
+    values(&[
+        (&format!("{ORDERED}let x = 3.compare(5)\nx"), "-1"),
+        // A default method, which an `impl` gets without writing it.
+        (&format!("{ORDERED}let x = 3.max(5)\nx"), "5"),
+        // An `impl` can give its own.
+        (
+            "type T = trait { fn name(): String { \"default\" } }
+impl T for Int { fn name(): String { \"int\" } }
+impl T for Bool { }
+let x = [1.name(), true.name()]
+x",
+            r#"["int", "default"]"#,
+        ),
+    ]);
+}
+
+#[test]
+fn methods_of_a_type() {
+    values(&[
+        // `impl Type` adds methods, which use `this`.
+        (
+            "type Version = distinct String
+impl Version {
+    fn text(): String { (this: String) }
+    fn shout(): String { \"{this.text()}!\" }
+}
+let x = Version{ \"1.3\" }.shout()
+x",
+            r#""1.3!""#,
+        ),
+        // A `static fn` is called on the type's name.
+        (
+            "type Version = distinct String
+impl Version {
+    static fn parse(text: String): Version { Version{ text } }
+}
+let x = Version.parse(\"1.3\")
+x",
+            r#"Version{ "1.3" }"#,
+        ),
+        // Type parameters after `impl`.
+        (
+            "impl<T> List<T> { fn second(): T { this[1] } }
+let x = [\"a\", \"b\"].second()
+x",
+            r#""b""#,
+        ),
+        // A method read without a call stays bound to its value.
+        (
+            "impl Int { fn twice(): Int { this * 2 } }
+let f = 21.twice
+let x = f()
+x",
+            "42",
+        ),
+    ]);
+}
+
+#[test]
+fn an_impl_applies_to_every_value_whose_type_fits_inside_its_type() {
+    values(&[
+        // Any type expression: every object, or any object with fields.
+        (
+            "impl { [Any]: Any } { fn describe(): String { \"an object\" } }
+let x = { a = 1 }.describe()
+x",
+            r#""an object""#,
+        ),
+        (
+            "impl { width: Float; height: Float } { fn area(): Float { this.width * this.height } }
+let x = { width = 2.0; height = 3.0; name = \"r\" }.area()
+x",
+            "6.0",
+        ),
+        // An alias is the type it names, so its methods are every string's.
+        (
+            "type Name = String
+impl Name { fn shout(): String { \"{this}!\" } }
+let x = \"hi\".shout()
+x",
+            r#""hi!""#,
+        ),
+        // The most specific method wins: a distinct type's own beats one for
+        // every object with its fields.
+        (
+            "type Rect = distinct { width: Float; height: Float }
+impl { width: Float; height: Float } { fn area(): Float { this.width * this.height } }
+impl Rect { fn area(): Float { 0.0 } }
+let x = [{ width = 2.0; height = 3.0 }.area(), Rect{ width = 2.0; height = 3.0 }.area()]
+x",
+            "[6.0, 0.0]",
+        ),
+        // A blanket `impl` for a trait applies to every type that
+        // implements it.
+        (
+            "type Describe = trait { fn describe(): String }
+impl Describe for ToString { fn describe(): String { \"the text {this}\" } }
+let x = [3.describe(), \"s\".describe()]
+x",
+            r#"["the text 3", "the text s"]"#,
+        ),
+    ]);
+}
+
+#[test]
+fn a_method_that_returns_this_keeps_the_callers_type() {
+    values(&[(
+        "type Ordered = trait {
+    fn compare(other: This): Int
+    fn max(other: This): This { if this.compare(other) > 0 { this } else { other } }
+}
+impl Ordered for { width: Int; height: Int } {
+    fn compare(other: This): Int { this.width * this.height - other.width * other.height }
+}
+fn biggest<T: Ordered>(a: T, b: T): T { a.max(b) }
+let x = biggest({ width = 2; height = 3; name = \"small\" }, { width = 3; height = 3; name = \"big\" })
+x",
+        r#"{ width = 3; height = 3; name = "big" }"#,
+    )]);
+}
+
+#[test]
+fn a_trait_as_a_type() {
+    values(&[
+        // Any value whose type implements it, whose method is found when
+        // the program runs.
+        (
+            "type Version = distinct String
+impl ToString for Version { fn toString(): String { \"v{(this: String)}\" } }
+fn show(x: ToString): String { \"<{x}>\" }
+let x = [show(3), show(\"s\"), show(Version{ \"1\" })]
+x",
+            r#"["<3>", "<s>", "<v1>"]"#,
+        ),
+        // A trait as a bound keeps the caller's type.
+        (
+            "fn same<T: ToString>(x: T): T { x }
+let x = same(3) + 1
+x",
+            "4",
+        ),
+        // `is` works on a value of any type.
+        (
+            "let a: Any = 3
+let b: Any = [1]
+let x = [a is ToString, b is ToString, a is Debug]
+x",
+            "[true, false, true]",
+        ),
+        (
+            "let a: Any = 3
+let x = if a is ToString { \"{a}\" } else { \"no\" }
+x",
+            r#""3""#,
+        ),
+    ]);
+}
+
+#[test]
+fn enums_bounded_by_traits() {
+    values(&[
+        (
+            "type Shape = enum trait {
+    fn area(): Float
+    fn describe(): String { \"area {this.area()}\" }
+}
+type Shape::Rectangle = { width: Float; height: Float }
+type Shape::Circle = { radius: Float }
+impl Shape for Shape::Rectangle { fn area(): Float { this.width * this.height } }
+impl Shape for Shape::Circle {
+    fn area(): Float { 3.0 * this.radius * this.radius }
+    fn describe(): String { \"a circle\" }
+}
+let shapes: List<Shape> = [Shape::Rectangle{ width = 2.0; height = 3.0 }, Shape::Circle{ radius = 1.0 }]
+let x = for s in shapes { [s.area(), s.describe()] }
+x",
+            r#"[[6.0, "area 6.0"], [3.0, "a circle"]]"#,
+        ),
+        // A named trait as the bound.
+        (
+            "type Named = trait { fn name(): String }
+type Thing = enum Named
+type Thing::A = Int
+impl Named for Thing::A { fn name(): String { \"a\" } }
+let t: Thing = Thing::A{ 1 }
+let x = t.name()
+x",
+            r#""a""#,
+        ),
+        // An implicit enum whose trait has only defaults, as `Error` will.
+        (
+            "type Problem = enum implicit trait {
+    fn message(): String { this.debugString() }
+}
+let x = Problem::NoPort{ reason = \"unset\" }.message()
+x",
+            r#""Problem::NoPort{{ reason = \"unset\" }}""#,
+        ),
+    ]);
+}
+
+#[test]
+fn the_prelude() {
+    values(&[
+        // `ToString` for strings, numbers and booleans.
+        (
+            "let x = [\"s\".toString(), 3.toString(), 1.5.toString(), true.toString()]\nx",
+            r#"["s", "3", "1.5", "true"]"#,
+        ),
+        // Every value's debug form, as `gcsl2 run` prints it.
+        (
+            "let x = [{ a = [1, \"b\"] }.debugString(), \"s\".debugString()]\nx",
+            r#"["{{ a = [1, \"b\"] }}", "\"s\""]"#,
+        ),
+        // A file's own name hides the prelude's.
+        ("type ToString = Int\nlet x: ToString = 3\nx", "3"),
+    ]);
+}
+
+#[test]
+fn interpolation_goes_through_to_string() {
+    values(&[
+        (
+            "type Point = { x: Int; y: Int }
+impl ToString for Point { fn toString(): String { \"({this.x}, {this.y})\" } }
+let p: Point = { x = 1; y = 2 }
+let x = \"at {p}\"
+x",
+            r#""at (1, 2)""#,
+        ),
+        // A distinct type's own `impl` is the more specific.
+        (
+            "type Version = distinct String
+impl ToString for Version { fn toString(): String { \"v{(this: String)}\" } }
+let x = \"{Version{ \"1\" }}\"
+x",
+            r#""v1""#,
+        ),
+        // One without an `impl` of its own has its payload's text.
+        ("type Id = distinct Int\nlet x = \"{Id{ 3 }}\"\nx", r#""3""#),
+    ]);
+}
+
+#[test]
+fn methods_win_over_fields_after_a_dot() {
+    values(&[(
+        "impl { [Any]: Any } { fn size(): String { \"method\" } }
+let o = { size2 = 1 }
+let x = [o.size(), o[\"size2\"]]
+x",
+        r#"["method", 1]"#,
+    )]);
+    // A field that shares a method's name is reported where it is
+    // declared, and is still read by `[…]`.
+    let rendered = warnings(
+        "impl { [Any]: Any } { fn size(): String { \"method\" } }
+o = { size = 1 }
+x = [o.size(), o[\"size\"]]",
+    );
+    assert!(
+        rendered.starts_with("warning: the field `size` shares its name with a method"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn a_function_in_an_object_is_still_a_field() {
+    values(&[(
+        "let o = { x = 2; fn twice() { this.x * 2 } }\nlet y = o.twice()\ny",
+        "4",
+    )]);
+}
+
+#[test]
+fn a_method_found_while_the_program_runs_checks_this() {
+    let rendered = failure(&format!(
+        "{ORDERED}type Version = distinct String
+impl Ordered for Version {{ fn compare(_other: This): Int {{ 0 }} }}
+fn biggest<T: Ordered>(a: T, b: T): T {{ a.max(b) }}
+biggest(1, Version{{ \"x\" }})"
+    ));
+    assert!(
+        rendered.starts_with("error: `Ordered.max` was given a value of another type"),
+        "{rendered}"
+    );
+}
+
+macro_rules! failures {
+    ($($name:ident: $text:expr,)*) => {
+        $(
+            #[test]
+            fn $name() {
+                insta::assert_snapshot!(failure($text));
+            }
+        )*
+    };
+}
+
+failures! {
+    impl_lacking_a_member: "type Shape = trait { fn area(): Float; fn name(): String }\nimpl Shape for Int {\n    fn area(): Float { 1.0 }\n}\n1",
+    impl_member_of_the_wrong_type: "type Shape = trait { fn area(): Float }\nimpl Shape for Int { fn area(): String { \"\" } }\n1",
+    impl_member_not_in_the_trait: "type Shape = trait { fn area(): Float }\nimpl Shape for Int {\n    fn area(): Float { 1.0 }\n    fn extra(): Int { 1 }\n}\n1",
+    impl_of_something_not_a_trait: "impl Int for Bool { }\n1",
+    overlapping_impls_of_a_trait: "type T = trait { fn a(): Int }\nimpl T for { x: Int } { fn a(): Int { 1 } }\nimpl T for { y: Int } { fn a(): Int { 2 } }\n1",
+    impl_of_a_trait_for_a_type_inside_another: "type T = trait { fn a(): Int }\nimpl T for Int { fn a(): Int { 1 } }\nimpl T for 1 | 2 { fn a(): Int { 2 } }\n1",
+    methods_of_one_name_neither_more_specific: "impl { x: Int } { fn a(): Int { 1 } }\nimpl { y: Int } { fn a(): Int { 2 } }\n1",
+    impl_inside_a_block: "fn f() {\n    impl Int { fn a(): Int { 1 } }\n    1\n}\nf()",
+    implementing_debug: "impl Debug for Int { fn debugString(): String { \"\" } }\n1",
+    static_fn_using_this: "impl Int { static fn make(): Int { this } }\nInt.make()",
+    static_fn_outside_an_impl: "static fn f() { 1 }\nf()",
+    trait_member_without_a_result_type: "type T = trait { fn a() }\n1",
+    trait_member_that_is_static: "type T = trait { static fn a(): Int }\n1",
+    member_not_implementing_its_enums_trait: "type Shape = enum trait { fn area(): Float }\ntype Shape::Square = { side: Float }\n1",
+    implicit_member_of_an_enum_whose_trait_requires_a_method: "type Bad = enum implicit trait { fn need(): Int }\nlet b = Bad::X{ a = 1 }\nb",
+    interpolating_a_value_without_to_string: "let o = { a = 1 }\n\"{o}\"",
+    interpolating_an_expression_without_to_string: "\"{[1] + [2]}\"",
+    method_that_not_every_value_has: "impl Int { fn twice(): Int { this * 2 } }\nlet x: Int | String = 1\nx.twice()",
+    method_on_any: "let x: Any = 1\nx.toString()",
+    constructing_a_trait: "ToString{ 3 }",
+    trait_whose_impls_are_for_itself: "type A = trait { fn a(): Int }\ntype B = trait { fn b(): Int }\nimpl A for B { fn a(): Int { 1 } }\nimpl B for A { fn b(): Int { 2 } }\n1",
+    method_that_takes_this_read_without_a_call: "type Ordered = trait { fn compare(other: This): Int }\nimpl Ordered for Int { fn compare(_other: This): Int { 0 } }\nimpl Ordered for String { fn compare(_other: This): Int { 0 } }\nfn f<T: Ordered>(a: T) { a.compare }\nf(1)",
+}

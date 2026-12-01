@@ -1,0 +1,14 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"type T = trait { fn a(): Int }\\nimpl T for { x: Int } { fn a(): Int { 1 } }\\nimpl T for { y: Int } { fn a(): Int { 2 } }\\n1\")"
+---
+error: two `impl`s of `T` apply to some of the same values
+  ╭▸ input:3:1
+  │
+2 │ impl T for { x: Int } { fn a(): Int { 1 } }
+  │ ───────────────────── the other `impl`
+3 │ impl T for { y: Int } { fn a(): Int { 2 } }
+  │ ━━━━━━━━━━━━━━━━━━━━━
+  │
+  ├ note: `{ x: Int }` and `{ y: Int }` share values, so a value of both would have two of each method
+  ╰ note: only an `impl` for a distinct type or an enum's member can be inside another's type: it is the more specific

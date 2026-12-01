@@ -73,25 +73,15 @@ impl Checker {
         Typed::new(self.add(kind, span), ty)
     }
 
-    /// An interpolated expression, which must have text: `None`, having
-    /// reported it, if it does not.
+    /// An interpolated expression, whose type must implement `ToString`:
+    /// `None`, having reported it, if it does not. See
+    /// [`Checker::text_of`].
     fn interpolated(&mut self, expr: &Expr) -> Option<NodeId> {
         let typed = self.expr(expr);
-        let has_text = |ty: &Ty| matches!(ty.widen(), Ty::String | Ty::Int | Ty::Float | Ty::Bool);
-        match typed.ty {
-            // A value that never comes has no text, but needs none.
-            // A distinct type's value has its payload's text.
-            ty if ty.operational().members().iter().all(has_text) => typed.node,
-            Ty::Error => None,
-            other => {
-                let span = self.span(expr.syntax());
-                let diagnostic =
-                    Diagnostic::error("this value cannot be interpolated into a string", span)
-                        .with_primary_label(format!("this is {}", other.with_article()))
-                        .with_note("only strings, numbers and booleans can be interpolated so far");
-                self.report(self.blame(diagnostic, &[span]));
-                None
-            }
+        if typed.ty == Ty::Error {
+            return None;
         }
+        let span = self.span(expr.syntax());
+        self.text_of(typed, expr, span)
     }
 }
