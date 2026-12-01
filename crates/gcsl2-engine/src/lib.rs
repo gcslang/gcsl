@@ -187,6 +187,50 @@
 //! which finds the component from questions that cannot cycle, and
 //! iterates inside its own computation. See the plan for step 2.
 //!
+//! # Depth, and answers cut short
+//!
+//! A question that asks another computes it on the same thread's stack,
+//! below its own frames, so a long chain of questions, each needing the
+//! next, would take as much of the stack as all of them. The engine
+//! never starts a thread to get a fresh stack. Instead each runner may
+//! hold at most a number of questions at once, its **depth budget**
+//! ([`Engine::set_max_depth`]). Asking for a question that would have to
+//! be computed beyond it is **cut short**: [`Cx::ask`] gives
+//! [`CutShort`] rather than an answer, the computation that asked gives
+//! up by returning it, as [`Question::compute`] does with `?`, and so does
+//! each computation below it on the runner's stack, by return, not by
+//! unwinding.
+//!
+//! **An answer that is cut short is not remembered.** The budget is
+//! counted on the asking runner's stack, which depends on who asked, not
+//! on the program, so a remembered answer must never depend on it: an
+//! answer known before its question was asked again is the same whichever
+//! runner computed it. A computation that ignores [`CutShort`] and gives
+//! an answer anyway is treated as cut short too. The slot of a question
+//! cut short is left as it was, and a runner waiting for it computes it
+//! itself, as after a panic.
+//!
+//! **A request asks for the far end first, then tries again.** The
+//! question whose asking was cut short is recorded on the runner. When the
+//! request's own question, asked by [`Engine::ask`], comes back cut short,
+//! the request asks for that far end on a fresh runner, whose budget
+//! starts from nothing, and then asks again, now finding the far end's
+//! answer known. A chain of any length takes as many restarts as it is
+//! long divided by the budget, and each answer in it is computed to the
+//! end once.
+//!
+//! **A cycle longer than the budget** would never end that way: each far
+//! end leads round to another. A request that meets the same far end twice
+//! asks for it once with no budget, so that the cycle closes on one
+//! runner's stack and is found as any cycle is, and each question in it
+//! gets its recovery, the same on every run. Such a cycle takes the stack
+//! that all of its computations do; the checker's questions keep their
+//! own frames small for that reason. See the plan for step 2.
+//!
+//! This is the mechanism cancellation needs too: a pending change to an
+//! input can make every [`Cx::ask`] return at once, with nothing partial
+//! remembered. See "What it does not do yet".
+//!
 //! # Panics
 //!
 //! The front end's computations should not panic. If one does, the answer
@@ -198,10 +242,14 @@
 //!
 //! - **Cancellation.** Changing an input takes the engine mutably, so a
 //!   host must finish or abandon its requests first. A language server
-//!   will want an edit to stop the requests it makes stale. That can be
-//!   added by having [`Cx::ask`] return early once a change is pending,
-//!   with the computation giving up its partial answer; salsa does it by
-//!   unwinding, which this engine avoids.
+//!   will want an edit to stop the requests it makes stale. The mechanism
+//!   is built: a computation cut short gives up by returning
+//!   [`CutShort`], and nothing partial is remembered (see "Depth, and
+//!   answers cut short"). What remains is a way to mark the engine as
+//!   changing, from another thread, so that every [`Cx::ask`] gives
+//!   [`CutShort`] at once, and for [`Engine::ask`] to give that to the
+//!   host rather than try again. salsa cancels by unwinding, which this
+//!   engine avoids.
 //! - **Forgetting answers** that are no longer needed, to bound memory in
 //!   a long-running host.
 //! - **Persistence.** A build and a language server will share a cache on
@@ -296,8 +344,9 @@ pub trait Question<E>: Clone + Eq + Hash + fmt::Debug + Send + Sync + 'static {
     /// answer is shared behind an [`Arc`].
     type Answer: Clone + Send + Sync + 'static;
 
-    /// Computes the answer, asking `cx` for every answer it uses.
-    fn compute(&self, cx: &Cx<'_, E>) -> Self::Answer;
+    /// Computes the answer, asking `cx` for every answer it uses. If an
+    /// ask is [cut short](CutShort), it gives up by returning that.
+    fn compute(&self, cx: &Cx<'_, E>) -> Result<Self::Answer, CutShort>;
 
     /// The answer it gets when it is in `cycle`, in place of the one its
     /// computation gives: see the [crate documentation](crate#cycles).
@@ -311,6 +360,26 @@ pub trait Question<E>: Clone + Eq + Hash + fmt::Debug + Send + Sync + 'static {
         false
     }
 }
+
+/// Why [`Cx::ask`] gave no answer: asking was cut short, so the
+/// computation that asked must give up by returning this, and its answer
+/// is not remembered. See the [crate
+/// documentation](crate#depth-and-answers-cut-short).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CutShort(());
+
+impl fmt::Display for CutShort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("asking was cut short")
+    }
+}
+
+impl std::error::Error for CutShort {}
+
+/// How many questions a runner may hold at once unless
+/// [`Engine::set_max_depth`] says otherwise: see the [crate
+/// documentation](crate#depth-and-answers-cut-short).
+pub const MAX_DEPTH: usize = 128;
 
 /// A question whose answer comes from outside, which can be replaced or
 /// read again: see the [crate
@@ -332,6 +401,8 @@ pub struct Engine<E> {
     copies: Box<[Copies]>,
     /// What each runner that is waiting waits for, by the runner's number.
     waits: Mutex<HashMap<u64, Wait>>,
+    /// How many questions a runner may hold at once.
+    max_depth: usize,
 }
 
 /// A table of questions of one type, as the engine keeps it.
@@ -386,7 +457,20 @@ struct Runner {
     id: u64,
     /// The questions it is computing, innermost last.
     stack: Mutex<Vec<Frame>>,
+    /// How many questions it may hold at once.
+    limit: usize,
+    /// The question whose asking was cut short, if one was, as a
+    /// [`Far`] of the engine's environment.
+    far: Mutex<Option<Box<dyn Any + Send + Sync>>>,
 }
+
+/// A question asking was cut short at, to ask first: see the [crate
+/// documentation](crate#depth-and-answers-cut-short).
+type Far<E> = Arc<dyn Dependency<E>>;
+
+/// What [`Engine::fetch`] gives: an answer, the revision it last changed
+/// in, and its slot; or [`CutShort`].
+type Fetched<Q, E> = Result<(<Q as Question<E>>::Answer, u64, Arc<Slot<Q, E>>), CutShort>;
 
 /// A question a runner is computing.
 struct Frame {
@@ -408,7 +492,7 @@ trait Claimed: Send + Sync {
 trait Dependency<E>: Send + Sync {
     /// Brings it up to date, for `runner`, and gives the revision it last
     /// changed in.
-    fn refresh(&self, engine: &Engine<E>, runner: &Arc<Runner>) -> u64;
+    fn refresh(&self, engine: &Engine<E>, runner: &Arc<Runner>) -> Result<u64, CutShort>;
 }
 
 /// How many parts each table is in: see [`Answers`].
@@ -484,6 +568,9 @@ pub struct Cx<'a, E> {
     runner: &'a Arc<Runner>,
     /// The answers it has used, in order, and their slots' addresses.
     deps: RefCell<Used<E>>,
+    /// Whether an ask was cut short, so that its answer is not
+    /// remembered whatever the computation gives.
+    cut_short: std::cell::Cell<bool>,
 }
 
 /// The answers a computation has used, in order, and their slots'
@@ -512,7 +599,15 @@ impl<E: Send + Sync + 'static> Engine<E> {
                 .map(|_| Copies(RwLock::new(HashMap::new())))
                 .collect(),
             waits: Mutex::new(HashMap::new()),
+            max_depth: MAX_DEPTH,
         }
+    }
+
+    /// Lets each runner hold at most `depth` questions at once, at least
+    /// one: see the [crate
+    /// documentation](crate#depth-and-answers-cut-short).
+    pub fn set_max_depth(&mut self, depth: usize) {
+        self.max_depth = depth.max(1);
     }
 
     /// The environment questions are asked in.
@@ -528,9 +623,46 @@ impl<E: Send + Sync + 'static> Engine<E> {
     /// The answer to `question`, from outside any computation: computed,
     /// on this thread, unless it is known or another thread is computing
     /// it, when this one waits for it.
+    ///
+    /// If asking is cut short, by the depth budget, it asks for the
+    /// question it was cut short at first, then again: see the [crate
+    /// documentation](crate#depth-and-answers-cut-short).
     pub fn ask<Q: Question<E>>(&self, question: &Q) -> Q::Answer {
-        let runner = self.runner();
-        self.fetch(question, &runner).0
+        // The far ends to ask for before what asked for each, innermost
+        // last, and every far end met, by its slot's address.
+        let mut pending: Vec<Far<E>> = Vec::new();
+        let mut met: HashSet<usize> = HashSet::new();
+        let mut unbounded = false;
+        loop {
+            let limit = if unbounded {
+                usize::MAX
+            } else {
+                self.max_depth
+            };
+            unbounded = false;
+            let runner = self.runner(limit);
+            let asked = match pending.last() {
+                None => self
+                    .fetch(question, &runner)
+                    .map(|(answer, ..)| Some(answer)),
+                Some(far) => far.refresh(self, &runner).map(|_| None),
+            };
+            match asked {
+                Ok(Some(answer)) => return answer,
+                Ok(None) => {
+                    pending.pop();
+                }
+                Err(_) => {
+                    let far = lock(&runner.far)
+                        .take()
+                        .and_then(|far| far.downcast::<Far<E>>().ok())
+                        .expect("a runner cut short records where");
+                    // Met before: a cycle longer than the budget.
+                    unbounded = !met.insert(Arc::as_ptr(&far).cast::<()>() as usize);
+                    pending.push(*far);
+                }
+            }
+        }
     }
 
     /// The answers to `questions`, in order, each asked as a job that
@@ -596,11 +728,14 @@ impl<E: Send + Sync + 'static> Engine<E> {
         });
     }
 
-    /// A new runner, for a question asked from outside the engine.
-    fn runner(&self) -> Arc<Runner> {
+    /// A new runner, for a question asked from outside the engine, which
+    /// may hold `limit` questions at once.
+    fn runner(&self, limit: usize) -> Arc<Runner> {
         Arc::new(Runner {
             id: next_runner(),
             stack: Mutex::new(Vec::new()),
+            limit,
+            far: Mutex::new(None),
         })
     }
 
@@ -654,21 +789,20 @@ impl<E: Send + Sync + 'static> Engine<E> {
     }
 
     /// The answer to `question`, for `runner`, up to date, with the
-    /// revision it last changed in, and its slot.
-    fn fetch<Q: Question<E>>(
-        &self,
-        question: &Q,
-        runner: &Arc<Runner>,
-    ) -> (Q::Answer, u64, Arc<Slot<Q, E>>) {
+    /// revision it last changed in, and its slot; or [`CutShort`], with
+    /// where recorded on `runner`, if computing it, or anything it asks
+    /// for, would go beyond the runner's budget.
+    fn fetch<Q: Question<E>>(&self, question: &Q, runner: &Arc<Runner>) -> Fetched<Q, E> {
         let slot = self.slot(question);
         let at = address(&slot);
+        let full = lock(&runner.stack).len() >= runner.limit;
         let mut state = lock(&slot.state);
         let old = loop {
             match &*state {
                 State::Done(memo) if !memo.stale && memo.verified == self.revision => {
                     let (answer, changed) = (memo.answer.clone(), memo.changed);
                     drop(state);
-                    return (answer, changed, slot);
+                    return Ok((answer, changed, slot));
                 }
                 State::Running { runner: owner } => {
                     slot.waited.store(true, Ordering::Relaxed);
@@ -677,12 +811,18 @@ impl<E: Send + Sync + 'static> Engine<E> {
                         // It changed as far as anything checking it can
                         // tell, so that a question in a cycle is always
                         // computed again rather than trusted.
-                        return (question.recover(&cycle), self.revision, slot);
+                        return Ok((question.recover(&cycle), self.revision, slot));
                     }
                     state = slot
                         .ready
                         .wait(state)
                         .unwrap_or_else(PoisonError::into_inner);
+                }
+                State::Empty | State::Done(_) if full => {
+                    drop(state);
+                    let far: Far<E> = slot;
+                    lock(&runner.far).get_or_insert_with(|| Box::new(far));
+                    return Err(CutShort(()));
                 }
                 State::Empty | State::Done(_) => {
                     let claimed = State::Running { runner: runner.id };
@@ -695,10 +835,17 @@ impl<E: Send + Sync + 'static> Engine<E> {
         };
         drop(state);
         let claim = Claim::new(self, &slot, runner);
-        let memo = self.settle(&slot, old, runner);
-        let (answer, changed) = (memo.answer.clone(), memo.changed);
-        claim.finish(memo);
-        (answer, changed, slot)
+        match self.settle(&slot, &old, runner) {
+            Ok(memo) => {
+                let (answer, changed) = (memo.answer.clone(), memo.changed);
+                claim.finish(memo);
+                Ok((answer, changed, slot))
+            }
+            Err(cut) => {
+                claim.abandon(old);
+                Err(cut)
+            }
+        }
     }
 
     /// The answer of `slot`, which `runner` has claimed, brought up to date
@@ -706,43 +853,57 @@ impl<E: Send + Sync + 'static> Engine<E> {
     fn settle<Q: Question<E>>(
         &self,
         slot: &Arc<Slot<Q, E>>,
-        old: Option<Memo<Q::Answer, E>>,
+        old: &Option<Memo<Q::Answer, E>>,
         runner: &Arc<Runner>,
-    ) -> Memo<Q::Answer, E> {
-        if let Some(old) = &old
+    ) -> Result<Memo<Q::Answer, E>, CutShort> {
+        if let Some(old) = old
             && !old.stale
-            && old
-                .deps
-                .iter()
-                .all(|dep| dep.refresh(self, runner) <= old.verified)
+            && self.unchanged(old, runner)?
             && lock(&slot.cycle).is_none()
         {
             let old = old.clone_memo();
-            return Memo {
+            return Ok(Memo {
                 verified: self.revision,
                 ..old
-            };
+            });
         }
         let cx = Cx {
             engine: self,
             runner,
             deps: RefCell::new((Vec::new(), HashSet::new())),
+            cut_short: std::cell::Cell::new(false),
         };
-        let mut answer = slot.key.compute(&cx);
+        let computed = slot.key.compute(&cx);
+        let mut answer = match computed {
+            Ok(answer) if !cx.cut_short.get() => answer,
+            _ => return Err(CutShort(())),
+        };
         if let Some(cycle) = lock(&slot.cycle).take() {
             answer = slot.key.recover(&cycle);
         }
-        let changed = match &old {
+        let changed = match old {
             Some(old) if Q::same(&old.answer, &answer) => old.changed,
             _ => self.revision,
         };
-        Memo {
+        Ok(Memo {
             answer,
             deps: cx.deps.into_inner().0.into(),
             verified: self.revision,
             changed,
             stale: false,
+        })
+    }
+
+    /// Whether every answer `old` used is unchanged since it was last
+    /// known to be right, each brought up to date, for `runner`, in turn,
+    /// until one has changed.
+    fn unchanged<A>(&self, old: &Memo<A, E>, runner: &Arc<Runner>) -> Result<bool, CutShort> {
+        for dep in old.deps.iter() {
+            if dep.refresh(self, runner)? > old.verified {
+                return Ok(false);
+            }
         }
+        Ok(true)
     }
 
     /// Records that `runner` waits for the answer of the slot at `at`,
@@ -850,6 +1011,18 @@ impl<'a, Q: Question<E>, E: Send + Sync + 'static> Claim<'a, Q, E> {
         drop(state);
         self.finished = true;
     }
+
+    /// Gives the slot up, cut short, with `old`, the answer it had, if
+    /// any, as it was, and wakes those waiting for it, who compute it
+    /// themselves.
+    fn abandon(mut self, old: Option<Memo<Q::Answer, E>>) {
+        let mut state = lock(&self.slot.state);
+        *state = old.map_or(State::Empty, State::Done);
+        lock(&self.slot.cycle).take();
+        self.engine.release(self.slot, address(self.slot));
+        drop(state);
+        self.finished = true;
+    }
 }
 
 impl<Q: Question<E>, E: Send + Sync + 'static> Drop for Claim<'_, Q, E> {
@@ -876,20 +1049,25 @@ impl<Q: Question<E>, E: Send + Sync + 'static> Claimed for Slot<Q, E> {
 }
 
 impl<Q: Question<E>, E: Send + Sync + 'static> Dependency<E> for Slot<Q, E> {
-    fn refresh(&self, engine: &Engine<E>, runner: &Arc<Runner>) -> u64 {
-        engine.fetch(&self.key, runner).1
+    fn refresh(&self, engine: &Engine<E>, runner: &Arc<Runner>) -> Result<u64, CutShort> {
+        engine
+            .fetch(&self.key, runner)
+            .map(|(_, changed, _)| changed)
     }
 }
 
 impl<E: Send + Sync + 'static> Cx<'_, E> {
-    /// The answer to `question`, recorded as used by the computation.
-    pub fn ask<Q: Question<E>>(&self, question: &Q) -> Q::Answer {
-        let (answer, _, slot) = self.engine.fetch(question, self.runner);
+    /// The answer to `question`, recorded as used by the computation; or
+    /// [`CutShort`], which the computation must give up by returning.
+    pub fn ask<Q: Question<E>>(&self, question: &Q) -> Result<Q::Answer, CutShort> {
+        let (answer, _, slot) = self.engine.fetch(question, self.runner).inspect_err(|_| {
+            self.cut_short.set(true);
+        })?;
         let mut deps = self.deps.borrow_mut();
         if deps.1.insert(address(&slot)) {
             deps.0.push(slot);
         }
-        answer
+        Ok(answer)
     }
 
     /// The environment the engine was made with.

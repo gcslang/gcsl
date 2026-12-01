@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use gcsl2_engine::{Cx, Cycle, Engine, Jobs, Question};
+use gcsl2_engine::{CutShort, Cx, Cycle, Engine, Jobs, Question};
 
 const COUNT: u64 = 200_000;
 
@@ -23,8 +23,8 @@ struct Leaf(u64);
 impl Question<()> for Node {
     type Answer = u64;
 
-    fn compute(&self, cx: &Cx<'_, ()>) -> u64 {
-        cx.ask(&Leaf(self.0 / 2)) + 1
+    fn compute(&self, cx: &Cx<'_, ()>) -> Result<u64, CutShort> {
+        Ok(cx.ask(&Leaf(self.0 / 2))? + 1)
     }
 
     fn recover(&self, _: &Cycle) -> u64 {
@@ -35,8 +35,8 @@ impl Question<()> for Node {
 impl Question<()> for Leaf {
     type Answer = u64;
 
-    fn compute(&self, _: &Cx<'_, ()>) -> u64 {
-        self.0
+    fn compute(&self, _: &Cx<'_, ()>) -> Result<u64, CutShort> {
+        Ok(self.0)
     }
 
     fn recover(&self, _: &Cycle) -> u64 {

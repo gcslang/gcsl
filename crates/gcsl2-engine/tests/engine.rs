@@ -6,7 +6,7 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use gcsl2_engine::{Cx, Cycle, Engine, Input, Jobs, Question, Sequential};
+use gcsl2_engine::{CutShort, Cx, Cycle, Engine, Input, Jobs, Question, Sequential};
 
 /// What the questions here are asked in: the outside world inputs read,
 /// and a count of computations.
@@ -49,16 +49,17 @@ struct Text(&'static str);
 impl Question<World> for Text {
     type Answer = Arc<str>;
 
-    fn compute(&self, cx: &Cx<'_, World>) -> Arc<str> {
+    fn compute(&self, cx: &Cx<'_, World>) -> Result<Arc<str>, CutShort> {
         cx.env().count(self);
-        cx.env()
+        Ok(cx
+            .env()
             .texts
             .lock()
             .unwrap()
             .get(self.0)
             .cloned()
             .unwrap_or_default()
-            .into()
+            .into())
     }
 
     fn recover(&self, _: &Cycle) -> Arc<str> {
@@ -79,9 +80,9 @@ struct Length(&'static str);
 impl Question<World> for Length {
     type Answer = usize;
 
-    fn compute(&self, cx: &Cx<'_, World>) -> usize {
+    fn compute(&self, cx: &Cx<'_, World>) -> Result<usize, CutShort> {
         cx.env().count(self);
-        cx.ask(&Text(self.0)).len()
+        Ok(cx.ask(&Text(self.0))?.len())
     }
 
     fn recover(&self, _: &Cycle) -> usize {
@@ -100,9 +101,9 @@ struct Twice(&'static str);
 impl Question<World> for Twice {
     type Answer = usize;
 
-    fn compute(&self, cx: &Cx<'_, World>) -> usize {
+    fn compute(&self, cx: &Cx<'_, World>) -> Result<usize, CutShort> {
         cx.env().count(self);
-        cx.ask(&Length(self.0)) * 2
+        Ok(cx.ask(&Length(self.0))? * 2)
     }
 
     fn recover(&self, _: &Cycle) -> usize {
@@ -119,20 +120,20 @@ struct Sum(&'static str);
 impl Question<World> for Sum {
     type Answer = (i64, Option<String>);
 
-    fn compute(&self, cx: &Cx<'_, World>) -> (i64, Option<String>) {
+    fn compute(&self, cx: &Cx<'_, World>) -> Result<(i64, Option<String>), CutShort> {
         cx.env().count(self);
         if let Some(barrier) = &cx.env().barrier {
             barrier.wait();
         }
-        let text = cx.ask(&Text(self.0));
+        let text = cx.ask(&Text(self.0))?;
         let mut sum = 0;
         for word in text.split_whitespace() {
             sum += match word.parse::<i64>() {
                 Ok(number) => number,
-                Err(_) => cx.ask(&Sum(word.to_owned().leak())).0,
+                Err(_) => cx.ask(&Sum(word.to_owned().leak()))?.0,
             };
         }
-        (sum, None)
+        Ok((sum, None))
     }
 
     fn recover(&self, cycle: &Cycle) -> (i64, Option<String>) {
@@ -170,10 +171,10 @@ struct Slow;
 impl Question<World> for Slow {
     type Answer = u32;
 
-    fn compute(&self, cx: &Cx<'_, World>) -> u32 {
+    fn compute(&self, cx: &Cx<'_, World>) -> Result<u32, CutShort> {
         cx.env().count(self);
         thread::sleep(Duration::from_millis(50));
-        42
+        Ok(42)
     }
 
     fn recover(&self, _: &Cycle) -> u32 {
@@ -304,11 +305,11 @@ struct Flaky;
 impl Question<World> for Flaky {
     type Answer = u32;
 
-    fn compute(&self, cx: &Cx<'_, World>) -> u32 {
+    fn compute(&self, cx: &Cx<'_, World>) -> Result<u32, CutShort> {
         let attempt = cx.env().attempts.fetch_add(1, Ordering::SeqCst);
         thread::sleep(Duration::from_millis(50));
         assert!(attempt > 0, "the first attempt fails");
-        7
+        Ok(7)
     }
 
     fn recover(&self, _: &Cycle) -> u32 {
@@ -396,5 +397,110 @@ fn a_cycle_through_three_threads_is_found_whichever_closes_it() {
         });
         let shown = Some(r#"Sum("a") -> Sum("b") -> Sum("c") -> Sum("a")"#.to_owned());
         assert_eq!(sums, vec![(-1, shown.clone()); 3]);
+    }
+}
+
+/// The length of a chain of questions: `Chain(n)` asks for `Chain(n - 1)`,
+/// down to `Chain(0)`. It counts itself only once it has its answer, so
+/// that a computation cut short is not counted.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct Chain(u32);
+
+impl Question<World> for Chain {
+    type Answer = u32;
+
+    fn compute(&self, cx: &Cx<'_, World>) -> Result<u32, CutShort> {
+        let below = match self.0 {
+            0 => 0,
+            n => cx.ask(&Chain(n - 1))? + 1,
+        };
+        cx.env().count(self);
+        Ok(below)
+    }
+
+    fn recover(&self, _: &Cycle) -> u32 {
+        unreachable!("a chain ends")
+    }
+}
+
+#[test]
+fn a_chain_deeper_than_the_budget_is_answered_from_its_far_end() {
+    let mut engine = Engine::new(World::default());
+    engine.set_max_depth(4);
+    assert_eq!(engine.ask(&Chain(50)), 50);
+    // Each answer was finished once, though those cut short were begun
+    // more than once.
+    for n in 0..=50 {
+        assert_eq!(engine.env().computed(Chain(n)), 1, "{n}");
+    }
+}
+
+#[test]
+fn chains_deeper_than_the_budget_are_answered_on_many_threads() {
+    for _ in 0..20 {
+        let mut engine = Engine::new(World::default());
+        engine.set_max_depth(3);
+        let questions: Vec<Chain> = (0..40).map(|n| Chain(n * 5)).collect();
+        let answers = engine.ask_all(&Threads(8), &questions);
+        assert_eq!(answers, (0..40).map(|n| n * 5).collect::<Vec<_>>());
+        for n in 0..=195 {
+            assert_eq!(engine.env().computed(Chain(n)), 1, "{n}");
+        }
+    }
+}
+
+/// A question that ignores being cut short, and gives an answer anyway.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct Stubborn(u32);
+
+impl Question<World> for Stubborn {
+    type Answer = u32;
+
+    fn compute(&self, cx: &Cx<'_, World>) -> Result<u32, CutShort> {
+        Ok(cx.ask(&Chain(self.0)).unwrap_or(999))
+    }
+
+    fn recover(&self, _: &Cycle) -> u32 {
+        unreachable!("a chain ends")
+    }
+}
+
+#[test]
+fn an_answer_given_after_being_cut_short_is_not_remembered() {
+    let mut engine = Engine::new(World::default());
+    engine.set_max_depth(3);
+    assert_eq!(engine.ask(&Stubborn(20)), 20);
+}
+
+/// A ring of questions: `Ring(n)` asks for the next, and the last for the
+/// first, a cycle as long as the ring.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct Ring(u32);
+
+const RING: u32 = 11;
+
+impl Question<World> for Ring {
+    type Answer = String;
+
+    fn compute(&self, cx: &Cx<'_, World>) -> Result<String, CutShort> {
+        cx.ask(&Ring((self.0 + 1) % RING))
+    }
+
+    fn recover(&self, cycle: &Cycle) -> String {
+        cycle.to_string()
+    }
+}
+
+#[test]
+fn a_cycle_longer_than_the_budget_is_found_as_any_cycle_is() {
+    for start in [0, 3, 10] {
+        let mut engine = Engine::new(World::default());
+        engine.set_max_depth(4);
+        let shown = engine.ask(&Ring(start));
+        assert!(shown.starts_with("Ring(0) -> Ring(1) -> "), "{shown}");
+        assert_eq!(shown.matches("->").count(), RING as usize, "{shown}");
+        for n in 0..RING {
+            assert_eq!(engine.ask(&Ring(n)), shown);
+        }
     }
 }

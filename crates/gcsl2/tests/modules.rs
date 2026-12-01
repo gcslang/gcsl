@@ -90,6 +90,20 @@ fn a_file_sees_the_directories_above_it() {
 }
 
 #[test]
+fn a_file_sees_the_top_of_its_module_through_more_directories_than_one_chain_of_questions_holds() {
+    // Each directory's unit asks for the one above it, a chain longer than
+    // the engine's depth budget, so that asking is cut short and begun
+    // again from the far end.
+    let deep = "/d".repeat(gcsl2_engine::MAX_DEPTH * 2 + 3);
+    let path = format!("/proj{deep}/build.gcsl");
+    let files = [
+        ("/proj/mod.gcsl", "version = \"1.2\""),
+        (path.as_str(), "\"top {version}\""),
+    ];
+    assert_eq!(value(&files, &path), "\"top 1.2\"");
+}
+
+#[test]
 fn a_file_in_no_module_stands_alone() {
     let files = [("/scripts/a.gcsl", "x = 1"), ("/scripts/b.gcsl", "y = x")];
     assert_eq!(value(&files, "/scripts/a.gcsl"), "{ x = 1 }");

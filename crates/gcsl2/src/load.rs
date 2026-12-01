@@ -222,7 +222,8 @@ impl<'a> Loader<'a> {
     /// The top of the module the directory at `path` is in: the nearest
     /// directory, at or above it, with a marker file.
     fn find_top(&self, path: &Path) -> Option<PathBuf> {
-        crate::units::find_top(self.front, path)
+        let Ok(top) = crate::units::find_top(self.front, path);
+        top
     }
 
     /// Reads, parses and adds each file of `files`, a path and what the

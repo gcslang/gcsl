@@ -269,7 +269,8 @@ fn module_top(front: &files::Front, path: &Path) -> std::io::Result<PathBuf> {
     } else {
         path.parent().map(Path::to_path_buf).unwrap_or_default()
     };
-    units::find_top(front, &dir).ok_or_else(|| {
+    let Ok(top) = units::find_top(front, &dir);
+    top.ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::NotFound,
             format!("`{}` is in no module", front.env().host.display(&path)),

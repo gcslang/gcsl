@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use gcsl2_diagnostics::{FileId, SourceMap};
-use gcsl2_engine::{Cx, Cycle, Engine, Input, Jobs, Question};
+use gcsl2_engine::{CutShort, Cx, Cycle, Engine, Input, Jobs, Question};
 use gcsl2_syntax::Parse;
 
 use crate::host::{DirEntry, FileKind, Host, Options};
@@ -133,8 +133,8 @@ pub(crate) type TextAnswer = Result<Arc<str>, Arc<io::Error>>;
 impl Question<Env> for Text {
     type Answer = TextAnswer;
 
-    fn compute(&self, cx: &Cx<'_, Env>) -> TextAnswer {
-        match &self.0 {
+    fn compute(&self, cx: &Cx<'_, Env>) -> Result<TextAnswer, CutShort> {
+        Ok(match &self.0 {
             Source::Path(path) => cx
                 .env()
                 .host
@@ -146,7 +146,7 @@ impl Question<Env> for Text {
                 .as_deref()
                 .unwrap_or_default()
                 .into()),
-        }
+        })
     }
 
     fn recover(&self, _: &Cycle) -> TextAnswer {
@@ -172,8 +172,8 @@ pub(crate) struct Entries(pub(crate) PathBuf);
 impl Question<Env> for Entries {
     type Answer = Option<Arc<[DirEntry]>>;
 
-    fn compute(&self, cx: &Cx<'_, Env>) -> Self::Answer {
-        cx.env().host.read_dir(&self.0).ok().map(Arc::from)
+    fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
+        Ok(cx.env().host.read_dir(&self.0).ok().map(Arc::from))
     }
 
     fn recover(&self, _: &Cycle) -> Self::Answer {
@@ -206,9 +206,9 @@ pub(crate) struct DirListing {
 impl Question<Env> for Listing {
     type Answer = Arc<DirListing>;
 
-    fn compute(&self, cx: &Cx<'_, Env>) -> Self::Answer {
-        let Some(entries) = cx.ask(&Entries(self.0.clone())) else {
-            return Arc::default();
+    fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
+        let Some(entries) = cx.ask(&Entries(self.0.clone()))? else {
+            return Ok(Arc::default());
         };
         let options = &cx.env().options;
         let mut markers: Vec<String> = entries
@@ -226,11 +226,11 @@ impl Question<Env> for Listing {
             })
             .collect();
         members.sort_by(|(a, _), (b, _)| (!markers.contains(a), a).cmp(&(!markers.contains(b), b)));
-        Arc::new(DirListing {
+        Ok(Arc::new(DirListing {
             readable: true,
             markers,
             members,
-        })
+        }))
     }
 
     fn recover(&self, _: &Cycle) -> Self::Answer {
@@ -249,11 +249,11 @@ pub(crate) struct Parsed(pub(crate) FileId);
 impl Question<Env> for Parsed {
     type Answer = Arc<Parse>;
 
-    fn compute(&self, cx: &Cx<'_, Env>) -> Arc<Parse> {
+    fn compute(&self, cx: &Cx<'_, Env>) -> Result<Arc<Parse>, CutShort> {
         let text = cx
-            .ask(&Text(cx.env().source(self.0)))
+            .ask(&Text(cx.env().source(self.0)))?
             .unwrap_or_else(|_| Arc::from(""));
-        Arc::new(gcsl2_syntax::parse(self.0, &text))
+        Ok(Arc::new(gcsl2_syntax::parse(self.0, &text)))
     }
 
     fn recover(&self, _: &Cycle) -> Arc<Parse> {
