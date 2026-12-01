@@ -1161,7 +1161,7 @@ impl Checker {
     /// Keeps what was checked since `checkpoint`, which is not gone back
     /// to.
     pub(crate) fn keep(&mut self, checkpoint: Checkpoint) {
-        let _ = checkpoint;
+        self.builder.keep(checkpoint.builder);
         self.end_trial();
     }
 

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::float::Float;
 use crate::int::Int;
-use crate::ir::BodyId;
+use crate::ir::{BodyId, FragmentId};
 use crate::key::Key;
 use crate::lazy::{Lazy, dismantle};
 
@@ -125,6 +125,8 @@ pub struct Function(Arc<FunctionData>);
 struct FunctionData {
     /// Its name, as diagnostics and its debug form show it.
     name: Arc<str>,
+    /// The fragment of the program its body is in.
+    fragment: FragmentId,
     body: BodyId,
     /// The values its body reads from around it, as the body's outer
     /// captures list them.
@@ -148,13 +150,14 @@ impl Drop for FunctionData {
 impl Function {
     pub(crate) fn new(
         name: Arc<str>,
-        body: BodyId,
+        (fragment, body): (FragmentId, BodyId),
         outer: Box<[Lazy]>,
         this: Option<Lazy>,
         method: bool,
     ) -> Self {
         Self(Arc::new(FunctionData {
             name,
+            fragment,
             body,
             outer,
             this,
@@ -171,19 +174,20 @@ impl Function {
         }
         Some(Self::new(
             self.0.name.clone(),
-            self.0.body,
+            self.body(),
             self.0.outer.clone(),
             Some(object.clone()),
             true,
         ))
     }
 
-    /// The same function, running `body` instead: one of the instances of
-    /// a lambda checked at each call, which read the same values.
+    /// The same function, running `body`, a body of its fragment, instead:
+    /// one of the instances of a lambda checked at each call, which read
+    /// the same values.
     pub(crate) fn with_body(&self, body: BodyId) -> Self {
         Self::new(
             self.0.name.clone(),
-            body,
+            (self.0.fragment, body),
             self.0.outer.clone(),
             self.0.this.clone(),
             self.0.method,
@@ -195,8 +199,9 @@ impl Function {
         &self.0.name
     }
 
-    pub(crate) fn body(&self) -> BodyId {
-        self.0.body
+    /// Its body, and the fragment the body is in.
+    pub(crate) fn body(&self) -> (FragmentId, BodyId) {
+        (self.0.fragment, self.0.body)
     }
 
     pub(crate) fn outer(&self) -> &[Lazy] {
@@ -212,7 +217,7 @@ impl Function {
     /// captured values.
     pub(crate) fn same(&self, other: &Function) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
-            || (self.0.body == other.0.body
+            || (self.body() == other.body()
                 && self.0.outer.len() == other.0.outer.len()
                 && self
                     .0

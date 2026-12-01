@@ -49,8 +49,8 @@ use crate::float::Float;
 use crate::int::Int;
 use crate::ir::{
     ArithOp, ArmTest, BodyId, CmpKind, CmpOp, Coercion, ContainsKind, Dynamic, ExitKind,
-    FieldSource, Iterate, JoinKind, ListSource, NodeId, NodeKind, NumKind, Program, Slot, SlotRef,
-    TypeTest,
+    FieldSource, Fragment, FragmentId, GlobalId, Iterate, JoinKind, ListSource, NodeId, NodeKind,
+    NumKind, Program, Slot, SlotRef, TypeTest,
 };
 use crate::key::{Key, KeyFilter};
 use crate::lazy::{Activation, Context, Env, Lazy, State, capture, catcher, within};
@@ -71,10 +71,17 @@ pub fn evaluate(program: &Program) -> Result<Value, EvalError> {
 /// `message()` method gives it: `None` if the program has no way to give
 /// it, or giving it fails.
 pub fn message(program: &Program, error: &EvalError) -> Option<String> {
-    let body = program.message_body()?;
+    let (fragment, body) = program.message_body()?;
     let value = *error.error.clone()?;
-    let (_, env) = run(program, body, vec![Some(Lazy::done(value))], &[], &None);
-    let entry = program.body(body).entry_node()?;
+    let (_, env) = run(
+        program,
+        fragment,
+        body,
+        vec![Some(Lazy::done(value))],
+        &[],
+        &None,
+    );
+    let entry = program.fragment(fragment).body(body).entry_node()?;
     let machine = Machine {
         program,
         tasks: vec![Task::Complete, Task::Eval(entry)],
@@ -82,6 +89,7 @@ pub fn message(program: &Program, error: &EvalError) -> Option<String> {
         envs: vec![env],
         calls: 0,
         context: None,
+        globals: vec![None; program.global_count()],
     };
     match machine.run() {
         Ok(Value::String(text)) => Some(text.to_string()),
@@ -421,21 +429,50 @@ struct Machine<'p> {
     /// Where the code being run runs: the `try` whose body made it, if
     /// any.
     context: Context,
+    /// The lazy value of each global, once its fragment's root body has
+    /// run: see [`crate::ir`].
+    globals: Vec<Option<Lazy>>,
 }
 
 impl<'p> Machine<'p> {
     fn new(program: &'p Program) -> Self {
-        let (slots, env) = run(program, BodyId::ROOT, Vec::new(), &[], &None);
-        // The root's own slots are kept by what reads them.
-        drop(slots);
-        Self {
+        let mut machine = Self {
             program,
             tasks: vec![Task::Complete, Task::Eval(program.root())],
             values: Vec::new(),
-            envs: vec![env],
+            envs: Vec::new(),
             calls: 0,
             context: None,
+            globals: vec![None; program.global_count()],
+        };
+        let env = machine.run_root(program.entry());
+        machine.envs.push(env);
+        machine
+    }
+
+    /// Runs `fragment`'s root body, which is run once, at the top level,
+    /// and keeps the lazy values of its slots that are globals. The rest of
+    /// its slots are kept by what reads them. Returns what its entry node,
+    /// if it has one, can read.
+    fn run_root(&mut self, fragment: FragmentId) -> Env<'p> {
+        let program = self.program;
+        let (slots, env) = run(program, fragment, BodyId::ROOT, Vec::new(), &[], &None);
+        for (global, slot) in program.fragment(fragment).globals() {
+            self.globals[global.index()] = Some(slots[slot.index()].clone());
         }
+        env
+    }
+
+    /// The lazy value of `global`, after running its fragment's root body
+    /// if this is the first of its globals read.
+    fn global(&mut self, global: GlobalId) -> Lazy {
+        if let Some(lazy) = &self.globals[global.index()] {
+            return lazy.clone();
+        }
+        self.run_root(self.program.global(global).fragment);
+        self.globals[global.index()]
+            .clone()
+            .expect("running a fragment's root body makes its globals")
     }
 
     fn run(mut self) -> Result<Value, EvalError> {
@@ -525,13 +562,16 @@ impl<'p> Machine<'p> {
             Some(other) => other,
             None => unreachable!("only an error with a value is caught"),
         };
-        let NodeKind::Try(node) = &program.node(frame.id).kind else {
+        // The runs left are those around the `try`, which it is a node of.
+        let (fragment, code) = (self.env().fragment, self.code());
+        let NodeKind::Try(node) = &code.node(frame.id).kind else {
             unreachable!("only a `try` catches");
         };
         match node.catch {
             Some(catch) => {
                 let (_, env) = run(
                     program,
+                    fragment,
                     catch,
                     vec![Some(Lazy::done(caught))],
                     &frame.catch_outer,
@@ -539,8 +579,7 @@ impl<'p> Machine<'p> {
                 );
                 self.tasks.push(Task::Leave);
                 self.tasks.push(Task::Eval(
-                    program
-                        .body(catch)
+                    code.body(catch)
                         .entry_node()
                         .expect("a `catch` has an entry"),
                 ));
@@ -570,7 +609,7 @@ impl<'p> Machine<'p> {
             Task::GetFieldNamed(id) => {
                 let NodeKind::FieldNamed {
                     name, hint, bind, ..
-                } = &self.program.node(id).kind
+                } = &self.code().node(id).kind
                 else {
                     unreachable!("only `FieldNamed` reads a field by name");
                 };
@@ -584,7 +623,7 @@ impl<'p> Machine<'p> {
                     self.tasks
                         .push(Task::Bind(Lazy::done(Value::Object(object))));
                 }
-                self.force_at(&lazy, Some(self.program.node(id).span));
+                self.force_at(&lazy, Some(self.code().node(id).span));
             }
             Task::TestType => {
                 let Value::Type(ty) = self.pop() else {
@@ -603,7 +642,7 @@ impl<'p> Machine<'p> {
                 self.test_type(testing);
             }
             Task::Lookup(id) => {
-                let NodeKind::Lookup { filter, .. } = &self.program.node(id).kind else {
+                let NodeKind::Lookup { filter, .. } = &self.code().node(id).kind else {
                     unreachable!("only `Lookup` looks up a key");
                 };
                 let key = Key::from_value(self.pop());
@@ -613,7 +652,7 @@ impl<'p> Machine<'p> {
                 match object.shape().position(&key) {
                     Some(at) if finds(self.program, filter, &key) => {
                         let lazy = object.fields()[at].clone();
-                        self.force_at(&lazy, Some(self.program.node(id).span));
+                        self.force_at(&lazy, Some(self.code().node(id).span));
                     }
                     _ => self.values.push(Value::None),
                 }
@@ -642,7 +681,7 @@ impl<'p> Machine<'p> {
             }
             Task::MatchGuard(id, arm, value) => {
                 if boolean(self.pop()) {
-                    let NodeKind::Match { arms, .. } = &self.program.node(id).kind else {
+                    let NodeKind::Match { arms, .. } = &self.code().node(id).kind else {
                         unreachable!("only a match has guards");
                     };
                     self.tasks.push(Task::Eval(arms[arm]));
@@ -651,7 +690,7 @@ impl<'p> Machine<'p> {
                 }
             }
             Task::Equality(id) => {
-                let NodeKind::Compare(op, _, _, _) = self.program.node(id).kind else {
+                let NodeKind::Compare(op, _, _, _) = self.code().node(id).kind else {
                     unreachable!("only comparisons compare for equality");
                 };
                 let right = Lazy::done(self.pop());
@@ -672,7 +711,7 @@ impl<'p> Machine<'p> {
             },
             Task::EqualStep(equal) => self.equal_step(equal),
             Task::Contains(id) => {
-                let NodeKind::Contains { negate, .. } = self.program.node(id).kind else {
+                let NodeKind::Contains { negate, .. } = self.code().node(id).kind else {
                     unreachable!("only `in` looks in lists");
                 };
                 let Value::List(items) = self.pop().plain() else {
@@ -845,6 +884,13 @@ impl<'p> Machine<'p> {
         self.envs.last().expect("code is running")
     }
 
+    /// The fragment of the code running: a node is always evaluated in a
+    /// run of its own body, and the tasks of a node run while that run's
+    /// slots are the current code's.
+    fn code(&self) -> &'p Fragment {
+        self.env().code
+    }
+
     /// Arranges for a lazy value to be pushed once the tasks pushed after
     /// this have run.
     fn force_later(&mut self, lazy: Lazy) {
@@ -924,7 +970,8 @@ impl<'p> Machine<'p> {
     /// its result.
     fn call(&mut self, id: NodeId) -> Result<(), EvalError> {
         let program = self.program;
-        let node = program.node(id);
+        let code = self.code();
+        let node = code.node(id);
         let Value::Function(function) = self.pop().plain() else {
             unreachable!("the checker guarantees a function");
         };
@@ -968,7 +1015,7 @@ impl<'p> Machine<'p> {
                     inputs,
                     node.span,
                     self.context.clone(),
-                    program.node_fails(id),
+                    code.node_fails(id),
                 );
                 self.values.push(pair(result, state));
                 return Ok(());
@@ -991,9 +1038,11 @@ impl<'p> Machine<'p> {
         }
         let program = self.program;
         let body = program.body(function.body());
+        let (fragment, body_id) = function.body();
         let (_, env) = run(
             program,
-            function.body(),
+            fragment,
+            body_id,
             inputs,
             function.outer(),
             &self.context,
@@ -1210,7 +1259,7 @@ impl<'p> Machine<'p> {
 
     /// Starts the loop node `id`.
     fn loop_start(&mut self, id: NodeId) {
-        let NodeKind::Loop(node) = &self.program.node(id).kind else {
+        let NodeKind::Loop(node) = &self.code().node(id).kind else {
             unreachable!("only a loop starts");
         };
         let items = match node.iterate {
@@ -1241,8 +1290,8 @@ impl<'p> Machine<'p> {
             .iter()
             .map(|slot| env.slot(*slot).clone())
             .collect();
-        let outer = self
-            .program
+        let outer = env
+            .code
             .body(node.body)
             .outer_captures()
             .iter()
@@ -1261,7 +1310,8 @@ impl<'p> Machine<'p> {
     /// Runs a loop's next iteration, or finishes it.
     fn loop_next(&mut self, mut looping: Box<Looping>) {
         let program = self.program;
-        let NodeKind::Loop(node) = &program.node(looping.id).kind else {
+        let fragment = self.env().fragment;
+        let NodeKind::Loop(node) = &self.code().node(looping.id).kind else {
             unreachable!("only a loop runs iterations");
         };
         let Some(mut inputs) = looping.items.next(program) else {
@@ -1270,7 +1320,14 @@ impl<'p> Machine<'p> {
         };
         inputs.extend(looping.carried.iter().cloned());
         let inputs = inputs.into_iter().map(Some).collect();
-        let (slots, env) = run(program, node.body, inputs, &looping.outer, &self.context);
+        let (slots, env) = run(
+            program,
+            fragment,
+            node.body,
+            inputs,
+            &looping.outer,
+            &self.context,
+        );
         // The iteration's slots are kept until its exit says which of them
         // the loop goes on with; then only what refers to them keeps them.
         self.tasks.push(Task::LoopExit(looping, slots));
@@ -1282,7 +1339,7 @@ impl<'p> Machine<'p> {
     /// Goes on after an iteration whose slots are `slots`, and whose exit
     /// is on the top of the value stack.
     fn loop_exit(&mut self, mut looping: Box<Looping>, slots: &[Lazy]) {
-        let NodeKind::Loop(node) = &self.program.node(looping.id).kind else {
+        let NodeKind::Loop(node) = &self.code().node(looping.id).kind else {
             unreachable!("only a loop runs iterations");
         };
         let index = int(self.pop())
@@ -1313,7 +1370,7 @@ impl<'p> Machine<'p> {
     /// carried bindings' values, then the list it collected, if it
     /// collects.
     fn loop_finish(&mut self, looping: Looping) {
-        let NodeKind::Loop(node) = &self.program.node(looping.id).kind else {
+        let NodeKind::Loop(node) = &self.code().node(looping.id).kind else {
             unreachable!("only a loop finishes");
         };
         let mut fields = looping.carried;
@@ -1337,7 +1394,7 @@ impl<'p> Machine<'p> {
 
     /// Pushes the item of a list that node `id` indexes.
     fn get_item(&mut self, id: NodeId) -> Result<(), EvalError> {
-        let NodeKind::Index(_, _, index_node) = self.program.node(id).kind else {
+        let NodeKind::Index(_, _, index_node) = self.code().node(id).kind else {
             unreachable!("only an index gets an item");
         };
         let index = int(self.pop());
@@ -1351,10 +1408,10 @@ impl<'p> Machine<'p> {
                     sequence: Sequence::List,
                     len: list.len(),
                 },
-                self.program.node(index_node).span,
+                self.code().node(index_node).span,
             ));
         };
-        self.force_at(&list.items()[at], Some(self.program.node(id).span));
+        self.force_at(&list.items()[at], Some(self.code().node(id).span));
         Ok(())
     }
 
@@ -1397,20 +1454,29 @@ impl<'p> Machine<'p> {
                 self.tasks
                     .push(Task::Rethrow(error, lazy.context().clone()));
             }
-            State::Pending { body, slot, env } => {
-                let body = self.program.body(*body);
+            State::Pending {
+                fragment,
+                body,
+                slot,
+                env,
+            } => {
+                let fragment = *fragment;
+                let code = self.program.fragment(fragment);
+                let body = code.body(*body);
                 let (slot, values) = (*slot, std::mem::take(env));
                 let initializer = body
                     .initializer(slot)
                     .expect("an input is given its value, so it is never pending");
                 // The environment goes to the code that computes the value,
                 // and is let go of once it has.
-                *state = State::Running(self.program.node(initializer).span);
+                *state = State::Running(code.node(initializer).span);
                 drop(state);
                 self.begin_computing(lazy, need);
                 self.tasks.push(Task::Leave);
                 self.tasks.push(Task::Eval(initializer));
                 self.envs.push(Env {
+                    fragment,
+                    code,
                     captures: body.captures(slot),
                     values,
                 });
@@ -1473,13 +1539,24 @@ impl<'p> Machine<'p> {
     }
 
     fn eval(&mut self, id: NodeId) {
-        let program = self.program;
-        let kind = &program.node(id).kind;
+        let code = self.code();
+        let kind = &code.node(id).kind;
         match kind {
             NodeKind::Const(value) => self.values.push(value.clone()),
             NodeKind::Load(slot) => {
                 let lazy = self.env().slot(*slot).clone();
-                self.force_at(&lazy, Some(program.node(id).span));
+                self.force_at(&lazy, Some(code.node(id).span));
+            }
+            // Read as a slot is, so that what needed it, and a value that
+            // needs itself, are found as for a slot.
+            NodeKind::Global(global) => {
+                let lazy = self.global(*global);
+                self.force_at(&lazy, Some(code.node(id).span));
+            }
+            &NodeKind::Bind(function, this) => {
+                let object = self.env().slot(this).clone();
+                self.tasks.push(Task::Bind(object));
+                self.tasks.push(Task::Eval(function));
             }
             NodeKind::Field(object, index) => {
                 self.tasks.push(Task::GetField(*index));
@@ -1505,10 +1582,9 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::Eval(*first));
             }
             NodeKind::Unreachable => unreachable!("the checker guarantees nothing needs this"),
-            NodeKind::Fail(kind) => self.tasks.push(Task::Fail(EvalError::new(
-                kind.clone(),
-                program.node(id).span,
-            ))),
+            NodeKind::Fail(kind) => self
+                .tasks
+                .push(Task::Fail(EvalError::new(kind.clone(), code.node(id).span))),
             NodeKind::Try(node) => self.start_try(id, node),
             // The error is computed in full, then thrown.
             &NodeKind::Throw(error, cause) => {
@@ -1605,9 +1681,9 @@ impl<'p> Machine<'p> {
     fn start_try(&mut self, id: NodeId, node: &crate::ir::TryNode) {
         let program = self.program;
         let env = self.env();
+        let (fragment, code) = (env.fragment, env.code);
         let captured = |body: BodyId| -> Box<[Lazy]> {
-            program
-                .body(body)
+            code.body(body)
                 .outer_captures()
                 .iter()
                 .map(|slot| env.slot(*slot).clone())
@@ -1617,7 +1693,7 @@ impl<'p> Machine<'p> {
         let catch_outer = node.catch.map(captured).unwrap_or_default();
         let activation = Activation::start(self.context.clone());
         let context = Some(activation.clone());
-        let (_, env) = run(program, node.body, Vec::new(), &outer, &context);
+        let (_, env) = run(program, fragment, node.body, Vec::new(), &outer, &context);
         self.tasks.push(Task::TryEnd(Box::new(TryFrame {
             activation: activation.clone(),
             id,
@@ -1629,8 +1705,7 @@ impl<'p> Machine<'p> {
         self.tasks.push(Task::Settle(activation));
         self.tasks.push(Task::Leave);
         self.tasks.push(Task::Eval(
-            program
-                .body(node.body)
+            code.body(node.body)
                 .entry_node()
                 .expect("a `try`'s body has an entry"),
         ));
@@ -1647,7 +1722,7 @@ impl<'p> Machine<'p> {
             arms,
             guards,
             ..
-        } = &self.program.node(id).kind
+        } = &self.code().node(id).kind
         else {
             unreachable!("only a match has arms");
         };
@@ -1673,13 +1748,13 @@ impl<'p> Machine<'p> {
     }
 
     fn choose(&mut self, id: NodeId) {
-        if let NodeKind::Match { .. } = &self.program.node(id).kind {
+        if let NodeKind::Match { .. } = &self.code().node(id).kind {
             let value = self.pop();
             self.match_from(id, 0, value);
             return;
         }
         let first = boolean(self.pop());
-        let (stop_on, second) = match self.program.node(id).kind {
+        let (stop_on, second) = match self.code().node(id).kind {
             NodeKind::And(_, second) => (false, second),
             NodeKind::Or(_, second) => (true, second),
             NodeKind::If { branches, .. } => {
@@ -1698,7 +1773,7 @@ impl<'p> Machine<'p> {
     }
 
     fn chain_step(&mut self, id: NodeId, index: usize) {
-        let NodeKind::Chain(operands, comparisons) = &self.program.node(id).kind else {
+        let NodeKind::Chain(operands, comparisons) = &self.code().node(id).kind else {
             unreachable!("only chains step");
         };
         let right = self.pop();
@@ -1722,9 +1797,9 @@ impl<'p> Machine<'p> {
 
     fn apply(&mut self, id: NodeId) -> Result<Value, EvalError> {
         let program = self.program;
-        let node = program.node(id);
-        let fail =
-            |kind: ArithError, at: NodeId| EvalError::new(kind.into(), program.node(at).span);
+        let code = self.code();
+        let node = code.node(id);
+        let fail = |kind: ArithError, at: NodeId| EvalError::new(kind.into(), code.node(at).span);
         match &node.kind {
             NodeKind::Const(_)
             | NodeKind::And(..)
@@ -1735,6 +1810,8 @@ impl<'p> Machine<'p> {
             | NodeKind::Unreachable
             | NodeKind::Chain(..)
             | NodeKind::Load(_)
+            | NodeKind::Global(_)
+            | NodeKind::Bind(..)
             | NodeKind::Fail(_)
             | NodeKind::Try(_)
             | NodeKind::Field(..)
@@ -1825,7 +1902,7 @@ impl<'p> Machine<'p> {
                             sequence: Sequence::String,
                             len,
                         },
-                        program.node(index_node).span,
+                        code.node(index_node).span,
                     )),
                 }
             }
@@ -1846,7 +1923,7 @@ impl<'p> Machine<'p> {
                             sequence,
                             len,
                         },
-                        program.node(range_node).span,
+                        code.node(range_node).span,
                     ));
                 };
                 Ok(match base {
@@ -1959,7 +2036,7 @@ impl<'p> Machine<'p> {
                                     ErrorKind::DuplicateKey {
                                         key: name.written.clone(),
                                     },
-                                    program.node(at).span,
+                                    code.node(at).span,
                                 ));
                             }
                             *entry = (name, value, declared || entry.2);
@@ -2022,7 +2099,7 @@ impl<'p> Machine<'p> {
                 this,
             } => {
                 let env = self.env();
-                let outer = program
+                let outer = code
                     .body(*body)
                     .outer_captures()
                     .iter()
@@ -2035,10 +2112,10 @@ impl<'p> Machine<'p> {
                     })
                     .collect();
                 let this = this.map(|slot| env.slot(slot).clone());
-                let method = program.body(*body).is_method();
+                let method = code.body(*body).is_method();
                 Ok(Value::Function(Function::new(
                     name.clone(),
-                    *body,
+                    (env.fragment, *body),
                     outer,
                     this,
                     method,
@@ -2068,7 +2145,7 @@ impl<'p> Machine<'p> {
             &NodeKind::Throw(_, cause) => {
                 let cause = cause.map(|cause| {
                     let value = self.pop();
-                    Arc::new(thrown(value, program.node(cause).span))
+                    Arc::new(thrown(value, code.node(cause).span))
                 });
                 let error = self.pop();
                 let mut error = thrown(error, node.span);
@@ -2147,20 +2224,23 @@ impl<'p> Machine<'p> {
     }
 }
 
-/// Starts a run of `body`, given `inputs` for its first slots and `outer`,
-/// the values of the slots around it that its code can read, as its outer
-/// captures list them. An input left out, `None`, takes the value of its
-/// default slot, which is made before the slots that can read it. Returns
-/// its slots, each pending one holding what its initializer can read, and
-/// what its entry node can read. Its values are made in `context`.
+/// Starts a run of `body`, a body of `fragment`, given `inputs` for its
+/// first slots and `outer`, the values of the slots around it that its code
+/// can read, as its outer captures list them. An input left out, `None`,
+/// takes the value of its default slot, which is made before the slots
+/// that can read it. Returns its slots, each pending one holding what its
+/// initializer can read, and what its entry node can read. Its values are
+/// made in `context`.
 fn run<'p>(
     program: &'p Program,
+    fragment: FragmentId,
     body: BodyId,
     inputs: Vec<Option<Lazy>>,
     outer: &[Lazy],
     context: &Context,
 ) -> (Box<[Lazy]>, Env<'p>) {
-    let code = program.body(body);
+    let fragment_code = program.fragment(fragment);
+    let code = fragment_code.body(body);
     debug_assert_eq!(inputs.len(), code.input_count(), "an input for each");
     let outer_captures = code.outer_captures();
     let mut slots: Vec<Lazy> = Vec::with_capacity(code.slot_count());
@@ -2181,7 +2261,14 @@ fn run<'p>(
     for index in code.input_count()..code.slot_count() {
         let slot = Slot::new(index);
         let env = capture(code.captures(slot), &slots, outer_captures, outer);
-        let lazy = Lazy::pending(body, slot, env, context.clone(), code.slot_fails(slot));
+        let lazy = Lazy::pending(
+            fragment,
+            body,
+            slot,
+            env,
+            context.clone(),
+            code.slot_fails(slot),
+        );
         for (input, _) in missing.iter().filter(|(_, default)| *default == slot) {
             slots[*input] = lazy.clone();
         }
@@ -2189,6 +2276,8 @@ fn run<'p>(
     }
     let captures = code.entry_captures();
     let env = Env {
+        fragment,
+        code: fragment_code,
         captures,
         values: capture(captures, &slots, outer_captures, outer),
     };

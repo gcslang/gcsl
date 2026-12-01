@@ -1,15 +1,37 @@
 //! The intermediate representation the evaluator runs.
 //!
-//! The checker lowers a syntax tree to a [`Program`]: a flat list of nodes
-//! that refer to each other by [`NodeId`]. By then every operation has been
+//! The checker lowers a syntax tree to a [`Program`]: lists of nodes that
+//! refer to each other by [`NodeId`]. By then every operation has been
 //! resolved to the types it works on, and every conversion between types is
 //! an explicit node, so the evaluator never decides what an operator means.
 //! A program holds no syntax tree, only spans into the source, so it can be
 //! shared between threads.
 //!
+//! # Fragments and globals
+//!
+//! A program is made of [`Fragment`]s: each has its own nodes and bodies,
+//! numbered from zero, so that each can be made apart from the others, and
+//! its own root body, whose slots are its top-level declarations. Code in
+//! one fragment reads a declaration of another through a global,
+//! [`NodeKind::Global`]: a slot of another fragment's root body, which the
+//! program's table of globals names. One fragment is the entry, whose root
+//! node is the program's value.
+//!
+//! An evaluation runs a fragment's root body at most once, the first time
+//! code reads one of its globals, and keeps the lazy value of each of its
+//! globals until it ends: so each global is computed at most once, and
+//! shared by everything that reads it. A global is read through the table,
+//! never captured, so the lazy values of different fragments do not refer
+//! to each other except through values computed from them: see
+//! [`crate::lazy`].
+//!
+//! The tables of conversions and of type declarations are the program's,
+//! shared by its fragments: types and objects converted to them are values,
+//! which code in any fragment can be given.
+//!
 //! # Bodies and runs
 //!
-//! A program's code is divided into [`Body`]s: the file is one, so is the
+//! A fragment's code is divided into [`Body`]s: its root is one, so is the
 //! body of each loop, which runs once per iteration, and so is the body of
 //! each function, which runs once per call. Each run of a body
 //! has a slot for each of the body's bindings. Code reads a slot of the run
@@ -59,23 +81,58 @@ use crate::error::Sequence;
 use crate::key::{Key, KeyFilter};
 use crate::value::{Mark, MarkId, Shape, Value};
 
-/// Identifies a node in a [`Program`].
+/// Identifies a node in a [`Fragment`], or, while a program is built, in
+/// the [`ProgramBuilder`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct NodeId(u32);
 
-/// Identifies a [`Body`] in a [`Program`].
+/// Identifies a [`Body`] in a [`Fragment`], or, while a program is built,
+/// in the [`ProgramBuilder`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct BodyId(u32);
 
 impl BodyId {
-    /// The file's body, which the program's root runs in.
+    /// A fragment's root body, whose slots are its top-level declarations:
+    /// in a builder, the first fragment's.
     pub const ROOT: BodyId = BodyId(0);
 
-    /// Its position among the program's bodies, which are numbered in the
-    /// order they are begun.
+    /// Its position among the bodies, which are numbered in the order they
+    /// are begun.
     pub fn index(self) -> usize {
         self.0 as usize
     }
+}
+
+/// Identifies a [`Fragment`] of a [`Program`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct FragmentId(u32);
+
+impl FragmentId {
+    /// Its position among the program's fragments.
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Identifies a global of a [`Program`]: a slot of a fragment's root body,
+/// which code in other fragments reads. See [`NodeKind::Global`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct GlobalId(u32);
+
+impl GlobalId {
+    /// Its position in the program's table of globals.
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// A global: the slot of a fragment's root body that holds its value.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Global {
+    /// The fragment.
+    pub fragment: FragmentId,
+    /// The slot of its root body.
+    pub slot: Slot,
 }
 
 /// Identifies a slot of a [`Body`]: where the value of a binding, or of one
@@ -738,6 +795,14 @@ pub enum NodeKind {
     Or(NodeId, NodeId),
     /// The value in a slot, computed if it has not been.
     Load(SlotRef),
+    /// The value of a global, a declaration of another fragment, computed
+    /// if it has not been: see [the module documentation](self).
+    Global(GlobalId),
+    /// The function the node gives, bound to the object in the slot, if it
+    /// is a function in an object that is not bound: a method declared in
+    /// another fragment, which is read through a global, called on a value
+    /// of this one.
+    Bind(NodeId, SlotRef),
     /// A new object.
     Object(ObjectNode),
     /// The field at an index of an object, computed if it has not been.
@@ -873,7 +938,9 @@ pub enum NodeKind {
     Specialize {
         /// The lambda.
         function: NodeId,
-        /// The instance's body.
+        /// The instance's body, a body of the fragment the lambda is made
+        /// in, which need not be this node's: an instance is made where
+        /// the lambda is.
         body: BodyId,
     },
     /// A function: the body `body`, with the slots its body reads from
@@ -971,6 +1038,7 @@ impl NodeKind {
         let (first, second, rest): (_, _, &[NodeId]) = match self {
             NodeKind::Const(_)
             | NodeKind::Load(_)
+            | NodeKind::Global(_)
             | NodeKind::Unreachable
             | NodeKind::Fail(_)
             | NodeKind::Try(_)
@@ -996,6 +1064,7 @@ impl NodeKind {
             | NodeKind::HasLength { list: operand, .. }
             | NodeKind::Coerce(operand, _)
             | NodeKind::Mark(operand, _)
+            | NodeKind::Bind(operand, _)
             | NodeKind::Specialize {
                 function: operand, ..
             }
@@ -1034,36 +1103,131 @@ impl NodeKind {
             .chain(rest.iter().copied())
             .chain(extra.iter().copied())
     }
+
+    /// Replaces each node and body this one refers to with what `node` and
+    /// `body` give for it.
+    fn renumber(&mut self, node: &impl Fn(NodeId) -> NodeId, body: &impl Fn(BodyId) -> BodyId) {
+        let each = |nodes: &mut Vec<NodeId>| {
+            for id in nodes {
+                *id = node(*id);
+            }
+        };
+        match self {
+            NodeKind::Const(_)
+            | NodeKind::Load(_)
+            | NodeKind::Global(_)
+            | NodeKind::Unreachable
+            | NodeKind::Fail(_) => {}
+            NodeKind::Neg(_, a)
+            | NodeKind::IntToFloat(a)
+            | NodeKind::SpreadItems(a)
+            | NodeKind::Not(a)
+            | NodeKind::Field(a, _)
+            | NodeKind::Is(_, a)
+            | NodeKind::Coerce(a, _)
+            | NodeKind::Mark(a, _)
+            | NodeKind::Bind(a, _)
+            | NodeKind::DebugString(a)
+            | NodeKind::CheckLength { list: a, .. }
+            | NodeKind::HasLength { list: a, .. }
+            | NodeKind::FieldNamed { object: a, .. }
+            | NodeKind::Call { callee: a, .. }
+            | NodeKind::CallInPlace { callee: a, .. } => *a = node(*a),
+            NodeKind::Arith(_, _, a, b)
+            | NodeKind::Compare(_, _, a, b)
+            | NodeKind::And(a, b)
+            | NodeKind::Or(a, b)
+            | NodeKind::Join(_, a, b)
+            | NodeKind::Index(_, a, b)
+            | NodeKind::Slice(_, a, b)
+            | NodeKind::Contains {
+                needle: a,
+                haystack: b,
+                ..
+            }
+            | NodeKind::Lookup {
+                object: a, key: b, ..
+            }
+            | NodeKind::TestType { value: a, ty: b }
+            | NodeKind::TypeUnion(a, b) => {
+                *a = node(*a);
+                *b = node(*b);
+            }
+            NodeKind::Chain(operands, _)
+            | NodeKind::Guarded(operands)
+            | NodeKind::Diverge(operands)
+            | NodeKind::Interpolate {
+                values: operands, ..
+            } => each(operands),
+            NodeKind::Object(object) => {
+                each(&mut object.spreads);
+                each(&mut object.keys);
+            }
+            NodeKind::List(list) => each(&mut list.spreads),
+            NodeKind::Loop(looping) => {
+                looping.iterable = looping.iterable.map(node);
+                looping.body = body(looping.body);
+                looping.control = node(looping.control);
+            }
+            NodeKind::Range { start, end, .. } => {
+                *start = start.map(node);
+                *end = end.map(node);
+            }
+            NodeKind::If {
+                condition,
+                branches,
+            } => {
+                *condition = node(*condition);
+                *branches = branches.map(node);
+            }
+            NodeKind::Match {
+                scrutinee,
+                arms,
+                guards,
+                ..
+            } => {
+                *scrutinee = node(*scrutinee);
+                each(arms);
+                each(guards);
+            }
+            NodeKind::Specialize {
+                function,
+                body: instance,
+            } => {
+                *function = node(*function);
+                *instance = body(*instance);
+            }
+            NodeKind::Closure { body: function, .. } => *function = body(*function),
+            NodeKind::Try(trying) => {
+                trying.body = body(trying.body);
+                trying.catch = trying.catch.map(body);
+            }
+            NodeKind::Report(report) => {
+                each(&mut report.shown);
+                report.message = report.message.map(node);
+            }
+            NodeKind::Throw(error, cause) => {
+                *error = node(*error);
+                *cause = cause.map(node);
+            }
+        }
+    }
 }
 
-/// A program the evaluator can run.
-///
-/// Programs are built by the checker, which guarantees that every operation
-/// is given operands of the kinds it names. The evaluator relies on that.
-#[derive(Clone, Debug)]
-pub struct Program {
+/// A part of a program, made apart from the others: its nodes and bodies,
+/// numbered from zero, of which [`BodyId::ROOT`] is its root body. See [the
+/// module documentation](self).
+#[derive(Clone, Debug, Default)]
+pub struct Fragment {
     nodes: Vec<Node>,
     bodies: Vec<Body>,
-    root: NodeId,
-    coercions: Vec<Coercion>,
-    types: Vec<crate::types::TypeDef>,
     /// Whether each node's value, computed in full, can fail.
     fails: Vec<bool>,
-    /// The number of the prelude's `Error`, whose members the language's
-    /// own failures are.
-    error_family: Option<u64>,
-    /// A body whose one input is an error, and whose entry gives its
-    /// message.
-    message: Option<BodyId>,
+    /// The globals that are slots of its root body.
+    globals: Vec<(GlobalId, Slot)>,
 }
 
-impl Program {
-    /// The node whose value is the program's. It runs in
-    /// [`BodyId::ROOT`].
-    pub fn root(&self) -> NodeId {
-        self.root
-    }
-
+impl Fragment {
     /// The node `id` identifies.
     pub fn node(&self, id: NodeId) -> &Node {
         &self.nodes[id.0 as usize]
@@ -1072,6 +1236,76 @@ impl Program {
     /// The body `id` identifies.
     pub fn body(&self, id: BodyId) -> &Body {
         &self.bodies[id.index()]
+    }
+
+    /// Whether node `id`'s value, computed in full, can fail.
+    pub fn node_fails(&self, id: NodeId) -> bool {
+        self.fails[id.0 as usize]
+    }
+
+    /// The globals that are slots of its root body, with their slots.
+    pub fn globals(&self) -> &[(GlobalId, Slot)] {
+        &self.globals
+    }
+}
+
+/// A program the evaluator can run: fragments, one of which is the entry,
+/// whose root node gives the program's value. See [the module
+/// documentation](self).
+///
+/// Programs are built by the checker, which guarantees that every operation
+/// is given operands of the kinds it names. The evaluator relies on that.
+#[derive(Clone, Debug)]
+pub struct Program {
+    fragments: Vec<Fragment>,
+    entry: FragmentId,
+    root: NodeId,
+    globals: Vec<Global>,
+    coercions: Vec<Coercion>,
+    types: Vec<crate::types::TypeDef>,
+    /// The number of the prelude's `Error`, whose members the language's
+    /// own failures are.
+    error_family: Option<u64>,
+    /// A body whose one input is an error, and whose entry gives its
+    /// message.
+    message: Option<(FragmentId, BodyId)>,
+}
+
+impl Program {
+    /// The fragment whose root node gives the program's value.
+    pub fn entry(&self) -> FragmentId {
+        self.entry
+    }
+
+    /// The node whose value is the program's: a node of the entry's
+    /// [`BodyId::ROOT`].
+    pub fn root(&self) -> NodeId {
+        self.root
+    }
+
+    /// The fragment `id` identifies.
+    pub fn fragment(&self, id: FragmentId) -> &Fragment {
+        &self.fragments[id.index()]
+    }
+
+    /// Body `body` of fragment `fragment`.
+    pub fn body(&self, (fragment, body): (FragmentId, BodyId)) -> &Body {
+        self.fragment(fragment).body(body)
+    }
+
+    /// How many fragments it has.
+    pub fn fragment_count(&self) -> usize {
+        self.fragments.len()
+    }
+
+    /// The global `id` identifies.
+    pub fn global(&self, id: GlobalId) -> Global {
+        self.globals[id.index()]
+    }
+
+    /// How many globals it has.
+    pub fn global_count(&self) -> usize {
+        self.globals.len()
     }
 
     /// The conversion numbered `index` in the table, which
@@ -1086,18 +1320,14 @@ impl Program {
         &self.types[index as usize]
     }
 
-    /// Whether node `id`'s value, computed in full, can fail.
-    pub fn node_fails(&self, id: NodeId) -> bool {
-        self.fails[id.0 as usize]
-    }
-
     /// The number of the prelude's `Error`, if the program has one.
     pub fn error_family(&self) -> Option<u64> {
         self.error_family
     }
 
-    /// The body that gives an error's message, if the program has one.
-    pub fn message_body(&self) -> Option<BodyId> {
+    /// The body that gives an error's message, and its fragment, if the
+    /// program has one.
+    pub fn message_body(&self) -> Option<(FragmentId, BodyId)> {
         self.message
     }
 }
@@ -1108,8 +1338,20 @@ impl Program {
 pub struct Checkpoint {
     nodes: usize,
     bodies: usize,
+    globals: usize,
+    switches: usize,
     /// The bodies open then, with how many initializers each had.
     open: Vec<(BodyId, usize)>,
+}
+
+/// A global, while a program is built: a slot of a fragment's root body,
+/// and, if it holds a function made to be read from other fragments, the
+/// function's body.
+#[derive(Clone, Copy, Debug)]
+struct BuiltGlobal {
+    root: BodyId,
+    slot: Slot,
+    function: Option<BodyId>,
 }
 
 /// Builds a [`Program`] node by node. A node can only refer to nodes and
@@ -1120,12 +1362,36 @@ pub struct Checkpoint {
 /// body at first, and the body most recently begun after
 /// [`begin_body`](Self::begin_body). A node's operands must belong to its
 /// own body.
+///
+/// A builder builds every fragment of a program at once, numbering their
+/// nodes and bodies together, and [`finish`](Self::finish) numbers each
+/// fragment's from zero. A fragment is begun with
+/// [`begin_fragment`](Self::begin_fragment), whose root body is then built
+/// by opening it with [`open_only`](Self::open_only). The first fragment's
+/// root is [`BodyId::ROOT`], open at first.
 #[derive(Debug)]
 pub struct ProgramBuilder {
     nodes: Vec<Node>,
     /// The body each node belongs to.
     node_bodies: Vec<BodyId>,
     bodies: Vec<Body>,
+    /// The fragment each body belongs to, by its place in `roots`.
+    fragments: Vec<u32>,
+    /// The root body of each fragment, in the order they were begun.
+    roots: Vec<BodyId>,
+    /// The globals, in the order they were made.
+    globals: Vec<BuiltGlobal>,
+    /// The global that is each slot of a root body.
+    global_at: std::collections::HashMap<(BodyId, Slot), GlobalId>,
+    /// The global that holds a function made from each body, to be read
+    /// from other fragments.
+    function_globals: std::collections::HashMap<BodyId, GlobalId>,
+    /// The bodies opened while a checkpoint is open, with how many
+    /// initializers each had then, so that going back to it can forget the
+    /// slots added to them since: see [`restore`](Self::restore).
+    switches: Vec<(BodyId, usize)>,
+    /// How many checkpoints are open, neither gone back to nor kept.
+    trials: usize,
     /// The bodies being built, innermost last.
     open: Vec<BodyId>,
     /// The conversions [`Coercion::Recursive`] refers to.
@@ -1144,6 +1410,13 @@ impl Default for ProgramBuilder {
             nodes: Vec::new(),
             node_bodies: Vec::new(),
             bodies: vec![Body::default()],
+            fragments: vec![0],
+            roots: vec![BodyId::ROOT],
+            globals: Vec::new(),
+            global_at: std::collections::HashMap::new(),
+            function_globals: std::collections::HashMap::new(),
+            switches: Vec::new(),
+            trials: 0,
             open: vec![BodyId::ROOT],
             coercions: Vec::new(),
             types: Vec::new(),
@@ -1191,7 +1464,15 @@ impl ProgramBuilder {
                 operands.len() >= 3 && operands.len() == comparisons.len() + 1,
                 "a chain has at least three operands, one more than its comparisons"
             ),
-            NodeKind::Load(slot) => self.check_slot(*slot),
+            NodeKind::Load(slot) | NodeKind::Bind(_, slot) => self.check_slot(*slot),
+            NodeKind::Global(global) => {
+                let made = self.globals[global.index()];
+                assert_ne!(
+                    self.fragments[made.root.index()],
+                    self.fragments[self.open[0].index()],
+                    "a global is read from another fragment"
+                );
+            }
             NodeKind::List(list) => {
                 for source in &list.items {
                     match *source {
@@ -1398,10 +1679,13 @@ impl ProgramBuilder {
 
     /// The point the builder has reached, to go back to with
     /// [`restore`](Self::restore).
-    pub fn checkpoint(&self) -> Checkpoint {
+    pub fn checkpoint(&mut self) -> Checkpoint {
+        self.trials += 1;
         Checkpoint {
             nodes: self.nodes.len(),
             bodies: self.bodies.len(),
+            globals: self.globals.len(),
+            switches: self.switches.len(),
             open: self
                 .open
                 .iter()
@@ -1410,9 +1694,9 @@ impl ProgramBuilder {
         }
     }
 
-    /// Goes back to `checkpoint`, forgetting every node, slot and body
-    /// added since. Only the bodies open then can have been added to since,
-    /// since nodes and slots are only added to the current body.
+    /// Goes back to `checkpoint`, forgetting every node, slot, body and
+    /// global added since. Slots are only added to open bodies: those open
+    /// then, and those opened since, which are logged when they are opened.
     ///
     /// # Panics
     ///
@@ -1428,11 +1712,137 @@ impl ProgramBuilder {
         self.node_bodies.truncate(checkpoint.nodes);
         self.fails.truncate(checkpoint.nodes);
         self.bodies.truncate(checkpoint.bodies);
+        self.fragments.truncate(checkpoint.bodies);
+        self.roots.retain(|root| root.index() < checkpoint.bodies);
+        // The earliest record of each body opened since is the one that
+        // counts, so they are undone from the last.
+        for (body, initializers) in self.switches.drain(checkpoint.switches..).rev() {
+            if let Some(body) = self.bodies.get_mut(body.index()) {
+                body.initializers.truncate(initializers);
+            }
+        }
         for (body, initializers) in checkpoint.open {
             self.bodies[body.index()]
                 .initializers
                 .truncate(initializers);
         }
+        for global in self.globals.drain(checkpoint.globals..) {
+            self.global_at.remove(&(global.root, global.slot));
+            if let Some(function) = global.function {
+                self.function_globals.remove(&function);
+            }
+        }
+        self.end_trial();
+    }
+
+    /// Keeps what was built since `checkpoint`, which is not gone back to.
+    pub fn keep(&mut self, checkpoint: Checkpoint) {
+        let _ = checkpoint;
+        self.end_trial();
+    }
+
+    /// Ends a trial: once none is open, nothing needs to be undone.
+    fn end_trial(&mut self) {
+        self.trials -= 1;
+        if self.trials == 0 {
+            self.switches.clear();
+        }
+    }
+
+    /// Records the bodies open now, with how many initializers each has,
+    /// if a checkpoint is open: they may not have been open then.
+    fn log_open(&mut self) {
+        if self.trials == 0 {
+            return;
+        }
+        for body in &self.open {
+            self.switches
+                .push((*body, self.bodies[body.index()].initializers.len()));
+        }
+    }
+
+    /// Begins a new fragment, whose root body it returns, which is not
+    /// open: see [`open_only`](Self::open_only).
+    ///
+    /// # Panics
+    ///
+    /// If the program has `u32::MAX` bodies.
+    pub fn begin_fragment(&mut self) -> BodyId {
+        let id = BodyId(u32::try_from(self.bodies.len()).expect("too many bodies"));
+        self.bodies.push(Body::default());
+        self.fragments
+            .push(u32::try_from(self.roots.len()).expect("fewer than 2 ** 32 fragments"));
+        self.roots.push(id);
+        id
+    }
+
+    /// The root body of the fragment `body` belongs to.
+    pub fn root_of(&self, body: BodyId) -> BodyId {
+        self.roots[self.fragments[body.index()] as usize]
+    }
+
+    /// The root body of the fragment being built.
+    pub fn current_root(&self) -> BodyId {
+        self.open[0]
+    }
+
+    /// The global that is `slot` of `root`, a fragment's root body, for
+    /// code in another fragment to read.
+    ///
+    /// # Panics
+    ///
+    /// If `root` is not a fragment's root, or has no such slot.
+    pub fn global(&mut self, root: BodyId, slot: Slot) -> GlobalId {
+        if let Some(global) = self.global_at.get(&(root, slot)) {
+            return *global;
+        }
+        self.new_global(root, slot, None)
+    }
+
+    /// The global that holds a function made from `body` in its fragment's
+    /// root body, if one has been made: see
+    /// [`function_global`](Self::function_global).
+    pub fn global_function(&self, body: BodyId) -> Option<GlobalId> {
+        self.function_globals.get(&body).copied()
+    }
+
+    /// Makes `slot` of `root`, which holds a function made from `body`, a
+    /// global, for code in other fragments to read.
+    ///
+    /// # Panics
+    ///
+    /// If `root` is not a fragment's root, or has no such slot.
+    pub fn function_global(&mut self, root: BodyId, slot: Slot, body: BodyId) -> GlobalId {
+        let global = self.new_global(root, slot, Some(body));
+        self.function_globals.insert(body, global);
+        global
+    }
+
+    fn new_global(&mut self, root: BodyId, slot: Slot, function: Option<BodyId>) -> GlobalId {
+        assert_eq!(
+            self.root_of(root),
+            root,
+            "a global is a slot of a root body"
+        );
+        assert!(
+            slot.index() < self.bodies[root.index()].slot_count(),
+            "a global's slot exists"
+        );
+        let global =
+            GlobalId(u32::try_from(self.globals.len()).expect("fewer than 2 ** 32 globals"));
+        self.globals.push(BuiltGlobal {
+            root,
+            slot,
+            function,
+        });
+        self.global_at.insert((root, slot), global);
+        global
+    }
+
+    /// The root body, and the slot of it, that `global` is.
+    pub fn global_slot(&self, global: GlobalId) -> (BodyId, Slot) {
+        let made = self.globals[global.index()];
+        (made.root, made.slot)
     }
 
     /// Begins a new body inside the current one, with `inputs` input
@@ -1448,6 +1858,8 @@ impl ProgramBuilder {
             inputs: u32::try_from(inputs).expect("too many inputs"),
             ..Body::default()
         });
+        self.fragments
+            .push(self.fragments[self.current_body().index()]);
         self.open.push(id);
         id
     }
@@ -1524,17 +1936,37 @@ impl ProgramBuilder {
     }
 
     /// Opens `bodies`, outermost first, in place of those open now, which
-    /// it returns: to add a lambda's instance to the body the lambda was
-    /// made in, which may have ended. [`reopen_only`](Self::reopen_only)
-    /// opens those again.
+    /// it returns: a fragment's root, to build it, or the bodies a lambda
+    /// was made in, which may have ended, to add an instance of it.
+    /// [`reopen_only`](Self::reopen_only) opens those again.
+    ///
+    /// # Panics
+    ///
+    /// If the first of `bodies` is not a fragment's root, or each is not
+    /// inside the one before.
     pub fn open_only(&mut self, bodies: Vec<BodyId>) -> Vec<BodyId> {
-        assert_eq!(bodies.first(), Some(&BodyId::ROOT), "the root is open");
-        std::mem::replace(&mut self.open, bodies)
+        assert!(
+            bodies
+                .first()
+                .is_some_and(|first| self.root_of(*first) == *first),
+            "a fragment's root is open"
+        );
+        assert!(
+            bodies
+                .windows(2)
+                .all(|pair| pair[0].index() < pair[1].index()
+                    && self.fragments[pair[0].index()] == self.fragments[pair[1].index()]),
+            "the bodies open are of one fragment, each inside the one before"
+        );
+        let open = std::mem::replace(&mut self.open, bodies);
+        self.log_open();
+        open
     }
 
     /// Opens again the bodies [`open_only`](Self::open_only) replaced.
     pub fn reopen_only(&mut self, bodies: Vec<BodyId>) {
         self.open = bodies;
+        self.log_open();
     }
 
     /// A place in the table of conversions, which converts nothing until
@@ -1602,7 +2034,11 @@ impl ProgramBuilder {
 
     /// Opens again the bodies [`suspend_to`](Self::suspend_to) closed.
     pub fn reopen(&mut self, bodies: Vec<BodyId>) {
+        let reopened = !bodies.is_empty();
         self.open.extend(bodies);
+        if reopened {
+            self.log_open();
+        }
     }
 
     /// The bodies open, outermost first.
@@ -1615,23 +2051,27 @@ impl ProgramBuilder {
     ///
     /// # Panics
     ///
-    /// If the current body is the root.
+    /// If the current body is a fragment's root.
     pub fn end_body(&mut self) -> BodyId {
-        assert!(self.open.len() > 1, "the root body cannot be ended");
+        assert!(self.open.len() > 1, "a root body cannot be ended");
         self.open.pop().expect("checked above")
     }
 
-    /// The finished program, whose value is `root`'s.
+    /// The finished program, whose value is `root`'s, and whose entry is
+    /// the fragment `root` is a node of. Each fragment's nodes and bodies
+    /// are numbered from zero, in the order they were added.
     ///
     /// # Panics
     ///
-    /// If `root` is not a node of the root body, or a body is still open.
+    /// If `root` is not a node of a fragment's root body, or a body is
+    /// still open.
     pub fn finish(mut self, root: NodeId) -> Program {
         assert_eq!(self.open.len(), 1, "every body must be ended");
-        assert!(
-            (root.0 as usize) < self.nodes.len()
-                && self.node_bodies[root.0 as usize] == BodyId::ROOT,
-            "root must be a node of the root body"
+        let root_body = self.node_bodies[root.0 as usize];
+        assert_eq!(
+            self.root_of(root_body),
+            root_body,
+            "root must be a node of a fragment's root body"
         );
         self.find_captures(root);
         for body in &mut self.bodies {
@@ -1641,15 +2081,87 @@ impl ProgramBuilder {
                 .map(|node| self.fails[node.0 as usize])
                 .collect();
         }
+        // Each node's and body's number in its fragment.
+        let mut counts = vec![(0_u32, 0_u32); self.roots.len()];
+        let local_bodies: Vec<u32> = self
+            .fragments
+            .iter()
+            .map(|fragment| {
+                let count = &mut counts[*fragment as usize].1;
+                *count += 1;
+                *count - 1
+            })
+            .collect();
+        let local_nodes: Vec<u32> = self
+            .node_bodies
+            .iter()
+            .map(|body| {
+                let count = &mut counts[self.fragments[body.index()] as usize].0;
+                *count += 1;
+                *count - 1
+            })
+            .collect();
+        let node = |id: NodeId| NodeId(local_nodes[id.0 as usize]);
+        let body = |id: BodyId| BodyId(local_bodies[id.index()]);
+        let fragment_of = |id: BodyId| FragmentId(self.fragments[id.index()]);
+        let mut fragments: Vec<Fragment> = counts
+            .iter()
+            .map(|(nodes, bodies)| Fragment {
+                nodes: Vec::with_capacity(*nodes as usize),
+                bodies: Vec::with_capacity(*bodies as usize),
+                fails: Vec::with_capacity(*nodes as usize),
+                globals: Vec::new(),
+            })
+            .collect();
+        for ((mut made, owner), fails) in self
+            .nodes
+            .into_iter()
+            .zip(&self.node_bodies)
+            .zip(self.fails)
+        {
+            made.kind.renumber(&node, &body);
+            let fragment = &mut fragments[fragment_of(*owner).index()];
+            fragment.nodes.push(made);
+            fragment.fails.push(fails);
+        }
+        for (index, mut made) in self.bodies.into_iter().enumerate() {
+            for initializer in &mut made.initializers {
+                *initializer = node(*initializer);
+            }
+            made.entry_node = made.entry_node.map(node);
+            made.instance_of = made.instance_of.map(body);
+            for instance in &mut made.instances {
+                *instance = body(*instance);
+            }
+            fragments[self.fragments[index] as usize].bodies.push(made);
+        }
+        let globals: Vec<Global> = self
+            .globals
+            .iter()
+            .enumerate()
+            .map(|(index, made)| {
+                let fragment = fragment_of(made.root);
+                fragments[fragment.index()].globals.push((
+                    GlobalId(u32::try_from(index).expect("fewer than 2 ** 32 globals")),
+                    made.slot,
+                ));
+                Global {
+                    fragment,
+                    slot: made.slot,
+                }
+            })
+            .collect();
         Program {
-            nodes: self.nodes,
-            bodies: self.bodies,
-            root,
+            fragments,
+            entry: fragment_of(root_body),
+            root: node(root),
+            globals,
             coercions: self.coercions,
             types: self.types,
-            fails: self.fails,
             error_family: self.error_family,
-            message: self.message,
+            message: self
+                .message
+                .map(|message| (fragment_of(message), body(message))),
         }
     }
 
@@ -1663,7 +2175,7 @@ impl ProgramBuilder {
     /// it finds nothing more: the slots found only grow, so it ends.
     fn find_captures(&mut self, root: NodeId) {
         let mut entries = vec![None; self.bodies.len()];
-        entries[BodyId::ROOT.index()] = Some(root);
+        entries[self.node_bodies[root.0 as usize].index()] = Some(root);
         let mut functions = false;
         for node in &self.nodes {
             match &node.kind {
@@ -1694,7 +2206,9 @@ impl ProgramBuilder {
                         walk += 1;
                         self.reads(entry, walk, &mut visited)
                     }
-                    // A body whose loop was not kept, which never runs.
+                    // A body whose loop was not kept, which never runs, or
+                    // the root of a fragment other than the entry, whose
+                    // slots are read only through globals.
                     None => Box::default(),
                 };
                 let mut outer: Vec<SlotRef> = captures
@@ -1748,7 +2262,7 @@ impl ProgramBuilder {
             *seen = walk;
             let kind = &self.nodes[node.0 as usize].kind;
             match kind {
-                NodeKind::Load(slot) => slots.push(*slot),
+                NodeKind::Load(slot) | NodeKind::Bind(_, slot) => slots.push(*slot),
                 NodeKind::Object(object) => {
                     slots.extend(object.fields.iter().filter_map(|source| match source {
                         FieldSource::Slot(slot) => Some(*slot),

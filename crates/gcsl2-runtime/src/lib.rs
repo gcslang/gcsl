@@ -33,8 +33,8 @@ mod tests {
 
     use super::*;
     use crate::ir::{
-        ArithOp, CmpKind, CmpOp, FieldSource, ListNode, ListSource, NodeId, NodeKind, NumKind,
-        ObjectNode, Program, ProgramBuilder, SlotRef,
+        ArithOp, BodyId, CmpKind, CmpOp, FieldSource, ListNode, ListSource, NodeId, NodeKind,
+        NumKind, ObjectNode, Program, ProgramBuilder, SlotRef,
     };
 
     fn assert_send_sync<T: Send + Sync>() {}
@@ -124,6 +124,75 @@ mod tests {
             value.to_string(),
             "1606938044258990275541962092341162602522202993782792835301376"
         );
+    }
+
+    #[test]
+    fn a_global_is_computed_once_however_many_fragments_read_it() {
+        // Each fragment's one slot is twice the global of the fragment
+        // before, which it reads twice: computing a global again each time
+        // it is read would take 2 ** 200 steps.
+        let mut builder = ProgramBuilder::new();
+        let one = int(&mut builder, 1);
+        let mut global = {
+            let slot = builder.slot(one);
+            builder.global(BodyId::ROOT, slot)
+        };
+        for _ in 0..200 {
+            let root = builder.begin_fragment();
+            let saved = builder.open_only(vec![root]);
+            let a = builder.add(NodeKind::Global(global), span(0));
+            let b = builder.add(NodeKind::Global(global), span(0));
+            let sum = builder.add(NodeKind::Arith(ArithOp::Add, NumKind::Int, a, b), span(0));
+            let slot = builder.slot(sum);
+            global = builder.global(root, slot);
+            builder.reopen_only(saved);
+        }
+        let entry = builder.begin_fragment();
+        builder.open_only(vec![entry]);
+        let root = builder.add(NodeKind::Global(global), span(0));
+        let program = builder.finish(root);
+        assert_eq!(program.fragment_count(), 202);
+        assert_eq!(program.entry().index(), 201);
+        // Numbered in its fragment, of which it is the one node.
+        assert_eq!(
+            program.fragment(program.entry()).node(program.root()).span,
+            span(0)
+        );
+        let value = evaluate(&program).unwrap();
+        assert_eq!(
+            value.to_string(),
+            "1606938044258990275541962092341162602522202993782792835301376"
+        );
+    }
+
+    #[test]
+    fn going_back_forgets_what_was_added_to_other_fragments() {
+        let mut builder = ProgramBuilder::new();
+        let other = builder.begin_fragment();
+        let saved = builder.open_only(vec![other]);
+        let seven = int(&mut builder, 7);
+        let kept = builder.slot(seven);
+        builder.reopen_only(saved);
+        let checkpoint = builder.checkpoint();
+        let saved = builder.open_only(vec![other]);
+        let eight = int(&mut builder, 8);
+        let forgotten = builder.slot(eight);
+        let global = builder.global(other, forgotten);
+        builder.reopen_only(saved);
+        builder.add(NodeKind::Global(global), span(0));
+        builder.restore(checkpoint);
+        let global = builder.global(other, kept);
+        let root = builder.add(NodeKind::Global(global), span(0));
+        let program = builder.finish(root);
+        assert_eq!(program.global_count(), 1);
+        assert_eq!(
+            program
+                .fragment(program.global(global).fragment)
+                .body(BodyId::ROOT)
+                .slot_count(),
+            1
+        );
+        assert_eq!(evaluate(&program).unwrap().to_string(), "7");
     }
 
     #[test]

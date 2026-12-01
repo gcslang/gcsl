@@ -22,6 +22,17 @@
 //! iteration leaves behind only the values something still refers to, and
 //! a value, once computed, lets go of its environment.
 //!
+//! A program is made of fragments, and code reads a top-level value of
+//! another fragment through a global, which the evaluation's table holds
+//! and nothing captures: see [`crate::ir`]. So a pending value holds only
+//! slots of its own fragment. The checker orders every top-level value of
+//! the program, across fragments as within one, so that each reads only
+//! values before it: two that each need the other are reported. So a
+//! global's value holds only lazy values of globals before it, and those
+//! made while it was computed, and the argument above holds for the whole
+//! program. The table keeps each global's lazy value until the evaluation
+//! ends, as a root slot read by code that runs to the end would be.
+//!
 //! A pending value can also be a value converted to a type, a call made
 //! in place whose result nothing has needed yet, or a function in an
 //! object to be bound to its object: each holds only values that existed
@@ -54,7 +65,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use gcsl2_diagnostics::Span;
 
 use crate::error::EvalError;
-use crate::ir::{BodyId, Coercion, Slot, SlotRef};
+use crate::ir::{BodyId, Coercion, Fragment, FragmentId, Slot, SlotRef};
 use crate::value::{Function, Value};
 
 /// A run of a `try`'s body: where failures in the code it runs go while
@@ -137,10 +148,12 @@ struct Cell {
 }
 
 pub(crate) enum State {
-    /// Not computed: slot `slot` of a run of body `body`, whose initializer
-    /// computes it reading `env`, the lazy values of the slots the
-    /// initializer can read, in the order the body's captures list them.
+    /// Not computed: slot `slot` of a run of body `body` of `fragment`,
+    /// whose initializer computes it reading `env`, the lazy values of the
+    /// slots the initializer can read, in the order the body's captures
+    /// list them.
     Pending {
+        fragment: FragmentId,
         body: BodyId,
         slot: Slot,
         env: Box<[Lazy]>,
@@ -199,16 +212,27 @@ impl Lazy {
         }))
     }
 
-    /// A value that slot `slot` of a run of `body` computes, reading `env`,
-    /// made in `context`. `fails` says whether computing it can fail.
+    /// A value that slot `slot` of a run of `body` of `fragment` computes,
+    /// reading `env`, made in `context`. `fails` says whether computing it
+    /// can fail.
     pub(crate) fn pending(
+        fragment: FragmentId,
         body: BodyId,
         slot: Slot,
         env: Box<[Lazy]>,
         context: Context,
         fails: bool,
     ) -> Self {
-        Self::new(State::Pending { body, slot, env }, context, fails)
+        Self::new(
+            State::Pending {
+                fragment,
+                body,
+                slot,
+                env,
+            },
+            context,
+            fails,
+        )
     }
 
     /// A value that stands in for an argument left out, until the default
@@ -395,8 +419,11 @@ pub(crate) fn dismantle(mut values: Vec<Lazy>) {
 }
 
 /// The slots code can read while it runs: the lazy values of the slots
-/// `captures` lists, in the same order.
+/// `captures` lists, in the same order. The code is that of `fragment`,
+/// `code`.
 pub(crate) struct Env<'p> {
+    pub(crate) fragment: FragmentId,
+    pub(crate) code: &'p Fragment,
     pub(crate) captures: &'p [SlotRef],
     pub(crate) values: Box<[Lazy]>,
 }
