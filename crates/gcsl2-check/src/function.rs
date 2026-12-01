@@ -590,18 +590,38 @@ impl Checker {
         let shown = quoted(name);
         let declared = self.scopes.bindings[id.0].name_span;
         if self.call_only_ok != Some(range) {
-            self.report(
-                Diagnostic::error(format!("{shown} can only be called"), span)
-                    .with_label(declared, format!("{shown} is a call-only parameter"))
-                    .with_note(
-                        "a callable parameter can only be called, or given to another call-only parameter: it cannot be stored, returned, or given to an `escaping` parameter",
+            let diagnostic = Diagnostic::error(format!("{shown} can only be called"), span)
+                .with_label(declared, format!("{shown} is a call-only parameter"))
+                .with_note(
+                    "a callable parameter can only be called, or given to another call-only parameter: it cannot be stored, returned, or given to an `escaping` parameter",
+                );
+            // A lambda's parameter is call-only because the type it is given
+            // as says so, which is where it can change.
+            let of_lambda = self
+                .source
+                .covering_element(declared.range)
+                .ancestors()
+                .find(|node| {
+                    matches!(
+                        node.kind(),
+                        gcsl2_syntax::SyntaxKind::LambdaExpr
+                            | gcsl2_syntax::SyntaxKind::FnDef
+                            | gcsl2_syntax::SyntaxKind::BlockExpr
                     )
-                    .with_possible_suggestion(
-                        "to let it be stored, declare it `escaping`",
-                        Span::new(self.file, TextRange::empty(declared.range.start())),
-                        "escaping ",
-                    ),
-            );
+                })
+                .is_none_or(|node| node.kind() != gcsl2_syntax::SyntaxKind::FnDef);
+            let diagnostic = if of_lambda {
+                diagnostic.with_help(
+                    "to let it be stored, mark this parameter `escaping` in the type the lambda is given as, as in `(escaping (Int): Int): Int`",
+                )
+            } else {
+                diagnostic.with_possible_suggestion(
+                    "to let it be stored, declare it `escaping`",
+                    Span::new(self.file, TextRange::empty(declared.range.start())),
+                    "escaping ",
+                )
+            };
+            self.report(diagnostic);
             return true;
         }
         let stored = self
@@ -681,19 +701,28 @@ impl Checker {
             .unwrap_or_default();
         let lambda = spec.def.is_none();
         // A definition's callable parameter is call-only unless it is
-        // `escaping`. Each takes, as an input after the parameters, the
-        // state its calls take and leave.
+        // `escaping`, and a lambda's is where it is given as one. Each
+        // takes, as an input after the parameters, the state its calls take
+        // and leave.
         let call_only: Vec<bool> = params
             .iter()
-            .map(|param| {
-                !lambda
-                    && param.escaping().is_none()
-                    && param.rest().is_none()
-                    && param
-                        .ty()
-                        .and_then(|annotation| annotation.ty())
-                        .and_then(|ty| self.type_expr(&ty, false))
-                        .is_some_and(|ty| matches!(ty, Ty::Function(_)))
+            .enumerate()
+            .map(|(index, param)| {
+                if param.escaping().is_some() || param.rest().is_some() {
+                    return false;
+                }
+                if lambda {
+                    return spec
+                        .expected
+                        .as_ref()
+                        .and_then(|expected| expected.params.get(index))
+                        .is_some_and(is_call_only);
+                }
+                param
+                    .ty()
+                    .and_then(|annotation| annotation.ty())
+                    .and_then(|ty| self.type_expr(&ty, false))
+                    .is_some_and(|ty| matches!(ty, Ty::Function(_)))
             })
             .collect();
         let states = call_only.iter().filter(|call_only| **call_only).count();
@@ -884,8 +913,8 @@ impl Checker {
                 }
                 // A callable parameter that takes no state is not call-only,
                 // whatever is written: its type must say how it is called.
-                // So is a lambda's, which never runs a callable in place,
-                // and one whose type only its default gives.
+                // So is a lambda's, unless it is given where one is, and
+                // one whose type only its default gives.
                 let escaping = escaping || (matches!(ty, Ty::Function(_)) && !call_only[index]);
                 param_tys.push(ParamTy {
                     name,
@@ -997,8 +1026,10 @@ impl Checker {
         let plan = plan.pop().expect("the body's own sequence");
         let end = self.add(NodeKind::Unreachable, spec.span);
         // Each exit gives its value, as its declared type, and, if the body
-        // carries state, the state it leaves: a lambda's changed bindings,
-        // as one object, or each call-only parameter's state.
+        // carries state, the state it leaves. A body with call-only
+        // parameters gives an object of its value and each one's state. A
+        // lambda that changes its caller's bindings gives an object of that,
+        // and of their values, as one object: see `NodeKind::CallInPlace`.
         let coercion = written
             .as_ref()
             .and_then(|(written, _)| full_coercion(written))
@@ -1019,14 +1050,19 @@ impl Checker {
             let carried: Option<Vec<SlotAt>> =
                 exit.carried.iter().map(|version| version.slot).collect();
             let carried = carried?;
-            let mut fields = vec![value];
-            if stateful {
-                let state = pair_object(this, &carried, span);
-                fields.push(this.slot(state));
-            } else {
-                fields.extend(carried);
+            let (own, states) = carried.split_at(spec.carried.len());
+            if !states.is_empty() {
+                let mut fields = vec![value];
+                fields.extend_from_slice(states);
+                let node = pair_object(this, &fields, span);
+                value = this.slot(node);
             }
-            Some(pair_object(this, &fields, span))
+            if !stateful {
+                return Some(this.load(value, span));
+            }
+            let own = pair_object(this, own, span);
+            let own = this.slot(own);
+            Some(pair_object(this, &[value, own], span))
         });
         let entry = entry.filter(|_| ok);
         if let Some(entry) = entry {
@@ -1532,16 +1568,6 @@ impl Checker {
             omitted.push(left_out);
         }
         let ty = function.result.clone();
-        if in_place.is_some() && !states.is_empty() {
-            self.report(
-                Diagnostic::error(
-                    "a call-only parameter that itself takes a call-only callable cannot be called yet",
-                    callee_span,
-                )
-                .with_note(format!("it is `{function}`")),
-            );
-            ok = false;
-        }
         if !ok {
             return Typed { node: None, ty };
         }
@@ -1557,8 +1583,16 @@ impl Checker {
                 }
             })
             .collect();
+        // A function with call-only parameters takes the state of each,
+        // and gives its result with the states its calls of them left.
+        for state in &states {
+            let Some(slot) = self.state_before(state, span) else {
+                return Typed { node: None, ty };
+            };
+            args.push(Some(self.slot_ref(slot)));
+        }
         if let Some(state) = in_place {
-            return self.call_in_place(callee_node, args, state, ty, span);
+            return self.call_in_place(callee_node, args, state, &states, ty, span);
         }
         if states.is_empty() {
             let node = self.add(
@@ -1569,14 +1603,6 @@ impl Checker {
                 span,
             );
             return Typed::new(node, ty);
-        }
-        // A function with call-only parameters takes the state of each,
-        // and gives its result with the states its calls of them left.
-        for state in &states {
-            let Some(slot) = self.state_before(state, span) else {
-                return Typed { node: None, ty };
-            };
-            args.push(Some(self.slot_ref(slot)));
         }
         let node = self.add(
             NodeKind::Call {
@@ -1595,12 +1621,16 @@ impl Checker {
     }
 
     /// A call of a call-only parameter, whose state is held in `state`:
-    /// it takes the state, and leaves a new one.
+    /// it takes the state, and leaves a new one. If the parameter takes
+    /// call-only parameters itself, `states` says what each is given, and
+    /// `args` ends with their states; its result comes with the states
+    /// its calls of them left.
     fn call_in_place(
         &mut self,
         callee: gcsl2_runtime::ir::NodeId,
         args: Vec<Option<gcsl2_runtime::ir::SlotRef>>,
         state: BindingId,
+        states: &[StateArg],
         ty: Ty,
         span: Span,
     ) -> Typed {
@@ -1624,6 +1654,16 @@ impl Checker {
         let version = self.version(Some(after), Ty::Any, span);
         self.set_version(state, version);
         let load = self.load(call, span);
+        let value = self.add(NodeKind::Field(load, 0), span);
+        if states.is_empty() {
+            return Typed::new(value, ty);
+        }
+        let value = self.slot(value);
+        for (index, state) in states.iter().enumerate() {
+            let index = u32::try_from(index + 1).expect("fewer than 2 ** 32 parameters");
+            self.state_after(state, value, index, span);
+        }
+        let load = self.load(value, span);
         Typed::new(self.add(NodeKind::Field(load, 0), span), ty)
     }
 

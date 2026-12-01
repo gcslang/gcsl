@@ -900,6 +900,33 @@ fn callables_given_to_call_only_parameters_run_in_place() {
             "fn keep(escaping f: (Int): Int) { f }\nlet g = keep(x => x + 1)\ng(1)",
             "2",
         ),
+        // A call-only parameter can take a call-only callable itself, and
+        // what it is given runs in place in turn.
+        (
+            "fn apply(g: ((Int): Int): Int) { g(x => x + 1) }\napply(f => f(2))",
+            "3",
+        ),
+        (
+            "let mut total = 0\nfn apply(g: ((Int): Int): Int) { g(x => x + 1) }\napply(f => { total += f(2)\ntotal })\ntotal",
+            "3",
+        ),
+        (
+            "fn apply(g: ((Int): Int): Int) { let mut n = 0\nlet r = g(x => { n += x\nx })\n[r, n] }\napply(f => f(2) + f(3))",
+            "[5, 5]",
+        ),
+        (
+            "let mut log = 0\nfn apply(g: ((Int): Int): Int) { let mut n = 0\nlet r = g(x => { n += x\nx })\n[r, n] }\nfn outer(h: (Int): Int) { apply(f => f(1) + h(2)) }\nlet r = outer(x => { log += x\nx * 10 })\n[r, log]",
+            "[[21, 1], 2]",
+        ),
+        (
+            "fn twice(f: (Int): Int) { f(2) * 100 }\nfn apply(g: ((Int): Int): Int) { let mut n = 0\nlet r = g(x => { n += 1\nx })\n[r, n] }\napply(twice)",
+            "[200, 1]",
+        ),
+        // Such calls stay lazy.
+        (
+            "let mut total = 0\nfn apply(g: ((Int): Int): Int) { g(x => x + 1) }\napply(f => { total += f(1 // 0)\ntotal })\n5",
+            "5",
+        ),
         // So can a callable type's parameter marked `escaping`.
         (
             "fn apply(g: (escaping (Int): Int): Int) { g(x => x + 1) }\napply(f => { let h = f\nh(2) })",
@@ -1479,6 +1506,7 @@ failures! {
     stored_lambda_with_an_assignment_body: "let mut n = 0\nlet f = x => n += x\nf(1)",
     syntax_error_in_a_lambda_body: "fn each(xs: List<Int>, body: (Int): {}) { for x in xs { body(x) } }\nlet mut total = 0\neach([1], x => total += )\ntotal",
     syntax_error_after_a_lambda_body: "fn each(xs: List<Int>, body: (Int): {}) { for x in xs { body(x) } }\nlet mut total = 0\neach([1], x => total ++ x)\ntotal",
+    lambda_storing_a_call_only_parameter: "fn apply(g: ((Int): Int): Int) { g(x => x + 1) }\napply(f => { let h = f\nh(1) })",
     escaping_non_callable_in_a_callable_type: "let t: (escaping Int): Int = x => x",
     escaping_outside_a_callable_type: "let t: (escaping (Int): Int) = 1",
     escaping_and_call_only_callable_types_differ: "fn f(g: (Int): Int) { g(1) }\nlet k: (escaping (Int): Int): Int = f\nk(x => x)",

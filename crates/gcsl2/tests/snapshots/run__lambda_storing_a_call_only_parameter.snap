@@ -1,0 +1,14 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"fn apply(g: ((Int): Int): Int) { g(x => x + 1) }\\napply(f => { let h = f\\nh(1) })\")"
+---
+error: `f` can only be called
+  ╭▸ input:2:22
+  │
+2 │ apply(f => { let h = f
+  │       ┬              ━
+  │       │
+  │       `f` is a call-only parameter
+  │
+  ├ note: a callable parameter can only be called, or given to another call-only parameter: it cannot be stored, returned, or given to an `escaping` parameter
+  ╰ help: to let it be stored, mark this parameter `escaping` in the type the lambda is given as, as in `(escaping (Int): Int): Int`
