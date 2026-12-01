@@ -652,10 +652,11 @@ impl Checker {
                 }
             }
             Pattern::List(list) => {
-                let element = match ty.widen() {
-                    Ty::List(element) => Some((*element).clone()),
-                    Ty::Error => None,
-                    other => {
+                let element = match ty.as_list() {
+                    Some(element) => Some(element),
+                    None if ty.widen() == Ty::Error => None,
+                    None => {
+                        let other = ty.widen();
                         self.report(
                             Diagnostic::error(
                                 format!(
@@ -681,15 +682,56 @@ impl Checker {
                     && items[..count]
                         .iter()
                         .all(|item| matches!(item, ListPatternItem::Pattern(_)));
+                // A tuple's length is known: a pattern of the wrong length is
+                // reported now, and needs no check when the program runs.
+                let tuple = match &ty {
+                    Ty::Tuple(tuple_items) => Some(tuple_items.clone()),
+                    _ => None,
+                };
+                let mut fits = true;
+                if let Some(tuple_items) = &tuple
+                    && well_formed
+                {
+                    let len = tuple_items.len();
+                    if len < count || (len > count && !rest) {
+                        let wanted = if rest {
+                            format!("at least {count}")
+                        } else {
+                            count.to_string()
+                        };
+                        let had = match len {
+                            1 => "1 item".to_owned(),
+                            len => format!("{len} items"),
+                        };
+                        let mut diagnostic =
+                            Diagnostic::error("this pattern does not fit the list", span)
+                                .with_primary_label(format!(
+                                    "this takes {wanted} items, but the list has {had}"
+                                ))
+                                .with_note(format!("the list is `{ty}`"));
+                        if len > count && !rest {
+                            diagnostic = diagnostic.with_help(
+                                "to take the items left as a list, end the pattern with `...rest`",
+                            );
+                        }
+                        self.report(diagnostic);
+                        fits = false;
+                    }
+                }
                 let checked = match (&element, slot) {
-                    (Some(_), Some(slot)) if well_formed => {
+                    (Some(_), Some(slot)) if well_formed && fits && tuple.is_some() => Some(slot),
+                    (Some(_), Some(slot)) if well_formed && fits => {
                         let list = self.load(slot, span);
                         let node = self.add(NodeKind::CheckLength { list, count, rest }, span);
                         Some(self.slot(node))
                     }
                     _ => None,
                 };
-                let element = element.unwrap_or(Ty::Error);
+                let element = if fits {
+                    element.unwrap_or(Ty::Error)
+                } else {
+                    Ty::Error
+                };
                 let mut position: usize = 0;
                 for item in items {
                     match item {
@@ -704,7 +746,11 @@ impl Checker {
                                     .add(NodeKind::Index(Sequence::List, list, index), item_span);
                                 self.slot(node)
                             });
-                            self.declare_pattern(&pattern, item_slot, element.clone());
+                            let item_ty = match &tuple {
+                                Some(tuple_items) if fits => tuple_items[position].clone(),
+                                _ => element.clone(),
+                            };
+                            self.declare_pattern(&pattern, item_slot, item_ty);
                             position += 1;
                         }
                         ListPatternItem::Rest(rest) => {
@@ -733,7 +779,12 @@ impl Checker {
                                 self.slot(node)
                             });
                             let name_span = self.span(name.syntax());
-                            let rest_ty = Ty::List(Arc::new(element.clone()));
+                            let rest_ty = match &tuple {
+                                Some(tuple_items) if fits => {
+                                    Ty::Tuple(tuple_items[position..].iter().cloned().collect())
+                                }
+                                _ => Ty::List(Arc::new(element.clone())),
+                            };
                             self.declare_local(text.into(), name_span, rest_slot, rest_ty);
                         }
                     }

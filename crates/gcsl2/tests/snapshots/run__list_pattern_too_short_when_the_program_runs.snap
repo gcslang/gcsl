@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let xs: List<Int> = [1, 2, 3]\\nlet [a, b] = xs\\na + b\")"
+---
+error: this pattern does not fit the list
+  ╭▸ input:2:5
+  │
+2 │ let [a, b] = xs
+  │     ━━━━━━ this takes 2 items, but the list has 3 items
+  │
+  ╰ help: to take the items left as a list, end the pattern with `...rest`

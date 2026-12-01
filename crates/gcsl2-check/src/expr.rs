@@ -192,10 +192,14 @@ impl Checker {
             return self.diverge(&[operand.node], span);
         }
         match (op, operand.ty.num_kind()) {
-            (PrefixOp::Neg, Some(kind)) => Typed::new(
-                self.add(NodeKind::Neg(kind, operand.node), span),
-                operand.ty.widen(),
-            ),
+            (PrefixOp::Neg, Some(kind)) => {
+                // A negated integer literal is a literal too: `-1`.
+                let ty = match &operand.ty {
+                    Ty::Literal(LiteralTy::Int(value)) => Ty::Literal(LiteralTy::Int(value.neg())),
+                    other => other.widen(),
+                };
+                Typed::new(self.add(NodeKind::Neg(kind, operand.node), span), ty)
+            }
             (PrefixOp::Not, _) if operand.ty.is_bool() => {
                 Typed::new(self.add(NodeKind::Not(operand.node), span), Ty::Bool)
             }

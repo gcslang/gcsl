@@ -9,4 +9,4 @@ error: `+` cannot join `List<Int>` and `String`
   │ ┬──━━━┬──
   │ │     │
   │ │     this is a `String`
-  ╰╴this is a list, `List<Int>`
+  ╰╴this is a list, `[1]`

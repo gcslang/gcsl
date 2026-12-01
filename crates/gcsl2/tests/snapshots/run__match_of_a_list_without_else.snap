@@ -6,7 +6,7 @@ error: this `match` does not handle every value
   ╭▸ input:1:7
   │
 1 │ match [1] { Int => 1 }
-  │       ━━━ this can also be `List<Int>`
+  │       ━━━ this can also be `[1]`
   │
   ╰ help: add an arm for what is missing, or an `else` arm
 

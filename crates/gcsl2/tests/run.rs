@@ -550,7 +550,7 @@ fn testing_against_object_and_tuple_types() {
         // A test computes only what it needs: the first arm fails on the
         // kind, before the index that would fail.
         (
-            "let xs = [1]\nlet o = { kind = \"tar\"; n = xs[5] }\nmatch o { { kind: \"git\"; n: Int } => 1; else => 2 }",
+            "let xs: List<Int> = [1]\nlet o = { kind = \"tar\"; n = xs[5] }\nmatch o { { kind: \"git\"; n: Int } => 1; else => 2 }",
             "2",
         ),
     ]);
@@ -686,6 +686,48 @@ fn in_and_not_in() {
 }
 
 #[test]
+fn list_literals_keep_their_items_types() {
+    programs(&[
+        (
+            "let xs: List<\"debug\" | \"release\"> = [\"debug\", \"release\"]\nxs",
+            "[\"debug\", \"release\"]",
+        ),
+        ("[1, \"a\"][1] + \"!\"", "\"a!\""),
+        ("[1, \"a\"][-2] + 1", "2"),
+        ("let [a, b] = [1, \"x\"]\nb + \"{a}\"", "\"x1\""),
+        ("let [_a, ...rest] = [1, \"x\", true]\nrest[1]", "true"),
+        ("([1] + [\"a\"])[1] + \"!\"", "\"a!\""),
+        // Each item keeps its literal type, so a `match` over them is
+        // complete.
+        (
+            "for m in [\"debug\", \"release\"] { match m { \"debug\" => 1; \"release\" => 2 } }",
+            "[1, 2]",
+        ),
+        // A list built up in a loop widens.
+        (
+            "let mut xs = []\nfor i in 0..3 { xs := xs + [i] }\nxs",
+            "[0, 1, 2]",
+        ),
+    ]);
+}
+
+#[test]
+fn a_long_list_literal_checks_quickly() {
+    let items: Vec<String> = (0..5000).map(|n| format!("\"item {n}\"")).collect();
+    let program = format!(
+        "let xs = [{}]\nlet mut n = 0\nfor x in xs {{ if x != \"item 3\" {{ n += 1 }} }}\n[n, xs[4999], \"item 7\" in xs]",
+        items.join(", ")
+    );
+    let start = std::time::Instant::now();
+    assert_eq!(value(&program), "[4999, \"item 4999\", true]");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "took {elapsed:?}"
+    );
+}
+
+#[test]
 fn list_items_are_lazy() {
     programs(&[
         ("[1 // 0, 2][1]", "2"),
@@ -697,6 +739,12 @@ fn list_items_are_lazy() {
     // An item is computed when the list is shown.
     assert!(failure("[1, 1 // 0]").starts_with("error: division by zero"));
     // An item of an empty list never comes, so nothing is done with it.
+    assert!(
+        failure("let xs: List<Int> = []\nxs[0] + 1")
+            .starts_with("error: this index is out of range")
+    );
+    // A list literal's length is known, so its items are checked before
+    // the program runs.
     assert!(failure("let xs = []\nxs[0] + 1").starts_with("error: this index is out of range"));
 }
 
@@ -960,8 +1008,9 @@ fn destructuring() {
 #[test]
 fn destructuring_is_lazy() {
     programs(&[
-        // The length is checked only when a name is needed.
-        ("let [_a, _b] = [1, 2, 3]\n5", "5"),
+        // A length that is not known before the program runs is checked
+        // only when a name is needed.
+        ("let xs: List<Int> = [1, 2, 3]\nlet [_a, _b] = xs\n5", "5"),
         ("let [_x, ...more] = [1 // 0, 2]\nmore", "[2]"),
         ("let { a } = { a = 1; b = 1 // 0 }\na", "1"),
     ]);
@@ -1100,6 +1149,7 @@ failures! {
 
     // Lists and ranges.
     index_out_of_range: "[1, 2][2]",
+    index_out_of_range_when_the_program_runs: "let xs: List<Int> = [1, 2]\nxs[2]",
     negative_index_out_of_range: "[1, 2][-3]",
     index_out_of_range_in_a_string: r#""abc"[3]"#,
     huge_index: "[1][2 ** 100]",
@@ -1140,6 +1190,7 @@ failures! {
     loop_changing_only_its_own_binding: "let mut x = 1\nfor i in [1] { let mut x = 5; x += i; let _y = x }\nx",
     list_pattern_too_short: "let [a, b] = [1, 2, 3]\na + b",
     list_pattern_too_long: "let [a, b, ...rest] = [1]\n[a, b] + rest",
+    list_pattern_too_short_when_the_program_runs: "let xs: List<Int> = [1, 2, 3]\nlet [a, b] = xs\na + b",
     object_pattern_missing_a_field: "let { nmae } = { name = 1 }\nnmae",
     object_pattern_of_a_number: "let { a } = 1\na",
     list_pattern_of_a_string: "let [c] = \"a\"\nc",

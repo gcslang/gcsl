@@ -8,14 +8,21 @@ use gcsl2_runtime::ir::{ContainsKind, JoinKind, ListNode, ListSource, NodeId, No
 use gcsl2_syntax::ast::{BinaryOp, Expr, IndexExpr, ListExpr, ListItem, RangeExpr};
 
 use crate::expr::{Operand, Operands};
+use crate::ty::Literal as LiteralTy;
 use crate::{Checker, Ty, Typed};
 
 impl Checker {
     /// `[a, b, ...rest]`. Each item gets a slot of its own, so that it is
-    /// computed only if it is needed. The element type is the union of the
-    /// items' types, widened: a list's items are many values of a kind.
+    /// computed only if it is needed.
+    ///
+    /// A list literal has a tuple type, whose items keep their types: `[1,
+    /// "a"]` is `[1, "a"]`. A spread of a tuple adds its items; a spread of
+    /// a list of unknown length makes the whole a list of the union of
+    /// every item's type.
     pub(crate) fn list(&mut self, list: &ListExpr) -> Typed {
         let span = self.span(list.syntax());
+        // `None` once a spread of unknown length has been met.
+        let mut tuple: Option<Vec<Ty>> = Some(Vec::new());
         let mut element_types = Vec::new();
         let mut spreads = Vec::new();
         let mut items = Vec::new();
@@ -24,7 +31,10 @@ impl Checker {
             match item {
                 ListItem::Expr(expr) => {
                     let typed = self.expr(&expr);
-                    element_types.push(typed.ty.widen());
+                    element_types.push(typed.ty.clone());
+                    if let Some(tuple) = &mut tuple {
+                        tuple.push(typed.ty);
+                    }
                     match typed.node {
                         Some(node) => {
                             let slot = self.slot(node);
@@ -39,13 +49,22 @@ impl Checker {
                         continue;
                     };
                     let typed = self.expr(&value);
-                    match typed.ty.widen() {
-                        Ty::List(element) => element_types.push((*element).clone()),
-                        Ty::Error => {
+                    match (&typed.ty, typed.ty.as_list()) {
+                        (Ty::Tuple(spread_items), _) => {
+                            element_types.extend(spread_items.iter().cloned());
+                            if let Some(tuple) = &mut tuple {
+                                tuple.extend(spread_items.iter().cloned());
+                            }
+                        }
+                        (_, Some(element)) => {
+                            element_types.push(element);
+                            tuple = None;
+                        }
+                        (Ty::Error, _) => {
                             ok = false;
                             continue;
                         }
-                        other => {
+                        (other, None) => {
                             let value_span = self.span(value.syntax());
                             self.report(
                                 Diagnostic::error(
@@ -73,7 +92,10 @@ impl Checker {
                 }
             }
         }
-        let ty = Ty::List(Arc::new(Ty::union(element_types)));
+        let ty = match tuple {
+            Some(items) => Ty::Tuple(items.into()),
+            None => Ty::List(Arc::new(Ty::union(element_types))),
+        };
         if !ok {
             return Typed { node: None, ty };
         }
@@ -149,11 +171,16 @@ impl Checker {
             };
             return self.diverge(&[base.node, index], span);
         }
-        let (sequence, element) = match base.ty.widen() {
-            Ty::List(element) => (Sequence::List, (*element).clone()),
-            Ty::String => (Sequence::String, Ty::String),
-            Ty::Error => return Typed::ERROR,
-            Ty::Object(_) => {
+        let tuple = match &base.ty {
+            Ty::Tuple(items) => Some(items.clone()),
+            _ => None,
+        };
+        let list_element = base.ty.as_list();
+        let (sequence, element) = match (list_element, base.ty.widen()) {
+            (Some(element), _) => (Sequence::List, element),
+            (None, Ty::String) => (Sequence::String, Ty::String),
+            (None, Ty::Error) => return Typed::ERROR,
+            (None, Ty::Object(_)) => {
                 self.report(
                     Diagnostic::error("reading a field with `[…]` is not available yet", span)
                         .with_label(base.span, format!("this is {}", base.ty.with_article()))
@@ -161,7 +188,7 @@ impl Checker {
                 );
                 return Typed::ERROR;
             }
-            other => {
+            (None, other) => {
                 let diagnostic = Diagnostic::error(
                     format!(
                         "`[…]` reads from a list or a string, not {}",
@@ -186,7 +213,34 @@ impl Checker {
                 (NodeKind::Slice(sequence, base.node, index_node), ty)
             }
             ty if ty.num_kind() == Some(NumKind::Int) => {
-                (NodeKind::Index(sequence, base.node, index_node), element)
+                // An index known before the program runs reads a tuple's
+                // item, which must be there.
+                let item = match (&tuple, &index.ty) {
+                    (Some(items), Ty::Literal(LiteralTy::Int(at))) => {
+                        match tuple_position(at, items.len()) {
+                            Some(position) => items[position].clone(),
+                            None => {
+                                let index_span = self.span(index_expr.syntax());
+                                let items = match items.len() {
+                                    1 => "1 item".to_owned(),
+                                    len => format!("{len} items"),
+                                };
+                                self.report(
+                                    Diagnostic::error("this index is out of range", index_span)
+                                        .with_primary_label(format!(
+                                            "this is {at}, but the list has {items}"
+                                        ))
+                                        .with_note(
+                                            "a negative index counts from the end, so `-1` is the last",
+                                        ),
+                                );
+                                return Typed::ERROR;
+                            }
+                        }
+                    }
+                    _ => element,
+                };
+                (NodeKind::Index(sequence, base.node, index_node), item)
             }
             other => {
                 let index_span = self.span(index_expr.syntax());
@@ -206,13 +260,15 @@ impl Checker {
     }
 
     /// `+` on two lists.
+    /// Two tuples give a tuple of both's items.
     pub(crate) fn join_lists(&mut self, operands: &Operands, span: Span) -> Option<Typed> {
-        let (Ty::List(left), Ty::List(right)) =
-            (operands.left.ty.widen(), operands.right.ty.widen())
-        else {
-            return None;
+        let (left, right) = (operands.left.ty.as_list()?, operands.right.ty.as_list()?);
+        let ty = match (&operands.left.ty, &operands.right.ty) {
+            (Ty::Tuple(left), Ty::Tuple(right)) => {
+                Ty::Tuple(left.iter().chain(right.iter()).cloned().collect())
+            }
+            _ => Ty::List(Arc::new(Ty::union([left, right]))),
         };
-        let ty = Ty::List(Arc::new(Ty::union([(*left).clone(), (*right).clone()])));
         let node = self.add(
             NodeKind::Join(JoinKind::List, operands.left.node, operands.right.node),
             span,
@@ -224,14 +280,17 @@ impl Checker {
     pub(crate) fn contains(&mut self, op: BinaryOp, operands: &Operands, span: Span) -> Typed {
         let (needle, haystack) = (&operands.left, &operands.right);
         let symbol = op.symbol();
-        let kind = match haystack.ty.widen() {
+        let kind = match haystack.ty.as_list().map_or_else(
+            || haystack.ty.widen(),
+            |element| Ty::List(Arc::new(element)),
+        ) {
             Ty::List(element) => {
                 if !needle.ty.may_equal(&element) && *element != Ty::Never {
                     let diagnostic = Diagnostic::error(
                         format!(
                             "`{symbol}` cannot look for {} in a list of `{}`",
                             needle.ty.with_article(),
-                            element
+                            element.widen()
                         ),
                         needle.span,
                     )
@@ -315,6 +374,17 @@ impl Checker {
     }
 }
 
+/// Where `index` is in a tuple of `len` items, counting from the end if it
+/// is negative; `None` if it is out of range.
+pub(crate) fn tuple_position(index: &gcsl2_runtime::Int, len: usize) -> Option<usize> {
+    let index = index.to_i64()?;
+    let len = i64::try_from(len).ok()?;
+    let at = if index < 0 { len + index } else { index };
+    (0..len)
+        .contains(&at)
+        .then(|| usize::try_from(at).expect("checked above"))
+}
+
 /// `Some(None)` for an end left out, `Some(Some(node))` for one that is
 /// right, and `None` for one that is wrong.
 fn present(end: Option<Option<NodeId>>) -> Option<Option<NodeId>> {
@@ -330,6 +400,7 @@ pub(crate) fn has_object(ty: &Ty) -> bool {
     ty.members().iter().any(|member| match member {
         Ty::Object(_) => true,
         Ty::List(element) => has_object(element),
+        Ty::Tuple(items) => items.iter().any(has_object),
         _ => false,
     })
 }
@@ -340,6 +411,7 @@ pub(crate) fn has_range(ty: &Ty) -> bool {
     ty.members().iter().any(|member| match member {
         Ty::Range => true,
         Ty::List(element) => has_range(element),
+        Ty::Tuple(items) => items.iter().any(has_range),
         _ => false,
     })
 }

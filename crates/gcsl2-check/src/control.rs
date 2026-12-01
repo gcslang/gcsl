@@ -438,7 +438,13 @@ impl Checker {
             .as_ref()
             .map_or(span, |iterable| self.span(iterable.syntax()));
         let object = iterable.ty.as_object();
-        let (iterate, items) = match iterable.ty.widen() {
+        // A list's items keep their types: `for m in ["debug", "release"]`
+        // gives `"debug" | "release"`.
+        let iterated = match iterable.ty.as_list() {
+            Some(element) => Ty::List(Arc::new(element)),
+            None => iterable.ty.widen(),
+        };
+        let (iterate, items) = match iterated {
             Ty::Object(_) if let Some(object) = object => {
                 let keys = Ty::union(
                     object

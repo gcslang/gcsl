@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let xs: List<Int> = [1, 2]\\nxs[2]\")"
+---
+error: this index is out of range
+  ╭▸ input:2:4
+  │
+2 │ xs[2]
+  │    ━ this is 2, but the list has 2 items
+  │
+  ╰ note: a negative index counts from the end, so `-1` is the last
