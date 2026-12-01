@@ -217,6 +217,23 @@ impl FnTy {
     }
 }
 
+/// A note on why a callable of type `value` does not fit `expected`, if
+/// it is because a callable parameter of one is `escaping` and the other's
+/// is call-only.
+pub(crate) fn escaping_note(value: &Ty, expected: &Ty) -> Option<&'static str> {
+    let (Ty::Function(value), Ty::Function(expected)) = (value, expected) else {
+        return None;
+    };
+    value
+        .params
+        .iter()
+        .zip(&expected.params)
+        .any(|(mine, theirs)| mine.escaping != theirs.escaping)
+        .then_some(
+            "a call-only parameter and an `escaping` one are called differently, so a callable with one does not fit a type with the other",
+        )
+}
+
 impl Ty {
     /// The empty object's type, `{}`.
     pub fn empty_object() -> Self {

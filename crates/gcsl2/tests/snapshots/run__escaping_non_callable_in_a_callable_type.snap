@@ -1,0 +1,15 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"let t: (escaping Int): Int = x => x\")"
+---
+error: only a callable parameter can be `escaping`
+  ╭▸ input:1:9
+  │
+1 │ let t: (escaping Int): Int = x => x
+  │         ━━━━━━━━ ─── this parameter is `Int`
+  ╰╴
+help: remove `escaping`
+  ╭╴
+1 - let t: (escaping Int): Int = x => x
+1 + let t: (Int): Int = x => x
+  ╰╴

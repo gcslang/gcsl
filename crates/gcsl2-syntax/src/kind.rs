@@ -192,6 +192,9 @@ kinds! {
     CallableType,
     /// `(T)`, a type in parentheses.
     ParenType,
+    /// `escaping (Int): Int`, a callable type's parameter that can be
+    /// stored.
+    EscapingType,
     /// Types separated by `,`, in `<…>` or in a callable type's `(…)`.
     TypeList,
     /// `f(a, b)`: a call.
@@ -354,6 +357,7 @@ impl SyntaxKind {
             | K::ObjectTypeField
             | K::CallableType
             | K::ParenType
+            | K::EscapingType
             | K::TypeList => "a type",
             K::ObjectPattern | K::ListPattern | K::RestPattern => "a pattern",
             K::ArgList | K::NamedArg => "arguments",

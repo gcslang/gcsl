@@ -27,7 +27,7 @@
 
 use std::sync::Arc;
 
-use gcsl2_diagnostics::{Diagnostic, Span};
+use gcsl2_diagnostics::{Diagnostic, Span, TextRange};
 use gcsl2_runtime::ir::{NodeId, NodeKind, ObjectNode};
 use gcsl2_runtime::{Int, Value};
 use gcsl2_syntax::SyntaxKind;
@@ -599,6 +599,29 @@ impl Checker {
         }
     }
 
+    /// Reports `escaping` before a parameter of a callable type that is
+    /// `ty`, which is not a callable.
+    fn not_escaping(&mut self, escaping: &gcsl2_syntax::ast::EscapingType, ty: &Ty) {
+        let Some(token) = escaping.escaping() else {
+            return;
+        };
+        let at = Span::new(self.file, token.text_range());
+        let mut diagnostic = Diagnostic::error("only a callable parameter can be `escaping`", at);
+        // The fix removes the space after it too.
+        let mut removed = at;
+        if let Some(inner) = escaping.inner() {
+            diagnostic = diagnostic.with_label(
+                self.span(inner.syntax()),
+                format!("this parameter is `{ty}`"),
+            );
+            removed = Span::new(
+                self.file,
+                TextRange::new(at.range.start(), inner.syntax().text_range().start()),
+            );
+        }
+        self.report(diagnostic.with_suggestion("remove `escaping`", removed, ""));
+    }
+
     /// The type `expr` names; `None` if it names none, which is reported
     /// if `report` is set. A written type is kept as written: a union is
     /// not simplified.
@@ -676,20 +699,54 @@ impl Checker {
                 ok.then(|| Ty::Object(Arc::new(ObjectTy::new(fields))))
             }
             TypeExpr::Callable(callable) => {
-                let params: Vec<Option<Ty>> = callable
+                // A callable parameter is call-only unless it is marked
+                // `escaping`, as a definition's is.
+                let params: Vec<Option<ParamTy>> = callable
                     .params()
                     .iter()
-                    .map(|param| self.type_expr(param, report))
+                    .map(|param| match param {
+                        TypeExpr::Escaping(escaping) => {
+                            let ty = self.type_expr(&escaping.inner()?, report)?;
+                            if !matches!(ty, Ty::Function(_)) {
+                                if report {
+                                    self.not_escaping(escaping, &ty);
+                                }
+                                return None;
+                            }
+                            Some(ParamTy {
+                                escaping: true,
+                                ..ParamTy::positional(ty)
+                            })
+                        }
+                        param => self.type_expr(param, report).map(ParamTy::positional),
+                    })
                     .collect();
                 let result = callable
                     .result()
                     .and_then(|result| self.type_expr(&result, report));
-                let params: Option<Vec<Ty>> = params.into_iter().collect();
+                let params: Option<Vec<ParamTy>> = params.into_iter().collect();
                 Some(Ty::Function(Arc::new(FnTy {
-                    params: params?.into_iter().map(ParamTy::positional).collect(),
+                    params: params?,
                     result: result?,
                     pure: callable.is_pure(),
                 })))
+            }
+            TypeExpr::Escaping(escaping) => {
+                if report && let Some(token) = escaping.escaping() {
+                    let at = Span::new(self.file, token.text_range());
+                    let end = escaping
+                        .inner()
+                        .map_or(at.range.end(), |inner| inner.syntax().text_range().start());
+                    let removed = Span::new(self.file, TextRange::new(at.range.start(), end));
+                    self.report(
+                        Diagnostic::error(
+                            "only a parameter of a callable type can be `escaping`",
+                            at,
+                        )
+                        .with_suggestion("remove `escaping`", removed, ""),
+                    );
+                }
+                None
             }
             TypeExpr::Literal(literal) => {
                 if let Some(string) = literal.string() {

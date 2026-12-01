@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"fn f(g: (Int): Int) { g(1) }\\nlet k: (escaping (Int): Int): Int = f\\nk(x => x)\")"
+---
+error: `k` is declared as `(escaping (Int): Int): Int`, but its value is a function, `(g: (Int): Int): Int`
+  ╭▸ input:2:37
+  │
+2 │ let k: (escaping (Int): Int): Int = f
+  │        ┬─────────────────────────   ━
+  │        │
+  │        declared as `(escaping (Int): Int): Int` here
+  │
+  ╰ note: a call-only parameter and an `escaping` one are called differently, so a callable with one does not fit a type with the other

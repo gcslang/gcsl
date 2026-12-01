@@ -900,6 +900,11 @@ fn callables_given_to_call_only_parameters_run_in_place() {
             "fn keep(escaping f: (Int): Int) { f }\nlet g = keep(x => x + 1)\ng(1)",
             "2",
         ),
+        // So can a callable type's parameter marked `escaping`.
+        (
+            "fn apply(g: (escaping (Int): Int): Int) { g(x => x + 1) }\napply(f => { let h = f\nh(2) })",
+            "3",
+        ),
     ]);
 }
 
@@ -1474,6 +1479,9 @@ failures! {
     stored_lambda_with_an_assignment_body: "let mut n = 0\nlet f = x => n += x\nf(1)",
     syntax_error_in_a_lambda_body: "fn each(xs: List<Int>, body: (Int): {}) { for x in xs { body(x) } }\nlet mut total = 0\neach([1], x => total += )\ntotal",
     syntax_error_after_a_lambda_body: "fn each(xs: List<Int>, body: (Int): {}) { for x in xs { body(x) } }\nlet mut total = 0\neach([1], x => total ++ x)\ntotal",
+    escaping_non_callable_in_a_callable_type: "let t: (escaping Int): Int = x => x",
+    escaping_outside_a_callable_type: "let t: (escaping (Int): Int) = 1",
+    escaping_and_call_only_callable_types_differ: "fn f(g: (Int): Int) { g(1) }\nlet k: (escaping (Int): Int): Int = f\nk(x => x)",
     lambda_given_the_wrong_type: "let f = x => x * 2\nf(\"a\")",
     lambda_reading_a_field_of_any: "let f = x => x.name\nf({ name = 1 })",
     trailing_block_without_a_parameter_for_it: "fn f(x: Int) { x }\nf(1) { 2 }",

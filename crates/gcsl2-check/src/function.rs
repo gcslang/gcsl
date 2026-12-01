@@ -2276,6 +2276,10 @@ impl Checker {
             span,
         )
         .with_primary_label(format!("this is {}", typed.ty.with_article()));
+        let diagnostic = match crate::ty::escaping_note(&typed.ty, &param.ty) {
+            Some(note) => diagnostic.with_note(note),
+            None => diagnostic,
+        };
         self.report(self.blame(diagnostic, &[span]));
         false
     }

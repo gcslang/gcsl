@@ -2429,7 +2429,20 @@ impl Parser<'_> {
                 _ => {}
             }
             let before = self.index;
-            deepest = deepest.max(self.type_expr(Some(open)));
+            // `escaping` is a word only here, before a type in
+            // parentheses, which can be a callable type's parameters.
+            if &self.text[open] == "("
+                && self.current() == K::Ident
+                && self.current_text() == "escaping"
+                && (self.nth(1) == K::LParen || self.nth(1).is_name())
+            {
+                self.start(K::EscapingType);
+                self.bump();
+                deepest = deepest.max(self.type_expr(Some(open)) + 1);
+                self.finish();
+            } else {
+                deepest = deepest.max(self.type_expr(Some(open)));
+            }
             if self.index == before {
                 // Nothing could start a type: skip the token.
                 self.bump_error();

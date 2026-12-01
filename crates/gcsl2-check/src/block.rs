@@ -565,17 +565,19 @@ impl Checker {
                 Some(converted) => typed = converted,
                 None => {
                     let written = self.written_type(expected, *ty_span);
-                    self.report(
-                        Diagnostic::error(
-                            format!(
-                                "{} is declared as `{written}`, but its value is {}",
-                                quoted(&name),
-                                typed.ty.with_article()
-                            ),
-                            value_span,
-                        )
-                        .with_label(*ty_span, format!("declared as `{written}` here")),
-                    );
+                    let mut diagnostic = Diagnostic::error(
+                        format!(
+                            "{} is declared as `{written}`, but its value is {}",
+                            quoted(&name),
+                            typed.ty.with_article()
+                        ),
+                        value_span,
+                    )
+                    .with_label(*ty_span, format!("declared as `{written}` here"));
+                    if let Some(note) = crate::ty::escaping_note(&typed.ty, expected) {
+                        diagnostic = diagnostic.with_note(note);
+                    }
+                    self.report(diagnostic);
                     typed = Typed {
                         node: None,
                         ty: expected.clone(),

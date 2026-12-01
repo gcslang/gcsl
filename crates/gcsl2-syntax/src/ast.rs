@@ -1334,6 +1334,8 @@ pub enum TypeExpr {
     Callable(CallableType),
     /// `(T)`.
     Paren(ParenType),
+    /// `escaping T`, which only a callable type's parameter can be.
+    Escaping(EscapingType),
 }
 
 impl TypeExpr {
@@ -1349,6 +1351,7 @@ impl TypeExpr {
             SyntaxKind::ObjectType => TypeExpr::Object(ObjectType(node)),
             SyntaxKind::CallableType => TypeExpr::Callable(CallableType(node)),
             SyntaxKind::ParenType => TypeExpr::Paren(ParenType(node)),
+            SyntaxKind::EscapingType => TypeExpr::Escaping(EscapingType(node)),
             _ => return None,
         })
     }
@@ -1365,6 +1368,7 @@ impl TypeExpr {
             TypeExpr::Object(ty) => &ty.0,
             TypeExpr::Callable(ty) => &ty.0,
             TypeExpr::Paren(ty) => &ty.0,
+            TypeExpr::Escaping(ty) => &ty.0,
         }
     }
 }
@@ -1462,6 +1466,22 @@ impl CallableType {
     /// Whether the callable is pure: written with `:`, not `->`.
     pub fn is_pure(&self) -> bool {
         token(&self.0, SyntaxKind::Arrow).is_none()
+    }
+}
+
+/// `escaping T`: a callable type's parameter that can be stored.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct EscapingType(SyntaxNode);
+
+impl EscapingType {
+    /// The `escaping` word.
+    pub fn escaping(&self) -> Option<SyntaxToken> {
+        token(&self.0, SyntaxKind::Ident)
+    }
+
+    /// `T`.
+    pub fn inner(&self) -> Option<TypeExpr> {
+        self.0.children().find_map(TypeExpr::cast)
     }
 }
 

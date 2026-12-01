@@ -1,0 +1,45 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"let f: (escaping (Int): Int, Int): Int = g\")"
+---
+Root@0..42
+  Binding@0..42
+    LetKw@0..3 "let"
+    Whitespace@3..4 " "
+    Name@4..5
+      Ident@4..5 "f"
+    TypeAnnotation@5..38
+      Colon@5..6 ":"
+      Whitespace@6..7 " "
+      CallableType@7..38
+        ParenType@7..33
+          LParen@7..8 "("
+          TypeList@8..32
+            EscapingType@8..27
+              Ident@8..16 "escaping"
+              Whitespace@16..17 " "
+              CallableType@17..27
+                ParenType@17..22
+                  LParen@17..18 "("
+                  TypeList@18..21
+                    NameRef@18..21
+                      Ident@18..21 "Int"
+                  RParen@21..22 ")"
+                Colon@22..23 ":"
+                Whitespace@23..24 " "
+                NameRef@24..27
+                  Ident@24..27 "Int"
+            Comma@27..28 ","
+            Whitespace@28..29 " "
+            NameRef@29..32
+              Ident@29..32 "Int"
+          RParen@32..33 ")"
+        Colon@33..34 ":"
+        Whitespace@34..35 " "
+        NameRef@35..38
+          Ident@35..38 "Int"
+    Whitespace@38..39 " "
+    Eq@39..40 "="
+    Whitespace@40..41 " "
+    NameRef@41..42
+      Ident@41..42 "g"
