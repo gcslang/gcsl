@@ -1371,7 +1371,11 @@ struct BuiltGlobal {
 /// root is [`BodyId::ROOT`], open at first.
 #[derive(Debug)]
 pub struct ProgramBuilder {
-    nodes: Vec<Node>,
+    /// The nodes of each fragment, by its place in `roots`, kept apart so
+    /// that [`finish`](Self::finish) need not copy them.
+    nodes: Vec<Vec<Node>>,
+    /// Each node's place among its fragment's nodes.
+    local: Vec<u32>,
     /// The body each node belongs to.
     node_bodies: Vec<BodyId>,
     bodies: Vec<Body>,
@@ -1407,7 +1411,8 @@ pub struct ProgramBuilder {
 impl Default for ProgramBuilder {
     fn default() -> Self {
         Self {
-            nodes: Vec::new(),
+            nodes: vec![Vec::new()],
+            local: Vec::new(),
             node_bodies: Vec::new(),
             bodies: vec![Body::default()],
             fragments: vec![0],
@@ -1452,7 +1457,7 @@ impl ProgramBuilder {
     /// body, if a slot it refers to does not exist yet, or if the program
     /// has `u32::MAX` nodes.
     pub fn add(&mut self, kind: NodeKind, span: Span) -> NodeId {
-        let len = self.nodes.len();
+        let len = self.node_bodies.len();
         let body = self.current_body();
         assert!(
             kind.operands().all(|operand| (operand.0 as usize) < len
@@ -1553,10 +1558,19 @@ impl ProgramBuilder {
             _ => {}
         }
         let id = NodeId(u32::try_from(len).expect("too many nodes"));
-        self.nodes.push(Node { kind, span });
+        let nodes = &mut self.nodes[self.fragments[body.index()] as usize];
+        self.local
+            .push(u32::try_from(nodes.len()).expect("too many nodes"));
+        nodes.push(Node { kind, span });
         self.node_bodies.push(body);
         self.fails.push(false);
         id
+    }
+
+    /// Node `id`.
+    fn node(&self, id: NodeId) -> &Node {
+        let fragment = self.fragments[self.node_bodies[id.0 as usize].index()];
+        &self.nodes[fragment as usize][self.local[id.0 as usize] as usize]
     }
 
     /// Records whether node `id`'s value, computed in full, can fail. A
@@ -1572,7 +1586,7 @@ impl ProgramBuilder {
 
     /// What node `id` computes.
     pub fn kind(&self, id: NodeId) -> &NodeKind {
-        &self.nodes[id.0 as usize].kind
+        &self.node(id).kind
     }
 
     /// Records whether input `input` of `body` can fail, once computed in
@@ -1614,7 +1628,7 @@ impl ProgramBuilder {
             "a loop's body must be ended"
         );
         assert!(
-            (node.control.0 as usize) < self.nodes.len()
+            (node.control.0 as usize) < self.node_bodies.len()
                 && self.node_bodies[node.control.0 as usize] == node.body,
             "a loop's control is a node of its body"
         );
@@ -1667,7 +1681,7 @@ impl ProgramBuilder {
     pub fn slot(&mut self, initializer: NodeId) -> Slot {
         let body = self.current_body();
         assert!(
-            (initializer.0 as usize) < self.nodes.len()
+            (initializer.0 as usize) < self.node_bodies.len()
                 && self.node_bodies[initializer.0 as usize] == body,
             "initializers must be added first, to the same body"
         );
@@ -1682,7 +1696,7 @@ impl ProgramBuilder {
     pub fn checkpoint(&mut self) -> Checkpoint {
         self.trials += 1;
         Checkpoint {
-            nodes: self.nodes.len(),
+            nodes: self.node_bodies.len(),
             bodies: self.bodies.len(),
             globals: self.globals.len(),
             switches: self.switches.len(),
@@ -1708,12 +1722,16 @@ impl ProgramBuilder {
                 .eq(checkpoint.open.iter().map(|(body, _)| body)),
             "the same bodies are open"
         );
-        self.nodes.truncate(checkpoint.nodes);
-        self.node_bodies.truncate(checkpoint.nodes);
+        // Each fragment's last nodes are those added since.
+        for body in self.node_bodies.drain(checkpoint.nodes..) {
+            self.nodes[self.fragments[body.index()] as usize].pop();
+        }
+        self.local.truncate(checkpoint.nodes);
         self.fails.truncate(checkpoint.nodes);
         self.bodies.truncate(checkpoint.bodies);
         self.fragments.truncate(checkpoint.bodies);
         self.roots.retain(|root| root.index() < checkpoint.bodies);
+        self.nodes.truncate(self.roots.len());
         // The earliest record of each body opened since is the one that
         // counts, so they are undone from the last.
         for (body, initializers) in self.switches.drain(checkpoint.switches..).rev() {
@@ -1773,6 +1791,7 @@ impl ProgramBuilder {
         self.fragments
             .push(u32::try_from(self.roots.len()).expect("fewer than 2 ** 32 fragments"));
         self.roots.push(id);
+        self.nodes.push(Vec::new());
         id
     }
 
@@ -1883,7 +1902,7 @@ impl ProgramBuilder {
     /// If `node` is not a node of `body`.
     pub fn set_entry(&mut self, body: BodyId, node: NodeId) {
         assert!(
-            (node.0 as usize) < self.nodes.len() && self.node_bodies[node.0 as usize] == body,
+            (node.0 as usize) < self.node_bodies.len() && self.node_bodies[node.0 as usize] == body,
             "a body's entry is one of its nodes"
         );
         self.bodies[body.index()].entry_node = Some(node);
@@ -2081,48 +2100,39 @@ impl ProgramBuilder {
                 .map(|node| self.fails[node.0 as usize])
                 .collect();
         }
-        // Each node's and body's number in its fragment.
-        let mut counts = vec![(0_u32, 0_u32); self.roots.len()];
+        // Each body's number in its fragment; each node's is kept already.
+        let mut counts = vec![0_u32; self.roots.len()];
         let local_bodies: Vec<u32> = self
             .fragments
             .iter()
             .map(|fragment| {
-                let count = &mut counts[*fragment as usize].1;
+                let count = &mut counts[*fragment as usize];
                 *count += 1;
                 *count - 1
             })
             .collect();
-        let local_nodes: Vec<u32> = self
-            .node_bodies
-            .iter()
-            .map(|body| {
-                let count = &mut counts[self.fragments[body.index()] as usize].0;
-                *count += 1;
-                *count - 1
-            })
-            .collect();
-        let node = |id: NodeId| NodeId(local_nodes[id.0 as usize]);
+        let local = &self.local;
+        let node = |id: NodeId| NodeId(local[id.0 as usize]);
         let body = |id: BodyId| BodyId(local_bodies[id.index()]);
         let fragment_of = |id: BodyId| FragmentId(self.fragments[id.index()]);
-        let mut fragments: Vec<Fragment> = counts
-            .iter()
-            .map(|(nodes, bodies)| Fragment {
-                nodes: Vec::with_capacity(*nodes as usize),
-                bodies: Vec::with_capacity(*bodies as usize),
-                fails: Vec::with_capacity(*nodes as usize),
-                globals: Vec::new(),
-            })
-            .collect();
-        for ((mut made, owner), fails) in self
+        let mut fragments: Vec<Fragment> = self
             .nodes
             .into_iter()
-            .zip(&self.node_bodies)
-            .zip(self.fails)
-        {
-            made.kind.renumber(&node, &body);
-            let fragment = &mut fragments[fragment_of(*owner).index()];
-            fragment.nodes.push(made);
-            fragment.fails.push(fails);
+            .zip(&counts)
+            .map(|(mut nodes, bodies)| {
+                for made in &mut nodes {
+                    made.kind.renumber(&node, &body);
+                }
+                Fragment {
+                    fails: Vec::with_capacity(nodes.len()),
+                    nodes,
+                    bodies: Vec::with_capacity(*bodies as usize),
+                    globals: Vec::new(),
+                }
+            })
+            .collect();
+        for (owner, fails) in self.node_bodies.iter().zip(self.fails) {
+            fragments[fragment_of(*owner).index()].fails.push(fails);
         }
         for (index, mut made) in self.bodies.into_iter().enumerate() {
             for initializer in &mut made.initializers {
@@ -2177,7 +2187,7 @@ impl ProgramBuilder {
         let mut entries = vec![None; self.bodies.len()];
         entries[self.node_bodies[root.0 as usize].index()] = Some(root);
         let mut functions = false;
-        for node in &self.nodes {
+        for node in self.nodes.iter().flatten() {
             match &node.kind {
                 NodeKind::Loop(node) => entries[node.body.index()] = Some(node.control),
                 NodeKind::Closure { .. } => functions = true,
@@ -2191,7 +2201,7 @@ impl ProgramBuilder {
         }
         // When each node was last visited, to visit each once per walk:
         // code is a graph, in which a node can have several users.
-        let mut visited = vec![0_u32; self.nodes.len()];
+        let mut visited = vec![0_u32; self.node_bodies.len()];
         let mut walk = 0;
         loop {
             let mut changed = false;
@@ -2260,7 +2270,7 @@ impl ProgramBuilder {
                 continue;
             }
             *seen = walk;
-            let kind = &self.nodes[node.0 as usize].kind;
+            let kind = &self.node(node).kind;
             match kind {
                 NodeKind::Load(slot) | NodeKind::Bind(_, slot) => slots.push(*slot),
                 NodeKind::Object(object) => {
