@@ -873,3 +873,28 @@ fn a_directory_with_two_markers_is_reported() {
     let files = [("/proj/mod.gcsl", "x = 1"), ("/proj/MOD.gcsl", "y = 2")];
     insta::assert_snapshot!(failure(&files, "/proj/mod.gcsl"));
 }
+
+/// Of a cycle of traits, each `impl`'s type the other, the one reported is
+/// the one declared first: here `B`, since `a.gcsl` reads a name of
+/// `b.gcsl`, whose statements are then declared before its own. Not the
+/// first by place, which would be `A`.
+#[test]
+fn the_first_trait_declared_of_a_cycle_is_reported() {
+    let files = [
+        ("/proj/mod.gcsl", "z = 1"),
+        (
+            "/proj/a.gcsl",
+            "x = y\ntype A = trait { fn f(): Int }\nimpl A for B { fn f(): Int { 1 } }",
+        ),
+        (
+            "/proj/b.gcsl",
+            "type B = trait { fn g(): Int }\nimpl B for A { fn g(): Int { 2 } }\ny = 1",
+        ),
+    ];
+    let shown = failure(&files, "/proj/mod.gcsl");
+    assert!(
+        shown.contains("the `impl`s of `B` are for itself"),
+        "{shown}"
+    );
+    assert!(!shown.contains("the `impl`s of `A`"), "{shown}");
+}
