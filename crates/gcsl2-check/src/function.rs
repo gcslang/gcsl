@@ -113,14 +113,14 @@ pub(crate) struct Def {
 }
 
 /// What a method belongs to.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum Owner {
     /// The `impl` block numbered `index`: a method, or, if `is_static` is
     /// set, a `static fn`, which is not called on a value.
     Impl { index: usize, is_static: bool },
     /// The trait declared by the type declaration with this identity: a
     /// default method.
-    Trait(usize),
+    Trait(crate::ty::DeclId),
 }
 
 /// Where checking a definition has got to.
@@ -799,7 +799,7 @@ impl Checker {
             return None;
         };
         let (parent, scope, narrowings) = (def.parent, def.scope, def.narrowings);
-        let owner = def.owner;
+        let owner = def.owner.clone();
         let def_file = def.file;
         // One declared at a unit's top level, used from another unit, is
         // checked in its own unit's chain.
@@ -830,7 +830,7 @@ impl Checker {
         self.on_demand.push(id);
         // A method sees its `impl`'s or its trait's type parameters, and
         // `This`.
-        let receiver = owner.map(|owner| self.enter_owner(owner));
+        let receiver = owner.clone().map(|owner| self.enter_owner(owner));
         let static_fn = matches!(
             owner,
             Some(Owner::Impl {

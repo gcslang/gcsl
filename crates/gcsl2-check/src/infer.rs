@@ -30,12 +30,12 @@ use gcsl2_syntax::ast::{Arg, Expr, TypeExpr};
 
 use crate::expr::quoted;
 use crate::function::{BodySyntax, Given, Spreading, is_call_only, lambda_body, unparenthesized};
-use crate::ty::{FnTy, ObjectTy, TypeVar, spread_into};
+use crate::ty::{DeclId, FnTy, ObjectTy, TypeVar, spread_into};
 use crate::{Checker, Ty, Typed};
 
 /// What a call's arguments say about a type parameter: each type found,
 /// and where.
-pub(crate) type Found = HashMap<usize, Vec<(Ty, Span)>>;
+pub(crate) type Found = HashMap<DeclId, Vec<(Ty, Span)>>;
 
 impl Checker {
     /// The argument at `range`, if it was checked already to work out a
@@ -206,10 +206,10 @@ impl Checker {
 
         // Each type parameter takes the union of the types found for it, or
         // its bound if none was.
-        let mut map: HashMap<usize, Ty> = HashMap::new();
+        let mut map: HashMap<DeclId, Ty> = HashMap::new();
         let mut ok = true;
         for var in vars {
-            let candidates = found.remove(&var.id()).unwrap_or_default();
+            let candidates = found.remove(var.id()).unwrap_or_default();
             let at = candidates.first().map_or(span, |(_, at)| *at);
             let ty = if candidates.is_empty() {
                 var.bound().substitute(&map)
@@ -224,7 +224,7 @@ impl Checker {
                     Ty::Error
                 }
             };
-            map.insert(var.id(), ty);
+            map.insert(var.id().clone(), ty);
         }
         if !ok {
             return None;
@@ -314,7 +314,7 @@ impl Checker {
         }
         let types: Vec<Option<Ty>> = args.iter().map(|arg| self.type_expr(arg, true)).collect();
         let types: Vec<Ty> = types.into_iter().collect::<Option<_>>()?;
-        let mut map: HashMap<usize, Ty> = HashMap::new();
+        let mut map: HashMap<DeclId, Ty> = HashMap::new();
         let mut ok = true;
         for ((var, ty), written) in vars.iter().zip(types).zip(args) {
             let bound = var.bound().substitute(&map);
@@ -328,7 +328,7 @@ impl Checker {
                 ok = false;
                 Ty::Error
             });
-            map.insert(var.id(), ty);
+            map.insert(var.id().clone(), ty);
         }
         ok.then(|| Arc::new(instance(function, &map)))
     }
@@ -336,7 +336,7 @@ impl Checker {
 
 /// `function` with the type parameters in `map` replaced by their types,
 /// which is no longer generic.
-fn instance(function: &FnTy, map: &HashMap<usize, Ty>) -> FnTy {
+fn instance(function: &FnTy, map: &HashMap<DeclId, Ty>) -> FnTy {
     let substituted = Ty::Function(Arc::new(FnTy {
         type_params: Vec::new(),
         ..function.clone()
@@ -352,13 +352,13 @@ fn instance(function: &FnTy, map: &HashMap<usize, Ty>) -> FnTy {
 /// replaced by their union, and the others by `Any`: what a lambda is
 /// given where a parameter of type `ty` is, before every type is known.
 fn substitute_known(ty: &Ty, vars: &[Arc<TypeVar>], found: &Found) -> Ty {
-    let map: HashMap<usize, Ty> = vars
+    let map: HashMap<DeclId, Ty> = vars
         .iter()
         .map(|var| {
-            let ty = found.get(&var.id()).map_or(Ty::Any, |candidates| {
+            let ty = found.get(var.id()).map_or(Ty::Any, |candidates| {
                 Ty::union(candidates.iter().map(|(ty, _)| ty.clone()))
             });
-            (var.id(), ty)
+            (var.id().clone(), ty)
         })
         .collect();
     ty.substitute(&map)
@@ -377,7 +377,10 @@ pub(crate) fn unify(param: &Ty, arg: &Ty, vars: &[Arc<TypeVar>], found: &mut Fou
     }
     match param {
         Ty::Var(var) if vars.iter().any(|known| known.id() == var.id()) => {
-            found.entry(var.id()).or_default().push((arg.clone(), at));
+            found
+                .entry(var.id().clone())
+                .or_default()
+                .push((arg.clone(), at));
         }
         Ty::Named(named) if named.def.is_alias() => {
             let payload = named.payload().clone();

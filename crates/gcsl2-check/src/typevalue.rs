@@ -23,12 +23,12 @@ use gcsl2_runtime::types::{
 };
 
 use crate::named::{TypeBinding, shown_name};
-use crate::ty::{DefKind, NamedTy};
+use crate::ty::{DeclId, DefKind, NamedTy};
 use crate::{Checker, Ty, Typed};
 
 /// What a type parameter is, while a declaration's meaning is made: its
 /// place among the declaration's parameters.
-type Params = HashMap<usize, u32>;
+type Params = HashMap<DeclId, u32>;
 
 impl Checker {
     /// `ty` as a value, at `span`: a constant, whose type is the one type
@@ -134,7 +134,7 @@ impl Checker {
                     args,
                 }))
             }
-            Ty::Var(var) => RtType::Param(*params.get(&var.id())?),
+            Ty::Var(var) => RtType::Param(*params.get(var.id())?),
             Ty::Type(inner) => RtType::Type(Arc::new(each(self, inner)?)),
             Ty::Exact(inner) => RtType::Exact(Arc::new(each(self, inner)?)),
             Ty::Lambda(_) | Ty::Error => return None,
@@ -144,7 +144,7 @@ impl Checker {
     /// The place in the program's table of `def`, a type declaration,
     /// putting it there if it is not yet.
     fn rt_def(&mut self, def: &Arc<crate::ty::TypeDef>) -> u32 {
-        if let Some(index) = self.rt_defs.get(&def.id()) {
+        if let Some(index) = self.rt_defs.get(def.id()) {
             return *index;
         }
         let kind = match &def.kind {
@@ -153,7 +153,7 @@ impl Checker {
             DefKind::Distinct => {
                 TypeDefKind::Distinct(NamedTy::new(def.clone(), Vec::new()).mark().id)
             }
-            DefKind::Enum { .. } => TypeDefKind::Enum(def.id() as u64),
+            DefKind::Enum { .. } => TypeDefKind::Enum(def.mark_number()),
             DefKind::Member { family, .. } => {
                 let family_index = self.rt_def(family);
                 TypeDefKind::Member {
@@ -167,13 +167,16 @@ impl Checker {
             kind,
             target: RtType::Any,
         });
-        self.rt_defs.insert(def.id(), index);
+        self.rt_defs.insert(def.id().clone(), index);
         // Its meaning can refer to itself, which is now in the table.
         let params: Params = def
             .params
             .iter()
             .enumerate()
-            .map(|(position, param)| (param.id(), u32::try_from(position).expect("few parameters")))
+            .map(|(position, param)| {
+                let position = u32::try_from(position).expect("few parameters");
+                (param.id().clone(), position)
+            })
             .collect();
         let target = self.rt_type(&def.target(), &params).unwrap_or(RtType::Any);
         self.builder.set_type_def(index, target);

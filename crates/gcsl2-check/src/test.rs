@@ -27,7 +27,7 @@ use gcsl2_diagnostics::{Diagnostic, Span};
 use gcsl2_runtime::ir::{ContainsKind, NodeId, NodeKind, TypeTest};
 use gcsl2_runtime::{Int, Sequence, Value};
 
-use crate::ty::FnTy;
+use crate::ty::{DeclId, FnTy};
 use crate::{Checker, SlotAt, Ty};
 
 /// How a test of a value's type is made.
@@ -322,13 +322,13 @@ impl Checker {
 
 /// The name of a type parameter `ty` holds where a test would look at it,
 /// if it holds one.
-fn type_param(ty: &Ty, seen: &mut Vec<usize>) -> Option<std::sync::Arc<str>> {
+fn type_param(ty: &Ty, seen: &mut Vec<DeclId>) -> Option<std::sync::Arc<str>> {
     match ty {
         Ty::Named(named) if named.def.is_alias() => {
-            if seen.contains(&named.def.id()) {
+            if seen.contains(named.def.id()) {
                 return None;
             }
-            seen.push(named.def.id());
+            seen.push(named.def.id().clone());
             type_param(named.payload(), seen)
         }
         Ty::Var(var) => Some(var.name.clone()),
@@ -348,15 +348,15 @@ fn type_param(ty: &Ty, seen: &mut Vec<usize>) -> Option<std::sync::Arc<str>> {
 /// refers to itself through what a test looks at: an object's fields or a
 /// tuple's items. `path` holds the types that refer to themselves that it
 /// was reached through.
-fn endless(ty: &Ty, path: &mut Vec<usize>) -> bool {
+fn endless(ty: &Ty, path: &mut Vec<DeclId>) -> bool {
     match ty {
         Ty::Named(named) => {
             let id = named.def.id();
             if named.def.is_recursive() {
-                if path.contains(&id) {
+                if path.contains(id) {
                     return true;
                 }
-                path.push(id);
+                path.push(id.clone());
             }
             let found = endless(named.payload(), path);
             if named.def.is_recursive() {
@@ -382,14 +382,14 @@ fn holds_types(ty: &Ty) -> bool {
     holds_types_in(ty, &mut seen)
 }
 
-fn holds_types_in(ty: &Ty, seen: &mut Vec<usize>) -> bool {
+fn holds_types_in(ty: &Ty, seen: &mut Vec<DeclId>) -> bool {
     match ty {
         Ty::Type(_) | Ty::Exact(_) => true,
         Ty::Named(named) if named.def.is_alias() => {
-            if seen.contains(&named.def.id()) {
+            if seen.contains(named.def.id()) {
                 return false;
             }
-            seen.push(named.def.id());
+            seen.push(named.def.id().clone());
             holds_types_in(named.payload(), seen)
         }
         Ty::Union(members) | Ty::Tuple(members) => {

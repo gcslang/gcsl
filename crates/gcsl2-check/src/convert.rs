@@ -39,12 +39,12 @@ pub(crate) fn loses_mark(source: &Ty, target: &Ty) -> bool {
     };
     // A type parameter's value is of its bound, as `this` in a method is.
     let mut pending = vec![source.clone()];
-    let mut vars: Vec<usize> = Vec::new();
+    let mut vars: Vec<crate::ty::DeclId> = Vec::new();
     while let Some(ty) = pending.pop() {
         for member in ty.members().iter() {
             match member {
-                Ty::Var(var) if !vars.contains(&var.id()) => {
-                    vars.push(var.id());
+                Ty::Var(var) if !vars.contains(var.id()) => {
+                    vars.push(var.id().clone());
                     pending.push(var.bound().clone());
                 }
                 Ty::Named(named)

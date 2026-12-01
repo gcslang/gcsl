@@ -66,9 +66,9 @@ use gcsl2_syntax::name;
 
 use crate::expr::{Operand, quoted};
 use crate::function::{DefId, Owner};
-use crate::named::{Role, TypeBinding, shown_name};
+use crate::named::{TypeBinding, shown_name};
 use crate::test::Test;
-use crate::ty::{DefKind, FnTy, NamedTy, ParamTy, TypeDef, TypeVar};
+use crate::ty::{DeclId, DefKind, FnTy, NamedTy, ParamTy, Role, TypeDef, TypeVar};
 use crate::{Checker, SlotAt, Ty, Typed};
 
 /// A trait.
@@ -180,12 +180,12 @@ pub(crate) struct Candidate {
 pub(crate) struct MethodIndex {
     /// Those whose `impl`'s type is a distinct type, an enum or an
     /// explicit member, by its declaration's identity.
-    by_declaration: HashMap<usize, Vec<usize>>,
+    by_declaration: HashMap<DeclId, Vec<usize>>,
     /// The rest.
     others: Vec<usize>,
     /// Each candidate, by the declarations its `impl`'s type can fit as
     /// a distinct type, an enum or a member, unless it can fit any.
-    fitting: HashMap<usize, Vec<usize>>,
+    fitting: HashMap<DeclId, Vec<usize>>,
     /// Those whose `impl`'s type can fit any.
     fitting_any: Vec<usize>,
 }
@@ -210,7 +210,7 @@ fn merged<'a>(lists: impl IntoIterator<Item = &'a Vec<usize>>) -> Vec<usize> {
 /// following those are the only ones it can fit. A member of an implicit
 /// enum fits by its name, and a type that refers to itself by unfolding,
 /// so neither is followed.
-fn declarations_reached(ty: &Ty, found: &mut Vec<usize>, depth: usize) -> bool {
+fn declarations_reached(ty: &Ty, found: &mut Vec<DeclId>, depth: usize) -> bool {
     match ty {
         Ty::Error | Ty::Never => false,
         Ty::Union(members) => {
@@ -225,9 +225,9 @@ fn declarations_reached(ty: &Ty, found: &mut Vec<usize>, depth: usize) -> bool {
                 return false;
             }
             if !def.is_alias() {
-                found.push(def.id());
+                found.push(def.id().clone());
                 if let Some(family) = def.family() {
-                    found.push(family.id());
+                    found.push(family.id().clone());
                 }
             }
             declarations_reached(named.payload(), found, depth + 1)
@@ -238,14 +238,14 @@ fn declarations_reached(ty: &Ty, found: &mut Vec<usize>, depth: usize) -> bool {
 
 /// The declarations `ty` can fit, as [`declarations_reached`] finds them,
 /// or `None` if it could fit any.
-fn reached(ty: &Ty) -> Option<Vec<usize>> {
+fn reached(ty: &Ty) -> Option<Vec<DeclId>> {
     let mut found = Vec::new();
     declarations_reached(ty, &mut found, 0).then_some(found)
 }
 
 /// The declaration of `ty`, if it is a distinct type, an enum or an
 /// explicit member, which only what reaches it fits.
-fn nominal_declaration(ty: &Ty) -> Option<usize> {
+fn nominal_declaration(ty: &Ty) -> Option<&DeclId> {
     match ty {
         Ty::Named(named) if !named.def.is_alias() && !named.def.is_implicit() => {
             Some(named.def.id())
@@ -280,8 +280,8 @@ pub(crate) struct Dispatch {
     /// The parameters whose types mention `This`, with their types as the
     /// trait writes them.
     this_params: Vec<(usize, Ty)>,
-    /// The trait's `This`.
-    this_var: usize,
+    /// The trait's `This`, if `this_params` holds any.
+    this_var: Option<DeclId>,
     /// The type `This` stands for at the call.
     this_ty: Ty,
     /// The method, as errors name it.
@@ -314,7 +314,7 @@ impl Checker {
     /// [`resolve_trait`](Self::resolve_trait), once every type of the
     /// block is declared.
     pub(crate) fn declare_trait(&mut self, def: &Arc<TypeDef>, list: &MemberList, span: Span) {
-        let this = self.type_var_at(span, Role::TraitThis);
+        let this = self.type_var_at(span, Role::TraitThis, "This");
         this.set_bound(Ty::Named(Arc::new(NamedTy::new(def.clone(), Vec::new()))));
         let mut members: Vec<TraitMember> = Vec::new();
         for syntax in list.members() {
@@ -347,7 +347,7 @@ impl Checker {
                 continue;
             }
             let default = match syntax.body() {
-                Some(_) => self.declare_method(&syntax, Owner::Trait(def.id())),
+                Some(_) => self.declare_method(&syntax, Owner::Trait(def.id().clone())),
                 None => None,
             };
             members.push(TraitMember {
@@ -358,21 +358,21 @@ impl Checker {
                 default,
             });
         }
-        self.traits.insert(
-            def.id(),
-            TraitInfo {
-                def: def.clone(),
-                this,
-                members,
-                span,
-            },
-        );
+        let info = TraitInfo {
+            def: def.clone(),
+            this,
+            members,
+            span,
+        };
+        if self.traits.insert(def.id().clone(), info).is_none() {
+            self.trait_order.push(def.id().clone());
+        }
     }
 
     /// Works out the types of the members of the trait declared by `def`,
     /// which [`declare_trait`](Self::declare_trait) declared.
     pub(crate) fn resolve_trait(&mut self, def: &TypeDef) {
-        let Some(info) = self.traits.get(&def.id()) else {
+        let Some(info) = self.traits.get(def.id()) else {
             return;
         };
         let this = info.this.clone();
@@ -389,7 +389,7 @@ impl Checker {
             .map(|syntax| self.written_signature(syntax).map(Arc::new))
             .collect();
         self.scopes.scopes.pop();
-        let info = self.traits.get_mut(&def.id()).expect("declared above");
+        let info = self.traits.get_mut(def.id()).expect("declared above");
         for (member, ty) in info.members.iter_mut().zip(types) {
             member.ty = ty;
         }
@@ -479,7 +479,7 @@ impl Checker {
         if named.def.is_trait() {
             return Some(named.def.clone());
         }
-        self.enum_traits.get(&named.def.id()).cloned()
+        self.enum_traits.get(named.def.id()).cloned()
     }
 
     /// Records that `family`, an enum, is bounded by `trait_def`: each
@@ -491,9 +491,10 @@ impl Checker {
         trait_def: Arc<TypeDef>,
         span: Span,
     ) {
-        self.enum_traits.insert(family.id(), trait_def.clone());
+        self.enum_traits
+            .insert(family.id().clone(), trait_def.clone());
         let ty = Ty::Named(Arc::new(NamedTy::new(family.clone(), Vec::new())));
-        let this = self.type_var_at(span, Role::BoundThis);
+        let this = self.type_var_at(span, Role::BoundThis, "This");
         this.set_bound(ty.clone());
         self.impls.push(ImplInfo {
             trait_def: Some(trait_def),
@@ -634,19 +635,19 @@ impl Checker {
             );
             return;
         }
-        let bounds: HashMap<usize, Ty> = vars
+        let bounds: HashMap<DeclId, Ty> = vars
             .iter()
-            .map(|var| (var.id(), var.bound().clone()))
+            .map(|var| (var.id().clone(), var.bound().clone()))
             .collect();
         let bounded = ty.substitute(&bounds);
-        let this = self.type_var_at(span, Role::ImplThis);
+        let this = self.type_var_at(span, Role::ImplThis, "This");
         this.set_bound(ty.clone());
         let index = self.impls.len();
         // Found everywhere if it is written where its type or its trait is
         // declared.
         let unit = self.unit_at(self.scopes.scopes.len() - 1);
         let declared_here =
-            |def: &Arc<TypeDef>| unit.is_some() && self.type_units.get(&def.id()).copied() == unit;
+            |def: &Arc<TypeDef>| unit.is_some() && self.type_units.get(def.id()).copied() == unit;
         let own_type = match &ty {
             Ty::Named(named) => declared_here(&named.def),
             _ => false,
@@ -697,7 +698,7 @@ impl Checker {
 
     /// Declares `Debug` for every value, which the language provides.
     pub(crate) fn declare_native_debug(&mut self, debug: Arc<TypeDef>, span: Span) {
-        let this = self.type_var_at(span, Role::NativeThis);
+        let this = self.type_var_at(span, Role::NativeThis, "This");
         self.impls.push(ImplInfo {
             trait_def: Some(debug),
             ty: Ty::Any,
@@ -726,14 +727,14 @@ impl Checker {
     /// not implement them.
     pub(crate) fn finish_traits(&mut self) {
         // In the order they are declared, so that what is reported does not
-        // depend on a map's order.
-        let mut ids: Vec<usize> = self.traits.keys().copied().collect();
-        ids.sort_unstable();
+        // depend on a map's order. Which trait of a cycle of them is
+        // reported depends on it.
+        let ids = self.trait_order.clone();
         for id in &ids {
             let types: Vec<Ty> = self
                 .impls
                 .iter()
-                .filter(|info| info.trait_def.as_ref().is_some_and(|def| def.id() == *id))
+                .filter(|info| info.trait_def.as_ref().is_some_and(|def| def.id() == id))
                 .map(|info| info.bounded.clone())
                 .collect();
             let def = self.traits[id].def.clone();
@@ -741,7 +742,7 @@ impl Checker {
         }
         for id in &ids {
             let def = self.traits[id].def.clone();
-            if crate::named::unguarded(&def.target(), &mut vec![*id]) {
+            if crate::named::unguarded(&def.target(), &mut vec![id.clone()]) {
                 let span = self.traits[id].span;
                 self.report(
                     Diagnostic::error(
@@ -753,7 +754,7 @@ impl Checker {
                     ),
                 );
                 def.set_target(Ty::Error);
-            } else if crate::named::refers_to(&def.target(), *id, &mut Vec::new()) {
+            } else if crate::named::refers_to(&def.target(), id, &mut Vec::new()) {
                 def.set_recursive();
             }
         }
@@ -807,7 +808,7 @@ impl Checker {
             let Some(trait_def) = &info.trait_def else {
                 continue;
             };
-            let Some(trait_info) = self.traits.get(&trait_def.id()) else {
+            let Some(trait_info) = self.traits.get(trait_def.id()) else {
                 continue;
             };
             for member in &trait_info.members {
@@ -833,7 +834,11 @@ impl Checker {
                 for (place, candidate) in candidates.iter().enumerate() {
                     let bounded = &self.impls[candidate.index].bounded;
                     match nominal_declaration(bounded) {
-                        Some(id) => found.by_declaration.entry(id).or_default().push(place),
+                        Some(id) => found
+                            .by_declaration
+                            .entry(id.clone())
+                            .or_default()
+                            .push(place),
                         None => found.others.push(place),
                     }
                     match reached(bounded) {
@@ -863,13 +868,16 @@ impl Checker {
         // values only if one's type fits the other's, so only if one's
         // declaration is reached from the other's type: only those pairs,
         // and those with any other `impl`, are compared, in the same order.
-        let shapes: Vec<Option<(usize, Vec<usize>)>> = self
+        let shapes: Vec<Option<(DeclId, Vec<DeclId>)>> = self
             .impls
             .iter()
-            .map(|info| Some((nominal_declaration(&info.bounded)?, reached(&info.bounded)?)))
+            .map(|info| {
+                let id = nominal_declaration(&info.bounded)?.clone();
+                Some((id, reached(&info.bounded)?))
+            })
             .collect();
-        let mut by_declaration: HashMap<usize, Vec<usize>> = HashMap::new();
-        let mut reaching: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut by_declaration: HashMap<DeclId, Vec<usize>> = HashMap::new();
+        let mut reaching: HashMap<DeclId, Vec<usize>> = HashMap::new();
         let mut others: Vec<usize> = Vec::new();
         for (later, shape) in shapes.iter().enumerate() {
             let earlier_ones = match shape {
@@ -879,9 +887,9 @@ impl Checker {
                             .chain(ids.iter().filter_map(|id| by_declaration.get(id)))
                             .chain(reaching.get(id)),
                     );
-                    by_declaration.entry(*id).or_default().push(later);
+                    by_declaration.entry(id.clone()).or_default().push(later);
                     for reached in ids {
-                        reaching.entry(*reached).or_default().push(later);
+                        reaching.entry(reached.clone()).or_default().push(later);
                     }
                     found
                 }
@@ -993,8 +1001,8 @@ impl Checker {
     /// The first method, if any, of the trait `family`, an enum, is bounded
     /// by, that has no default.
     pub(crate) fn required_without_default(&self, family: &TypeDef) -> Option<Arc<str>> {
-        let trait_def = self.enum_traits.get(&family.id())?;
-        self.traits[&trait_def.id()]
+        let trait_def = self.enum_traits.get(family.id())?;
+        self.traits[trait_def.id()]
             .members
             .iter()
             .find(|member| member.default.is_none())
@@ -1021,12 +1029,12 @@ impl Checker {
         let trait_id = if def.is_trait() {
             def.id()
         } else {
-            match self.enum_traits.get(&def.id()) {
+            match self.enum_traits.get(def.id()) {
                 Some(bound) if decl.trait_members().is_some() => bound.id(),
                 _ => return,
             }
         };
-        let defaults: Vec<(DefId, Span)> = self.traits[&trait_id]
+        let defaults: Vec<(DefId, Span)> = self.traits[trait_id]
             .members
             .iter()
             .filter_map(|member| Some((member.default?, member.span)))
@@ -1048,10 +1056,10 @@ impl Checker {
         let Some(family) = member.family() else {
             return;
         };
-        let Some(trait_def) = self.enum_traits.get(&family.id()).cloned() else {
+        let Some(trait_def) = self.enum_traits.get(family.id()).cloned() else {
             return;
         };
-        let required: Vec<(Arc<str>, String)> = self.traits[&trait_def.id()]
+        let required: Vec<(Arc<str>, String)> = self.traits[trait_def.id()]
             .members
             .iter()
             .filter(|member| member.default.is_none())
@@ -1179,7 +1187,7 @@ impl Checker {
     ) {
         let trait_name = shown_name(&trait_def.name);
         let (trait_this, members): (Arc<TypeVar>, Vec<MemberSummary>) = {
-            let info = &self.traits[&trait_def.id()];
+            let info = &self.traits[trait_def.id()];
             (
                 info.this.clone(),
                 info.members
@@ -1230,11 +1238,11 @@ impl Checker {
                 continue;
             };
             // The trait's `This` is this `impl`'s.
-            let mut map: HashMap<usize, Ty> = HashMap::new();
-            map.insert(trait_this.id(), Ty::Var(impl_this.clone()));
+            let mut map: HashMap<DeclId, Ty> = HashMap::new();
+            map.insert(trait_this.id().clone(), Ty::Var(impl_this.clone()));
             if wanted.type_params.len() == given.type_params.len() {
                 for (theirs, mine) in wanted.type_params.iter().zip(&given.type_params) {
-                    map.insert(theirs.id(), Ty::Var(mine.clone()));
+                    map.insert(theirs.id().clone(), Ty::Var(mine.clone()));
                 }
             }
             let wanted = match Ty::Function(wanted.clone()).substitute(&map) {
@@ -1406,7 +1414,7 @@ impl Checker {
                 .collect();
             let inside: Vec<Candidate> = match &member {
                 Ty::Named(named) if matches!(named.def.kind, DefKind::Enum { .. }) => merged(
-                    std::iter::once(&index.fitting_any).chain(index.fitting.get(&named.def.id())),
+                    std::iter::once(&index.fitting_any).chain(index.fitting.get(named.def.id())),
                 )
                 .iter()
                 .filter(|place| passes(place))
@@ -1496,9 +1504,9 @@ impl Checker {
             return false;
         };
         self.enum_traits
-            .get(&named.def.id())
+            .get(named.def.id())
             .is_some_and(|trait_def| {
-                self.traits[&trait_def.id()]
+                self.traits[trait_def.id()]
                     .members
                     .iter()
                     .any(|member| &*member.name == name)
@@ -1632,15 +1640,15 @@ impl Checker {
             match bound {
                 Ty::Var(var) => bound = var.bound(),
                 Ty::Named(named) if named.def.is_trait() => break named.def.clone(),
-                Ty::Named(named) => break self.enum_traits.get(&named.def.id())?.clone(),
+                Ty::Named(named) => break self.enum_traits.get(named.def.id())?.clone(),
                 _ => return None,
             }
         };
-        let info = self.traits.get(&trait_def.id())?;
+        let info = self.traits.get(trait_def.id())?;
         let member = info.members.iter().find(|member| &*member.name == name)?;
         let member_ty = member.ty.clone()?;
         let mut map = HashMap::new();
-        map.insert(info.this.id(), this_type(ty));
+        map.insert(info.this.id().clone(), this_type(ty));
         match substitute_fn(&member_ty, &map) {
             Ty::Function(function) => Some((trait_def, function)),
             _ => None,
@@ -1758,11 +1766,11 @@ impl Checker {
         let info = &self.impls[candidate.index];
         let mut map = type_args(info, receiver, span);
         let this = this_type(receiver);
-        map.insert(info.this.id(), this.clone());
+        map.insert(info.this.id().clone(), this.clone());
         if let Some(trait_def) = &info.trait_def
-            && let Some(trait_info) = self.traits.get(&trait_def.id())
+            && let Some(trait_info) = self.traits.get(trait_def.id())
         {
-            map.insert(trait_info.this.id(), this);
+            map.insert(trait_info.this.id().clone(), this);
         }
         let function = substitute_fn(&function, &map);
         match function {
@@ -1878,18 +1886,22 @@ impl Checker {
     /// The parameters of the trait's member `name` whose types mention
     /// `This`, each with its type as the trait writes it, if `candidates`
     /// are all of one trait's `impl`s, and that trait's `This`.
-    fn this_params(&self, candidates: &[Candidate], name: &str) -> (usize, Vec<(usize, Ty)>) {
+    fn this_params(
+        &self,
+        candidates: &[Candidate],
+        name: &str,
+    ) -> (Option<DeclId>, Vec<(usize, Ty)>) {
         let Some(trait_def) = self.common_trait(candidates) else {
-            return (0, Vec::new());
+            return (None, Vec::new());
         };
-        let info = &self.traits[&trait_def.id()];
+        let info = &self.traits[trait_def.id()];
         let Some(ty) = info
             .members
             .iter()
             .find(|member| &*member.name == name)
             .and_then(|member| member.ty.clone())
         else {
-            return (0, Vec::new());
+            return (None, Vec::new());
         };
         let this = std::slice::from_ref(&info.this);
         let params = ty
@@ -1899,7 +1911,7 @@ impl Checker {
             .filter(|(_, param)| crate::infer::mentions(&param.ty, this))
             .map(|(index, param)| (index, param.ty.clone()))
             .collect();
-        (info.this.id(), params)
+        (Some(info.this.id().clone()), params)
     }
 
     /// The trait every one of `candidates` comes from an `impl` of, if
@@ -1929,7 +1941,7 @@ impl Checker {
         span: Span,
     ) -> Option<Arc<FnTy>> {
         if let Some(trait_def) = self.common_trait(candidates) {
-            let info = &self.traits[&trait_def.id()];
+            let info = &self.traits[trait_def.id()];
             if let Some(ty) = info
                 .members
                 .iter()
@@ -1937,7 +1949,7 @@ impl Checker {
                 .and_then(|member| member.ty.clone())
             {
                 let mut map = HashMap::new();
-                map.insert(info.this.id(), this_type(receiver));
+                map.insert(info.this.id().clone(), this_type(receiver));
                 return match substitute_fn(&ty, &map) {
                     Ty::Function(function) => Some(function),
                     _ => None,
@@ -2056,7 +2068,9 @@ impl Checker {
                 };
                 let at = |this: &Ty| {
                     let mut map = HashMap::new();
-                    map.insert(dispatch.this_var, this.clone());
+                    if let Some(var) = &dispatch.this_var {
+                        map.insert(var.clone(), this.clone());
+                    }
                     param_ty.substitute(&map)
                 };
                 let (wanted, given_ty) = (at(bounded), at(&dispatch.this_ty));
@@ -2263,17 +2277,17 @@ impl Checker {
 
 /// The types `info`'s type parameters take when it is given a value of
 /// type `receiver`: those `receiver` says, and their bounds for the rest.
-fn type_args(info: &ImplInfo, receiver: &Ty, span: Span) -> HashMap<usize, Ty> {
+fn type_args(info: &ImplInfo, receiver: &Ty, span: Span) -> HashMap<DeclId, Ty> {
     let mut found: crate::infer::Found = HashMap::new();
     crate::infer::unify(&info.ty, receiver, &info.vars, &mut found, span);
     info.vars
         .iter()
         .map(|var| {
-            let ty = found.get(&var.id()).map_or_else(
+            let ty = found.get(var.id()).map_or_else(
                 || var.bound().clone(),
                 |candidates| Ty::union(candidates.iter().map(|(ty, _)| ty.clone())),
             );
-            (var.id(), ty)
+            (var.id().clone(), ty)
         })
         .collect()
 }
@@ -2286,7 +2300,7 @@ fn this_type(receiver: &Ty) -> Ty {
 }
 
 /// `function` with the type parameters in `map` replaced.
-fn substitute_fn(function: &Arc<FnTy>, map: &HashMap<usize, Ty>) -> Ty {
+fn substitute_fn(function: &Arc<FnTy>, map: &HashMap<DeclId, Ty>) -> Ty {
     Ty::Function(function.clone()).substitute(map)
 }
 
@@ -2305,14 +2319,14 @@ fn found_by_value(ty: &Ty) -> bool {
 /// aliases, traits and type parameters taken as what they stand for.
 fn receiver_members(ty: &Ty) -> Vec<Ty> {
     let mut found = Vec::new();
-    let mut vars: Vec<usize> = Vec::new();
+    let mut vars: Vec<DeclId> = Vec::new();
     let mut pending = vec![ty.clone()];
     while let Some(ty) = pending.pop() {
         for member in ty.members().iter() {
             match member {
                 Ty::Var(var) => {
-                    if !vars.contains(&var.id()) {
-                        vars.push(var.id());
+                    if !vars.contains(var.id()) {
+                        vars.push(var.id().clone());
                         pending.push(var.bound().clone());
                     }
                 }

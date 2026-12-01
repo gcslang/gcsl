@@ -73,7 +73,9 @@ use gcsl2_syntax::{Parse, SyntaxNode};
 
 pub use module::{Declarations, Modules, Unit, UnitFile, UnitId, declarations};
 pub use shared::{Export, Member, Shared, export_of, exports_of, share};
-pub use ty::{DefKind, FnTy, Literal, NamedTy, ObjectTy, ParamTy, Ty, TypeDef, TypeVar};
+pub use ty::{
+    DeclId, DefKind, FnTy, Literal, NamedTy, ObjectTy, ParamTy, Role, Ty, TypeDef, TypeVar,
+};
 
 use crate::block::{BindingId, Scopes, Version};
 use crate::control::LoopContext;
@@ -298,6 +300,7 @@ impl Checker {
             // it.
             too_deep,
             traits: std::collections::HashMap::new(),
+            trait_order: Vec::new(),
             impls: Vec::new(),
             methods: std::collections::HashMap::new(),
             statics: std::collections::HashMap::new(),
@@ -423,13 +426,13 @@ pub(crate) struct Checker {
     unit_imports: std::collections::HashMap<Span, Vec<block::BindingId>>,
     /// The unit each type declared at a unit's top level is declared in,
     /// by its declaration's identity.
-    type_units: std::collections::HashMap<usize, UnitId>,
+    type_units: std::collections::HashMap<ty::DeclId, UnitId>,
     /// The units each file imports, anywhere in it: their extensions'
     /// `impl`s, and their enums' members, are in scope there.
     file_imports: std::collections::HashMap<FileId, std::collections::HashSet<UnitId>>,
     /// The sealed types, by their declarations' identities, with the unit
     /// that can make their values.
-    sealed: std::collections::HashMap<usize, Option<UnitId>>,
+    sealed: std::collections::HashMap<ty::DeclId, Option<UnitId>>,
     /// The unit of each file's host prelude, if its host gives it one.
     file_preludes: std::collections::HashMap<FileId, UnitId>,
     builder: ProgramBuilder,
@@ -501,11 +504,10 @@ pub(crate) struct Checker {
     /// written, so that one written once is one type however many times
     /// it is checked, as the body of a loop is: see
     /// [`Checker::type_def_at`].
-    declared_at: std::collections::HashMap<(Span, named::Role), named::Declared>,
-    /// The members of implicit enums, by their enums' identities and their
-    /// names: see [`Checker::implicit_member`].
-    implicit_members:
-        std::collections::HashMap<(usize, std::sync::Arc<str>), std::sync::Arc<ty::TypeDef>>,
+    declared_at: std::collections::HashMap<ty::DeclId, named::Declared>,
+    /// The members of implicit enums, by their identities, which are their
+    /// enums' and their names: see [`Checker::implicit_member`].
+    implicit_members: std::collections::HashMap<ty::DeclId, std::sync::Arc<ty::TypeDef>>,
     /// The conversions made for types that refer to themselves, and where
     /// each is in the program's table.
     recursive_coercions: Vec<(Ty, u32)>,
@@ -525,7 +527,7 @@ pub(crate) struct Checker {
     reported_clashes: Vec<(Option<Span>, Option<Span>)>,
     /// Where each type declaration is in the program's table, by its
     /// identity.
-    rt_defs: std::collections::HashMap<usize, u32>,
+    rt_defs: std::collections::HashMap<ty::DeclId, u32>,
     /// The pairs of types whose conversion is being worked out, for types
     /// that refer to themselves.
     coercing: Vec<(Ty, Ty)>,
@@ -535,7 +537,11 @@ pub(crate) struct Checker {
     /// Whether checking has nested too deeply, which is reported once.
     too_deep: bool,
     /// The traits declared, by their declarations' identities.
-    traits: std::collections::HashMap<usize, traits::TraitInfo>,
+    traits: std::collections::HashMap<ty::DeclId, traits::TraitInfo>,
+    /// The traits declared, in the order they were first declared, which
+    /// is the program's order of declarations, not of checking: see
+    /// [`Checker::finish_traits`].
+    trait_order: Vec<ty::DeclId>,
     /// Every `impl`: the prelude's, then the file's.
     impls: Vec<traits::ImplInfo>,
     /// The `impl`s that give a method of each name, once every `impl` is
@@ -549,7 +555,7 @@ pub(crate) struct Checker {
     statics: std::collections::HashMap<std::sync::Arc<str>, Vec<usize>>,
     /// The trait each enum bounded by one is bounded by, by the enum's
     /// identity.
-    enum_traits: std::collections::HashMap<usize, std::sync::Arc<ty::TypeDef>>,
+    enum_traits: std::collections::HashMap<ty::DeclId, std::sync::Arc<ty::TypeDef>>,
     /// Whether every `impl` is known, and so what each trait means.
     traits_ready: bool,
     /// The members of enums declared before that, to check then.
@@ -662,10 +668,10 @@ impl Checker {
             }
         }
         if let Some(error) = &self.prelude.error {
-            self.builder.set_error_family(error.id() as u64);
+            self.builder.set_error_family(error.mark_number());
         }
         if let Some(debug) = self.prelude.debug.clone() {
-            let span = self.traits[&debug.id()].span;
+            let span = self.traits[debug.id()].span;
             self.prelude_span = span;
             self.declare_native_debug(debug, span);
         }

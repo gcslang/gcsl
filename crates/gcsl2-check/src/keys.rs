@@ -24,7 +24,7 @@ use gcsl2_runtime::{Key, KeyFilter};
 use gcsl2_syntax::ast::Expr;
 
 use crate::expr::{Operand, quoted};
-use crate::ty::{Literal, ObjectTy, key_field_name};
+use crate::ty::{DeclId, Literal, ObjectTy, key_field_name};
 use crate::{Checker, Ty, Typed};
 
 /// Which keys a read through a computed key, or a loop over an object of
@@ -59,7 +59,7 @@ pub(crate) fn not_a_key(ty: &Ty) -> Option<Ty> {
     not_a_key_in(ty, &mut seen)
 }
 
-fn not_a_key_in(ty: &Ty, seen: &mut Vec<usize>) -> Option<Ty> {
+fn not_a_key_in(ty: &Ty, seen: &mut Vec<DeclId>) -> Option<Ty> {
     for member in ty.members().iter() {
         let found = match member {
             Ty::Int | Ty::Float | Ty::Bool | Ty::String | Ty::None | Ty::Literal(_) => None,
@@ -75,10 +75,10 @@ fn not_a_key_in(ty: &Ty, seen: &mut Vec<usize>) -> Option<Ty> {
                 .chain(object.spreads())
                 .find_map(|ty| not_a_key_in(ty, seen)),
             Ty::Named(named) => {
-                if seen.contains(&named.def.id()) {
+                if seen.contains(named.def.id()) {
                     None
                 } else {
-                    seen.push(named.def.id());
+                    seen.push(named.def.id().clone());
                     not_a_key_in(named.payload(), seen)
                 }
             }

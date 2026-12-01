@@ -29,6 +29,12 @@
 //! and an enum's member are types of their own: their values fit their
 //! payload's type, and only theirs fit them.
 //!
+//! A declaration is identified by where it is written, its [`DeclId`],
+//! not by when it was made, so that it is the same declaration however
+//! often, in whatever order and on whichever thread the code that declares
+//! it is checked. The marks of a distinct type's values, and of an enum's
+//! members', are numbered from it too: see [`TypeDef::mark_number`].
+//!
 //! A type that refers to itself makes a cycle of references, through its
 //! definition, which the checker breaks when it ends by clearing every
 //! definition's meaning. A type it returns can then be shown, but not
@@ -40,9 +46,10 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use gcsl2_diagnostics::Span;
 use gcsl2_runtime::ir::{CallShape, NumKind, ParamShape, TypeTest};
 use gcsl2_runtime::{FieldName, Int, Mark, MarkId, Shape, Value};
 use gcsl2_syntax::name;
@@ -157,11 +164,45 @@ pub enum DefKind {
     },
 }
 
+/// Which declaration a type, or a type parameter, is: where it is written.
+/// So it is the same however often, in whatever order, and on whichever
+/// thread the code that declares it is checked, and two declarations are
+/// the same exactly when their identities are.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum DeclId {
+    /// Written at this place, as this.
+    At(Span, Role),
+    /// The member of this name of the implicit enum declared at this
+    /// place, which has no declaration written: one for each enum and name.
+    Member(Span, Arc<str>),
+}
+
+/// What a declaration written at a place is: one place can declare more
+/// than one, as an enum written with a trait as its bound declares the
+/// enum, the trait and the trait's `This`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Role {
+    /// The type a declaration's name declares.
+    Type,
+    /// The trait written inline as an enum's bound.
+    InlineTrait,
+    /// A type parameter, written at its own place.
+    Param,
+    /// The `This` of a trait.
+    TraitThis,
+    /// The `This` of an `impl`.
+    ImplThis,
+    /// The `This` of the `impl` an enum's bound by a trait makes.
+    BoundThis,
+    /// The `This` of the language's `impl` of `Debug`.
+    NativeThis,
+}
+
 /// A type declaration: its name, its type parameters, what kind of type
 /// it is, and its meaning: what an alias names, a distinct type's or a
 /// member's payload, or an enum's bound.
 pub struct TypeDef {
-    id: usize,
+    id: DeclId,
     /// Its name as written, as in `Toolchain::C`.
     pub name: Arc<str>,
     /// Its type parameters.
@@ -174,18 +215,17 @@ pub struct TypeDef {
     recursive: AtomicBool,
 }
 
-static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
-
-fn next_id() -> usize {
-    NEXT_ID.fetch_add(1, Ordering::Relaxed)
-}
-
 impl TypeDef {
-    /// A declaration named `name`, with `params`, of `kind`, whose meaning
-    /// is set later.
-    pub(crate) fn new(name: Arc<str>, params: Vec<Arc<TypeVar>>, kind: DefKind) -> Self {
+    /// The declaration `id`, named `name`, with `params`, of `kind`, whose
+    /// meaning is set later.
+    pub(crate) fn new(
+        id: DeclId,
+        name: Arc<str>,
+        params: Vec<Arc<TypeVar>>,
+        kind: DefKind,
+    ) -> Self {
         Self {
-            id: next_id(),
+            id,
             name,
             params,
             kind,
@@ -201,7 +241,11 @@ impl TypeDef {
     /// its fields, as [`NamedTy::implicit`] makes it.
     pub(crate) fn implicit_member(family: Arc<TypeDef>, name: &str) -> TypeDef {
         let full = format!("{}::{name}", family.name);
+        let DeclId::At(at, Role::Type) = family.id else {
+            unreachable!("an enum is a type declaration")
+        };
         TypeDef::new(
+            DeclId::Member(at, name.into()),
             full.into(),
             Vec::new(),
             DefKind::Member {
@@ -224,8 +268,20 @@ impl TypeDef {
     }
 
     /// Which declaration it is.
-    pub fn id(&self) -> usize {
-        self.id
+    pub fn id(&self) -> &DeclId {
+        &self.id
+    }
+
+    /// The number its values' marks carry, and an enum's members' marks
+    /// carry for it: its file and where its name starts, which no other
+    /// type declaration of a program shares.
+    pub(crate) fn mark_number(&self) -> u64 {
+        match &self.id {
+            DeclId::At(span, Role::Type) => {
+                (u64::from(span.file.index()) << 32) | u64::from(u32::from(span.range.start()))
+            }
+            _ => unreachable!("only a type declaration's values are marked"),
+        }
     }
 
     /// Its meaning, with its parameters as they are: `Any` if it is not
@@ -293,7 +349,7 @@ impl TypeDef {
             .rsplit_once("::")
             .map_or(&*self.name, |(_, name)| name);
         MarkId::Member {
-            family: family.id as u64,
+            family: family.mark_number(),
             name: name.into(),
         }
     }
@@ -309,7 +365,7 @@ impl TypeDef {
 
 impl fmt::Debug for TypeDef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "TypeDef({} #{})", self.name, self.id)
+        write!(f, "TypeDef({} {:?})", self.name, self.id)
     }
 }
 
@@ -369,12 +425,12 @@ impl NamedTy {
             if self.def.params.is_empty() {
                 return target;
             }
-            let map: HashMap<usize, Ty> = self
+            let map: HashMap<DeclId, Ty> = self
                 .def
                 .params
                 .iter()
                 .zip(&self.args)
-                .map(|(param, arg)| (param.id, arg.clone()))
+                .map(|(param, arg)| (param.id.clone(), arg.clone()))
                 .collect();
             target.substitute(&map)
         })
@@ -388,9 +444,9 @@ impl NamedTy {
         match self.def.family() {
             Some(family) => TypeTest::Mark(self.def.member_mark(family)),
             None if matches!(self.def.kind, DefKind::Enum { .. }) => {
-                TypeTest::Family(self.def.id as u64)
+                TypeTest::Family(self.def.mark_number())
             }
-            None => TypeTest::Mark(MarkId::Distinct(self.def.id as u64)),
+            None => TypeTest::Mark(MarkId::Distinct(self.def.mark_number())),
         }
     }
 
@@ -398,7 +454,7 @@ impl NamedTy {
     pub(crate) fn mark(&self) -> Mark {
         let id = match self.def.family() {
             Some(family) => self.def.member_mark(family),
-            None => MarkId::Distinct(self.def.id as u64),
+            None => MarkId::Distinct(self.def.mark_number()),
         };
         Mark {
             id,
@@ -432,7 +488,7 @@ impl fmt::Debug for NamedTy {
 
 /// A type parameter: its name and the type it fits inside.
 pub struct TypeVar {
-    id: usize,
+    id: DeclId,
     /// Its name.
     pub name: Arc<str>,
     bound: OnceLock<Ty>,
@@ -442,10 +498,10 @@ pub struct TypeVar {
 }
 
 impl TypeVar {
-    /// A parameter named `name`, whose bound is set later.
-    pub(crate) fn new(name: Arc<str>) -> Self {
+    /// The parameter `id`, named `name`, whose bound is set later.
+    pub(crate) fn new(id: DeclId, name: Arc<str>) -> Self {
         Self {
-            id: next_id(),
+            id,
             name,
             bound: OnceLock::new(),
             spread: AtomicBool::new(false),
@@ -463,8 +519,8 @@ impl TypeVar {
     }
 
     /// Which parameter it is.
-    pub fn id(&self) -> usize {
-        self.id
+    pub fn id(&self) -> &DeclId {
+        &self.id
     }
 
     /// The type it fits inside: `Any` unless one is written.
@@ -487,7 +543,7 @@ impl Eq for TypeVar {}
 
 impl fmt::Debug for TypeVar {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Var({} #{})", self.name, self.id)
+        write!(f, "Var({} {:?})", self.name, self.id)
     }
 }
 
@@ -1019,7 +1075,7 @@ impl Ty {
 
     /// The type with each type parameter in `map`, by its identity,
     /// replaced by the type it maps to.
-    pub fn substitute(&self, map: &HashMap<usize, Ty>) -> Ty {
+    pub fn substitute(&self, map: &HashMap<DeclId, Ty>) -> Ty {
         let each = |ty: &Ty| ty.substitute(map);
         match self {
             Ty::Var(var) => map.get(&var.id).cloned().unwrap_or_else(|| self.clone()),
@@ -2135,22 +2191,64 @@ mod tests {
         Ty::Literal(Literal::Bool(value))
     }
 
+    /// A declaration is where it is written: made twice, as two
+    /// computations that each check it would make it, it is one type, its
+    /// values carry one mark, and so do its implicit members'.
+    #[test]
+    fn a_declaration_made_twice_is_one_type() {
+        let at = |file: u32, start: u32| {
+            gcsl2_diagnostics::Span::new(
+                gcsl2_diagnostics::FileId::from_index(file),
+                gcsl2_diagnostics::TextRange::empty(start.into()),
+            )
+        };
+        let make = |span, kind| {
+            Arc::new(TypeDef::new(
+                DeclId::At(span, Role::Type),
+                "Version".into(),
+                Vec::new(),
+                kind,
+            ))
+        };
+        let named = |def: &Arc<TypeDef>| NamedTy::new(def.clone(), Vec::new());
+        let (first, second) = (
+            make(at(1, 5), DefKind::Distinct),
+            make(at(1, 5), DefKind::Distinct),
+        );
+        assert_eq!(named(&first), named(&second));
+        assert_eq!(named(&first).mark(), named(&second).mark());
+        let elsewhere = make(at(2, 5), DefKind::Distinct);
+        assert_ne!(named(&first), named(&elsewhere));
+        assert_ne!(named(&first).mark(), named(&elsewhere).mark());
+        let (one, other) = (
+            make(at(1, 9), DefKind::Enum { implicit: true }),
+            make(at(1, 9), DefKind::Enum { implicit: true }),
+        );
+        let (one, other) = (
+            Arc::new(TypeDef::implicit_member(one, "A")),
+            Arc::new(TypeDef::implicit_member(other, "A")),
+        );
+        assert_eq!(one.id(), other.id());
+        assert_eq!(named(&one).mark(), named(&other).mark());
+    }
+
     /// A member of an implicit enum is its name and its fields, wherever
     /// each value of it is made.
     #[test]
     fn implicit_members_are_their_names_and_fields() {
-        let family = Arc::new(TypeDef::new(
-            "Problem".into(),
-            Vec::new(),
-            DefKind::Enum { implicit: true },
-        ));
-        let member = Arc::new(TypeDef::implicit_member(family, "A"));
         let at = |n: u32| {
             Some(gcsl2_diagnostics::Span::new(
                 gcsl2_diagnostics::FileId::from_index(0),
                 gcsl2_diagnostics::TextRange::empty(n.into()),
             ))
         };
+        let family = Arc::new(TypeDef::new(
+            DeclId::At(at(0).expect("a place"), Role::Type),
+            "Problem".into(),
+            Vec::new(),
+            DefKind::Enum { implicit: true },
+        ));
+        let member = Arc::new(TypeDef::implicit_member(family, "A"));
         let made = |payload: Ty, origin| {
             Ty::Named(Arc::new(NamedTy::implicit(member.clone(), payload, origin)))
         };

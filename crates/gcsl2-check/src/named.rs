@@ -36,7 +36,7 @@ use gcsl2_syntax::name;
 use crate::block::{BindingId, BindingInfo};
 use crate::expr::quoted;
 use crate::suggest::similar;
-use crate::ty::{DefKind, NamedTy, TypeDef, TypeVar};
+use crate::ty::{DeclId, DefKind, NamedTy, Role, TypeDef, TypeVar};
 use crate::{Checker, Ty, Typed};
 
 /// What a binding that names a type names.
@@ -52,26 +52,6 @@ pub(crate) enum TypeBinding {
     Decl(Arc<TypeDef>),
 }
 
-/// What a type, or a type parameter, made where it is written is: one
-/// place can make more than one.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Role {
-    /// The type a declaration's name declares.
-    Type,
-    /// The trait written inline as an enum's bound.
-    InlineTrait,
-    /// The type parameter of this name.
-    Param(Arc<str>),
-    /// The `This` of a trait.
-    TraitThis,
-    /// The `This` of an `impl`.
-    ImplThis,
-    /// The `This` of the `impl` an enum's bound by a trait makes.
-    BoundThis,
-    /// The `This` of the language's `impl` of `Debug`.
-    NativeThis,
-}
-
 /// A type or a type parameter, kept by where it is written.
 #[derive(Clone, Debug)]
 pub(crate) enum Declared {
@@ -80,22 +60,22 @@ pub(crate) enum Declared {
 }
 
 impl Checker {
-    /// The type declared at `span` as `role`, which `make` makes the first
-    /// time it is declared; and whether it was made now. See the [module
-    /// documentation](self).
+    /// The type declared at `span` as `role`, which `make` makes, given its
+    /// identity, the first time it is declared; and whether it was made
+    /// now. See the [module documentation](self).
     pub(crate) fn type_def_at(
         &mut self,
         span: Span,
         role: Role,
-        make: impl FnOnce() -> TypeDef,
+        make: impl FnOnce(DeclId) -> TypeDef,
     ) -> (Arc<TypeDef>, bool) {
-        if let Some(Declared::Type(def)) = self.declared_at.get(&(span, role.clone())) {
+        let id = DeclId::At(span, role);
+        if let Some(Declared::Type(def)) = self.declared_at.get(&id) {
             return (def.clone(), false);
         }
-        let def = Arc::new(make());
+        let def = Arc::new(make(id.clone()));
         self.type_defs.push(def.clone());
-        self.declared_at
-            .insert((span, role), Declared::Type(def.clone()));
+        self.declared_at.insert(id, Declared::Type(def.clone()));
         (def, true)
     }
 
@@ -103,25 +83,22 @@ impl Checker {
     /// each enum and name, wherever a value of it is made. See
     /// [`TypeDef::implicit_member`].
     pub(crate) fn implicit_member(&mut self, family: &Arc<TypeDef>, name: &str) -> Arc<TypeDef> {
+        let made = TypeDef::implicit_member(family.clone(), name);
         self.implicit_members
-            .entry((family.id(), name.into()))
-            .or_insert_with(|| Arc::new(TypeDef::implicit_member(family.clone(), name)))
+            .entry(made.id().clone())
+            .or_insert_with(|| Arc::new(made))
             .clone()
     }
 
-    /// The type parameter written at `span` as `role`: see
+    /// The type parameter named `name` written at `span` as `role`: see
     /// [`type_def_at`](Self::type_def_at).
-    pub(crate) fn type_var_at(&mut self, span: Span, role: Role) -> Arc<TypeVar> {
-        if let Some(Declared::Var(var)) = self.declared_at.get(&(span, role.clone())) {
+    pub(crate) fn type_var_at(&mut self, span: Span, role: Role, name: &str) -> Arc<TypeVar> {
+        let id = DeclId::At(span, role);
+        if let Some(Declared::Var(var)) = self.declared_at.get(&id) {
             return var.clone();
         }
-        let name: Arc<str> = match &role {
-            Role::Param(name) => name.clone(),
-            _ => "This".into(),
-        };
-        let var = Arc::new(TypeVar::new(name));
-        self.declared_at
-            .insert((span, role), Declared::Var(var.clone()));
+        let var = Arc::new(TypeVar::new(id.clone(), name.into()));
+        self.declared_at.insert(id, Declared::Var(var.clone()));
         var
     }
 }
@@ -138,7 +115,7 @@ pub(crate) struct PendingTypes {
     /// The members of enums, declared once their enums can be found.
     members: Vec<(TypeDecl, gcsl2_diagnostics::FileId)>,
     /// The traits written inline as enums' bounds, by their enums.
-    inline_traits: HashMap<usize, Arc<TypeDef>>,
+    inline_traits: HashMap<DeclId, Arc<TypeDef>>,
 }
 
 /// The built-in types, by name.
@@ -222,7 +199,7 @@ impl Checker {
     /// declared, if it is: an `impl` written there is found everywhere.
     fn note_type_unit(&mut self, def: &Arc<TypeDef>) {
         if let Some(unit) = self.unit_at(self.scopes.scopes.len() - 1) {
-            self.type_units.insert(def.id(), unit);
+            self.type_units.insert(def.id().clone(), unit);
         }
     }
 
@@ -252,7 +229,7 @@ impl Checker {
         // Where it can be made: its unit, or, inside a block that is not a
         // unit's top level, the unit around it.
         let unit = self.unit_stack.last().copied();
-        self.sealed.insert(def.id(), unit);
+        self.sealed.insert(def.id().clone(), unit);
     }
 
     /// Declares the type declarations among a block's `statements`, so that
@@ -276,7 +253,7 @@ impl Checker {
         let mut seen: HashMap<(Option<gcsl2_diagnostics::FileId>, Arc<str>), Span> = HashMap::new();
         let mut members: Vec<(TypeDecl, gcsl2_diagnostics::FileId)> = Vec::new();
         // The traits written inline as enums' bounds, by their enums.
-        let mut inline_traits: HashMap<usize, Arc<TypeDef>> = HashMap::new();
+        let mut inline_traits: HashMap<DeclId, Arc<TypeDef>> = HashMap::new();
         for (index, statement) in statements.iter().enumerate() {
             let Stmt::TypeDecl(decl) = statement else {
                 continue;
@@ -359,8 +336,8 @@ impl Checker {
             };
             let is_enum = matches!(kind, DefKind::Enum { .. });
             let distinct = matches!(kind, DefKind::Distinct);
-            let (def, _) = self.type_def_at(span, Role::Type, || {
-                TypeDef::new(name.clone(), params, kind)
+            let (def, _) = self.type_def_at(span, Role::Type, |id| {
+                TypeDef::new(id, name.clone(), params, kind)
             });
             self.note_type_unit(&def);
             self.note_sealed(decl, &def, distinct);
@@ -368,12 +345,12 @@ impl Checker {
                 if is_enum {
                     // A trait written as an enum's bound, which the enum's
                     // name stands for in an `impl`.
-                    let (bound, _) = self.type_def_at(span, Role::InlineTrait, || {
-                        TypeDef::new(name.clone(), Vec::new(), DefKind::Trait)
+                    let (bound, _) = self.type_def_at(span, Role::InlineTrait, |id| {
+                        TypeDef::new(id, name.clone(), Vec::new(), DefKind::Trait)
                     });
                     self.note_type_unit(&bound);
                     self.declare_trait(&bound, list, span);
-                    inline_traits.insert(def.id(), bound);
+                    inline_traits.insert(def.id().clone(), bound);
                 } else {
                     self.declare_trait(&def, list, span);
                 }
@@ -450,8 +427,9 @@ impl Checker {
                 continue;
             }
             seen.insert((None, name.clone()), span);
-            let (def, _) = self.type_def_at(span, Role::Type, || {
+            let (def, _) = self.type_def_at(span, Role::Type, |id| {
                 TypeDef::new(
+                    id,
                     name.clone(),
                     Vec::new(),
                     DefKind::Member {
@@ -492,7 +470,7 @@ impl Checker {
                 .names()
                 .first()
                 .map_or_else(|| self.span(decl.syntax()), |name| self.span(name.syntax()));
-            let bound_trait = match (inline_traits.get(&def.id()), &target) {
+            let bound_trait = match (inline_traits.get(def.id()), &target) {
                 (Some(bound), _) => {
                     self.resolve_trait(bound);
                     traits_declared.push(bound.clone());
@@ -556,7 +534,7 @@ impl Checker {
         }
         for (def, decl, file) in &declared {
             self.switch_file(*file);
-            if unguarded(&def.target(), &mut vec![def.id()]) {
+            if unguarded(&def.target(), &mut vec![def.id().clone()]) {
                 let span = decl
                     .names()
                     .first()
@@ -647,7 +625,7 @@ impl Checker {
                 continue;
             }
             let span = self.span(param.syntax());
-            vars.push(self.type_var_at(span, Role::Param(name)));
+            vars.push(self.type_var_at(span, Role::Param, &name));
         }
         vars
     }
@@ -673,10 +651,10 @@ impl Checker {
             let Some(var) = vars.iter().find(|var| *var.name == *name) else {
                 continue;
             };
-            if declared.contains(&var.id()) {
+            if declared.contains(var.id()) {
                 continue;
             }
-            declared.push(var.id());
+            declared.push(var.id().clone());
             let span = self.span(name_node.syntax());
             self.declare_type_binding(name.into(), span, TypeBinding::Plain(Ty::Var(var.clone())));
         }
@@ -979,11 +957,11 @@ impl Checker {
             Some(TypeBinding::List) => Some(Ty::List(Arc::new(checked[0].clone()))),
             Some(TypeBinding::Type) => Some(Ty::Type(Arc::new(checked[0].clone()))),
             Some(TypeBinding::Decl(def)) => {
-                let map: HashMap<usize, Ty> = def
+                let map: HashMap<DeclId, Ty> = def
                     .params
                     .iter()
                     .zip(&checked)
-                    .map(|(param, arg)| (param.id(), arg.clone()))
+                    .map(|(param, arg)| (param.id().clone(), arg.clone()))
                     .collect();
                 let mut ok = true;
                 for ((param, arg), written) in def.params.iter().zip(&checked).zip(args) {
@@ -1097,7 +1075,7 @@ impl Checker {
         }
         let mut units: Vec<crate::module::UnitId> = self
             .type_units
-            .get(&family.id())
+            .get(family.id())
             .copied()
             .into_iter()
             .collect();
@@ -1267,7 +1245,7 @@ impl Checker {
         }
         // A sealed type is made only where it is declared.
         if let Ty::Named(named) = ty.unfold()
-            && let Some(home) = self.sealed.get(&named.def.id()).copied()
+            && let Some(home) = self.sealed.get(named.def.id()).copied()
             && home != self.unit_stack.last().copied()
         {
             let at = expr
@@ -1276,7 +1254,7 @@ impl Checker {
             let name = named.def.name.clone();
             let constructor = self
                 .type_units
-                .get(&named.def.id())
+                .get(named.def.id())
                 .copied()
                 .and_then(|unit| self.unit_scope(unit).names.get(&name).copied())
                 .or_else(|| self.type_lookup(&name))
@@ -1662,17 +1640,17 @@ fn holds_trait(ty: &Ty) -> bool {
 /// Whether `ty` refers, outside any structure, to a declaration on `path`,
 /// the declarations it was reached through: whether unfolding it would
 /// never end.
-pub(crate) fn unguarded(ty: &Ty, path: &mut Vec<usize>) -> bool {
+pub(crate) fn unguarded(ty: &Ty, path: &mut Vec<DeclId>) -> bool {
     match ty {
         Ty::Union(members) => members.iter().any(|member| unguarded(member, path)),
         Ty::Named(named) => {
-            if path.contains(&named.def.id()) {
+            if path.contains(named.def.id()) {
                 return true;
             }
             if !named.def.is_resolved() {
                 return false;
             }
-            path.push(named.def.id());
+            path.push(named.def.id().clone());
             let found = unguarded(named.payload(), path);
             path.pop();
             found
@@ -1683,7 +1661,7 @@ pub(crate) fn unguarded(ty: &Ty, path: &mut Vec<usize>) -> bool {
 
 /// Whether `ty` refers to the declaration `id` anywhere, through the
 /// declarations it names, none of which is on `path` twice.
-pub(crate) fn refers_to(ty: &Ty, id: usize, path: &mut Vec<usize>) -> bool {
+pub(crate) fn refers_to(ty: &Ty, id: &DeclId, path: &mut Vec<DeclId>) -> bool {
     let mut each = |ty: &Ty| refers_to(ty, id, path);
     match ty {
         Ty::Named(named) => {
@@ -1693,12 +1671,12 @@ pub(crate) fn refers_to(ty: &Ty, id: usize, path: &mut Vec<usize>) -> bool {
             if named.args.iter().any(&mut each) {
                 return true;
             }
-            if path.contains(&named.def.id())
+            if path.contains(named.def.id())
                 || !(named.def.is_resolved() || named.def.is_implicit())
             {
                 return false;
             }
-            path.push(named.def.id());
+            path.push(named.def.id().clone());
             // A member of an implicit enum holds its fields itself.
             let target = if named.def.is_implicit() {
                 named.payload().clone()
