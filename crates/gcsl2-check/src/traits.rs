@@ -708,10 +708,17 @@ impl Checker {
                             b_span,
                         )
                         .with_label(a_span, "the other `impl`")
-                        .with_note(format!(
-                            "`{}` and `{}` share values, so a value of both would have two of each method",
-                            a.ty, b.ty
-                        ))
+                        .with_note(if a.bounded.same_as(&b.bounded) {
+                            format!(
+                                "both are for `{}`, so its values would have two of each method",
+                                b.ty
+                            )
+                        } else {
+                            format!(
+                                "`{}` and `{}` share values, so a value of both would have two of each method",
+                                a.ty, b.ty
+                            )
+                        })
                         .with_note(
                             "only an `impl` for a distinct type or an enum's member can be inside another's type: it is the more specific",
                         );
@@ -1118,6 +1125,19 @@ impl Checker {
 
     // Finding methods.
 
+    /// Whether `info`, an `impl`, is visible to the code being checked,
+    /// so that its methods are found.
+    ///
+    /// Where an `impl` is visible depends on modules, which are not built:
+    /// one in the file of its type or its trait is visible everywhere, and
+    /// any other only in its own file and the files that import it. Until
+    /// modules are built, every program is one file and the prelude, so
+    /// every `impl` is visible. The rules go here, and every search for a
+    /// method asks this.
+    fn visible(&self, _info: &ImplInfo) -> bool {
+        true
+    }
+
     /// The methods called `name` that values of type `ty` have, from the
     /// `impl`s `allowed` lets through.
     pub(crate) fn find_methods(
@@ -1134,7 +1154,7 @@ impl Checker {
             .copied()
             .filter(|candidate| {
                 let info = &self.impls[candidate.index];
-                !info.broken && allowed(info)
+                !info.broken && self.visible(info) && allowed(info)
             })
             .collect();
         if all.is_empty() {
@@ -1407,7 +1427,7 @@ impl Checker {
     /// has one.
     fn static_member(&mut self, ty: &Ty, name: &str, span: Span) -> Option<Typed> {
         let found = self.impls.iter().find_map(|info| {
-            if info.broken {
+            if info.broken || !self.visible(info) {
                 return None;
             }
             let method = info

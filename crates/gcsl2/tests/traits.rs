@@ -419,6 +419,7 @@ failures! {
     methods_of_one_name_neither_more_specific: "impl { x: Int } { fn a(): Int { 1 } }\nimpl { y: Int } { fn a(): Int { 2 } }\n1",
     impl_inside_a_block: "fn f() {\n    impl Int { fn a(): Int { 1 } }\n    1\n}\nf()",
     implementing_debug: "impl Debug for Int { fn debugString(): String { \"\" } }\n1",
+    impl_that_conflicts_with_the_preludes: "impl ToString for Int { fn toString(): String { \"x\" } }\n1",
     static_fn_using_this: "impl Int { static fn make(): Int { this } }\nInt.make()",
     static_fn_outside_an_impl: "static fn f() { 1 }\nf()",
     trait_member_without_a_result_type: "type T = trait { fn a() }\n1",

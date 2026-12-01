@@ -1,0 +1,17 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"impl ToString for Int { fn toString(): String { \\\"x\\\" } }\\n1\")"
+---
+error: two `impl`s of `ToString` apply to some of the same values
+   ╭▸ input:1:1
+   │
+ 1 │ impl ToString for Int { fn toString(): String { "x" } }
+   │ ━━━━━━━━━━━━━━━━━━━━━
+   │
+   ⸬  <prelude>:24:1
+   │
+24 │ impl ToString for Int {
+   │ ───────────────────── the other `impl`
+   │
+   ├ note: both are for `Int`, so its values would have two of each method
+   ╰ note: only an `impl` for a distinct type or an enum's member can be inside another's type: it is the more specific
