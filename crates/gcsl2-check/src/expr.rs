@@ -747,12 +747,12 @@ impl Checker {
     }
 
     /// Arithmetic. Integers stay integers, except under `/`; otherwise any
-    /// integer operand is converted to a float. `None` if an operand is not
-    /// a number.
+    /// integer operand is converted to a float, including one of type `Int
+    /// | Float`. `None` if an operand is not a number.
     fn arith(&mut self, op: ArithOp, operands: &Operands, span: Span) -> Option<Typed> {
-        let left = operands.left.ty.num_kind()?;
-        let right = operands.right.ty.num_kind()?;
-        if left == NumKind::Int && right == NumKind::Int {
+        let left = number_kind(&operands.left.ty)?;
+        let right = number_kind(&operands.right.ty)?;
+        if left == Some(NumKind::Int) && right == Some(NumKind::Int) {
             let ty = if op == ArithOp::Div {
                 Ty::Float
             } else {
@@ -771,8 +771,16 @@ impl Checker {
     }
 
     fn as_float(&mut self, operand: &Operand) -> NodeId {
-        match operand.ty.num_kind() {
-            Some(NumKind::Int) => self.add(NodeKind::IntToFloat(operand.node), operand.span),
+        match number_kind(&operand.ty) {
+            Some(Some(NumKind::Int)) => self.add(NodeKind::IntToFloat(operand.node), operand.span),
+            // An `Int | Float` is converted if it is an integer.
+            Some(None) => self.add(
+                NodeKind::Coerce(
+                    operand.node,
+                    std::sync::Arc::new(gcsl2_runtime::ir::Coercion::Float),
+                ),
+                operand.span,
+            ),
             _ => operand.node,
         }
     }
@@ -904,6 +912,19 @@ impl Checker {
 /// `name` quoted for a diagnostic's message: in backticks, as messages
 /// quote code. A name that needs backticks in source is shown with just
 /// those, which is also how it is written.
+/// The kind of number every value of `ty` is: `Some(Some(kind))` if they
+/// are all numbers of one kind, and `Some(None)` if they are of type `Int |
+/// Float`, which arithmetic takes as a float.
+fn number_kind(ty: &Ty) -> Option<Option<NumKind>> {
+    if let Some(kind) = ty.num_kind() {
+        return Some(Some(kind));
+    }
+    let widened = ty.operational().widen();
+    let members = widened.members();
+    let mixed = members.len() == 2 && members.contains(&Ty::Int) && members.contains(&Ty::Float);
+    mixed.then_some(None)
+}
+
 pub(crate) fn quoted(name: &str) -> String {
     let shown = name::display(name);
     if shown.starts_with('`') {

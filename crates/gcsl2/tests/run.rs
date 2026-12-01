@@ -103,6 +103,21 @@ fn float_arithmetic() {
 }
 
 #[test]
+fn arithmetic_on_an_int_or_a_float() {
+    // A value of type `Int | Float` is converted to a float, as an integer
+    // mixed with a float is.
+    values(&[
+        ("let x: Int | Float = 1\nx + 1", "2.0"),
+        ("let x: Int | Float = 2.5\nx + 1", "3.5"),
+        ("(if true { 1 } else { 2.5 }) + 1", "2.0"),
+        ("let x: Int | Float = 7\nx // 2", "3.0"),
+        ("let x: Int | Float = 3\n2 ** x", "8.0"),
+        ("let x: 1 | 2 | Float = 3.0\nx / 2", "1.5"),
+        ("let mut x = if true { 1 } else { 2.5 }\nx += 1\nx", "2.0"),
+    ]);
+}
+
+#[test]
 fn logical_operators() {
     values(&[
         ("true and false", "false"),
