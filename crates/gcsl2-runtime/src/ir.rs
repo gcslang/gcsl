@@ -2089,6 +2089,7 @@ impl ProgramBuilder {
     /// still open.
     pub fn finish(mut self, root: NodeId) -> Program {
         assert_eq!(self.open.len(), 1, "every body must be ended");
+        debug_assert_eq!(self.trials, 0, "every checkpoint is gone back to or kept");
         let root_body = self.node_bodies[root.0 as usize];
         assert_eq!(
             self.root_of(root_body),

@@ -196,6 +196,30 @@ mod tests {
     }
 
     #[test]
+    fn going_back_forgets_nodes_across_the_builders_chunks() {
+        // The builder keeps nodes in chunks of 4,096: go back from the
+        // middle of one chunk to the middle of another.
+        let mut builder = ProgramBuilder::new();
+        let mut sum = int(&mut builder, 0);
+        let add = |builder: &mut ProgramBuilder, sum: NodeId, n: usize| {
+            (0..n).fold(sum, |sum, _| {
+                let one = int(builder, 1);
+                builder.add(
+                    NodeKind::Arith(ArithOp::Add, NumKind::Int, sum, one),
+                    span(0),
+                )
+            })
+        };
+        sum = add(&mut builder, sum, 3_000);
+        let checkpoint = builder.checkpoint();
+        add(&mut builder, sum, 5_000);
+        builder.restore(checkpoint);
+        sum = add(&mut builder, sum, 2);
+        let value = evaluate(&builder.finish(sum)).unwrap();
+        assert_eq!(value.to_string(), "3002");
+    }
+
+    #[test]
     fn a_slot_nobody_needs_is_never_computed() {
         let mut builder = ProgramBuilder::new();
         let one = int(&mut builder, 1);
