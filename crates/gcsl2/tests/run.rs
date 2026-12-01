@@ -870,6 +870,46 @@ fn callables_given_to_call_only_parameters_run_in_place() {
 }
 
 #[test]
+fn functions_in_objects() {
+    let shape = "shape = {\n    width = 1\n    height = 2\n    fn area() { width * height }\n}\n";
+    programs(&[
+        // A function in an object reads the fields of the object it is
+        // called on, so a copy uses its own.
+        (
+            &format!("{shape}mine = {{ ...shape; width = 5 }}\nr = [shape.area(), mine.area()]\n"),
+            "{ shape = { width = 1; height = 2; area = <fn area> }; mine = { width = 5; height = 2; area = <fn area> }; r = [2, 10] }",
+        ),
+        // `this` names that object, and a function called from another in
+        // the same object is called on it too.
+        (
+            "o = { a = 3; fn get() { this.a }; fn twice() { get() * 2 } }\nx = [o.twice(), { ...o; a = 10 }.twice()]\n",
+            "{ o = { a = 3; get = <fn get>; twice = <fn twice> }; x = [6, 20] }",
+        ),
+        // Lambdas do not change what `this` is.
+        (
+            "o = { a = 2; fn f() { let g = () => this.a * 10\ng() } }\nx = { ...o; a = 4 }.f()\n",
+            "{ o = { a = 2; f = <fn f> }; x = 40 }",
+        ),
+        // A function read without being called stays bound to its object.
+        (
+            "o = { a = 1; fn get() { a } }\nlet f = { ...o; a = 7 }.get\nr = [f(), o.get()]\n",
+            "{ o = { a = 1; get = <fn get> }; r = [7, 1] }",
+        ),
+        // Called from its own block, it reads the fields above it there.
+        (
+            "o = { a = 1; fn get() { a }; b = get() }\n",
+            "{ o = { a = 1; get = <fn get>; b = 1 } }",
+        ),
+        // An object that loses fields keeps its functions reading the ones
+        // they need.
+        (
+            "o = { a = 1; fn get() { a } }\nlet s: { get: (): Int } = o\nr = s.get()\n",
+            "{ o = { a = 1; get = <fn get> }; r = 1 }",
+        ),
+    ]);
+}
+
+#[test]
 fn calls_are_lazy() {
     programs(&[
         // An argument the function never needs is never computed.
@@ -1388,6 +1428,9 @@ macro_rules! failures {
 }
 
 failures! {
+    this_outside_a_definition: "x = this",
+    this_in_a_definition_outside_an_object: "fn f() { this }\nf()",
+    function_in_an_object_sees_fields_widened: "o = { mode = \"debug\"; fn m() { mode } }\nx = match o.m() { \"debug\" => 1 }",
     call_only_parameter_returned: "fn keep(body: (): Int) { body }",
     call_only_parameter_called_by_a_stored_lambda: "fn g(h: (Int): Int) { let k = x => h(x)\nk(2) }",
     call_only_parameter_given_to_an_escaping_parameter: "fn store(escaping f: (): Int) { f }\nfn g(h: (): Int) { store(h) }",

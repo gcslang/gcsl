@@ -86,6 +86,9 @@ pub(crate) fn coercion(source: &Ty, target: &Ty, strip: bool) -> Option<Coercion
                     fields,
                 })
         }
+        // A function in an object that loses fields keeps reading the
+        // object it is taken from.
+        Ty::Function(_) if strip => Some(Coercion::Method),
         Ty::List(target_element) => {
             let element = source.as_list()?;
             coercion(&element, target_element, strip).map(|item| Coercion::List(Arc::new(item)))

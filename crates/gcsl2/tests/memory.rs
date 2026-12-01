@@ -72,6 +72,8 @@ fn nothing_is_kept_once_the_value_is_dropped() {
         "fn f(n: Int): Int { if n == 0 { 0 } else { 1 + f(n - 1) } }\nf(10000)",
         // Calls that change bindings in place free what they no longer need.
         "fn each(xs: List<Int>, body: (Int): {}) { for x in xs { body(x) } }\nlet mut t = 0\neach(for i in 0..1000 { i }) { x => t += x }\nt",
+        // Functions in objects, bound or not, free what they hold.
+        "o = { a = 1; fn get() { a } }\nx = for i in 0..1000 { { ...o; a = i }.get() }",
         // Converted values share the originals', and are freed with them.
         "let xs: List<{ a: Float }> = for i in 0..1000 { { a = i; b = i * 2 } }\nxs",
     ] {

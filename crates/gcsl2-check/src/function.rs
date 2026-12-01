@@ -130,6 +130,22 @@ pub(crate) struct Callable {
     changes: Vec<BindingId>,
     /// Whether it runs in place.
     in_place: bool,
+    /// Whether it is a definition, rather than a lambda.
+    def: bool,
+    /// For a definition in an object block, the object it is called on.
+    this: Option<This>,
+}
+
+/// The object a function in an object is called on, as its body sees it.
+#[derive(Clone)]
+pub(crate) struct This {
+    /// The scope of the object block it is defined in.
+    scope: usize,
+    /// The slot holding the object.
+    slot: SlotAt,
+    /// The object's type: the block's fields above the definition,
+    /// widened, since a copy of the object may have replaced them.
+    ty: Ty,
 }
 
 /// What a callable's body is.
@@ -169,6 +185,8 @@ struct FunctionSpec {
     inferred: Vec<Option<Ty>>,
     /// Whether it is checked on trial, to find those types.
     probing: bool,
+    /// For a definition in an object block, the scope of the block.
+    method: Option<usize>,
     /// For a lambda given to a call-only parameter that changes bindings
     /// from outside it, those bindings, with their types at its start.
     /// Their values are its last input, and it gives their new ones with
@@ -444,6 +462,7 @@ impl Checker {
             def: Some(id),
             inferred: Vec::new(),
             probing: false,
+            method: self.scopes.scopes[scope].object.then_some(scope),
             carried: Vec::new(),
             span: self.span(syntax.syntax()),
         };
@@ -493,12 +512,20 @@ impl Checker {
             .depth()
             .checked_sub(self.defs[id.0].depth)
             .expect("a definition is used inside its block");
+        // A function in an object called from another in the same object is
+        // called on the same object.
+        let def_scope = self.defs[id.0].scope;
+        let this = self
+            .this()
+            .filter(|this| this.scope == def_scope && self.scopes.scopes[def_scope].object)
+            .map(|this| this.slot);
+        let this = this.map(|slot| self.slot_ref(slot));
         let node = self.add(
             NodeKind::Closure {
                 body,
                 up: u32::try_from(up).expect("bodies nest fewer than 2 ** 32 deep"),
                 name: self.defs[id.0].name.clone(),
-                this: None,
+                this,
             },
             span,
         );
@@ -656,20 +683,32 @@ impl Checker {
             .collect();
         let states = call_only.iter().filter(|call_only| **call_only).count();
         let stateful = !spec.carried.is_empty();
+        // A function in an object takes the object it is called on first.
+        let first = usize::from(spec.method.is_some());
         let body = self
             .builder
-            .begin_body(params.len() + states + usize::from(stateful));
+            .begin_body(first + params.len() + states + usize::from(stateful));
         if stateful {
             self.builder.set_stateful();
         }
+        if spec.method.is_some() {
+            self.builder.set_method();
+        }
         let depth = self.builder.depth();
+        let this = spec
+            .method
+            .map(|scope| self.this_input(scope, depth, spec.span));
         self.scopes.push();
         let scope = self.scopes.scopes.len() - 1;
         self.callables.push(Callable {
             scope,
-            reads: Vec::new(),
+            reads: this
+                .as_ref()
+                .map_or_else(Vec::new, |(_, reads)| reads.clone()),
             changes: spec.carried.iter().map(|(id, _)| *id).collect(),
             in_place: stateful,
+            def: spec.def.is_some(),
+            this: this.map(|(this, _)| this),
         });
         let outer_loops =
             std::mem::replace(&mut self.loops, vec![LoopContext::callable(Vec::new())]);
@@ -683,7 +722,7 @@ impl Checker {
             if stateful {
                 let state = SlotAt {
                     depth,
-                    slot: this.builder.input(params.len() + states),
+                    slot: this.builder.input(first + params.len() + states),
                 };
                 for (index, (id, ty)) in spec.carried.iter().enumerate() {
                     let state_node = this.load(state, spec.span);
@@ -696,12 +735,12 @@ impl Checker {
                     carried.push((*id, slot));
                 }
             }
-            let mut state_index = params.len();
+            let mut state_index = first + params.len();
             for (index, param) in params.iter().enumerate() {
                 let span = this.span(param.syntax());
                 let input = SlotAt {
                     depth,
-                    slot: this.builder.input(index),
+                    slot: this.builder.input(first + index),
                 };
                 let rest = param.rest().is_some();
                 if let Some(first) = rest_seen {
@@ -747,7 +786,7 @@ impl Checker {
                     match converted.node {
                         Some(node) => {
                             let slot = this.slot(node);
-                            this.builder.set_default(index, slot.slot);
+                            this.builder.set_default(first + index, slot.slot);
                         }
                         None => ok = false,
                     }
@@ -992,6 +1031,119 @@ impl Checker {
         (checked, callable.reads, left)
     }
 
+    /// The first input of a function in the object block whose scope is
+    /// `scope`, whose body is the current one, `depth` bodies deep: the
+    /// object it is called on. A function called without one, as it is
+    /// from its own block, is given an object of the fields declared above
+    /// it, with their values there. Returns it, with the reads of those
+    /// fields, which must still be what they are where it is declared.
+    fn this_input(&mut self, scope: usize, depth: usize, span: Span) -> (This, Vec<OuterRead>) {
+        let fields = self.this_fields(scope);
+        let mut sources = Vec::with_capacity(fields.len());
+        let mut reads = Vec::new();
+        for (name, _, place) in &fields {
+            let slot = match place {
+                crate::block::ThisField::Slot(slot, id) => {
+                    reads.push(OuterRead {
+                        name: name.clone(),
+                        binding: *id,
+                        seq: self.scopes.bindings[id.0].current.seq,
+                        span,
+                    });
+                    *slot
+                }
+                crate::block::ThisField::Spread { object, hint } => {
+                    let object = self.load(*object, span);
+                    let node = self.add(
+                        NodeKind::FieldNamed {
+                            object,
+                            name: name.clone(),
+                            hint: *hint,
+                            bind: false,
+                        },
+                        span,
+                    );
+                    self.slot(node)
+                }
+            };
+            sources.push(gcsl2_runtime::ir::FieldSource::Slot(self.slot_ref(slot)));
+        }
+        let ty = ObjectTy::new(
+            fields
+                .iter()
+                .map(|(name, ty, _)| (name.clone(), ty.clone()))
+                .collect(),
+        );
+        let node = self.add(
+            NodeKind::Object(gcsl2_runtime::ir::ObjectNode {
+                shape: Arc::new(ty.shape()),
+                spreads: Vec::new(),
+                fields: sources,
+            }),
+            span,
+        );
+        let default = self.slot(node);
+        self.builder.set_default(0, default.slot);
+        let this = This {
+            scope,
+            slot: SlotAt {
+                depth,
+                slot: self.builder.input(0),
+            },
+            ty: Ty::Object(Arc::new(ty)),
+        };
+        (this, reads)
+    }
+
+    /// The object the nearest enclosing definition was called on, if it
+    /// is a function in an object: lambdas do not change it.
+    pub(crate) fn this(&self) -> Option<&This> {
+        let def = self.callables.iter().rev().find(|callable| callable.def)?;
+        def.this.as_ref()
+    }
+
+    /// `this`.
+    pub(crate) fn this_expr(&mut self, span: Span) -> Typed {
+        let Some(this) = self.this().cloned() else {
+            self.report(Diagnostic::error(
+                "`this` can only be used in a definition in an object",
+                span,
+            ));
+            return Typed::ERROR;
+        };
+        Typed::new(self.load(this.slot, span), this.ty)
+    }
+
+    /// A read, at `span`, of field `name` of the object a function in an
+    /// object is called on, if `id`, found in scope `found`, is such a
+    /// field: it is read from that object, so that a copy of the object
+    /// made with a spread gives its own value.
+    pub(crate) fn field_through_this(
+        &mut self,
+        name: &str,
+        id: BindingId,
+        found: usize,
+        span: Span,
+    ) -> Option<Typed> {
+        let this = self.this()?.clone();
+        let binding = &self.scopes.bindings[id.0];
+        if found != this.scope || binding.local || binding.def.is_some() {
+            return None;
+        }
+        let ty = this.ty.field(name)?;
+        let object = self.load(this.slot, span);
+        let node = self.add(
+            NodeKind::FieldNamed {
+                object,
+                name: name.into(),
+                hint: crate::block::field_hint(&this.ty, name),
+                bind: crate::block::has_function(&ty),
+            },
+            span,
+        );
+        Some(Typed::new(node, ty))
+    }
+
     /// Declares the hidden binding that holds the state of call-only
     /// parameter `param`, whose value at the body's start is in `input`.
     /// Returns it.
@@ -1147,6 +1299,7 @@ impl Checker {
                 def: None,
                 inferred: Vec::new(),
                 probing: true,
+                method: None,
                 carried: carried.clone(),
                 span,
             };
@@ -1170,6 +1323,7 @@ impl Checker {
             def: None,
             inferred,
             probing: false,
+            method: None,
             carried,
             span,
         };
@@ -2200,6 +2354,7 @@ fn join_names(names: &[String]) -> String {
 pub(crate) fn full_coercion(ty: &Ty) -> Option<Coercion> {
     match ty {
         Ty::Float => Some(Coercion::Float),
+        Ty::Function(_) => Some(Coercion::Method),
         Ty::Object(object) => {
             let fields = object
                 .fields()

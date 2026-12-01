@@ -50,6 +50,9 @@ struct FunctionData {
     /// The object it is bound to, if it is a function in an object that
     /// was read from one.
     this: Option<Lazy>,
+    /// Whether it is a function in an object, which reads that object's
+    /// fields.
+    method: bool,
 }
 
 impl Drop for FunctionData {
@@ -66,13 +69,31 @@ impl Function {
         body: BodyId,
         outer: Box<[Lazy]>,
         this: Option<Lazy>,
+        method: bool,
     ) -> Self {
         Self(Arc::new(FunctionData {
             name,
             body,
             outer,
             this,
+            method,
         }))
+    }
+
+    /// The same function, bound to `object`, if it is a function in an
+    /// object that is not bound yet: one read from an object stays bound
+    /// to it.
+    pub(crate) fn bind(&self, object: &Lazy) -> Option<Self> {
+        if !self.0.method || self.0.this.is_some() {
+            return None;
+        }
+        Some(Self::new(
+            self.0.name.clone(),
+            self.0.body,
+            self.0.outer.clone(),
+            Some(object.clone()),
+            true,
+        ))
     }
 
     /// Its name.

@@ -117,6 +117,9 @@ enum Task {
     Convert(Arc<Coercion>, Span),
     /// Fail with this error.
     Fail(EvalError),
+    /// Take the value on the top of the value stack and push it, bound to
+    /// the object if it is a function in an object that is not bound.
+    Bind(Lazy),
     /// Take the function on the top of the value stack and call it, as
     /// call node `NodeId` asks.
     Call(NodeId),
@@ -287,7 +290,9 @@ impl<'p> Machine<'p> {
                 }
                 Task::GetItem(id) => self.get_item(id)?,
                 Task::GetFieldNamed(id) => {
-                    let NodeKind::FieldNamed { name, hint, .. } = &self.program.node(id).kind
+                    let NodeKind::FieldNamed {
+                        name, hint, bind, ..
+                    } = &self.program.node(id).kind
                     else {
                         unreachable!("only `FieldNamed` reads a field by name");
                     };
@@ -297,7 +302,21 @@ impl<'p> Machine<'p> {
                     let index = field_index(&object, name, *hint)
                         .expect("the checker guarantees the field");
                     let lazy = object.fields()[index].clone();
+                    if *bind {
+                        self.tasks
+                            .push(Task::Bind(Lazy::done(Value::Object(object))));
+                    }
                     self.force(&lazy);
+                }
+                Task::Bind(object) => {
+                    let value = self.pop();
+                    let value = match &value {
+                        Value::Function(function) => {
+                            function.bind(&object).map_or(value, Value::Function)
+                        }
+                        _ => value,
+                    };
+                    self.values.push(value);
                 }
                 Task::MatchFrom(id, from, value) => self.match_from(id, from, value),
                 Task::Fail(error) => return Err(error),
@@ -703,6 +722,19 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::Convert(coercion, span));
                 self.force(&source);
             }
+            State::Bind {
+                source,
+                object,
+                span,
+            } => {
+                let source = source.take().expect("a value being bound has its source");
+                let (object, span) = (object.clone(), *span);
+                *state = State::Running(span);
+                drop(state);
+                self.tasks.push(Task::Fill(lazy.clone()));
+                self.tasks.push(Task::Bind(object));
+                self.force(&source);
+            }
             State::Call {
                 function,
                 inputs,
@@ -1097,11 +1129,13 @@ impl<'p> Machine<'p> {
                     })
                     .collect();
                 let this = this.map(|slot| env.slot(slot).clone());
+                let method = program.body(*body).is_method();
                 Ok(Value::Function(Function::new(
                     name.clone(),
                     *body,
                     outer,
                     this,
+                    method,
                 )))
             }
             NodeKind::Coerce(_, coercion) => {
@@ -1252,6 +1286,11 @@ fn convert(coercion: &Coercion, value: Value, span: Span) -> Result<Value, EvalE
                         .expect("the checker guarantees the field");
                     let lazy = object.fields()[index].clone();
                     match field {
+                        // A function in the object keeps reading the object
+                        // it is taken from.
+                        Some(field) if matches!(**field, Coercion::Method) => {
+                            Lazy::bind(lazy, Lazy::done(Value::Object(object.clone())), span)
+                        }
                         Some(field) => Lazy::coerce(lazy, field.clone(), span),
                         None => lazy,
                     }

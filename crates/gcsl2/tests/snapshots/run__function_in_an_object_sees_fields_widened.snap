@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"o = { mode = \\\"debug\\\"; fn m() { mode } }\\nx = match o.m() { \\\"debug\\\" => 1 }\")"
+---
+error: this `match` does not handle every value
+  ╭▸ input:2:11
+  │
+2 │ x = match o.m() { "debug" => 1 }
+  │           ━━━━━ this can also be `String`
+  │
+  ╰ help: add an arm for what is missing, or an `else` arm

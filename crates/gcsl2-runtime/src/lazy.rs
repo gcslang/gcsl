@@ -69,6 +69,13 @@ pub(crate) enum State {
         inputs: Vec<Option<Lazy>>,
         span: Span,
     },
+    /// Not computed: `source`, and if that is a function in an object that
+    /// is not bound, bound to `object`. Reported at `span`.
+    Bind {
+        source: Option<Lazy>,
+        object: Lazy,
+        span: Span,
+    },
     /// Being computed, by the code at the span.
     Running(Span),
     /// Computed.
@@ -83,6 +90,7 @@ impl Drop for State {
             State::Call { inputs, .. } => {
                 dismantle(std::mem::take(inputs).into_iter().flatten().collect());
             }
+            State::Bind { source, .. } => dismantle(source.take().into_iter().collect()),
             State::Running(_) | State::Done(_) => {}
         }
     }
@@ -123,6 +131,16 @@ impl Lazy {
         })
     }
 
+    /// `source`, bound to `object` if it is a function in an object that is
+    /// not bound, when it is first needed.
+    pub(crate) fn bind(source: Lazy, object: Lazy, span: Span) -> Self {
+        Self::new(State::Bind {
+            source: Some(source),
+            object,
+            span,
+        })
+    }
+
     /// `source`, converted with `coercion` when it is first needed.
     pub(crate) fn coerce(source: Lazy, coercion: Arc<Coercion>, span: Span) -> Self {
         Self::new(State::Coerce {
@@ -154,6 +172,7 @@ impl Lazy {
             State::Pending { .. }
             | State::Coerce { .. }
             | State::Call { .. }
+            | State::Bind { .. }
             | State::Running(_) => None,
         }
     }
@@ -183,6 +202,7 @@ impl fmt::Debug for Lazy {
             Ok(State::Pending { slot, .. }) => write!(f, "Lazy(pending {slot:?})"),
             Ok(State::Coerce { .. }) => f.write_str("Lazy(converting)"),
             Ok(State::Call { .. }) => f.write_str("Lazy(call)"),
+            Ok(State::Bind { .. }) => f.write_str("Lazy(binding)"),
             Ok(State::Running(_)) => f.write_str("Lazy(running)"),
             Err(_) => f.write_str("Lazy(locked)"),
         }
@@ -210,6 +230,7 @@ pub(crate) fn dismantle(mut values: Vec<Lazy>) {
             State::Call { inputs, .. } => {
                 values.extend(std::mem::take(inputs).into_iter().flatten())
             }
+            State::Bind { source, .. } => values.extend(source.take()),
             State::Done(value) => {
                 values.extend(std::mem::replace(value, Value::None).into_parts());
             }

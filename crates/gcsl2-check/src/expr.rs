@@ -65,13 +65,7 @@ impl Checker {
             Expr::Call(call) => self.call(call),
             Expr::Lambda(lambda) => self.lambda(lambda, None),
             Expr::Return(expr) => self.return_expr(expr, control),
-            Expr::This(expr) => {
-                self.report(Diagnostic::error(
-                    "`this` can only be used in a definition in an object",
-                    self.span(expr.syntax()),
-                ));
-                Typed::ERROR
-            }
+            Expr::This(expr) => self.this_expr(self.span(expr.syntax())),
         }
     }
 
@@ -335,6 +329,8 @@ impl Checker {
                 object: object.node,
                 name: name.into(),
                 hint: u32::try_from(hint).expect("objects have fewer than 2 ** 32 fields"),
+                // A function in an object read from it stays bound to it.
+                bind: crate::block::has_function(&ty),
             },
             span,
         );

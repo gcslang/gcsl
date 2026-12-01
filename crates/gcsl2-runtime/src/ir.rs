@@ -454,6 +454,10 @@ pub enum Coercion {
     List(Arc<Coercion>),
     /// The items of a list of known length, each converted if it says.
     Tuple(Vec<Option<Arc<Coercion>>>),
+    /// A function in an object, as a field of an object that is converted:
+    /// bound to the object it is converted from, so that it reads that
+    /// object's fields, which the new object may lack.
+    Method,
     /// One of several, chosen by the value: `Float` for an integer; for a
     /// list, a `Tuple` of its length, otherwise a `List`; for an object, the
     /// `Object` with the most fields that the object has every one of.
@@ -587,6 +591,9 @@ pub enum NodeKind {
     /// name because objects of one type can hold their fields in
     /// different orders, as the members of a union do. `hint` is where the
     /// field usually is, which is looked at first.
+    ///
+    /// If `bind` is set, a function in an object that is read, and is not
+    /// bound, is bound to the object it is read from.
     FieldNamed {
         /// The object.
         object: NodeId,
@@ -594,6 +601,8 @@ pub enum NodeKind {
         name: Arc<str>,
         /// Where the field usually is.
         hint: u32,
+        /// Whether a function in an object read is bound to it.
+        bind: bool,
     },
     /// A value converted to the type it is given; see [`Coercion`].
     Coerce(NodeId, Arc<Coercion>),

@@ -323,6 +323,29 @@ impl Checker {
         }
     }
 
+    /// The fields of the block whose scope is `scope`, so far: each one's
+    /// name, its type widened, and where its value is, as a function in the
+    /// block's object reads them. A field whose value is wrong is left out.
+    pub(crate) fn this_fields(&self, scope: usize) -> Vec<(Arc<str>, Ty, ThisField)> {
+        let scope_info = &self.scopes.scopes[scope];
+        scope_info
+            .fields
+            .iter()
+            .filter_map(|field| {
+                let place = match field.source {
+                    Source::Binding(id) => {
+                        ThisField::Slot(self.scopes.bindings[id.0].current.slot?, id)
+                    }
+                    Source::Spread { spread, field } => ThisField::Spread {
+                        object: scope_info.spreads[spread].slot?,
+                        hint: u32::try_from(field).expect("fewer than 2 ** 32 fields"),
+                    },
+                };
+                Some((field.name.clone(), self.field_ty(field).widen(), place))
+            })
+            .collect()
+    }
+
     /// The object of the current block's fields, which may have none.
     fn object(&mut self, span: Span) -> Typed {
         let scope = self.scopes.scopes.last().expect("a block is being checked");
@@ -670,6 +693,7 @@ impl Checker {
                                     object,
                                     name: text.as_str().into(),
                                     hint: field_hint(&ty, &text),
+                                    bind: has_function(&field_ty),
                                 },
                                 name_span,
                             );
@@ -1185,6 +1209,7 @@ impl Checker {
                                 object,
                                 name: name.clone(),
                                 hint,
+                                bind: false,
                             },
                             span,
                         );
@@ -1221,16 +1246,17 @@ impl Checker {
         self.warn_if_spread_differs(&name, id, found, span);
         if let Some(def) = self.scopes.bindings[id.0].def {
             self.scopes.bindings[id.0].read = true;
-            // A definition read as a field, once declared, is its value.
-            if self.scopes.bindings[id.0].current.slot.is_none() {
-                return self.def_ref(def, span);
-            }
+            return self.def_ref(def, span);
         }
         if self.scopes.bindings[id.0].call_only.is_some()
             && self.misused_call_only(&name, id, found, name_ref.syntax().text_range())
         {
             self.scopes.bindings[id.0].read = true;
             return Typed::ERROR;
+        }
+        if let Some(typed) = self.field_through_this(&name, id, found, span) {
+            self.scopes.bindings[id.0].read = true;
+            return typed;
         }
         self.note_outer_read(&name, id, found, span);
         let ty = self.narrowed(id);
@@ -1361,6 +1387,23 @@ impl Checker {
         }
         self.report(diagnostic);
     }
+}
+
+/// Where a field of a block is, as a function in the block's object reads
+/// it.
+pub(crate) enum ThisField {
+    /// In a slot, as binding `BindingId`'s value.
+    Slot(SlotAt, BindingId),
+    /// In the object of a spread, which is in a slot.
+    Spread { object: SlotAt, hint: u32 },
+}
+
+/// Whether a value of type `ty` can be a callable, which a field read can
+/// bind to its object.
+pub(crate) fn has_function(ty: &Ty) -> bool {
+    ty.members()
+        .iter()
+        .any(|member| matches!(member, Ty::Function(_) | Ty::Any))
 }
 
 /// Where the field `name` usually is in objects of type `ty`: where its

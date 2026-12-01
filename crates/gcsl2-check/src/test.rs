@@ -67,6 +67,7 @@ impl Checker {
                         object,
                         name: name.clone(),
                         hint: 0,
+                        bind: false,
                     },
                     span,
                 )
