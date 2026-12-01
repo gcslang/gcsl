@@ -172,8 +172,6 @@ pub struct TypeDef {
     target: Mutex<Option<Ty>>,
     /// Whether its meaning refers to itself.
     recursive: AtomicBool,
-    /// For a member created by making a value of it, where it was made.
-    pub origin: Option<gcsl2_diagnostics::Span>,
 }
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
@@ -193,31 +191,24 @@ impl TypeDef {
             kind,
             target: Mutex::new(None),
             recursive: AtomicBool::new(false),
-            origin: None,
         }
     }
 
-    /// The member `name` of the implicit enum `family`, made at `origin`
-    /// with a value of type `payload`: it has no declaration, and is its
-    /// name and its fields.
-    pub(crate) fn implicit_member(
-        family: Arc<TypeDef>,
-        name: &str,
-        payload: Ty,
-        origin: Option<gcsl2_diagnostics::Span>,
-    ) -> Arc<TypeDef> {
+    /// The member `name` of the implicit enum `family`, which has no
+    /// declaration written: one for each enum and name, however many
+    /// values of it are made. It has no meaning of its own: a member of an
+    /// implicit enum is its name and its fields, and each use of it holds
+    /// its fields, as [`NamedTy::implicit`] makes it.
+    pub(crate) fn implicit_member(family: Arc<TypeDef>, name: &str) -> TypeDef {
         let full = format!("{}::{name}", family.name);
-        let mut def = TypeDef::new(
+        TypeDef::new(
             full.into(),
             Vec::new(),
             DefKind::Member {
                 family,
                 implicit: true,
             },
-        );
-        def.origin = origin;
-        def.set_target(payload);
-        Arc::new(def)
+        )
     }
 
     /// Whether it is a member created by making a value of it.
@@ -328,8 +319,12 @@ pub struct NamedTy {
     pub def: Arc<TypeDef>,
     /// The types it is given, one for each of its parameters.
     pub args: Vec<Ty>,
-    /// Its meaning with those types, worked out once.
+    /// Its meaning with those types, worked out once; or, for a member of
+    /// an implicit enum, its fields, which it is made with.
     expanded: OnceLock<Ty>,
+    /// For a member of an implicit enum, where the value it was made from
+    /// was made, if it was made from one.
+    pub origin: Option<gcsl2_diagnostics::Span>,
 }
 
 impl NamedTy {
@@ -339,6 +334,22 @@ impl NamedTy {
             def,
             args,
             expanded: OnceLock::new(),
+            origin: None,
+        }
+    }
+
+    /// `def`, a member of an implicit enum, with `payload`, the type of its
+    /// fields, made at `origin`: see [`TypeDef::implicit_member`].
+    pub(crate) fn implicit(
+        def: Arc<TypeDef>,
+        payload: Ty,
+        origin: Option<gcsl2_diagnostics::Span>,
+    ) -> Self {
+        Self {
+            def,
+            args: Vec::new(),
+            expanded: OnceLock::from(payload),
+            origin,
         }
     }
 
@@ -397,8 +408,13 @@ impl NamedTy {
 }
 
 impl PartialEq for NamedTy {
+    /// The same declaration, given the same types; a member of an implicit
+    /// enum, whose declaration is its enum and its name, with the same
+    /// fields, wherever each was made.
     fn eq(&self, other: &Self) -> bool {
-        self.def.id == other.def.id && self.args == other.args
+        self.def.id == other.def.id
+            && self.args == other.args
+            && (!self.def.is_implicit() || self.payload() == other.payload())
     }
 }
 
@@ -1765,10 +1781,8 @@ fn join_implicit(members: Vec<Ty>) -> Vec<Ty> {
             unreachable!("found above");
         };
         let payload = join_payloads(other.payload(), named.payload());
-        let family = other.def.family().expect("a member has an enum").clone();
-        let def =
-            TypeDef::implicit_member(family, other.def.member_name(), payload, other.def.origin);
-        joined[index] = Ty::Named(Arc::new(NamedTy::new(def, Vec::new())));
+        let joined_member = NamedTy::implicit(other.def.clone(), payload, other.origin);
+        joined[index] = Ty::Named(Arc::new(joined_member));
     }
     joined
 }
@@ -2119,6 +2133,33 @@ mod tests {
 
     fn boolean(value: bool) -> Ty {
         Ty::Literal(Literal::Bool(value))
+    }
+
+    /// A member of an implicit enum is its name and its fields, wherever
+    /// each value of it is made.
+    #[test]
+    fn implicit_members_are_their_names_and_fields() {
+        let family = Arc::new(TypeDef::new(
+            "Problem".into(),
+            Vec::new(),
+            DefKind::Enum { implicit: true },
+        ));
+        let member = Arc::new(TypeDef::implicit_member(family, "A"));
+        let at = |n: u32| {
+            Some(gcsl2_diagnostics::Span::new(
+                gcsl2_diagnostics::FileId::from_index(0),
+                gcsl2_diagnostics::TextRange::empty(n.into()),
+            ))
+        };
+        let made = |payload: Ty, origin| {
+            Ty::Named(Arc::new(NamedTy::implicit(member.clone(), payload, origin)))
+        };
+        assert_eq!(made(Ty::Int, at(1)), made(Ty::Int, at(2)));
+        assert_ne!(made(Ty::Int, at(1)), made(Ty::String, at(1)));
+        assert_eq!(
+            Ty::union([made(Ty::Int, at(1)), made(Ty::Int, at(2))]),
+            made(Ty::Int, at(1))
+        );
     }
 
     #[test]

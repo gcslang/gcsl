@@ -285,6 +285,7 @@ impl Checker {
             instances_checking: 0,
             type_defs: Vec::new(),
             declared_at: std::collections::HashMap::new(),
+            implicit_members: std::collections::HashMap::new(),
             recursive_coercions: Vec::new(),
             prechecked: Vec::new(),
             generic_ok: None,
@@ -501,6 +502,10 @@ pub(crate) struct Checker {
     /// it is checked, as the body of a loop is: see
     /// [`Checker::type_def_at`].
     declared_at: std::collections::HashMap<(Span, named::Role), named::Declared>,
+    /// The members of implicit enums, by their enums' identities and their
+    /// names: see [`Checker::implicit_member`].
+    implicit_members:
+        std::collections::HashMap<(usize, std::sync::Arc<str>), std::sync::Arc<ty::TypeDef>>,
     /// The conversions made for types that refer to themselves, and where
     /// each is in the program's table.
     recursive_coercions: Vec<(Ty, u32)>,

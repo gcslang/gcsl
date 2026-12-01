@@ -99,6 +99,16 @@ impl Checker {
         (def, true)
     }
 
+    /// The member `name` of the implicit enum `family`: one declaration for
+    /// each enum and name, wherever a value of it is made. See
+    /// [`TypeDef::implicit_member`].
+    pub(crate) fn implicit_member(&mut self, family: &Arc<TypeDef>, name: &str) -> Arc<TypeDef> {
+        self.implicit_members
+            .entry((family.id(), name.into()))
+            .or_insert_with(|| Arc::new(TypeDef::implicit_member(family.clone(), name)))
+            .clone()
+    }
+
     /// The type parameter written at `span` as `role`: see
     /// [`type_def_at`](Self::type_def_at).
     pub(crate) fn type_var_at(&mut self, span: Span, role: Role) -> Arc<TypeVar> {
@@ -1471,8 +1481,8 @@ impl Checker {
             );
             return Typed::ERROR;
         }
-        let def = TypeDef::implicit_member(family, &member, typed.ty.clone(), Some(span));
-        let named = NamedTy::new(def, Vec::new());
+        let def = self.implicit_member(&family, &member);
+        let named = NamedTy::implicit(def, typed.ty.clone(), Some(span));
         let mark = named.mark();
         let node = typed
             .node
@@ -1497,7 +1507,7 @@ impl Checker {
                 continue;
             };
             // Each clash is reported once, where it first meets.
-            let pair = (first.def.origin, other.def.origin);
+            let pair = (first.origin, other.origin);
             if self.reported_clashes.contains(&pair) {
                 return;
             }
@@ -1515,7 +1525,7 @@ impl Checker {
             .with_note(
                 "a member of an implicit enum is its name and its fields, so two of one name must have fields of the same names where they meet",
             );
-            for origin in [first.def.origin, other.def.origin].into_iter().flatten() {
+            for origin in [first.origin, other.origin].into_iter().flatten() {
                 diagnostic = diagnostic.with_label(origin, format!("`{name}` is made here"));
             }
             self.report(diagnostic);
@@ -1683,11 +1693,19 @@ pub(crate) fn refers_to(ty: &Ty, id: usize, path: &mut Vec<usize>) -> bool {
             if named.args.iter().any(&mut each) {
                 return true;
             }
-            if path.contains(&named.def.id()) || !named.def.is_resolved() {
+            if path.contains(&named.def.id())
+                || !(named.def.is_resolved() || named.def.is_implicit())
+            {
                 return false;
             }
             path.push(named.def.id());
-            let found = refers_to(&named.def.target(), id, path);
+            // A member of an implicit enum holds its fields itself.
+            let target = if named.def.is_implicit() {
+                named.payload().clone()
+            } else {
+                named.def.target()
+            };
+            let found = refers_to(&target, id, path);
             path.pop();
             found
         }
