@@ -70,7 +70,7 @@ use gcsl2_diagnostics::{Diagnostic, FileId, Span};
 use gcsl2_runtime::ir::{NodeId, NodeKind, Program, ProgramBuilder, Slot, SlotRef};
 use gcsl2_syntax::{Parse, SyntaxNode};
 
-pub use module::{Modules, Unit, UnitFile, UnitId};
+pub use module::{Declarations, Modules, Unit, UnitFile, UnitId, declarations};
 pub use ty::{DefKind, FnTy, Literal, NamedTy, ObjectTy, ParamTy, Ty, TypeDef, TypeVar};
 
 use crate::block::{BindingId, Scopes, Version};
@@ -119,6 +119,7 @@ pub fn check(file: FileId, parse: &Parse, prelude: Option<(FileId, &Parse)>) -> 
         }],
         parent: None,
         directory: false,
+        declarations: None,
     });
     check_program(modules, unit, file, prelude)
 }

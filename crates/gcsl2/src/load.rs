@@ -46,12 +46,14 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use gcsl2_check::{Modules, Unit, UnitFile, UnitId};
+use gcsl2_check::{Declarations, Modules, Unit, UnitFile, UnitId};
 use gcsl2_diagnostics::{Diagnostic, FileId, Span, TextRange};
 use gcsl2_engine::Jobs;
 use gcsl2_syntax::ast::{Import, ImportPath, StringPart};
 
+use crate::declared::Declared;
 use crate::files::{Front, Parsed, Source, Text, io_error};
 use crate::host::{FileKind, Host, Options, normalize};
 use crate::units::{DirUnit, ImportError, ImportSpec, ImportTarget, UnitKey, file_name};
@@ -263,6 +265,12 @@ impl<'a> Loader<'a> {
             .unzip()
     }
 
+    /// What `files`, a unit's files, declare: see [`Declared`].
+    fn declared(&self, files: &[UnitFile]) -> Arc<Declarations> {
+        self.front
+            .ask(&Declared(files.iter().map(|file| file.file).collect()))
+    }
+
     /// The unit holding the prelude of the extension at `index` of the
     /// options, if it has one.
     fn prelude(&mut self, index: usize) -> Option<UnitId> {
@@ -275,13 +283,15 @@ impl<'a> Loader<'a> {
         let file = self.front.env().file(&Source::Prelude(index));
         self.order.push(file);
         let parse = self.front.ask(&Parsed(file));
+        let files = vec![UnitFile {
+            file,
+            parse: (*parse).clone(),
+            prelude: None,
+        }];
         let unit = self.modules.add(Unit {
             name,
-            files: vec![UnitFile {
-                file,
-                parse: (*parse).clone(),
-                prelude: None,
-            }],
+            declarations: Some(self.declared(&files)),
+            files,
             parent: None,
             directory: false,
         });
@@ -308,6 +318,7 @@ impl<'a> Loader<'a> {
         let (files, _) = self.add_files(&[(path.to_path_buf(), kind)]);
         let unit = self.modules.add(Unit {
             name: self.host.display(path),
+            declarations: Some(self.declared(&files)),
             files,
             parent: None,
             directory: false,
@@ -335,6 +346,7 @@ impl<'a> Loader<'a> {
         }
         let unit = self.modules.add(Unit {
             name: dir.name.clone(),
+            declarations: Some(self.declared(&files)),
             files,
             parent,
             directory: true,

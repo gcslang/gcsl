@@ -18,6 +18,7 @@
 //! many files are parsed at once. Without one, everything runs on the
 //! calling thread. The language starts no thread of its own.
 
+mod declared;
 mod files;
 mod host;
 mod load;

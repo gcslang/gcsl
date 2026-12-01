@@ -148,6 +148,10 @@ pub struct Unit {
     /// stands alone. A directory's object holds every public declaration
     /// of its files; a file that stands alone gives its block's value.
     pub directory: bool,
+    /// What its files declare, if it is known already, as a remembered
+    /// answer is: found from their syntax when the program is checked
+    /// otherwise. See [`declarations`].
+    pub declarations: Option<Arc<Declarations>>,
 }
 
 /// A program's units, and where its imports lead.
@@ -330,7 +334,10 @@ pub(crate) struct Suspended {
 /// types are declared before any statement is checked, so only the names
 /// of fields order statements; a definition orders a statement that
 /// names it by the names its body reads.
-pub(crate) fn order(files: &[(FileId, Vec<Stmt>)]) -> Vec<(FileId, Stmt)> {
+///
+/// Each is given by its file's place among `files`, and its place among
+/// that file's statements.
+pub(crate) fn order(files: &[(FileId, Vec<Stmt>)]) -> Vec<(u32, u32)> {
     // The names each file's definitions read, for those that name them.
     let mut def_reads: HashMap<Arc<str>, HashSet<Arc<str>>> = HashMap::new();
     for (_, statements) in files {
@@ -400,10 +407,54 @@ pub(crate) fn order(files: &[(FileId, Vec<Stmt>)]) -> Vec<(FileId, Stmt)> {
                 .find(|&file| next[file] < files[file].1.len())
                 .expect("a statement is left")
         });
-        ordered.push((files[file].0, files[file].1[next[file]].clone()));
+        ordered.push((place(file), place(next[file])));
         next[file] += 1;
     }
     ordered
+}
+
+/// `index` as a place in a list.
+fn place(index: usize) -> u32 {
+    u32::try_from(index).expect("fewer than 2 ** 32 files and statements")
+}
+
+/// What a unit's files declare at their top level, found from their
+/// syntax alone, as [`declarations`] gives it: what the checker needs of
+/// a unit before any code is checked.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Declarations {
+    /// The names its files declare publicly at their top level, and where:
+    /// the last place of each name, in the order of those places.
+    public: Vec<(Arc<str>, Span)>,
+    /// Its statements in the order they are checked, each as its file's
+    /// place among the unit's files, and its place among that file's
+    /// statements: see [`order`].
+    order: Vec<(u32, u32)>,
+}
+
+/// What `files`, a unit's files, each with its syntax tree, in the
+/// unit's order, declare at their top level.
+pub fn declarations(files: &[(FileId, &Parse)]) -> Declarations {
+    let files: Vec<(FileId, Vec<Stmt>)> = files
+        .iter()
+        .map(|(file, parse)| (*file, parse.root().statements().collect()))
+        .collect();
+    // A later declaration of a name replaces an earlier one.
+    let public: HashMap<Arc<str>, Span> = files
+        .iter()
+        .flat_map(|(file, statements)| {
+            statements.iter().filter_map(|statement| {
+                let (name, range) = names_declared(statement)?;
+                Some((name, Span::new(*file, range)))
+            })
+        })
+        .collect();
+    let mut public: Vec<(Arc<str>, Span)> = public.into_iter().collect();
+    public.sort_by_key(|(_, span)| (span.file.index(), span.range.start()));
+    Declarations {
+        public,
+        order: order(&files),
+    }
 }
 
 /// The field `statement` declares publicly, by name, if it declares one
@@ -757,20 +808,28 @@ impl Checker {
     pub(crate) fn declare_units(&mut self) {
         let modules = self.modules.clone();
         for (_, unit) in modules.units() {
+            let found = unit.declarations.clone().unwrap_or_else(|| {
+                let files: Vec<(FileId, &Parse)> = unit
+                    .files
+                    .iter()
+                    .map(|file| (file.file, &file.parse))
+                    .collect();
+                Arc::new(declarations(&files))
+            });
             let files: Vec<(FileId, Vec<Stmt>)> = unit
                 .files
                 .iter()
                 .map(|file| (file.file, file.parse.root().statements().collect()))
                 .collect();
-            let public: HashMap<Arc<str>, Span> = files
+            let statements = found
+                .order
                 .iter()
-                .flat_map(|(file, statements)| {
-                    statements.iter().filter_map(|statement| {
-                        let (name, range) = names_declared(statement)?;
-                        Some((name, Span::new(*file, range)))
-                    })
+                .map(|&(file, index)| {
+                    let (file, statements) = &files[file as usize];
+                    (*file, statements[index as usize].clone())
                 })
                 .collect();
+            let public: HashMap<Arc<str>, Span> = found.public.iter().cloned().collect();
             let declared = public.keys().cloned().collect();
             let mut scope = Scope::default();
             scope.unit = true;
@@ -783,7 +842,7 @@ impl Checker {
                 object: None,
                 public,
                 declared,
-                statements: order(&files),
+                statements,
                 guards: Vec::new(),
                 exports: Vec::new(),
             });
