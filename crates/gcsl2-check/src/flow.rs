@@ -27,8 +27,8 @@
 use std::sync::Arc;
 
 use gcsl2_diagnostics::{Diagnostic, Span};
-use gcsl2_runtime::{Int, Value};
 use gcsl2_runtime::ir::{NodeId, NodeKind, ObjectNode};
+use gcsl2_runtime::{Int, Value};
 use gcsl2_syntax::SyntaxKind;
 use gcsl2_syntax::ast::{
     BinaryOp, CompareOp, ElseBranch, Expr, IfExpr, IsExpr, NameRef, PrefixOp, TypeExpr,

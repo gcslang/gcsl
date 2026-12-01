@@ -332,7 +332,10 @@ fn if_expressions() {
         ("let x = if 1 > 2 { 1 }\nx == none", "true"),
         // A line that starts with `else` continues the `if` above it.
         ("let a = true\nif a {\n  1\n}\nelse {\n  2\n}", "1"),
-        ("let a = false\nif a {\n  1\n}\nelse if not a {\n  2\n} else { 3 }", "2"),
+        (
+            "let a = false\nif a {\n  1\n}\nelse if not a {\n  2\n} else { 3 }",
+            "2",
+        ),
         ("let level = if true { 3 } else { 1 }\nlevel * 2", "6"),
         ("x = if true { 1 } else { 2.5 }", "{ x = 1 }"),
         // Only the branch chosen is computed.
@@ -627,6 +630,15 @@ for key, value in o { "{key}={value}" }"#,
             r#""n2""#,
         ),
         ("for x in [1] { { a = x } }", "[{ a = 1 }]"),
+        // A body that gives `{}` collects nothing: the loop gives `{}`.
+        ("let mut t = 0\nfor x in [1, 2] { t += x }", "{}"),
+        (
+            "let mut t = 0\nlet r = for x in [1, 2] { t += x }\n[r, t]",
+            "[{}, 3]",
+        ),
+        ("let mut n = 0\nwhile n < 3 { n += 1 }", "{}"),
+        // A body that always leaves gives nothing to collect.
+        ("for _x in [1, 2] { break }", "[]"),
     ]);
 }
 

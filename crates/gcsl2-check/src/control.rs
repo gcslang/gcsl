@@ -552,6 +552,9 @@ impl Checker {
                 this.control = true;
                 this.expr(&Expr::Block(body.clone()))
             });
+            // A `for` whose body gives `{}` is there for what it changes,
+            // and gives `{}` too.
+            let collect = collect && value.ty != Ty::empty_object();
             if !this.diverging {
                 let value = collect.then(|| value.node.map(|node| this.slot(node)));
                 this.exit(ExitKind::Next, value);
@@ -586,10 +589,10 @@ impl Checker {
             let control = this.control_node(&plan, span);
             this.pop_scope();
             let context = this.loops.pop().expect("this loop");
-            (context, control, value)
+            (context, control, value, collect)
         });
         self.builder.end_body();
-        let (context, control, value) = branch.value;
+        let (context, control, value, collect) = branch.value;
 
         let node = self.loop_node(&spec, body_id, &initial, &context, control, collect, span);
         let loop_slot = node.map(|node| self.slot(node));
