@@ -1,0 +1,48 @@
+---
+source: crates/gcsl2/tests/front.rs
+expression: "render(&checked.diagnostics, &sources, Color::Never)"
+---
+error: this is an `Int`, but the parameter `b` is `String`
+  ╭▸ /proj/a.gcsl:2:27
+  │
+2 │ first = helpers.join("a", 1)
+  ╰╴                          ━ this is an `Int`
+
+error: `+` cannot join `Int` and `String`
+  ╭▸ /proj/b.gcsl:1:10
+  │
+1 │ second = base + "x"
+  │          ┬───━━━┬──
+  │          │      │
+  │          │      this is a `String`
+  │          this is an `Int`
+  │
+  ╰ help: to put a value in a string, interpolate it, as in `"total: {n}"`
+
+error: expected an expression, found the end of the input
+  ╭▸ /proj/b.gcsl:2:13
+  │
+2 │ third = (1 +
+  │            ┬━
+  │            │
+  ╰╴           `+` needs an expression after it
+
+error: expected `)`
+  ╭▸ /proj/b.gcsl:2:13
+  │
+2 │ third = (1 +
+  │         ┬   ━
+  │         │
+  ╰╴        to close this
+
+error: `nothing` is not defined
+  ╭▸ /proj/libs/helpers/h.gcsl:2:10
+  │
+2 │ unused = nothing
+  ╰╴         ━━━━━━━
+
+error: expected an expression, found `]`
+  ╭▸ /proj/libs/helpers/i.gcsl:1:5
+  │
+1 │ x = ]
+  ╰╴    ━

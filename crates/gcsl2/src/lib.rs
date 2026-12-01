@@ -8,7 +8,8 @@
 //! [`run`] runs text that stands alone. [`run_file`] runs a file, with the
 //! module it is in and what it imports, which a [`Host`] supplies: see
 //! [`host`] for that interface, which is provisional, and [`load`] for
-//! what is read. [`parse_module`] parses every file of a module.
+//! what is read. [`parse_module`] parses every file of a module, and
+//! [`check_module`] checks it.
 //!
 //! Files are read and parsed as questions with remembered answers, which
 //! the front end is being rebuilt around: see [`gcsl2_engine`] and
@@ -211,21 +212,10 @@ pub fn parse_module(
     jobs: &dyn Jobs,
     path: &Path,
 ) -> std::io::Result<ParsedModule> {
-    use files::{Listing, Parsed, Source, Text};
+    use files::{Parsed, Source, Text};
 
     let front = files::Front::new(files::Env::new(host, options.clone(), sources));
-    let path = host::normalize(path);
-    let dir = if front.ask(&Listing(path.clone())).readable {
-        path.clone()
-    } else {
-        path.parent().map(Path::to_path_buf).unwrap_or_default()
-    };
-    let Some(top) = units::find_top(&front, &dir) else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("`{}` is in no module", front.env().host.display(&path)),
-        ));
-    };
+    let top = module_top(&front, path)?;
     let paths = files::module_files(&front, jobs, &top);
     let texts: Vec<Text> = paths
         .iter()
@@ -265,6 +255,84 @@ pub fn parse_module(
         files,
         diagnostics,
     })
+}
+
+/// The top of the module that the directory or file at `path` is in.
+///
+/// # Errors
+///
+/// If `path` is in no module.
+fn module_top(front: &files::Front, path: &Path) -> std::io::Result<PathBuf> {
+    let path = host::normalize(path);
+    let dir = if front.ask(&files::Listing(path.clone())).readable {
+        path.clone()
+    } else {
+        path.parent().map(Path::to_path_buf).unwrap_or_default()
+    };
+    units::find_top(front, &dir).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("`{}` is in no module", front.env().host.display(&path)),
+        )
+    })
+}
+
+/// Every problem found checking a whole module: what [`check_module`]
+/// gives.
+#[derive(Debug)]
+pub struct CheckedModule {
+    /// The module's top directory.
+    pub top: PathBuf,
+    /// The problems found, in the order of the source.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Checks every file of the module that the directory or file at `path` is
+/// in, adding each file read to `sources`: the files that are members of
+/// its top directory and of every directory below it, but not of a module
+/// nested inside it, nor scripts, as [`parse_module`] has them. What the
+/// module imports from elsewhere is read and checked as far as it needs.
+/// Nothing is run.
+///
+/// This is what checking a module in continuous integration, or in an
+/// editor, needs. The module's directories are listed, and its files read
+/// and parsed, as jobs that `jobs` runs. Its directories are then checked
+/// as one program, as if one file read every directory, on the calling
+/// thread: checking them as jobs needs the checker to answer questions of
+/// its own, which is the next step of the plan for moving it onto the
+/// engine.
+///
+/// # Errors
+///
+/// If `path` is in no module.
+pub fn check_module(
+    sources: &mut SourceMap,
+    host: Arc<dyn Host>,
+    options: &Options,
+    jobs: &dyn Jobs,
+    path: &Path,
+) -> std::io::Result<CheckedModule> {
+    let front = files::Front::new(files::Env::new(host, options.clone(), sources));
+    let top = module_top(&front, path)?;
+    let loaded = load::load_module(&front, jobs, &top);
+    files::add_files(&front, sources);
+    let prelude_file = sources.add("<prelude>", gcsl2_check::PRELUDE);
+    let prelude = gcsl2_syntax::parse(prelude_file, gcsl2_check::PRELUDE);
+    let mut diagnostics = loaded.diagnostics;
+    for (_, unit) in loaded.modules.units() {
+        for file in &unit.files {
+            diagnostics.extend(file.parse.diagnostics().iter().cloned());
+        }
+    }
+    diagnostics.extend(gcsl2_check::check_units(
+        loaded.modules,
+        &loaded.units,
+        Some((prelude_file, &prelude)),
+    ));
+    let mut order = loaded.order;
+    order.push(prelude_file);
+    sort_diagnostics(&mut diagnostics, &order);
+    Ok(CheckedModule { top, diagnostics })
 }
 
 /// Puts `diagnostics` in the order of the source, so that they read from

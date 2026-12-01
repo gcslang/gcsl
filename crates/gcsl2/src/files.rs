@@ -267,7 +267,25 @@ impl Question<Env> for Parsed {
 /// at a time; the files are in the order of their directories, a level at
 /// a time, and in each directory as [`DirListing::members`] has them.
 pub(crate) fn module_files(front: &Front, jobs: &dyn Jobs, top: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
+    module_dirs(front, jobs, top)
+        .into_iter()
+        .flat_map(|dir| {
+            let listing = front.ask(&Listing(dir.clone()));
+            listing
+                .members
+                .iter()
+                .map(|(name, _)| dir.join(name))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// The path of every directory of the module whose top is the directory at
+/// `top`, but not of a module nested inside it: the top, then each level
+/// of directories below it in turn, each level by name. Directories are
+/// listed as jobs, a level at a time.
+pub(crate) fn module_dirs(front: &Front, jobs: &dyn Jobs, top: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
     let mut level = vec![top.to_path_buf()];
     while !level.is_empty() {
         let listings: Vec<Listing> = level.iter().cloned().map(Listing).collect();
@@ -278,7 +296,7 @@ pub(crate) fn module_files(front: &Front, jobs: &dyn Jobs, top: &Path) -> Vec<Pa
             if dir != top && !listing.markers.is_empty() {
                 continue;
             }
-            files.extend(listing.members.iter().map(|(name, _)| dir.join(name)));
+            dirs.push(dir.clone());
             let entries = front.ask(&Entries(dir.clone()));
             let mut dirs: Vec<&str> = entries
                 .iter()
@@ -291,5 +309,5 @@ pub(crate) fn module_files(front: &Front, jobs: &dyn Jobs, top: &Path) -> Vec<Pa
         }
         level = next;
     }
-    files
+    dirs
 }

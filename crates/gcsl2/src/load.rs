@@ -110,21 +110,7 @@ pub(crate) fn load(front: &Front, jobs: &dyn Jobs, path: &Path) -> std::io::Resu
     if let Err(error) = front.ask(&Text(Source::Path(path.clone()))) {
         return Err(io_error(&error));
     }
-    let env = front.env();
-    let mut loader = Loader {
-        front,
-        jobs,
-        host: &*env.host,
-        options: &env.options,
-        modules: Modules::new(),
-        diagnostics: Vec::new(),
-        dir_units: HashMap::new(),
-        file_units: HashMap::new(),
-        preludes: HashMap::new(),
-        info: Vec::new(),
-        pending: Vec::new(),
-        order: Vec::new(),
-    };
+    let mut loader = Loader::new(front, jobs);
     let name = file_name(&path);
     // A file the language has no extension for runs as a `.gcsl` file.
     let kind = loader.options.kind_of(&name).unwrap_or(FileKind {
@@ -155,7 +141,84 @@ pub(crate) fn load(front: &Front, jobs: &dyn Jobs, path: &Path) -> std::io::Resu
     })
 }
 
-impl Loader<'_> {
+/// A whole module, loaded: its units, those of what it imports, and the
+/// problems found loading them.
+pub(crate) struct LoadedModule {
+    pub(crate) modules: Modules,
+    /// The units of the module's directories, the top first, then each
+    /// level of directories below it in turn.
+    pub(crate) units: Vec<UnitId>,
+    pub(crate) diagnostics: Vec<Diagnostic>,
+    /// Every file loaded, in the order found.
+    pub(crate) order: Vec<FileId>,
+}
+
+/// Loads every directory of the module whose top is the directory at
+/// `top`, but not of a module nested inside it, and what they import. The
+/// module's files are read and parsed first, all at once, as jobs that
+/// `jobs` runs.
+pub(crate) fn load_module(front: &Front, jobs: &dyn Jobs, top: &Path) -> LoadedModule {
+    let dirs = crate::files::module_dirs(front, jobs, top);
+    let paths: Vec<PathBuf> = dirs
+        .iter()
+        .flat_map(|dir| {
+            let unit = front.ask(&DirUnit(dir.clone()));
+            unit.members
+                .iter()
+                .map(|(path, _)| path.clone())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let texts: Vec<Text> = paths
+        .iter()
+        .map(|path| Text(Source::Path(path.clone())))
+        .collect();
+    let texts = front.ask_all(jobs, &texts);
+    // Identifiers in the order the loader finds the files, since it loads
+    // each directory after those above it, before any is parsed.
+    let parses: Vec<Parsed> = paths
+        .iter()
+        .zip(texts)
+        .filter(|(_, text)| text.is_ok())
+        .map(|(path, _)| Parsed(front.env().file(&Source::Path(path.clone()))))
+        .collect();
+    front.ask_all(jobs, &parses);
+    // The module's files are parsed, so loading its directories needs no
+    // jobs: handing out two files at a time would cost more than it
+    // saves. What it imports from elsewhere is parsed on this thread.
+    let mut loader = Loader::new(front, &crate::Sequential);
+    let units = dirs.iter().map(|dir| loader.load_dir(dir)).collect();
+    while let Some(unit) = loader.pending.pop() {
+        loader.follow_imports(unit);
+    }
+    LoadedModule {
+        modules: loader.modules,
+        units,
+        diagnostics: loader.diagnostics,
+        order: loader.order,
+    }
+}
+
+impl<'a> Loader<'a> {
+    /// A loader that has loaded nothing.
+    fn new(front: &'a Front, jobs: &'a dyn Jobs) -> Self {
+        let env = front.env();
+        Self {
+            front,
+            jobs,
+            host: &*env.host,
+            options: &env.options,
+            modules: Modules::new(),
+            diagnostics: Vec::new(),
+            dir_units: HashMap::new(),
+            file_units: HashMap::new(),
+            preludes: HashMap::new(),
+            info: Vec::new(),
+            pending: Vec::new(),
+            order: Vec::new(),
+        }
+    }
+
     /// The top of the module the directory at `path` is in: the nearest
     /// directory, at or above it, with a marker file.
     fn find_top(&self, path: &Path) -> Option<PathBuf> {

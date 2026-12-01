@@ -4,6 +4,7 @@
 //! ```text
 //! scale gen DIR COUNT        writes a module of COUNT directories at DIR
 //! scale parse DIR THREADS    parses every file of the module at DIR
+//! scale check DIR THREADS    checks every file of the module at DIR
 //! scale run FILE             runs FILE, on one thread
 //! ```
 //!
@@ -69,9 +70,12 @@ fn main() {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["gen", dir, count] => generate(Path::new(dir), count.parse().expect("a count")),
         ["parse", dir, threads] => parse(Path::new(dir), threads.parse().expect("a count")),
+        ["check", dir, threads] => check(Path::new(dir), threads.parse().expect("a count")),
         ["run", file] => run(Path::new(file)),
         _ => {
-            eprintln!("usage: scale gen DIR COUNT | parse DIR THREADS | run FILE");
+            eprintln!(
+                "usage: scale gen DIR COUNT | parse DIR THREADS | check DIR THREADS | run FILE"
+            );
             std::process::exit(2);
         }
     }
@@ -125,6 +129,19 @@ fn parse(dir: &Path, threads: usize) {
         .expect("a module");
     let took = start.elapsed();
     report("parse", threads, module.files.len(), took);
+}
+
+/// Checks every file of the module at `dir`, with `threads` threads for
+/// what is done as jobs.
+fn check(dir: &Path, threads: usize) {
+    let jobs = Threads(threads);
+    let mut sources = SourceMap::new();
+    let start = Instant::now();
+    let module = gcsl2::check_module(&mut sources, Arc::new(Disk), &Options::new(), &jobs, dir)
+        .expect("a module");
+    let took = start.elapsed();
+    assert!(module.diagnostics.is_empty(), "the module is checked clean");
+    report("check", threads, sources.len() - 1, took);
 }
 
 /// Runs `file` on one thread.

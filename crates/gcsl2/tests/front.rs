@@ -1,6 +1,6 @@
 //! Reading and parsing on demand, on the host's threads: what is read,
-//! that many threads give the same result as one, and parsing a whole
-//! module.
+//! that many threads give the same result as one, and parsing and
+//! checking a whole module.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -11,8 +11,8 @@ use std::thread;
 
 use gcsl2::diagnostics::{Color, render};
 use gcsl2::{
-    DirEntry, Host, Jobs, MemoryHost, Options, Sequential, SourceMap, parse_module, run_file,
-    run_file_with,
+    DirEntry, Host, Jobs, MemoryHost, Options, Sequential, SourceMap, check_module, parse_module,
+    run_file, run_file_with,
 };
 
 /// A host holding `files`, which counts how often each file is read.
@@ -229,4 +229,48 @@ fn a_path_in_no_module_has_no_module_to_parse() {
     )
     .unwrap_err();
     assert_eq!(error.to_string(), "`/scripts` is in no module");
+}
+
+#[test]
+fn a_whole_module_is_checked_as_one_program() {
+    let mut sources = SourceMap::new();
+    let checked = check_module(
+        &mut sources,
+        Arc::new(Counting::new(MODULE)),
+        &Options::new(),
+        &Sequential,
+        "/proj/libs".as_ref(),
+    )
+    .unwrap();
+    assert_eq!(checked.top, Path::new("/proj"));
+    insta::assert_snapshot!(render(&checked.diagnostics, &sources, Color::Never));
+}
+
+#[test]
+fn checking_a_module_on_many_threads_gives_the_same_diagnostics_each_time() {
+    let mut one = SourceMap::new();
+    let sequential = check_module(
+        &mut one,
+        Arc::new(Counting::new(MODULE)),
+        &Options::new(),
+        &Sequential,
+        "/proj".as_ref(),
+    )
+    .unwrap();
+    let expected = render(&sequential.diagnostics, &one, Color::Never);
+    assert!(sequential.diagnostics.len() > 3, "{expected}");
+    for _ in 0..50 {
+        let threads = Threads::new();
+        let mut many = SourceMap::new();
+        let parallel = check_module(
+            &mut many,
+            Arc::new(Counting::new(MODULE)),
+            &Options::new(),
+            &threads,
+            "/proj".as_ref(),
+        )
+        .unwrap();
+        assert!(threads.jobs.load(Ordering::Relaxed) > 0);
+        assert_eq!(expected, render(&parallel.diagnostics, &many, Color::Never));
+    }
 }
