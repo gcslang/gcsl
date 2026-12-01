@@ -2,8 +2,8 @@
 //!
 //! A program is the file that is run and everything it needs. The checker
 //! is given all of it at once, as [`Modules`], and checks it as one
-//! program: one root body, one set of types and `impl`s, and one set of
-//! diagnostics, each pointing into the file it is about.
+//! program: a fragment of it for each unit, one set of types and `impl`s,
+//! and one set of diagnostics, each pointing into the file it is about.
 //!
 //! # Units
 //!
@@ -33,21 +33,30 @@
 //!
 //! # Values
 //!
-//! Every unit's top-level bindings are slots of the program's root body,
-//! as a block's are of the body it is in. A name read from another unit is
-//! a load of its slot, and an imported directory, used as a value, is an
-//! object of its fields, made once. So nothing is computed until it is
+//! Each unit is a fragment of the program, built from its own root body:
+//! see [`gcsl2_runtime::ir`]. Its top-level bindings are slots of that
+//! body, as a block's are of the body it is in, and its definitions'
+//! bodies are inside it. A name read from another unit is read through a
+//! global, which names the slot. So is a definition of another unit,
+//! through a function of it made once, in its own unit's root body, from
+//! the slots it reads there; a method of another unit is then bound to
+//! the value it is called on. An imported directory, used as a value, is
+//! an object of its fields, made once. So nothing is computed until it is
 //! needed, a directory is evaluated at most once however it is reached,
 //! and the runtime's lazy values stay a tree.
 //!
-//! A slot can only read slots made before it, so the order in which units
-//! are checked is the order of their slots. A unit is checked before the
-//! code that first reads it, which is checked after. Two top-level values,
-//! in different files, that each need the other cannot be ordered: that is
-//! reported, as `x = y; y = x` in one file is. Definitions can still refer
-//! to each other across files and directories in any way, since a
-//! reference to a definition makes its function anew from the slots it
-//! reads.
+//! The prelude's declarations, and the code that gives an error's
+//! message, are in a fragment of their own, the builder's first.
+//!
+//! A slot can only read slots made before it, and a global only a slot
+//! made before it, so the order in which units are checked orders their
+//! values. A unit is checked before the code that first reads it, which is
+//! checked after. Two top-level values, in different files, that each need
+//! the other cannot be ordered: that is reported, as `x = y; y = x` in one
+//! file is. Definitions can still refer to each other across files and
+//! directories in any way, since a reference to a definition makes its
+//! function anew from the slots it reads, or reads a function of it made
+//! where it is declared.
 //!
 //! # Scopes
 //!
@@ -251,6 +260,9 @@ pub(crate) enum Progress {
 
 /// What the checker keeps about a unit.
 pub(crate) struct UnitState {
+    /// The root body of its fragment of the program, whose slots are its
+    /// top-level bindings.
+    pub(crate) root: gcsl2_runtime::ir::BodyId,
     /// Its scope, while it is not on the stack.
     pub(crate) scope: Option<Scope>,
     pub(crate) progress: Progress,
@@ -303,6 +315,7 @@ pub(crate) struct Entered {
 /// The checker's state about the code being checked, put aside while a
 /// unit is checked: see [`Checker::suspend`].
 pub(crate) struct Suspended {
+    /// The bodies open, of whichever fragment was being built.
     bodies: Vec<gcsl2_runtime::ir::BodyId>,
     file: FileId,
     declaring: Option<Arc<str>>,
@@ -604,10 +617,10 @@ impl Checker {
         std::mem::replace(&mut self.file, file)
     }
 
-    /// Puts aside the state about the code being checked, so that a unit
-    /// can be checked from its top level, in the root body.
-    pub(crate) fn suspend(&mut self) -> Suspended {
-        let bodies = self.builder.suspend_to(gcsl2_runtime::ir::BodyId::ROOT);
+    /// Puts aside the state about the code being checked, so that unit
+    /// `id` can be checked from its top level, in its fragment's root body.
+    pub(crate) fn suspend(&mut self, id: UnitId) -> Suspended {
+        let bodies = self.enter_fragment(id);
         let branch_start = std::mem::replace(&mut self.branch_start, self.next_seq);
         Suspended {
             bodies,
@@ -638,7 +651,7 @@ impl Checker {
 
     /// Goes back to the state [`suspend`](Self::suspend) put aside.
     pub(crate) fn resume(&mut self, suspended: Suspended) {
-        self.builder.reopen(suspended.bodies);
+        self.builder.reopen_only(suspended.bodies);
         self.switch_file(suspended.file);
         self.declaring = suspended.declaring;
         self.changes = suspended.changes;
@@ -680,7 +693,7 @@ impl Checker {
                 .expect("a unit's scope is kept while it is not on the stack"),
         };
         self.unit_log.push(Logged::Begun(id, Box::new(scope)));
-        let suspended = self.suspend();
+        let suspended = self.suspend(id);
         let entered = self.enter_chain(id);
         self.file_scope = self.scopes.scopes.len() - 1;
         let statements = std::mem::take(&mut self.units[id.index()].statements);
@@ -720,7 +733,7 @@ impl Checker {
     /// Makes unit `id`'s object, which must be checked, from its scope:
     /// the first time something needs it as a value.
     fn make_unit_object(&mut self, id: UnitId) {
-        let suspended = self.suspend();
+        let suspended = self.suspend(id);
         let entered = self.enter_chain(id);
         let exports = self.units[id.index()].exports.clone();
         self.resolve_exports(&exports);
@@ -837,6 +850,7 @@ impl Checker {
             // files, whatever they declare.
             scope.object = unit.directory;
             self.units.push(UnitState {
+                root: self.builder.begin_fragment(),
                 scope: Some(scope),
                 progress: Progress::Unchecked,
                 object: None,
@@ -855,18 +869,21 @@ impl Checker {
         let mut pending = Vec::new();
         for &id in &ids {
             let entered = self.enter_chain(id);
+            let open = self.enter_fragment(id);
             self.file_scope = self.scopes.scopes.len() - 1;
             let (files, statements): (Vec<FileId>, Vec<Stmt>) =
                 self.units[id.index()].statements.iter().cloned().unzip();
             let types = self.declare_type_names(&statements, Some(&files));
             self.declare_definitions_in(&statements, Some(&files));
             pending.push((id, types));
+            self.builder.reopen_only(open);
             self.leave_chain(entered);
         }
         // Top-level imports, once every unit's names are declared, so that
         // types can be declared in terms of what is imported.
         for &id in &ids {
             let entered = self.enter_chain(id);
+            let open = self.enter_fragment(id);
             for (file, statement) in self.units[id.index()].statements.clone() {
                 if let Stmt::Import(import) = statement {
                     self.switch_file(file);
@@ -874,18 +891,30 @@ impl Checker {
                     self.unit_imports.insert(self.span(import.syntax()), bound);
                 }
             }
+            self.builder.reopen_only(open);
             self.leave_chain(entered);
         }
         for (id, types) in pending {
             let entered = self.enter_chain(id);
+            let open = self.enter_fragment(id);
             self.file_scope = self.scopes.scopes.len() - 1;
             let (files, statements): (Vec<FileId>, Vec<Stmt>) =
                 self.units[id.index()].statements.iter().cloned().unzip();
             self.declare_type_meanings(types);
             self.collect_impls_in(&statements, Some(&files));
+            self.builder.reopen_only(open);
             self.leave_chain(entered);
         }
         self.finish_traits();
+    }
+
+    /// Makes code be added to unit `id`'s fragment of the program, from its
+    /// root body, returning the bodies open before, which
+    /// [`reopen_only`](gcsl2_runtime::ir::ProgramBuilder::reopen_only)
+    /// opens again.
+    pub(crate) fn enter_fragment(&mut self, id: UnitId) -> Vec<gcsl2_runtime::ir::BodyId> {
+        let root = self.units[id.index()].root;
+        self.builder.open_only(vec![root])
     }
 
     /// Adds to each unit's public names those its `export`s share, until

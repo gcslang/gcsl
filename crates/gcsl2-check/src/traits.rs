@@ -1999,20 +1999,17 @@ impl Checker {
     }
 
     /// The body of `native`, a method the language provides, made the
-    /// first time it is needed, in the file's body.
+    /// first time a fragment of the program needs it, in its root body.
     fn native_body(&mut self, native: Native) -> BodyId {
-        if let Some(body) = self.native_bodies.get(&native) {
+        let root = self.builder.current_root();
+        if let Some(body) = self.native_bodies.get(&(root, native)) {
             return *body;
         }
-        let root = self.builder.open_bodies()[0];
         let suspended = self.builder.suspend_to(root);
         let body = self.builder.begin_body(1);
         self.builder.set_method();
         let span = self.prelude_span;
-        let input = SlotAt {
-            depth: self.builder.depth(),
-            slot: self.builder.input(0),
-        };
+        let input = SlotAt::at(&self.builder, self.builder.depth(), self.builder.input(0));
         let value = self.load(input, span);
         let entry = match native {
             Native::DebugString => self.add(NodeKind::DebugString(value), span),
@@ -2027,7 +2024,7 @@ impl Checker {
         );
         self.builder.end_body();
         self.builder.reopen(suspended);
-        self.native_bodies.insert(native, body);
+        self.native_bodies.insert((root, native), body);
         body
     }
 

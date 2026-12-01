@@ -1023,9 +1023,8 @@ impl Checker {
                 .set_input_fails(body_id, item_count + index, true);
         }
         let depth = self.builder.depth();
-        let input = |builder: &gcsl2_runtime::ir::ProgramBuilder, index: usize| SlotAt {
-            depth,
-            slot: builder.input(index),
+        let input = |builder: &gcsl2_runtime::ir::ProgramBuilder, index: usize| {
+            SlotAt::at(builder, depth, builder.input(index))
         };
         let inputs: Vec<(BindingId, SlotAt)> = carried
             .iter()

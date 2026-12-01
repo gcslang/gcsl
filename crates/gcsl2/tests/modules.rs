@@ -193,6 +193,29 @@ fn a_directory_is_checked_only_if_it_is_needed() {
     ));
 }
 
+#[test]
+fn a_directory_reads_each_kind_of_declaration_of_another() {
+    // Each directory is a fragment of the program, which reads the other's
+    // declarations through globals: a value, a definition, a method called
+    // on a value of its own, and a lambda checked at each call, whose
+    // instance is made where the lambda is.
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        (
+            "/proj/lib/lib.gcsl",
+            "base = 10\nfn add(x: Int): Int { x + base }\nimpl Int { fn bump(): Int { this + base } }\ntwice = (a, b) => a + b + a",
+        ),
+        (
+            "/proj/main.gcsl",
+            "import lib\nvalue = lib.base\ncalled = lib.add(1)\nmethod = 5.bump()\ninstance = lib.twice(\"a\", \"b\")\nsame = lib.base == lib.add(0)",
+        ),
+    ];
+    assert_eq!(
+        value(&files, "/proj/main.gcsl"),
+        "{ value = 10; called = 11; method = 15; instance = \"aba\"; same = true }"
+    );
+}
+
 /// A module with a directory of helpers, and a submodule of it.
 const HELPERS: [(&str, &str); 4] = [
     ("/proj/mod.gcsl", "prefix = \"lib\""),

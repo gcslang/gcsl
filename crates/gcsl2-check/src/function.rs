@@ -644,20 +644,7 @@ impl Checker {
             return Typed::ERROR;
         };
         self.verify_reads(id);
-        let up = self
-            .builder
-            .depth()
-            .checked_sub(self.defs[id.0].depth)
-            .expect("a definition is used inside its block");
-        let node = self.add(
-            NodeKind::Closure {
-                body,
-                up: u32::try_from(up).expect("bodies nest fewer than 2 ** 32 deep"),
-                name: self.defs[id.0].name.clone(),
-                this: None,
-            },
-            span,
-        );
+        let node = self.def_function(id, body, None, span);
         Typed::new(node, Ty::Function(ty))
     }
 
@@ -821,6 +808,13 @@ impl Checker {
             _ => None,
         };
         let file = self.switch_file(def_file);
+        // One of another unit, or of the prelude, is built in its own
+        // fragment, from that fragment's root, which is its parent.
+        let root = self.builder.root_of(parent);
+        let fragment = (root != self.builder.current_root()).then(|| {
+            debug_assert_eq!(root, parent, "a definition of another unit is top-level");
+            self.builder.open_only(vec![root])
+        });
         // What the code that first used it sees is hidden from it.
         let suspended = self.builder.suspend_to(parent);
         let hidden_scopes = self.scopes.scopes.split_off(scope + 1);
@@ -880,6 +874,9 @@ impl Checker {
         self.scopes.scopes.extend(hidden_scopes);
         self.unit_stack.extend(hidden_units);
         self.builder.reopen(suspended);
+        if let Some(open) = fragment {
+            self.builder.reopen_only(open);
+        }
         self.switch_file(file);
         if let Some(entered) = entered {
             self.leave_chain(entered);
@@ -1090,27 +1087,84 @@ impl Checker {
         span: Span,
     ) -> Option<(gcsl2_runtime::ir::NodeId, Arc<FnTy>)> {
         let (body, ty) = self.ensure_checked(id, Some(span))?;
-        let up = self
-            .builder
-            .depth()
-            .checked_sub(self.defs[id.0].depth)
-            .expect("a method is used inside the block of its `impl`");
-        let this = this.map(|slot| self.slot_ref(slot));
-        let node = self.add(
-            NodeKind::Closure {
-                body,
-                up: u32::try_from(up).expect("bodies nest fewer than 2 ** 32 deep"),
-                name: self.defs[id.0].name.clone(),
-                this,
-            },
-            span,
-        );
+        let node = self.def_function(id, body, this, span);
         Some((node, ty))
     }
 
     /// The name of definition `id`.
     pub(crate) fn def_name(&self, id: DefId) -> Arc<str> {
         self.defs[id.0].name.clone()
+    }
+
+    /// A new function value, at `span`, of definition `id`, whose body is
+    /// `body`, bound to the value in `this` if it is given. A definition
+    /// of another fragment, one declared at the top level of another unit
+    /// or in the prelude, is read through a global.
+    fn def_function(
+        &mut self,
+        id: DefId,
+        body: BodyId,
+        this: Option<SlotAt>,
+        span: Span,
+    ) -> gcsl2_runtime::ir::NodeId {
+        let name = self.defs[id.0].name.clone();
+        if self.builder.root_of(body) != self.builder.current_root() {
+            let function = self.foreign_function(body, name, span);
+            return match this {
+                Some(this) => {
+                    let this = self.slot_ref(this);
+                    self.add(NodeKind::Bind(function, this), span)
+                }
+                None => function,
+            };
+        }
+        let up = self
+            .builder
+            .depth()
+            .checked_sub(self.defs[id.0].depth)
+            .expect("a definition is used inside its block");
+        let this = this.map(|slot| self.slot_ref(slot));
+        self.add(
+            NodeKind::Closure {
+                body,
+                up: u32::try_from(up).expect("bodies nest fewer than 2 ** 32 deep"),
+                name,
+                this,
+            },
+            span,
+        )
+    }
+
+    /// A node, at `span`, that reads a function of `body`, named `name`, a
+    /// top-level definition's body in another fragment: through a global
+    /// that holds a function of it made in that fragment's root, made the
+    /// first time one is needed.
+    fn foreign_function(
+        &mut self,
+        body: BodyId,
+        name: Arc<str>,
+        span: Span,
+    ) -> gcsl2_runtime::ir::NodeId {
+        let global = match self.builder.global_function(body) {
+            Some(global) => global,
+            None => {
+                let root = self.builder.root_of(body);
+                let open = self.builder.open_only(vec![root]);
+                let node = self.add(
+                    NodeKind::Closure {
+                        body,
+                        up: 0,
+                        name,
+                        this: None,
+                    },
+                    span,
+                );
+                let slot = self.builder.slot(node);
+                self.builder.reopen_only(open);
+                self.builder.function_global(root, slot, body)
+            }
+        };
+        self.add(NodeKind::Global(global), span)
     }
 
     /// A reference, at `span`, to definition `id`: a new function value.
@@ -1123,11 +1177,6 @@ impl Checker {
             };
             return Typed { node: None, ty };
         };
-        let up = self
-            .builder
-            .depth()
-            .checked_sub(self.defs[id.0].depth)
-            .expect("a definition is used inside its block");
         // A function in an object called from another in the same object is
         // called on the same object.
         let def_scope = self.defs[id.0].scope;
@@ -1135,16 +1184,7 @@ impl Checker {
             .this()
             .filter(|this| this.scope == def_scope && self.scopes.scopes[def_scope].object)
             .map(|this| this.slot);
-        let this = this.map(|slot| self.slot_ref(slot));
-        let node = self.add(
-            NodeKind::Closure {
-                body,
-                up: u32::try_from(up).expect("bodies nest fewer than 2 ** 32 deep"),
-                name: self.defs[id.0].name.clone(),
-                this,
-            },
-            span,
-        );
+        let node = self.def_function(id, body, this, span);
         Typed::new(node, Ty::Function(ty))
     }
 
@@ -1368,10 +1408,7 @@ impl Checker {
             .or_else(|| {
                 // A method's `this` is always given: it is called on a value.
                 let ty = spec.receiver.clone()?;
-                let slot = SlotAt {
-                    depth,
-                    slot: self.builder.input(0),
-                };
+                let slot = SlotAt::at(&self.builder, depth, self.builder.input(0));
                 Some((This::method(slot, ty), Vec::new()))
             });
         self.scopes.push();
@@ -1410,10 +1447,11 @@ impl Checker {
             // The bindings it changes start with the values it is given.
             let mut carried: Vec<(BindingId, SlotAt)> = Vec::new();
             if stateful {
-                let state = SlotAt {
+                let state = SlotAt::at(
+                    &this.builder,
                     depth,
-                    slot: this.builder.input(first + params.len() + states),
-                };
+                    this.builder.input(first + params.len() + states),
+                );
                 for (index, (id, ty)) in spec.carried.iter().enumerate() {
                     let state_node = this.load(state, spec.span);
                     let index = u32::try_from(index).expect("fewer than 2 ** 32 bindings");
@@ -1428,10 +1466,7 @@ impl Checker {
             let mut state_index = first + params.len();
             for (index, param) in params.iter().enumerate() {
                 let span = this.span(param.syntax());
-                let input = SlotAt {
-                    depth,
-                    slot: this.builder.input(first + index),
-                };
+                let input = SlotAt::at(&this.builder, depth, this.builder.input(first + index));
                 let rest = param.rest().is_some();
                 if let Some(first) = rest_seen {
                     this.report(
@@ -1543,10 +1578,8 @@ impl Checker {
                     // A call-only parameter's state is a hidden binding,
                     // which each call of it changes.
                     if call_only[index] && let Pattern::Name(_) = &pattern {
-                        let input = SlotAt {
-                            depth,
-                            slot: this.builder.input(state_index),
-                        };
+                        let input =
+                            SlotAt::at(&this.builder, depth, this.builder.input(state_index));
                         state_index += 1;
                         let state = this.hidden_state(binding, input, span);
                         this.callables
@@ -1856,10 +1889,7 @@ impl Checker {
         self.builder.set_default(0, default.slot);
         let this = This {
             scope,
-            slot: SlotAt {
-                depth,
-                slot: self.builder.input(0),
-            },
+            slot: SlotAt::at(&self.builder, depth, self.builder.input(0)),
             ty: Ty::Object(Arc::new(ty)),
         };
         (this, reads)

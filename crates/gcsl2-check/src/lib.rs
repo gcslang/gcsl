@@ -366,12 +366,25 @@ impl Typed {
     }
 }
 
-/// A slot, with the depth of the body it belongs to, counting the root
-/// body as one.
+/// A slot, with the body it belongs to and that body's depth, counting a
+/// fragment's root body as one. A slot of another fragment's root is read
+/// through a global: see [`Checker::load`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct SlotAt {
     depth: usize,
     slot: Slot,
+    body: gcsl2_runtime::ir::BodyId,
+}
+
+impl SlotAt {
+    /// `slot` of the body open at `depth` in `builder`.
+    fn at(builder: &ProgramBuilder, depth: usize, slot: Slot) -> Self {
+        Self {
+            depth,
+            slot,
+            body: builder.open_bodies()[depth - 1],
+        }
+    }
 }
 
 pub(crate) struct Checker {
@@ -536,8 +549,12 @@ pub(crate) struct Checker {
     file_scope: usize,
     /// How many bodies are open in the file's body.
     root_depth: usize,
-    /// The bodies of the methods the language provides, once made.
-    native_bodies: std::collections::HashMap<traits::Native, gcsl2_runtime::ir::BodyId>,
+    /// The bodies of the methods the language provides, once made, by the
+    /// root of the fragment each is made in.
+    native_bodies: std::collections::HashMap<
+        (gcsl2_runtime::ir::BodyId, traits::Native),
+        gcsl2_runtime::ir::BodyId,
+    >,
     /// The methods found while the program runs whose calls must check
     /// their arguments, by where each is read.
     dispatches: std::collections::HashMap<Span, traits::Dispatch>,
@@ -659,27 +676,45 @@ impl Checker {
 
     /// A new slot of the current body, whose value `node` computes.
     fn slot(&mut self, node: NodeId) -> SlotAt {
-        SlotAt {
-            depth: self.builder.depth(),
-            slot: self.builder.slot(node),
-        }
+        let slot = self.builder.slot(node);
+        SlotAt::at(&self.builder, self.builder.depth(), slot)
     }
 
     /// `slot` as code in the current body refers to it.
+    ///
+    /// # Panics
+    ///
+    /// If `slot` is not of the current body or one around it.
     fn slot_ref(&self, slot: SlotAt) -> SlotRef {
         let up = self
             .builder
             .depth()
             .checked_sub(slot.depth)
             .expect("a slot is read only in its body or one inside it");
+        assert_eq!(
+            self.builder.open_bodies()[slot.depth - 1],
+            slot.body,
+            "a slot is read only in its body or one inside it"
+        );
         SlotRef {
             up: u32::try_from(up).expect("bodies nest fewer than 2 ** 32 deep"),
             slot: slot.slot,
         }
     }
 
-    /// A node that reads `slot`.
+    /// Whether `slot` is of the root of another fragment than the one
+    /// being built, and so read through a global.
+    fn is_foreign(&self, slot: SlotAt) -> bool {
+        self.builder.root_of(slot.body) != self.builder.current_root()
+    }
+
+    /// A node that reads `slot`: a top-level declaration of another unit
+    /// through a global, as each unit is a fragment of the program.
     fn load(&mut self, slot: SlotAt, span: Span) -> NodeId {
+        if self.is_foreign(slot) {
+            let global = self.builder.global(slot.body, slot.slot);
+            return self.add(NodeKind::Global(global), span);
+        }
         let slot = self.slot_ref(slot);
         self.add(NodeKind::Load(slot), span)
     }

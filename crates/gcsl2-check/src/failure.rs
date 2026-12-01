@@ -412,6 +412,9 @@ impl Checker {
         for slot in read {
             fails |= self.slot_fails(slot);
         }
+        if let NodeKind::Global(global) = kind {
+            fails |= self.global_fails(*global);
+        }
         match kind {
             NodeKind::Loop(node) => fails |= self.body_fails(node.body).any,
             NodeKind::Try(node) => {
@@ -421,9 +424,9 @@ impl Checker {
                     fails |= catch.any || catch.outer;
                 }
             }
-            // Making a function computes nothing: what it reads fails when
-            // it is called.
-            NodeKind::Closure { .. } => fails = false,
+            // Making a function computes nothing, nor does binding one: what
+            // it reads fails when it is called.
+            NodeKind::Closure { .. } | NodeKind::Bind(..) => fails = false,
             NodeKind::Throw(..) => fails = true,
             _ => {}
         }
@@ -457,12 +460,33 @@ impl Checker {
                 .builder
                 .slot_fails(self.builder.current_body(), slot.slot);
         }
-        let open = self.builder.open_bodies().to_vec();
-        let up = slot.up as usize;
-        let target = open[open.len() - 1 - up];
-        if !self.builder.slot_fails(target, slot.slot) {
+        let open = self.builder.open_bodies();
+        let target = open[open.len() - 1 - slot.up as usize];
+        let fails = self.builder.slot_fails(target, slot.slot);
+        self.read_fails(fails, slot.up as usize)
+    }
+
+    /// Whether code in the current body that reads `global`, a slot of
+    /// another fragment's root, can fail because of it: as for a slot of
+    /// the root of its own fragment, which is where a unit's top-level
+    /// values were before each unit was a fragment.
+    pub(crate) fn global_fails(&mut self, global: gcsl2_runtime::ir::GlobalId) -> bool {
+        let (root, slot) = self.builder.global_slot(global);
+        let fails = self.builder.slot_fails(root, slot);
+        self.read_fails(fails, self.builder.depth() - 1)
+    }
+
+    /// Whether code in the current body that reads a slot `up` bodies out
+    /// from it can fail because of it, if the slot can: see
+    /// [`slot_fails`](Self::slot_fails).
+    fn read_fails(&mut self, fails: bool, up: usize) -> bool {
+        if !fails {
             return false;
         }
+        if up == 0 {
+            return true;
+        }
+        let open = self.builder.open_bodies().to_vec();
         for body in open[open.len() - up..].iter().rev() {
             match self.body_kind(*body) {
                 Some(BodyKind::Loop) => {}
@@ -540,10 +564,7 @@ impl Checker {
         };
         let span = self.prelude_span;
         let body = self.builder.begin_body(1);
-        let input = crate::SlotAt {
-            depth: self.builder.depth(),
-            slot: self.builder.input(0),
-        };
+        let input = crate::SlotAt::at(&self.builder, self.builder.depth(), self.builder.input(0));
         let object = crate::expr::Operand {
             node: self.load(input, span),
             ty: error,
@@ -780,10 +801,7 @@ impl Checker {
         span: Span,
     ) -> Typed {
         let depth = self.builder.depth();
-        let input = crate::SlotAt {
-            depth,
-            slot: self.builder.input(0),
-        };
+        let input = crate::SlotAt::at(&self.builder, depth, self.builder.input(0));
         let name = clause.name();
         let name_span = name.as_ref().map_or(span, |name| self.span(name.syntax()));
         let text: Arc<str> = name

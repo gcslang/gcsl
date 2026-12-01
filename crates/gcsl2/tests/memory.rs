@@ -4,7 +4,9 @@
 //! measures what an evaluation holds on to. The counts are per thread, and
 //! each test runs on a thread of its own.
 
-use gcsl2::{SourceMap, run};
+use std::sync::Arc;
+
+use gcsl2::{MemoryHost, Options, SourceMap, run, run_file};
 use gcsl2_runtime::count;
 
 /// The most lazy values alive at once while `text` ran, and how many were
@@ -23,6 +25,70 @@ fn measure(text: &str) -> (usize, usize) {
     let peak = count::peak() - before;
     drop(outcome);
     (peak, count::live() - before)
+}
+
+/// A module whose directory `lib` declares values, definitions, a method,
+/// a lambda checked at each call and an object, which a file of another
+/// directory reads, each directory a fragment of the program and each read
+/// across them a global.
+const LIB: &str = "base = 10\nfn add(x: Int): Int { x + base }\nimpl Int { fn bump(): Int { this + base } }\ntwice = (a, b) => a + b + a\nlimit = { n = base * 100 }";
+
+/// As [`measure`], for `main`, the file `/proj/main.gcsl` of a module with
+/// [`LIB`].
+fn measure_module(main: &str) -> (usize, usize) {
+    let host = MemoryHost::new()
+        .with_file("/proj/mod.gcsl", "")
+        .with_file("/proj/lib/lib.gcsl", LIB)
+        .with_file("/proj/main.gcsl", main);
+    let before = count::live();
+    count::reset_peak();
+    let mut sources = SourceMap::new();
+    let outcome = run_file(
+        &mut sources,
+        Arc::new(host),
+        &Options::new(),
+        "/proj/main.gcsl".as_ref(),
+    )
+    .expect("the file can be read");
+    assert!(
+        outcome.succeeded() && outcome.diagnostics.is_empty(),
+        "`{main}` failed or warned: {:?}",
+        outcome.diagnostics
+    );
+    let peak = count::peak() - before;
+    drop(outcome);
+    (peak, count::live() - before)
+}
+
+#[test]
+fn nothing_read_from_another_directory_is_kept_once_the_value_is_dropped() {
+    for main in [
+        "import lib\nx = lib.base",
+        "import lib\nx = lib",
+        "import add from lib\nlet mut t = 0\nfor i in 0..1000 { t := add(t) + i }\nx = t",
+        "import lib\nlet mut t = 0\nfor _i in 0..1000 { t := t.bump() }\nx = t",
+        "import lib\nlet mut t = 0\nfor i in 0..1000 { t := lib.twice(t, i) % 1000 }\nx = t",
+        "import lib\nx = for i in 0..1000 { { a = lib.add(i); b = lib.limit.n } }",
+        "import lib\nlet mut t = \"\"\nfor i in 0..100 { t := lib.add(i).toString() }\nx = t",
+    ] {
+        let (_, left) = measure_module(main);
+        assert_eq!(left, 0, "`{main}` left {left} values alive");
+    }
+}
+
+#[test]
+fn a_loop_that_reads_another_directory_keeps_only_what_is_still_needed() {
+    let main = |n: usize| {
+        format!(
+            "import lib\nlet mut n = 0\nwhile n < {n} {{ n := lib.add(n).bump() - 19 + lib.limit.n - 1000 }}\nx = n"
+        )
+    };
+    let (small, _) = measure_module(&main(100));
+    let (large, _) = measure_module(&main(100_000));
+    assert!(
+        large <= small,
+        "100 iterations kept {small} values at once, but 100,000 kept {large}"
+    );
 }
 
 #[test]
