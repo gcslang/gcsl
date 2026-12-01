@@ -291,10 +291,11 @@ computed in full. A test that only they could decide, such as telling a
 `List<Int>` from a `List<String>`, is an error.
 
 A test against a callable type looks at how the callable is called: how
-many parameters it has, which have defaults, which is `...rest`, which take
-a callable it can store, and whether it is pure. It can't look at the
-types of the parameters or of the result. So a test can tell `(Int): Int`
-from `(Int, Int): Int`, but not from `(String): Int`, which is an error:
+many parameters it has, which have defaults, which one collects the rest,
+which take a callable it can store, and whether it is pure. It can't look
+at the types of the parameters or of the result. So a test can tell
+`(Int): Int` from `(Int, Int): Int`, but not from `(String): Int`, which
+is an error:
 
 ```gcsl
 fn pick(two: Bool) { if two { (a: Int, b: Int) => a + b } else { (n: Int) => n } }
