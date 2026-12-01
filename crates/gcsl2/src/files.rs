@@ -9,9 +9,8 @@
 //!   editor's unsaved text is, or read again.
 //! - [`Entries`]: what a directory holds, as the host lists it. An input
 //!   too.
-//! - [`Listing`]: a directory's files and directories, by what each is to
-//!   the language: its marker files, its member files, and the directories
-//!   below it.
+//! - [`Listing`]: a directory's files, by what each is to the language:
+//!   its marker files and its member files.
 //! - [`Parsed`]: a file's syntax tree. Each file parses alone, so files
 //!   can be parsed on several threads at once.
 //!
@@ -188,7 +187,7 @@ impl Question<Env> for Entries {
 
 impl Input<Env> for Entries {}
 
-/// A directory's files and directories, by what each is to the language.
+/// A directory's files, by what each is to the language.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct Listing(pub(crate) PathBuf);
 
@@ -202,8 +201,6 @@ pub(crate) struct DirListing {
     /// The files that are members of it, with what each is: a marker file
     /// first, then the rest by name.
     pub(crate) members: Vec<(String, FileKind)>,
-    /// The directories in it, by name, in order.
-    pub(crate) dirs: Vec<String>,
 }
 
 impl Question<Env> for Listing {
@@ -229,17 +226,10 @@ impl Question<Env> for Listing {
             })
             .collect();
         members.sort_by(|(a, _), (b, _)| (!markers.contains(a), a).cmp(&(!markers.contains(b), b)));
-        let mut dirs: Vec<String> = entries
-            .iter()
-            .filter(|entry| entry.is_dir)
-            .map(|entry| entry.name.clone())
-            .collect();
-        dirs.sort();
         Arc::new(DirListing {
             readable: true,
             markers,
             members,
-            dirs,
         })
     }
 
@@ -302,7 +292,15 @@ pub(crate) fn module_files(front: &Front, jobs: &dyn Jobs, top: &Path) -> Vec<Pa
                 continue;
             }
             files.extend(listing.members.iter().map(|(name, _)| dir.join(name)));
-            next.extend(listing.dirs.iter().map(|name| dir.join(name)));
+            let entries = front.ask(&Entries(dir.clone()));
+            let mut dirs: Vec<&str> = entries
+                .iter()
+                .flat_map(|entries| entries.iter())
+                .filter(|entry| entry.is_dir)
+                .map(|entry| entry.name.as_str())
+                .collect();
+            dirs.sort_unstable();
+            next.extend(dirs.into_iter().map(|name| dir.join(name)));
         }
         level = next;
     }
