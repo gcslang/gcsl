@@ -317,6 +317,8 @@ pub(crate) struct DefsCheckpoint {
     count: usize,
     /// How long the log of their changes was.
     log: usize,
+    /// How many calls between them were known.
+    calls: usize,
 }
 
 /// A definition's state as it was before a change made on trial.
@@ -333,6 +335,7 @@ impl Checker {
         DefsCheckpoint {
             count: self.defs.len(),
             log: self.def_log.len(),
+            calls: self.def_calls.len(),
         }
     }
 
@@ -356,8 +359,14 @@ impl Checker {
                 def.reads = logged.reads;
             }
         }
-        self.def_calls
-            .retain(|(caller, callee)| caller.0 < count && callee.0 < count);
+        // A call of a definition made since was found since.
+        for call in self.def_calls.split_off(checkpoint.calls) {
+            if call.0.0 < count && call.1.0 < count {
+                self.def_calls.push(call);
+            } else {
+                self.def_call_set.remove(&call);
+            }
+        }
     }
 
     /// Records definition `id`'s state, which is about to change, if code
@@ -892,7 +901,7 @@ impl Checker {
             .find_map(|callable| callable.def_id);
         if let Some(caller) = caller
             && caller != callee
-            && !self.def_calls.contains(&(caller, callee))
+            && self.def_call_set.insert((caller, callee))
         {
             self.def_calls.push((caller, callee));
         }

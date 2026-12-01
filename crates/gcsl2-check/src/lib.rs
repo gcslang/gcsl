@@ -184,7 +184,7 @@ pub fn check_program(
         file_values: std::collections::HashMap::new(),
         unit_log: Vec::new(),
         entry_file: file,
-        imported: std::collections::HashMap::new(),
+        imported: std::collections::BTreeMap::new(),
         unit_imports: std::collections::HashMap::new(),
         type_units: std::collections::HashMap::new(),
         file_imports,
@@ -212,6 +212,7 @@ pub fn check_program(
         probe: None,
         call_only_ok: None,
         generics: std::collections::HashMap::new(),
+        generic_log: Vec::new(),
         instances_checking: 0,
         type_defs: Vec::new(),
         recursive_coercions: Vec::new(),
@@ -244,10 +245,11 @@ pub fn check_program(
         trying: false,
         last_given: None,
         def_calls: Vec::new(),
+        def_call_set: std::collections::HashSet::new(),
         guard_facts: None,
         callee_binding: None,
-        body_kinds: std::collections::HashMap::new(),
-        body_fails: std::collections::HashMap::new(),
+        body_kinds: Vec::new(),
+        body_fails: Vec::new(),
     };
     checker.scopes.file = Some(file);
     checker.root_depth = checker.builder.depth();
@@ -337,8 +339,9 @@ pub(crate) struct Checker {
     unit_log: Vec<module::Logged>,
     /// The file run, whose value is the program's.
     entry_file: FileId,
-    /// What each binding an import made refers to.
-    imported: std::collections::HashMap<block::BindingId, module::Imported>,
+    /// What each binding an import made refers to, in the order of the
+    /// bindings, so that those made on trial can be forgotten at once.
+    imported: std::collections::BTreeMap<block::BindingId, module::Imported>,
     /// The bindings each import at a unit's top level made, by where the
     /// import is, which are made before the unit is checked.
     unit_imports: std::collections::HashMap<Span, Vec<block::BindingId>>,
@@ -408,6 +411,10 @@ pub(crate) struct Checker {
     call_only_ok: Option<gcsl2_diagnostics::TextRange>,
     /// The lambdas checked at each call made so far.
     generics: std::collections::HashMap<generic::LambdaId, generic::Generic>,
+    /// Each lambda made and instance begun, with the number of its body,
+    /// in order, which is the order of their bodies: see
+    /// [`Checker::restore_generics`].
+    generic_log: Vec<(usize, generic::LambdaId)>,
     /// How many instances of such lambdas are being checked, one inside
     /// another.
     instances_checking: usize,
@@ -490,15 +497,18 @@ pub(crate) struct Checker {
     /// Which definitions call which, as caller and callee: see
     /// [`Checker::propagate_throws`].
     def_calls: Vec<(function::DefId, function::DefId)>,
+    /// The same calls, to find one quickly.
+    def_call_set: std::collections::HashSet<(function::DefId, function::DefId)>,
     /// What the statement just checked tells about types after it, once it
     /// has run: so, if it is a guard.
     guard_facts: Option<Vec<flow::Fact>>,
     /// The binding a call's callee names, if it is a name.
     callee_binding: Option<block::BindingId>,
-    /// What each body that is not a function's is.
-    body_kinds: std::collections::HashMap<gcsl2_runtime::ir::BodyId, failure::BodyKind>,
-    /// What is known about whether each body's nodes can fail.
-    body_fails: std::collections::HashMap<gcsl2_runtime::ir::BodyId, failure::BodyFails>,
+    /// What each body that is not a function's is, by the body's number.
+    body_kinds: Vec<Option<failure::BodyKind>>,
+    /// What is known about whether each body's nodes can fail, by the
+    /// body's number.
+    body_fails: Vec<failure::BodyFails>,
 }
 
 /// A type given to a type parameter whose bound holds a trait, before the

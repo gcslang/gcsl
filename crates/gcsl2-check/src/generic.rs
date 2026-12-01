@@ -231,6 +231,7 @@ impl Checker {
             shown: shown(params.as_ref(), &param_tys, &undecided).into(),
             shape: Arc::new(shape),
         };
+        self.generic_log.push((lambda.index(), id));
         self.generics.insert(
             id,
             Generic {
@@ -291,11 +292,24 @@ impl Checker {
 
     /// Forgets the lambdas and instances whose bodies were begun after
     /// there were `bodies` bodies: checking went back to before them.
+    ///
+    /// Each is logged as it is made, with the number of its body, and
+    /// those numbers only grow until checking goes back, so the ones to
+    /// forget are the end of the log.
     pub(crate) fn restore_generics(&mut self, bodies: usize) {
-        self.generics
-            .retain(|_, generic| generic.lambda.index() < bodies);
-        for generic in self.generics.values_mut() {
-            generic.instances.retain(|(_, _, made)| *made < bodies);
+        while let Some(&(body, id)) = self.generic_log.last() {
+            if body < bodies {
+                break;
+            }
+            self.generic_log.pop();
+            let Some(generic) = self.generics.get_mut(&id) else {
+                continue;
+            };
+            if generic.lambda.index() >= bodies {
+                self.generics.remove(&id);
+            } else {
+                generic.instances.retain(|(_, _, made)| *made < bodies);
+            }
         }
     }
 
@@ -676,6 +690,7 @@ impl Checker {
             return Checked::Reported;
         }
         let made = self.builder.body_count();
+        self.generic_log.push((made, *id));
         let generic = self.generics.get_mut(id).expect("found above");
         generic
             .instances

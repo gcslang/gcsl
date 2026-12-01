@@ -1014,8 +1014,7 @@ impl Checker {
             _ => false,
         };
         let body_id = self.builder.begin_body(item_count + carried.len());
-        self.body_kinds
-            .insert(body_id, crate::failure::BodyKind::Loop);
+        self.set_body_kind(body_id, crate::failure::BodyKind::Loop);
         for index in 0..item_count {
             self.builder.set_input_fails(body_id, index, iterable_fails);
         }
@@ -1178,13 +1177,18 @@ impl Checker {
     /// bindings made since. Changes to the versions of bindings from before
     /// it are undone by [`branch`](Self::branch), in which a loop's body is
     /// checked.
+    ///
+    /// Going back costs as much as what was made since, not as much as
+    /// everything made so far: what is undone is kept in the order it was
+    /// made, or logged as it changes.
     pub(crate) fn restore(&mut self, checkpoint: Checkpoint) {
         // Units checked on trial are checked again when next needed.
         self.restore_units(checkpoint.units);
         self.builder.restore(checkpoint.builder);
         self.diagnostics.truncate(checkpoint.diagnostics);
         self.scopes.bindings.truncate(checkpoint.bindings);
-        self.imported.retain(|id, _| id.0 < checkpoint.bindings);
+        self.imported
+            .split_off(&crate::block::BindingId(checkpoint.bindings));
         self.scopes.restore_warned(checkpoint.warned);
         self.restore_defs(checkpoint.defs);
         self.restore_generics(checkpoint.bodies);

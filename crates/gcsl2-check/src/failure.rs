@@ -464,22 +464,47 @@ impl Checker {
             return false;
         }
         for body in open[open.len() - up..].iter().rev() {
-            match self.body_kinds.get(body) {
+            match self.body_kind(*body) {
                 Some(BodyKind::Loop) => {}
                 Some(BodyKind::Try) => {
-                    self.body_fails.entry(*body).or_default().outer = true;
+                    self.body_fails_mut(*body).outer = true;
                 }
                 None => return false,
             }
         }
         !open[open.len() - up..]
             .iter()
-            .any(|body| self.body_kinds.get(body) == Some(&BodyKind::Try))
+            .any(|body| self.body_kind(*body) == Some(BodyKind::Try))
     }
 
     /// What is known about the nodes of `body`.
     pub(crate) fn body_fails(&self, body: BodyId) -> BodyFails {
-        self.body_fails.get(&body).copied().unwrap_or_default()
+        self.body_fails
+            .get(body.index())
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// What is known about the nodes of `body`, to change.
+    fn body_fails_mut(&mut self, body: BodyId) -> &mut BodyFails {
+        if self.body_fails.len() <= body.index() {
+            self.body_fails
+                .resize(body.index() + 1, BodyFails::default());
+        }
+        &mut self.body_fails[body.index()]
+    }
+
+    /// What `body` is, if it is not a function's.
+    pub(crate) fn body_kind(&self, body: BodyId) -> Option<BodyKind> {
+        self.body_kinds.get(body.index()).copied().flatten()
+    }
+
+    /// Records that `body` is of `kind`.
+    pub(crate) fn set_body_kind(&mut self, body: BodyId, kind: BodyKind) {
+        if self.body_kinds.len() <= body.index() {
+            self.body_kinds.resize(body.index() + 1, None);
+        }
+        self.body_kinds[body.index()] = Some(kind);
     }
 
     /// Marks `node`, a call that was added, as one that can fail, if
@@ -494,14 +519,14 @@ impl Checker {
     /// Records that a node of the current body can fail.
     pub(crate) fn note_fails(&mut self) {
         let body = self.builder.current_body();
-        self.body_fails.entry(body).or_default().any = true;
+        self.body_fails_mut(body).any = true;
     }
 
     /// Forgets what is known about the bodies numbered from `count`, which
     /// checking on trial made and has undone.
     pub(crate) fn forget_bodies(&mut self, count: usize) {
-        self.body_kinds.retain(|body, _| body.index() < count);
-        self.body_fails.retain(|body, _| body.index() < count);
+        self.body_kinds.truncate(count);
+        self.body_fails.truncate(count);
     }
 
     /// Makes the body that gives an error's message, with `message()`,
@@ -719,7 +744,7 @@ impl Checker {
         check: impl FnOnce(&mut Self) -> Typed,
     ) -> (BodyId, Typed, Errors) {
         let body = self.builder.begin_body(inputs);
-        self.body_kinds.insert(body, kind);
+        self.set_body_kind(body, kind);
         self.scopes.push();
         let scope = self.scopes.scopes.len() - 1;
         self.callables
