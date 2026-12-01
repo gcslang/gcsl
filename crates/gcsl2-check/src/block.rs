@@ -524,7 +524,9 @@ impl Checker {
                         ),
                         value_span,
                     )
-                    .with_note("a field keeps its type, so that code using it stays correct");
+                    .with_note(
+                        "a field can only be replaced by a value of its type, so that code using it stays correct",
+                    );
                     if let Some(spread) = spread {
                         diagnostic =
                             diagnostic.with_label(spread, "the field comes from this spread");

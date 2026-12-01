@@ -10,4 +10,4 @@ error: `x` replaces a field that is an `Int`, but its value is a `Bool`
   │   │
   │   the field comes from this spread
   │
-  ╰ note: a field keeps its type, so that code using it stays correct
+  ╰ note: a field can only be replaced by a value of its type, so that code using it stays correct
