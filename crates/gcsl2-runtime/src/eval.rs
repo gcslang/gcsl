@@ -1124,7 +1124,7 @@ impl<'p> Machine<'p> {
                     .collect();
                 let env = self.env();
                 let names = object.shape.fields();
-                let fields = object
+                let fields: Vec<Lazy> = object
                     .fields
                     .iter()
                     .zip(names)
@@ -1140,7 +1140,45 @@ impl<'p> Machine<'p> {
                         FieldSource::Slot(slot) => env.slot(slot).clone(),
                     })
                     .collect();
-                Ok(Value::Object(Object::new(object.shape.clone(), fields)))
+                if object.open.is_empty() {
+                    return Ok(Value::Object(Object::new(
+                        object.shape.clone(),
+                        fields.into_boxed_slice(),
+                    )));
+                }
+                // Fields the checker does not know, in order: each replaces
+                // one of the same name before it.
+                let mut made: Vec<(FieldName, Lazy)> = Vec::new();
+                let mut put = |name: &FieldName, value: Lazy| match made
+                    .iter_mut()
+                    .find(|(made, _)| made.name == name.name)
+                {
+                    Some(entry) => entry.1 = value,
+                    None => made.push((name.clone(), value)),
+                };
+                let mut open = object.open.iter().peekable();
+                for (position, (name, value)) in names.iter().zip(fields).enumerate() {
+                    while let Some((spread, _)) =
+                        open.next_if(|(_, before)| *before as usize <= position)
+                    {
+                        let spread = &spreads[*spread as usize];
+                        for (name, value) in spread.shape().fields().iter().zip(spread.fields()) {
+                            put(name, value.clone());
+                        }
+                    }
+                    put(name, value);
+                }
+                for (spread, _) in open {
+                    let spread = &spreads[*spread as usize];
+                    for (name, value) in spread.shape().fields().iter().zip(spread.fields()) {
+                        put(name, value.clone());
+                    }
+                }
+                let (names, fields): (Vec<FieldName>, Vec<Lazy>) = made.into_iter().unzip();
+                Ok(Value::Object(Object::new(
+                    Arc::new(Shape::new(names)),
+                    fields.into_boxed_slice(),
+                )))
             }
             NodeKind::Closure {
                 body,
@@ -1346,6 +1384,27 @@ fn convert(
                 })
                 .collect();
             Value::Object(Object::new(shape.clone(), lazies.into_boxed_slice()))
+        }
+        (Coercion::Keep(converted), Value::Object(object)) => {
+            let fields: Vec<Lazy> = object
+                .shape()
+                .fields()
+                .iter()
+                .zip(object.fields())
+                .map(|(name, lazy)| {
+                    match converted
+                        .iter()
+                        .find(|(converted, _)| *converted == name.name)
+                    {
+                        Some((_, coercion)) => Lazy::coerce(lazy.clone(), coercion.clone(), span),
+                        None => lazy.clone(),
+                    }
+                })
+                .collect();
+            Value::Object(Object::new(
+                Arc::new(object.shape().clone()),
+                fields.into_boxed_slice(),
+            ))
         }
         (Coercion::List(item), Value::List(list)) => Value::List(List::new(
             list.items()

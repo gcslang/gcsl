@@ -42,6 +42,7 @@ mod expr;
 mod flow;
 mod function;
 mod generic;
+mod infer;
 mod list;
 mod named;
 mod string;
@@ -114,6 +115,8 @@ pub fn check(file: FileId, parse: &Parse) -> Checked {
         instances_checking: 0,
         type_defs: Vec::new(),
         recursive_coercions: Vec::new(),
+        prechecked: Vec::new(),
+        generic_ok: None,
     };
     let statements: Vec<_> = root.statements().collect();
     let span = checker.span(root.syntax());
@@ -232,6 +235,13 @@ pub(crate) struct Checker {
     /// The conversions made for types that refer to themselves, and where
     /// each is in the program's table.
     recursive_coercions: Vec<(Ty, u32)>,
+    /// The arguments of the generic call being checked that were checked
+    /// already, to work out its type arguments, by their places in the
+    /// source.
+    prechecked: Vec<(gcsl2_diagnostics::TextRange, Typed)>,
+    /// Where a generic definition is named where it may be: as what a call
+    /// calls, or given its type arguments.
+    generic_ok: Option<gcsl2_diagnostics::TextRange>,
 }
 
 impl Checker {
@@ -351,7 +361,7 @@ impl Checker {
 }
 
 /// `ty` with its integers that `expected` takes as floats made floats.
-fn promoted(ty: &Ty, expected: &Ty) -> Ty {
+pub(crate) fn promoted(ty: &Ty, expected: &Ty) -> Ty {
     match (ty, expected) {
         (Ty::Int | Ty::Literal(ty::Literal::Int(_)), _) if !Ty::Int.fits(expected) => Ty::Float,
         (Ty::Object(object), Ty::Object(target)) => Ty::Object(std::sync::Arc::new(ObjectTy::new(

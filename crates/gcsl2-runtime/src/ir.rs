@@ -236,6 +236,12 @@ pub struct ObjectNode {
     pub spreads: Vec<NodeId>,
     /// Where each field comes from, in the shape's order.
     pub fields: Vec<FieldSource>,
+    /// The spreads whose every field the object holds, though the checker
+    /// does not know which they are, as for a value of a type parameter:
+    /// each spread, by its number, and how many of the object's own fields
+    /// come before it. Its fields replace any of the same name before it,
+    /// and the fields after it replace its own.
+    pub open: Vec<(u32, u32)>,
 }
 
 /// Where an item of a new list comes from.
@@ -547,6 +553,10 @@ pub enum Coercion {
     /// that refers to itself, whose conversion does too: see
     /// [`ProgramBuilder::reserve_coercion`].
     Recursive(u32),
+    /// An object, keeping every field it has, with those named here
+    /// converted: for a type that holds every field of a type parameter's
+    /// value, which the checker cannot list.
+    Keep(Vec<(Arc<str>, Arc<Coercion>)>),
 }
 
 /// How an arm of a `match` decides whether it takes a value.

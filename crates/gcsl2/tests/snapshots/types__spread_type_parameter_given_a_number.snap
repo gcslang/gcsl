@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"fn markBuilt<T>(pkg: T): { ...T; built: Bool } { { ...pkg; built = true } }\\nmarkBuilt(1)\")"
+---
+error: `T` must be an object, since its fields are spread, but this is an `Int`
+  ╭▸ input:2:11
+  │
+2 │ markBuilt(1)
+  │           ━
+  │
+  ╰ note: `T` is a type parameter

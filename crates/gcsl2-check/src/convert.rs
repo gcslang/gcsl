@@ -25,11 +25,13 @@ impl Checker {
         // A type that refers to itself is converted by a conversion that
         // refers to itself, whatever the value's own type, unless it is
         // that type already.
-        let recursive = |ty: &Ty| {
-            ty.members()
-                .iter()
-                .any(|member| matches!(member, Ty::Named(named) if named.def.is_recursive()))
-        };
+        fn recursive(ty: &Ty) -> bool {
+            match ty {
+                Ty::Named(named) => named.def.is_recursive(),
+                Ty::Union(members) => members.iter().any(recursive),
+                _ => false,
+            }
+        }
         if recursive(source) || recursive(target) {
             return if strip && source != target {
                 self.full_coercion(target)
@@ -47,6 +49,18 @@ impl Checker {
                 .iter()
                 .any(|member| matches!(member, Ty::Int | Ty::Literal(crate::Literal::Int(_))))
                 .then_some(Coercion::Float),
+            // A type parameter's fields are kept, and those listed are
+            // converted.
+            Ty::Object(target_object) if !target_object.spreads().is_empty() => {
+                let mut converted = Vec::new();
+                for (name, field_target) in target_object.fields() {
+                    let field_source = source.field(name).unwrap_or(Ty::Error);
+                    if let Some(coercion) = self.coercion(&field_source, field_target, false) {
+                        converted.push((name.clone(), Arc::new(coercion)));
+                    }
+                }
+                (!converted.is_empty()).then_some(Coercion::Keep(converted))
+            }
             Ty::Object(target_object) => {
                 let members = source.members();
                 let objects: Vec<&crate::ObjectTy> = members
@@ -180,6 +194,19 @@ impl Checker {
             }
             Ty::Float => Some(Coercion::Float),
             Ty::Function(_) => Some(Coercion::Method),
+            Ty::Object(object) if !object.spreads().is_empty() => {
+                let mut converted = Vec::new();
+                for (name, field) in object.fields() {
+                    if let Some(coercion) = self.full_coercion(field) {
+                        // Only integers are converted: the fields' objects
+                        // keep theirs, as the object does.
+                        if matches!(coercion, Coercion::Float) {
+                            converted.push((name.clone(), Arc::new(coercion)));
+                        }
+                    }
+                }
+                (!converted.is_empty()).then_some(Coercion::Keep(converted))
+            }
             Ty::Object(object) => {
                 let mut fields = Vec::new();
                 for (_, field) in object.fields() {

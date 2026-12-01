@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"fn id<T>(x: T): T { x }\\nid<Int, Int>(1)\")"
+---
+error: this function takes one type, not 2
+  ╭▸ input:2:1
+  │
+2 │ id<Int, Int>(1)
+  │ ━━━━━━━━━━━━
+  │
+  ╰ note: it is `<T>(x: T): T`

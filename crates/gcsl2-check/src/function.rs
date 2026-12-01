@@ -47,6 +47,8 @@
 //! function converts its arguments to its parameters' types, and its
 //! result to its declared result type, so that a value given a type with
 //! fewer fields loses the others whichever way the function is reached.
+//! A call converts its arguments too, to the parameters' types it sees,
+//! since a generic definition's body cannot: see [`crate::infer`].
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -215,6 +217,8 @@ pub(crate) struct FunctionSpec {
     /// Their values are its last input, and it gives their new ones with
     /// its result.
     pub(crate) carried: Vec<(BindingId, Ty)>,
+    /// For a generic definition, its type parameters.
+    pub(crate) type_params: Option<gcsl2_syntax::ast::TypeParamList>,
     pub(crate) span: Span,
 }
 
@@ -279,9 +283,6 @@ impl Checker {
             if let Some(computed) = def.computed() {
                 self.not_built(computed.syntax(), "computed definition names");
                 continue;
-            }
-            if let Some(params) = def.type_params() {
-                self.not_built(params.syntax(), "type parameters");
             }
             let Some(name_node) = def.name() else {
                 continue;
@@ -495,6 +496,7 @@ impl Checker {
             probing: false,
             method: self.scopes.scopes[scope].object.then_some(scope),
             carried: Vec::new(),
+            type_params: syntax.type_params(),
             span: self.span(syntax.syntax()),
         };
         let (checked, reads, _) = self.function(spec);
@@ -719,6 +721,13 @@ impl Checker {
             .map(|list| list.params().collect())
             .unwrap_or_default();
         let lambda = spec.def.is_none();
+        // A generic definition's type parameters are in a scope around its
+        // parameters'.
+        let type_vars = self.type_vars(spec.type_params.as_ref());
+        if spec.type_params.is_some() {
+            self.scopes.push();
+            self.declare_type_params(&type_vars, spec.type_params.as_ref());
+        }
         // A definition's callable parameter is call-only unless it is
         // `escaping`, and a lambda's is where it is given as one. Each
         // takes, as an input after the parameters, the state its calls take
@@ -967,6 +976,7 @@ impl Checker {
                 this.defs[def.0].state = DefState::Checking {
                     body,
                     signature: Some(Arc::new(FnTy {
+                        type_params: type_vars.clone(),
                         params: param_tys.clone(),
                         result: result.clone(),
                         pure: spec.pure,
@@ -1043,6 +1053,7 @@ impl Checker {
             None => Ty::union(exits.iter().map(|exit| exit.ty.clone())),
         };
         let ty = Arc::new(FnTy {
+            type_params: type_vars,
             params: params_ty,
             result: result.clone(),
             pure: spec.pure,
@@ -1096,6 +1107,9 @@ impl Checker {
             self.builder.set_shape(body, Arc::new(ty.shape()));
         }
         self.pop_scope();
+        if spec.type_params.is_some() {
+            self.scopes.scopes.pop();
+        }
         self.builder.end_body();
         let checked = match entry {
             Some(_) => Ok((body, ty)),
@@ -1160,6 +1174,7 @@ impl Checker {
         );
         let node = self.add(
             NodeKind::Object(gcsl2_runtime::ir::ObjectNode {
+                open: Vec::new(),
                 shape: Arc::new(ty.shape()),
                 spreads: Vec::new(),
                 fields: sources,
@@ -1386,6 +1401,7 @@ impl Checker {
                 probing: true,
                 method: None,
                 carried: carried.clone(),
+                type_params: None,
                 span,
             };
             // Only what the trial noted is kept.
@@ -1423,6 +1439,7 @@ impl Checker {
             probing: false,
             method: None,
             carried,
+            type_params: None,
             span,
         };
         let (checked, _, left) = self.function(spec);
@@ -1513,6 +1530,15 @@ impl Checker {
 
     /// `f(a, name = b, ...rest)`, with a trailing block if there is one.
     pub(crate) fn call(&mut self, call: &CallExpr) -> Typed {
+        // Arguments checked to work out a generic call's types are used by
+        // the call, unless it is wrong.
+        let mark = self.prechecked.len();
+        let typed = self.call_checked(call);
+        self.prechecked.truncate(mark);
+        typed
+    }
+
+    fn call_checked(&mut self, call: &CallExpr) -> Typed {
         let span = self.span(call.syntax());
         let args: Vec<Arg> = call
             .args()
@@ -1534,9 +1560,14 @@ impl Checker {
             }),
             _ => None,
         };
+        // A generic definition can be called.
+        if let Expr::Name(name) = &callee_expr {
+            self.generic_ok = Some(name.syntax().text_range());
+        }
         let callee = self.expr(&callee_expr);
         self.call_only_ok = None;
-        let function = match &callee.ty {
+        self.generic_ok = None;
+        let function = match callee.ty.unfold() {
             Ty::Function(function) => function.clone(),
             Ty::Lambda(lambda) => {
                 let lambda = lambda.clone();
@@ -1593,10 +1624,31 @@ impl Checker {
                     self.arg_value(arg, None);
                 }
             }
-            return Typed {
-                node: None,
-                ty: function.result.clone(),
+            let ty = if function.type_params.is_empty() {
+                function.result.clone()
+            } else {
+                Ty::Error
             };
+            return Typed { node: None, ty };
+        };
+        // A generic definition's call gives its type parameters types.
+        let function = if function.type_params.is_empty() {
+            function
+        } else {
+            match self.instantiate(&function, &given, &spreads, span) {
+                Some(function) => function,
+                None => {
+                    for (param, given) in function.params.iter().zip(given) {
+                        let mut state = StateArg::Unchanged;
+                        let param = ParamTy {
+                            ty: Ty::Error,
+                            ..param.clone()
+                        };
+                        self.give(&param, given, &mut spreads, false, &mut state);
+                    }
+                    return Typed::ERROR;
+                }
+            }
         };
         let mut ok = callee.node.is_some();
         let mut slots: Vec<Option<crate::SlotAt>> = Vec::with_capacity(given.len());
@@ -1811,6 +1863,11 @@ impl Checker {
             Arg::Named(named) => named.value(),
             Arg::Spread(spread) => spread.value(),
         };
+        if let Some(expr) = &expr
+            && let Some(typed) = self.take_prechecked(expr.syntax().text_range())
+        {
+            return typed;
+        }
         match (expr, expected) {
             (Some(expr), Some(expected)) => self.expr_expecting(&expr, expected),
             (Some(expr), None) => self.expr(&expr),
@@ -2124,6 +2181,11 @@ impl Checker {
                     }
                 };
                 let fine = self.check_arg(param, &typed, &arg, span);
+                let typed = if fine {
+                    self.at_call(typed, &param.ty, span)
+                } else {
+                    typed
+                };
                 let slot = typed.node.filter(|_| fine).map(|node| self.slot(node));
                 (slot, fine && slot.is_some(), false)
             }
@@ -2158,7 +2220,10 @@ impl Checker {
                     );
                     return (None, false, false);
                 } else {
-                    self.expr(&Expr::Block(block.clone()))
+                    match self.take_prechecked(block.syntax().text_range()) {
+                        Some(typed) => typed,
+                        None => self.expr(&Expr::Block(block.clone())),
+                    }
                 };
                 let fine = if typed.ty.fits_converting(&param.ty) {
                     true
@@ -2227,6 +2292,7 @@ impl Checker {
                                 fine = false;
                                 continue;
                             }
+                            let typed = self.at_call(typed, &param.ty, span);
                             match typed.node {
                                 Some(node) => {
                                     let slot = self.slot(node);
@@ -2295,6 +2361,21 @@ impl Checker {
         let index = self.add(NodeKind::Const(Value::Int(Int::from(position))), span);
         let node = self.add(NodeKind::Index(Sequence::List, list, index), span);
         (Some(self.slot(node)), true, false)
+    }
+
+    /// `typed`, an argument that fits `param`, converted where the call is
+    /// to `param`, the type the call sees its parameter as. The callee
+    /// converts it to its own parameter's type too, but a generic
+    /// definition's body cannot: it does not know the type its call gives.
+    /// A callable is given as it is.
+    fn at_call(&mut self, typed: Typed, param: &Ty, span: Span) -> Typed {
+        if matches!(param.unfold(), Ty::Function(_)) || typed.ty == Ty::Error {
+            return typed;
+        }
+        match self.convert(typed.clone(), param, span) {
+            Some(converted) => converted,
+            None => typed,
+        }
     }
 
     /// Notes, if a lambda's body is being checked on trial, that the
@@ -2411,6 +2492,7 @@ fn pair_object(checker: &mut Checker, slots: &[SlotAt], span: Span) -> gcsl2_run
         .collect();
     checker.add(
         NodeKind::Object(gcsl2_runtime::ir::ObjectNode {
+            open: Vec::new(),
             shape: Arc::new(gcsl2_runtime::Shape::new(names)),
             spreads: Vec::new(),
             fields,
@@ -2438,7 +2520,7 @@ pub(crate) fn is_call_only(param: &ParamTy) -> bool {
 }
 
 /// A lambda's body, if it has one.
-fn lambda_body(lambda: &LambdaExpr) -> Option<BodySyntax> {
+pub(crate) fn lambda_body(lambda: &LambdaExpr) -> Option<BodySyntax> {
     match lambda.assignment() {
         Some(assignment) => Some(BodySyntax::Assignment(assignment)),
         None => lambda.body().map(BodySyntax::Expr),
@@ -2446,7 +2528,7 @@ fn lambda_body(lambda: &LambdaExpr) -> Option<BodySyntax> {
 }
 
 /// `expr` without the parentheses around it.
-fn unparenthesized(expr: &Expr) -> Expr {
+pub(crate) fn unparenthesized(expr: &Expr) -> Expr {
     match expr {
         Expr::Paren(paren) => paren
             .expr()

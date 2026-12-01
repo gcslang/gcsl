@@ -370,6 +370,7 @@ impl Checker {
     pub(crate) fn empty_object(&mut self, span: Span) -> Typed {
         let node = self.add(
             NodeKind::Object(ObjectNode {
+                open: Vec::new(),
                 shape: Arc::default(),
                 spreads: Vec::new(),
                 fields: Vec::new(),
@@ -677,7 +678,59 @@ impl Checker {
             TypeExpr::Object(object) => {
                 let mut fields: Vec<(Arc<str>, Ty)> = Vec::new();
                 let mut ok = true;
-                for field in object.fields() {
+                // What spreads give, which the fields listed after replace.
+                let mut spread = Ty::empty_object();
+                for item in object.items() {
+                    let field = match item {
+                        gcsl2_syntax::ast::ObjectTypeItem::Field(field) => field,
+                        gcsl2_syntax::ast::ObjectTypeItem::Rest(rest) => {
+                            if report {
+                                self.not_built(rest.syntax(), "types for other fields");
+                            }
+                            ok = false;
+                            continue;
+                        }
+                        gcsl2_syntax::ast::ObjectTypeItem::Spread(item) => {
+                            let Some(written) = item.ty() else {
+                                ok = false;
+                                continue;
+                            };
+                            let Some(ty) = self.type_expr(&written, report) else {
+                                ok = false;
+                                continue;
+                            };
+                            let given = match ty.unfold() {
+                                Ty::Var(var) => {
+                                    var.set_spread();
+                                    Ty::Object(Arc::new(ObjectTy::spreading(
+                                        vec![ty.clone()],
+                                        Vec::new(),
+                                    )))
+                                }
+                                _ => ty.clone(),
+                            };
+                            let base = crate::ty::spread_into(
+                                &spread,
+                                &Ty::Object(Arc::new(ObjectTy::new(std::mem::take(&mut fields)))),
+                            );
+                            spread = crate::ty::spread_into(&base, &given);
+                            if spread == Ty::Error || !spread.is_object() {
+                                if report && ty != Ty::Error {
+                                    self.report(
+                                        Diagnostic::error(
+                                            format!(
+                                                "`...` in an object type takes an object type or a type parameter, not `{ty}`"
+                                            ),
+                                            self.span(written.syntax()),
+                                        ),
+                                    );
+                                }
+                                ok = false;
+                                spread = Ty::empty_object();
+                            }
+                            continue;
+                        }
+                    };
                     let (Some(name), Some(ty)) = (field.name(), field.ty()) else {
                         ok = false;
                         continue;
@@ -702,7 +755,8 @@ impl Checker {
                     }
                     fields.push((text.into(), ty));
                 }
-                ok.then(|| Ty::Object(Arc::new(ObjectTy::new(fields))))
+                let listed = Ty::Object(Arc::new(ObjectTy::new(fields)));
+                ok.then(|| crate::ty::spread_into(&spread, &listed))
             }
             TypeExpr::Callable(callable) => {
                 // A callable parameter is call-only unless it is marked
@@ -732,6 +786,7 @@ impl Checker {
                     .and_then(|result| self.type_expr(&result, report));
                 let params: Option<Vec<ParamTy>> = params.into_iter().collect();
                 Some(Ty::Function(Arc::new(FnTy {
+                    type_params: Vec::new(),
                     params: params?,
                     result: result?,
                     pure: callable.is_pure(),

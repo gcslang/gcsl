@@ -11,6 +11,12 @@
 //! does replace the values of fields declared above it, and their names
 //! follow, so code after the spread sees the new values.
 //!
+//! A spread of a value of a type parameter, whose fields the checker cannot
+//! list, gives the block every field the value has, whatever they are: the
+//! block's type is then `{ ...T; … }`, with the fields declared after it.
+//! A field declared above such a spread could be replaced by it, so it is
+//! reported.
+//!
 //! A block that declares or spreads fields gives an object of them.
 //! Otherwise it gives its last expression's value, or the empty object,
 //! `{}`, if it does not end in one.
@@ -133,6 +139,10 @@ struct FieldEntry {
     declared: Option<Span>,
     /// The spread that last gave the field its value, if one did.
     spread: Option<usize>,
+    /// Whether a spread whose fields the checker cannot list came after
+    /// it, which may have replaced it: it is still made, but its type is
+    /// not known.
+    hidden: bool,
 }
 
 #[derive(Clone)]
@@ -157,11 +167,24 @@ pub(crate) struct Scope {
     spreads: Vec<SpreadEntry>,
     /// Names already warned to differ from a spread's field.
     warned: HashSet<Arc<str>>,
+    /// The spreads whose fields the checker cannot list, as those of a
+    /// value of a type parameter: each one's number and how many fields
+    /// come before it.
+    open: Vec<(u32, u32)>,
+    /// The type parameters those spreads hold the fields of.
+    open_vars: Vec<Ty>,
+    /// The fields those spreads are known to have, and their types.
+    open_fields: Vec<(Arc<str>, Ty)>,
+    /// Whether a spread in it is wrong, so that its object's type is not
+    /// known.
+    broken: bool,
 }
 
 impl Scope {
     fn field(&self, name: &str) -> Option<usize> {
-        self.fields.iter().position(|field| &*field.name == name)
+        self.fields
+            .iter()
+            .position(|field| &*field.name == name && !field.hidden)
     }
 }
 
@@ -324,6 +347,7 @@ impl Checker {
             binding: Some(id),
             declared: Some(span),
             spread: None,
+            hidden: false,
         };
         match scope.field(&name) {
             Some(index) => scope.fields[index] = entry,
@@ -339,6 +363,7 @@ impl Checker {
         scope_info
             .fields
             .iter()
+            .filter(|field| !field.hidden)
             .filter_map(|field| {
                 let place = match field.source {
                     Source::Binding(id) => {
@@ -357,11 +382,28 @@ impl Checker {
     /// The object of the current block's fields, which may have none.
     fn object(&mut self, span: Span) -> Typed {
         let scope = self.scopes.scopes.last().expect("a block is being checked");
-        let ty = ObjectTy::new(
+        // The fields known: those of spreads the checker cannot list, then
+        // the block's own, which replace them.
+        let visible: Vec<(Arc<str>, Ty)> = scope
+            .fields
+            .iter()
+            .filter(|field| !field.hidden)
+            .map(|field| (field.name.clone(), self.field_ty(field)))
+            .collect();
+        let mut listed: Vec<(Arc<str>, Ty)> = scope
+            .open_fields
+            .iter()
+            .filter(|(name, _)| !visible.iter().any(|(field, _)| field == name))
+            .cloned()
+            .collect();
+        listed.extend(visible);
+        let ty = ObjectTy::spreading(scope.open_vars.clone(), listed);
+        let open = scope.open.clone();
+        let shape_ty = ObjectTy::new(
             scope
                 .fields
                 .iter()
-                .map(|field| (field.name.clone(), self.field_ty(field)))
+                .map(|field| (field.name.clone(), Ty::Any))
                 .collect(),
         );
         let mut sources = Vec::with_capacity(scope.fields.len());
@@ -381,8 +423,12 @@ impl Checker {
         }
         let spread_slots: Option<Vec<SlotAt>> =
             scope.spreads.iter().map(|spread| spread.slot).collect();
-        let shape = Arc::new(ty.shape());
-        let ty = Ty::Object(Arc::new(ty));
+        let shape = Arc::new(shape_ty.shape());
+        let ty = if scope.broken {
+            Ty::Error
+        } else {
+            Ty::Object(Arc::new(ty))
+        };
         let (Some(fields), Some(spread_slots)) = (
             sources.into_iter().collect::<Option<Vec<_>>>(),
             spread_slots,
@@ -395,6 +441,7 @@ impl Checker {
             .collect();
         let node = self.add(
             NodeKind::Object(ObjectNode {
+                open,
                 shape,
                 spreads,
                 fields,
@@ -566,10 +613,22 @@ impl Checker {
         }
         // A replacement must fit the field's type, widened: `mode =
         // "release"` can replace `mode = "debug"`.
-        let spread_ty = replaced.map(|index| {
-            let field = &self.scopes.scopes.last().expect("a block").fields[index];
-            self.field_ty(field).widen()
-        });
+        let spread_ty = replaced
+            .map(|index| {
+                let field = &self.scopes.scopes.last().expect("a block").fields[index];
+                self.field_ty(field).widen()
+            })
+            .or_else(|| {
+                // A field of a type parameter's value, whose bound says
+                // what it is.
+                let scope = self.scopes.scopes.last().expect("a block");
+                if local || scope.open_vars.is_empty() {
+                    return None;
+                }
+                ObjectTy::spreading(scope.open_vars.clone(), scope.open_fields.clone())
+                    .lookup(&name)
+                    .map(|ty| ty.widen())
+            });
 
         let mut typed = value;
         if let Some((Some(expected), ty_span)) = &annotation {
@@ -603,8 +662,8 @@ impl Checker {
             match self.promote(typed.clone(), expected, value_span) {
                 Some(converted) => typed = converted,
                 None => {
-                    let spread = self.scopes.current().fields[replaced.expect("replaced")]
-                        .spread
+                    let spread = replaced
+                        .and_then(|index| self.scopes.current().fields[index].spread)
                         .map(|spread| self.scopes.current().spreads[spread].span);
                     let mut diagnostic = Diagnostic::error(
                         format!(
@@ -675,6 +734,7 @@ impl Checker {
             binding: Some(id),
             declared: Some(name_span),
             spread: None,
+            hidden: false,
         };
         match replaced {
             Some(index) => scope.fields[index] = entry,
@@ -1170,6 +1230,9 @@ impl Checker {
         };
         let typed = self.expr(&value_expr);
         let span = self.span(spread.syntax());
+        if self.open_spread(&typed, &value_expr, span) {
+            return;
+        }
         let object_ty = match (typed.ty.as_object(), &typed.ty) {
             (Some(object_ty), _) => object_ty,
             (None, Ty::Error) => return,
@@ -1210,6 +1273,7 @@ impl Checker {
                     binding: None,
                     declared: None,
                     spread: Some(index),
+                    hidden: false,
                 });
                 continue;
             };
@@ -1272,6 +1336,84 @@ impl Checker {
         }
     }
 
+    /// `...value`, if `typed`, the value, has fields the checker cannot
+    /// list, as a value of a type parameter does: every field it has,
+    /// whatever they are, becomes a field of the block. Returns whether
+    /// it was one.
+    fn open_spread(&mut self, typed: &Typed, value_expr: &Expr, span: Span) -> bool {
+        let (vars, known) = match typed.ty.unfold() {
+            Ty::Var(var) => {
+                if !var.is_spread() && !var.bound().is_object() {
+                    let value_span = self.span(value_expr.syntax());
+                    self.report(
+                        Diagnostic::error(
+                            format!(
+                                "`...` copies the fields of an object, but {} can be any type",
+                                quoted(&var.name)
+                            ),
+                            value_span,
+                        )
+                        .with_help(format!(
+                            "give {} an object type as its bound, or spread it in the definition's types, as in `{{ ...{}; … }}`",
+                            quoted(&var.name),
+                            name::display(&var.name)
+                        )),
+                    );
+                    self.scopes.current().broken = true;
+                    return true;
+                }
+                (vec![typed.ty.clone()], Vec::new())
+            }
+            _ => match typed.ty.as_object() {
+                Some(object) if !object.spreads().is_empty() => {
+                    (object.spreads().to_vec(), object.fields().to_vec())
+                }
+                _ => return false,
+            },
+        };
+        // A field declared above could be replaced, and its name would not
+        // say which value it has.
+        let declared_above = self
+            .scopes
+            .current()
+            .fields
+            .iter()
+            .find(|field| field.binding.is_some() && !field.hidden)
+            .and_then(|field| field.declared);
+        if let Some(declared) = declared_above {
+            self.report(
+                Diagnostic::error(
+                    "a field declared above a spread of a type parameter's value could be replaced by it",
+                    declared,
+                )
+                .with_label(span, "this spread can have any fields")
+                .with_help("declare the field after the spread"),
+            );
+        }
+        let slot = typed.node.map(|node| self.slot(node));
+        let scope = self.scopes.current();
+        for field in &mut scope.fields {
+            field.hidden = true;
+        }
+        let index = scope.spreads.len();
+        scope.spreads.push(SpreadEntry {
+            slot,
+            span,
+            reference: None,
+        });
+        let position = u32::try_from(scope.fields.len()).expect("fewer than 2 ** 32 fields");
+        scope.open.push((
+            u32::try_from(index).expect("fewer than 2 ** 32 spreads"),
+            position,
+        ));
+        scope.open_vars.extend(vars);
+        scope
+            .open_fields
+            .retain(|(name, _)| !known.iter().any(|(field, _)| field == name));
+        scope.open_fields.extend(known);
+        true
+    }
+
     /// A name used in an expression.
     pub(crate) fn name_ref(&mut self, name_ref: &NameRef) -> Typed {
         let Some(name) = name_ref.text() else {
@@ -1289,7 +1431,28 @@ impl Checker {
         }
         if let Some(def) = self.scopes.bindings[id.0].def {
             self.scopes.bindings[id.0].read = true;
-            return self.def_ref(def, span);
+            let typed = self.def_ref(def, span);
+            if let Ty::Function(function) = &typed.ty
+                && !function.type_params.is_empty()
+                && self.generic_ok != Some(name_ref.syntax().text_range())
+            {
+                self.report(
+                    Diagnostic::error(
+                        format!(
+                            "{} is generic, so it can only be called, or given its types",
+                            quoted(&name)
+                        ),
+                        span,
+                    )
+                    .with_note(format!("it is `{function}`"))
+                    .with_help(format!(
+                        "give it its types, as in `{}<…>`",
+                        name::display(&name)
+                    )),
+                );
+                return Typed::ERROR;
+            }
+            return typed;
         }
         if self.scopes.bindings[id.0].call_only.is_some()
             && self.misused_call_only(&name, id, found, name_ref.syntax().text_range())

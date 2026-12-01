@@ -153,6 +153,23 @@ impl Checker {
     /// type `scrutinee` can be, because only the types of a list's items or
     /// a callable's parameters differ. Returns whether it did.
     pub(crate) fn report_indistinct(&mut self, scrutinee: &Ty, pattern: &Ty, span: Span) -> bool {
+        if let Some(var) = type_param(pattern, &mut Vec::new()) {
+            self.report(
+                Diagnostic::error(
+                    format!(
+                        "whether a value is {} cannot be told while the program runs",
+                        crate::expr::quoted(&var)
+                    ),
+                    span,
+                )
+                .with_note(format!(
+                    "{} is a type parameter, and a value does not carry the type its call gave it",
+                    crate::expr::quoted(&var)
+                ))
+                .with_help("test against the types it can be given, or its bound"),
+            );
+            return true;
+        }
         if endless(pattern, &mut Vec::new()) {
             self.report(
                 Diagnostic::error(
@@ -262,6 +279,30 @@ impl Checker {
             return true;
         }
         false
+    }
+}
+
+/// The name of a type parameter `ty` holds where a test would look at it,
+/// if it holds one.
+fn type_param(ty: &Ty, seen: &mut Vec<usize>) -> Option<std::sync::Arc<str>> {
+    match ty {
+        Ty::Named(named) if named.def.is_alias() => {
+            if seen.contains(&named.def.id()) {
+                return None;
+            }
+            seen.push(named.def.id());
+            type_param(named.payload(), seen)
+        }
+        Ty::Var(var) => Some(var.name.clone()),
+        Ty::Union(members) | Ty::Tuple(members) => {
+            members.iter().find_map(|member| type_param(member, seen))
+        }
+        Ty::Object(object) => object
+            .spreads()
+            .iter()
+            .chain(object.fields().iter().map(|(_, field)| field))
+            .find_map(|member| type_param(member, seen)),
+        _ => None,
     }
 }
 

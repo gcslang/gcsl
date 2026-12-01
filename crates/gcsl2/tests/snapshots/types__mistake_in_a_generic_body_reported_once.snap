@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"fn f<T>(x: T) { x + 1 }\\n[f(1), f(\\\"a\\\")]\")"
+---
+error: `+` works on numbers, strings and lists, not `T`
+  ╭▸ input:1:17
+  │
+1 │ fn f<T>(x: T) { x + 1 }
+  ╰╴                ━ this is a `T`

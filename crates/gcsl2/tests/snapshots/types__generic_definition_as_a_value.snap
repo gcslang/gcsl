@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"fn id<T>(x: T): T { x }\\nlet g = id\\ng(1)\")"
+---
+error: `id` is generic, so it can only be called, or given its types
+  ╭▸ input:2:9
+  │
+2 │ let g = id
+  │         ━━
+  │
+  ├ note: it is `<T>(x: T): T`
+  ╰ help: give it its types, as in `id<…>`

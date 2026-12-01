@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"fn f<T>(x: T): T { { ...x } }\\nf({ a = 1 })\")"
+---
+error: `...` copies the fields of an object, but `T` can be any type
+  ╭▸ input:1:25
+  │
+1 │ fn f<T>(x: T): T { { ...x } }
+  │                         ━
+  │
+  ╰ help: give `T` an object type as its bound, or spread it in the definition's types, as in `{ ...T; … }`

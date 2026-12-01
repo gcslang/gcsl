@@ -327,6 +327,9 @@ pub struct TypeVar {
     /// Its name.
     pub name: Arc<str>,
     bound: OnceLock<Ty>,
+    /// Whether an object type spreads it, so that only objects can be
+    /// given for it.
+    spread: AtomicBool,
 }
 
 impl TypeVar {
@@ -336,7 +339,18 @@ impl TypeVar {
             id: next_id(),
             name,
             bound: OnceLock::new(),
+            spread: AtomicBool::new(false),
         }
+    }
+
+    /// Whether an object type spreads it, so that only objects can be
+    /// given for it.
+    pub fn is_spread(&self) -> bool {
+        self.spread.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_spread(&self) {
+        self.spread.store(true, Ordering::Relaxed);
     }
 
     /// Which parameter it is.
@@ -368,16 +382,54 @@ impl fmt::Debug for TypeVar {
     }
 }
 
-/// The type of an object: its fields' names and types, in order.
+/// The type of an object: its fields' names and types, in order, and the
+/// type parameters whose values it holds every field of, as in `{ ...T;
+/// built: Bool }`. A field it lists replaces a parameter's field of the
+/// same name.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ObjectTy {
     fields: Vec<(Arc<str>, Ty)>,
+    spreads: Vec<Ty>,
 }
 
 impl ObjectTy {
     /// The type of objects with `fields`, in order.
     pub fn new(fields: Vec<(Arc<str>, Ty)>) -> Self {
-        Self { fields }
+        Self {
+            fields,
+            spreads: Vec::new(),
+        }
+    }
+
+    /// The type of objects with every field of a value of each of
+    /// `spreads`, type parameters, and then `fields`.
+    pub fn spreading(spreads: Vec<Ty>, fields: Vec<(Arc<str>, Ty)>) -> Self {
+        Self { fields, spreads }
+    }
+
+    /// This type with `fields` in place of its own, and the same spreads.
+    pub fn with_fields(&self, fields: Vec<(Arc<str>, Ty)>) -> Self {
+        Self {
+            fields,
+            spreads: self.spreads.clone(),
+        }
+    }
+
+    /// The type parameters whose values' fields it holds.
+    pub fn spreads(&self) -> &[Ty] {
+        &self.spreads
+    }
+
+    /// The type of the field named `name`, whether it is listed or comes
+    /// from a spread of a type parameter, whose bound says what it is.
+    pub fn lookup(&self, name: &str) -> Option<Ty> {
+        if let Some((_, ty)) = self.field(name) {
+            return Some(ty.clone());
+        }
+        self.spreads
+            .iter()
+            .rev()
+            .find_map(|spread| spread.field(name))
     }
 
     /// The fields' names and types, in order.
@@ -413,9 +465,11 @@ pub(crate) fn field_name(name: &Arc<str>) -> FieldName {
 }
 
 /// The type of a callable: its parameters, its result, and whether it is
-/// pure.
+/// pure, and, for a generic definition, its type parameters.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct FnTy {
+    /// The type parameters, which each call gives types.
+    pub type_params: Vec<Arc<TypeVar>>,
     /// The parameters, in order.
     pub params: Vec<ParamTy>,
     /// The result's type.
@@ -743,14 +797,28 @@ impl Ty {
             Ty::Var(var) => map.get(&var.id).cloned().unwrap_or_else(|| self.clone()),
             Ty::List(element) => Ty::List(Arc::new(each(element))),
             Ty::Tuple(items) => Ty::Tuple(items.iter().map(each).collect()),
-            Ty::Object(object) => Ty::Object(Arc::new(ObjectTy::new(
-                object
+            Ty::Object(object) => {
+                let fields: Vec<(Arc<str>, Ty)> = object
                     .fields
                     .iter()
                     .map(|(name, ty)| (name.clone(), each(ty)))
-                    .collect(),
-            ))),
+                    .collect();
+                // A spread of a parameter given a type becomes that type's
+                // fields.
+                let mut result = Ty::Object(Arc::new(ObjectTy::new(Vec::new())));
+                let mut spreads = Vec::new();
+                for spread in &object.spreads {
+                    match each(spread) {
+                        var @ Ty::Var(_) => spreads.push(var),
+                        given => result = spread_into(&result, &given),
+                    }
+                }
+                let base = Ty::Object(Arc::new(ObjectTy::spreading(spreads, Vec::new())));
+                let combined = spread_into(&base, &result);
+                spread_into(&combined, &Ty::Object(Arc::new(ObjectTy::new(fields))))
+            }
             Ty::Function(function) => Ty::Function(Arc::new(FnTy {
+                type_params: function.type_params.clone(),
                 params: function
                     .params
                     .iter()
@@ -830,13 +898,15 @@ impl Ty {
             Ty::Literal(literal) => literal.base(),
             Ty::List(element) => Ty::List(Arc::new(element.widen())),
             Ty::Tuple(items) => Ty::List(Arc::new(Ty::union(items.iter().map(Ty::widen)))),
-            Ty::Object(object) => Ty::Object(Arc::new(ObjectTy::new(
-                object
-                    .fields
-                    .iter()
-                    .map(|(name, ty)| (name.clone(), ty.widen()))
-                    .collect(),
-            ))),
+            Ty::Object(object) => Ty::Object(Arc::new(
+                object.with_fields(
+                    object
+                        .fields
+                        .iter()
+                        .map(|(name, ty)| (name.clone(), ty.widen()))
+                        .collect(),
+                ),
+            )),
             Ty::Union(members) => Ty::union(members.iter().map(Ty::widen)),
             // A callable's result widens too: `() => 1` stands for callables
             // that give an `Int`.
@@ -937,7 +1007,7 @@ impl Ty {
             .members()
             .iter()
             .map(|member| match member {
-                Ty::Object(object) => object.field(name).map(|(_, ty)| ty.clone()),
+                Ty::Object(object) => object.lookup(name),
                 _ => None,
             })
             .collect();
@@ -1178,6 +1248,15 @@ impl Fitting {
             // Only its own values fit a distinct type, an enum or a member.
             (_, Ty::Named(_)) => false,
             (Ty::Var(mine), Ty::Var(theirs)) if mine.id == theirs.id => true,
+            // `{ ...T }` is `T`.
+            (Ty::Object(object), _) if lone_spread(object).is_some() => {
+                let spread = lone_spread(object).expect("checked above").clone();
+                self.fits(&spread, b)
+            }
+            (_, Ty::Object(object)) if lone_spread(object).is_some() => {
+                let spread = lone_spread(object).expect("checked above").clone();
+                self.fits(a, &spread)
+            }
             (Ty::Var(var), _) => {
                 let bound = var.bound().clone();
                 self.fits(&bound, b)
@@ -1207,11 +1286,30 @@ impl Fitting {
             (Ty::Tuple(items), Ty::List(element)) => {
                 items.iter().all(|item| self.fits(item, element))
             }
+            // An object type that spreads a type parameter's values holds
+            // only those of objects that spread it too, whose other fields
+            // it lists.
+            (Ty::Object(mine), Ty::Object(theirs)) if !theirs.spreads.is_empty() => {
+                theirs
+                    .spreads
+                    .iter()
+                    .all(|spread| mine.spreads.contains(spread))
+                    && mine.fields.iter().all(|(name, mine)| {
+                        theirs
+                            .field(name)
+                            .is_some_and(|(_, theirs)| self.fits(&mine.clone(), &theirs.clone()))
+                    })
+                    && theirs
+                        .fields
+                        .iter()
+                        .all(|(name, _)| mine.field(name).is_some())
+            }
             (Ty::Object(mine), Ty::Object(theirs)) => {
-                (!self.strict || mine.fields.len() == theirs.fields.len())
+                (!self.strict
+                    || (mine.fields.len() == theirs.fields.len() && mine.spreads.is_empty()))
                     && theirs.fields.iter().all(|(name, theirs)| {
-                        mine.field(name)
-                            .is_some_and(|(_, mine)| self.fits(&mine.clone(), theirs))
+                        mine.lookup(name)
+                            .is_some_and(|mine| self.fits(&mine, theirs))
                     })
             }
             (Ty::Function(mine), Ty::Function(theirs)) => {
@@ -1228,6 +1326,36 @@ fn article(word: &str) -> &'static str {
         Some('A' | 'E' | 'I' | 'O' | 'U' | 'a' | 'e' | 'i' | 'o' | 'u') => "an",
         _ => "a",
     }
+}
+
+/// The type of an object made of the fields of a value of `base`, then
+/// those of a value of `given`, which replace any of the same name. Both
+/// must be objects; a union gives a union of such objects. `Error` if
+/// either can be something else.
+pub(crate) fn spread_into(base: &Ty, given: &Ty) -> Ty {
+    let given = given.operational();
+    let mut made = Vec::new();
+    for base in base.members().iter() {
+        let Ty::Object(base) = base else {
+            return Ty::Error;
+        };
+        for given in given.members().iter() {
+            let Ty::Object(given) = given else {
+                return Ty::Error;
+            };
+            let mut fields: Vec<(Arc<str>, Ty)> = base
+                .fields
+                .iter()
+                .filter(|(name, _)| given.field(name).is_none())
+                .cloned()
+                .collect();
+            fields.extend(given.fields.iter().cloned());
+            let mut spreads = base.spreads.clone();
+            spreads.extend(given.spreads.iter().cloned());
+            made.push(Ty::Object(Arc::new(ObjectTy::spreading(spreads, fields))));
+        }
+    }
+    Ty::union(made)
 }
 
 /// Whether some value is of both `a` and `b`, neither of which is a union,
@@ -1247,6 +1375,15 @@ fn members_may_equal(a: &Ty, b: &Ty) -> bool {
             let numeric = |ty: &Ty| ty.num_kind().is_some();
             (numeric(&a) && numeric(&b)) || a.fits(&b) || b.fits(&a) || lists_may_equal(&a, &b)
         }
+    }
+}
+
+/// The type parameter an object type holds every field of, if that is all
+/// it is: `{ ...T }`, which is `T`.
+fn lone_spread(object: &ObjectTy) -> Option<&Ty> {
+    match (&object.spreads[..], &object.fields[..]) {
+        ([spread], []) => Some(spread),
+        _ => None,
     }
 }
 
@@ -1423,13 +1560,24 @@ impl fmt::Display for Ty {
                 }
                 Ok(())
             }
-            Ty::Object(object) if object.fields.is_empty() => f.write_str("{}"),
+            Ty::Object(object) if object.fields.is_empty() && object.spreads.is_empty() => {
+                f.write_str("{}")
+            }
             Ty::Object(object) => {
                 f.write_str("{ ")?;
-                for (index, (field, ty)) in object.fields.iter().enumerate() {
-                    if index > 0 {
+                let mut first = true;
+                for spread in &object.spreads {
+                    if !first {
                         f.write_str("; ")?;
                     }
+                    first = false;
+                    write!(f, "...{spread}")?;
+                }
+                for (field, ty) in &object.fields {
+                    if !first {
+                        f.write_str("; ")?;
+                    }
+                    first = false;
                     write!(f, "{}: {ty}", name::display(field))?;
                 }
                 f.write_str(" }")
@@ -1456,6 +1604,19 @@ fn write_args(f: &mut fmt::Formatter<'_>, args: &[Ty]) -> fmt::Result {
 
 impl fmt::Display for FnTy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if !self.type_params.is_empty() {
+            f.write_str("<")?;
+            for (index, param) in self.type_params.iter().enumerate() {
+                if index > 0 {
+                    f.write_str(", ")?;
+                }
+                f.write_str(&name::display(&param.name))?;
+                if *param.bound() != Ty::Any {
+                    write!(f, ": {}", param.bound())?;
+                }
+            }
+            f.write_str(">")?;
+        }
         f.write_str("(")?;
         for (index, param) in self.params.iter().enumerate() {
             if index > 0 {
@@ -1624,6 +1785,7 @@ mod tests {
 
     fn function(params: &[Ty], result: Ty, pure: bool) -> Ty {
         Ty::Function(Arc::new(FnTy {
+            type_params: Vec::new(),
             params: params.iter().cloned().map(ParamTy::positional).collect(),
             result,
             pure,

@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"fn f<T: { jobs: Int }>(x: T) { { ...x; jobs = \\\"many\\\" } }\\nf({ jobs = 1 })\")"
+---
+error: `jobs` replaces a field that is an `Int`, but its value is a `String`
+  ╭▸ input:1:47
+  │
+1 │ fn f<T: { jobs: Int }>(x: T) { { ...x; jobs = "many" } }
+  │                                               ━━━━━━
+  │
+  ╰ note: a field can only be replaced by a value of its type, so that code using it stays correct

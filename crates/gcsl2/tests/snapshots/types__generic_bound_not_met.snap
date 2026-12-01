@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"fn ensureJobs<T: { jobs: Int }>(pkg: T): T { pkg }\\nensureJobs({ name = \\\"x\\\" })\")"
+---
+error: `T` must fit inside `{ jobs: Int }`, but this is an object, `{ name: "x" }`
+  ╭▸ input:2:12
+  │
+2 │ ensureJobs({ name = "x" })
+  │            ━━━━━━━━━━━━━━
+  │
+  ╰ note: `T` is a type parameter, which takes the type of what it is given

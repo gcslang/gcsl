@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"fn f<T>(x: T) { if x is T { 1 } else { 2 } }\\nf(1)\")"
+---
+error: whether a value is `T` cannot be told while the program runs
+  ╭▸ input:1:25
+  │
+1 │ fn f<T>(x: T) { if x is T { 1 } else { 2 } }
+  │                         ━
+  │
+  ├ note: `T` is a type parameter, and a value does not carry the type its call gave it
+  ╰ help: test against the types it can be given, or its bound

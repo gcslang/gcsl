@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"fn g(x: Int) { x }\\ng<Int>(1)\")"
+---
+error: only a generic function or a type can be given types, and `g` is a function, `(x: Int): Int`
+  ╭▸ input:2:1
+  │
+2 │ g<Int>(1)
+  ╰╴━━━━━━

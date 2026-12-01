@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"fn ensureJobs<T: { jobs: Int }>(pkg: T): T { pkg }\\nlet a = ensureJobs({ name = \\\"zlib\\\"; jobs = 4 })\\nlet n: Int = a.name\\nn\")"
+---
+error: `n` is declared as `Int`, but its value is a `String`
+  ╭▸ input:3:14
+  │
+3 │ let n: Int = a.name
+  │        ┬──   ━━━━━━
+  │        │
+  ╰╴       declared as `Int` here

@@ -197,6 +197,7 @@ impl Checker {
             probing: true,
             method: None,
             carried: Vec::new(),
+            type_params: None,
             span,
         };
         let (checked, _, _) = self.function(spec);
@@ -314,6 +315,7 @@ impl Checker {
         let undecided = generic.undecided.clone();
         // Matched as a function whose undecided parameters take anything.
         let function = FnTy {
+            type_params: Vec::new(),
             params: generic
                 .param_tys
                 .iter()
@@ -676,6 +678,7 @@ impl Checker {
         let spec = FunctionSpec {
             params: generic.params.clone(),
             expected: Some(Arc::new(FnTy {
+                type_params: Vec::new(),
                 params: generic
                     .param_tys
                     .iter()
@@ -701,6 +704,7 @@ impl Checker {
             probing: false,
             method: None,
             carried: Vec::new(),
+            type_params: None,
             span: generic.span,
         };
         let context = Context {

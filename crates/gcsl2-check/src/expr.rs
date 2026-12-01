@@ -67,11 +67,56 @@ impl Checker {
             Expr::Return(expr) => self.return_expr(expr, control),
             Expr::This(expr) => self.this_expr(self.span(expr.syntax())),
             Expr::Path(expr) => self.not_built(expr.syntax(), "enum members"),
-            Expr::Generic(expr) => self.not_built(expr.syntax(), "type arguments"),
+            Expr::Generic(expr) => self.generic_expr(expr),
             Expr::Construct(expr) => self.not_built(expr.syntax(), "typed values"),
             Expr::TypeValue(expr) => self.not_built(expr.syntax(), "types as values"),
             Expr::Typeof(expr) => self.not_built(expr.syntax(), "`typeof` expressions"),
             Expr::Ascribe(expr) => self.not_built(expr.syntax(), "type ascriptions"),
+        }
+    }
+
+    /// `f<Int>` or `List<Int>`: a generic definition or a type, given
+    /// types.
+    fn generic_expr(&mut self, expr: &gcsl2_syntax::ast::GenericExpr) -> Typed {
+        let span = self.span(expr.syntax());
+        let target = expr.target();
+        let name = match &target {
+            Some(Expr::Name(name)) => name.clone(),
+            Some(other) => return self.not_built(other.syntax(), "types given to this"),
+            None => return Typed::ERROR,
+        };
+        let is_type = name
+            .text()
+            .and_then(|text| self.scopes.lookup(&text))
+            .is_some_and(|(id, _)| self.scopes.bindings[id.0].ty_binding.is_some());
+        if is_type {
+            return self.not_built(expr.syntax(), "types as values");
+        }
+        self.generic_ok = Some(name.syntax().text_range());
+        let typed = self.name_ref(&name);
+        self.generic_ok = None;
+        let function = match &typed.ty {
+            Ty::Function(function) if !function.type_params.is_empty() => function.clone(),
+            Ty::Error => return Typed::ERROR,
+            other => {
+                let text = name.text().unwrap_or_default();
+                self.report(Diagnostic::error(
+                    format!(
+                        "only a generic function or a type can be given types, and {} is {}",
+                        quoted(&text),
+                        other.with_article()
+                    ),
+                    span,
+                ));
+                return Typed::ERROR;
+            }
+        };
+        match self.apply_type_args(&function, &expr.args(), span) {
+            Some(instance) => Typed {
+                node: typed.node,
+                ty: Ty::Function(instance),
+            },
+            None => Typed::ERROR,
         }
     }
 
@@ -221,7 +266,10 @@ impl Checker {
         span: Span,
     ) -> Option<Typed> {
         let name_span = self.span(name_ref.syntax());
-        let members = object.ty.members();
+        // A distinct type's value is read as its payload, and a type
+        // parameter's as its bound.
+        let operational = object.ty.operational();
+        let members = operational.members();
         let not_object = members
             .iter()
             .find(|member| !matches!(member, Ty::Object(_) | Ty::Error));
@@ -326,9 +374,7 @@ impl Checker {
             self.report(self.blame(diagnostic, &[object.span]));
             return None;
         };
-        let hint = object
-            .ty
-            .members()
+        let hint = members
             .iter()
             .find_map(|member| match member {
                 Ty::Object(object) => object.field(name).map(|(index, _)| index),

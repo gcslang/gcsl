@@ -115,6 +115,120 @@ names({ name = \"a\"; next = { name = \"b\"; next = none } })",
     )]);
 }
 
+const ZLIB: &str = "let zlib = { name = \"zlib\"; jobs = 4; flags = [\"-O2\"] }\n";
+
+#[test]
+fn generics_return_what_they_were_given() {
+    let cases: Vec<(String, &str)> = [
+        // Bounded by a type with fewer fields, the result keeps them all,
+        // and its type says so: `flags` can be read.
+        (
+            "fn ensureJobs<T: { jobs: Int }>(pkg: T): T { pkg }\nlet p = ensureJobs(zlib)\n[p, p.flags]",
+            "[{ name = \"zlib\"; jobs = 4; flags = [\"-O2\"] }, [\"-O2\"]]",
+        ),
+        // A spread of a type parameter adds to what it was given.
+        (
+            "fn markBuilt<T>(pkg: T): { ...T; built: Bool } { { ...pkg; built = true } }\nlet p = markBuilt(zlib)\n[p, p.name, p.built]",
+            "[{ name = \"zlib\"; jobs = 4; flags = [\"-O2\"]; built = true }, \"zlib\", true]",
+        ),
+        // And replaces one of its fields, which the bound says is there.
+        (
+            "fn bump<T: { jobs: Int }>(pkg: T): { ...T; jobs: Int } { { ...pkg; jobs = pkg.jobs + 1 } }\nbump(zlib)",
+            "{ name = \"zlib\"; jobs = 5; flags = [\"-O2\"] }",
+        ),
+        // Through a list, another generic, and a binding of the result's
+        // type.
+        (
+            "fn firsts<T>(xs: List<T>): List<T> { [xs[0]] }\nfn id<T>(x: T): T { x }\nlet ps: List<{ name: String; jobs: 4; flags: List<String> }> = firsts([id(zlib)])\nps",
+            "[{ name = \"zlib\"; jobs = 4; flags = [\"-O2\"] }]",
+        ),
+        // Without generics, the bound's type strips the others.
+        (
+            "fn ensureJobs(pkg: { jobs: Int }): { jobs: Int } { pkg }\nensureJobs(zlib)",
+            "{ jobs = 4 }",
+        ),
+    ]
+    .into_iter()
+    .map(|(text, expected)| (format!("{ZLIB}{text}"), expected))
+    .collect();
+    for (text, expected) in &cases {
+        assert_eq!(value(text), *expected, "`{text}`");
+    }
+}
+
+#[test]
+fn type_arguments_are_inferred_or_written() {
+    values(&[
+        (
+            "fn id<T>(x: T): T { x }\n[id(1), id<Int>(2), id(\"a\")]",
+            "[1, 2, \"a\"]",
+        ),
+        // Written, the type is the one written: the object loses the
+        // fields it lacks.
+        (
+            "fn id<T>(x: T): T { x }\nlet o = { a = 1; b = 2 }\nid<{ a: Int }>(o)",
+            "{ a = 1 }",
+        ),
+        // Several places join their types.
+        (
+            "fn pair<T>(a: T, b: T): List<T> { [a, b] }\npair(1, \"a\")",
+            "[1, \"a\"]",
+        ),
+        // A lambda's result gives a type parameter its type, once the
+        // others are known.
+        (
+            "fn apply<T, U>(x: T, f: (T): U): U { f(x) }\napply(2, x => \"n{x}\")",
+            "\"n2\"",
+        ),
+        // In a trailing block that changes the caller's bindings.
+        (
+            "fn each<T>(xs: List<T>, f: (T): {}) { for x in xs { f(x) } }\nlet mut total = 0\neach([1, 2, 3]) { x => total += x }\ntotal",
+            "6",
+        ),
+        // An integer is taken as a float where the bound wants one.
+        ("fn half<T: Float>(x: T): Float { x / 2 }\nhalf(3)", "1.5"),
+        // A bound can name another parameter.
+        (
+            "fn keep<T, U: T>(_a: T, b: U): T { b }\nkeep<Int, 1>(5, 1)",
+            "1",
+        ),
+        // A generic definition can call itself.
+        (
+            "fn count<T>(xs: List<T>, n: Int): Int { if n == 0 { 0 } else { 1 + count(xs, n - 1) } }\ncount([\"a\"], 3)",
+            "3",
+        ),
+    ]);
+}
+
+#[test]
+fn types_fit_without_variance_annotations() {
+    values(&[
+        (
+            "fn size(xs: List<Int | Bool>): Int { let mut n = 0\nfor _x in xs { n += 1 }\nn }\nlet xs: List<Int> = [1, 2]\nsize(xs)",
+            "2",
+        ),
+        (
+            "type Box<T> = { v: T }\nfn get(b: Box<Int | Bool>) { b.v }\nlet b: Box<Int> = { v = 3 }\nget(b)",
+            "3",
+        ),
+    ]);
+}
+
+failures! {
+    generic_bound_not_met: "fn ensureJobs<T: { jobs: Int }>(pkg: T): T { pkg }\nensureJobs({ name = \"x\" })",
+    generic_definition_as_a_value: "fn id<T>(x: T): T { x }\nlet g = id\ng(1)",
+    mistake_in_a_generic_body_reported_once: "fn f<T>(x: T) { x + 1 }\n[f(1), f(\"a\")]",
+    type_parameter_tested: "fn f<T>(x: T) { if x is T { 1 } else { 2 } }\nf(1)",
+    spread_type_parameter_given_a_number: "fn markBuilt<T>(pkg: T): { ...T; built: Bool } { { ...pkg; built = true } }\nmarkBuilt(1)",
+    too_many_type_arguments: "fn id<T>(x: T): T { x }\nid<Int, Int>(1)",
+    type_arguments_for_a_plain_function: "fn g(x: Int) { x }\ng<Int>(1)",
+    result_keeps_the_types_it_was_given: "fn ensureJobs<T: { jobs: Int }>(pkg: T): T { pkg }\nlet a = ensureJobs({ name = \"zlib\"; jobs = 4 })\nlet n: Int = a.name\nn",
+    object_with_a_field_added_is_not_the_parameter: "fn f<T: { a: Int }>(x: T): T { { ...x; extra = 1 } }\nf({ a = 1 })",
+    spread_of_a_type_parameter_of_any_type: "fn f<T>(x: T): T { { ...x } }\nf({ a = 1 })",
+    field_above_a_spread_of_a_type_parameter: "fn wrap<T: { b: Int }>(x: T) { { a = 1; ...x } }\nwrap({ b = 2 })",
+    replacing_a_field_of_a_type_parameter_with_another_type: "fn f<T: { jobs: Int }>(x: T) { { ...x; jobs = \"many\" } }\nf({ jobs = 1 })",
+}
+
 failures! {
     alias_of_itself: "type A = A | Int\nlet _x: A = 1",
     aliases_of_each_other: "type A = B\ntype B = A\n1",

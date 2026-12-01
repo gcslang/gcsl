@@ -179,6 +179,7 @@ mod tests {
             let slot = builder.slot(inner);
             inner = builder.add(
                 NodeKind::Object(ObjectNode {
+                    open: Vec::new(),
                     shape: shape.clone(),
                     spreads: Vec::new(),
                     fields: vec![FieldSource::Slot(SlotRef::local(slot))],
@@ -209,6 +210,7 @@ mod tests {
         let b = builder.slot(two);
         let base = builder.add(
             NodeKind::Object(ObjectNode {
+                open: Vec::new(),
                 shape: shape(&["a", "b"]),
                 spreads: Vec::new(),
                 fields: vec![
@@ -222,6 +224,7 @@ mod tests {
         let new_b = builder.slot(three);
         let copy = builder.add(
             NodeKind::Object(ObjectNode {
+                open: Vec::new(),
                 shape: shape(&["a", "b"]),
                 spreads: vec![base],
                 fields: vec![
@@ -309,6 +312,7 @@ mod tests {
             let slot = builder.slot(inner);
             let object = builder.add(
                 NodeKind::Object(ObjectNode {
+                    open: Vec::new(),
                     shape: shape.clone(),
                     spreads: Vec::new(),
                     fields: vec![FieldSource::Slot(SlotRef::local(slot))],
