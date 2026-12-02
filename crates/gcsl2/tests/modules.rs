@@ -697,10 +697,13 @@ fn a_directory_that_exports_from_itself() {
             "import lib/deep\n[deep.x, deep.z, deep.w, deep]",
         ),
     ];
+    let mut sources = SourceMap::new();
+    let outcome = run(&mut sources, &files, "/proj/main.gcsl");
     assert_eq!(
-        value(&files, "/proj/main.gcsl"),
-        "[1, 3, 1, { w = 1; z = 3; x = 1 }]"
+        outcome.value.map(|value| value.to_string()).as_deref(),
+        Some("[1, 3, 1, { w = 1; z = 3; x = 1 }]")
     );
+    insta::assert_snapshot!(render(&outcome.diagnostics, &sources, Color::Never));
 }
 
 /// A directory, or a script inside it, can import the directory, and use

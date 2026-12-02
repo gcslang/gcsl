@@ -1229,10 +1229,20 @@ impl Checker<'_> {
                 return bound;
             };
             let span = Span::new(self.file, star.text_range());
+            let own = self.unit_at(self.scopes.scopes.len() - 1);
+            if import.is_export() && own == Some(target) {
+                self.report(
+                    Diagnostic::warning(
+                        "this exports what its own directory shares, which it shares already",
+                        self.span(path.syntax()),
+                    )
+                    .with_note("`export *` adds what another directory shares to this one's")
+                    .with_help("remove it"),
+                );
+            }
             let mut names: Vec<Arc<str>> =
                 self.units[target.index()].public.keys().cloned().collect();
             names.sort();
-            let own = self.unit_at(self.scopes.scopes.len() - 1);
             for name in names {
                 // The unit's own names hide those it imports this way.
                 if own.is_some_and(|own| self.units[own.index()].declared.contains(&name)) {
