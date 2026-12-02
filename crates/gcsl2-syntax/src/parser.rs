@@ -114,6 +114,7 @@ pub(crate) fn parse(
         no_block: false,
         in_index: false,
         too_deep: false,
+        type_args: TypeArgs::default(),
     };
     parser.check_backslashes();
     parser.root();
@@ -147,6 +148,21 @@ struct Parser<'t> {
     /// Whether a range can leave out its end, because it is directly inside
     /// an index's brackets.
     in_index: bool,
+    /// What `type_args_follow` last read.
+    type_args: TypeArgs,
+}
+
+/// What [`Parser::read_type_args`] found: for each `<` it passed, whether
+/// a `>` closes it. Which bracket closes a `<`, if any, depends on the
+/// tokens alone, so what it found holds wherever the parser is.
+#[derive(Default)]
+struct TypeArgs {
+    /// Each `<` passed, by its token's index, in order, and whether a `>`
+    /// closes it.
+    opens: Vec<(usize, bool)>,
+    /// The brackets open where the reading is, innermost last, each with
+    /// its place in `opens` if it is a `<`.
+    open: Vec<Option<usize>>,
 }
 
 /// A significant token ahead of the parser, as [`Parser::ahead`] reads
@@ -1337,34 +1353,62 @@ impl Parser<'_> {
     /// as in `List<Int>` or `f<Int>(x)`: it touches the name, and a `>`
     /// closes it on the same line with only what a type holds between. A
     /// binary operator needs spaces, so `a<b` is never a comparison.
-    fn type_args_follow(&self) -> bool {
-        use SyntaxKind as K;
-        let (index, mut offset) = self.next_significant();
+    ///
+    /// Looking for the `>` reads on, perhaps to the end of the line, and a
+    /// line such as `a<b<c<d…` has a `<` after each name. So one reading
+    /// finds the answer for every `<` it passes, and keeps them, in
+    /// [`TypeArgs`].
+    fn type_args_follow(&mut self) -> bool {
+        let (index, offset) = self.next_significant();
         if index != self.index
             || index == 0
             || self
                 .tokens
                 .get(index)
-                .is_none_or(|token| token.kind != K::Lt)
+                .is_none_or(|token| token.kind != SyntaxKind::Lt)
         {
             return false;
         }
-        let mut nesting = 0u32;
-        for token in &self.tokens[index..] {
-            let text = &self.text[offset as usize..(offset + token.len) as usize];
+        let opens = &self.type_args.opens;
+        if let Ok(at) = opens.binary_search_by_key(&index, |&(open, _)| open) {
+            return opens[at].1;
+        }
+        self.read_type_args(index, offset);
+        self.type_args.opens[0].1
+    }
+
+    /// Reads on from the `<` that is token `index`, at `offset`, until a
+    /// bracket closes it or it is found not to be closed, noting for it
+    /// and for each `<` passed whether a `>` closes it, with only what a
+    /// type holds between.
+    ///
+    /// The brackets nest, so a `<` passed is closed before the first is,
+    /// and one not closed when the reading stops is not closed at all: it
+    /// stops at the first's bracket, or where none can be.
+    fn read_type_args(&mut self, index: usize, mut offset: u32) {
+        use SyntaxKind as K;
+        let (tokens, text) = (self.tokens, self.text);
+        let TypeArgs { opens, open } = &mut self.type_args;
+        opens.clear();
+        open.clear();
+        for (at, token) in tokens.iter().enumerate().skip(index) {
+            let text = &text[offset as usize..(offset + token.len) as usize];
             offset += token.len;
             match token.kind {
-                K::Lt | K::LParen | K::LBracket | K::LBrace => nesting += 1,
+                K::Lt => {
+                    open.push(Some(opens.len()));
+                    opens.push((at, false));
+                }
+                K::LParen | K::LBracket | K::LBrace => open.push(None),
                 K::Gt | K::RParen | K::RBracket | K::RBrace => {
-                    nesting = match nesting.checked_sub(1) {
-                        Some(nesting) => nesting,
-                        None => return false,
-                    };
-                    if nesting == 0 {
-                        return token.kind == K::Gt;
+                    if let Some(Some(lt)) = open.pop() {
+                        opens[lt].1 = token.kind == K::Gt;
+                    }
+                    if open.is_empty() {
+                        return;
                     }
                 }
-                K::Whitespace if line_breaks(text) > 0 => return false,
+                K::Whitespace if line_breaks(text) > 0 => return,
                 kind if kind.is_trivia() => {}
                 kind if kind.is_name() => {}
                 K::Comma
@@ -1386,10 +1430,9 @@ impl Parser<'_> {
                 | K::ColonColon
                 | K::Dot3
                 | K::TypeofKw => {}
-                _ => return false,
+                _ => return,
             }
         }
-        false
     }
 
     /// `x := 1` and compound assignments such as `x += 1`.
