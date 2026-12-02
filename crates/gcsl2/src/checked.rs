@@ -61,6 +61,13 @@ pub(crate) struct Loaded {
     pub(crate) modules: Modules,
     /// The language's prelude, and its file.
     pub(crate) prelude: (FileId, Arc<Parse>),
+    /// Whether the request records what checking learns, for tools: see
+    /// [`gcsl2_check::facts`]. A request that does not pays nothing for it.
+    /// It is part of the program, an input, so that what is declared
+    /// depends on it: an engine that serves requests of both kinds, as a
+    /// [`Session`](crate::Session) does, never gives one what was declared
+    /// for the other.
+    pub(crate) analyze: bool,
 }
 
 impl Question<Env> for Program {
@@ -90,7 +97,7 @@ impl Question<Env> for ProgramDeclared {
             .ask(&Program)?
             .expect("a request gives its program before asking what it declares");
         let (prelude_file, prelude) = &loaded.prelude;
-        let declare = if cx.env().analyze {
+        let declare = if loaded.analyze {
             Declared::recording
         } else {
             Declared::new
@@ -279,6 +286,7 @@ mod tests {
             Some(Arc::new(Loaded {
                 modules: loaded.modules,
                 prelude,
+                analyze: false,
             })),
         );
         front
