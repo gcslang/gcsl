@@ -46,7 +46,7 @@ use gcsl2_diagnostics::Span;
 
 use crate::error::{ArithError, ErrorKind, EvalError, Sequence, TraceStep};
 use crate::float::Float;
-use crate::graph::{Graph, Waited};
+use crate::graph::{Calling, Graph, Waited};
 use crate::int::Int;
 use crate::ir::{
     ArithOp, ArmTest, BodyId, CmpKind, CmpOp, Coercion, ContainsKind, Dynamic, ExitKind,
@@ -1385,6 +1385,15 @@ impl<'p> Machine<'p> {
         };
         let order = operation.ordered.then(|| self.line.next());
         let call = CallId::new();
+        // While the callback answers, a run that needs what this one is
+        // computing reports the call rather than waiting for the host.
+        let returned = Arc::new(Settle::new());
+        let calling = Calling {
+            call,
+            place,
+            settle: returned.clone(),
+        };
+        self.graph.calling(self.run, Some(calling));
         let tasks = &self.tasks;
         let answer = issue.issue(&RawCall {
             id: call,
@@ -1395,6 +1404,8 @@ impl<'p> Machine<'p> {
             place,
             chain: &|| chain(tasks, place),
         });
+        self.graph.calling(self.run, None);
+        returned.settle(None);
         let answer = match answer {
             RawAnswer::Value(value) => Ok(value),
             RawAnswer::Error(error) => Err(error),
@@ -2037,15 +2048,28 @@ impl<'p> Machine<'p> {
             State::Running { span, by, .. } => {
                 let (span, by) = (*span, *by);
                 drop(state);
-                let depends_on_itself = by == self.run
-                    || matches!(self.graph.wait_for(self.run, lazy), Waited::DependsOnItself);
-                if depends_on_itself {
-                    self.tasks
-                        .push(Task::Fail(EvalError::new(ErrorKind::DependsOnItself, span)));
+                let waited = if by == self.run {
+                    Waited::DependsOnItself
                 } else {
+                    self.graph.wait_for(self.run, lazy)
+                };
+                match waited {
+                    Waited::DependsOnItself => self
+                        .tasks
+                        .push(Task::Fail(EvalError::new(ErrorKind::DependsOnItself, span))),
                     // It is computed, or failed, or another run computes it
-                    // now: look again.
-                    self.force_at(lazy, need);
+                    // now, or its work is set aside: look again.
+                    Waited::Changed => self.force_at(lazy, need),
+                    // It waits for a host's callback on another thread: wait
+                    // for the call, as for a result not given.
+                    Waited::Call(calling) => {
+                        self.tasks.push(Task::Resume(lazy.clone(), need));
+                        self.stopping = Some(RawDemand {
+                            call: calling.call,
+                            chain: chain(&self.tasks, calling.place),
+                            settle: calling.settle,
+                        });
+                    }
                 }
             }
         }

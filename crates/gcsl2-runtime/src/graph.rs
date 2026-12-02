@@ -42,17 +42,26 @@
 //! locks is always the graph's and then a value's, and computing a value
 //! that nothing waits for costs nothing more.
 //!
-//! A run that waits for a host is the plan's step 5, and does not block.
+//! A run that waits for a host does not block. A value whose work waits for
+//! a host's result holds its work, suspended, and a run that needs it stops
+//! and reports the call: see [`crate::run`]. A run that is in a host's
+//! callback, answering a call, is waiting for the host too: a run that
+//! needs a value it computes, directly or through what each run waits for,
+//! stops and reports that call, rather than block behind a host that might
+//! take minutes. A run entering a callback wakes the runs that wait, so
+//! that one already blocked finds that out.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::ThreadId;
 
+use gcsl2_diagnostics::Span;
+
 use crate::error::EvalError;
 use crate::eval::{self, Machine};
 use crate::ir::{BodyId, FragmentId, GlobalId, OpId, Program};
 use crate::lazy::{Code, Env, Lazy, RunId};
-use crate::operation::{CallKey, Issue, LazyValue, Need};
+use crate::operation::{CallId, CallKey, Issue, LazyValue, Need, Settle};
 use crate::value::Value;
 
 /// A program's shared graph of values, which every evaluation of it reads,
@@ -106,6 +115,19 @@ struct Running {
     thread: ThreadId,
     /// The value it waits for, if it waits.
     waits_for: Option<Lazy>,
+    /// The call a host's callback is answering on it, if one is.
+    calling: Option<Calling>,
+}
+
+/// A call a host's callback is answering, on the thread of the run that
+/// issued it.
+#[derive(Clone)]
+pub(crate) struct Calling {
+    pub(crate) call: CallId,
+    /// Where it is written.
+    pub(crate) place: Span,
+    /// Settled when the callback returns.
+    pub(crate) settle: Arc<Settle>,
 }
 
 /// What a run that needed a value another is computing found.
@@ -116,6 +138,10 @@ pub(crate) enum Waited {
     /// Waiting would never end: the value needs, through what each run
     /// waits for, a value the run that needed it is computing.
     DependsOnItself,
+    /// The value waits, through what each run waits for, for a call a
+    /// host's callback is answering: the run that needed it is to stop and
+    /// report the call, not block behind the host.
+    Call(Calling),
 }
 
 impl Graph {
@@ -321,9 +347,25 @@ impl Graph {
             Running {
                 thread: std::thread::current().id(),
                 waits_for: None,
+                calling: None,
             },
         );
         run
+    }
+
+    /// Records that a host's callback is answering `calling` on `run`, or,
+    /// if `None`, that it has returned. Wakes the runs that wait, when one
+    /// starts, so that a run that waits behind this one reports the call
+    /// rather than wait for the host.
+    pub(crate) fn calling(&self, run: RunId, calling: Option<Calling>) {
+        let mut runs = self.runs();
+        let starts = calling.is_some();
+        runs.get_mut(&run)
+            .expect("a run calls a host while it runs")
+            .calling = calling;
+        if starts && runs.values().any(|run| run.waits_for.is_some()) {
+            self.finished.notify_all();
+        }
     }
 
     /// Records that `run` has stopped. A run that stops has finished or
@@ -366,10 +408,17 @@ impl Graph {
             // Follow what each run waits for, from the one computing the
             // value. Each run waits for at most one value, so the chain
             // has no branches, and it is at most as long as there are
-            // runs.
+            // runs. A run on it in a host's callback waits for the host,
+            // which this run reports rather than blocks behind.
             let mut next = by;
             for _ in 0..runs.len() {
-                let Some(waits_for) = runs.get(&next).and_then(|run| run.waits_for.as_ref()) else {
+                let Some(run) = runs.get(&next) else {
+                    break;
+                };
+                if let Some(calling) = &run.calling {
+                    return Waited::Call(calling.clone());
+                }
+                let Some(waits_for) = run.waits_for.as_ref() else {
                     break;
                 };
                 match waits_for.running_by() {
@@ -662,5 +711,121 @@ mod tests {
             .into_iter()
             .fold(count::live().wrapping_sub(before), usize::wrapping_add);
         assert_eq!(alive, 0);
+    }
+
+    /// A program whose value is `x`, a slot of its top, which every run
+    /// shares, computed as `slow()`; and a host whose callback for `slow`
+    /// says it has begun, on `entered`, with the call's id, then waits for
+    /// `release` before answering `5`.
+    fn slow_call(
+        entered: std::sync::mpsc::Sender<crate::CallId>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) -> (Program, Arc<crate::operation::tests::Host>) {
+        use crate::operation::tests::{Host, call, declare, place};
+        let mut builder = ProgramBuilder::new();
+        let slow = declare(
+            &mut builder,
+            "slow",
+            false,
+            vec![],
+            crate::types::RtType::Int,
+            vec![],
+        );
+        let made = call(&mut builder, crate::ir::SlotRef::local(slow), &[], 10);
+        let x = builder.slot(made);
+        let root = builder.add(NodeKind::Load(crate::ir::SlotRef::local(x)), place(20));
+        let release = Mutex::new(release);
+        let host = Host::new(vec![vec![]], move |call| {
+            entered.send(call.id()).unwrap();
+            release.lock().unwrap().recv().unwrap();
+            crate::RawAnswer::Value(Value::Int(Int::from(5)))
+        });
+        (builder.finish(root), host)
+    }
+
+    /// Steps `run` once, and gives the demand it stops for.
+    fn stops_for(run: &mut crate::Run) -> crate::RawDemand {
+        match run.step() {
+            crate::RunStop::Waiting(mut demands) => {
+                assert_eq!(demands.len(), 1);
+                demands.pop().unwrap()
+            }
+            crate::RunStop::Finished(outcome) => panic!("finished with {outcome:?}"),
+        }
+    }
+
+    /// Steps `run` once, and gives the value it finishes with.
+    fn finishes_with(run: &mut crate::Run) -> String {
+        match run.step() {
+            crate::RunStop::Finished(outcome) => outcome.unwrap().to_string(),
+            crate::RunStop::Waiting(demands) => panic!("waits for {demands:?}"),
+        }
+    }
+
+    #[test]
+    fn a_run_reports_a_call_another_thread_is_answering_rather_than_block() {
+        let (entered, has_entered) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let (program, host) = slow_call(entered, released);
+        let graph = Arc::new(Graph::with_operations(program, host.clone()));
+        std::thread::scope(|scope| {
+            let first = scope.spawn({
+                let graph = graph.clone();
+                move || finishes_with(&mut crate::Run::new(graph))
+            });
+            let call = has_entered.recv().unwrap();
+            // The first run is in the host's callback, computing `x`: the
+            // second, needing `x`, stops and reports the call.
+            let mut second = crate::Run::new(graph.clone());
+            let demand = stops_for(&mut second);
+            assert_eq!(demand.call, call);
+            assert!(!demand.is_settled());
+            release.send(()).unwrap();
+            assert_eq!(first.join().unwrap(), "5");
+            assert!(demand.is_settled());
+            assert_eq!(finishes_with(&mut second), "5");
+        });
+        assert_eq!(host.calls(), ["slow()"]);
+    }
+
+    #[test]
+    fn a_run_blocked_behind_another_reports_the_call_it_then_makes() {
+        let (entered, has_entered) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let (program, host) = slow_call(entered, released);
+        let graph = Arc::new(Graph::with_operations(program, host));
+        // The first run, beginning `x`, holds until the second has blocked
+        // waiting for it; only then does it go on into the host's callback.
+        let (began, has_begun) = std::sync::mpsc::channel();
+        let shared = Arc::downgrade(&graph);
+        let made = graph.began.set(Box::new(move || {
+            let _ = began.send(());
+            let graph = shared.upgrade().expect("the graph is in use");
+            while graph.counts[0].load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                std::thread::yield_now();
+            }
+        }));
+        assert!(made.is_ok());
+        std::thread::scope(|scope| {
+            let first = scope.spawn({
+                let graph = graph.clone();
+                move || finishes_with(&mut crate::Run::new(graph))
+            });
+            has_begun.recv().unwrap();
+            let second = scope.spawn({
+                let graph = graph.clone();
+                move || {
+                    let mut second = crate::Run::new(graph);
+                    let demand = stops_for(&mut second);
+                    (second, demand)
+                }
+            });
+            let call = has_entered.recv().unwrap();
+            let (mut second, demand) = second.join().unwrap();
+            assert_eq!(demand.call, call);
+            release.send(()).unwrap();
+            assert_eq!(first.join().unwrap(), "5");
+            assert_eq!(finishes_with(&mut second), "5");
+        });
     }
 }

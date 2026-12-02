@@ -798,7 +798,7 @@ pub(crate) mod tests {
         });
         assert_eq!(stops, 0);
         let later = Deferred::new(host.again());
-        let graph = Arc::new(Graph::with_operations(program, later.clone()));
+        let graph = Arc::new(Graph::with_operations(program.clone(), later.clone()));
         let (pending, stops) = drive(&mut Run::new(graph), |demands| {
             assert!(demands.iter().all(|demand| !demand.is_settled()));
             assert!(later.give() > 0, "a run waits for a call issued");
@@ -813,7 +813,66 @@ pub(crate) mod tests {
         // One strand, so it stops once for each call it needs, and it
         // needs each call it issues.
         assert_eq!(stops, host.calls().len(), "a stop for each call");
+        let ways = ["the first", "the second"];
+        for (way, outcome) in ways.iter().zip(on_threads(&program, &host)) {
+            assert_eq!(
+                compared(&outcome),
+                compared(&at_once),
+                "{way} run on threads"
+            );
+        }
         at_once
+    }
+
+    /// The outcomes of two runs of `program` that share its graph, with
+    /// `host`'s answers given later: the first steps until it waits; the
+    /// second, on a thread of its own, steps once, needing what the first
+    /// waits for if it is shared; the results are given from a third
+    /// thread; then both go on at once, each on a thread of its own, each
+    /// giving the results not yet given when it waits.
+    fn on_threads(program: &Arc<Program>, host: &Host) -> [Result<Value, EvalError>; 2] {
+        let later = Deferred::new(host.again());
+        let graph = Arc::new(Graph::with_operations(program.clone(), later.clone()));
+        let mut first = Run::new(graph.clone());
+        let first_stop = first.step();
+        std::thread::scope(|scope| {
+            let (second, second_stop) = scope
+                .spawn(|| {
+                    let mut second = Run::new(graph.clone());
+                    let stop = second.step();
+                    (second, stop)
+                })
+                .join()
+                .unwrap();
+            scope.spawn(|| later.give()).join().unwrap();
+            let later = &later;
+            let first = scope.spawn(move || finish(first, first_stop, later));
+            let second = scope.spawn(move || finish(second, second_stop, later));
+            [first.join().unwrap(), second.join().unwrap()]
+        })
+    }
+
+    /// Steps `run`, which last stopped with `stop`, until it finishes:
+    /// each time it waits, gives every result not yet given, and waits
+    /// until one of its demands is settled before stepping it again.
+    fn finish(mut run: Run, mut stop: RunStop, later: &Deferred) -> Result<Value, EvalError> {
+        loop {
+            match stop {
+                RunStop::Finished(outcome) => return outcome,
+                RunStop::Waiting(demands) => {
+                    later.give();
+                    let (settled, is_settled) = std::sync::mpsc::channel();
+                    for demand in &demands {
+                        let settled = settled.clone();
+                        demand.on_settled(move || {
+                            let _ = settled.send(());
+                        });
+                    }
+                    is_settled.recv().unwrap();
+                    stop = run.step();
+                }
+            }
+        }
     }
 
     fn shown(outcome: Result<Value, EvalError>) -> String {
