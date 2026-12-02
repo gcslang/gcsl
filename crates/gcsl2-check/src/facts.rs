@@ -428,11 +428,53 @@ struct CallRecord {
     arguments: Vec<Argument>,
 }
 
+/// A hasher for what a recorder keys its facts by, places and bindings,
+/// which are a few small numbers: much faster than the default, whose
+/// resistance to keys chosen to collide no program's places need.
+#[derive(Default, Clone, Copy)]
+struct FastHasher(u64);
+
+impl std::hash::Hasher for FastHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.add(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.add(u64::from(n));
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.add(n);
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.add(n as u64);
+    }
+}
+
+impl FastHasher {
+    /// Mixes `word` in, as rustc's hasher does.
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+/// A map keyed by place or binding, with [`FastHasher`].
+type Fast<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FastHasher>>;
+
 /// What a checker records while it checks: see the [module](self).
 #[derive(Default)]
 pub(crate) struct Recorder {
     /// Each place a symbol is named, by the place.
-    occurrences: HashMap<Span, (Target, Access, Within)>,
+    occurrences: Fast<Span, (Target, Access, Within)>,
     /// Each binding made, in order, with what it is, if where it is made
     /// says more than the binding does, and whether a tool may show its
     /// type where it is declared.
@@ -445,15 +487,15 @@ pub(crate) struct Recorder {
     /// What each binding an import made stands for.
     definitions: HashMap<BindingId, Target>,
     /// The type of each expression checked, by its place.
-    types: HashMap<Span, (Ty, Within)>,
+    types: Fast<Span, (Ty, Within)>,
     /// Each callable's result whose type is not written, by where a hint
     /// for it belongs.
-    results: HashMap<Span, (Ty, Within)>,
+    results: Fast<Span, (Ty, Within)>,
     /// The defaults written for each definition's parameters, by the
     /// binding of the definition's name.
     defaults: Defaults,
     /// Each call of something callable, by the call's place.
-    calls: HashMap<Span, (CallRecord, Within)>,
+    calls: Fast<Span, (CallRecord, Within)>,
     /// What each path through a dotted binding names, as `dev.peios` and
     /// `dev.peios.installerd` through `dev`: see [`Checker::note_dotted`].
     dotted: HashMap<(BindingId, Arc<str>), Target>,
@@ -1240,6 +1282,8 @@ impl Checker<'_> {
             .map(|(span, (ty, _))| (SpanKey::of(span), texts.text(&ty)))
             .collect();
         types.sort_unstable_by_key(|(span, _)| *span);
+        // What the types shown hold is let go too.
+        texts.shared.clear();
         // Calls of one callable share its signature, shown once: what is
         // called is held until all are shown, so no two are at one place.
         let mut signatures: HashMap<*const FnTy, Arc<Signature>> = HashMap::new();
@@ -1837,14 +1881,35 @@ fn type_definition(ty: &Ty) -> Option<SymbolKey> {
 #[derive(Default)]
 struct Texts {
     shown: HashMap<String, Arc<str>>,
-    /// The texts of the types that hold no other type, which most
-    /// expressions have, each worked out once: by the types' order in
-    /// [`Texts::plain`], and by literal.
-    plain: [Option<TypeText>; 9],
+    /// The texts of literal types, by literal.
     literals: HashMap<crate::ty::Literal, TypeText>,
+    /// The texts of types whose parts are shared, as a definition's type
+    /// is wherever it is read, by which type they are and where its parts
+    /// are, each with the type, which keeps its parts there.
+    shared: Fast<(u8, usize), (TypeText, Ty)>,
 }
 
+/// The texts of the types that hold no other type, by their order in
+/// [`Texts::plain`]: worked out once a process, since most expressions'
+/// types are these.
+static PLAIN: [std::sync::OnceLock<TypeText>; 9] = [const { std::sync::OnceLock::new() }; 9];
+
 impl Texts {
+    /// Which type `ty` is, and where its parts are, if its parts are an
+    /// `Arc` that is often shared: a type declared, without type
+    /// arguments, a callable's, a list's or a union's.
+    fn shared_key(ty: &Ty) -> Option<(u8, usize)> {
+        Some(match ty {
+            Ty::Named(named) if named.args.is_empty() => {
+                (0, Arc::as_ptr(&named.def) as *const () as usize)
+            }
+            Ty::Function(function) => (1, Arc::as_ptr(function) as *const () as usize),
+            Ty::List(item) => (2, Arc::as_ptr(item) as *const () as usize),
+            Ty::Union(members) => (3, Arc::as_ptr(members) as *const () as usize),
+            _ => return None,
+        })
+    }
+
     /// Where the text of `ty` is kept in `plain`, if it is kept there.
     fn plain(ty: &Ty) -> Option<usize> {
         Some(match ty {
@@ -1861,16 +1926,14 @@ impl Texts {
         })
     }
 
-    /// `ty`, shown in full and widened, as [`Texts::shown`] shows it, and
-    /// worked out only once if it holds no other type.
+    /// `ty`, shown in full and widened, as [`Texts::shown`] shows it:
+    /// worked out only once for a type that holds no other type, or whose
+    /// parts are shared with one shown already.
     fn text(&mut self, ty: &Ty) -> TypeText {
         if let Some(index) = Self::plain(ty) {
-            if let Some(text) = &self.plain[index] {
-                return text.clone();
-            }
-            let text = self.shown(ty);
-            self.plain[index] = Some(text.clone());
-            return text;
+            return PLAIN[index]
+                .get_or_init(|| Texts::default().shown(ty))
+                .clone();
         }
         if let Ty::Literal(literal) = ty {
             if let Some(text) = self.literals.get(literal) {
@@ -1878,6 +1941,14 @@ impl Texts {
             }
             let text = self.shown(ty);
             self.literals.insert(literal.clone(), text.clone());
+            return text;
+        }
+        if let Some(key) = Self::shared_key(ty) {
+            if let Some((text, _)) = self.shared.get(&key) {
+                return text.clone();
+            }
+            let text = self.shown(ty);
+            self.shared.insert(key, (text.clone(), ty.clone()));
             return text;
         }
         self.shown(ty)
