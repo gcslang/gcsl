@@ -1,0 +1,20 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"(]=>\")"
+---
+Root@0..4
+  ExprStmt@0..4
+    LambdaExpr@0..4
+      ParamList@0..4
+        LParen@0..1 "("
+        Error@1..4
+          RBracket@1..2 "]"
+          FatArrow@2..4 "=>"
+
+error: expected `)`, found `]`
+  ╭▸ input:1:2
+  │
+1 │ (]=>
+  │ ┬━
+  │ │
+  ╰╴to close this

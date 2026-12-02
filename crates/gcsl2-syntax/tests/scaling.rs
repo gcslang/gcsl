@@ -30,7 +30,7 @@ const ROUNDS: usize = 4;
 type Form = (&'static str, fn(usize) -> String);
 
 /// Each form, with an input of `n` of whatever it repeats.
-const FORMS: [Form; 25] = [
+const FORMS: [Form; 26] = [
     ("fields", |n| format!("a{}", ".b".repeat(n))),
     ("optional fields", |n| format!("a{}", "?.b".repeat(n))),
     ("method calls", |n| format!("a{}", ".b()".repeat(n))),
@@ -64,6 +64,7 @@ const FORMS: [Form; 25] = [
     ("lists", |n| format!("[{}]", "1, ".repeat(n))),
     ("objects", |n| format!("{{ {}}}", "a = 1; ".repeat(n))),
     ("statements", |n| "x = 1\n".repeat(n)),
+    ("imports on one line", |n| "import a, ".repeat(n)),
     ("interpolations", |n| format!("\"{}\"", "{a}".repeat(n))),
     ("parentheses", |n| {
         format!("{}1{}", "(".repeat(n), ")".repeat(n))
