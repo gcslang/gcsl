@@ -56,11 +56,22 @@
 //! A value whose computation fails remembers its failure: needing it again
 //! gives the same error.
 //!
+//! # Reading a value threads share
+//!
+//! The values of a program's graph are shared by the requests made into
+//! it, on many threads. A computed value is read without taking its lock,
+//! as one load with no write to it, so that threads reading the values
+//! they share do not contend for them: on twelve threads, reading a graph
+//! one shares takes as long as reading a graph of one's own. Its lock is
+//! taken to compute it, and to wait for another thread computing it. See
+//! `docs/design/effects-and-requests.md`, "The cost of sharing values
+//! between threads", for what this costs and what was measured.
+//!
 //! [`Body::captures`]: crate::ir::Body::captures
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use gcsl2_diagnostics::Span;
 
@@ -139,7 +150,13 @@ pub(crate) struct Lazy(Arc<Cell>);
 
 /// What a [`Lazy`] shares.
 struct Cell {
+    /// How it is computed, until it has been.
     state: Mutex<State>,
+    /// Its value, once computed, which is read without taking the lock: a
+    /// load, with no write, so that threads reading values they share do
+    /// not contend for them. It is set before the state becomes
+    /// [`State::Done`].
+    done: OnceLock<Value>,
     /// Where it was made, which its code runs in.
     context: Context,
     /// Whether computing it in full can fail, as far as the checker knows:
@@ -194,8 +211,8 @@ pub(crate) enum State {
         span: Span,
         work: Box<crate::eval::Strand>,
     },
-    /// Computed.
-    Done(Value),
+    /// Computed: its value is the cell's.
+    Done,
     /// Computing it failed, with this error, which needing it again gives.
     Failed(Arc<EvalError>),
 }
@@ -209,7 +226,7 @@ impl Drop for State {
                 dismantle(std::mem::take(inputs).into_iter().flatten().collect());
             }
             State::Bind { source, .. } => dismantle(source.take().into_iter().collect()),
-            State::Running { .. } | State::Done(_) | State::Failed(_) => {}
+            State::Running { .. } | State::Done | State::Failed(_) => {}
             #[cfg(feature = "cut-check")]
             State::Suspended { .. } => {}
         }
@@ -242,10 +259,15 @@ impl RunId {
 
 impl Lazy {
     fn new(state: State, context: Context, fails: bool) -> Self {
+        Self::made(state, OnceLock::new(), context, fails)
+    }
+
+    fn made(state: State, done: OnceLock<Value>, context: Context, fails: bool) -> Self {
         #[cfg(any(test, feature = "count-cells"))]
         count::made();
         Self(Arc::new(Cell {
             state: Mutex::new(state),
+            done,
             context,
             fails,
         }))
@@ -282,7 +304,7 @@ impl Lazy {
 
     /// A value already computed.
     pub(crate) fn done(value: Value) -> Self {
-        Self::new(State::Done(value), None, false)
+        Self::made(State::Done, OnceLock::from(value), None, false)
     }
 
     /// A call of `function` with `inputs`, made at `span` in `context`, run
@@ -349,8 +371,11 @@ impl Lazy {
     /// Whether computing it can fail, as far as the checker knows: a value
     /// that has failed can, and one computed can only in its parts.
     pub(crate) fn may_fail(&self) -> bool {
+        if self.computed().is_some() {
+            return false;
+        }
         match &*self.lock() {
-            State::Done(_) => false,
+            State::Done => false,
             State::Failed(_) => true,
             _ => self.0.fails,
         }
@@ -371,19 +396,14 @@ impl Lazy {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
+    /// The value, if it has been computed, read without taking the lock.
+    pub(crate) fn computed(&self) -> Option<&Value> {
+        self.0.done.get()
+    }
+
     /// The value, if it has been computed.
     pub(crate) fn value(&self) -> Option<Value> {
-        match &*self.lock() {
-            State::Done(value) => Some(value.clone()),
-            State::Pending { .. }
-            | State::Coerce { .. }
-            | State::Call { .. }
-            | State::Bind { .. }
-            | State::Running { .. }
-            | State::Failed(_) => None,
-            #[cfg(feature = "cut-check")]
-            State::Suspended { .. } => None,
-        }
+        self.computed().cloned()
     }
 
     /// The run computing it, if it is being computed.
@@ -428,7 +448,9 @@ impl Lazy {
 
     /// Records the computed value. Returns whether a run waits for it.
     pub(crate) fn fill(&self, value: Value) -> bool {
-        self.finish(State::Done(value))
+        let set = self.0.done.set(value);
+        debug_assert!(set.is_ok(), "a value is computed once");
+        self.finish(State::Done)
     }
 
     /// Records that computing it failed with `error`. Returns whether a run
@@ -458,8 +480,11 @@ impl Drop for Cell {
 
 impl fmt::Debug for Lazy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(value) = self.computed() {
+            return write!(f, "Lazy({value:?})");
+        }
         match self.0.state.try_lock().as_deref() {
-            Ok(State::Done(value)) => write!(f, "Lazy({value:?})"),
+            Ok(State::Done) => f.write_str("Lazy(done)"),
             Ok(State::Pending { slot, .. }) => write!(f, "Lazy(pending {slot:?})"),
             Ok(State::Coerce { .. }) => f.write_str("Lazy(converting)"),
             Ok(State::Call { .. }) => f.write_str("Lazy(call)"),
@@ -484,6 +509,9 @@ pub(crate) fn dismantle(mut values: Vec<Lazy>) {
         let Ok(mut cell) = Arc::try_unwrap(value.0) else {
             continue;
         };
+        if let Some(value) = cell.done.take() {
+            values.extend(value.into_parts());
+        }
         let state = cell
             .state
             .get_mut()
@@ -495,10 +523,7 @@ pub(crate) fn dismantle(mut values: Vec<Lazy>) {
                 values.extend(std::mem::take(inputs).into_iter().flatten())
             }
             State::Bind { source, .. } => values.extend(source.take()),
-            State::Done(value) => {
-                values.extend(std::mem::replace(value, Value::None).into_parts());
-            }
-            State::Running { .. } | State::Failed(_) => {}
+            State::Done | State::Running { .. } | State::Failed(_) => {}
             #[cfg(feature = "cut-check")]
             State::Suspended { .. } => {}
         }

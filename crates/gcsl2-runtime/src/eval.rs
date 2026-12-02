@@ -1575,12 +1575,17 @@ impl<'p> Machine<'p> {
     /// Pushes a lazy value, after computing it if it has not been. The code
     /// at `need`, if given, needs it, as a failure's trace says.
     fn force_at(&mut self, lazy: &Lazy, need: Option<Span>) {
+        if let Some(value) = lazy.computed() {
+            self.values.push(value.clone());
+            return;
+        }
         let mut state = lazy.lock();
         match &mut *state {
-            State::Done(value) => {
-                let value = value.clone();
+            // Computed since it was looked at above.
+            State::Done => {
                 drop(state);
-                self.values.push(value);
+                let value = lazy.computed().expect("a value is set before it is done");
+                self.values.push(value.clone());
             }
             // A value that failed fails again, where it was made.
             State::Failed(error) => {
