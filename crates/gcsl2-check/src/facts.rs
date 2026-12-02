@@ -128,7 +128,10 @@
 //! what checking does in time and 1.5 times in memory; most of the rest is
 //! the type of every expression, its occurrences, and merging the facts.
 //! Where fields were written adds about 4% to its time and 3% to its
-//! memory.
+//! memory. What completion needs, the scopes and their names, and the
+//! members of each value read with a dot, adds about 10% to its time and
+//! 5% to its peak memory; checking without a recorder costs the same as
+//! before.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
