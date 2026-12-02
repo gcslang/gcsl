@@ -593,6 +593,15 @@ fn directories_that_export_each_other_by_name() {
         ("/proj/main.gcsl", "import lib\nlib"),
     ];
     insta::assert_snapshot!(failure(&held, "/proj/main.gcsl"));
+    // One that exports everything another shares, which exports it by
+    // name.
+    let through = [
+        ("/proj/mod.gcsl", ""),
+        ("/proj/libs/a/a.gcsl", "export * from libs/b\nx = 1"),
+        ("/proj/libs/b/a.gcsl", "export libs/a\ny = 2"),
+        ("/proj/main.gcsl", "import libs/a\na"),
+    ];
+    insta::assert_snapshot!(failure(&through, "/proj/main.gcsl"));
 }
 
 /// A directory that exports everything it shares, or its own name under
