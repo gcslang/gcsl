@@ -532,6 +532,44 @@ mod tests {
     }
 
     #[test]
+    fn a_step_the_block_needs_fails_once_whether_its_call_is_answered_now_or_later() {
+        // { let x = write("bad"); x + 1 }, in a `try` and not: the line runs
+        // ahead of `x`, then needs it; it fails there, and the `try`, or
+        // the run, waiting for `x` as a step, finds the same failure.
+        for caught in [false, true] {
+            let mut builder = ProgramBuilder::new();
+            let write_fn = declare_write(&mut builder);
+            let block = |builder: &mut ProgramBuilder, up| {
+                let made = write(builder, write_fn, up, "bad", 10);
+                let x = builder.slot(made);
+                let load = builder.add(NodeKind::Load(SlotRef::local(x)), place(0));
+                let read = builder.add(NodeKind::Load(SlotRef::local(x)), place(20));
+                let one = int(builder, 1);
+                let sum = builder.add(
+                    NodeKind::Arith(ArithOp::Add, NumKind::Int, read, one),
+                    place(30),
+                );
+                builder.add(NodeKind::Guarded(vec![load, sum]), place(0))
+            };
+            let root = if caught {
+                try_catch(&mut builder, |builder| block(builder, 1), 0)
+            } else {
+                block(&mut builder, 0)
+            };
+            let program = builder.finish(root);
+            let (host, _) = writing(1, |_| unreachable!("only `write`"));
+            let at_once = outcome_at_once(program.clone(), &host);
+            let (later, _, _) = answered_later(program, &host);
+            assert_eq!(compared(&later), compared(&at_once));
+            if caught {
+                assert_eq!(later.unwrap().to_string(), "0");
+            } else {
+                assert_eq!(later.unwrap_err().span, place(10));
+            }
+        }
+    }
+
+    #[test]
     fn a_call_issued_after_a_try_caught_a_failure_was_not_overtaken() {
         // { try { write("bad"); write("b"); 5 } catch 0; write("c"); 1 }:
         // the `try` waits for both its calls, so `write("c")` is issued
