@@ -786,6 +786,43 @@ x = s?.grow(1)
 }
 
 #[test]
+fn a_name_assigned_has_the_type_it_has_after() {
+    let a = one("fn plain(): Int {
+    let mut subtotal = 0
+    subtotal := subtotal + 1
+    subtotal
+}
+fn compound(): Int {
+    let mut total = 0
+    total += 2
+    total
+}
+fn changes(): String {
+    let mut state = 1
+    let next = state + 1
+    state := \"ready\"
+    \"{state} {next}\"
+}
+fn pinned(): List<Int | String> {
+    let mut either: Int | String = 1
+    let first = either
+    either := 2
+    [first, either]
+}
+");
+    for (context, name, ty) in [
+        ("subtotal := subtotal", "subtotal", "Int"),
+        ("total += 2", "total", "Int"),
+        ("state := \"ready\"", "state", "\"ready\""),
+        // With a written type, what it is known to hold after.
+        ("either := 2", "either", "2"),
+    ] {
+        assert_eq!(a.at(MOD, context, name).1, Access::Write, "`{context}`");
+        assert_eq!(a.ty(MOD, context, name), ty, "`{context}`");
+    }
+}
+
+#[test]
 fn a_member_declared_names_its_enum() {
     let a = one("type Shape = enum\ntype Shape::Square = { side: Int }\n");
     let shape = a.symbol(MOD, "type Shape =", "Shape");

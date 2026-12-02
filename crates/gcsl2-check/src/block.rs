@@ -1748,6 +1748,10 @@ impl Checker<'_> {
                     .with_note(format!("{shown} is changed before it is used")),
             );
         }
+        // The name assigned has the type the binding has after it.
+        if self.recorder.is_some() {
+            self.note_type(target_span, &typed.ty);
+        }
         let slot = typed.node.map(|node| self.slot(node));
         let mut version = self.version(slot, typed.ty.clone(), value_span);
         version.assigned = Arc::new([Assigned { span, ty: typed.ty }]);
