@@ -3,36 +3,37 @@ source: crates/gcsl2-syntax/tests/parse.rs
 expression: "describe(\"(a = {) ) => x\")"
 ---
 Root@0..14
-  ExprStmt@0..14
-    LambdaExpr@0..14
-      ParamList@0..14
+  ExprStmt@0..7
+    LambdaExpr@0..7
+      ParamList@0..7
         LParen@0..1 "("
-        Param@1..14
+        Param@1..6
           Name@1..2
             Ident@1..2 "a"
           Whitespace@2..3 " "
           Eq@3..4 "="
           Whitespace@4..5 " "
-          BlockExpr@5..14
+          BlockExpr@5..6
             LBrace@5..6 "{"
-            Error@6..7
-              RParen@6..7 ")"
-            Whitespace@7..8 " "
-            Error@8..9
-              RParen@8..9 ")"
-            Whitespace@9..10 " "
-            ExprStmt@10..14
-              Error@10..12
-                FatArrow@10..12 "=>"
-              Whitespace@12..13 " "
-              NameRef@13..14
-                Ident@13..14 "x"
+        RParen@6..7 ")"
+  Whitespace@7..8 " "
+  Error@8..9
+    RParen@8..9 ")"
+  Whitespace@9..10 " "
+  ExprStmt@10..14
+    Error@10..12
+      FatArrow@10..12 "=>"
+    Whitespace@12..13 " "
+    NameRef@13..14
+      Ident@13..14 "x"
 
-error: `)` closes nothing
+error: expected `}`, found `)`
   ╭▸ input:1:7
   │
 1 │ (a = {) ) => x
-  ╰╴      ━
+  │      ┬━
+  │      │
+  ╰╴     to close this
 
 error: `)` closes nothing
   ╭▸ input:1:9
@@ -45,19 +46,3 @@ error: expected an expression, found `=>`
   │
 1 │ (a = {) ) => x
   ╰╴          ━━
-
-error: expected `}`
-  ╭▸ input:1:15
-  │
-1 │ (a = {) ) => x
-  │      ┬        ━
-  │      │
-  ╰╴     to close this
-
-error: expected `)`
-  ╭▸ input:1:15
-  │
-1 │ (a = {) ) => x
-  │ ┬             ━
-  │ │
-  ╰╴to close this

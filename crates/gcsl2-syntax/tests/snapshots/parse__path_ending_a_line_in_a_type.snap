@@ -1,0 +1,49 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"fn f(x: Toolchain::\\nC) { 1 }\")"
+---
+Root@0..28
+  FnDef@0..28
+    FnKw@0..2 "fn"
+    Whitespace@2..3 " "
+    Name@3..4
+      Ident@3..4 "f"
+    ParamList@4..22
+      LParen@4..5 "("
+      Param@5..19
+        Name@5..6
+          Ident@5..6 "x"
+        TypeAnnotation@6..19
+          Colon@6..7 ":"
+          Whitespace@7..8 " "
+          Path@8..19
+            NameRef@8..17
+              Ident@8..17 "Toolchain"
+            ColonColon@17..19 "::"
+      Whitespace@19..20 "\n"
+      Param@20..21
+        Name@20..21
+          Ident@20..21 "C"
+      RParen@21..22 ")"
+    Whitespace@22..23 " "
+    BlockExpr@23..28
+      LBrace@23..24 "{"
+      Whitespace@24..25 " "
+      ExprStmt@25..26
+        Literal@25..26
+          IntNumber@25..26 "1"
+      Whitespace@26..27 " "
+      RBrace@27..28 "}"
+
+error: expected a member's name after `::`
+  ╭▸ input:1:20
+  │
+1 │ fn f(x: Toolchain::
+  │                    ━
+  │
+  ╰ help: a member is written with `::` on the line of its name
+help: move the `::` to the start of the next line
+  ╭╴
+1 ± fn f(x: Toolchain
+2 ± ::C) { 1 }
+  ╰╴

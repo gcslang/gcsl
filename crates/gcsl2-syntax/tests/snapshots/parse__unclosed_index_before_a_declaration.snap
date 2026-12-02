@@ -1,0 +1,36 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"let x = xs[\\nlet y = 2\")"
+---
+Root@0..21
+  Binding@0..12
+    LetKw@0..3 "let"
+    Whitespace@3..4 " "
+    Name@4..5
+      Ident@4..5 "x"
+    Whitespace@5..6 " "
+    Eq@6..7 "="
+    Whitespace@7..8 " "
+    IndexExpr@8..12
+      NameRef@8..10
+        Ident@8..10 "xs"
+      LBracket@10..11 "["
+      Whitespace@11..12 "\n"
+  Binding@12..21
+    LetKw@12..15 "let"
+    Whitespace@15..16 " "
+    Name@16..17
+      Ident@16..17 "y"
+    Whitespace@17..18 " "
+    Eq@18..19 "="
+    Whitespace@19..20 " "
+    Literal@20..21
+      IntNumber@20..21 "2"
+
+error: expected `]`
+  ╭▸ input:1:12
+  │
+1 │ let x = xs[
+  │           ┬━
+  │           │
+  ╰╴          to close this

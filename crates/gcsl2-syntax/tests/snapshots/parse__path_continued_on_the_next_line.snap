@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"Toolchain\\n    ::C\")"
+---
+Root@0..17
+  ExprStmt@0..17
+    Path@0..17
+      NameRef@0..9
+        Ident@0..9 "Toolchain"
+      Whitespace@9..14 "\n    "
+      ColonColon@14..16 "::"
+      NameRef@16..17
+        Ident@16..17 "C"

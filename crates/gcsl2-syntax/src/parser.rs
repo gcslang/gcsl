@@ -22,6 +22,23 @@
 //! and `+` behaves the same way for consistency. Inside `{`, line breaks
 //! separate statements again.
 //!
+//! A line that ends with `.`, `?.` or `::` does not go on, wherever it is,
+//! inside `(` and `[` too: the name on the next line is never the one the
+//! dot reads. A chain is written with the dot at the start of each line:
+//!
+//! ```text
+//! packages
+//!     .filter(p => p.enabled)
+//!     .map(p => p.name)
+//! ```
+//!
+//! So `obj.`, typed above a line that is already there, is a field access
+//! whose name is missing, for an editor to complete, and the line after it
+//! is left as it was. The error is reported once, with a fix that moves the
+//! dot to the start of the next line, if that line starts with what could
+//! be the name. Inside a bracket, the next line then starts the next item,
+//! and a missing `,` or closer before it is not reported too.
+//!
 //! # Expressions
 //!
 //! Expressions are parsed by precedence climbing. From loosest to tightest:
@@ -63,6 +80,58 @@
 //!
 //! A range's `..` needs no spaces, as in `0..n`. Inside an index's
 //! brackets, either end of a range can be left out: `xs[2..]`, `xs[..2]`.
+//!
+//! # Recovery
+//!
+//! In an editor, code is unfinished most of the time: `f(` has been typed
+//! and its `)` not yet. An unfinished construct loses at most itself: the
+//! statements and declarations after it parse as they would if it were
+//! finished, so a tool still sees the rest of the file. Recovery only
+//! changes what happens once an error has been found, and input with no
+//! error parses as it would without it. It rests on these:
+//!
+//! - **What closes what.** Before parsing, [`Brackets`] matches the
+//!   brackets as a stack, as the lexer has matched each interpolation
+//!   already, and finds which no token closes.
+//! - **A closer that belongs to an enclosing bracket** ends the brackets
+//!   inside that one, with an error, and is left for the bracket it closes.
+//!   It is never skipped to find the inner one's closer, which took the
+//!   rest of the file. `>` is an operator too, so it ends nothing it does
+//!   not close.
+//! - **A line that starts a declaration** ends a `(`, `[`, `<` or
+//!   interpolation it is in: `fn`, `let`, `mut`, `static fn`, and `type`,
+//!   `impl`, `import` and `export` where they start one. None can be part
+//!   of an expression, so such a line is an error there. Where an operand
+//!   or a field's name is expected, such a line is left for the
+//!   declaration, so `let y = 1 +`, `obj.` or `x =` at the end of a line
+//!   loses only itself.
+//! - **Indentation**, which means nothing in correct code, is evidence of
+//!   where a bracket that nothing closes should have ended: a line indented
+//!   no deeper than the line the bracket opened on ends it. Only a bracket
+//!   the first pass found unclosed is ended this way, so it can change
+//!   nothing in input whose brackets all close.
+//! - **An interpolation the lexer closes** is followed by its string's
+//!   text, so only its own closer ends it: the brackets outside it do not
+//!   count inside it.
+//! - **A string never closed** is ended at the end of its line by the
+//!   lexer; see [`crate::lexer`].
+//!
+//! Each error is reported once, where the missing thing was expected: at
+//! the token found instead, if it is on the line, and otherwise at the end
+//! of the line, as `obj.` with nothing after it is. A bracket, definition
+//! or binding reported unfinished at the end of its line is not reported
+//! again for the contents, body or value it has yet to have. Text skipped
+//! after an error passes over a bracket to its closer, but the rest of a
+//! statement skipped stops at the end of its line inside a bracket that
+//! nothing closes.
+//!
+//! A `}` meant for an outer block can still close an inner one left open,
+//! as in a `match` whose last arm is unfinished: the brackets then balance,
+//! so neither the first pass nor indentation can tell. The outer block is
+//! then the one reported unclosed, and a line indented as a declaration
+//! after it ends it, so the declarations after it are kept.
+
+use std::cell::Cell;
 
 use gcsl2_diagnostics::{Applicability, Diagnostic, Edit, FileId, Span};
 use rowan::{GreenNode, GreenNodeBuilder, TextRange, TextSize};
@@ -109,7 +178,12 @@ pub(crate) fn parse(
         builder: GreenNodeBuilder::new(),
         diagnostics: Vec::new(),
         depth: 0,
+        brackets: Brackets::match_up(text, tokens),
+        open: [0; CLOSERS.len()],
         closer: None,
+        unclosed_indent: None,
+        indent_read: Cell::new(None),
+        break_read: Cell::new(None),
         lines_matter: true,
         no_block: false,
         in_index: false,
@@ -117,6 +191,7 @@ pub(crate) fn parse(
         type_args: TypeArgs::default(),
         // Nothing read yet: no token is between the two.
         names_read: (1, 0, false),
+        dot_left: None,
     };
     parser.check_backslashes();
     parser.root();
@@ -135,8 +210,23 @@ struct Parser<'t> {
     diagnostics: Vec<Diagnostic>,
     /// How many expressions enclose the one being parsed.
     depth: u32,
+    /// Which bracket closes which, as a first pass over the tokens found.
+    brackets: Brackets,
+    /// How many brackets are open, by the kind that closes them, as
+    /// [`CLOSERS`] lists them.
+    open: [u32; CLOSERS.len()],
     /// The bracket that closes the innermost one open, if any.
     closer: Option<SyntaxKind>,
+    /// If nothing closes the innermost bracket open, the indentation of
+    /// its line.
+    unclosed_indent: Option<u32>,
+    /// The indentation [`Parser::line_indent`] last read, and the offset of
+    /// the token it read it for.
+    indent_read: Cell<Option<(u32, u32)>>,
+    /// What [`Parser::line_break_before`] last read, and the index of the
+    /// token it read it for: the trivia before a token can be long, and
+    /// many brackets left open can each ask of the same token.
+    break_read: Cell<Option<(usize, bool)>>,
     /// Whether a line break can end what is being parsed: true at the top
     /// level and inside `{`, false inside `(`.
     lines_matter: bool,
@@ -156,6 +246,10 @@ struct Parser<'t> {
     /// ended the reading, and whether that was a `from`. A reading that
     /// starts between the two ends there too.
     names_read: (usize, usize, bool),
+    /// The token that starts the line after a `.`, `?.` or `::` that ends
+    /// its line without a name, by its index. The dot's error covers a
+    /// `,` or closer missing before it.
+    dot_left: Option<usize>,
 }
 
 /// What [`Parser::read_type_args`] found: for each `<` it passed, whether
@@ -169,6 +263,146 @@ struct TypeArgs {
     /// The brackets open where the reading is, innermost last, each with
     /// its place in `opens` if it is a `<`.
     open: Vec<Option<usize>>,
+}
+
+/// The tokens that close a bracket the parser opens, each at its place in
+/// [`Parser::open`]. `>` closes the types given to a name, as in
+/// `List<Int>`.
+const CLOSERS: [SyntaxKind; 5] = [
+    SyntaxKind::RParen,
+    SyntaxKind::RBracket,
+    SyntaxKind::RBrace,
+    SyntaxKind::InterpClose,
+    SyntaxKind::Gt,
+];
+
+/// Where `closer` is in [`CLOSERS`].
+fn closer_slot(closer: SyntaxKind) -> Option<usize> {
+    CLOSERS.iter().position(|&kind| kind == closer)
+}
+
+/// The token that closes the bracket `opening` opens.
+fn closer_of(opening: SyntaxKind) -> SyntaxKind {
+    match opening {
+        SyntaxKind::LParen => SyntaxKind::RParen,
+        SyntaxKind::LBracket => SyntaxKind::RBracket,
+        SyntaxKind::LBrace => SyntaxKind::RBrace,
+        _ => SyntaxKind::InterpClose,
+    }
+}
+
+/// What a first pass over the tokens finds of their brackets: which token
+/// closes each, and which are never closed.
+///
+/// A closing bracket closes the innermost open one if it is of its kind,
+/// and otherwise the innermost open one that is, which leaves those inside
+/// that one unclosed. A closing bracket of a kind that none open closes
+/// nothing. The lexer has matched each interpolation already, so a bracket
+/// inside one closes nothing outside it. `<` is not matched here: what
+/// closes it depends on where it is, and [`Parser::read_type_args`] finds
+/// it.
+///
+/// Error-free input closes every bracket it opens, so recovery that waits
+/// for an unclosed bracket never changes how such input parses.
+struct Brackets {
+    /// For each token that opens a bracket, the index of the token that
+    /// closes it, if one does; for every other token, `u32::MAX`.
+    closes: Vec<u32>,
+    /// Each bracket that nothing closes, by the offset of the token that
+    /// opens it, in order, with the indentation of its line.
+    unclosed: Vec<(u32, u32)>,
+}
+
+impl Brackets {
+    fn match_up(text: &str, tokens: &[Token]) -> Self {
+        let mut closes = vec![u32::MAX; tokens.len()];
+        let mut unclosed = Vec::new();
+        // The brackets open, innermost last: each one's token's index and
+        // offset, the indentation of its line, and what closes it.
+        let mut open: Vec<(usize, u32, u32, SyntaxKind)> = Vec::new();
+        // How many of each are open, since the innermost interpolation;
+        // and how many were, outside each interpolation open.
+        let mut counts = [0u32; CLOSERS.len()];
+        let mut outside = Vec::new();
+        let mut offset = 0u32;
+        let mut line_start = 0u32;
+        // The indentation of the line `line_start` starts, once a bracket
+        // on it needs it: so each line's is worked out once at most.
+        let mut line_indent = None;
+        for (index, token) in tokens.iter().enumerate() {
+            let start = offset;
+            offset += token.len;
+            match token.kind {
+                SyntaxKind::Whitespace | SyntaxKind::StringContent => {
+                    let piece = &text[start as usize..offset as usize];
+                    if let Some(at) = piece.rfind(['\n', '\r']) {
+                        line_start = start + u32::try_from(at).expect("within the text") + 1;
+                        line_indent = None;
+                    }
+                }
+                kind if is_opening(kind) => {
+                    let closer = closer_of(kind);
+                    if kind == SyntaxKind::InterpOpen {
+                        outside.push(std::mem::take(&mut counts));
+                    }
+                    let indent = *line_indent.get_or_insert_with(|| indentation(text, line_start));
+                    open.push((index, start, indent, closer));
+                    counts[closer_slot(closer).expect("a closer")] += 1;
+                }
+                kind if is_closing(kind) => {
+                    let slot = closer_slot(kind).expect("a closer");
+                    if counts[slot] == 0 {
+                        continue;
+                    }
+                    while let Some((at, start, indent, closer)) = open.pop() {
+                        counts[closer_slot(closer).expect("a closer")] -= 1;
+                        if closer == kind {
+                            closes[at] = u32::try_from(index).expect("fewer tokens than bytes");
+                            break;
+                        }
+                        unclosed.push((start, indent));
+                    }
+                    if kind == SyntaxKind::InterpClose {
+                        counts = outside.pop().expect("an interpolation is open");
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (_, start, indent, _) in open {
+            unclosed.push((start, indent));
+        }
+        unclosed.sort_unstable();
+        Self { closes, unclosed }
+    }
+
+    /// The index of the token that closes the bracket token `index` opens,
+    /// if one does.
+    fn closer_of(&self, index: usize) -> Option<usize> {
+        self.closes
+            .get(index)
+            .filter(|&&at| at != u32::MAX)
+            .map(|&at| at as usize)
+    }
+
+    /// The indentation of the line of the bracket opened at `offset`, if
+    /// nothing closes it.
+    fn unclosed_at(&self, offset: u32) -> Option<u32> {
+        self.unclosed
+            .binary_search_by_key(&offset, |&(start, _)| start)
+            .ok()
+            .map(|at| self.unclosed[at].1)
+    }
+}
+
+/// The indentation of the line that starts at `line_start`: how many
+/// characters of space start it, a tab counting one, as a space does.
+fn indentation(text: &str, line_start: u32) -> u32 {
+    let indent = text[line_start as usize..]
+        .chars()
+        .take_while(|&c| c.is_whitespace() && c != '\n' && c != '\r')
+        .count();
+    u32::try_from(indent).expect("fewer characters than bytes")
 }
 
 /// A significant token ahead of the parser, as [`Parser::ahead`] reads
@@ -440,14 +674,20 @@ impl Parser<'_> {
     }
 
     /// Whether a line break separates the next token from the one before,
-    /// not counting one continued by `\`.
+    /// not counting one continued by `\`. The trivia between them is read
+    /// whether or not it has been added to the tree.
     fn line_break_before(&self) -> bool {
+        let (end, _) = self.next_significant();
+        if let Some((at, broken)) = self.break_read.get()
+            && at == end
+        {
+            return broken;
+        }
+        let (start, offset) = self.trivia_before();
         let mut continued = false;
-        let mut offset = self.offset as usize;
-        for token in &self.tokens[self.index..] {
-            if !token.kind.is_trivia() {
-                break;
-            }
+        let mut offset = offset as usize;
+        let mut broken = false;
+        for token in &self.tokens[start..end] {
             let text = &self.text[offset..offset + token.len as usize];
             offset += token.len as usize;
             match token.kind {
@@ -455,7 +695,8 @@ impl Parser<'_> {
                 SyntaxKind::Whitespace => {
                     let breaks = line_breaks(text);
                     if breaks > usize::from(continued) {
-                        return true;
+                        broken = true;
+                        break;
                     }
                     if breaks > 0 {
                         continued = false;
@@ -464,7 +705,48 @@ impl Parser<'_> {
                 _ => {}
             }
         }
-        false
+        self.break_read.set(Some((end, broken)));
+        broken
+    }
+
+    /// Whether the bracket `closer` closes is unfinished: its closer is not
+    /// next, and the input or the line ends first. Then only the missing
+    /// closer is reported, not what is missing before it as well.
+    fn unfinished(&self, closer: SyntaxKind) -> bool {
+        let kind = self.current();
+        kind != closer && (kind == SyntaxKind::Eof || self.line_break_before())
+    }
+
+    /// Where the trivia before the next significant token starts, whether
+    /// or not it has been added to the tree: the index of its first token,
+    /// and the offset, which is where the significant token before ends.
+    fn trivia_before(&self) -> (usize, u32) {
+        let (mut start, mut offset) = self.next_significant();
+        while start > 0 && self.tokens[start - 1].kind.is_trivia() {
+            start -= 1;
+            offset -= self.tokens[start].len;
+        }
+        (start, offset)
+    }
+
+    /// Where a thing expected before the next token is missing, for a
+    /// diagnostic, and what was found there instead, as `, found …`: the
+    /// next token, if it is on the line of the token before; otherwise the
+    /// end of the token before, since the missing thing belongs on its
+    /// line, and only the end of the input, if that is what follows.
+    fn expected_place(&self) -> (Span, String) {
+        let kind = self.current();
+        let found = format!(", found {}", kind.describe());
+        if kind != SyntaxKind::Eof && !self.line_break_before() {
+            return (self.current_span(), found);
+        }
+        let (_, end) = self.trivia_before();
+        let found = if kind == SyntaxKind::Eof {
+            found
+        } else {
+            String::new()
+        };
+        (self.span(TextRange::empty(TextSize::new(end))), found)
     }
 
     /// Adds the next token, trivia or not, to the open node.
@@ -625,6 +907,7 @@ impl Parser<'_> {
             match self.current() {
                 SyntaxKind::Eof => break,
                 kind if Some(kind) == self.closer => break,
+                _ if self.bracket_ends() => break,
                 SyntaxKind::Semicolon => {
                     self.bump();
                     continue;
@@ -708,31 +991,21 @@ impl Parser<'_> {
     }
 
     /// Wraps the rest of the statement in an error node: up to a separator
-    /// or the end of the block, passing over anything in brackets.
+    /// or the end of the block, passing over anything in brackets that are
+    /// closed. A bracket that is not ends at the end of its line. The next
+    /// token, which the error was reported at, is taken whatever line it
+    /// starts.
     fn skip_rest_of_statement(&mut self) {
         self.start(SyntaxKind::Error);
-        let mut nesting = 0u32;
+        let mut first = true;
         loop {
-            let kind = self.current();
-            if kind == SyntaxKind::Eof {
-                break;
+            match self.current() {
+                SyntaxKind::Eof | SyntaxKind::Semicolon => break,
+                kind if is_closing(kind) || Some(kind) == self.closer => break,
+                _ if !first && self.line_break_before() => break,
+                _ => self.bump_bracketed(),
             }
-            if nesting == 0
-                && (kind == SyntaxKind::Semicolon
-                    || Some(kind) == self.closer
-                    || self.line_break_before())
-            {
-                break;
-            }
-            if is_opening(kind) {
-                nesting += 1;
-            } else if is_closing(kind) {
-                if nesting == 0 {
-                    break;
-                }
-                nesting -= 1;
-            }
-            self.bump();
+            first = false;
         }
         self.finish();
     }
@@ -771,6 +1044,7 @@ impl Parser<'_> {
     /// field whose key is computed: `[80] = "http"` or `$name = 1`.
     fn binding(&mut self) -> u32 {
         self.start(SyntaxKind::Binding);
+        let reported = self.diagnostics.len();
         let mut plain = true;
         if self.current() == SyntaxKind::LetKw {
             plain = false;
@@ -817,9 +1091,14 @@ impl Parser<'_> {
             self.bump();
             self.value(eq)
         } else {
-            let span = self.current_span();
-            let found = self.current().describe();
-            self.report_with(|_| Diagnostic::error(format!("expected `=`, found {found}"), span));
+            // A name or type reported unfinished, with the line ending after
+            // it, is not reported again for the value it has yet to have.
+            if !(self.diagnostics.len() > reported && self.line_break_before()) {
+                self.report_with(|p| {
+                    let (span, found) = p.expected_place();
+                    Diagnostic::error(format!("expected `=`{found}"), span)
+                });
+            }
             0
         };
         self.finish();
@@ -1059,20 +1338,20 @@ impl Parser<'_> {
         self.name_token();
         self.finish();
         while self.current() == K::ColonColon && !self.too_deep {
+            let dot = self.current_range();
             self.bump();
-            if self.current().is_name() {
+            if self.current().is_name() && !self.line_break_before() {
                 self.start(K::Name);
                 self.name_token();
                 self.finish();
             } else {
-                let span = self.current_span();
-                let found = self.current().describe();
-                self.report_with(|_| {
-                    Diagnostic::error(
-                        format!("expected a member's name after `::`, found {found}"),
-                        span,
-                    )
-                });
+                self.missing_name(dot, true);
+                // Unfinished at the end of its line, the declaration is not
+                // reported again for the `=` it has yet to have.
+                if self.current() == K::Eof || self.line_break_before() {
+                    self.finish();
+                    return 1;
+                }
                 break;
             }
         }
@@ -1143,6 +1422,7 @@ impl Parser<'_> {
                     match parser.current() {
                         K::Eof | K::Gt => break,
                         kind if is_closing(kind) => break,
+                        _ if parser.bracket_ends() => break,
                         _ => {}
                     }
                     parser.start(K::TypeParam);
@@ -1171,6 +1451,8 @@ impl Parser<'_> {
                         K::Comma => parser.bump(),
                         K::Eof | K::Gt => break,
                         kind if is_closing(kind) => break,
+                        _ if parser.bracket_ends() => break,
+                        _ if parser.after_dot_left() => {}
                         kind => {
                             let span = parser.current_span();
                             parser.report_with(|_| {
@@ -1287,7 +1569,7 @@ impl Parser<'_> {
             parser.nested(|parser| parser.expression(0))
         });
         if !self.too_deep {
-            if inner.is_none() {
+            if inner.is_none() && !self.unfinished(SyntaxKind::RBracket) {
                 let span = self.current_span();
                 let found = self.current().describe();
                 self.report_with(|_| {
@@ -1757,15 +2039,13 @@ impl Parser<'_> {
     /// Reports that the token at `operator` has no operand after it.
     fn expected_operand(&mut self, operator: TextRange) {
         self.report_with(|p| {
-            let span = p.current_span();
-            let found = p.current().describe();
+            let (span, found) = p.expected_place();
             let symbol = &p.text[operator];
-            let diagnostic =
-                Diagnostic::error(format!("expected an expression, found {found}"), span)
-                    .with_label(
-                        p.span(operator),
-                        format!("`{symbol}` needs an expression after it"),
-                    );
+            let diagnostic = Diagnostic::error(format!("expected an expression{found}"), span)
+                .with_label(
+                    p.span(operator),
+                    format!("`{symbol}` needs an expression after it"),
+                );
             if p.no_block && p.current() == SyntaxKind::LBrace {
                 diagnostic
                     .with_note("a `{` after a condition starts the body")
@@ -1854,16 +2134,18 @@ impl Parser<'_> {
                 break;
             }
             self.start_at(checkpoint, SyntaxKind::FieldExpr);
-            let dot_kind = self.current();
+            let dot = self.current_range();
             self.bump();
+            // A line that ends with the dot does not go on: the name on the
+            // next line is not the field's.
             match self.current() {
-                kind if kind.is_name() => {
+                kind if kind.is_name() && !self.line_break_before() => {
                     self.start(SyntaxKind::NameRef);
                     self.name_token();
                     self.finish();
                 }
-                SyntaxKind::Dollar => self.computed_name(),
-                kind => self.missing_field_name(dot_kind, kind),
+                SyntaxKind::Dollar if !self.line_break_before() => self.computed_name(),
+                _ => self.missing_name(dot, false),
             }
             self.finish();
             depth += 1;
@@ -2114,10 +2396,9 @@ impl Parser<'_> {
         if self.current() == K::LBrace {
             depth = depth.max(self.member_list(false) + 1);
         } else {
-            let span = self.current_span();
-            let found = self.current().describe();
             self.report_with(|p| {
-                Diagnostic::error(format!("expected `{{`, found {found}"), span)
+                let (span, found) = p.expected_place();
+                Diagnostic::error(format!("expected `{{`{found}"), span)
                     .with_label(p.span(keyword), "`impl` needs its methods in braces")
             });
         }
@@ -2148,6 +2429,7 @@ impl Parser<'_> {
                             continue;
                         }
                         kind if is_closing(kind) => break,
+                        _ if parser.bracket_ends() => break,
                         _ => {}
                     }
                     let before = parser.index;
@@ -2198,6 +2480,7 @@ impl Parser<'_> {
     fn fn_def(&mut self, needs_body: bool) -> u32 {
         use SyntaxKind as K;
         self.start(K::FnDef);
+        let reported = self.diagnostics.len();
         if self.current() == K::LetKw {
             self.bump();
         }
@@ -2263,11 +2546,12 @@ impl Parser<'_> {
         }
         if self.current() == K::LBrace {
             depth = depth.max(self.block().unwrap_or(0));
-        } else if needs_body {
-            let span = self.current_span();
-            let found = self.current().describe();
+        } else if needs_body && !(self.diagnostics.len() > reported && self.line_break_before()) {
+            // A head reported unfinished, with the line ending after it,
+            // is not reported again for the body it has yet to have.
             self.report_with(|p| {
-                Diagnostic::error(format!("expected `{{`, found {found}"), span)
+                let (span, found) = p.expected_place();
+                Diagnostic::error(format!("expected `{{`{found}"), span)
                     .with_label(p.span(keyword), "`fn` needs a body in braces")
             });
         }
@@ -2334,6 +2618,7 @@ impl Parser<'_> {
                     match parser.current() {
                         K::Eof | K::RParen => break,
                         kind if is_closing(kind) => break,
+                        _ if parser.bracket_ends() => break,
                         _ => {}
                     }
                     let before = parser.index;
@@ -2345,6 +2630,8 @@ impl Parser<'_> {
                         K::Comma => parser.bump(),
                         K::Eof | K::RParen => break,
                         kind if is_closing(kind) => break,
+                        _ if parser.bracket_ends() => break,
+                        _ if parser.after_dot_left() => {}
                         kind => {
                             let span = parser.current_span();
                             parser.report_with(|_| {
@@ -2686,6 +2973,7 @@ impl Parser<'_> {
             match self.current() {
                 K::Eof | K::RParen => break,
                 kind if is_closing(kind) => break,
+                _ if self.bracket_ends() => break,
                 K::Dot3 => {
                     self.start(K::Spread);
                     let dots = self.current_range();
@@ -2716,6 +3004,10 @@ impl Parser<'_> {
                 K::Comma => self.bump(),
                 K::Eof | K::RParen => break,
                 kind if is_closing(kind) => break,
+                _ if self.bracket_ends() => break,
+                // The line after a dot left without a name starts the
+                // next argument.
+                _ if self.after_dot_left() => {}
                 kind => {
                     let span = self.current_span();
                     self.report_with(|_| {
@@ -2770,35 +3062,103 @@ impl Parser<'_> {
         inner.unwrap_or(0) + 1
     }
 
-    /// Reports that `found` follows `dot`, a `.` or `?.`, where a field's
-    /// name belongs. Kept out of [`operand`](Self::operand), which nests,
-    /// so that its frame stays small.
+    /// Reports that the name `dot` reads is missing: the `.` or `?.` before
+    /// a field's name, or the `::` before a member's. Kept out of
+    /// [`operand`](Self::operand), which nests, so that its frame stays
+    /// small.
+    ///
+    /// If the dot ends its line, the name on the next line may be the one
+    /// meant, written after a dot that belongs at the start of its line,
+    /// so the fix moves the dot there. That line is left to start what
+    /// follows, and a missing `,` or closer before it is not reported too.
+    /// `declared` is set for the `::` in a type declaration's name.
     #[cold]
-    fn missing_field_name(&mut self, dot: SyntaxKind, found: SyntaxKind) {
-        let span = self.current_span();
-        self.report_with(|_| {
-            Diagnostic::error(
-                format!(
-                    "expected a field name after {}, found {}",
-                    dot.describe(),
-                    found.describe()
-                ),
-                span,
+    fn missing_name(&mut self, dot: TextRange, declared: bool) {
+        let kind = self.current();
+        let text = self.text;
+        let dot_text = &text[dot];
+        let wanted = if dot_text == "::" {
+            "a member's name"
+        } else {
+            "a field name"
+        };
+        if kind == SyntaxKind::Eof || !self.line_break_before() {
+            self.report_with(|p| {
+                let (span, found) = p.expected_place();
+                Diagnostic::error(format!("expected {wanted} after `{dot_text}`{found}"), span)
+            });
+            // A number in a field's place, as in `a.1`, is taken with the
+            // error rather than reported again.
+            if dot_text != "::" && matches!(kind, SyntaxKind::IntNumber | SyntaxKind::FloatNumber) {
+                self.bump_error();
+            }
+            return;
+        }
+        self.dot_left = Some(self.next_significant().0);
+        let fix = self.name_could_follow(dot_text, declared);
+        self.report_with(|p| {
+            let (span, _) = p.expected_place();
+            let diagnostic =
+                Diagnostic::error(format!("expected {wanted} after `{dot_text}`"), span);
+            if !fix {
+                return diagnostic;
+            }
+            let diagnostic = diagnostic.with_help(if dot_text == "::" {
+                "a member is written with `::` on the line of its name"
+            } else {
+                "a field access is written with the dot on the line of the name"
+            });
+            // The dot goes, with any space after it on its line.
+            let rest = &p.text[usize::from(dot.end())..];
+            let after = rest.trim_start_matches([' ', '\t']);
+            let gone = if after.starts_with(['\n', '\r']) {
+                TextRange::new(dot.start(), TextSize::of(p.text) - TextSize::of(after))
+            } else {
+                dot
+            };
+            let next = TextRange::empty(p.current_range().start());
+            diagnostic.with_edits(
+                format!("move the `{dot_text}` to the start of the next line"),
+                vec![
+                    Edit::new(p.span(gone), ""),
+                    Edit::new(p.span(next), dot_text),
+                ],
+                Applicability::Possible,
             )
         });
-        // A number in a field's place, as in `a.1`, is taken with the
-        // error rather than reported again.
-        if matches!(found, SyntaxKind::IntNumber | SyntaxKind::FloatNumber)
-            && !self.line_break_before()
-        {
-            self.bump_error();
+    }
+
+    /// Whether the next token starts the line after a dot left without a
+    /// name, which has been reported.
+    fn after_dot_left(&self) -> bool {
+        self.dot_left == Some(self.next_significant().0)
+    }
+
+    /// Whether the next token, which starts a line, could be the name
+    /// `dot` reads: a name, or for a field a computed one, which does not
+    /// start a declaration, or a binding or a lambda unless the name is
+    /// `declared`, so that an `=` can follow it.
+    fn name_could_follow(&self, dot: &str, declared: bool) -> bool {
+        use SyntaxKind as K;
+        let kind = self.current();
+        let name = kind.is_name() || (kind == K::Dollar && dot != "::");
+        if !name || self.declaration_follows() {
+            return false;
         }
+        let starts_statement = matches!(self.nth(1), K::Eq | K::Colon | K::FatArrow)
+            || is_assignment_operator(self.nth(1))
+            || self.dotted_declaration_follows(0)
+            || (kind == K::Dollar && self.computed_entry_follows());
+        declared || !starts_statement
     }
 
     /// A literal, name, or parenthesized, block or negated expression.
     fn primary(&mut self) -> Option<u32> {
         use SyntaxKind as K;
         match self.current() {
+            // A line that starts a declaration is not the operand of the
+            // line before, which is unfinished.
+            K::FnKw | K::LetKw | K::MutKw | K::Ident if self.declaration_starts_line() => None,
             K::IntNumber | K::FloatNumber => {
                 self.number();
                 Some(1)
@@ -2870,21 +3230,26 @@ impl Parser<'_> {
             }
             K::Eof => None,
             kind if Some(kind) == self.closer => None,
+            _ if self.bracket_ends() => None,
             _ => self.skip_to_operand(),
         }
     }
 
     /// Reports `$` where an expression belongs, and takes it with the
     /// name or parenthesized expression after it: a computed name names a
-    /// field, never a binding.
+    /// field, never a binding. After a dot left at the end of the line
+    /// before, it is the field that dot meant, and the dot's error covers
+    /// it.
     fn dollar(&mut self) {
         let span = self.current_span();
-        self.report_with(|_| {
-            Diagnostic::error("a computed name can only name a field", span)
-                .with_note(
-                    "`$` computes a field's name from a string, where a field is read, as in `obj.$key`, or declared, as in `$key = 1`",
-                )
-        });
+        if !self.after_dot_left() {
+            self.report_with(|_| {
+                Diagnostic::error("a computed name can only name a field", span)
+                    .with_note(
+                        "`$` computes a field's name from a string, where a field is read, as in `obj.$key`, or declared, as in `$key = 1`",
+                    )
+            });
+        }
         self.start(SyntaxKind::Error);
         self.bump();
         match self.current() {
@@ -2918,20 +3283,14 @@ impl Parser<'_> {
                 SyntaxKind::ColonColon => members = true,
                 _ => break,
             }
+            let dot = self.current_range();
             self.bump();
-            if self.current().is_name() {
+            if self.current().is_name() && !self.line_break_before() {
                 self.start(SyntaxKind::NameRef);
                 self.name_token();
                 self.finish();
             } else {
-                let span = self.current_span();
-                let found = self.current().describe();
-                self.report_with(|_| {
-                    Diagnostic::error(
-                        format!("expected a member's name after `::`, found {found}"),
-                        span,
-                    )
-                });
+                self.missing_name(dot, false);
                 break;
             }
         }
@@ -3020,7 +3379,8 @@ impl Parser<'_> {
             let stops = next == SyntaxKind::Eof
                 || Some(next) == self.closer
                 || starts_expression(next)
-                || (self.lines_matter && self.line_break_before());
+                || (self.lines_matter && self.line_break_before())
+                || self.bracket_ends();
             if stops {
                 break;
             }
@@ -3108,8 +3468,13 @@ impl Parser<'_> {
                 }
                 _ => {
                     self.report_with(|p| {
+                        let note = if p.current() == K::Eof {
+                            "a string can span lines, so it runs to the end of the file"
+                        } else {
+                            "a string can span lines, but one never closed is taken to end with its line"
+                        };
                         Diagnostic::error("this string is never closed", p.span(open))
-                            .with_note("a string can span lines, so it runs to the end of the file")
+                            .with_note(note)
                     });
                     break;
                 }
@@ -3146,14 +3511,24 @@ impl Parser<'_> {
         let open = self.current_range();
         self.start(SyntaxKind::Interpolation);
         self.bump();
+        // An interpolation the lexer closes is followed by the string's
+        // text, so nothing but its own closer can end it: the brackets
+        // outside it do not count inside it.
+        let sealed = self.brackets.closer_of(self.index - 1).is_some();
+        let outer = if sealed {
+            std::mem::take(&mut self.open)
+        } else {
+            self.open
+        };
         let inner = self.bracketed(SyntaxKind::InterpClose, false, |parser| {
             parser.nested(|parser| parser.expression(0))
         });
         if self.too_deep {
+            self.open = outer;
             self.finish();
             return inner.unwrap_or(0) + 1;
         }
-        if inner.is_none() {
+        if inner.is_none() && !self.unfinished(SyntaxKind::InterpClose) {
             let span = self.current_span();
             let found = self.current().describe();
             self.report_with(|p| {
@@ -3163,6 +3538,7 @@ impl Parser<'_> {
             });
         }
         self.close(open, SyntaxKind::InterpClose);
+        self.open = outer;
         self.finish();
         inner.unwrap_or(0) + 1
     }
@@ -3223,6 +3599,7 @@ impl Parser<'_> {
             match self.current() {
                 K::Eof | K::RBracket => break,
                 kind if is_closing(kind) => break,
+                _ if self.bracket_ends() => break,
                 K::Comma => {
                     let span = self.current_span();
                     self.report_with(|_| Diagnostic::error("expected an item, found `,`", span));
@@ -3245,6 +3622,10 @@ impl Parser<'_> {
                 K::Comma => self.bump(),
                 K::Eof | K::RBracket => break,
                 kind if is_closing(kind) => break,
+                _ if self.bracket_ends() => break,
+                // The line after a dot left without a name starts the next
+                // item.
+                kind if (starts_expression(kind) || kind == K::Dot3) && self.after_dot_left() => {}
                 kind if starts_expression(kind) || kind == K::Dot3 => {
                     let at = self.span(TextRange::empty(TextSize::new(self.offset)));
                     self.report_with(|p| {
@@ -3295,7 +3676,7 @@ impl Parser<'_> {
             self.finish();
             return inner.unwrap_or(0);
         }
-        if inner.is_none() {
+        if inner.is_none() && !self.unfinished(SyntaxKind::RBracket) {
             let span = self.current_span();
             let found = self.current().describe();
             self.report_with(|p| {
@@ -3428,6 +3809,7 @@ impl Parser<'_> {
             while !parser.too_deep {
                 match parser.current() {
                     K::Eof | K::RBrace => break,
+                    _ if parser.bracket_ends() => break,
                     K::Semicolon => parser.bump(),
                     K::Comma => {
                         let span = parser.current_span();
@@ -3492,6 +3874,7 @@ impl Parser<'_> {
                     match parser.current() {
                         K::Eof | K::RBracket => break,
                         kind if is_closing(kind) => break,
+                        _ if parser.bracket_ends() => break,
                         K::Dot3 => {
                             let dots = parser.current_range();
                             parser.start(K::RestPattern);
@@ -3543,6 +3926,8 @@ impl Parser<'_> {
                         K::Comma => parser.bump(),
                         K::Eof | K::RBracket => break,
                         kind if is_closing(kind) => break,
+                        _ if parser.bracket_ends() => break,
+                        _ if parser.after_dot_left() => {}
                         kind => {
                             let span = parser.current_span();
                             parser.report_with(|_| {
@@ -3584,10 +3969,9 @@ impl Parser<'_> {
                     self.close(open, K::RBrace);
                 }
             } else {
-                let span = self.current_span();
-                let found = self.current().describe();
                 self.report_with(|p| {
-                    Diagnostic::error(format!("expected `{{`, found {found}"), span)
+                    let (span, found) = p.expected_place();
+                    Diagnostic::error(format!("expected `{{`{found}"), span)
                         .with_label(p.span(keyword), "`match` needs arms in braces after it")
                 });
             }
@@ -3605,6 +3989,7 @@ impl Parser<'_> {
             match self.current() {
                 K::Eof => break,
                 kind if Some(kind) == self.closer => break,
+                _ if self.bracket_ends() => break,
                 K::Semicolon => {
                     self.bump();
                     continue;
@@ -3702,11 +4087,10 @@ impl Parser<'_> {
         if self.current() == SyntaxKind::LBrace {
             return self.block().unwrap_or(0);
         }
-        let span = self.current_span();
-        let found = self.current().describe();
-        let symbol = &self.text[keyword];
         self.report_with(|p| {
-            Diagnostic::error(format!("expected `{{`, found {found}"), span).with_label(
+            let (span, found) = p.expected_place();
+            let symbol = &p.text[keyword];
+            Diagnostic::error(format!("expected `{{`{found}"), span).with_label(
                 p.span(keyword),
                 format!("`{symbol}` needs a block after it"),
             )
@@ -3839,10 +4223,8 @@ impl Parser<'_> {
             K::LParen => self.paren_or_callable_type(checkpoint),
             _ => {
                 self.report_with(|p| {
-                    let span = p.current_span();
-                    let found = p.current().describe();
-                    let mut diagnostic =
-                        Diagnostic::error(format!("expected a type, found {found}"), span);
+                    let (span, found) = p.expected_place();
+                    let mut diagnostic = Diagnostic::error(format!("expected a type{found}"), span);
                     if let Some(after) = after {
                         let symbol = &p.text[after];
                         diagnostic = diagnostic
@@ -3877,6 +4259,7 @@ impl Parser<'_> {
             match self.current() {
                 K::Eof => break,
                 kind if Some(kind) == self.closer || is_closing(kind) => break,
+                _ if self.bracket_ends() => break,
                 _ => {}
             }
             let before = self.index;
@@ -3902,6 +4285,8 @@ impl Parser<'_> {
                 K::Comma => self.bump(),
                 K::Eof => break,
                 kind if Some(kind) == self.closer || is_closing(kind) => break,
+                _ if self.bracket_ends() => break,
+                _ if self.after_dot_left() => {}
                 kind => {
                     let span = self.current_span();
                     let closer = self.closer.map_or("`)`", SyntaxKind::describe);
@@ -3932,6 +4317,7 @@ impl Parser<'_> {
                 while !parser.too_deep {
                     match parser.current() {
                         K::Eof | K::RBrace => break,
+                        _ if parser.bracket_ends() => break,
                         K::Semicolon => parser.bump(),
                         K::LBracket => {
                             deepest = deepest.max(parser.object_type_rest());
@@ -4088,16 +4474,139 @@ impl Parser<'_> {
         lines_matter: bool,
         parse: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        let outer = (self.closer, self.lines_matter, self.no_block, self.in_index);
+        let outer = (
+            self.closer,
+            self.unclosed_indent,
+            self.lines_matter,
+            self.no_block,
+            self.in_index,
+        );
+        let slot = closer_slot(closer).expect("a bracket's closer");
+        // The bracket's token is the one just taken.
+        let opened = self.offset - self.tokens[self.index - 1].len;
+        self.unclosed_indent = self.brackets.unclosed_at(opened);
         self.closer = Some(closer);
         self.lines_matter = lines_matter;
         self.no_block = false;
         self.in_index = false;
         self.depth += 1;
+        self.open[slot] += 1;
         let result = parse(self);
+        self.open[slot] -= 1;
         self.depth -= 1;
-        (self.closer, self.lines_matter, self.no_block, self.in_index) = outer;
+        (
+            self.closer,
+            self.unclosed_indent,
+            self.lines_matter,
+            self.no_block,
+            self.in_index,
+        ) = outer;
         result
+    }
+
+    /// Whether the next token closes a bracket that encloses the innermost
+    /// one, which `closer` closes, if any: then the innermost is left
+    /// unclosed, and the token is left for the bracket it closes. `>` is
+    /// an operator too, so it ends nothing it does not close.
+    fn closes_enclosing(&self, closer: Option<SyntaxKind>) -> bool {
+        let kind = self.current();
+        is_closing(kind)
+            && Some(kind) != closer
+            && closer_slot(kind).is_some_and(|slot| self.open[slot] > 0)
+    }
+
+    /// Whether the next token ends the innermost open bracket, though it
+    /// does not close it.
+    fn bracket_ends(&self) -> bool {
+        self.closer
+            .is_some_and(|closer| self.ends(closer, self.unclosed_indent))
+    }
+
+    /// Whether the next token ends the open bracket that `closer` closes,
+    /// though it does not close it; `unclosed` is the indentation of the
+    /// bracket's line if nothing closes it. See the module's documentation.
+    fn ends(&self, closer: SyntaxKind, unclosed: Option<u32>) -> bool {
+        use SyntaxKind as K;
+        let kind = self.current();
+        if kind == closer {
+            return false;
+        }
+        if self.closes_enclosing(Some(closer)) {
+            return true;
+        }
+        // An interpolation the lexer closes is followed by its string's
+        // text: only its own closer ends it.
+        if closer == K::InterpClose && unclosed.is_none() {
+            return false;
+        }
+        let declaration =
+            closer != K::RBrace && matches!(kind, K::FnKw | K::LetKw | K::MutKw | K::Ident);
+        if !(declaration || unclosed.is_some()) || !self.line_break_before() {
+            return false;
+        }
+        (declaration && self.declaration_follows())
+            || unclosed.is_some_and(|indent| self.line_indent() <= indent)
+    }
+
+    /// Whether the next token starts its line and a declaration there.
+    fn declaration_starts_line(&self) -> bool {
+        self.declaration_follows() && self.line_break_before()
+    }
+
+    /// Whether the next token starts a declaration, or a statement that
+    /// cannot be part of an expression: `fn`, `let`, `mut`, `static fn`,
+    /// `type`, `impl`, `import` or `export` starting one.
+    fn declaration_follows(&self) -> bool {
+        use SyntaxKind as K;
+        match self.current() {
+            K::FnKw | K::LetKw | K::MutKw => true,
+            K::Ident => match self.current_text() {
+                "static" => self.nth(1) == K::FnKw,
+                "import" | "export" => self.import_follows(),
+                "impl" => self.impl_follows(),
+                "type" => self.type_decl_follows(0),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// The indentation of the next token, which starts its line: how many
+    /// characters of space are before it on its line, a tab counting one,
+    /// as a space does.
+    fn line_indent(&self) -> u32 {
+        let start = u32::from(self.current_range().start());
+        if let Some((at, indent)) = self.indent_read.get()
+            && at == start
+        {
+            return indent;
+        }
+        let indent = self.text[..start as usize]
+            .chars()
+            .rev()
+            .take_while(|&c| c.is_whitespace() && c != '\n' && c != '\r')
+            .count();
+        let indent = u32::try_from(indent).expect("fewer characters than bytes");
+        self.indent_read.set(Some((start, indent)));
+        indent
+    }
+
+    /// Adds tokens to the open node up to and including the one at
+    /// `index`.
+    fn bump_through(&mut self, index: usize) {
+        while self.index <= index {
+            self.bump_any();
+        }
+    }
+
+    /// Adds the next token, after trivia, to the open node, and if it
+    /// opens a bracket that is closed, everything to its closer.
+    fn bump_bracketed(&mut self) {
+        self.skip_trivia();
+        match self.brackets.closer_of(self.index) {
+            Some(close) => self.bump_through(close),
+            None => self.bump_any(),
+        }
     }
 
     /// `(expression)`, or `(expression: Type)`, which gives the expression
@@ -4132,7 +4641,7 @@ impl Parser<'_> {
             self.finish();
             return Some(inner.unwrap_or(0) + 1);
         }
-        if inner.is_none() {
+        if inner.is_none() && !self.unfinished(SyntaxKind::RParen) {
             let span = self.current_span();
             let found = self.current().describe();
             self.report_with(|_| {
@@ -4167,31 +4676,32 @@ impl Parser<'_> {
             self.bump();
             return;
         }
-        let span = self.current_span();
-        let message = if kind == SyntaxKind::Eof {
-            format!("expected {}", closer.describe())
-        } else {
-            format!("expected {}, found {}", closer.describe(), kind.describe())
-        };
-        self.report_with(|p| {
-            Diagnostic::error(message, span).with_label(p.span(open), "to close this")
-        });
-        if kind == SyntaxKind::Eof {
+        let unclosed = self.brackets.unclosed_at(open.start().into());
+        let ended = kind == SyntaxKind::Eof || self.ends(closer, unclosed);
+        // A dot left without a name at the end of its line has been
+        // reported, and the line after it is skipped to the closer.
+        if ended || !self.after_dot_left() {
+            self.report_with(|p| {
+                let (span, found) = p.expected_place();
+                let found = if kind == SyntaxKind::Eof { "" } else { &found };
+                Diagnostic::error(format!("expected {}{found}", closer.describe()), span)
+                    .with_label(p.span(open), "to close this")
+            });
+        }
+        if ended {
             return;
         }
 
-        // Skip to the bracket that closes this one, passing over others.
+        // Skip to the bracket that closes this one, passing over others,
+        // unless what this one is in ends first.
         self.start(SyntaxKind::Error);
-        let mut nesting = 0u32;
         loop {
             match self.current() {
                 SyntaxKind::Eof => break,
-                kind if kind == closer && nesting == 0 => break,
-                kind if is_opening(kind) => nesting += 1,
-                kind if is_closing(kind) => nesting = nesting.saturating_sub(1),
-                _ => {}
+                kind if kind == closer => break,
+                _ if self.ends(closer, unclosed) => break,
+                _ => self.bump_bracketed(),
             }
-            self.bump();
         }
         self.finish();
         if self.current() == closer {

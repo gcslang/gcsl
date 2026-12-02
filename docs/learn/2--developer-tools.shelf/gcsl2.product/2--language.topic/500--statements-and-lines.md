@@ -2,8 +2,9 @@
 title: Statements and Lines
 type: reference
 description: How GCSL 2 separates statements with line breaks and semicolons,
-  when a statement goes on to the next line, and which statements are
-  errors because they would do nothing.
+  when a statement goes on to the next line, how far an unfinished
+  statement reaches, and which statements are errors because they would do
+  nothing.
 related:
   - gcsl2/language/bindings
   - gcsl2/language/objects
@@ -81,6 +82,41 @@ A statement that starts with `+` is an error. One that starts with `-` is
 usually an unused value, which is an error too. Both diagnostics offer to
 move the operator to the end of the line before.
 
+### A dot at the end of a line
+
+A line that ends with `.`, `?.` or `::` doesn't continue, even inside `(`
+or `[`. The name on the next line is never the field or member the dot
+reads. To split a chain over lines, start each line with the dot:
+
+```gcsl
+names = packages
+    .filter(p => p.enabled)
+    .map(p => p.name)
+```
+
+A dot at the end of a line is an error, and the next line is a statement of
+its own. If the next line starts with a name, the diagnostic offers to move
+the dot to the start of that line:
+
+```text
+error: expected a field name after `.`
+  ╭▸ input.gcsl:1:15
+  │
+1 │ name = config.
+  │               ━
+  │
+  ╰ help: a field access is written with the dot on the line of the name
+help: move the `.` to the start of the next line
+  ╭╴
+1 ± name = config
+2 ±     .package
+  ╰╴
+```
+
+This keeps code below a dot as it was while you type. When you type
+`config.` on a line above other code, an editor completes the field's name
+instead of taking the first name on the next line as the field.
+
 ### `\`
 
 `\` at the end of a line continues the statement onto the next, whatever
@@ -90,6 +126,46 @@ the rule above would do. Only a comment can follow it on its line:
 total = base \    # continued
     + extra
 ```
+
+## Unfinished statements
+
+A statement left unfinished is an error, but only that statement is: the
+statements and declarations after it are read as they would be if it were
+finished. So while you type, an editor can still show and check the rest of
+the file. A missing part is reported where it belongs, at the end of the
+line if nothing more is on it:
+
+```text
+error: expected `)`
+  ╭▸ input.gcsl:2:23
+  │
+2 │     let x = compute(1,
+  │                    ┬  ━
+  │                    │
+  ╰╴                   to close this
+```
+
+These end a bracket that isn't closed yet, with an error, though line
+breaks inside `(` and `[` don't end statements:
+
+- a closing bracket that belongs to a bracket around it, such as the `}`
+  of the block a call is in;
+- inside `(`, `[` or `<`, a line that starts with `fn`, `let`, `mut`, or a
+  `type`, `impl`, `import` or `export` declaration, none of which can be
+  part of an expression;
+- if nothing closes the bracket, a line indented no further than the line
+  the bracket opened on.
+
+Indentation means nothing in correct code. It is only used to find where a
+bracket that nothing closes should have ended.
+
+A string can span lines, so a quote left open would make the rest of the
+file text. Instead, if a string is never closed, one string is taken to end
+with its line, and the rest of the file is read as code. Quotes pair up
+wherever they are, so that string is a guess: the first string opened with
+one quote that spans lines, if every string then closes and no other opened
+with one quote spans lines, and otherwise the string left open at the end
+of the file.
 
 ## Statements that would do nothing
 

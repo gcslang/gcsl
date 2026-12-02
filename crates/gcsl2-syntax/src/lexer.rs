@@ -23,6 +23,27 @@
 //! it, and [`crate::literal`] works out its value. A raw string, tagged
 //! `r`, has no escapes and no interpolations, so its text runs to the
 //! closing quotes.
+//!
+//! # Strings never closed
+//!
+//! A string can span lines, so one that is never closed would run to the
+//! end of the input, and take the rest of the file as its text. So if a
+//! string is open when the input ends, the lexer lexes the input again,
+//! ending one string at the end of the line it opens on, as if closed
+//! there, and lexing what follows as what it is inside.
+//!
+//! Which string to end is a guess, since quotes pair up wherever they are:
+//! a quote left open in the middle of a file closes at the next quote, and
+//! the strings after it are taken as code and the code as strings, so
+//! that the string left open at the end is far from the quote left open.
+//! The lexer first tries the first string, opened with one quote, whose
+//! text spans a line break: a quote left open is most often on the line
+//! of that string. If that leaves every string closed, and no other
+//! string opened with one quote spanning a line break, the guess stands.
+//! Otherwise it ends the string left open at the end of the input. The
+//! input is lexed three times at most, and only if a string is never
+//! closed, so input whose strings are all closed lexes as it would with
+//! none of this.
 
 use crate::SyntaxKind;
 
@@ -42,23 +63,85 @@ pub struct Token {
 /// If `text` is 4 GiB or longer.
 pub fn lex(text: &str) -> Vec<Token> {
     assert!(u32::try_from(text.len()).is_ok(), "source text is too long");
+    let (tokens, ends) = lex_ending(text, None);
+    let Some(unclosed) = ends.unclosed else {
+        return tokens;
+    };
+    if let Some(spanning) = ends.spanning.filter(|&spanning| spanning != unclosed) {
+        // The string ended no longer spans a line break, so any that does
+        // was another.
+        let (tokens, ends) = lex_ending(text, Some(spanning));
+        if ends.unclosed.is_none() && ends.spanning.is_none() {
+            return tokens;
+        }
+    }
+    lex_ending(text, Some(unclosed)).0
+}
+
+/// What lexing found of the strings in the input, each by the offset of
+/// its opening quotes.
+#[derive(Default)]
+struct Strings {
+    /// The first string left open at the end of the input, if any.
+    unclosed: Option<usize>,
+    /// The first string opened with one quote whose text spans a line
+    /// break, if any.
+    spanning: Option<usize>,
+}
+
+/// Splits `text` into tokens, ending the string that opens at `ending`, if
+/// given, at the end of its line.
+fn lex_ending(text: &str, ending: Option<usize>) -> (Vec<Token>, Strings) {
+    // Where the string to end ends, if its line does.
+    let cut = ending.and_then(|opened| {
+        text[opened..]
+            .find(['\n', '\r'])
+            .map(|at| (opened, opened + at))
+    });
     let mut lexer = Lexer {
-        text,
+        // Lexing stops where the string ends, and goes on after it with
+        // the whole text.
+        text: cut.map_or(text, |(_, at)| &text[..at]),
         pos: 0,
         modes: vec![Mode::Code { braces: 0 }],
         raw_next: false,
+        spanning: None,
     };
     let mut tokens = Vec::new();
     while lexer.pos < text.len() {
+        if lexer.pos == lexer.text.len() {
+            // The end of the line of the string to end: what it was inside
+            // goes on.
+            let opened = cut.map(|(opened, _)| opened);
+            if let Some(at) = lexer.modes.iter().position(
+                |mode| matches!(mode, Mode::Text { opened: at, .. } if Some(*at) == opened),
+            ) {
+                lexer.modes.truncate(at);
+            }
+            lexer.text = text;
+            continue;
+        }
         let start = lexer.pos;
         let kind = match *lexer.modes.last().expect("the lexer is always in a mode") {
             Mode::Code { .. } => lexer.token(),
-            Mode::Text { quotes, raw } => lexer.string_token(quotes, raw),
+            Mode::Text {
+                quotes,
+                raw,
+                opened,
+            } => lexer.string_token(quotes, raw, opened),
         };
         let len = u32::try_from(lexer.pos - start).expect("checked above");
         tokens.push(Token { kind, len });
     }
-    tokens
+    let unclosed = lexer.modes.iter().find_map(|mode| match mode {
+        Mode::Text { opened, .. } => Some(*opened),
+        Mode::Code { .. } => None,
+    });
+    let strings = Strings {
+        unclosed,
+        spanning: lexer.spanning,
+    };
+    (tokens, strings)
 }
 
 /// What the lexer is inside.
@@ -68,8 +151,13 @@ enum Mode {
     /// braces opened in it and not yet closed, so that the `}` that closes
     /// an interpolation can be told from one that closes a block.
     Code { braces: u32 },
-    /// The text of a string opened with `quotes` quotes.
-    Text { quotes: usize, raw: bool },
+    /// The text of a string opened with `quotes` quotes, at offset
+    /// `opened`.
+    Text {
+        quotes: usize,
+        raw: bool,
+        opened: usize,
+    },
 }
 
 struct Lexer<'t> {
@@ -80,6 +168,9 @@ struct Lexer<'t> {
     /// Whether the string about to open is raw, because the tag `r` was
     /// just lexed.
     raw_next: bool,
+    /// The first string opened with one quote whose text spans a line
+    /// break, by the offset of its quote, if one has been lexed.
+    spanning: Option<usize>,
 }
 
 impl Lexer<'_> {
@@ -304,6 +395,7 @@ impl Lexer<'_> {
     /// one quote or with three or more; two are an empty string, whose
     /// second quote closes it.
     fn open_string(&mut self) -> SyntaxKind {
+        let opened = self.pos - 1;
         let mut quotes = 1;
         while self.peek(0) == Some('"') {
             self.bump();
@@ -315,12 +407,17 @@ impl Lexer<'_> {
             quotes = 1;
         }
         let raw = std::mem::take(&mut self.raw_next);
-        self.modes.push(Mode::Text { quotes, raw });
+        self.modes.push(Mode::Text {
+            quotes,
+            raw,
+            opened,
+        });
         SyntaxKind::StringOpen
     }
 
-    /// The next token of the text of a string opened with `quotes` quotes.
-    fn string_token(&mut self, quotes: usize, raw: bool) -> SyntaxKind {
+    /// The next token of the text of a string opened with `quotes` quotes,
+    /// at offset `opened`.
+    fn string_token(&mut self, quotes: usize, raw: bool, opened: usize) -> SyntaxKind {
         let start = self.pos;
         loop {
             match self.peek(0) {
@@ -358,6 +455,12 @@ impl Lexer<'_> {
             }
         }
         if self.pos > start {
+            if quotes == 1
+                && self.spanning.is_none()
+                && self.text[start..self.pos].contains(['\n', '\r'])
+            {
+                self.spanning = Some(opened);
+            }
             return SyntaxKind::StringContent;
         }
         if self.peek(0) == Some('{') {
@@ -812,11 +915,66 @@ mod tests {
     }
 
     #[test]
-    fn an_unclosed_string_runs_to_the_end() {
+    fn a_string_never_closed_ends_with_its_line() {
         use SyntaxKind as K;
         assert_eq!(
             kinds("\"ab\nc"),
-            [(K::StringOpen, "\""), (K::StringContent, "ab\nc")]
+            [
+                (K::StringOpen, "\""),
+                (K::StringContent, "ab"),
+                (K::Whitespace, "\n"),
+                (K::Ident, "c"),
+            ]
+        );
+        // So does an interpolation in it.
+        assert_eq!(
+            kinds("\"a{x\ny"),
+            [
+                (K::StringOpen, "\""),
+                (K::StringContent, "a"),
+                (K::InterpOpen, "{"),
+                (K::Ident, "x"),
+                (K::Whitespace, "\n"),
+                (K::Ident, "y"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_string_never_closed_on_its_line_is_the_one_ended() {
+        use SyntaxKind as K;
+        // The quote left open on the first line pairs with the first quote
+        // of the second, but the first line is where it is ended.
+        assert_eq!(
+            kinds("\"a\n\"b\""),
+            [
+                (K::StringOpen, "\""),
+                (K::StringContent, "a"),
+                (K::Whitespace, "\n"),
+                (K::StringOpen, "\""),
+                (K::StringContent, "b"),
+                (K::StringClose, "\""),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_string_spanning_lines_before_one_never_closed_is_kept() {
+        use SyntaxKind as K;
+        // Ending the first string would leave another spanning a line, so
+        // the string left open at the end is the one ended.
+        assert_eq!(
+            kinds("\"a\nb\"\n\"c\nd"),
+            [
+                (K::StringOpen, "\""),
+                (K::StringContent, "a\nb"),
+                (K::StringClose, "\""),
+                (K::Whitespace, "\n"),
+                (K::StringOpen, "\""),
+                (K::StringContent, "c"),
+                (K::Whitespace, "\n"),
+                (K::Ident, "d"),
+            ]
         );
     }
 

@@ -94,6 +94,25 @@ cases! {
     spread: "{ ...base; version = 2 }",
     field_access: "a.b.c ** 2",
     field_access_on_a_new_line: "x = a\n  .b",
+    chain_with_a_dot_starting_each_line: "packages\n    .filter(p => p.enabled)\n    ?.map(p => p.name)",
+    dot_ending_a_line: "obj.\nfoo()",
+    dot_ending_a_line_before_spaces_and_a_comment: "obj.  \n    foo\nobj. # c\n    `q`",
+    question_dot_ending_a_line: "obj?.\nfoo",
+    dot_ending_a_line_before_a_computed_name: "obj.\n$key",
+    dot_ending_a_line_before_a_binding: "obj.\nfoo = 1",
+    dot_ending_a_line_continued_by_a_backslash: "obj. \\\nfoo",
+    dot_alone_on_a_line: "obj\n.\nfoo",
+    dot_ending_a_line_in_arguments: "f(\n    obj.\n    other,\n)",
+    dot_ending_a_line_in_a_list: "[obj.\nfoo, 2]",
+    dot_ending_a_line_in_parentheses: "(obj.\nfoo)",
+    dot_ending_a_line_in_an_index: "xs[obj.\nfoo]",
+    dot_ending_a_line_in_an_interpolation: "\"{obj.\nfoo}\"",
+    dot_ending_a_line_in_a_block: "x = {\n    obj.\n    foo\n}",
+    path_ending_a_line: "Toolchain::\nC",
+    path_ending_a_line_in_a_type: "fn f(x: Toolchain::\nC) { 1 }",
+    path_ending_a_line_in_a_type_declaration: "type Toolchain::\nC = Int",
+    path_continued_on_the_next_line: "Toolchain\n    ::C",
+    path_at_the_end_of_the_input: "Toolchain:: ",
     missing_field_name: "a.1",
     unclosed_block: "{ a = 1",
     stray_close_brace: "}",
@@ -274,6 +293,98 @@ cases! {
     throws_in_a_callable_type: "let f: (String): Int throws Error::Parse = parse",
     from_and_throws_are_names_elsewhere: "from = 1\nthrows = from",
     throw_without_a_value: "throw",
+
+    // Unfinished code, with more after it: each loses at most itself.
+    unclosed_call_before_a_closing_brace: "fn first() {\n    let x = compute(1,\n}\n\nfn second() { 2 }",
+    unclosed_call_before_a_declaration: "let x = compute(1,\nfn second() { 2 }\nlet y = 3",
+    unclosed_call_before_a_dedented_line: "fn first() {\n    let x = f(1, 2\n    y = 3\n}",
+    unclosed_call_over_lines: "let x = f(\n    a,\n    b\nlet y = 2",
+    unclosed_list_before_a_declaration: "let xs = [1, 2,\nfn second() { 2 }\nlet y = 3",
+    unclosed_list_before_a_closing_brace: "fn first() {\n    let xs = [1, 2\n}\nfn second() { 2 }",
+    unclosed_object_before_a_declaration: "let o = {\n    a = 1\nfn second() { 2 }\nlet y = 3",
+    unclosed_index_before_a_declaration: "let x = xs[\nlet y = 2",
+    unclosed_parentheses_before_a_statement: "fn first() {\n    let x = (1 + 2\n    let y = 2\n}",
+    unclosed_parameters_before_a_declaration: "fn first(a: Int, b\nfn second() { 2 }\nlet y = 3",
+    unclosed_parameters_alone: "fn first(\nfn second() { 2 }",
+    unclosed_type_arguments_before_a_declaration: "let x: List<Int\nfn second() { 2 }\nlet y = 3",
+    unclosed_type_in_parentheses_before_a_declaration: "let x: (Int, String\nfn second() { 2 }",
+    unclosed_object_type_before_a_declaration: "let x: { a: Int\nfn second() { 2 }",
+    unclosed_type_declaration_before_a_declaration: "type T = {\nfn second() { 2 }",
+    unclosed_string_before_a_declaration: "let s = \"abc\nfn second() { 2 }",
+    unclosed_string_before_strings: "let s = \"abc + f(\"y\")\nlet t = \"u\"",
+    unclosed_interpolation_before_a_declaration: "let s = \"abc {x + 1\nfn second() { 2 }",
+    unclosed_match_arm_before_a_declaration: "fn first() {\n    match x {\n        1 =>\n}\nfn second() { 2 }",
+    match_without_arms_before_a_closing_brace: "fn first() {\n    let y = match x\n}\nfn second() { 2 }",
+    if_without_a_body_before_a_declaration: "if x\nfn second() { 2 }",
+    lambda_without_a_body_before_a_declaration: "let f = (a, b) =>\nfn second() { 2 }",
+    operator_without_an_operand_before_a_declaration: "let y = 1 +\nfn second() { 2 }",
+    field_without_a_name_before_a_declaration: "let y = obj.\nfn second() { 2 }",
+    field_without_a_name_before_a_statement: "fn first() {\n    obj.\n    let z = 3\n}",
+    field_without_a_name_before_an_import: "let y = obj.\nimport a from libs/b",
+    binding_without_a_value_before_a_declaration: "let y =\nfn second() { 2 }",
+    result_without_a_type_before_a_declaration: "fn first() ->\nfn second() { 2 }",
+    wrong_closer_inside_a_block: "fn first() {\n    let x = compute(1, 2]\n    let y = 2\n}\nfn second() { 2 }",
+    wrong_closers_in_nested_calls: "fn first() {\n    f(a, g(b, ]\n}\nfn second() { 2 }",
+    closer_of_an_enclosing_bracket_in_an_interpolation: "f(\"a{x)\")",
+    return_on_a_dedented_line: "fn f() {\n    let x = g(1, 2\n    return 3\n}",
+}
+
+#[test]
+fn a_dot_ending_a_line_is_a_field_access_without_a_name() {
+    // An editor completing after `obj.`, typed above existing code, finds
+    // a field access with its name missing, and the next line a statement
+    // of its own.
+    use gcsl2_syntax::ast::{Expr, Stmt};
+    let parse = parse_text("obj.\nfoo()");
+    let statements: Vec<Stmt> = parse.root().statements().collect();
+    let [Stmt::Expr(first), Stmt::Expr(second)] = statements.as_slice() else {
+        panic!("two statements: {statements:?}");
+    };
+    let Some(Expr::Field(field)) = first.expr() else {
+        panic!("a field access: {first:?}");
+    };
+    assert!(matches!(field.object(), Some(Expr::Name(_))));
+    assert_eq!(field.field(), None);
+    assert_eq!(field.computed(), None);
+    assert!(matches!(second.expr(), Some(Expr::Call(_))));
+}
+
+#[test]
+fn the_fix_for_a_dot_ending_a_line_moves_it_down() {
+    use gcsl2_diagnostics::Applicability;
+    for (text, fixed) in [
+        ("obj.\nfoo()", "obj\n.foo()"),
+        ("obj?.  \n    `q`", "obj\n    ?.`q`"),
+        ("obj. # c\n\n$key", "obj # c\n\n.$key"),
+        ("f(\n    obj.\n    other,\n)", "f(\n    obj\n    .other,\n)"),
+        ("Toolchain::\nC", "Toolchain\n::C"),
+        ("type Toolchain::\nC = Int", "type Toolchain\n::C = Int"),
+    ] {
+        let parse = parse_text(text);
+        let [diagnostic] = parse.diagnostics() else {
+            panic!("one diagnostic for {text:?}: {:?}", parse.diagnostics());
+        };
+        let [suggestion] = diagnostic.suggestions.as_slice() else {
+            panic!("one fix for {text:?}: {diagnostic:?}");
+        };
+        assert_eq!(suggestion.applicability, Applicability::Possible);
+        let mut result = text.to_owned();
+        let mut edits = suggestion.edits.clone();
+        edits.sort_by_key(|edit| std::cmp::Reverse(edit.span.range.start()));
+        for edit in edits {
+            result.replace_range(
+                std::ops::Range::<usize>::from(edit.span.range),
+                &edit.replacement,
+            );
+        }
+        assert_eq!(result, fixed);
+        let parse = parse_text(&result);
+        assert!(
+            parse.diagnostics().is_empty(),
+            "{result:?}: {:?}",
+            parse.diagnostics()
+        );
+    }
 }
 
 #[test]
@@ -355,7 +466,13 @@ fn deepest_nesting_of_every_kind_keeps_to_the_parsers_stack() {
     // Each kind of nesting, to the parser's limit and past it, on a thread
     // with `PARSE_STACK`, and a little for the test's own frames.
     type Form = (&'static str, fn(usize) -> String);
-    let forms: [Form; 33] = [
+    let forms: [Form; 37] = [
+        ("calls never closed", |n| "f(".repeat(n)),
+        ("lists never closed", |n| "[".repeat(n)),
+        ("blocks never closed", |n| "{".repeat(n)),
+        ("calls never closed, ended by a declaration", |n| {
+            format!("{}\nfn g() {{ 1 }}", "f(".repeat(n))
+        }),
         ("blocks", |n| format!("{}1{}", "{".repeat(n), "}".repeat(n))),
         ("parentheses", |n| {
             format!("{}1{}", "(".repeat(n), ")".repeat(n))

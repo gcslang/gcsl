@@ -1,0 +1,15 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"obj. \\\\\\nfoo\")"
+---
+Root@0..10
+  ExprStmt@0..10
+    FieldExpr@0..10
+      NameRef@0..3
+        Ident@0..3 "obj"
+      Dot@3..4 "."
+      Whitespace@4..5 " "
+      Backslash@5..6 "\\"
+      Whitespace@6..7 "\n"
+      NameRef@7..10
+        Ident@7..10 "foo"

@@ -30,7 +30,24 @@ const ROUNDS: usize = 4;
 type Form = (&'static str, fn(usize) -> String);
 
 /// Each form, with an input of `n` of whatever it repeats.
-const FORMS: [Form; 26] = [
+const FORMS: [Form; 33] = [
+    ("comments after brackets never closed", |n| {
+        format!("{}{}fn g() {{ 1 }}", "f(".repeat(400), "# c\n".repeat(n))
+    }),
+    ("arguments never closed", |n| {
+        format!("f({}", "1, ".repeat(n))
+    }),
+    ("declarations after a call never closed", |n| {
+        format!("x = f(1,\n{}", "fn g() { 1 }\n".repeat(n))
+    }),
+    ("calls never closed, a line each", |n| "x = f(1\n".repeat(n)),
+    ("indented calls never closed", |n| {
+        "    x = f(1,\n  y\n".repeat(n)
+    }),
+    ("strings never closed", |n| "x = \"a\n".repeat(n)),
+    ("brackets never closed on an indented line", |n| {
+        format!("{}{}\n}}", " ".repeat(n), "[(".repeat(n))
+    }),
     ("fields", |n| format!("a{}", ".b".repeat(n))),
     ("optional fields", |n| format!("a{}", "?.b".repeat(n))),
     ("method calls", |n| format!("a{}", ".b()".repeat(n))),

@@ -1,0 +1,41 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"fn first() ->\\nfn second() { 2 }\")"
+---
+Root@0..31
+  FnDef@0..14
+    FnKw@0..2 "fn"
+    Whitespace@2..3 " "
+    Name@3..8
+      Ident@3..8 "first"
+    ParamList@8..10
+      LParen@8..9 "("
+      RParen@9..10 ")"
+    Whitespace@10..11 " "
+    Arrow@11..13 "->"
+    Whitespace@13..14 "\n"
+  FnDef@14..31
+    FnKw@14..16 "fn"
+    Whitespace@16..17 " "
+    Name@17..23
+      Ident@17..23 "second"
+    ParamList@23..25
+      LParen@23..24 "("
+      RParen@24..25 ")"
+    Whitespace@25..26 " "
+    BlockExpr@26..31
+      LBrace@26..27 "{"
+      Whitespace@27..28 " "
+      ExprStmt@28..29
+        Literal@28..29
+          IntNumber@28..29 "2"
+      Whitespace@29..30 " "
+      RBrace@30..31 "}"
+
+error: expected a type
+  ╭▸ input:1:14
+  │
+1 │ fn first() ->
+  │            ┬─━
+  │            │
+  ╰╴           `->` needs a type after it

@@ -1,0 +1,527 @@
+//! A reusable analysis session, for a tool that keeps a module open: see
+//! [`Session`].
+//!
+//! A session keeps one engine of questions (see [`gcsl2_engine`]) for as
+//! long as it lives, so that the answers each request leaves are there for
+//! the next. A tool tells it of each edit: the unsaved text of a file open
+//! in an editor, given or taken back ([`Session::set_text`],
+//! [`Session::clear_text`]), and a path on disk that changed, was made or
+//! was removed ([`Session::disk_changed`]). Each is a change to an input of
+//! the engine, which invalidates only what depended on it, and the next
+//! request finds again only that.
+//!
+//! The session reads files through its host as the one-shot functions do,
+//! but under the text of each file a tool has given, which hides the file
+//! on disk, or adds it if there is none. It records each path it has read,
+//! so that a change on disk at a path, or below it, invalidates exactly
+//! what was read there, and the listings of the directories above it.
+//!
+//! The one-shot functions, such as [`check_module`](crate::check_module),
+//! are a session used once.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::ops::Bound;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+
+use gcsl2_check::facts::ProgramFacts;
+use gcsl2_diagnostics::{Diagnostic, FileId, SourceMap};
+use gcsl2_engine::Jobs;
+
+use crate::files::{self, Entries, Env, Front, Source, Text};
+use crate::host::{DirEntry, Host, Options, normalize};
+use crate::units::FindModule;
+use crate::{Analysis, CheckedFile, CheckedModule, Target, checked, load};
+
+/// A module, or a file, kept open by a tool: an engine of questions that
+/// lives as long as the session, told of each edit, and asked again after
+/// it. See the [module documentation](self).
+///
+/// After any edits, each request gives exactly what the matching one-shot
+/// function gives for the same files: the same diagnostics, in the same
+/// order, and the same analysis. Only the [`FileId`]s differ: a file keeps
+/// the one it was first given for as long as the session lives, whatever
+/// is edited, where a one-shot function numbers files in the order it
+/// finds them. A [`SymbolId`](crate::SymbolId) means something only within
+/// one [`Analysis`].
+///
+/// # Threads
+///
+/// The language starts no thread: each request runs on the calling thread
+/// and the threads of the [`Jobs`] it is given. A session is [`Send`] and
+/// [`Sync`]. Edits and requests take it mutably, so they happen one at a
+/// time; [`classify`](Self::classify), [`sources`](Self::sources) and
+/// [`file`](Self::file) take it shared, and may be called at the same time
+/// as each other, on any threads. What a request gives holds nothing of
+/// the session: a tool can go on answering queries from an
+/// [`Arc<Analysis>`], with the [`Arc<SourceMap>`] of the same request, on
+/// other threads while the session makes the next.
+pub struct Session {
+    front: Front,
+    /// The host the engine reads through, which the engine holds too.
+    overlay: Arc<Overlay>,
+    /// Every file the session has found, as the last request read them.
+    sources: Arc<SourceMap>,
+}
+
+impl Session {
+    /// A session over the files of `host`, with `options`, which has read
+    /// nothing yet.
+    pub fn new(host: Arc<dyn Host>, options: &Options) -> Self {
+        let overlay = Arc::new(Overlay::new(host, true));
+        let env = Env::new(overlay.clone(), options.clone(), &SourceMap::new());
+        Self {
+            front: Front::new(env),
+            overlay,
+            sources: Arc::new(SourceMap::new()),
+        }
+    }
+
+    /// A session to be used once, by a one-shot function, whose files are
+    /// to be added to `sources`, after those it holds: it records nothing
+    /// for edits, since it is told of none.
+    pub(crate) fn once(host: Arc<dyn Host>, options: &Options, sources: &SourceMap) -> Self {
+        let overlay = Arc::new(Overlay::new(host, false));
+        let env = Env::new(overlay.clone(), options.clone(), sources);
+        Self {
+            front: Front::new(env),
+            overlay,
+            sources: Arc::new(SourceMap::new()),
+        }
+    }
+
+    /// Gives `text` as the contents of the file at `path`, as for a file
+    /// open in an editor with unsaved text: it is read in place of what is
+    /// on disk until [`clear_text`](Self::clear_text), and is a file of its
+    /// directory even if there is none on disk.
+    pub fn set_text(&mut self, path: &Path, text: impl Into<Arc<str>>) {
+        let path = normalize(path);
+        let text: Arc<str> = text.into();
+        let added = self.overlay.texts().insert(path.clone(), text.clone());
+        self.front.set(&Text(Source::Path(path.clone())), Ok(text));
+        // A file that was not given before may not be on disk, and is now
+        // in its directory's listing.
+        if added.is_none() {
+            self.invalidate_dirs_above(&path);
+        }
+    }
+
+    /// Takes back the text given for the file at `path`, so that it is read
+    /// from disk again, as when an editor closes it unsaved.
+    pub fn clear_text(&mut self, path: &Path) {
+        let path = normalize(path);
+        if self.overlay.texts().remove(&path).is_none() {
+            return;
+        }
+        self.front.invalidate(&Text(Source::Path(path.clone())));
+        self.invalidate_dirs_above(&path);
+    }
+
+    /// Says that the file or directory at `path` on disk changed, was made
+    /// or was removed: what was read at it, or below it, is read again
+    /// when next needed, as are the listings of the directories above it,
+    /// and where the host finds modules. The session does not watch the
+    /// disk: a tool tells it. A file whose text a tool has given is read
+    /// from that text until it is cleared.
+    pub fn disk_changed(&mut self, path: &Path) {
+        let path = normalize(path);
+        let (files, dirs) = {
+            let read = self.overlay.read();
+            let texts = self.overlay.texts();
+            let files: Vec<PathBuf> = under(&read.files, &path)
+                .filter(|file| !texts.contains_key(*file))
+                .cloned()
+                .collect();
+            let dirs: Vec<PathBuf> = under(&read.dirs, &path).cloned().collect();
+            (files, dirs)
+        };
+        for file in files {
+            self.front.invalidate(&Text(Source::Path(file)));
+        }
+        for dir in dirs {
+            self.front.invalidate(&Entries(dir));
+        }
+        self.invalidate_dirs_above(&path);
+        self.front.invalidate_all::<FindModule>();
+    }
+
+    /// Invalidates the listing of each directory above `path` that has
+    /// been read, whose entries a file or directory made or removed at
+    /// `path` changes, or the directories leading to it.
+    fn invalidate_dirs_above(&mut self, path: &Path) {
+        let dirs: Vec<PathBuf> = {
+            let read = self.overlay.read();
+            path.ancestors()
+                .skip(1)
+                .filter(|dir| read.dirs.contains(*dir))
+                .map(Path::to_path_buf)
+                .collect()
+        };
+        for dir in dirs {
+            self.front.invalidate(&Entries(dir));
+        }
+    }
+
+    /// What the file at `path` is to a run of it, as
+    /// [`classify`](crate::classify) gives.
+    ///
+    /// # Errors
+    ///
+    /// If the file at `path` cannot be read.
+    pub fn classify(&self, path: &Path) -> io::Result<Target> {
+        let (_, target) = load::classify(&self.front, path)?;
+        Ok(target)
+    }
+
+    /// Checks every file of the module that the directory or file at
+    /// `path` is in, as [`check_module`](crate::check_module) does, as jobs
+    /// that `jobs` runs.
+    ///
+    /// # Errors
+    ///
+    /// If `path` is in no module.
+    pub fn check_module(&mut self, jobs: &dyn Jobs, path: &Path) -> io::Result<CheckedModule> {
+        let checked = self.module_checked(jobs, path, false);
+        self.sources = Arc::new(self.snapshot());
+        checked.map(|(checked, _)| checked)
+    }
+
+    /// Checks the program that running `path` would load, as
+    /// [`check_file`](crate::check_file) does, as jobs that `jobs` runs.
+    ///
+    /// # Errors
+    ///
+    /// If the file at `path` cannot be read.
+    pub fn check_file(&mut self, jobs: &dyn Jobs, path: &Path) -> io::Result<CheckedFile> {
+        let checked = self.file_checked(jobs, path, false);
+        self.sources = Arc::new(self.snapshot());
+        let checked = checked?;
+        Ok(CheckedFile {
+            path: checked.path,
+            diagnostics: checked.diagnostics,
+        })
+    }
+
+    /// Checks every file of the module that the directory or file at
+    /// `path` is in, keeping what checking learned, as
+    /// [`analyze_module`](crate::analyze_module) does, as jobs that `jobs`
+    /// runs.
+    ///
+    /// # Errors
+    ///
+    /// If `path` is in no module.
+    pub fn analyze_module(&mut self, jobs: &dyn Jobs, path: &Path) -> io::Result<Arc<Analysis>> {
+        let checked = self.module_checked(jobs, path, true);
+        self.sources = Arc::new(self.snapshot());
+        let (checked, facts) = checked?;
+        Ok(Arc::new(Analysis::new(
+            checked.diagnostics,
+            facts,
+            &self.sources,
+        )))
+    }
+
+    /// Checks the program that running `path` would load, keeping what
+    /// checking learned, as [`analyze_file`](crate::analyze_file) does,
+    /// as jobs that `jobs` runs.
+    ///
+    /// # Errors
+    ///
+    /// If the file at `path` cannot be read.
+    pub fn analyze_file(&mut self, jobs: &dyn Jobs, path: &Path) -> io::Result<Arc<Analysis>> {
+        let checked = self.file_checked(jobs, path, true);
+        self.sources = Arc::new(self.snapshot());
+        let checked = checked?;
+        Ok(Arc::new(Analysis::new(
+            checked.diagnostics,
+            checked.facts,
+            &self.sources,
+        )))
+    }
+
+    /// Every file the session has found, each by its [`FileId`], with its
+    /// text as the last request read it: the places of what that request
+    /// gave are in these. A file found once and since removed is there
+    /// still, empty.
+    pub fn sources(&self) -> Arc<SourceMap> {
+        self.sources.clone()
+    }
+
+    /// The identifier of the file at `path`, if a request has found it.
+    pub fn file(&self, path: &Path) -> Option<FileId> {
+        self.front.env().known_file(&Source::Path(normalize(path)))
+    }
+
+    /// How many computations of each kind of question the session has
+    /// begun since this was last asked, those cut short included, by the
+    /// question's name: to measure what a request computes again after an
+    /// edit. Only with the `count-computations` feature.
+    #[cfg(feature = "count-computations")]
+    pub fn computations(&self) -> BTreeMap<&'static str, usize> {
+        std::mem::take(
+            &mut *self
+                .front
+                .env()
+                .computed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    /// Every file found, as the engine has them now.
+    fn snapshot(&self) -> SourceMap {
+        let mut sources = SourceMap::new();
+        files::add_files(&self.front, &mut sources);
+        sources
+    }
+
+    /// Adds every file found to `sources`, which held as many files as the
+    /// session was made [`once`](Self::once) after.
+    pub(crate) fn add_files(&self, sources: &mut SourceMap) {
+        files::add_files(&self.front, sources);
+    }
+
+    /// Loads and checks the program that running the file at `path` would
+    /// run, as [`run_file_with`](crate::run_file_with) and
+    /// [`check_file`](crate::check_file) do, recording what checking
+    /// learns if `analyze` is set.
+    pub(crate) fn file_checked(
+        &mut self,
+        jobs: &dyn Jobs,
+        path: &Path,
+        analyze: bool,
+    ) -> io::Result<FileChecked> {
+        let front = &mut self.front;
+        let loaded = load::load(front, jobs, path)?;
+        let (prelude_file, prelude) = files::language_prelude(front);
+        let mut diagnostics = loaded.diagnostics;
+        for (_, unit) in loaded.modules.units() {
+            for file in &unit.files {
+                diagnostics.extend(file.parse.diagnostics().iter().cloned());
+            }
+        }
+        let (declared, answers) = checked::declare_and_answer(
+            front,
+            jobs,
+            checked::Loaded {
+                modules: loaded.modules,
+                prelude: (prelude_file, prelude),
+                analyze,
+            },
+        );
+        let checked = declared.check_program(loaded.entry, loaded.file, Some(&answers));
+        let mut order = loaded.order;
+        order.push(prelude_file);
+        diagnostics.extend(checked.diagnostics);
+        crate::sort_diagnostics(&mut diagnostics, &order);
+        Ok(FileChecked {
+            path: loaded.path,
+            diagnostics,
+            program: checked.program,
+            facts: checked.facts,
+            _request: (declared, answers),
+        })
+    }
+
+    /// Checks a module as [`check_module`](crate::check_module) does, and
+    /// gives what checking learned too if `analyze` is set.
+    pub(crate) fn module_checked(
+        &mut self,
+        jobs: &dyn Jobs,
+        path: &Path,
+        analyze: bool,
+    ) -> io::Result<(CheckedModule, Option<ProgramFacts>)> {
+        let front = &mut self.front;
+        let top = crate::module_top(front, path)?;
+        let loaded = load::load_module(front, jobs, &top);
+        let (prelude_file, prelude) = files::language_prelude(front);
+        let mut diagnostics: Vec<Diagnostic> = loaded.diagnostics;
+        for (_, unit) in loaded.modules.units() {
+            for file in &unit.files {
+                diagnostics.extend(file.parse.diagnostics().iter().cloned());
+            }
+        }
+        let mut order = loaded.order;
+        order.push(prelude_file);
+        let any_file = loaded
+            .units
+            .iter()
+            .any(|unit| !loaded.modules.unit(*unit).files.is_empty());
+        let mut facts = None;
+        if any_file {
+            let (declared, answers) = checked::declare_and_answer(
+                front,
+                jobs,
+                checked::Loaded {
+                    modules: loaded.modules,
+                    prelude: (prelude_file, prelude),
+                    analyze,
+                },
+            );
+            let (found, learned) = declared.analyze_units(&loaded.units, Some(&answers));
+            diagnostics.extend(found);
+            facts = learned;
+        }
+        crate::sort_diagnostics(&mut diagnostics, &order);
+        Ok((CheckedModule { top, diagnostics }, facts))
+    }
+}
+
+/// A file's program, loaded and checked: what
+/// [`Session::file_checked`] gives.
+pub(crate) struct FileChecked {
+    /// The file's path, normalized.
+    pub(crate) path: PathBuf,
+    /// The problems found, in the order they are shown.
+    pub(crate) diagnostics: Vec<Diagnostic>,
+    /// The program, if it could be built.
+    pub(crate) program: Option<gcsl2_runtime::ir::Program>,
+    /// What checking learned, if the request recorded it.
+    pub(crate) facts: Option<ProgramFacts>,
+    /// What the request declared and its answers, which a run lets go only
+    /// once the program has run, with the session: letting them go before
+    /// made a run of 3,000 directories 2.5% slower, though it does no more
+    /// work, most likely because the program then ran in memory just freed
+    /// rather than in new.
+    pub(crate) _request: (
+        Arc<gcsl2_check::Declared>,
+        std::collections::HashMap<gcsl2_check::Definition, Arc<gcsl2_check::CheckedDefinition>>,
+    ),
+}
+
+/// The paths of `paths` at `path` or below it.
+fn under<'a>(paths: &'a BTreeSet<PathBuf>, path: &'a Path) -> impl Iterator<Item = &'a PathBuf> {
+    // A path sorts before every path below it, and those below it sort
+    // together, since paths are ordered by their components.
+    paths
+        .range::<Path, _>(from(path))
+        .take_while(move |found| found.starts_with(path))
+}
+
+/// The paths from `path` on, for a range of paths, which `path..` cannot
+/// give, since a path is unsized.
+fn from(path: &Path) -> (Bound<&Path>, Bound<&Path>) {
+    (Bound::Included(path), Bound::Unbounded)
+}
+
+/// The host a session reads through: its host's files, under the text of
+/// each file a tool has given, recording each path read, so that a change
+/// at a path invalidates what was read there. A session used once records
+/// nothing, and has no text given.
+struct Overlay {
+    host: Arc<dyn Host>,
+    /// Whether it records what is read.
+    recording: bool,
+    /// The text given for each file, by its path.
+    texts: RwLock<BTreeMap<PathBuf, Arc<str>>>,
+    read: Mutex<Read>,
+}
+
+/// The paths an [`Overlay`] has been asked to read.
+#[derive(Default)]
+struct Read {
+    files: BTreeSet<PathBuf>,
+    dirs: BTreeSet<PathBuf>,
+}
+
+impl Overlay {
+    fn new(host: Arc<dyn Host>, recording: bool) -> Self {
+        Self {
+            host,
+            recording,
+            texts: RwLock::default(),
+            read: Mutex::default(),
+        }
+    }
+
+    fn texts(&self) -> std::sync::RwLockWriteGuard<'_, BTreeMap<PathBuf, Arc<str>>> {
+        self.texts.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn read(&self) -> std::sync::MutexGuard<'_, Read> {
+        self.read.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records that `path` was read, as a file, or a directory if `dir`.
+    fn record(&self, path: &Path, dir: bool) {
+        let mut read = self.read();
+        let paths = if dir { &mut read.dirs } else { &mut read.files };
+        if !paths.contains(path) {
+            paths.insert(path.to_path_buf());
+        }
+    }
+}
+
+impl Host for Overlay {
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
+        if !self.recording {
+            return self.host.read_dir(path);
+        }
+        self.record(path, true);
+        let found = self.host.read_dir(path);
+        let texts = self.texts.read().unwrap_or_else(PoisonError::into_inner);
+        // What the texts given add: each file directly in it, and each
+        // directory leading to one.
+        let mut added: Vec<DirEntry> = Vec::new();
+        let given = texts
+            .range::<Path, _>(from(path))
+            .map(|(given, _)| given)
+            .take_while(|given| given.starts_with(path));
+        for given in given {
+            let Ok(rest) = given.strip_prefix(path) else {
+                continue;
+            };
+            let mut components = rest.components();
+            let Some(first) = components.next() else {
+                continue;
+            };
+            let entry = DirEntry {
+                name: first.as_os_str().to_string_lossy().into_owned(),
+                is_dir: components.next().is_some(),
+            };
+            if !added.contains(&entry) {
+                added.push(entry);
+            }
+        }
+        if added.is_empty() {
+            return found;
+        }
+        let mut entries = found.unwrap_or_default();
+        for entry in added {
+            if !entries.contains(&entry) {
+                entries.push(entry);
+            }
+        }
+        Ok(entries)
+    }
+
+    fn read_file(&self, path: &Path) -> io::Result<String> {
+        if !self.recording {
+            return self.host.read_file(path);
+        }
+        self.record(path, false);
+        let texts = self.texts.read().unwrap_or_else(PoisonError::into_inner);
+        match texts.get(path) {
+            Some(text) => Ok(text.to_string()),
+            None => self.host.read_file(path),
+        }
+    }
+
+    fn find_module(&self, name: &str, importer: Option<&Path>) -> Option<PathBuf> {
+        self.host.find_module(name, importer)
+    }
+
+    fn display(&self, path: &Path) -> String {
+        self.host.display(path)
+    }
+}
+
+/// A session can be sent and shared between threads.
+const _: () = {
+    const fn shared<T: Send + Sync>() {}
+    shared::<Session>();
+};
+
+#[cfg(test)]
+mod tests;

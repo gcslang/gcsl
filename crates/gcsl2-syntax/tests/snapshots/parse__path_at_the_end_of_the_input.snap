@@ -1,0 +1,17 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"Toolchain:: \")"
+---
+Root@0..12
+  ExprStmt@0..11
+    Path@0..11
+      NameRef@0..9
+        Ident@0..9 "Toolchain"
+      ColonColon@9..11 "::"
+  Whitespace@11..12 " "
+
+error: expected a member's name after `::`, found the end of the input
+  ╭▸ input:1:12
+  │
+1 │ Toolchain:: 
+  ╰╴           ━

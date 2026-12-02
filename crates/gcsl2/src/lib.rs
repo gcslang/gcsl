@@ -16,6 +16,10 @@
 //! running it would, without running it. [`analyze_module`] and
 //! [`analyze_file`] check as [`check_module`] and [`check_file`] do and
 //! keep what checking learned, for a language server: see [`Analysis`].
+//! A tool that keeps a module open uses a [`Session`] instead, which
+//! remembers what each request found, is told of each edit, and finds
+//! again only what the edit changed: each of those functions is a session
+//! used once.
 //!
 //! Files are read and parsed as questions with remembered answers, which
 //! the front end is being rebuilt around: see [`gcsl2_engine`] and
@@ -32,6 +36,7 @@ mod host;
 mod load;
 #[cfg(test)]
 mod memory;
+mod session;
 mod units;
 
 use std::path::{Path, PathBuf};
@@ -50,6 +55,7 @@ pub use gcsl2_engine::{Jobs, Sequential};
 pub use gcsl2_runtime::{Float, Int, Object, Value};
 pub use gcsl2_syntax::{MAX_NESTING, Parse};
 pub use host::{DirEntry, Extension, Host, MemoryHost, Options};
+pub use session::Session;
 
 /// The result of running a program.
 #[derive(Debug)]
@@ -116,6 +122,7 @@ fn check_text(sources: &mut SourceMap, name: &str, text: &str) -> gcsl2_check::C
         checked::Loaded {
             modules,
             prelude: (prelude_file, prelude),
+            analyze: false,
         },
     );
     let mut checked = declared.check_program(unit, file, Some(&answers));
@@ -167,8 +174,12 @@ pub fn run_file_with(
     jobs: &dyn Jobs,
     path: &Path,
 ) -> std::io::Result<Outcome> {
-    let checked = load_and_check(sources, host, options, jobs, path, false)?;
-    // What else the request made is let go once the program has run.
+    let mut session = Session::once(host, options, sources);
+    let checked = session.file_checked(jobs, path, false);
+    session.add_files(sources);
+    let checked = checked?;
+    // What else the request made, and the session, are let go once the
+    // program has run.
     Ok(finish(checked.diagnostics, checked.program))
 }
 
@@ -203,9 +214,7 @@ pub enum Target {
 ///
 /// If the file at `path` cannot be read, as [`run_file_with`] fails then.
 pub fn classify(host: Arc<dyn Host>, options: &Options, path: &Path) -> std::io::Result<Target> {
-    let front = files::Front::new(files::Env::new(host, options.clone(), &SourceMap::new()));
-    let (_, target) = load::classify(&front, path)?;
-    Ok(target)
+    Session::once(host, options, &SourceMap::new()).classify(path)
 }
 
 /// Every problem found checking a file: what [`check_file`] gives.
@@ -240,7 +249,10 @@ pub fn check_file(
     jobs: &dyn Jobs,
     path: &Path,
 ) -> std::io::Result<CheckedFile> {
-    let checked = load_and_check(sources, host, options, jobs, path, false)?;
+    let mut session = Session::once(host, options, sources);
+    let checked = session.file_checked(jobs, path, false);
+    session.add_files(sources);
+    let checked = checked?;
     Ok(CheckedFile {
         path: checked.path,
         diagnostics: checked.diagnostics,
@@ -266,89 +278,19 @@ pub fn analyze_file(
     jobs: &dyn Jobs,
     path: &Path,
 ) -> std::io::Result<Analysis> {
-    let FileChecked {
+    let mut session = Session::once(host, options, sources);
+    let checked = session.file_checked(jobs, path, true);
+    session.add_files(sources);
+    let session::FileChecked {
         diagnostics,
         facts,
         _request: request,
         ..
-    } = load_and_check(sources, host, options, jobs, path, true)?;
+    } = checked?;
     // Let go first, so that the facts its answers hold are the analysis's
     // alone, and are moved into it rather than copied.
-    drop(request);
+    drop((session, request));
     Ok(Analysis::new(diagnostics, facts, sources))
-}
-
-/// Loads and checks the program that running the file at `path` would
-/// run, as [`run_file_with`] and [`check_file`] do, recording what
-/// checking learns if `analyze` is set.
-fn load_and_check(
-    sources: &mut SourceMap,
-    host: Arc<dyn Host>,
-    options: &Options,
-    jobs: &dyn Jobs,
-    path: &Path,
-    analyze: bool,
-) -> std::io::Result<FileChecked> {
-    let mut env = files::Env::new(host, options.clone(), sources);
-    env.analyze = analyze;
-    let mut front = files::Front::new(env);
-    let loaded = match load::load(&front, jobs, path) {
-        Ok(loaded) => loaded,
-        Err(error) => {
-            files::add_files(&front, sources);
-            return Err(error);
-        }
-    };
-    let (prelude_file, prelude) = files::language_prelude(&front);
-    files::add_files(&front, sources);
-    let mut diagnostics = loaded.diagnostics;
-    for (_, unit) in loaded.modules.units() {
-        for file in &unit.files {
-            diagnostics.extend(file.parse.diagnostics().iter().cloned());
-        }
-    }
-    let (declared, answers) = checked::declare_and_answer(
-        &mut front,
-        jobs,
-        checked::Loaded {
-            modules: loaded.modules,
-            prelude: (prelude_file, prelude),
-        },
-    );
-    let checked = declared.check_program(loaded.entry, loaded.file, Some(&answers));
-    let mut order = loaded.order;
-    order.push(prelude_file);
-    diagnostics.extend(checked.diagnostics);
-    sort_diagnostics(&mut diagnostics, &order);
-    Ok(FileChecked {
-        path: loaded.path,
-        diagnostics,
-        program: checked.program,
-        facts: checked.facts,
-        _request: (front, declared, answers),
-    })
-}
-
-/// A file's program, loaded and checked: what [`load_and_check`] gives.
-struct FileChecked {
-    /// The file's path, normalized.
-    path: PathBuf,
-    /// The problems found, in the order they are shown.
-    diagnostics: Vec<Diagnostic>,
-    /// The program, if it could be built.
-    program: Option<gcsl2_runtime::ir::Program>,
-    /// What checking learned, if the request recorded it.
-    facts: Option<gcsl2_check::facts::ProgramFacts>,
-    /// The request's engine, what it declared and its answers, which a run
-    /// lets go only once the program has run: letting them go before made
-    /// a run of 3,000 directories 2.5% slower, though it does no more
-    /// work, most likely because the program then ran in memory just
-    /// freed rather than in new.
-    _request: (
-        files::Front,
-        Arc<gcsl2_check::Declared>,
-        std::collections::HashMap<gcsl2_check::Definition, Arc<gcsl2_check::CheckedDefinition>>,
-    ),
 }
 
 /// Runs `program`, unless `diagnostics`, the problems found before it
@@ -538,7 +480,10 @@ pub fn check_module(
     jobs: &dyn Jobs,
     path: &Path,
 ) -> std::io::Result<CheckedModule> {
-    module_checked(sources, host, options, jobs, path, false).map(|(checked, _)| checked)
+    let mut session = Session::once(host, options, sources);
+    let checked = session.module_checked(jobs, path, false);
+    session.add_files(sources);
+    checked.map(|(checked, _)| checked)
 }
 
 /// Checks every file of the module that the directory or file at `path`
@@ -556,55 +501,14 @@ pub fn analyze_module(
     jobs: &dyn Jobs,
     path: &Path,
 ) -> std::io::Result<Analysis> {
-    let (checked, facts) = module_checked(sources, host, options, jobs, path, true)?;
+    let mut session = Session::once(host, options, sources);
+    let checked = session.module_checked(jobs, path, true);
+    session.add_files(sources);
+    // Let go first, so that the facts its answers hold are the analysis's
+    // alone, and are moved into it rather than copied.
+    drop(session);
+    let (checked, facts) = checked?;
     Ok(Analysis::new(checked.diagnostics, facts, sources))
-}
-
-/// Checks a module as [`check_module`] does, and gives what checking
-/// learned too if `analyze` is set.
-fn module_checked(
-    sources: &mut SourceMap,
-    host: Arc<dyn Host>,
-    options: &Options,
-    jobs: &dyn Jobs,
-    path: &Path,
-    analyze: bool,
-) -> std::io::Result<(CheckedModule, Option<gcsl2_check::facts::ProgramFacts>)> {
-    let mut env = files::Env::new(host, options.clone(), sources);
-    env.analyze = analyze;
-    let mut front = files::Front::new(env);
-    let top = module_top(&front, path)?;
-    let loaded = load::load_module(&front, jobs, &top);
-    let (prelude_file, prelude) = files::language_prelude(&front);
-    files::add_files(&front, sources);
-    let mut diagnostics = loaded.diagnostics;
-    for (_, unit) in loaded.modules.units() {
-        for file in &unit.files {
-            diagnostics.extend(file.parse.diagnostics().iter().cloned());
-        }
-    }
-    let mut order = loaded.order;
-    order.push(prelude_file);
-    let any_file = loaded
-        .units
-        .iter()
-        .any(|unit| !loaded.modules.unit(*unit).files.is_empty());
-    let mut facts = None;
-    if any_file {
-        let (declared, answers) = checked::declare_and_answer(
-            &mut front,
-            jobs,
-            checked::Loaded {
-                modules: loaded.modules,
-                prelude: (prelude_file, prelude),
-            },
-        );
-        let (found, learned) = declared.analyze_units(&loaded.units, Some(&answers));
-        diagnostics.extend(found);
-        facts = learned;
-    }
-    sort_diagnostics(&mut diagnostics, &order);
-    Ok((CheckedModule { top, diagnostics }, facts))
 }
 
 /// What [`check_definitions`] gives.
@@ -669,6 +573,7 @@ pub fn check_definitions(
         Some(Arc::new(checked::Loaded {
             modules: loaded.modules,
             prelude,
+            analyze: false,
         })),
     );
     let questions: Vec<checked::CheckDefinition> = front

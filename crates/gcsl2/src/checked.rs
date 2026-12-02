@@ -48,7 +48,7 @@ use gcsl2_diagnostics::FileId;
 use gcsl2_engine::{CutShort, Cx, Cycle, Input, Jobs, Question};
 use gcsl2_syntax::Parse;
 
-use crate::files::{Env, Front};
+use crate::files::{Env, Front, computing};
 
 /// The program a request loaded: an input, which the request gives once
 /// it has loaded the program, before anything asks what it declares.
@@ -61,12 +61,20 @@ pub(crate) struct Loaded {
     pub(crate) modules: Modules,
     /// The language's prelude, and its file.
     pub(crate) prelude: (FileId, Arc<Parse>),
+    /// Whether the request records what checking learns, for tools: see
+    /// [`gcsl2_check::facts`]. A request that does not pays nothing for it.
+    /// It is part of the program, an input, so that what is declared
+    /// depends on it: an engine that serves requests of both kinds, as a
+    /// [`Session`](crate::Session) does, never gives one what was declared
+    /// for the other.
+    pub(crate) analyze: bool,
 }
 
 impl Question<Env> for Program {
     type Answer = Option<Arc<Loaded>>;
 
-    fn compute(&self, _: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
+    fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
+        computing::<Self>(cx);
         // Until a request gives it, there is no program.
         Ok(None)
     }
@@ -86,11 +94,12 @@ impl Question<Env> for ProgramDeclared {
     type Answer = Arc<Declared>;
 
     fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
+        computing::<Self>(cx);
         let loaded = cx
             .ask(&Program)?
             .expect("a request gives its program before asking what it declares");
         let (prelude_file, prelude) = &loaded.prelude;
-        let declare = if cx.env().analyze {
+        let declare = if loaded.analyze {
             Declared::recording
         } else {
             Declared::new
@@ -127,6 +136,7 @@ impl Question<Env> for CheckDefinition {
     const WEIGHT: usize = 96;
 
     fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
+        computing::<Self>(cx);
         #[cfg(test)]
         cx.env().counts.started.fetch_add(1, Ordering::Relaxed);
         let declared = cx.ask(&ProgramDeclared)?;
@@ -175,6 +185,7 @@ impl Question<Env> for DefinitionCallees {
     type Answer = Arc<[Definition]>;
 
     fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
+        computing::<Self>(cx);
         Ok(cx.ask(&ProgramDeclared)?.callees(self.0).into())
     }
 
@@ -279,6 +290,7 @@ mod tests {
             Some(Arc::new(Loaded {
                 modules: loaded.modules,
                 prelude,
+                analyze: false,
             })),
         );
         front

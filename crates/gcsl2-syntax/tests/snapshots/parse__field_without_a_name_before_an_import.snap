@@ -1,0 +1,37 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"let y = obj.\\nimport a from libs/b\")"
+---
+Root@0..33
+  Binding@0..12
+    LetKw@0..3 "let"
+    Whitespace@3..4 " "
+    Name@4..5
+      Ident@4..5 "y"
+    Whitespace@5..6 " "
+    Eq@6..7 "="
+    Whitespace@7..8 " "
+    FieldExpr@8..12
+      NameRef@8..11
+        Ident@8..11 "obj"
+      Dot@11..12 "."
+  Whitespace@12..13 "\n"
+  Import@13..33
+    Ident@13..19 "import"
+    Whitespace@19..20 " "
+    ImportItem@20..21
+      Name@20..21
+        Ident@20..21 "a"
+    Whitespace@21..22 " "
+    Ident@22..26 "from"
+    Whitespace@26..27 " "
+    ImportPath@27..33
+      Ident@27..31 "libs"
+      Slash@31..32 "/"
+      Ident@32..33 "b"
+
+error: expected a field name after `.`
+  ╭▸ input:1:13
+  │
+1 │ let y = obj.
+  ╰╴            ━

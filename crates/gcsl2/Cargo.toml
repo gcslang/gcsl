@@ -7,6 +7,12 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+# Counts the computations of each kind of question a session makes, to
+# measure what it computes again after an edit: see
+# `Session::computations` and the `session` example.
+count-computations = []
+
 [dependencies]
 gcsl2-check = { path = "../gcsl2-check" }
 gcsl2-diagnostics = { path = "../gcsl2-diagnostics" }

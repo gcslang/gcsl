@@ -1192,6 +1192,12 @@ fn callables_are_told_apart_by_how_they_are_called() {
             "let x: Any = (n: Int) => n\n[x is (Never): Any, x is (Never, Never): Any, x is () -> Any]",
             "[true, false, false]",
         ),
+        // An ordered callable fits only a pattern that can be ordered; an
+        // unordered one fits either.
+        (
+            "fn f(n: Int) -> { n }\nfn g(n: Int) { n }\nlet x: Any = f\nlet y: Any = g\n[x is (Never): Any, x is (Never) -> Any, y is (Never): Any, y is (Never) -> Any]",
+            "[false, true, true, true]",
+        ),
         (
             "let x: Any = 1\nmatch x { (Never) -> Any => \"callable\"; Int => \"int\"; else => \"other\" }",
             "\"int\"",
@@ -1798,6 +1804,20 @@ fn deep_nesting_of_every_kind_is_refused_without_overflowing() {
                 "{name} {depth} deep:\n{rendered}"
             );
         }
+    }
+}
+
+/// Of names as close as each other to one that is not defined, the first
+/// in order is offered, every time: they were offered in the order of a
+/// map, which each run orders differently.
+#[test]
+fn a_likely_typo_is_offered_the_same_name_every_time() {
+    for _ in 0..20 {
+        let shown = failure("fn f1(x: Int) { x }\nfn f3(x: Int) { x }\nf2(1)");
+        assert!(
+            shown.contains("a binding with a similar name exists: `f1`"),
+            "{shown}"
+        );
     }
 }
 
