@@ -647,6 +647,7 @@ impl Checker<'_> {
                 .unwrap_or_default(),
             answers: answers.into_values().collect(),
             program,
+            order: self.modules.order().to_vec(),
         })
     }
 

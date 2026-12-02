@@ -128,6 +128,7 @@ pub(crate) fn load(front: &Front, jobs: &dyn Jobs, path: &Path) -> std::io::Resu
         loader.follow_imports(unit);
     }
     loader.share();
+    loader.modules.set_order(loader.order.clone());
     Ok(Loaded {
         modules: loader.modules,
         entry,
@@ -217,6 +218,7 @@ pub(crate) fn load_module(front: &Front, jobs: &dyn Jobs, top: &Path) -> LoadedM
         loader.follow_imports(unit);
     }
     loader.share();
+    loader.modules.set_order(loader.order.clone());
     LoadedModule {
         modules: loader.modules,
         units,

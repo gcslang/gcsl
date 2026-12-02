@@ -225,6 +225,24 @@ pub enum SymbolKey {
     },
 }
 
+impl SymbolKey {
+    /// A key to put symbols in order by, as their own order does, but
+    /// with each file where `place` puts it, rather than by its number:
+    /// see [`Modules::place`](crate::Modules::place).
+    pub fn ordered_by<P: Ord>(
+        &self,
+        place: impl Fn(FileId) -> P,
+    ) -> (u8, Option<P>, u32, u32, &str) {
+        match self {
+            Self::At { span, name } => (0, Some(place(span.file)), span.start, span.end, name),
+            Self::BuiltIn(name) => (1, None, 0, 0, name),
+            Self::ImplicitMember { family, name } => {
+                (2, Some(place(family.file)), family.start, family.end, name)
+            }
+        }
+    }
+}
+
 /// A [`Span`], ordered by its file and then where it starts and ends, so
 /// that facts can be put in an order that does not depend on how they
 /// were found.
@@ -719,6 +737,10 @@ pub struct ProgramFacts {
     pub answers: Vec<Arc<Facts>>,
     /// What the computation that checked the rest of the program found.
     pub program: Facts,
+    /// The program's files in the order they were found, which is the
+    /// order to put facts about places in different files in, rather than
+    /// that of their numbers: see [`Modules::set_order`](crate::Modules::set_order).
+    pub order: Vec<FileId>,
 }
 
 /// The top-level definition being checked when a fact was found, if one
@@ -2170,8 +2192,8 @@ impl Checker<'_> {
             );
         }
         // A field named where it could have been written in several places
-        // names the first where nothing else is named, and the others
-        // besides.
+        // names the first where nothing else is named, first in the order
+        // the program's files were found, and the others besides.
         let mut more: Vec<OccurrenceFact> = Vec::new();
         for (span, (origins, access, owner)) in &recorder.fields {
             if !keep(owner) {
@@ -2181,7 +2203,14 @@ impl Checker<'_> {
             let primary = match occurrences.get(&at) {
                 Some(occurrence) => occurrence.symbol.clone(),
                 None => {
-                    let first = origins[0].clone();
+                    let first = origins
+                        .iter()
+                        .min_by(|a, b| {
+                            let place = |file| self.modules.place(file);
+                            a.ordered_by(place).cmp(&b.ordered_by(place))
+                        })
+                        .expect("a field noted has an origin")
+                        .clone();
                     occurrences.insert(
                         at,
                         OccurrenceFact {

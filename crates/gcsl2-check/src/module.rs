@@ -182,6 +182,10 @@ pub struct Modules {
     /// The unit each file is in, worked out the first time it is asked for
     /// after the units last changed: see [`Modules::unit_of`].
     files: std::sync::OnceLock<HashMap<FileId, UnitId>>,
+    /// The program's files in the order they were found, and each file's
+    /// place in it, its first if it is there twice: see
+    /// [`Modules::set_order`].
+    order: Arc<(Vec<FileId>, HashMap<FileId, u32>)>,
 }
 
 impl Modules {
@@ -223,6 +227,35 @@ impl Modules {
             })
             .get(&file)
             .copied()
+    }
+
+    /// Records `order`, the program's files in the order they were found,
+    /// which is the order a reader of the program meets them in, and the
+    /// order its diagnostics are shown in. Where the checker chooses
+    /// between places in different files, or puts them in an order, it
+    /// follows this one, so that what it reports depends on the files and
+    /// not on how they are numbered. A file not in it, such as the
+    /// language's prelude, comes after every file that is.
+    pub fn set_order(&mut self, order: Vec<FileId>) {
+        let mut places = HashMap::with_capacity(order.len());
+        for (place, file) in order.iter().enumerate() {
+            places
+                .entry(*file)
+                .or_insert(u32::try_from(place).expect("fewer than 2 ** 32 files"));
+        }
+        self.order = Arc::new((order, places));
+    }
+
+    /// The program's files in the order they were found: see
+    /// [`set_order`](Self::set_order).
+    pub fn order(&self) -> &[FileId] {
+        &self.order.0
+    }
+
+    /// Where `file` comes in the order the program's files were found, as
+    /// a key to sort by: see [`set_order`](Self::set_order).
+    pub fn place(&self, file: FileId) -> (u32, FileId) {
+        (self.order.1.get(&file).copied().unwrap_or(u32::MAX), file)
     }
 
     /// Every unit, with its identifier.
