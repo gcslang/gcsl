@@ -153,7 +153,11 @@ impl Checker<'_> {
         span: Span,
     ) -> Typed {
         let key_span = self.span(key_expr.syntax());
-        self.read_key(object, key, key_span, span)
+        let typed = self.read_key(object, key, key_span, span);
+        if typed.ty != Ty::Error {
+            self.note_key_read(&object.ty, &key.ty, key_span);
+        }
+        typed
     }
 
     /// `object.$key`, a field of an object whose name `key` computes, at
@@ -178,7 +182,11 @@ impl Checker<'_> {
             );
             return Typed::ERROR;
         }
-        self.read_key(object, key, key_span, span)
+        let typed = self.read_key(object, key, key_span, span);
+        if typed.ty != Ty::Error {
+            self.note_key_read(&object.ty, &key.ty, key_span);
+        }
+        typed
     }
 
     /// A field of `object` read through `key`, at `key_span`, for the read

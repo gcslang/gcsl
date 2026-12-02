@@ -421,7 +421,7 @@ impl Checker<'_> {
 
     /// The type of an object of the current block's fields that have
     /// names, without making one.
-    fn fields_ty(&self) -> Ty {
+    pub(crate) fn fields_ty(&self) -> Ty {
         let scope = self.scopes.scopes.last().expect("a block is being checked");
         let fields: Vec<(Arc<str>, Ty)> = scope
             .fields
@@ -431,6 +431,31 @@ impl Checker<'_> {
             .collect();
         let origins = self.block_origins(&fields);
         Ty::Object(Arc::new(ObjectTy::new(fields).with_origins(origins)))
+    }
+
+    /// Notes that each field of the current block's object, which were
+    /// written where `origins` says, is reached where a rename could not
+    /// follow it by each field of the block whose name is computed, which
+    /// can be the same name.
+    fn note_computed_names(&mut self, origins: &crate::ty::Origins) {
+        let scope = self.scopes.scopes.last().expect("a block is being checked");
+        let computed: Vec<Span> = scope
+            .dynamic
+            .iter()
+            .filter_map(|item| match item {
+                DynamicItem::Entry {
+                    key_ty, key_span, ..
+                } if key_ty.is_string() || *key_ty == Ty::Any => Some(*key_span),
+                _ => None,
+            })
+            .collect();
+        for span in computed {
+            let fields: Vec<crate::facts::SymbolKey> = origins
+                .iter()
+                .flat_map(|(_, places)| places.iter().cloned())
+                .collect();
+            self.note_cold_fields(fields, span, crate::facts::Cold::ComputedName);
+        }
     }
 
     /// Where the fields `listed` of the current block's object were
@@ -896,6 +921,9 @@ impl Checker<'_> {
             .collect();
         listed.extend(visible);
         let origins = self.block_origins(&listed);
+        if let Some(origins) = &origins {
+            self.note_computed_names(origins);
+        }
         let scope = self.scopes.scopes.last().expect("a block is being checked");
         let ty =
             ObjectTy::keyed(scope.open_vars.clone(), listed, keyed, rests).with_origins(origins);

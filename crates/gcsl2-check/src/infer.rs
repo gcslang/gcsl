@@ -262,9 +262,11 @@ impl Checker<'_> {
             return None;
         }
         if ty.fits(bound) {
+            self.note_fitted(&ty, bound, at);
             return Some(ty);
         }
         if ty.fits_converting(bound) {
+            self.note_fitted(&ty, bound, at);
             return Some(crate::promoted(&ty, bound));
         }
         self.report(

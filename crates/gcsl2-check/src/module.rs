@@ -762,6 +762,13 @@ impl Checker<'_> {
         for (file, value) in files {
             self.file_values.insert(file, value);
         }
+        // A host reads a module's top directory, and another module
+        // imports it: its fields leave the module.
+        let unit = self.modules.unit(id);
+        if self.recorder.is_some() && unit.parent.is_none() && unit.directory {
+            let ty = self.fields_ty();
+            self.note_leaving(&ty);
+        }
         self.leave_chain(entered);
         self.resume(suspended);
         let state = &mut self.units[id.index()];

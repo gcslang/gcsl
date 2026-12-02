@@ -1449,3 +1449,68 @@ fn fields_are_followed_across_definitions_and_directories() {
         format!("{:?}", a.analysis)
     );
 }
+
+#[test]
+fn fields_given_a_type_are_linked_to_its_fields() {
+    let a = one("fn show(p: { name: String }): String { p.name }
+type Package = { name: String }
+fn run(k: String) {
+    let pkg = { name = \"y\"; jobs = 1 }
+    let other = { name = \"x\" }
+    let made = Package{ name = \"z\" }
+    let shown = show(pkg) + show(other) + show(made)
+    let j = pkg[\"jobs\"]
+    let any: Any = { size = 2 }
+    let computed = { label = \"l\"; $k = 1 }
+    let read = other[k]
+    [shown, j, any, computed, read]
+}
+top = { exported = 1 }
+");
+    let written = a.symbol(MOD, "p: { name", "name");
+    let pkg = a.symbol(MOD, "{ name = \"y\"", "name");
+    let other = a.symbol(MOD, "{ name = \"x\"", "name");
+    let made = a.symbol(MOD, "Package{ name", "name");
+    let declared = a.symbol(MOD, "Package = { name", "name");
+    let mut linked = vec![pkg, other, made, declared];
+    linked.sort();
+    assert_eq!(a.analysis.linked_fields(written), linked, "{}", a.dump());
+    // Linked through others.
+    let mut from_pkg = vec![written, other, made, declared];
+    from_pkg.sort();
+    assert_eq!(a.analysis.linked_fields(pkg), from_pkg);
+    let jobs = a.symbol(MOD, "jobs = 1", "jobs");
+    assert!(a.analysis.linked_fields(jobs).is_empty());
+    // A key known while checking is the field of that name.
+    assert_eq!(a.at(MOD, "pkg[\"jobs\"]", "\"jobs\""), (jobs, Access::Read));
+    assert!(a.analysis.cold_places(jobs).is_empty());
+    // Where a rename could not follow.
+    let kinds = |field: SymbolId| -> Vec<(String, gcsl2::Cold)> {
+        a.analysis
+            .cold_places(field)
+            .iter()
+            .map(|place| (a.shown(place.span), place.kind))
+            .collect()
+    };
+    let size = a.symbol(MOD, "{ size = 2 }", "size");
+    assert_eq!(kinds(size), [(format!("{MOD}:9:20"), gcsl2::Cold::Any)]);
+    let label = a.symbol(MOD, "{ label", "label");
+    assert_eq!(
+        kinds(label),
+        [(format!("{MOD}:10:36"), gcsl2::Cold::ComputedName)]
+    );
+    assert_eq!(
+        kinds(other),
+        [(format!("{MOD}:11:22"), gcsl2::Cold::ComputedKey)]
+    );
+    // Through the links, the field `other`'s is linked to.
+    assert_eq!(
+        kinds(written),
+        [(format!("{MOD}:11:22"), gcsl2::Cold::ComputedKey)]
+    );
+    let exported = a.symbol(MOD, "{ exported", "exported");
+    assert_eq!(
+        kinds(exported),
+        [(format!("{MOD}:14:9"), gcsl2::Cold::LeavesModule)]
+    );
+}

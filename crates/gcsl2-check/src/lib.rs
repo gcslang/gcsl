@@ -1724,6 +1724,7 @@ impl Checker<'_> {
         if !typed.ty.fits_converting(expected) {
             return None;
         }
+        self.note_fitted(&typed.ty, expected, span);
         let Some(coercion) = self.coercion(&typed.ty, expected, strip) else {
             return Some(typed);
         };

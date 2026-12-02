@@ -53,7 +53,7 @@ pub struct Analysis {
     more: BTreeMap<FileId, Vec<Occurrence>>,
     /// Which group of linked fields each field linked to another is in,
     /// by its place in `groups`.
-    linked: HashMap<SymbolId, usize>,
+    linked: BTreeMap<SymbolId, usize>,
     /// Each group of fields linked to each other, in order.
     groups: Vec<Vec<SymbolId>>,
     /// Each place a field is reached in a way a rename could not follow,
@@ -801,7 +801,7 @@ impl Merged {
         members.sort();
         let mut groups: Vec<Vec<SymbolId>> = Vec::new();
         let mut group_of: HashMap<SymbolId, usize> = HashMap::new();
-        let mut linked: HashMap<SymbolId, usize> = HashMap::new();
+        let mut linked: BTreeMap<SymbolId, usize> = BTreeMap::new();
         for member in members {
             let top = root(&mut parent, member);
             let group = *group_of.entry(top).or_insert_with(|| {

@@ -1221,6 +1221,7 @@ impl Checker<'_> {
     fn record_field(&mut self, span: Span, ty: &Ty, name: &str, access: Access) {
         self.record_declared_field(span, ty, name);
         let origins = ty.field_origins(name);
+        self.note_outside(span, &origins);
         self.note_field_origins(span, origins, access);
     }
 
@@ -1239,6 +1240,155 @@ impl Checker<'_> {
             recorder
                 .fields
                 .insert(span, (origins.into(), access, owner));
+        }
+    }
+
+    /// Notes that a value of type `value`, at `span`, was given the type
+    /// `expected`, which it fits: each field of the value is linked to the
+    /// field of the same name of the type, in objects inside them too, and
+    /// a field of a value given `Any` is reached where a rename could not
+    /// follow it.
+    #[inline]
+    pub(crate) fn note_fitted(&mut self, value: &Ty, expected: &Ty, span: Span) {
+        if self.recorder.is_some() {
+            self.record_fitted(value, expected, span);
+        }
+    }
+
+    #[inline(never)]
+    fn record_fitted(&mut self, value: &Ty, expected: &Ty, span: Span) {
+        if self.recording().is_none() {
+            return;
+        }
+        let mut links = Vec::new();
+        let mut forgotten = Vec::new();
+        fitted(
+            value,
+            expected,
+            &mut links,
+            &mut forgotten,
+            &mut Unfolded::default(),
+        );
+        let Some((recorder, owner)) = self.recording() else {
+            return;
+        };
+        for (a, b) in links {
+            recorder.links.push((a, b, owner));
+        }
+        for field in forgotten {
+            let kind = Cold::Any;
+            recorder.cold.push((ColdFact { field, span, kind }, owner));
+        }
+    }
+
+    /// Notes that a value of type `ty` is read at `span` by a key of type
+    /// `key`, computed: a key that is one string, known while checking, is
+    /// the field of that name, and any other reaches each field it can
+    /// name where a rename could not follow it.
+    #[inline]
+    pub(crate) fn note_key_read(&mut self, ty: &Ty, key: &Ty, span: Span) {
+        if self.recorder.is_some() {
+            self.record_key_read(ty, key, span);
+        }
+    }
+
+    #[inline(never)]
+    fn record_key_read(&mut self, ty: &Ty, key: &Ty, span: Span) {
+        let members = key.members();
+        let names: Option<Vec<Arc<str>>> = members
+            .iter()
+            .map(|member| match member {
+                Ty::Literal(crate::ty::Literal::String(name)) => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        match names.as_deref() {
+            Some([name]) => self.note_field(span, ty, name, Access::Read),
+            Some(names) => {
+                for name in names {
+                    let origins = ty.field_origins(name);
+                    self.note_cold_fields(origins, span, Cold::ComputedKey);
+                }
+            }
+            None => {
+                let operational = ty.operational();
+                let mut names: Vec<Arc<str>> = Vec::new();
+                for member in operational.members().iter() {
+                    if let Ty::Object(object) = member {
+                        names.extend(object.fields().iter().map(|(name, _)| name.clone()));
+                    }
+                }
+                for name in names {
+                    let origins = ty.field_origins(&name);
+                    self.note_cold_fields(origins, span, Cold::ComputedKey);
+                }
+            }
+        }
+    }
+
+    /// Notes that a value of type `ty`, a module's top directory's object,
+    /// leaves the module: each of its fields, and each in an object inside
+    /// one, is reached where it is written by what the module is given to.
+    #[inline]
+    pub(crate) fn note_leaving(&mut self, ty: &Ty) {
+        if self.recorder.is_some() {
+            self.record_leaving(ty);
+        }
+    }
+
+    #[inline(never)]
+    fn record_leaving(&mut self, ty: &Ty) {
+        let mut fields = Vec::new();
+        every_origin(ty, &mut fields, &mut Vec::new());
+        if let Some((recorder, owner)) = self.recording() {
+            for field in fields {
+                let SymbolKey::At { span, .. } = &field else {
+                    continue;
+                };
+                let span = span.span();
+                let kind = Cold::LeavesModule;
+                recorder.cold.push((ColdFact { field, span, kind }, owner));
+            }
+        }
+    }
+
+    /// Notes that the field read at `span` from code in this computation's
+    /// file comes from outside its module, at each of `origins` that is
+    /// written in another module, or in no module, as the prelude is.
+    fn note_outside(&mut self, span: Span, origins: &[SymbolKey]) {
+        let here = self.module_of(span.file);
+        let outside: Vec<SymbolKey> = origins
+            .iter()
+            .filter(|origin| match origin {
+                SymbolKey::At { span: at, .. } => {
+                    at.file != span.file && self.module_of(at.file) != here
+                }
+                _ => false,
+            })
+            .cloned()
+            .collect();
+        self.note_cold_fields(outside, span, Cold::FromOutside);
+    }
+
+    /// The top unit of the module the file `file` is in, if it is in one.
+    fn module_of(&self, file: gcsl2_diagnostics::FileId) -> Option<crate::module::UnitId> {
+        let (mut unit, _) = self
+            .modules
+            .units()
+            .find(|(_, unit)| unit.files.iter().any(|found| found.file == file))?;
+        while let Some(parent) = self.modules.unit(unit).parent {
+            unit = parent;
+        }
+        Some(unit)
+    }
+
+    /// Notes that each of `fields` is reached at `span` in a way, `kind`,
+    /// that a rename could not follow.
+    pub(crate) fn note_cold_fields(&mut self, fields: Vec<SymbolKey>, span: Span, kind: Cold) {
+        if let Some((recorder, owner)) = self.recording() {
+            for field in fields {
+                recorder.cold.push((ColdFact { field, span, kind }, owner));
+            }
         }
     }
 
@@ -2064,6 +2214,143 @@ pub(crate) fn fill_params<'a>(
         filled.push(fills);
     }
     (filled, block.filter(|index| !given[*index]))
+}
+
+/// The declarations a walk of a type has unfolded on its way, on each side,
+/// so that a type that refers to itself is unfolded once on each path.
+#[derive(Default)]
+struct Unfolded {
+    value: Vec<DeclId>,
+    expected: Vec<DeclId>,
+}
+
+/// Puts in `links` each pair of fields that are one because a value of
+/// type `value` was given the type `expected`: each field of the value's
+/// objects and the field of the same name of the objects of the type it
+/// fits, in objects, lists and tuples inside them too. Puts in
+/// `forgotten` each field of a value given `Any`.
+fn fitted(
+    value: &Ty,
+    expected: &Ty,
+    links: &mut Vec<(SymbolKey, SymbolKey)>,
+    forgotten: &mut Vec<SymbolKey>,
+    unfolded: &mut Unfolded,
+) {
+    match (value, expected) {
+        (_, Ty::Any) => every_origin(value, forgotten, &mut Vec::new()),
+        (Ty::Named(named), _) => {
+            if unfolded.value.contains(named.def.id()) {
+                return;
+            }
+            unfolded.value.push(named.def.id().clone());
+            fitted(named.payload(), expected, links, forgotten, unfolded);
+            unfolded.value.pop();
+        }
+        (_, Ty::Named(named)) => {
+            if unfolded.expected.contains(named.def.id()) {
+                return;
+            }
+            unfolded.expected.push(named.def.id().clone());
+            fitted(value, named.payload(), links, forgotten, unfolded);
+            unfolded.expected.pop();
+        }
+        (Ty::Var(var), _) => {
+            if unfolded.value.contains(var.id()) {
+                return;
+            }
+            unfolded.value.push(var.id().clone());
+            fitted(&var.bound(), expected, links, forgotten, unfolded);
+            unfolded.value.pop();
+        }
+        (Ty::Union(members), _) => {
+            for member in members.iter() {
+                fitted(member, expected, links, forgotten, unfolded);
+            }
+        }
+        (_, Ty::Union(members)) => {
+            // The members the value fits, or, if it fits none alone, each.
+            let fitting: Vec<&Ty> = members
+                .iter()
+                .filter(|member| **member != Ty::Any && value.fits_converting(member))
+                .collect();
+            let fitting = if fitting.is_empty() {
+                members.iter().collect()
+            } else {
+                fitting
+            };
+            for member in fitting {
+                fitted(value, member, links, forgotten, unfolded);
+            }
+        }
+        (Ty::Object(object), Ty::Object(target)) => {
+            for (name, field) in object.fields() {
+                let Some(target_field) = target.lookup(name) else {
+                    continue;
+                };
+                let mine = value.field_origins(name);
+                let theirs = expected.field_origins(name);
+                if let (Some(first), Some(their_first)) = (mine.first(), theirs.first()) {
+                    links.extend(mine.iter().map(|key| (key.clone(), their_first.clone())));
+                    links.extend(theirs.iter().map(|key| (first.clone(), key.clone())));
+                }
+                fitted(field, &target_field, links, forgotten, unfolded);
+            }
+        }
+        (Ty::List(item), Ty::List(target)) => fitted(item, target, links, forgotten, unfolded),
+        (Ty::Tuple(items), Ty::List(target)) => {
+            for item in items.iter() {
+                fitted(item, target, links, forgotten, unfolded);
+            }
+        }
+        (Ty::Tuple(items), Ty::Tuple(targets)) => {
+            for (item, target) in items.iter().zip(targets.iter()) {
+                fitted(item, target, links, forgotten, unfolded);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Puts in `found` where each field of a value of type `ty` was written,
+/// as far as its type says, in objects, lists and tuples inside it too,
+/// unfolding each declaration in `unfolded` once on each path.
+fn every_origin(ty: &Ty, found: &mut Vec<SymbolKey>, unfolded: &mut Vec<DeclId>) {
+    match ty {
+        Ty::Named(named) => {
+            if unfolded.contains(named.def.id()) {
+                return;
+            }
+            unfolded.push(named.def.id().clone());
+            every_origin(named.payload(), found, unfolded);
+            unfolded.pop();
+        }
+        Ty::Var(var) => {
+            if unfolded.contains(var.id()) {
+                return;
+            }
+            unfolded.push(var.id().clone());
+            every_origin(&var.bound(), found, unfolded);
+            unfolded.pop();
+        }
+        Ty::Union(members) | Ty::Tuple(members) => {
+            for member in members.iter() {
+                every_origin(member, found, unfolded);
+            }
+        }
+        Ty::List(item) => every_origin(item, found, unfolded),
+        Ty::Object(object) => {
+            for (name, field) in object.fields() {
+                if let Some(places) = object.field_origins(name) {
+                    found.extend(places.iter().cloned());
+                }
+                every_origin(field, found, unfolded);
+            }
+            for spread in object.spreads() {
+                every_origin(spread, found, unfolded);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The key of the field that the path `path` through a dotted binding
