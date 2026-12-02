@@ -1555,19 +1555,22 @@ impl Parser<'_> {
                         )
                         .with_label(p.span(before), "this range comes first")
                     });
-                    // The whole is an error, reported once.
+                    // The whole is an error, reported once. It holds what
+                    // came before, so a chain of ranges nests as it goes.
                     self.start_at(checkpoint, SyntaxKind::Error);
                     self.bump();
+                    let mut end = None;
                     if starts_expression(self.current()) {
                         self.depth += 1;
-                        self.nested(|parser| parser.expression(right_power));
+                        end = self.nested(|parser| parser.expression(right_power));
                         self.depth -= 1;
                     }
                     self.finish();
-                    continue;
+                    depth.max(end.unwrap_or(0)) + 1
+                } else {
+                    range_before = Some(self.current_range());
+                    depth.max(self.range_end(checkpoint, right_power)) + 1
                 }
-                range_before = Some(self.current_range());
-                depth.max(self.range_end(checkpoint, right_power)) + 1
             } else if not_in {
                 self.start_at(checkpoint, SyntaxKind::BinaryExpr);
                 self.bump();
@@ -3673,11 +3676,15 @@ impl Parser<'_> {
         self.skip_trivia();
         let checkpoint = self.builder.checkpoint();
         let mut depth = self.type_atom(after)?;
-        while self.current() == SyntaxKind::Question && !self.line_break_before() {
+        while self.current() == SyntaxKind::Question && !self.line_break_before() && !self.too_deep
+        {
             self.start_at(checkpoint, SyntaxKind::OptionalType);
             self.bump();
             self.finish();
             depth += 1;
+            if self.depth + depth > MAX_NESTING {
+                self.refuse_depth();
+            }
         }
         Some(depth)
     }

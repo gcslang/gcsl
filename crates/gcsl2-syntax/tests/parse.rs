@@ -352,7 +352,7 @@ fn deepest_nesting_of_every_kind_keeps_to_the_parsers_stack() {
     // Each kind of nesting, to the parser's limit and past it, on a thread
     // with `PARSE_STACK`, and a little for the test's own frames.
     type Form = (&'static str, fn(usize) -> String);
-    let forms: [Form; 31] = [
+    let forms: [Form; 33] = [
         ("blocks", |n| format!("{}1{}", "{".repeat(n), "}".repeat(n))),
         ("parentheses", |n| {
             format!("{}1{}", "(".repeat(n), ")".repeat(n))
@@ -438,6 +438,10 @@ fn deepest_nesting_of_every_kind_keeps_to_the_parsers_stack() {
         }),
         ("patterns in loops", |n| {
             format!("for {}a{} in [] {{ 1 }}", "[".repeat(n), "]".repeat(n))
+        }),
+        ("ranges of ranges", |n| vec!["x"; n + 1].join("..")),
+        ("optional types", |n| {
+            format!("let x: Int{} = 1", " ?".repeat(n))
         }),
     ];
     std::thread::Builder::new()
