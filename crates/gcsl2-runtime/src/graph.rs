@@ -54,8 +54,11 @@ use crate::ir::{BodyId, FragmentId, GlobalId, Program};
 use crate::lazy::{Code, Env, Lazy, RunId};
 use crate::value::Value;
 
-/// A program's shared graph of values: see [the module
-/// documentation](self).
+/// A program's shared graph of values, which every evaluation of it reads,
+/// on whatever threads, so that each value is computed at most once for
+/// the program. A thread that needs a value another is computing waits for
+/// it, unless the two need each other, which fails as a value that
+/// depends on itself.
 pub struct Graph {
     program: Arc<Program>,
     /// For each fragment, once its root body has run, the lazy values of

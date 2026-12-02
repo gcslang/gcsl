@@ -48,6 +48,7 @@ mod tests {
         assert_send_sync::<Value>();
         assert_send_sync::<Program>();
         assert_send_sync::<EvalError>();
+        assert_send_sync::<Graph>();
     }
 
     fn file() -> FileId {
