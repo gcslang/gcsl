@@ -65,7 +65,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use gcsl2_diagnostics::Span;
 
 use crate::error::EvalError;
-use crate::ir::{BodyId, Coercion, Fragment, FragmentId, Slot, SlotRef};
+use crate::ir::{BodyId, Coercion, FragmentId, Program, Slot, SlotRef};
 use crate::value::{Function, Value};
 
 /// A run of a `try`'s body: where failures in the code it runs go while
@@ -181,6 +181,15 @@ pub(crate) enum State {
     },
     /// Being computed, by the code at the span.
     Running(Span),
+    /// Being computed, by the code at the span, whose work was set aside:
+    /// the strand computing it was cut here, and its work is kept, to be
+    /// taken up by the next strand that needs the value. So far only the
+    /// check that cutting and taking up give the same values cuts.
+    #[cfg(feature = "cut-check")]
+    Suspended {
+        span: Span,
+        work: Box<crate::eval::Strand>,
+    },
     /// Computed.
     Done(Value),
     /// Computing it failed, with this error, which needing it again gives.
@@ -197,6 +206,8 @@ impl Drop for State {
             }
             State::Bind { source, .. } => dismantle(source.take().into_iter().collect()),
             State::Running(_) | State::Done(_) | State::Failed(_) => {}
+            #[cfg(feature = "cut-check")]
+            State::Suspended { .. } => {}
         }
     }
 }
@@ -342,7 +353,23 @@ impl Lazy {
             | State::Bind { .. }
             | State::Running(_)
             | State::Failed(_) => None,
+            #[cfg(feature = "cut-check")]
+            State::Suspended { .. } => None,
         }
+    }
+
+    /// Sets aside `work`, the work of computing it, cut from the strand
+    /// that was computing it, for the next strand that needs it to take up.
+    #[cfg(feature = "cut-check")]
+    pub(crate) fn suspend(&self, work: crate::eval::Strand) {
+        let mut state = self.lock();
+        let State::Running(span) = *state else {
+            unreachable!("only a value being computed has work to set aside");
+        };
+        *state = State::Suspended {
+            span,
+            work: Box::new(work),
+        };
     }
 
     /// Records the computed value.
@@ -382,6 +409,8 @@ impl fmt::Debug for Lazy {
             Ok(State::Call { .. }) => f.write_str("Lazy(call)"),
             Ok(State::Bind { .. }) => f.write_str("Lazy(binding)"),
             Ok(State::Running(_)) => f.write_str("Lazy(running)"),
+            #[cfg(feature = "cut-check")]
+            Ok(State::Suspended { .. }) => f.write_str("Lazy(suspended)"),
             Ok(State::Failed(_)) => f.write_str("Lazy(failed)"),
             Err(_) => f.write_str("Lazy(locked)"),
         }
@@ -414,24 +443,50 @@ pub(crate) fn dismantle(mut values: Vec<Lazy>) {
                 values.extend(std::mem::replace(value, Value::None).into_parts());
             }
             State::Running(_) | State::Failed(_) => {}
+            #[cfg(feature = "cut-check")]
+            State::Suspended { .. } => {}
         }
     }
 }
 
 /// The slots code can read while it runs: the lazy values of the slots
-/// `captures` lists, in the same order. The code is that of `fragment`,
-/// `code`.
-pub(crate) struct Env<'p> {
+/// its captures list, in the same order. The code is `code` of body `body`
+/// of `fragment`.
+///
+/// It names its code rather than borrowing it, so that it can be kept
+/// past one run of the evaluator, as the work of a value that waits is:
+/// what it reads is found in the program the code is run with.
+pub(crate) struct Env {
     pub(crate) fragment: FragmentId,
-    pub(crate) code: &'p Fragment,
-    pub(crate) captures: &'p [SlotRef],
+    pub(crate) body: BodyId,
+    pub(crate) code: Code,
     pub(crate) values: Box<[Lazy]>,
 }
 
-impl Env<'_> {
-    /// The lazy value in `slot`, which must be one the code can read.
-    pub(crate) fn slot(&self, slot: SlotRef) -> &Lazy {
-        lookup(self.captures, &self.values, slot)
+/// Which code of a body an [`Env`] is for.
+#[derive(Clone, Copy)]
+pub(crate) enum Code {
+    /// Its entry node: the program's root, a loop's control, or a
+    /// function's result.
+    Entry,
+    /// The initializer of a slot.
+    Initializer(Slot),
+}
+
+impl Env {
+    /// The slots its code can read, as `program` lists them.
+    pub(crate) fn captures<'p>(&self, program: &'p Program) -> &'p [SlotRef] {
+        let body = program.fragment(self.fragment).body(self.body);
+        match self.code {
+            Code::Entry => body.entry_captures(),
+            Code::Initializer(slot) => body.captures(slot),
+        }
+    }
+
+    /// The lazy value in `slot`, which must be one the code can read, as
+    /// `program` lists them.
+    pub(crate) fn slot(&self, program: &Program, slot: SlotRef) -> &Lazy {
+        lookup(self.captures(program), &self.values, slot)
     }
 }
 

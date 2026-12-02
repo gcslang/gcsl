@@ -18,6 +18,13 @@ num-traits = "0.2.19"
 # Counts the lazy values alive on each thread, for tests that measure how
 # much an evaluation keeps. See `count`.
 count-cells = []
+# Evaluates every program twice, the second time cutting its strand at
+# every value being computed and taking the work up again, and panics if
+# the two give different values or failures. For a test run, as
+# `cargo test --workspace --features gcsl2-runtime/cut-check`: it checks
+# that work cut from a strand can be taken up again before anything
+# waits. Never for a build that is measured.
+cut-check = []
 
 [lints]
 workspace = true

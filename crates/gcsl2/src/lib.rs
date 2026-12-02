@@ -310,7 +310,7 @@ fn finish(
     program: Option<gcsl2_runtime::ir::Program>,
 ) -> Outcome {
     let program = match program {
-        Some(program) if !diagnostics.iter().any(Diagnostic::is_error) => program,
+        Some(program) if !diagnostics.iter().any(Diagnostic::is_error) => Arc::new(program),
         _ => {
             return Outcome {
                 value: None,
@@ -318,7 +318,7 @@ fn finish(
             };
         }
     };
-    match gcsl2_runtime::evaluate(&program) {
+    match gcsl2_runtime::evaluate(program.clone()) {
         Ok(value) => Outcome {
             value: Some(value),
             diagnostics,

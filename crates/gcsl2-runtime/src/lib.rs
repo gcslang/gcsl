@@ -68,7 +68,7 @@ mod tests {
             NodeKind::Arith(ArithOp::FloorDiv, NumKind::Int, one, zero),
             span(0),
         );
-        let error = evaluate(&builder.finish(div)).unwrap_err();
+        let error = evaluate(builder.finish(div)).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Arith(ArithError::DivisionByZero));
         assert_eq!(error.span, span(4));
     }
@@ -99,7 +99,7 @@ mod tests {
             NodeKind::Compare(CmpOp::Gt, CmpKind::FloatInt, sum, limit),
             span(0),
         );
-        let value = evaluate(&builder.finish(compare)).unwrap();
+        let value = evaluate(builder.finish(compare)).unwrap();
         assert!(matches!(value, Value::Bool(true)));
     }
 
@@ -121,7 +121,7 @@ mod tests {
             slot = builder.slot(sum);
         }
         let root = builder.add(NodeKind::Load(SlotRef::local(slot)), span(0));
-        let value = evaluate(&builder.finish(root)).unwrap();
+        let value = evaluate(builder.finish(root)).unwrap();
         assert_eq!(
             value.to_string(),
             "1606938044258990275541962092341162602522202993782792835301376"
@@ -160,7 +160,7 @@ mod tests {
             program.fragment(program.entry()).node(program.root()).span,
             span(0)
         );
-        let value = evaluate(&program).unwrap();
+        let value = evaluate(program).unwrap();
         assert_eq!(
             value.to_string(),
             "1606938044258990275541962092341162602522202993782792835301376"
@@ -226,7 +226,7 @@ mod tests {
             ],
         );
         assert_eq!(program.fragment_count(), 4);
-        assert_eq!(evaluate(&program).unwrap().to_string(), "15");
+        assert_eq!(evaluate(program).unwrap().to_string(), "15");
     }
 
     #[test]
@@ -268,7 +268,7 @@ mod tests {
                 .slot_count(),
             1
         );
-        assert_eq!(evaluate(&program).unwrap().to_string(), "7");
+        assert_eq!(evaluate(program).unwrap().to_string(), "7");
     }
 
     #[test]
@@ -291,7 +291,7 @@ mod tests {
         add(&mut builder, sum, 5_000);
         builder.restore(checkpoint);
         sum = add(&mut builder, sum, 2);
-        let value = evaluate(&builder.finish(sum)).unwrap();
+        let value = evaluate(builder.finish(sum)).unwrap();
         assert_eq!(value.to_string(), "3002");
     }
 
@@ -306,7 +306,7 @@ mod tests {
         );
         builder.slot(fails);
         let two = int(&mut builder, 2);
-        assert!(matches!(evaluate(&builder.finish(two)), Ok(Value::Int(_))));
+        assert!(matches!(evaluate(builder.finish(two)), Ok(Value::Int(_))));
     }
 
     #[test]
@@ -325,7 +325,7 @@ mod tests {
         }
         let root = builder.add(NodeKind::Load(SlotRef::local(slot)), span(0));
         assert_eq!(
-            evaluate(&builder.finish(root)).unwrap().to_string(),
+            evaluate(builder.finish(root)).unwrap().to_string(),
             "1000000"
         );
     }
@@ -358,7 +358,7 @@ mod tests {
                 span(0),
             );
         }
-        let value = evaluate(&builder.finish(inner)).unwrap();
+        let value = evaluate(builder.finish(inner)).unwrap();
         let shown = value.to_string();
         assert!(shown.starts_with("{ a = { a = "), "{}", &shown[..40]);
         assert!(shown.contains(" 0 }"));
@@ -411,7 +411,7 @@ mod tests {
             span(0),
         );
         let field = builder.add(NodeKind::Field(copy, 1), span(0));
-        assert_eq!(evaluate(&builder.finish(field)).unwrap().to_string(), "3");
+        assert_eq!(evaluate(builder.finish(field)).unwrap().to_string(), "3");
     }
 
     #[test]
@@ -455,7 +455,7 @@ mod tests {
     fn deeply_nested_lists_are_computed_shown_and_dropped_without_overflowing() {
         let mut builder = ProgramBuilder::new();
         let list = nested_list(&mut builder, 1_000_000);
-        let value = evaluate(&builder.finish(list)).unwrap();
+        let value = evaluate(builder.finish(list)).unwrap();
         let shown = value.to_string();
         assert!(shown.starts_with("[[[["));
         assert_eq!(shown.matches('[').count(), 1_000_000);
@@ -471,7 +471,7 @@ mod tests {
             NodeKind::Compare(CmpOp::Eq, CmpKind::Deep, left, right),
             span(0),
         );
-        let value = evaluate(&builder.finish(equal)).unwrap();
+        let value = evaluate(builder.finish(equal)).unwrap();
         assert!(matches!(value, Value::Bool(true)));
     }
 
@@ -510,7 +510,7 @@ mod tests {
                 NodeKind::Compare(CmpOp::Eq, CmpKind::Deep, left, right),
                 span(0),
             );
-            evaluate(&builder.finish(equal)).unwrap().to_string()
+            evaluate(builder.finish(equal)).unwrap().to_string()
         };
         assert_eq!(compare(1, 1), "true");
         assert_eq!(compare(1, 2), "false");
@@ -534,10 +534,7 @@ mod tests {
             NodeKind::Compare(CmpOp::Eq, CmpKind::Deep, lists[0], lists[1]),
             span(0),
         );
-        assert_eq!(
-            evaluate(&builder.finish(equal)).unwrap().to_string(),
-            "true"
-        );
+        assert_eq!(evaluate(builder.finish(equal)).unwrap().to_string(), "true");
     }
 
     #[test]
@@ -561,7 +558,7 @@ mod tests {
             ),
             span(0),
         );
-        assert_eq!(evaluate(&builder.finish(is)).unwrap().to_string(), "true");
+        assert_eq!(evaluate(builder.finish(is)).unwrap().to_string(), "true");
     }
 
     #[test]
@@ -582,7 +579,7 @@ mod tests {
                 }),
                 span(0),
             );
-            Key::from_value(evaluate(&builder.finish(list)).unwrap())
+            Key::from_value(evaluate(builder.finish(list)).unwrap())
         };
         assert!(list(5).same(&list(5)));
         assert!(!list(5).same(&list(6)));
@@ -617,7 +614,7 @@ mod tests {
             },
             span(0),
         );
-        assert_eq!(evaluate(&builder.finish(found)).unwrap().to_string(), "1");
+        assert_eq!(evaluate(builder.finish(found)).unwrap().to_string(), "1");
     }
 
     /// What the checker is to lower a small block of ordered code to, as
@@ -851,7 +848,7 @@ mod tests {
                 span(0),
             );
         }
-        let value = evaluate(&builder.finish(inner)).unwrap();
+        let value = evaluate(builder.finish(inner)).unwrap();
         assert!(value.to_string().starts_with("[{ a = [{ a = "));
         drop(value);
     }

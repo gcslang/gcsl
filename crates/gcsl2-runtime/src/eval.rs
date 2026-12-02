@@ -53,7 +53,7 @@ use crate::ir::{
     NumKind, Program, Slot, SlotRef, TypeTest,
 };
 use crate::key::{Key, KeyFilter};
-use crate::lazy::{Activation, Context, Env, Lazy, State, capture, catcher, within};
+use crate::lazy::{Activation, Code, Context, Env, Lazy, State, capture, catcher, within};
 use crate::types::{RtType, TypeDefKind};
 use crate::value::{FieldName, Function, List, Marked, Object, Range, Shape, Value};
 
@@ -63,8 +63,31 @@ use crate::value::{FieldName, Function, List, Marked, Object, Range, Shape, Valu
 /// # Errors
 ///
 /// The first error raised while evaluating.
-pub fn evaluate(program: &Program) -> Result<Value, EvalError> {
-    Machine::new(program).run()
+pub fn evaluate(program: impl Into<Arc<Program>>) -> Result<Value, EvalError> {
+    let program = program.into();
+    #[cfg(feature = "cut-check")]
+    return cut::compare(
+        |cutting| {
+            let mut machine = Machine::new(&program);
+            machine.cutting = cutting;
+            machine.run()
+        },
+        same_outcome,
+        |outcome| format!("{outcome:?}"),
+    );
+    #[cfg(not(feature = "cut-check"))]
+    Machine::new(&program).run()
+}
+
+/// Whether two evaluations had the same outcome: the same value, as its
+/// debug form shows it, or the same failure, with the same trace.
+#[cfg(feature = "cut-check")]
+fn same_outcome(a: &Result<Value, EvalError>, b: &Result<Value, EvalError>) -> bool {
+    match (a, b) {
+        (Ok(a), Ok(b)) => a.to_string() == b.to_string(),
+        (Err(a), Err(b)) => format!("{a:?}") == format!("{b:?}"),
+        _ => false,
+    }
 }
 
 /// The message of `error`, an error that was thrown and not caught, as its
@@ -73,28 +96,43 @@ pub fn evaluate(program: &Program) -> Result<Value, EvalError> {
 pub fn message(program: &Program, error: &EvalError) -> Option<String> {
     let (fragment, body) = program.message_body()?;
     let value = *error.error.clone()?;
-    let (_, env) = run(
-        program,
-        fragment,
-        body,
-        vec![Some(Lazy::done(value))],
-        &[],
-        &None,
-    );
     let entry = program.fragment(fragment).body(body).entry_node()?;
-    let machine = Machine {
-        program,
-        tasks: vec![Task::Complete, Task::Eval(entry)],
-        values: Vec::new(),
-        envs: vec![env],
-        calls: 0,
-        context: None,
-        globals: vec![None; program.global_count()],
+    let give = |cutting: bool| {
+        let (_, env) = run(
+            program,
+            fragment,
+            body,
+            vec![Some(Lazy::done(value.clone()))],
+            &[],
+            &None,
+        );
+        let strand = Strand {
+            tasks: vec![Task::Complete, Task::Eval(entry)],
+            values: Vec::new(),
+            envs: vec![env],
+            calls: 0,
+            context: None,
+        };
+        #[cfg_attr(
+            not(feature = "cut-check"),
+            expect(unused_mut, reason = "set when cutting")
+        )]
+        let mut machine = Machine::resume(program, vec![None; program.global_count()], strand);
+        #[cfg(feature = "cut-check")]
+        {
+            machine.cutting = cutting;
+        }
+        #[cfg(not(feature = "cut-check"))]
+        let _ = cutting;
+        match machine.run() {
+            Ok(Value::String(text)) => Some(text.to_string()),
+            _ => None,
+        }
     };
-    match machine.run() {
-        Ok(Value::String(text)) => Some(text.to_string()),
-        _ => None,
-    }
+    #[cfg(feature = "cut-check")]
+    return cut::compare(give, Option::eq, |message| format!("{message:?}"));
+    #[cfg(not(feature = "cut-check"))]
+    give(false)
 }
 
 /// How many steps a failure's trace records: past this, its message would
@@ -115,8 +153,19 @@ enum Task {
     CompletePopped,
     /// Record the value on the top of the value stack as a lazy value's.
     /// If a failure unwinds past this, the lazy value failed, and the code
-    /// at the span, if one is given, needed it.
-    Fill(Lazy, Option<Span>),
+    /// at `need`, if one is given, needed it.
+    ///
+    /// The tasks above it, and the values and environments above the
+    /// heights it records, are the work of computing the value: where the
+    /// work of a value that waits can be cut from the strand.
+    Fill {
+        lazy: Lazy,
+        need: Option<Span>,
+        /// How many values there were when it was pushed.
+        values: u32,
+        /// How many environments there were when it was pushed.
+        envs: u32,
+    },
     /// Go back to running in this context, after computing a value made
     /// in another.
     Restore(Context),
@@ -140,6 +189,12 @@ enum Task {
     Rethrow(Arc<EvalError>, Context),
     /// Push a lazy value, after computing it if it has not been.
     Force(Lazy),
+    /// Push a lazy value whose work was set aside, after taking the work
+    /// up: the top task of a piece of work cut from a strand, which needs
+    /// the value above it. The code at the span, if one is given, needed
+    /// it, as for [`Task::Fill`].
+    #[cfg(feature = "cut-check")]
+    Resume(Lazy, Option<Span>),
     /// Return to the code that ran before the current code.
     Leave,
     /// Take the object on the top of the value stack and push the value of
@@ -418,12 +473,34 @@ struct Contains {
 /// deeper fails, rather than using all the memory there is.
 pub const MAX_CALL_DEPTH: usize = 100_000;
 
+/// Work under way: what a [`Machine`] runs, as data that does not borrow
+/// the program, so that it can be set aside and taken up again by another
+/// run of the evaluator, on another thread.
+///
+/// A strand's work is divided at each [`Task::Fill`] into the work of
+/// each value it is computing, which is what lets the work of a value
+/// that waits be kept in the value: see
+/// `docs/design/effects-and-requests.md`, "Waiting, and taking work up
+/// again".
+pub(crate) struct Strand {
+    tasks: Vec<Task>,
+    values: Vec<Value>,
+    /// The slots the code being run can read, the current code's last.
+    envs: Vec<Env>,
+    /// How many calls are under way.
+    calls: usize,
+    /// Where the code being run runs: the `try` whose body made it, if
+    /// any.
+    context: Context,
+}
+
+/// Runs a [`Strand`] of `program`, which it borrows while it runs.
 struct Machine<'p> {
     program: &'p Program,
     tasks: Vec<Task>,
     values: Vec<Value>,
     /// The slots the code being run can read, the current code's last.
-    envs: Vec<Env<'p>>,
+    envs: Vec<Env>,
     /// How many calls are under way.
     calls: usize,
     /// Where the code being run runs: the `try` whose body made it, if
@@ -432,29 +509,62 @@ struct Machine<'p> {
     /// The lazy value of each global, once its fragment's root body has
     /// run: see [`crate::ir`].
     globals: Vec<Option<Lazy>>,
+    /// Whether to cut the strand at every value being computed, and take
+    /// the work up again, each time a value's computation begins: see
+    /// [`cut`].
+    #[cfg(feature = "cut-check")]
+    cutting: bool,
+    /// Whether a value's computation has begun since the strand was last
+    /// cut.
+    #[cfg(feature = "cut-check")]
+    cut_due: bool,
 }
 
 impl<'p> Machine<'p> {
+    /// A machine that computes `program`'s value in full.
     fn new(program: &'p Program) -> Self {
-        let mut machine = Self {
-            program,
+        let strand = Strand {
             tasks: vec![Task::Complete, Task::Eval(program.root())],
             values: Vec::new(),
             envs: Vec::new(),
             calls: 0,
             context: None,
-            globals: vec![None; program.global_count()],
         };
+        let mut machine = Self::resume(program, vec![None; program.global_count()], strand);
         let env = machine.run_root(program.entry());
         machine.envs.push(env);
         machine
+    }
+
+    /// A machine that runs `strand`, reading `globals`.
+    fn resume(program: &'p Program, globals: Vec<Option<Lazy>>, strand: Strand) -> Self {
+        let Strand {
+            tasks,
+            values,
+            envs,
+            calls,
+            context,
+        } = strand;
+        Self {
+            program,
+            tasks,
+            values,
+            envs,
+            calls,
+            context,
+            globals,
+            #[cfg(feature = "cut-check")]
+            cutting: false,
+            #[cfg(feature = "cut-check")]
+            cut_due: false,
+        }
     }
 
     /// Runs `fragment`'s root body, which is run once, at the top level,
     /// and keeps the lazy values of its slots that are globals. The rest of
     /// its slots are kept by what reads them. Returns what its entry node,
     /// if it has one, can read.
-    fn run_root(&mut self, fragment: FragmentId) -> Env<'p> {
+    fn run_root(&mut self, fragment: FragmentId) -> Env {
         let program = self.program;
         let (slots, env) = run(program, fragment, BodyId::ROOT, Vec::new(), &[], &None);
         for (global, slot) in program.fragment_globals(fragment) {
@@ -476,7 +586,14 @@ impl<'p> Machine<'p> {
     }
 
     fn run(mut self) -> Result<Value, EvalError> {
-        while let Some(task) = self.tasks.pop() {
+        loop {
+            #[cfg(feature = "cut-check")]
+            if std::mem::take(&mut self.cut_due) && self.cutting {
+                self.cut_and_rejoin();
+            }
+            let Some(task) = self.tasks.pop() else {
+                break;
+            };
             let failed = match task {
                 Task::Rethrow(error, context) => Err(((*error).clone(), context)),
                 task => self.step(task).map_err(|error| {
@@ -511,7 +628,7 @@ impl<'p> Machine<'p> {
         };
         while let Some(task) = self.tasks.pop() {
             match task {
-                Task::Fill(lazy, need) => {
+                Task::Fill { lazy, need, .. } => {
                     if let Some(span) = need {
                         record(&mut error, TraceStep::Value(span));
                     }
@@ -797,7 +914,21 @@ impl<'p> Machine<'p> {
                 }
             }
             Task::Force(lazy) => self.force(&lazy),
-            Task::Fill(lazy, _) => {
+            #[cfg(feature = "cut-check")]
+            Task::Resume(lazy, need) => self.force_at(&lazy, need),
+            Task::Fill {
+                lazy, values, envs, ..
+            } => {
+                debug_assert_eq!(
+                    self.values.len(),
+                    values as usize + 1,
+                    "a value's work leaves its value on the values it found"
+                );
+                debug_assert_eq!(
+                    self.envs.len(),
+                    envs as usize,
+                    "a value's work leaves the environments it found"
+                );
                 let value = self.values.last().expect("a value was computed");
                 lazy.fill(value.clone());
             }
@@ -880,7 +1011,7 @@ impl<'p> Machine<'p> {
     }
 
     /// The slots the current code can read.
-    fn env(&self) -> &Env<'p> {
+    fn env(&self) -> &Env {
         self.envs.last().expect("code is running")
     }
 
@@ -888,7 +1019,7 @@ impl<'p> Machine<'p> {
     /// run of its own body, and the tasks of a node run while that run's
     /// slots are the current code's.
     fn code(&self) -> &'p Fragment {
-        self.env().code
+        self.program.fragment(self.env().fragment)
     }
 
     /// Arranges for a lazy value to be pushed once the tasks pushed after
@@ -978,7 +1109,9 @@ impl<'p> Machine<'p> {
         let env = self.env();
         let (args, state) = match &node.kind {
             NodeKind::Call { args, .. } => (args, None),
-            NodeKind::CallInPlace { args, state, .. } => (args, Some(env.slot(*state).clone())),
+            NodeKind::CallInPlace { args, state, .. } => {
+                (args, Some(env.slot(program, *state).clone()))
+            }
             _ => unreachable!("only a call calls"),
         };
         let body = program.body(function.body());
@@ -988,7 +1121,7 @@ impl<'p> Machine<'p> {
         }
         inputs.extend(
             args.iter()
-                .map(|arg| arg.map(|slot| env.slot(slot).clone())),
+                .map(|arg| arg.map(|slot| env.slot(program, slot).clone())),
         );
         // A function called through a callable type with fewer parameters
         // takes the defaults of the others, which come before the states
@@ -1284,18 +1417,19 @@ impl<'p> Machine<'p> {
                 _ => unreachable!("the checker guarantees what a loop iterates"),
             },
         };
+        let program = self.program;
         let env = self.env();
         let carried = node
             .initial
             .iter()
-            .map(|slot| env.slot(*slot).clone())
+            .map(|slot| env.slot(program, *slot).clone())
             .collect();
-        let outer = env
-            .code
+        let outer = self
+            .code()
             .body(node.body)
             .outer_captures()
             .iter()
-            .map(|slot| env.slot(*slot).clone())
+            .map(|slot| env.slot(program, *slot).clone())
             .collect();
         self.tasks.push(Task::LoopNext(Box::new(Looping {
             id,
@@ -1429,7 +1563,16 @@ impl<'p> Machine<'p> {
             let outer = std::mem::replace(&mut self.context, context.clone());
             self.tasks.push(Task::Restore(outer));
         }
-        self.tasks.push(Task::Fill(lazy.clone(), need));
+        self.tasks.push(Task::Fill {
+            lazy: lazy.clone(),
+            need,
+            values: height(self.values.len()),
+            envs: height(self.envs.len()),
+        });
+        #[cfg(feature = "cut-check")]
+        {
+            self.cut_due = true;
+        }
     }
 
     /// Pushes a lazy value, after computing it if it has not been.
@@ -1460,9 +1603,9 @@ impl<'p> Machine<'p> {
                 slot,
                 env,
             } => {
-                let fragment = *fragment;
+                let (fragment, body_id) = (*fragment, *body);
                 let code = self.program.fragment(fragment);
-                let body = code.body(*body);
+                let body = code.body(body_id);
                 let (slot, values) = (*slot, std::mem::take(env));
                 let initializer = body
                     .initializer(slot)
@@ -1476,8 +1619,8 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::Eval(initializer));
                 self.envs.push(Env {
                     fragment,
-                    code,
-                    captures: body.captures(slot),
+                    body: body_id,
+                    code: Code::Initializer(slot),
                     values,
                 });
             }
@@ -1527,6 +1670,27 @@ impl<'p> Machine<'p> {
                     self.tasks.push(Task::Fail(error));
                 }
             }
+            // Work set aside, taken up here: on top of this strand's own,
+            // in the place of the value's computation.
+            #[cfg(feature = "cut-check")]
+            State::Suspended { span, work } => {
+                let work = std::mem::replace(
+                    work,
+                    Box::new(Strand {
+                        tasks: Vec::new(),
+                        values: Vec::new(),
+                        envs: Vec::new(),
+                        calls: 0,
+                        context: None,
+                    }),
+                );
+                *state = State::Running(*span);
+                drop(state);
+                self.begin_computing(lazy, need);
+                // Taking work up is not a computation beginning.
+                self.cut_due = false;
+                self.take_up(*work);
+            }
             // A value computed from itself, as a function can do through a
             // binding that calls it. It fails, once the tasks run.
             State::Running(span) => {
@@ -1544,7 +1708,7 @@ impl<'p> Machine<'p> {
         match kind {
             NodeKind::Const(value) => self.values.push(value.clone()),
             NodeKind::Load(slot) => {
-                let lazy = self.env().slot(*slot).clone();
+                let lazy = self.env().slot(self.program, *slot).clone();
                 self.force_at(&lazy, Some(code.node(id).span));
             }
             // Read as a slot is, so that what needed it, and a value that
@@ -1555,7 +1719,7 @@ impl<'p> Machine<'p> {
                 self.force_at(&lazy, Some(code.node(id).span));
             }
             &NodeKind::Bind(function, this) => {
-                let object = self.env().slot(this).clone();
+                let object = self.env().slot(self.program, this).clone();
                 self.tasks.push(Task::Bind(object));
                 self.tasks.push(Task::Eval(function));
             }
@@ -1685,12 +1849,12 @@ impl<'p> Machine<'p> {
     fn start_try(&mut self, id: NodeId, node: &crate::ir::TryNode) {
         let program = self.program;
         let env = self.env();
-        let (fragment, code) = (env.fragment, env.code);
+        let (fragment, code) = (env.fragment, self.code());
         let captured = |body: BodyId| -> Box<[Lazy]> {
             code.body(body)
                 .outer_captures()
                 .iter()
-                .map(|slot| env.slot(*slot).clone())
+                .map(|slot| env.slot(program, *slot).clone())
                 .collect()
         };
         let outer = captured(node.body);
@@ -1871,7 +2035,7 @@ impl<'p> Machine<'p> {
                 let mut items = Vec::with_capacity(list.items.len());
                 for source in &list.items {
                     match *source {
-                        ListSource::Slot(slot) => items.push(env.slot(slot).clone()),
+                        ListSource::Slot(slot) => items.push(env.slot(program, slot).clone()),
                         ListSource::Spread(spread) => {
                             let Value::List(spread) = spreads[spread as usize].plain_ref() else {
                                 unreachable!("the checker guarantees that spreads are lists");
@@ -2018,7 +2182,7 @@ impl<'p> Machine<'p> {
                                 .expect("the checker guarantees the field");
                             spread.fields()[index].clone()
                         }
-                        FieldSource::Slot(slot) => env.slot(slot).clone(),
+                        FieldSource::Slot(slot) => env.slot(program, slot).clone(),
                     })
                     .collect();
                 if object.dynamic.is_empty() {
@@ -2076,7 +2240,7 @@ impl<'p> Machine<'p> {
                                     FieldName::keyed(Key::from_value(keys[key as usize].clone()));
                                 put(
                                     name,
-                                    env.slot(value).clone(),
+                                    env.slot(program, value).clone(),
                                     true,
                                     Some(object.keys[key as usize]),
                                 )?;
@@ -2109,14 +2273,17 @@ impl<'p> Machine<'p> {
                     .outer_captures()
                     .iter()
                     .map(|slot| {
-                        env.slot(SlotRef {
-                            up: slot.up + up,
-                            slot: slot.slot,
-                        })
+                        env.slot(
+                            program,
+                            SlotRef {
+                                up: slot.up + up,
+                                slot: slot.slot,
+                            },
+                        )
                         .clone()
                     })
                     .collect();
-                let this = this.map(|slot| env.slot(slot).clone());
+                let this = this.map(|slot| env.slot(program, slot).clone());
                 let method = code.body(*body).is_method();
                 Ok(Value::Function(Function::new(
                     name.clone(),
@@ -2229,6 +2396,198 @@ impl<'p> Machine<'p> {
     }
 }
 
+/// Cutting a strand at the values it is computing, and taking the work up
+/// again, before anything waits: the check that a strand's work can be
+/// divided at each [`Task::Fill`] and joined again without changing what
+/// it computes. See [`Machine::cut_and_rejoin`].
+#[cfg(feature = "cut-check")]
+pub(crate) mod cut {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// How tall a strand's task stack may be for it to be cut: cutting
+    /// moves every task, so cutting at every value of a strand as tall as
+    /// the deepest tests' would take too long.
+    pub(super) const MAX_TASKS: usize = 2_000;
+
+    /// Counts, over every evaluation in this process.
+    pub(super) static EVALUATIONS: AtomicUsize = AtomicUsize::new(0);
+    pub(super) static CUTS: AtomicUsize = AtomicUsize::new(0);
+    pub(super) static PIECES: AtomicUsize = AtomicUsize::new(0);
+    pub(super) static TOO_TALL: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn count(counter: &AtomicUsize, by: usize) {
+        counter.fetch_add(by, Ordering::Relaxed);
+    }
+
+    /// How many evaluations were compared, how many times a strand was
+    /// cut, how many pieces of work were set aside and taken up, and how
+    /// many times a strand was too tall to cut.
+    pub fn counts() -> [usize; 4] {
+        [&EVALUATIONS, &CUTS, &PIECES, &TOO_TALL].map(|counter| counter.load(Ordering::Relaxed))
+    }
+
+    /// Runs `evaluate` twice, without cutting and with, and panics unless
+    /// both give the same outcome, as `same` compares them. Gives the
+    /// first.
+    pub(super) fn compare<T>(
+        evaluate: impl Fn(bool) -> T,
+        same: impl Fn(&T, &T) -> bool,
+        shown: impl Fn(&T) -> String,
+    ) -> T {
+        let plain = evaluate(false);
+        let cut = evaluate(true);
+        assert!(
+            same(&plain, &cut),
+            "cutting and taking work up changed an outcome:\nplain: {}\ncut:   {}",
+            shown(&plain),
+            shown(&cut)
+        );
+        count(&EVALUATIONS, 1);
+        if std::env::var_os("GCSL2_CUT_CHECK_COUNTS").is_some() {
+            eprintln!("cut-check counts {:?}", counts());
+        }
+        plain
+    }
+}
+
+#[cfg(feature = "cut-check")]
+impl Machine<'_> {
+    /// Cuts the strand at every value it is computing, from the top, and
+    /// takes the work up again: as a strand that waits is to be cut, and
+    /// its work taken up by whatever needs it next, but with nothing to
+    /// wait for, so that the work is taken up at once.
+    ///
+    /// The work above each [`Task::Fill`], up to the next, is that value's
+    /// piece. Each is set aside in its value, with its values and
+    /// environments, the calls under way in it, and the context it runs
+    /// in, and with a task on top that needs the value above it; the
+    /// strand is left with what is below the lowest, and a task that needs
+    /// the lowest value. That task takes the lowest value's piece up, whose
+    /// top task takes up the next, and so on, so the pieces join again in
+    /// the order they were cut.
+    fn cut_and_rejoin(&mut self) {
+        if self.tasks.len() > cut::MAX_TASKS {
+            cut::count(&cut::TOO_TALL, 1);
+            return;
+        }
+        let fills: Vec<usize> = self
+            .tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, task)| matches!(task, Task::Fill { .. }))
+            .map(|(at, _)| at)
+            .collect();
+        if fills.is_empty() {
+            return;
+        }
+        cut::count(&cut::CUTS, 1);
+        cut::count(&cut::PIECES, fills.len());
+        // The value above the piece being cut, which the piece needs next,
+        // and where the piece above it runs.
+        let mut above: Option<(Lazy, Option<Span>)> = None;
+        let mut context = self.context.clone();
+        for at in fills.into_iter().rev() {
+            let mut tasks = self.tasks.split_off(at + 1);
+            let Some(Task::Fill {
+                lazy,
+                need,
+                values,
+                envs,
+            }) = self.tasks.pop()
+            else {
+                unreachable!("found above");
+            };
+            let values = self.values.split_off(values as usize);
+            let envs = self.envs.split_off(envs as usize);
+            // Each call under way has its `Return` on the stack.
+            let calls = tasks
+                .iter()
+                .filter(|task| matches!(task, Task::Return(_)))
+                .count();
+            self.calls -= calls;
+            let base = (self.values.len(), self.envs.len(), self.calls);
+            rebase(&mut tasks, base, false);
+            if let Some((next, need)) = above.take() {
+                tasks.push(Task::Resume(next, need));
+            }
+            lazy.suspend(Strand {
+                tasks,
+                values,
+                envs,
+                calls,
+                context,
+            });
+            // The context the work below runs in is the one a `Restore`
+            // put just below the value's `Fill` goes back to, if the value
+            // was made in another; taking the value up puts a `Restore`
+            // there again.
+            context = match self.tasks.last() {
+                Some(Task::Restore(_)) => {
+                    let Some(Task::Restore(outer)) = self.tasks.pop() else {
+                        unreachable!("looked at above");
+                    };
+                    outer
+                }
+                _ => lazy.context().clone(),
+            };
+            above = Some((lazy, need));
+        }
+        let (lazy, need) = above.expect("a value was cut");
+        self.context = context;
+        self.tasks.push(Task::Resume(lazy, need));
+    }
+
+    /// Takes up `work`, the work of the value whose computation has just
+    /// begun on this strand, cut from another: on top of this strand's
+    /// own work.
+    fn take_up(&mut self, work: Strand) {
+        let Strand {
+            mut tasks,
+            values,
+            envs,
+            calls,
+            context,
+        } = work;
+        rebase(
+            &mut tasks,
+            (self.values.len(), self.envs.len(), self.calls),
+            true,
+        );
+        self.tasks.extend(tasks);
+        self.values.extend(values);
+        self.envs.extend(envs);
+        self.calls += calls;
+        self.context = context;
+    }
+}
+
+/// Moves the heights of the stacks that `tasks` record, as `Fill` and a
+/// `try` record them, by `(values, envs, calls)`: up if `up`, otherwise
+/// down. Work cut from a strand records its heights from where it was
+/// cut, and work taken up from where it is put.
+#[cfg(feature = "cut-check")]
+fn rebase(tasks: &mut [Task], (values, envs, calls): (usize, usize, usize), up: bool) {
+    let shift = |height: usize, by: usize| if up { height + by } else { height - by };
+    for task in tasks {
+        match task {
+            Task::Fill {
+                values: at_values,
+                envs: at_envs,
+                ..
+            } => {
+                *at_values = height(shift(*at_values as usize, values));
+                *at_envs = height(shift(*at_envs as usize, envs));
+            }
+            Task::TryEnd(frame) => {
+                frame.values = shift(frame.values, values);
+                frame.envs = shift(frame.envs, envs);
+                frame.calls = shift(frame.calls, calls);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Starts a run of `body`, a body of `fragment`, given `inputs` for its
 /// first slots and `outer`, the values of the slots around it that its code
 /// can read, as its outer captures list them. An input left out, `None`,
@@ -2236,16 +2595,15 @@ impl<'p> Machine<'p> {
 /// that can read it. Returns its slots, each pending one holding what its
 /// initializer can read, and what its entry node can read. Its values are
 /// made in `context`.
-fn run<'p>(
-    program: &'p Program,
+fn run(
+    program: &Program,
     fragment: FragmentId,
     body: BodyId,
     inputs: Vec<Option<Lazy>>,
     outer: &[Lazy],
     context: &Context,
-) -> (Box<[Lazy]>, Env<'p>) {
-    let fragment_code = program.fragment(fragment);
-    let code = fragment_code.body(body);
+) -> (Box<[Lazy]>, Env) {
+    let code = program.fragment(fragment).body(body);
     debug_assert_eq!(inputs.len(), code.input_count(), "an input for each");
     let outer_captures = code.outer_captures();
     let mut slots: Vec<Lazy> = Vec::with_capacity(code.slot_count());
@@ -2279,14 +2637,18 @@ fn run<'p>(
         }
         slots.push(lazy);
     }
-    let captures = code.entry_captures();
     let env = Env {
         fragment,
-        code: fragment_code,
-        captures,
-        values: capture(captures, &slots, outer_captures, outer),
+        body,
+        code: Code::Entry,
+        values: capture(code.entry_captures(), &slots, outer_captures, outer),
     };
     (slots.into_boxed_slice(), env)
+}
+
+/// The height of a stack, as [`Task::Fill`] records it.
+fn height(len: usize) -> u32 {
+    u32::try_from(len).expect("a stack holds fewer than 2 ** 32 entries")
 }
 
 /// An object of two values, as a call in place gives: its result, then the
