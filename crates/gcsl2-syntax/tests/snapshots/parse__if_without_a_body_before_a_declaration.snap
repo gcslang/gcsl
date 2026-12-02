@@ -1,0 +1,37 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"if x\\nfn second() { 2 }\")"
+---
+Root@0..22
+  ExprStmt@0..4
+    IfExpr@0..4
+      IfKw@0..2 "if"
+      Whitespace@2..3 " "
+      NameRef@3..4
+        Ident@3..4 "x"
+  Whitespace@4..5 "\n"
+  FnDef@5..22
+    FnKw@5..7 "fn"
+    Whitespace@7..8 " "
+    Name@8..14
+      Ident@8..14 "second"
+    ParamList@14..16
+      LParen@14..15 "("
+      RParen@15..16 ")"
+    Whitespace@16..17 " "
+    BlockExpr@17..22
+      LBrace@17..18 "{"
+      Whitespace@18..19 " "
+      ExprStmt@19..20
+        Literal@19..20
+          IntNumber@19..20 "2"
+      Whitespace@20..21 " "
+      RBrace@21..22 "}"
+
+error: expected `{`
+  ╭▸ input:1:5
+  │
+1 │ if x
+  │ ┬─  ━
+  │ │
+  ╰╴`if` needs a block after it

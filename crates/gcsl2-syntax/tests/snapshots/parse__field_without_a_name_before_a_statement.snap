@@ -1,0 +1,41 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"fn first() {\\n    obj.\\n    let z = 3\\n}\")"
+---
+Root@0..37
+  FnDef@0..37
+    FnKw@0..2 "fn"
+    Whitespace@2..3 " "
+    Name@3..8
+      Ident@3..8 "first"
+    ParamList@8..10
+      LParen@8..9 "("
+      RParen@9..10 ")"
+    Whitespace@10..11 " "
+    BlockExpr@11..37
+      LBrace@11..12 "{"
+      Whitespace@12..17 "\n    "
+      ExprStmt@17..21
+        FieldExpr@17..21
+          NameRef@17..20
+            Ident@17..20 "obj"
+          Dot@20..21 "."
+      Whitespace@21..26 "\n    "
+      Binding@26..35
+        LetKw@26..29 "let"
+        Whitespace@29..30 " "
+        Name@30..31
+          Ident@30..31 "z"
+        Whitespace@31..32 " "
+        Eq@32..33 "="
+        Whitespace@33..34 " "
+        Literal@34..35
+          IntNumber@34..35 "3"
+      Whitespace@35..36 "\n"
+      RBrace@36..37 "}"
+
+error: expected a field name after `.`
+  ╭▸ input:2:9
+  │
+2 │     obj.
+  ╰╴        ━

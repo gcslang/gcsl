@@ -1,0 +1,61 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"fn first() {\\n    let xs = [1, 2\\n}\\nfn second() { 2 }\")"
+---
+Root@0..51
+  FnDef@0..33
+    FnKw@0..2 "fn"
+    Whitespace@2..3 " "
+    Name@3..8
+      Ident@3..8 "first"
+    ParamList@8..10
+      LParen@8..9 "("
+      RParen@9..10 ")"
+    Whitespace@10..11 " "
+    BlockExpr@11..33
+      LBrace@11..12 "{"
+      Whitespace@12..17 "\n    "
+      Binding@17..31
+        LetKw@17..20 "let"
+        Whitespace@20..21 " "
+        Name@21..23
+          Ident@21..23 "xs"
+        Whitespace@23..24 " "
+        Eq@24..25 "="
+        Whitespace@25..26 " "
+        ListExpr@26..31
+          LBracket@26..27 "["
+          Literal@27..28
+            IntNumber@27..28 "1"
+          Comma@28..29 ","
+          Whitespace@29..30 " "
+          Literal@30..31
+            IntNumber@30..31 "2"
+      Whitespace@31..32 "\n"
+      RBrace@32..33 "}"
+  Whitespace@33..34 "\n"
+  FnDef@34..51
+    FnKw@34..36 "fn"
+    Whitespace@36..37 " "
+    Name@37..43
+      Ident@37..43 "second"
+    ParamList@43..45
+      LParen@43..44 "("
+      RParen@44..45 ")"
+    Whitespace@45..46 " "
+    BlockExpr@46..51
+      LBrace@46..47 "{"
+      Whitespace@47..48 " "
+      ExprStmt@48..49
+        Literal@48..49
+          IntNumber@48..49 "2"
+      Whitespace@49..50 " "
+      RBrace@50..51 "}"
+
+error: expected `]`
+  ╭▸ input:2:19
+  │
+2 │     let xs = [1, 2
+  │              ┬    ━
+  │              │
+  ╰╴             to close this

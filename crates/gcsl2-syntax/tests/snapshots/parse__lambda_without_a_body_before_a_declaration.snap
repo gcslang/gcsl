@@ -1,0 +1,53 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"let f = (a, b) =>\\nfn second() { 2 }\")"
+---
+Root@0..35
+  Binding@0..18
+    LetKw@0..3 "let"
+    Whitespace@3..4 " "
+    Name@4..5
+      Ident@4..5 "f"
+    Whitespace@5..6 " "
+    Eq@6..7 "="
+    Whitespace@7..8 " "
+    LambdaExpr@8..18
+      ParamList@8..14
+        LParen@8..9 "("
+        Param@9..10
+          Name@9..10
+            Ident@9..10 "a"
+        Comma@10..11 ","
+        Whitespace@11..12 " "
+        Param@12..13
+          Name@12..13
+            Ident@12..13 "b"
+        RParen@13..14 ")"
+      Whitespace@14..15 " "
+      FatArrow@15..17 "=>"
+      Whitespace@17..18 "\n"
+  FnDef@18..35
+    FnKw@18..20 "fn"
+    Whitespace@20..21 " "
+    Name@21..27
+      Ident@21..27 "second"
+    ParamList@27..29
+      LParen@27..28 "("
+      RParen@28..29 ")"
+    Whitespace@29..30 " "
+    BlockExpr@30..35
+      LBrace@30..31 "{"
+      Whitespace@31..32 " "
+      ExprStmt@32..33
+        Literal@32..33
+          IntNumber@32..33 "2"
+      Whitespace@33..34 " "
+      RBrace@34..35 "}"
+
+error: expected an expression
+  ╭▸ input:1:18
+  │
+1 │ let f = (a, b) =>
+  │                ┬─━
+  │                │
+  ╰╴               `=>` needs an expression after it
