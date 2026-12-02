@@ -157,8 +157,9 @@ pub fn run_file_with(
     jobs: &dyn Jobs,
     path: &Path,
 ) -> std::io::Result<Outcome> {
-    let (_, diagnostics, program) = load_and_check(sources, host, options, jobs, path)?;
-    Ok(finish(diagnostics, program))
+    let checked = load_and_check(sources, host, options, jobs, path)?;
+    // What else the request made is let go once the program has run.
+    Ok(finish(checked.diagnostics, checked.program))
 }
 
 /// What a path is, for a tool deciding how to check it: what
@@ -229,21 +230,22 @@ pub fn check_file(
     jobs: &dyn Jobs,
     path: &Path,
 ) -> std::io::Result<CheckedFile> {
-    let (path, diagnostics, _) = load_and_check(sources, host, options, jobs, path)?;
-    Ok(CheckedFile { path, diagnostics })
+    let checked = load_and_check(sources, host, options, jobs, path)?;
+    Ok(CheckedFile {
+        path: checked.path,
+        diagnostics: checked.diagnostics,
+    })
 }
 
 /// Loads and checks the program that running the file at `path` would
-/// run, as [`run_file_with`] and [`check_file`] do: the file's path,
-/// normalized, the problems found, in the order they are shown, and the
-/// program, if it could be built.
+/// run, as [`run_file_with`] and [`check_file`] do.
 fn load_and_check(
     sources: &mut SourceMap,
     host: Arc<dyn Host>,
     options: &Options,
     jobs: &dyn Jobs,
     path: &Path,
-) -> std::io::Result<(PathBuf, Vec<Diagnostic>, Option<gcsl2_runtime::ir::Program>)> {
+) -> std::io::Result<FileChecked> {
     let mut front = files::Front::new(files::Env::new(host, options.clone(), sources));
     let loaded = match load::load(&front, jobs, path) {
         Ok(loaded) => loaded,
@@ -273,7 +275,32 @@ fn load_and_check(
     order.push(prelude_file);
     diagnostics.extend(checked.diagnostics);
     sort_diagnostics(&mut diagnostics, &order);
-    Ok((loaded.path, diagnostics, checked.program))
+    Ok(FileChecked {
+        path: loaded.path,
+        diagnostics,
+        program: checked.program,
+        _request: (front, declared, answers),
+    })
+}
+
+/// A file's program, loaded and checked: what [`load_and_check`] gives.
+struct FileChecked {
+    /// The file's path, normalized.
+    path: PathBuf,
+    /// The problems found, in the order they are shown.
+    diagnostics: Vec<Diagnostic>,
+    /// The program, if it could be built.
+    program: Option<gcsl2_runtime::ir::Program>,
+    /// The request's engine, what it declared and its answers, which a run
+    /// lets go only once the program has run: letting them go before made
+    /// a run of 3,000 directories 2.5% slower, though it does no more
+    /// work, most likely because the program then ran in memory just
+    /// freed rather than in new.
+    _request: (
+        files::Front,
+        Arc<gcsl2_check::Declared>,
+        std::collections::HashMap<gcsl2_check::Definition, Arc<gcsl2_check::CheckedDefinition>>,
+    ),
 }
 
 /// Runs `program`, unless `diagnostics`, the problems found before it
