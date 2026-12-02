@@ -511,6 +511,41 @@ pub(crate) struct Strand {
 }
 
 impl Strand {
+    /// Takes out the lazy values it holds that hold the rest of a chain:
+    /// the value its top task needs next, if it is work cut from a strand
+    /// that needs the value above it, the slots its code reads, and the
+    /// parts of the values it has computed. So a chain of suspended
+    /// values, each holding the next, as both the value its work needs and
+    /// a slot its code reads, is dropped without recursing. See
+    /// [`crate::lazy::dismantle`].
+    pub(crate) fn take_next(&mut self) -> Vec<Lazy> {
+        let mut taken = Vec::new();
+        if let Some(Task::Resume(..)) = self.tasks.last() {
+            let Some(Task::Resume(lazy, _)) = self.tasks.pop() else {
+                unreachable!("looked at above");
+            };
+            taken.push(lazy);
+        }
+        for env in &mut self.envs {
+            taken.extend(std::mem::take(&mut env.values).into_vec());
+        }
+        for value in std::mem::take(&mut self.values) {
+            taken.extend(value.into_parts());
+        }
+        taken
+    }
+
+    /// Records that the `try`s it is running will never finish: a run
+    /// dropped between its steps lets them go, so that they catch nothing
+    /// more, as a `try` that has finished.
+    pub(crate) fn abandon(&self) {
+        for task in &self.tasks {
+            if let Task::TryEnd(frame) = task {
+                frame.activation.finish();
+            }
+        }
+    }
+
     /// A strand with nothing to do.
     fn empty() -> Self {
         Strand {

@@ -241,11 +241,8 @@ impl Drop for State {
             State::Operation { args, .. } => {
                 dismantle(std::mem::take(args).into_iter().map(|arg| arg.0).collect());
             }
-            State::Running { .. }
-            | State::Suspended { .. }
-            | State::Done
-            | State::Failed(_)
-            | State::Refused(_) => {}
+            State::Suspended { work, .. } => dismantle(work.take_next()),
+            State::Running { .. } | State::Done | State::Failed(_) | State::Refused(_) => {}
         }
     }
 }
@@ -540,8 +537,10 @@ impl fmt::Debug for Lazy {
 /// nested however deeply, or a chain of pending values however long,
 /// cannot overflow the stack. Each lazy value that only these hold has what
 /// it holds taken out before it is dropped, so that its own `drop` has
-/// nothing to do: a computed object's fields, a computed list's items, or
-/// a pending value's environment.
+/// nothing to do: a computed object's fields, a computed list's items, a
+/// pending value's environment, or the value the work of a suspended value
+/// needs next, which a chain of suspended values holds each by the one
+/// before.
 pub(crate) fn dismantle(mut values: Vec<Lazy>) {
     while let Some(value) = values.pop() {
         let Ok(mut cell) = Arc::try_unwrap(value.0) else {
@@ -564,11 +563,8 @@ pub(crate) fn dismantle(mut values: Vec<Lazy>) {
             State::Operation { args, .. } => {
                 values.extend(std::mem::take(args).into_iter().map(|arg| arg.0));
             }
-            State::Done
-            | State::Running { .. }
-            | State::Suspended { .. }
-            | State::Failed(_)
-            | State::Refused(_) => {}
+            State::Suspended { work, .. } => values.extend(work.take_next()),
+            State::Done | State::Running { .. } | State::Failed(_) | State::Refused(_) => {}
         }
     }
 }

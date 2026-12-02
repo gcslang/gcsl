@@ -30,6 +30,17 @@ pub struct Run {
     strand: Option<Strand>,
 }
 
+/// Dropping a run abandons it: the work of each value it was computing
+/// stays in the value, for any run that needs it, and the `try`s of its
+/// own work, below them, finish.
+impl Drop for Run {
+    fn drop(&mut self) {
+        if let Some(strand) = &self.strand {
+            strand.abandon();
+        }
+    }
+}
+
 /// Why a step of a [`Run`] stopped.
 #[derive(Debug)]
 pub enum RunStop {
@@ -68,5 +79,229 @@ impl Run {
                 RunStop::Waiting(vec![demand])
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::int::Int;
+    use crate::ir::{ArithOp, CmpKind, CmpOp, NodeKind, NumKind, Program, ProgramBuilder, SlotRef};
+    use crate::operation::tests::{
+        Deferred, ERROR, Host, call, declare, drive, failed, failed_type, int, outcome, place,
+        string, try_catch,
+    };
+    use crate::types::RtType;
+    use crate::{Need, RawAnswer};
+
+    /// A host whose one operation answers `1`.
+    fn answering_one() -> Arc<Host> {
+        Host::new(vec![vec![]], |_| RawAnswer::Value(Value::Int(Int::from(1))))
+    }
+
+    /// A program whose value is the last of `count` values, each one more
+    /// than the one before, the first of which is `read()`: so a chain of
+    /// values each needing the next, which waits at its end.
+    fn chain_of_waits(count: usize) -> Program {
+        let mut builder = ProgramBuilder::new();
+        let read = declare(&mut builder, "read", false, vec![], RtType::Int, vec![]);
+        let first = call(&mut builder, SlotRef::local(read), &[], 10);
+        let mut last = builder.slot(first);
+        for _ in 0..count {
+            let load = builder.add(NodeKind::Load(SlotRef::local(last)), place(20));
+            let one = int(&mut builder, 1);
+            let next = builder.add(
+                NodeKind::Arith(ArithOp::Add, NumKind::Int, load, one),
+                place(30),
+            );
+            last = builder.slot(next);
+        }
+        let root = builder.add(NodeKind::Load(SlotRef::local(last)), place(40));
+        builder.finish(root)
+    }
+
+    /// Runs `body` on a thread with a stack of 256 KiB: too small for code
+    /// that recurses once for each of ten thousand values.
+    fn on_a_small_stack(body: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(body)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn a_long_chain_of_values_that_wait_is_cut_and_taken_up_without_recursing() {
+        on_a_small_stack(|| {
+            let later = Deferred::new(answering_one());
+            let graph = Arc::new(Graph::with_operations(
+                chain_of_waits(10_000),
+                later.clone(),
+            ));
+            let mut run = Run::new(graph);
+            let (outcome, stops) = drive(&mut run, |_| {
+                later.give();
+            });
+            assert_eq!(outcome.unwrap().to_string(), "10001");
+            assert_eq!(stops, 1);
+        });
+    }
+
+    #[test]
+    fn a_long_chain_of_values_that_wait_is_dropped_without_recursing() {
+        on_a_small_stack(|| {
+            let later = Deferred::new(answering_one());
+            let graph = Arc::new(Graph::with_operations(chain_of_waits(10_000), later));
+            let mut run = Run::new(graph);
+            assert!(matches!(run.step(), RunStop::Waiting(_)));
+            // The run, and the graph's values with it, holding the work of
+            // each value of the chain.
+            drop(run);
+        });
+    }
+
+    #[test]
+    fn a_deep_recursion_that_waits_at_its_bottom_is_taken_up_again() {
+        // fn f(n) = if n == 0 { read() } else { let r = f(n - 1); r + 1 }
+        // and the program's value `f(10000)`: each call needs its own value
+        // `r`, so the strand is cut into a piece for each call, holding the
+        // call's return.
+        let mut builder = ProgramBuilder::new();
+        let read = declare(&mut builder, "read", false, vec![], RtType::Int, vec![]);
+        let body = builder.begin_body(1);
+        let n = SlotRef::local(builder.input(0));
+        let load_n = builder.add(NodeKind::Load(n), place(0));
+        let zero = int(&mut builder, 0);
+        let done = builder.add(
+            NodeKind::Compare(CmpOp::Eq, CmpKind::Int, load_n, zero),
+            place(0),
+        );
+        let bottom = call(&mut builder, SlotRef { up: 1, slot: read }, &[], 10);
+        let load_n = builder.add(NodeKind::Load(n), place(0));
+        let one = int(&mut builder, 1);
+        let less = builder.add(
+            NodeKind::Arith(ArithOp::Sub, NumKind::Int, load_n, one),
+            place(0),
+        );
+        // The function refers to itself by making itself again, from the
+        // slots around it.
+        let itself = builder.add(
+            NodeKind::Closure {
+                body,
+                up: 1,
+                name: "f".into(),
+                this: None,
+            },
+            place(0),
+        );
+        let itself = builder.slot(itself);
+        let deeper = call(&mut builder, SlotRef::local(itself), &[less], 50);
+        let r = builder.slot(deeper);
+        let load_r = builder.add(NodeKind::Load(SlotRef::local(r)), place(60));
+        let one = int(&mut builder, 1);
+        let more = builder.add(
+            NodeKind::Arith(ArithOp::Add, NumKind::Int, load_r, one),
+            place(0),
+        );
+        let entry = builder.add(
+            NodeKind::If {
+                condition: done,
+                branches: [bottom, more],
+            },
+            place(0),
+        );
+        builder.set_entry(body, entry);
+        builder.end_body();
+        let closure = builder.add(
+            NodeKind::Closure {
+                body,
+                up: 0,
+                name: "f".into(),
+                this: None,
+            },
+            place(0),
+        );
+        let f = builder.slot(closure);
+        let depth = int(&mut builder, 10_000);
+        let root = call(&mut builder, SlotRef::local(f), &[depth], 70);
+        let value = outcome(builder.finish(root), answering_one()).unwrap();
+        assert_eq!(value.to_string(), "10001");
+    }
+
+    #[test]
+    fn a_run_dropped_while_it_waits_leaves_its_work_for_another_run() {
+        // `let x = read() + 1`, a slot of the program's top, which every run
+        // shares, and the program's value `x`.
+        let mut builder = ProgramBuilder::new();
+        let read = declare(&mut builder, "read", false, vec![], RtType::Int, vec![]);
+        let made = call(&mut builder, SlotRef::local(read), &[], 10);
+        let one = int(&mut builder, 1);
+        let sum = builder.add(
+            NodeKind::Arith(ArithOp::Add, NumKind::Int, made, one),
+            place(0),
+        );
+        let x = builder.slot(sum);
+        let root = builder.add(NodeKind::Load(SlotRef::local(x)), place(20));
+        let host = answering_one();
+        let later = Deferred::new(host.clone());
+        let graph = Arc::new(Graph::with_operations(builder.finish(root), later.clone()));
+        let mut first = Run::new(graph.clone());
+        let RunStop::Waiting(waited) = first.step() else {
+            panic!("the first run waits");
+        };
+        drop(first);
+        // A second run waits for the same call, which is not issued again.
+        let mut second = Run::new(graph);
+        let RunStop::Waiting(again) = second.step() else {
+            panic!("the second run waits too");
+        };
+        assert_eq!(again[0].call, waited[0].call);
+        assert_eq!(later.give(), 1);
+        let RunStop::Finished(outcome) = second.step() else {
+            panic!("the second run takes the work up and finishes it");
+        };
+        assert_eq!(outcome.unwrap().to_string(), "2");
+        assert_eq!(host.calls(), ["read()"]);
+    }
+
+    #[test]
+    fn a_try_cut_in_shared_work_catches_on_the_run_that_takes_it_up() {
+        // `let g = try fail("x") catch 0`, a slot of the program's top, and
+        // the program's value `g`. The first run begins `g`, and so the
+        // `try`, and is dropped while it waits; the second finishes both.
+        let mut builder = ProgramBuilder::new();
+        builder.set_error_family(ERROR);
+        let fail = declare(
+            &mut builder,
+            "fail",
+            false,
+            vec![RtType::String],
+            RtType::Int,
+            vec![failed_type()],
+        );
+        let tried = try_catch(
+            &mut builder,
+            |builder| {
+                let x = string(builder, "x");
+                call(builder, SlotRef { up: 1, slot: fail }, &[x], 10)
+            },
+            0,
+        );
+        let g = builder.slot(tried);
+        let root = builder.add(NodeKind::Load(SlotRef::local(g)), place(20));
+        let later = Deferred::new(Host::new(vec![vec![Need::Complete]], |_| {
+            RawAnswer::Error(failed("it failed"))
+        }));
+        let graph = Arc::new(Graph::with_operations(builder.finish(root), later.clone()));
+        let mut first = Run::new(graph.clone());
+        assert!(matches!(first.step(), RunStop::Waiting(_)));
+        drop(first);
+        assert_eq!(later.give(), 1);
+        let mut second = Run::new(graph);
+        let RunStop::Finished(outcome) = second.step() else {
+            panic!("the second run finishes");
+        };
+        assert_eq!(outcome.unwrap().to_string(), "0");
     }
 }
