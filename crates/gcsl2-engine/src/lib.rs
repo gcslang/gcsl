@@ -353,7 +353,7 @@ use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{BuildHasher, Hash};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
 pub use cycle::{Cycle, Participant};
@@ -435,6 +435,9 @@ pub struct Engine<E> {
     waits: Mutex<HashMap<u64, Wait>>,
     /// How much weight of questions a runner may hold at once.
     max_depth: usize,
+    /// How many times a request has asked for a far end first, after
+    /// being cut short: see [`Engine::take_restarts`].
+    restarts: AtomicUsize,
 }
 
 /// A table of questions of one type, as the engine keeps it.
@@ -736,6 +739,7 @@ impl<E: Send + Sync + 'static> Engine<E> {
                 .collect(),
             waits: Mutex::new(HashMap::new()),
             max_depth: MAX_DEPTH,
+            restarts: AtomicUsize::new(0),
         }
     }
 
@@ -754,6 +758,13 @@ impl<E: Send + Sync + 'static> Engine<E> {
     /// The current revision, which each change to an input starts.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// How many times a request has been cut short, and asked for the
+    /// question it was cut short at first, since this was last asked: what
+    /// the depth budget costs.
+    pub fn take_restarts(&self) -> usize {
+        self.restarts.swap(0, Ordering::Relaxed)
     }
 
     /// The answer to `question`, from outside any computation: computed,
@@ -784,6 +795,7 @@ impl<E: Send + Sync + 'static> Engine<E> {
                     path.truncate(path.len() - cut.path.len());
                 }
                 Err(_) => {
+                    self.restarts.fetch_add(1, Ordering::Relaxed);
                     let cut = lock(&runner.far)
                         .take()
                         .and_then(|cut| cut.downcast::<Cut<E>>().ok())
