@@ -678,6 +678,7 @@ impl Strand {
         };
         Strand {
             tasks,
+            calls: needed.calls,
             ..Strand::empty()
         }
     }
@@ -705,6 +706,9 @@ pub(crate) struct Needed {
     pub(crate) complete: bool,
     /// The code that needs it, if a trace would say.
     pub(crate) need: Option<Span>,
+    /// How many calls are under way where it was found, so that a strand
+    /// that computes it can call as deep as the strand that found it could.
+    pub(crate) calls: usize,
     /// What needed it, as the steps of a trace would say.
     pub(crate) below: Below,
 }
@@ -764,14 +768,21 @@ fn marks(tasks: &[Task]) -> impl Iterator<Item = Mark> + '_ {
 
 /// The values `marks`, a stopped strand's from the top, say it will need,
 /// the next first, each with what needed it: the steps of `marks` below it,
-/// then those `below` the strand.
-fn needed(marks: impl IntoIterator<Item = Mark>, below: &Below) -> Vec<Needed> {
+/// then those `below` the strand. `calls` is how many calls are under way
+/// below every mark.
+fn needed(marks: impl IntoIterator<Item = Mark>, below: &Below, calls: usize) -> Vec<Needed> {
     let mut steps = Vec::new();
     let mut found = Vec::new();
+    let mut calls_above = 0;
     for mark in marks {
         match mark {
-            Mark::Step(step) => steps.push(step),
-            Mark::Needed(lazy, complete, need) => found.push((lazy, complete, need, steps.len())),
+            Mark::Step(step) => {
+                calls_above += usize::from(matches!(step, TraceStep::Call(_)));
+                steps.push(step);
+            }
+            Mark::Needed(lazy, complete, need) => {
+                found.push((lazy, complete, need, steps.len(), calls_above));
+            }
         }
     }
     if found.is_empty() {
@@ -781,10 +792,11 @@ fn needed(marks: impl IntoIterator<Item = Mark>, below: &Below) -> Vec<Needed> {
     let steps: Arc<[TraceStep]> = steps.into();
     found
         .into_iter()
-        .map(|(lazy, complete, need, start)| Needed {
+        .map(|(lazy, complete, need, start, above)| Needed {
             lazy,
             complete,
             need,
+            calls: calls + calls_above - above,
             below: Below {
                 steps: Some(steps.clone()),
                 start,
@@ -849,9 +861,14 @@ pub(crate) struct Machine<'p> {
     /// which to hand to another strand.
     #[cfg(feature = "cut-check")]
     handed: usize,
-    /// Whether it hands pieces to another strand: not if it is that strand.
+    /// Whether it hands pieces to another strand, and computes what it will
+    /// need on strands of their own: not if it is such a strand.
     #[cfg(feature = "cut-check")]
     hands: bool,
+    /// How many cuts it has made, for choosing at which to compute what it
+    /// will need on strands of their own.
+    #[cfg(feature = "cut-check")]
+    helping: usize,
 }
 
 impl<'p> Machine<'p> {
@@ -901,6 +918,8 @@ impl<'p> Machine<'p> {
             handed: 0,
             #[cfg(feature = "cut-check")]
             hands: true,
+            #[cfg(feature = "cut-check")]
+            helping: 0,
         }
     }
 
@@ -958,10 +977,7 @@ impl<'p> Machine<'p> {
                 }
                 // Found before cutting, which puts the tasks of each value's
                 // work in the value.
-                let marks = std::mem::take(&mut self.found)
-                    .into_iter()
-                    .chain(marks(&self.tasks));
-                let found = needed(marks, &self.below);
+                let found = self.needed();
                 self.cut();
                 let strand = Strand {
                     tasks: std::mem::take(&mut self.tasks),
@@ -1089,6 +1105,24 @@ impl<'p> Machine<'p> {
             }
         }
         Err(error)
+    }
+
+    /// What the strand, about to stop, will certainly need when it goes on:
+    /// see [`Needed`]. Found before it is cut, which puts the tasks of each
+    /// value's work in the value; with what was found in the work set aside
+    /// that it waits for, above its own tasks.
+    fn needed(&mut self) -> Vec<Needed> {
+        // Each call under way has its `Return` on the stack, but those the
+        // strand began with.
+        let returns = self
+            .tasks
+            .iter()
+            .filter(|task| matches!(task, Task::Return(_)))
+            .count();
+        let marks = std::mem::take(&mut self.found)
+            .into_iter()
+            .chain(marks(&self.tasks));
+        needed(marks, &self.below, self.calls - returns)
     }
 
     /// Arranges for each of `steps`, steps of ordered code set aside, to be
@@ -2418,7 +2452,7 @@ impl<'p> Machine<'p> {
             // waits for is settled. Otherwise this strand waits too, for the
             // call at the end of the chain of values each waiting for the
             // next.
-            State::Suspended { work, span } => {
+            State::Suspended { work, span, .. } => {
                 let known = self.ready.last().is_some_and(|ready| ready.same(lazy));
                 if known {
                     self.ready.pop();
@@ -2548,17 +2582,25 @@ impl<'p> Machine<'p> {
 
     /// Takes up the work of `lazy`, which was suspended and whose wait is
     /// settled, unless another strand has since: then needs it as anything
-    /// else does. The code at `need`, if given, needs it.
+    /// else does. The code at `need`, if given, needs it; but a failure in
+    /// the work records what needed the value when its computation began,
+    /// as it would have, had the work not been set aside.
     fn take_up_value(&mut self, lazy: &Lazy, need: Option<Span>) {
         let mut state = lazy.lock();
-        let State::Suspended { span, work } = &mut *state else {
+        let State::Suspended {
+            span,
+            work,
+            need: began,
+        } = &mut *state
+        else {
             drop(state);
             return self.force_at(lazy, need);
         };
         let work = std::mem::replace(work, Box::new(Strand::empty()));
+        let began = *began;
         *state = State::running(*span, self.run);
         drop(state);
-        self.begin_computing(lazy, need);
+        self.begin_computing(lazy, began);
         // Taking work up is not a computation beginning.
         #[cfg(feature = "cut-check")]
         {
@@ -3323,6 +3365,7 @@ pub(crate) mod cut {
     pub(super) static TALLEST: AtomicUsize = AtomicUsize::new(0);
     pub(super) static HANDED: AtomicUsize = AtomicUsize::new(0);
     pub(super) static HANDED_TO_THREADS: AtomicUsize = AtomicUsize::new(0);
+    pub(super) static HELPED: AtomicUsize = AtomicUsize::new(0);
 
     pub(super) fn count(counter: &AtomicUsize, by: usize) {
         counter.fetch_add(by, Ordering::Relaxed);
@@ -3333,8 +3376,9 @@ pub(crate) mod cut {
     /// many times a strand taller than [`MAX_TASKS`] was not cut, how many
     /// times one was, and how tall the tallest cut was; and how many times
     /// a piece was taken up by another strand, and of those how many on
-    /// another thread.
-    pub fn counts() -> [usize; 8] {
+    /// another thread; and how many values a strand will need were computed
+    /// first on a strand of their own.
+    pub fn counts() -> [usize; 9] {
         [
             &EVALUATIONS,
             &CUTS,
@@ -3344,6 +3388,7 @@ pub(crate) mod cut {
             &TALLEST,
             &HANDED,
             &HANDED_TO_THREADS,
+            &HELPED,
         ]
         .map(|counter| counter.load(Ordering::Relaxed))
     }
@@ -3398,7 +3443,17 @@ impl Machine<'_> {
         }
         self.begun_since_cut = 0;
         let calls = self.calls;
+        // Every second cut, the values the strand will certainly need are
+        // computed first, each on a strand of its own, as a run computes
+        // them while its strand waits.
+        self.helping += 1;
+        let needed = if self.hands && self.helping.is_multiple_of(2) {
+            self.needed()
+        } else {
+            Vec::new()
+        };
         let cut = self.cut();
+        self.help(needed);
         if cut.is_empty() {
             return;
         }
@@ -3453,6 +3508,29 @@ impl Machine<'_> {
             other();
         }
         cut::count(&cut::HANDED, 1);
+    }
+
+    /// Computes each of `needed` on a strand of its own, after this one
+    /// was cut, as [`crate::Run`] does, and lets the strand go: what it
+    /// computes, or fails, stays in the values, where this strand finds it.
+    fn help(&self, needed: Vec<Needed>) {
+        let mut begun = std::collections::HashSet::new();
+        for wanted in needed {
+            if wanted.lazy.computed().is_some() || !begun.insert(wanted.lazy.address()) {
+                continue;
+            }
+            // It cuts as this one does, but hands nothing on and helps no
+            // further, which would nest the strands on this thread's stack.
+            let mut machine = Machine::needing(self.graph, wanted, self.line.clone());
+            machine.cutting = true;
+            machine.hands = false;
+            let stopped = machine.run_until_stopped();
+            assert!(
+                matches!(stopped, Stopped::Finished(_)),
+                "the cut check's programs answer every call at once"
+            );
+            cut::count(&cut::HELPED, 1);
+        }
     }
 }
 
@@ -3523,13 +3601,14 @@ impl Machine<'_> {
             if let Some((next, need, step)) = above.take() {
                 tasks.push(Task::Resume(next, need, step));
             }
-            let waited = lazy.suspend(Strand {
+            let work = Strand {
                 tasks,
                 values,
                 envs,
                 calls,
                 context,
-            });
+            };
+            let waited = lazy.suspend(work, need);
             self.finished(waited);
             // The context the work below runs in is the one a `Restore`
             // put just below the value's `Fill` goes back to, if the value

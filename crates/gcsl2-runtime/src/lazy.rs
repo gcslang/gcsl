@@ -258,10 +258,14 @@ pub(crate) enum State {
     /// the strand computing it was cut here, and its work is kept, to be
     /// taken up by the next strand that needs the value. The work's top
     /// task says what it waits for, if anything: see
-    /// [`crate::eval::Strand`].
+    /// [`crate::eval::Strand`]. `need` is the code that needed it when its
+    /// computation began, if a trace says: whichever strand takes the work
+    /// up, a failure in it has the trace it would have had, had it not
+    /// been set aside.
     Suspended {
         span: Span,
         work: Box<crate::eval::Strand>,
+        need: Option<Span>,
     },
     /// Computed: its value is the cell's.
     Done,
@@ -504,8 +508,9 @@ impl Lazy {
 
     /// Sets aside `work`, the work of computing it, cut from the strand
     /// that was computing it, for the next strand that needs it to take up.
-    /// Returns whether a run waits for it.
-    pub(crate) fn suspend(&self, work: crate::eval::Strand) -> bool {
+    /// The code at `need` needed it when its computation began. Returns
+    /// whether a run waits for it.
+    pub(crate) fn suspend(&self, work: crate::eval::Strand, need: Option<Span>) -> bool {
         let mut state = self.lock();
         let State::Running { span, waited, .. } = *state else {
             unreachable!("only a value being computed has work to set aside");
@@ -513,6 +518,7 @@ impl Lazy {
         *state = State::Suspended {
             span,
             work: Box::new(work),
+            need,
         };
         waited
     }
