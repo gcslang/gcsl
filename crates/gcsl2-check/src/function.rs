@@ -812,6 +812,7 @@ impl Checker<'_> {
         {
             let binding = self.defs[id.0].binding;
             self.note_extern_use(crate::ExternKind::Fn, binding, at);
+            self.operation_used = Some(at);
         }
         match self.defs[id.0].state.clone() {
             DefState::Checked { body, ty } => Some((body, ty)),
@@ -2764,8 +2765,20 @@ impl Checker<'_> {
         // So can a method whose call checks what it is given.
         let method_callee = matches!(callee_expr, Expr::Field(_)).then_some(callee_span);
         let outer_method_callee = std::mem::replace(&mut self.method_callee, method_callee);
+        self.operation_used = None;
         let callee = self.expr(&callee_expr);
         self.method_callee = outer_method_callee;
+        // Whether it is an `extern fn`, used where its name is written: a
+        // method's use covers the value it is read from too.
+        let callee_name = match &callee_expr {
+            Expr::Name(name) => Some(name.syntax().text_range()),
+            Expr::Field(field) => field.field().map(|name| name.syntax().text_range()),
+            _ => None,
+        };
+        self.callee_operation = self.operation_used.take().is_some_and(|at| {
+            callee_name
+                .is_some_and(|name| at.range.contains_range(name) && at.range.end() == name.end())
+        });
         if self.recorder.is_some() {
             self.note_callee(&callee_expr);
         }
@@ -2913,6 +2926,7 @@ impl Checker<'_> {
         span: Span,
     ) -> Typed {
         let callee_binding = self.callee_binding.take();
+        let callee_operation = std::mem::take(&mut self.callee_operation);
         if let Some(def) = callee_binding.and_then(|binding| self.scopes.bindings[binding.0].def) {
             self.note_def_call(def);
         }
@@ -3016,8 +3030,31 @@ impl Checker<'_> {
             let call_only = is_call_only(param);
             let mut state = StateArg::Unchanged;
             self.last_given = None;
-            let (slot, fine, left_out) =
+            let given_span = match &given {
+                Given::One(arg) => Some(self.span(arg.syntax())),
+                Given::Block(block) => Some(self.span(block.syntax())),
+                Given::Nothing | Given::Rest(_) => None,
+            };
+            let (slot, mut fine, left_out) =
                 self.give(param, given, &mut spreads, call_only, &mut state);
+            // A host runs a callable it is given by a request of its own, so
+            // a change it made to its caller's bindings could not come back.
+            if callee_operation && let (StateArg::Changes(changed), Some(at)) = (&state, given_span)
+            {
+                let names: Vec<String> = changed
+                    .iter()
+                    .map(|(id, _)| quoted(&self.scopes.bindings[id.0].name))
+                    .collect();
+                self.report(
+                    Diagnostic::error(
+                        "a lambda that changes its caller's bindings cannot be given to an operation",
+                        at,
+                    )
+                    .with_primary_label(format!("this changes {}", names.join(", ")))
+                    .with_note("a host runs a callable it is given by a request of its own, so what the lambda changes could not come back"),
+                );
+                fine = false;
+            }
             given_args.push(
                 self.last_given
                     .take()

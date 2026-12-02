@@ -65,7 +65,8 @@ failures! {
     a_call_with_no_host: "extern fn now(): Int\nx = now() + 1",
     a_method_call_with_no_host: "extern type Handle\nextern fn open(path: String): Handle\nimpl Handle {\n    extern fn read() -> String\n}\nx = open(\"a\").read()",
     // A trait's member written `-> {}` requires a method that gives `{}`.
-    trait_member_that_gives_nothing_is_required: "type Writer = trait {\n    fn write(text: String) -> {}\n}\nimpl Writer for Int {}\nx = 1",
+    a_lambda_that_changes_its_callers_bindings_given_to_an_operation: "extern type Handle\nextern fn each(xs: List<Int>, f: (Int): {}): {}\nimpl Handle {\n    extern fn visit(f: (Int): {}): {}\n}\nfn sum(h: Handle): Int {\n    let mut count = 0\n    let _a = each([1, 2], x => count += x)\n    let _b = each([3]) { x => count += x }\n    let _c = h.visit(x => count += x)\n    let _d = each([4], _x => {})\n    count\n}\nx = 1",
+    trait_member_that_gives_nothing_is_required:"type Writer = trait {\n    fn write(text: String) -> {}\n}\nimpl Writer for Int {}\nx = 1",
 }
 
 #[test]
@@ -275,14 +276,15 @@ fn an_extern_fn_is_lowered_to_a_body_whose_entry_is_its_operation() {
 /// gives its value and, as it was given, the state a call-only one
 /// carries, so that the code that calls it is lowered as for any other
 /// definition. The operation's entry then reads the value from a slot.
+/// A lambda given to it cannot change its caller's bindings: see
+/// `a_lambda_that_changes_its_callers_bindings_given_to_an_operation`.
 #[test]
 fn an_extern_fn_takes_callables_as_any_definition_does() {
     let text = "extern fn each(xs: List<Int>, f: (Int): {}): {}
 extern fn sealed<R>(escaping body: (): R): R
 fn twice(): Int {
-    let mut count = 0
-    let _done = each([1, 2], x => count += x)
-    sealed(() => 2) + count
+    let _done = each([1, 2], _x => {})
+    sealed(() => 2)
 }
 x = twice
 ";

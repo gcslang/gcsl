@@ -61,6 +61,21 @@ instead.
 A callable parameter of an `extern fn` is call-only unless it's written
 `escaping`, as any function's is. See [Functions](~gcsl2/language/functions).
 
+A lambda given to an operation can't change bindings of the code it's
+written in. A host runs a callable it's given separately from the code
+that called the operation, so a change could never come back. Giving such
+a lambda is an error:
+
+```gcsl
+extern fn each(xs: List<Int>, f: (Int): {}): {}
+
+fn sum(): Int {
+    let mut count = 0
+    let _done = each([1, 2], x => count += x)   # error: it changes `count`
+    count
+}
+```
+
 ### Methods
 
 An `extern fn` written in an `impl` block is a method, called on a value

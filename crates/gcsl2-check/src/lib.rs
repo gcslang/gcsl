@@ -868,6 +868,8 @@ impl Checker<'_> {
             changed_defs: Vec::new(),
             guard_facts: None,
             callee_binding: None,
+            operation_used: None,
+            callee_operation: false,
             body_kinds: Vec::new(),
             body_fails: Vec::new(),
             reported_in: Vec::new(),
@@ -1097,6 +1099,8 @@ impl Checker<'_> {
             changed_defs: Vec::new(),
             guard_facts: None,
             callee_binding: None,
+            operation_used: None,
+            callee_operation: false,
             body_kinds: if answering {
                 Vec::new()
             } else {
@@ -1507,6 +1511,10 @@ pub(crate) struct Checker<'a> {
     guard_facts: Option<Vec<flow::Fact>>,
     /// The binding a call's callee names, if it is a name.
     callee_binding: Option<block::BindingId>,
+    /// Where an `extern fn` was last used, as a call's callee is checked.
+    operation_used: Option<Span>,
+    /// Whether a call's callee is an `extern fn`, an operation.
+    callee_operation: bool,
     /// What each body that is not a function's is, by the body's number.
     body_kinds: Vec<Option<failure::BodyKind>>,
     /// What is known about whether each body's nodes can fail, by the

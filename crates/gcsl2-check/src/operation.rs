@@ -28,6 +28,14 @@
 //! Both are declared at the top level of a file, or, for an `extern fn`,
 //! in an `impl` there.
 //!
+//! A lambda given to an operation's call-only parameter cannot change its
+//! caller's bindings, as one given to a definition's can: a host runs a
+//! callable it is given by a request of its own, so a change could not come
+//! back. A call of an `extern fn` that is given one is refused, at the
+//! lambda ([`Checker::call_value`]). A call-only parameter of the caller's
+//! own, passed on to an operation, is not refused: its state is given back
+//! as it was given.
+//!
 //! # Uses
 //!
 //! Each place an `extern` declaration is used, a reference to an `extern
