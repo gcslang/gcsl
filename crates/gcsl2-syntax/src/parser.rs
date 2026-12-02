@@ -3310,8 +3310,13 @@ impl Parser<'_> {
                 }
                 _ => {
                     self.report_with(|p| {
+                        let note = if p.current() == K::Eof {
+                            "a string can span lines, so it runs to the end of the file"
+                        } else {
+                            "a string can span lines, but one never closed is taken to end with its line"
+                        };
                         Diagnostic::error("this string is never closed", p.span(open))
-                            .with_note("a string can span lines, so it runs to the end of the file")
+                            .with_note(note)
                     });
                     break;
                 }
