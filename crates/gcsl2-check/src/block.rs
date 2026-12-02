@@ -340,6 +340,7 @@ impl Checker<'_> {
     /// reported.
     pub(crate) fn declare_name(&mut self, name: Arc<str>, id: BindingId, private: bool) {
         let file = self.file;
+        let unit = self.unit_at(self.scopes.scopes.len() - 1);
         let scope = self.scopes.scopes.last().expect("a block is being checked");
         if scope.unit {
             let clash = if private {
@@ -349,11 +350,13 @@ impl Checker<'_> {
                     .copied()
                     .filter(|other| self.scopes.bindings[other.0].name_span.file != file)
             } else {
-                scope
-                    .private
+                // The first other file, in the unit's order, that declares
+                // it privately, whatever the files are numbered.
+                let files = unit.map_or(&[][..], |unit| &self.modules.unit(unit).files[..]);
+                files
                     .iter()
-                    .filter(|(other, _)| **other != file)
-                    .find_map(|(_, names)| names.get(&name).copied())
+                    .filter(|other| other.file != file)
+                    .find_map(|other| scope.private.get(&other.file)?.get(&name).copied())
             };
             if let Some(other) = clash {
                 let first = self.scopes.bindings[other.0].name_span;

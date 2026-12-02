@@ -285,6 +285,44 @@ fn a_private_name_and_a_public_one_in_another_file_clash() {
     insta::assert_snapshot!(failure(&files, "/proj/mod.gcsl"));
 }
 
+/// What [`failure`] gives for the file at `path` of `files`, which is the
+/// same every time: checked 16 times, so that a choice left to the order
+/// of a map, which differs from one map to the next, shows.
+fn same_failure(files: &[(&str, &str)], path: &str) -> String {
+    let first = failure(files, path);
+    for _ in 0..15 {
+        assert_eq!(
+            failure(files, path),
+            first,
+            "checking `{path}` again differs"
+        );
+    }
+    first
+}
+
+#[test]
+fn a_public_name_private_in_several_other_files_names_the_first() {
+    // The imports are bound before `helper = 1` is declared, so it clashes
+    // with both, and the first file of the directory is named.
+    let files = [
+        ("/proj/mod.gcsl", "import helper from other"),
+        ("/proj/b.gcsl", "import helper from other"),
+        ("/proj/c.gcsl", "helper = 1"),
+        ("/proj/other/a.gcsl", "helper = 2"),
+    ];
+    insta::assert_snapshot!(same_failure(&files, "/proj/c.gcsl"));
+}
+
+#[test]
+fn a_public_type_private_in_several_other_files_names_the_first() {
+    let files = [
+        ("/proj/mod.gcsl", "let type T = Int"),
+        ("/proj/b.gcsl", "let type T = Int"),
+        ("/proj/c.gcsl", "type T = String"),
+    ];
+    insta::assert_snapshot!(same_failure(&files, "/proj/c.gcsl"));
+}
+
 #[test]
 fn a_directory_does_not_see_its_submodules() {
     let files = [

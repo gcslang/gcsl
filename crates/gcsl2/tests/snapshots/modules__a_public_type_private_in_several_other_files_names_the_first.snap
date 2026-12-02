@@ -1,0 +1,16 @@
+---
+source: crates/gcsl2/tests/modules.rs
+expression: "same_failure(&files, \"/proj/c.gcsl\")"
+---
+error: the type `T` is declared in two files of this directory
+  ╭▸ /proj/c.gcsl:1:6
+  │
+1 │ type T = String
+  │      ━
+  │
+  ⸬  /proj/mod.gcsl:1:10
+  │
+1 │ let type T = Int
+  │          ─ also declared here
+  │
+  ╰ note: the files of a directory share one scope, so each name can be declared in only one of them
