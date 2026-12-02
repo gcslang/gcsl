@@ -1,0 +1,19 @@
+---
+source: crates/gcsl2/tests/ordered.rs
+assertion_line: 56
+expression: "failure(& with_ops(\"fn log(): {} { write(\\\"a\\\") }\\nx = 1\"))"
+---
+error: this is ordered, but `log` is not declared ordered
+  ╭▸ input:3:16
+  │
+3 │ fn log(): {} { write("a") }
+  │    ┬──         ━━━━━━━━━━
+  │    │
+  │    `log` is declared here, with no `->`
+  │
+  ╰ note: a definition is unordered unless it is declared with `->`, and unordered code cannot do anything ordered
+help: declare `log` ordered
+  ╭╴
+3 - fn log(): {} { write("a") }
+3 + fn log() -> {} { write("a") }
+  ╰╴

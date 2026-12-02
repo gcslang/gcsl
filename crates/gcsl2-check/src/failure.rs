@@ -55,6 +55,9 @@ pub(crate) struct Errors {
     /// The callable parameters whose calls it makes, by their bindings:
     /// what their arguments throw, it throws too.
     pub(crate) params: Vec<BindingId>,
+    /// Where the first thing it does that is ordered is, if it does one:
+    /// see [`Checker::call_ordered`].
+    pub(crate) ordered: Option<Span>,
 }
 
 impl Errors {
@@ -62,6 +65,7 @@ impl Errors {
         Self {
             ty: Ty::Never,
             params: Vec::new(),
+            ordered: None,
         }
     }
 
@@ -227,6 +231,143 @@ impl Checker<'_> {
         for param in errors.params {
             self.throws_param(param);
         }
+        if let Some(at) = errors.ordered {
+            self.ordered_at(at);
+        }
+    }
+
+    /// Records that the code being checked does something ordered at
+    /// `at`, unless it did before.
+    pub(crate) fn ordered_at(&mut self, at: Span) {
+        if let Some(errors) = self.throwing.last_mut() {
+            errors.ordered.get_or_insert(at);
+        }
+    }
+
+    /// Records whether a call at `span` of a callable of type `function`,
+    /// given `given` for its parameters, in order, is ordered: whether
+    /// anything it runs can be. What it runs is its callable, unless that
+    /// is a call-only parameter, `call_only`, whose argument its callers
+    /// give, and so are its callers' to count; and the callables given to
+    /// the call-only parameters it calls, which run in place. A callable
+    /// given to an `escaping` parameter is stored, not run by the call, so
+    /// it does not count: a definition that calls its `escaping` parameter
+    /// is doing something ordered itself, if the parameter's type is.
+    pub(crate) fn call_ordered(
+        &mut self,
+        function: &crate::ty::FnTy,
+        given: &[GivenArg],
+        call_only: bool,
+        span: Span,
+    ) {
+        if function.ordered && !call_only {
+            self.ordered_at(span);
+            return;
+        }
+        let runs = |index: usize| {
+            function
+                .throws
+                .as_ref()
+                .is_none_or(|throws| throws.params.contains(&index))
+        };
+        // A parameter of the code being checked given on is its callers'
+        // to count if it is call-only, and this code's if it is not.
+        let ordered = |ty: &Ty| matches!(ty.unfold(), Ty::Function(given) if given.ordered);
+        let given_ordered =
+            function
+                .params
+                .iter()
+                .zip(given)
+                .enumerate()
+                .any(|(index, (param, given))| {
+                    crate::function::is_call_only(param)
+                        && runs(index)
+                        && match given {
+                            GivenArg::Value(ty) => ordered(ty),
+                            GivenArg::Param(binding) => {
+                                let binding = &self.scopes.bindings[binding.0];
+                                binding.call_only.is_none() && ordered(&binding.current.ty)
+                            }
+                            GivenArg::Nothing => false,
+                        }
+                });
+        if given_ordered {
+            self.ordered_at(span);
+        }
+    }
+
+    /// Whether the callable `spec` describes is ordered, given that its
+    /// body does something ordered first at `at`, if it does. A definition
+    /// is ordered only if it is written with `->`: one that is not, whose
+    /// body is ordered, is reported, with the fix. A lambda is ordered if
+    /// its body is, unless it is given where a callable written `:` is
+    /// wanted, which is reported.
+    pub(crate) fn body_ordered(
+        &mut self,
+        spec: &crate::function::FunctionSpec,
+        at: Option<Span>,
+    ) -> bool {
+        let Some(at) = at.filter(|_| !spec.ordered) else {
+            return spec.ordered;
+        };
+        let Some(def) = spec.def else {
+            if spec
+                .expected
+                .as_ref()
+                .is_some_and(|expected| !expected.ordered)
+            {
+                self.report(
+                    Diagnostic::error(
+                        "this is ordered, but the lambda it is in is given where an unordered callable is wanted",
+                        at,
+                    )
+                    .with_label(spec.span, "this lambda is ordered because of it")
+                    .with_note("a callable type written with `:` is unordered: when its code runs, and whether it runs, cannot be observed"),
+                );
+                return false;
+            }
+            return true;
+        };
+        let name = crate::expr::quoted(&self.def_name(def));
+        let syntax = self.def_syntax(def);
+        let mut diagnostic = Diagnostic::error(
+            format!("this is ordered, but {name} is not declared ordered"),
+            at,
+        )
+        .with_note("a definition is unordered unless it is declared with `->`, and unordered code cannot do anything ordered");
+        if let Some(name_node) = syntax.name() {
+            diagnostic = diagnostic.with_label(
+                self.span(name_node.syntax()),
+                format!("{name} is declared here, with no `->`"),
+            );
+        }
+        // `->` in place of `:`, or after the parameters if no result's
+        // type is written.
+        let colon = syntax
+            .syntax()
+            .children_with_tokens()
+            .filter_map(|element| element.into_token())
+            .find(|token| token.kind() == gcsl2_syntax::SyntaxKind::Colon);
+        let edit = match (colon, syntax.params(), syntax.throws()) {
+            (Some(colon), ..) => Some((colon.text_range(), " ->")),
+            (None, Some(params), None) => Some((
+                gcsl2_diagnostics::TextRange::empty(params.syntax().text_range().end()),
+                " ->",
+            )),
+            _ => None,
+        };
+        if let Some((range, text)) = edit {
+            let file = self.scopes.bindings[self.defs[def.0].binding().0]
+                .name_span
+                .file;
+            diagnostic = diagnostic.with_suggestion(
+                format!("declare {name} ordered"),
+                Span::new(file, range),
+                text,
+            );
+        }
+        self.report(diagnostic);
+        false
     }
 
     /// Starts gathering the errors of a body of code of its own.
@@ -782,6 +923,10 @@ impl Checker<'_> {
         self.begin_errors();
         let typed = check(self);
         let errors = self.end_errors();
+        // It runs where it is written, as part of the code around it.
+        if let Some(at) = errors.ordered {
+            self.ordered_at(at);
+        }
         self.narrowings.truncate(narrowings);
         self.control = control;
         self.diverging = diverging;

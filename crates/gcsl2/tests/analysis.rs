@@ -373,7 +373,7 @@ impl Writer for Vm {
     # Writes to its console.
     extern fn write(text: String) -> {}
 }
-fn start(image: String): Vm { boot(image, cpus = 2) }
+fn start(image: String) -> Vm { boot(image, cpus = 2) }
 ");
     let vm = a.symbol(MOD, "extern type Vm", "Vm");
     let symbol = a.analysis.symbol(vm);
@@ -403,7 +403,7 @@ fn start(image: String): Vm { boot(image, cpus = 2) }
     assert_eq!(&*throws.errors, "Error::BootFailed");
     assert_eq!(a.at(MOD, "{ boot(image", "boot"), (boot, Access::Call));
     assert_eq!(
-        a.at(MOD, "start(image: String): Vm", "Vm"),
+        a.at(MOD, "start(image: String) -> Vm", "Vm"),
         (vm, Access::Read)
     );
     let write = a.symbol(MOD, "extern fn write", "write");

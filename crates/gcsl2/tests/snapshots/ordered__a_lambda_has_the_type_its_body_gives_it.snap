@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/ordered.rs
+assertion_line: 56
+expression: "failure(& with_ops(\"let log = () => write(\\\"a\\\")\\nlet x: Int = log\"))"
+---
+error: `x` is declared as `Int`, but its value is a function, `() -> {}`
+  ╭▸ input:4:14
+  │
+4 │ let x: Int = log
+  │        ┬──   ━━━
+  │        │
+  ╰╴       declared as `Int` here

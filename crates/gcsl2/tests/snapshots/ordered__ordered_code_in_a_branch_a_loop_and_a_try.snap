@@ -1,0 +1,56 @@
+---
+source: crates/gcsl2/tests/ordered.rs
+assertion_line: 56
+expression: "failure(&\nwith_ops(\"fn branch(c: Bool): {} { if c { write(\\\"a\\\") } else { {} } }\\nfn looped() { for i in 0..2 { write(\\\"{i}\\\") } }\\nfn tried(): {} { try write(\\\"a\\\") catch {} }\\nx = 1\"))"
+---
+error: this is ordered, but `branch` is not declared ordered
+  ╭▸ input:3:33
+  │
+3 │ fn branch(c: Bool): {} { if c { write("a") } else { {} } }
+  │    ┬─────                       ━━━━━━━━━━
+  │    │
+  │    `branch` is declared here, with no `->`
+  │
+  ╰ note: a definition is unordered unless it is declared with `->`, and unordered code cannot do anything ordered
+help: declare `branch` ordered
+  ╭╴
+3 - fn branch(c: Bool): {} { if c { write("a") } else { {} } }
+3 + fn branch(c: Bool) -> {} { if c { write("a") } else { {} } }
+  ╰╴
+
+error: this is ordered, but `looped` is not declared ordered
+  ╭▸ input:4:31
+  │
+4 │ fn looped() { for i in 0..2 { write("{i}") } }
+  │    ┬─────                     ━━━━━━━━━━━━
+  │    │
+  │    `looped` is declared here, with no `->`
+  │
+  ╰ note: a definition is unordered unless it is declared with `->`, and unordered code cannot do anything ordered
+help: declare `looped` ordered
+  ╭╴
+4 │ fn looped() -> { for i in 0..2 { write("{i}") } }
+  ╰╴            ++
+
+warning: this `try` is around code that cannot fail
+  ╭▸ input:5:18
+  │
+5 │ fn tried(): {} { try write("a") catch {} }
+  │                  ━━━
+  │
+  ╰ note: nothing in it can throw, so its `catch` never runs
+
+error: this is ordered, but `tried` is not declared ordered
+  ╭▸ input:5:22
+  │
+5 │ fn tried(): {} { try write("a") catch {} }
+  │    ┬────             ━━━━━━━━━━
+  │    │
+  │    `tried` is declared here, with no `->`
+  │
+  ╰ note: a definition is unordered unless it is declared with `->`, and unordered code cannot do anything ordered
+help: declare `tried` ordered
+  ╭╴
+5 - fn tried(): {} { try write("a") catch {} }
+5 + fn tried() -> {} { try write("a") catch {} }
+  ╰╴

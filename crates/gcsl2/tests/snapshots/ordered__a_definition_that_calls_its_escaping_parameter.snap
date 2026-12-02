@@ -1,0 +1,19 @@
+---
+source: crates/gcsl2/tests/ordered.rs
+assertion_line: 56
+expression: "failure(& with_ops(\"fn later(escaping body: () -> {}): {} { body() }\\nx = 1\"))"
+---
+error: this is ordered, but `later` is not declared ordered
+  ╭▸ input:3:41
+  │
+3 │ fn later(escaping body: () -> {}): {} { body() }
+  │    ┬────                                ━━━━━━
+  │    │
+  │    `later` is declared here, with no `->`
+  │
+  ╰ note: a definition is unordered unless it is declared with `->`, and unordered code cannot do anything ordered
+help: declare `later` ordered
+  ╭╴
+3 - fn later(escaping body: () -> {}): {} { body() }
+3 + fn later(escaping body: () -> {}) -> {} { body() }
+  ╰╴

@@ -2110,11 +2110,12 @@ impl Checker<'_> {
                 result
             }
         };
+        let ordered = self.body_ordered(&spec, errors.ordered);
         let ty = Arc::new(FnTy {
             type_params: type_vars,
             params: params_ty,
             result: result.clone(),
-            ordered: spec.ordered,
+            ordered,
             throws: Some(throws),
         });
 
@@ -2994,6 +2995,7 @@ impl Checker<'_> {
             return Typed { node: None, ty };
         }
         let throws = self.call_throws(&function, &given_args, in_place.or(callee_binding));
+        self.call_ordered(&function, &given_args, in_place.is_some(), span);
         let mut callee_node = callee.node.expect("checked above");
         let given_slots = slots.clone();
         let mut args: Vec<Option<gcsl2_runtime::ir::SlotRef>> = slots

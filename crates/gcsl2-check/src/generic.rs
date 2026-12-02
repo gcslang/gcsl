@@ -447,6 +447,7 @@ impl Checker<'_> {
             })
             .collect();
         let throws = self.call_throws(&ty, &[], None);
+        self.call_ordered(&ty, &[], false, span);
         let node = self.add(
             NodeKind::Call {
                 callee: function,
@@ -727,7 +728,8 @@ impl Checker<'_> {
                 } else {
                     Ty::Any
                 },
-                ordered: false,
+                // Whether it is ordered is inferred at each call too.
+                ordered: true,
                 throws: None,
             })),
             result: None,

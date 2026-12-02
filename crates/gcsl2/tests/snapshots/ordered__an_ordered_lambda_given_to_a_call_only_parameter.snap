@@ -1,0 +1,19 @@
+---
+source: crates/gcsl2/tests/ordered.rs
+assertion_line: 56
+expression: "failure(&\nwith_ops(\"fn each(xs: List<Int>, f: (Int) -> {}): {} { for x in xs { f(x) }; {} }\\nfn all(): {} { each([1, 2], x => write(\\\"{x}\\\")) }\\nx = 1\"))"
+---
+error: this is ordered, but `all` is not declared ordered
+  ╭▸ input:4:16
+  │
+4 │ fn all(): {} { each([1, 2], x => write("{x}")) }
+  │    ┬──         ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  │    │
+  │    `all` is declared here, with no `->`
+  │
+  ╰ note: a definition is unordered unless it is declared with `->`, and unordered code cannot do anything ordered
+help: declare `all` ordered
+  ╭╴
+4 - fn all(): {} { each([1, 2], x => write("{x}")) }
+4 + fn all() -> {} { each([1, 2], x => write("{x}")) }
+  ╰╴

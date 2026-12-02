@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/ordered.rs
+assertion_line: 56
+expression: "failure(&\nwith_ops(\"fn log() throws Error::Message { if true { throw \\\"no\\\" }; write(\\\"a\\\") }\\nx = 1\"))"
+---
+error: this is ordered, but `log` is not declared ordered
+  ╭▸ input:3:58
+  │
+3 │ fn log() throws Error::Message { if true { throw "no" }; write("a") }
+  │    ─── `log` is declared here, with no `->`              ━━━━━━━━━━
+  │
+  ╰ note: a definition is unordered unless it is declared with `->`, and unordered code cannot do anything ordered

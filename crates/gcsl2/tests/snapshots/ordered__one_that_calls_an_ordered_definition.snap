@@ -1,0 +1,19 @@
+---
+source: crates/gcsl2/tests/ordered.rs
+assertion_line: 56
+expression: "failure(&\nwith_ops(\"fn log() -> {} { write(\\\"a\\\") }\\nfn twice(): {} { log() }\\nx = 1\"))"
+---
+error: this is ordered, but `twice` is not declared ordered
+  ╭▸ input:4:18
+  │
+4 │ fn twice(): {} { log() }
+  │    ┬────         ━━━━━
+  │    │
+  │    `twice` is declared here, with no `->`
+  │
+  ╰ note: a definition is unordered unless it is declared with `->`, and unordered code cannot do anything ordered
+help: declare `twice` ordered
+  ╭╴
+4 - fn twice(): {} { log() }
+4 + fn twice() -> {} { log() }
+  ╰╴
