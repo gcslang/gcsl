@@ -884,13 +884,13 @@ impl Parser<'_> {
     }
 
     /// The significant tokens from the next one on, read in one pass, each
-    /// with what [`Parser::glued`] and [`Parser::same_line`] would say of
-    /// it.
+    /// with whether it touches the token before it, as [`Parser::glued`]
+    /// says, and whether it is on the line of the significant one before.
     ///
     /// A lookahead that reads token after token reads them through this:
-    /// `nth`, `glued` and `same_line` each count again from the next
-    /// token, so reading along a chain through them, as along the dots of
-    /// `a.b.c`, takes time in the square of its length.
+    /// `nth` and `glued` each count again from the next token, so reading
+    /// along a chain through them, as along the dots of `a.b.c`, takes
+    /// time in the square of its length.
     fn ahead(&self) -> impl Iterator<Item = Ahead> + '_ {
         let (mut index, mut offset) = self.next_significant();
         let mut broken = false;
@@ -914,30 +914,6 @@ impl Parser<'_> {
             }
             None
         })
-    }
-
-    /// Whether significant token `n` after the next one is on the line of
-    /// the one before it.
-    fn same_line(&self, n: usize) -> bool {
-        let (mut index, mut offset) = self.next_significant();
-        let mut left = n;
-        let mut broken = false;
-        while index < self.tokens.len() {
-            let token = self.tokens[index];
-            if token.kind.is_trivia() {
-                let text = &self.text[offset as usize..(offset + token.len) as usize];
-                broken |= token.kind == SyntaxKind::Whitespace && line_breaks(text) > 0;
-            } else {
-                if left == 0 {
-                    return !broken;
-                }
-                left -= 1;
-                broken = false;
-            }
-            offset += token.len;
-            index += 1;
-        }
-        false
     }
 
     /// Whether significant token `n` after the next one directly follows
