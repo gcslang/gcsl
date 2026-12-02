@@ -2220,12 +2220,6 @@ impl ProgramBuilder {
         self.roots.len() == 1 && self.globals.iter().all(|global| global.external)
     }
 
-    /// Whether its code refers to its own tables of type declarations or
-    /// conversions, as [`Part::uses_tables`] says of what it finishes.
-    pub fn uses_tables(&self) -> bool {
-        !self.types.is_empty() || !self.coercions.is_empty()
-    }
-
     /// The finished fragment of a builder that built one, as a definition
     /// checked alone is built, to be linked into a program built apart
     /// from it: see [`finish_linked`](Self::finish_linked). Its globals

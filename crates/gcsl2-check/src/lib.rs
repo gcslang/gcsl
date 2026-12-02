@@ -355,11 +355,9 @@ impl Declared {
                 .collect()
         });
         let body = part.and_then(|(builder, node, slot)| {
-            builder.builds_apart().then(|| Body {
+            Some(Body {
                 slot,
-                uses_tables: builder.uses_tables(),
-                built: std::sync::Mutex::new(Some((builder, node))),
-                part: std::sync::OnceLock::new(),
+                part: builder.finish_apart(node)?,
             })
         });
         let ty = checker.defs[id.0].checked_type();
@@ -522,7 +520,7 @@ impl CheckedDefinition {
             && (!linking
                 || match (&self.result, &self.body) {
                     (Err(_), _) => true,
-                    (Ok(_), Some(body)) => !body.uses_tables,
+                    (Ok(_), Some(body)) => !body.part.uses_tables(),
                     (Ok(_), None) => false,
                 })
     }
@@ -530,35 +528,16 @@ impl CheckedDefinition {
 
 /// A top-level definition's body, checked alone, built apart from any
 /// program: a fragment whose root holds a function of it, which captures
-/// nothing, in `slot`. It is finished the first time a program links it,
-/// so that a request that links none, as checking a module, does not pay
-/// for finishing it.
+/// nothing, in `slot`.
+///
+/// It is finished when the definition is checked. Finishing it only when a
+/// program first links it, which checking a module never does, was tried:
+/// an answer then keeps its builder, which holds far more than the
+/// fragment, and a run of 3,000 directories took 40 MB more and was
+/// slower, for 2% less time checking the module on one thread.
 struct Body {
     slot: Slot,
-    /// Whether its code refers to its builder's own tables of type
-    /// declarations or conversions.
-    uses_tables: bool,
-    /// Its builder, and the node of its root that holds the function,
-    /// until it is finished.
-    built: std::sync::Mutex<Option<(ProgramBuilder, gcsl2_runtime::ir::NodeId)>>,
-    part: std::sync::OnceLock<gcsl2_runtime::ir::Part>,
-}
-
-impl Body {
-    /// Its fragment, finished.
-    fn part(&self) -> &gcsl2_runtime::ir::Part {
-        self.part.get_or_init(|| {
-            let (builder, root) = self
-                .built
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
-                .expect("a body is finished once");
-            builder
-                .finish_apart(root)
-                .expect("a body is kept only if it is built apart")
-        })
-    }
+    part: gcsl2_runtime::ir::Part,
 }
 
 impl Checker<'_> {
@@ -600,7 +579,7 @@ impl Checker<'_> {
                             .as_ref()
                             .expect("a definition read through a global has a body");
                         gcsl2_runtime::ir::Linked {
-                            fragment: Arc::clone(body.part().fragment()),
+                            fragment: Arc::clone(body.part.fragment()),
                             slot: body.slot,
                             links,
                         }
