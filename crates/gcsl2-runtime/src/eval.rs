@@ -37,7 +37,24 @@
 //! A `try` runs its body, then settles its result: it computes the parts
 //! of the result that its body made and that can fail, as the checker
 //! marks them, so that a failure in them is caught while the `try` still
-//! can. Then it gives its body's value, or its `catch`'s.
+//! can. Then it gives its body's value, or its `catch`'s. A part whose
+//! computation waits for a host is waited for, as any other.
+//!
+//! # Waiting
+//!
+//! A strand that needs a result a host has not given yet, or a value whose
+//! work waits for one, or a value a run on another thread computes while a
+//! host's callback answers it, cannot go on. The task that finds this
+//! pushes the task that needs the value again, and the strand stops: it is
+//! cut at every value it is computing ([`Machine::cut`]), each value
+//! keeping its own work, whose top task says what it waits for, and what
+//! is left is given back to its [`crate::Run`]. A strand that later needs
+//! one of those values takes its work up, once the chain of values each
+//! waiting for the next ends at a result given ([`Machine::follow`]).
+//!
+//! This relies on one rule: forcing a value is the last thing any task
+//! does, so that a task stopped there is the task that forces it again.
+//! Every caller of [`Machine::force_at`] keeps to it.
 
 use std::cmp::Ordering;
 use std::sync::Arc;
