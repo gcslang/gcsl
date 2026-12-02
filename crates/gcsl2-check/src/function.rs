@@ -3775,37 +3775,46 @@ impl crate::Declared {
                 found.push(Definition(id.0));
             }
         };
+        // A name's text, without backticks, from its token, which holds it.
+        let text = |token: &gcsl2_syntax::SyntaxToken| {
+            name::text(token.kind(), token.text())
+                .ok()
+                .map(str::to_owned)
+        };
         let root = self.files[&file].syntax();
+        // Each name read, whether as a name or as a field's, once.
+        let mut names: Vec<gcsl2_syntax::SyntaxToken> = Vec::new();
         for node in def.syntax.ptr.to_node(&root).descendants() {
-            let Some(expr) = Expr::cast(node) else {
-                continue;
-            };
-            let name = match &expr {
-                Expr::Name(name) => name.text(),
-                Expr::Field(field) => {
-                    let imported = field
-                        .object()
-                        .and_then(|object| match object {
-                            Expr::Name(object) => object.text(),
-                            _ => None,
-                        })
+            match Expr::cast(node) {
+                Some(Expr::Name(name)) => {
+                    let token = name.token();
+                    if !names.iter().any(|seen| seen.text() == token.text()) {
+                        names.push(token);
+                    }
+                }
+                // A field read through an import of a unit.
+                Some(Expr::Field(field)) => {
+                    let Some(Expr::Name(object)) = field.object() else {
+                        continue;
+                    };
+                    let imported = text(&object.token())
                         .and_then(|object| lookup(&object))
                         .and_then(|binding| self.imported.get(&binding));
-                    let name = field.field().and_then(|field| field.text());
-                    if let (Some(crate::module::Imported::Unit(unit)), Some(name)) =
-                        (imported, &name)
-                        && let Some(id) = declared_in(*unit, name)
+                    if let Some(crate::module::Imported::Unit(unit)) = imported
+                        && let Some(name) = field.field().and_then(|name| text(&name.token()))
+                        && let Some(id) = declared_in(*unit, &name)
                     {
                         add(id);
                     }
-                    name
                 }
-                _ => None,
-            };
-            let Some(name) = name else {
+                _ => {}
+            }
+        }
+        for token in &names {
+            let Ok(name) = name::text(token.kind(), token.text()) else {
                 continue;
             };
-            if let Some(binding) = lookup(&name) {
+            if let Some(binding) = lookup(name) {
                 if let Some(id) = self.bindings[binding.0].def {
                     add(id);
                 } else if let Some(crate::module::Imported::Name(unit, name)) =
@@ -3815,10 +3824,7 @@ impl crate::Declared {
                     add(id);
                 }
             }
-            let methods = self
-                .methods
-                .get(name.as_str())
-                .map_or(&[][..], Vec::as_slice);
+            let methods = self.methods.get(name).map_or(&[][..], Vec::as_slice);
             if methods.len() <= MAX_CALLEE_METHODS {
                 for method in methods {
                     if let crate::traits::MethodSource::Def(id) = method.source {
@@ -3826,10 +3832,7 @@ impl crate::Declared {
                     }
                 }
             }
-            let statics = self
-                .statics
-                .get(name.as_str())
-                .map_or(&[][..], Vec::as_slice);
+            let statics = self.statics.get(name).map_or(&[][..], Vec::as_slice);
             if statics.len() <= MAX_CALLEE_METHODS {
                 for &index in statics {
                     for method in &self.impls[index].methods {

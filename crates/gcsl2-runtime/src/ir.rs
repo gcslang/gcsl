@@ -1632,8 +1632,12 @@ impl ProgramBuilder {
             _ => {}
         }
         let id = NodeId(u32::try_from(len).expect("too many nodes"));
+        // The first chunk grows as nodes are added, so that a builder of a
+        // few nodes, as a definition checked alone has, holds room for no
+        // more than it needs; each later one is made whole.
         if self.nodes.last().is_none_or(|chunk| chunk.len() == CHUNK) {
-            self.nodes.push(Vec::with_capacity(CHUNK));
+            let room = if self.nodes.is_empty() { 0 } else { CHUNK };
+            self.nodes.push(Vec::with_capacity(room));
         }
         self.nodes
             .last_mut()
@@ -2209,6 +2213,19 @@ impl ProgramBuilder {
         self.finish_linked(root, Vec::new())
     }
 
+    /// Whether [`finish_apart`](Self::finish_apart) can finish it: whether
+    /// it built one fragment, whose globals are all slots of fragments
+    /// built apart from it.
+    pub fn builds_apart(&self) -> bool {
+        self.roots.len() == 1 && self.globals.iter().all(|global| global.external)
+    }
+
+    /// Whether its code refers to its own tables of type declarations or
+    /// conversions, as [`Part::uses_tables`] says of what it finishes.
+    pub fn uses_tables(&self) -> bool {
+        !self.types.is_empty() || !self.coercions.is_empty()
+    }
+
     /// The finished fragment of a builder that built one, as a definition
     /// checked alone is built, to be linked into a program built apart
     /// from it: see [`finish_linked`](Self::finish_linked). Its globals
@@ -2225,7 +2242,7 @@ impl ProgramBuilder {
     ///
     /// As [`finish`](Self::finish) does.
     pub fn finish_apart(mut self, root: NodeId) -> Option<Part> {
-        if self.roots.len() != 1 || self.globals.iter().any(|global| !global.external) {
+        if !self.builds_apart() {
             return None;
         }
         let globals = std::mem::take(&mut self.globals).len();
