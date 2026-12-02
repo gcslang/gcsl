@@ -251,8 +251,8 @@ pub struct SymbolFact {
     /// value it was declared with; for a type, the type it names. `None` if
     /// it is not known.
     pub ty: Option<TypeText>,
-    /// For a callable, its signature.
-    pub signature: Option<Signature>,
+    /// For a callable, its signature, boxed, since most symbols have none.
+    pub signature: Option<Box<Signature>>,
     /// The declaration of its type, if its type is a declared one, or one
     /// such type or `none`: `Version` for a binding of type `Version?`.
     pub type_definition: Option<SymbolKey>,
@@ -261,7 +261,10 @@ pub struct SymbolFact {
     pub definition: Option<SymbolKey>,
     /// Whether the computation that gave it declared the symbol, or checked
     /// it, as one answering for a definition checks that definition: what
-    /// it knows of it, its signature's defaults included, is the most.
+    /// it knows of it, its signature's defaults included, is the most. A
+    /// binding's fact from a computation that only read it has no type,
+    /// signature or type definition: the one that declared or checked it
+    /// gives those.
     pub owned: bool,
 }
 
@@ -605,7 +608,7 @@ impl Checker<'_> {
             signature: member
                 .ty
                 .as_ref()
-                .map(|function| texts.signature(function, None)),
+                .map(|function| Box::new(texts.signature(function, None))),
             ty: ty.as_ref().map(|ty| texts.text(ty)),
             type_definition: None,
             definition: None,
@@ -669,7 +672,7 @@ impl Checker<'_> {
             type_definition: field_ty.as_ref().and_then(type_definition),
             ty: field_ty.as_ref().map(|ty| texts.text(ty)),
             signature: match &field_ty {
-                Some(Ty::Function(function)) => Some(texts.signature(function, None)),
+                Some(Ty::Function(function)) => Some(Box::new(texts.signature(function, None))),
                 _ => None,
             },
             definition: None,
@@ -758,7 +761,9 @@ impl Checker<'_> {
                     declared: vec![span],
                     type_definition: field_ty.as_ref().and_then(type_definition),
                     signature: match &field_ty {
-                        Some(Ty::Function(function)) => Some(texts.signature(function, None)),
+                        Some(Ty::Function(function)) => {
+                            Some(Box::new(texts.signature(function, None)))
+                        }
                         _ => None,
                     },
                     ty: field_ty.as_ref().map(|ty| texts.text(ty)),
@@ -775,6 +780,16 @@ impl Checker<'_> {
         let recorder = *self.recorder.take()?;
         let keep = |owner: &Within| only.is_none() || *owner == only;
         let mut texts = Texts::default();
+        // The types first, letting each go as it is shown: what they hold,
+        // which would otherwise be freed already, is not kept while the
+        // rest is made.
+        let mut types: Vec<(SpanKey, TypeText)> = recorder
+            .types
+            .into_iter()
+            .filter(|(_, (_, owner))| keep(owner))
+            .map(|(span, (ty, _))| (SpanKey::of(span), texts.text(&ty)))
+            .collect();
+        types.sort_unstable_by_key(|(span, _)| *span);
         let mut symbols: BTreeMap<SymbolKey, SymbolFact> = BTreeMap::new();
         let mut occurrences: BTreeMap<SpanKey, OccurrenceFact> = BTreeMap::new();
         let mut hints: BTreeMap<SpanKey, HintFact> = BTreeMap::new();
@@ -851,17 +866,21 @@ impl Checker<'_> {
                 continue;
             }
             let key = match target {
+                // Most names read are of a symbol known already: what is
+                // known of it is worked out once.
                 Target::Binding(id) => {
-                    let fact = self.binding_fact(
-                        *id,
-                        None,
-                        false,
-                        &recorder.defaults,
-                        &mut definitions,
-                        &mut texts,
-                    );
-                    let key = fact.key.clone();
-                    symbols.entry(key.clone()).or_insert(fact);
+                    let key = self.binding_key(*id);
+                    if !symbols.contains_key(&key) {
+                        let fact = self.binding_fact(
+                            *id,
+                            None,
+                            false,
+                            &recorder.defaults,
+                            &mut definitions,
+                            &mut texts,
+                        );
+                        symbols.insert(key.clone(), fact);
+                    }
                     key
                 }
                 Target::Key(key) => key.clone(),
@@ -926,13 +945,6 @@ impl Checker<'_> {
                 );
             }
         }
-        let mut types: Vec<(SpanKey, TypeText)> = recorder
-            .types
-            .iter()
-            .filter(|(_, (_, owner))| keep(owner))
-            .map(|(span, (ty, _))| (SpanKey::of(*span), texts.text(ty)))
-            .collect();
-        types.sort_by_key(|(span, _)| *span);
         Some(Facts {
             occurrences: occurrences.into_values().collect(),
             symbols: symbols.into_values().collect(),
@@ -960,7 +972,8 @@ impl Checker<'_> {
 
     /// What is known about binding `id`, which `role` says what it is if
     /// where it was made said more than it does, and which this
-    /// computation declared or checked if `owned` is set.
+    /// computation declared or checked if `owned` is set: only one that
+    /// did gives its type, its signature and its type's declaration.
     fn binding_fact(
         &self,
         id: BindingId,
@@ -973,7 +986,11 @@ impl Checker<'_> {
         let binding = &self.scopes.bindings[id.0];
         let key = self.binding_key(id);
         let role = role.unwrap_or_else(|| self.binding_role(id));
+        // Its type, and what follows from it, is for the computation that
+        // declared or checked it to give, which knows it best: one that
+        // only reads it gives only which symbol it is.
         let ty = match &binding.ty_binding {
+            _ if !owned => None,
             Some(TypeBinding::Decl(def)) => Some(Ty::Named(Arc::new(crate::NamedTy::new(
                 def.clone(),
                 Vec::new(),
@@ -987,9 +1004,9 @@ impl Checker<'_> {
             },
         };
         let signature = match &ty {
-            Some(Ty::Function(function)) if binding.ty_binding.is_none() => {
-                Some(texts.signature(function, defaults.get(&id).map(|(defaults, _)| defaults)))
-            }
+            Some(Ty::Function(function)) if binding.ty_binding.is_none() => Some(Box::new(
+                texts.signature(function, defaults.get(&id).map(|(defaults, _)| defaults)),
+            )),
             _ => None,
         };
         let definition = match definitions.get(&id) {

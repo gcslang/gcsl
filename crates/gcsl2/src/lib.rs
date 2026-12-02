@@ -265,8 +265,16 @@ pub fn analyze_file(
     jobs: &dyn Jobs,
     path: &Path,
 ) -> std::io::Result<Analysis> {
-    let checked = load_and_check(sources, host, options, jobs, path, true)?;
-    Ok(Analysis::new(checked.diagnostics, checked.facts, sources))
+    let FileChecked {
+        diagnostics,
+        facts,
+        _request: request,
+        ..
+    } = load_and_check(sources, host, options, jobs, path, true)?;
+    // Let go first, so that the facts its answers hold are the analysis's
+    // alone, and are moved into it rather than copied.
+    drop(request);
+    Ok(Analysis::new(diagnostics, facts, sources))
 }
 
 /// Loads and checks the program that running the file at `path` would

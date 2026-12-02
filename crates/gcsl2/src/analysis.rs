@@ -19,9 +19,10 @@
 //! that made it.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 pub use gcsl2_check::facts::{Access, HintKind, Param, Role, Signature, Throws, TypeText};
-use gcsl2_check::facts::{Facts, ProgramFacts, SpanKey, SymbolFact, SymbolKey};
+use gcsl2_check::facts::{Facts, OccurrenceFact, ProgramFacts, SpanKey, SymbolFact, SymbolKey};
 use gcsl2_diagnostics::{Diagnostic, FileId, SourceMap, Span, TextSize};
 
 /// What checking a program learned: its diagnostics, and the facts tools
@@ -146,13 +147,15 @@ impl Analysis {
                 ..Self::default()
             };
         };
+        let mut declared = owned(facts.declared);
+        let impls = std::mem::take(&mut declared.impls);
         let mut merged = Merged::default();
-        merged.add(&facts.declared);
-        merged.add(&facts.program);
-        for answer in &facts.answers {
-            merged.add(answer);
+        merged.add(declared);
+        merged.add(facts.program);
+        for answer in facts.answers {
+            merged.add(owned(answer));
         }
-        merged.finish(diagnostics, &facts.declared, sources)
+        merged.finish(diagnostics, &impls, sources)
     }
 
     /// The symbol `id` names.
@@ -309,57 +312,51 @@ const _: fn() = {
     analysis
 };
 
+/// The facts of `facts`, taken from it if nothing else holds them, as
+/// nothing does once the check that made them is dropped.
+fn owned(facts: Arc<Facts>) -> Facts {
+    Arc::try_unwrap(facts).unwrap_or_else(|shared| (*shared).clone())
+}
+
 /// Facts being merged: see [`Analysis::new`].
 #[derive(Default)]
 struct Merged {
-    symbols: BTreeMap<SymbolKey, SymbolFact>,
-    /// The symbols whose type a computation that declared or checked them
-    /// gave, which no later fact replaces.
-    settled: std::collections::HashSet<SymbolKey>,
-    occurrences: BTreeMap<SpanKey, (Span, SymbolKey, Access)>,
-    types: BTreeMap<SpanKey, (Span, TypeText)>,
-    hints: BTreeMap<SpanKey, gcsl2_check::facts::HintFact>,
+    /// What is known of each symbol, and whether a computation that
+    /// declared or checked it gave its type, which no later fact replaces.
+    symbols: BTreeMap<SymbolKey, (SymbolFact, bool)>,
+    /// Each fact about a place, in the order added, which a later one
+    /// about the same place replaces: see [`last_of_each`].
+    occurrences: Vec<(SpanKey, OccurrenceFact)>,
+    types: Vec<(SpanKey, (Span, TypeText))>,
+    hints: Vec<(SpanKey, gcsl2_check::facts::HintFact)>,
 }
 
 impl Merged {
     /// Adds `facts`, which replace what is known of each place they are
     /// about, and add to what is known of each symbol.
-    fn add(&mut self, facts: &Facts) {
-        for fact in &facts.symbols {
+    fn add(&mut self, facts: Facts) {
+        for fact in facts.symbols {
             match self.symbols.get_mut(&fact.key) {
                 None => {
-                    if fact.owned && fact.ty.is_some() {
-                        self.settled.insert(fact.key.clone());
-                    }
-                    self.symbols.insert(fact.key.clone(), fact.clone());
+                    let settled = fact.owned && fact.ty.is_some();
+                    self.symbols.insert(fact.key.clone(), (fact, settled));
                 }
-                Some(known) => {
+                Some((known, settled)) => {
                     // What the computation that declared or checked it
                     // knows of it is the most: one that checked a
                     // definition knows its type, and its defaults, where
                     // one that only declared it, or read it, does not.
-                    if fact.owned && fact.ty.is_some() && !self.settled.contains(&fact.key) {
-                        self.settled.insert(fact.key.clone());
+                    if fact.owned && fact.ty.is_some() && !*settled {
+                        *settled = true;
                         let mut declared = std::mem::take(&mut known.declared);
                         let definition = known.definition.take();
-                        *known = fact.clone();
                         declared.extend(fact.declared.iter().copied());
+                        *known = fact;
                         declared.sort_by_key(|span| SpanKey::of(*span));
                         declared.dedup();
                         known.declared = declared;
                         known.definition = known.definition.take().or(definition);
                         continue;
-                    }
-                    if known.ty.is_none() && fact.ty.is_some() {
-                        known.ty.clone_from(&fact.ty);
-                        known.signature.clone_from(&fact.signature);
-                        known.type_definition.clone_from(&fact.type_definition);
-                    }
-                    if known.signature.is_none() {
-                        known.signature.clone_from(&fact.signature);
-                    }
-                    if known.definition.is_none() {
-                        known.definition.clone_from(&fact.definition);
                     }
                     for span in &fact.declared {
                         if !known.declared.contains(span) {
@@ -367,39 +364,52 @@ impl Merged {
                         }
                     }
                     known.declared.sort_by_key(|span| SpanKey::of(*span));
+                    if known.ty.is_none() && fact.ty.is_some() {
+                        known.ty = fact.ty;
+                        known.signature = fact.signature;
+                        known.type_definition = fact.type_definition;
+                    } else if known.signature.is_none() {
+                        known.signature = fact.signature;
+                    }
+                    if known.definition.is_none() {
+                        known.definition = fact.definition;
+                    }
                 }
             }
         }
-        for occurrence in &facts.occurrences {
-            self.occurrences.insert(
-                SpanKey::of(occurrence.span),
-                (
-                    occurrence.span,
-                    occurrence.symbol.clone(),
-                    occurrence.access,
-                ),
-            );
-        }
-        for (span, ty) in &facts.types {
-            self.types.insert(SpanKey::of(*span), (*span, ty.clone()));
-        }
-        for hint in &facts.hints {
-            self.hints.insert(SpanKey::of(hint.at), hint.clone());
-        }
+        self.occurrences.extend(
+            facts
+                .occurrences
+                .into_iter()
+                .map(|occurrence| (SpanKey::of(occurrence.span), occurrence)),
+        );
+        self.types.extend(
+            facts
+                .types
+                .into_iter()
+                .map(|(span, ty)| (SpanKey::of(span), (span, ty))),
+        );
+        self.hints.extend(
+            facts
+                .hints
+                .into_iter()
+                .map(|hint| (SpanKey::of(hint.at), hint)),
+        );
     }
 
-    /// The analysis these facts make, with `diagnostics`, and the `impl`s
-    /// `declared`, what declaring the program learned, gives. Each
-    /// symbol's documentation is read from `sources`.
+    /// The analysis these facts make, with `diagnostics`, and `impls`,
+    /// those declaring the program found. Each symbol's documentation is
+    /// read from `sources`.
     fn finish(
         self,
         diagnostics: Vec<Diagnostic>,
-        declared: &Facts,
+        impls: &[gcsl2_check::facts::ImplFact],
         sources: &SourceMap,
     ) -> Analysis {
-        let ids: HashMap<&SymbolKey, SymbolId> = self
-            .symbols
-            .keys()
+        let (keys, facts): (Vec<SymbolKey>, Vec<(SymbolFact, bool)>) =
+            self.symbols.into_iter().unzip();
+        let ids: HashMap<&SymbolKey, SymbolId> = keys
+            .iter()
             .enumerate()
             .map(|(index, key)| {
                 (
@@ -409,49 +419,48 @@ impl Merged {
             })
             .collect();
         let id = |key: &SymbolKey| ids.get(key).copied();
-        let symbols = self
-            .symbols
-            .values()
-            .map(|fact| Symbol {
-                name: fact.name.clone(),
-                role: fact.role,
+        let symbols = facts
+            .into_iter()
+            .map(|(fact, _)| Symbol {
                 documentation: fact
                     .declared
                     .first()
                     .and_then(|span| documentation(sources, *span, &fact.name)),
-                declared: fact.declared.clone(),
-                ty: fact.ty.clone(),
-                signature: fact.signature.clone(),
                 type_definition: fact.type_definition.as_ref().and_then(id),
                 definition: fact.definition.as_ref().and_then(id),
+                name: fact.name,
+                role: fact.role,
+                declared: fact.declared,
+                ty: fact.ty,
+                signature: fact.signature.map(|signature| *signature),
             })
             .collect();
         let mut occurrences: BTreeMap<FileId, Vec<Occurrence>> = BTreeMap::new();
-        for (span, key, access) in self.occurrences.into_values() {
+        for occurrence in last_of_each(self.occurrences) {
             // A part of a dotted declaration whose binding was never made,
             // because it is wrong, names nothing.
-            if let Some(symbol) = id(&key) {
+            if let Some(symbol) = id(&occurrence.symbol) {
+                let span = occurrence.span;
                 occurrences.entry(span.file).or_default().push(Occurrence {
                     span,
                     symbol,
-                    access,
+                    access: occurrence.access,
                 });
             }
         }
         let mut types: BTreeMap<FileId, Vec<(Span, TypeText)>> = BTreeMap::new();
-        for (span, ty) in self.types.into_values() {
+        for (span, ty) in last_of_each(self.types) {
             types.entry(span.file).or_default().push((span, ty));
         }
         let mut hints: BTreeMap<FileId, Vec<InlayHint>> = BTreeMap::new();
-        for hint in self.hints.into_values() {
+        for hint in last_of_each(self.hints) {
             hints.entry(hint.at.file).or_default().push(InlayHint {
                 at: hint.at,
                 kind: hint.kind,
                 ty: hint.ty,
             });
         }
-        let impls = declared
-            .impls
+        let impls = impls
             .iter()
             .map(|info| Impl {
                 span: info.span,
@@ -475,6 +484,22 @@ impl Merged {
             impls,
         }
     }
+}
+
+/// Of facts about places, each with its place's key, in the order they
+/// were added, the last about each place, in the order of the places.
+fn last_of_each<T>(mut facts: Vec<(SpanKey, T)>) -> impl Iterator<Item = T> {
+    // Stable, so that facts about one place stay in the order added.
+    facts.sort_by_key(|(key, _)| *key);
+    let mut facts = facts.into_iter().peekable();
+    std::iter::from_fn(move || {
+        loop {
+            let (key, fact) = facts.next()?;
+            if facts.peek().is_none_or(|(next, _)| *next != key) {
+                return Some(fact);
+            }
+        }
+    })
 }
 
 /// The comment lines written directly above the line where `span`
