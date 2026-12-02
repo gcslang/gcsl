@@ -331,6 +331,19 @@ impl Declared {
                 part: builder.finish_apart(node)?,
             })
         });
+        // What is at each place of its own tables, which a program that
+        // links its fragment puts in its own: its builder's started empty.
+        let types = std::mem::take(&mut checker.rt_decls);
+        let mut coercions = std::mem::take(&mut checker.recursive_coercions);
+        coercions.sort_by_key(|(_, index)| *index);
+        let coercions: Vec<Ty> = coercions.into_iter().map(|(ty, _)| ty).collect();
+        if let Some(body) = &body {
+            debug_assert_eq!(
+                body.part.table_sizes(),
+                (types.len(), coercions.len()),
+                "what is at each place of an answer's tables is known"
+            );
+        }
         let ty = checker.defs[id.0].checked_type();
         let too_deep = checker.too_deep && !self.too_deep;
         // What this computation changed of the program's bindings that
@@ -375,6 +388,8 @@ impl Declared {
             result,
             body,
             links,
+            types,
+            coercions,
             reads,
             flags,
             excused,
@@ -447,6 +462,14 @@ pub struct CheckedDefinition {
     /// The top-level definition each of its part's globals reads, by the
     /// global's number there: those it took from their answers.
     links: Vec<Definition>,
+    /// The type declaration at each place of its part's own table, which
+    /// a program that links the part puts in its own: see
+    /// [`gcsl2_runtime::ir::Fragment::retabled`].
+    types: Vec<Arc<ty::TypeDef>>,
+    /// The type, an alias that refers to itself, that the conversion at
+    /// each place of its part's own table converts to, which a program
+    /// that links the part puts in its own.
+    coercions: Vec<Ty>,
     /// The bindings from outside it that its body read, as
     /// `verify_reads` checks them where it is declared.
     reads: Vec<function::OuterRead>,
@@ -485,15 +508,9 @@ impl std::fmt::Debug for CheckedDefinition {
 impl CheckedDefinition {
     /// Whether a computation can take it rather than check it: unless its
     /// type names a lambda checked at each call, and, if the program is to
-    /// be linked, its body was built apart without tables of its own.
+    /// be linked, its body was built apart.
     fn takeable(&self, linking: bool) -> bool {
-        !self.lambda
-            && (!linking
-                || match (&self.result, &self.body) {
-                    (Err(_), _) => true,
-                    (Ok(_), Some(body)) => !body.part.uses_tables(),
-                    (Ok(_), None) => false,
-                })
+        !self.lambda && (!linking || self.result.is_err() || self.body.is_some())
     }
 }
 
@@ -540,22 +557,19 @@ impl Checker<'_> {
                             .collect()
                     })
                     .collect();
-                let linked = externals
-                    .into_iter()
-                    .zip(links)
-                    .map(|(global, links)| {
-                        let body = self.linked[&global]
-                            .1
-                            .body
-                            .as_ref()
-                            .expect("a definition read through a global has a body");
-                        gcsl2_runtime::ir::Linked {
-                            fragment: Arc::clone(body.part.fragment()),
-                            slot: body.slot,
-                            links,
-                        }
-                    })
-                    .collect();
+                let mut linked = Vec::with_capacity(externals.len());
+                for (global, links) in externals.into_iter().zip(links) {
+                    let answer = Arc::clone(&self.linked[&global].1);
+                    let body = answer
+                        .body
+                        .as_ref()
+                        .expect("a definition read through a global has a body");
+                    linked.push(gcsl2_runtime::ir::Linked {
+                        fragment: self.retabled(&answer, body),
+                        slot: body.slot,
+                        links,
+                    });
+                }
                 Some(self.builder.finish_linked(node, linked))
             }
             _ => None,
@@ -565,6 +579,30 @@ impl Checker<'_> {
             ty: typed.ty,
             diagnostics: std::mem::take(&mut self.diagnostics),
         }
+    }
+
+    /// The fragment of `body`, `answer`'s, to link into the program: its
+    /// own, shared, unless its code refers to tables of its own, which it
+    /// then refers to the program's instead of. Each type declaration and
+    /// conversion of its tables is put in the program's, where it is
+    /// found by what it is, so that a type is at one place in the
+    /// program's table however many fragments use it, as types as values
+    /// need.
+    fn retabled(
+        &mut self,
+        answer: &CheckedDefinition,
+        body: &Body,
+    ) -> Arc<gcsl2_runtime::ir::Fragment> {
+        if !body.part.uses_tables() {
+            return Arc::clone(body.part.fragment());
+        }
+        let types: Vec<u32> = answer.types.iter().map(|def| self.rt_def(def)).collect();
+        let coercions: Vec<u32> = answer
+            .coercions
+            .iter()
+            .map(|ty| self.recursive_coercion(ty))
+            .collect();
+        Arc::new(body.part.fragment().retabled(&types, &coercions))
     }
 
     /// Checks `units`, as [`Declared::check_units`] does.
@@ -678,6 +716,7 @@ impl Checker<'_> {
             implicit_scope: None,
             reported_clashes: Vec::new(),
             rt_defs: layered::Layered::default(),
+            rt_decls: Vec::new(),
             coercing: Vec::new(),
             depth: 0,
             // Input the parser found nested too deeply was reported once, by
@@ -889,6 +928,7 @@ impl Checker<'_> {
             } else {
                 layered::Layered::over(declared.rt_defs.clone())
             },
+            rt_decls: Vec::new(),
             coercing: Vec::new(),
             depth: 0,
             too_deep: declared.too_deep,
@@ -1239,6 +1279,11 @@ pub(crate) struct Checker<'a> {
     /// Where each type declaration is in the program's table, by its
     /// identity.
     rt_defs: layered::Layered<ty::DeclId, u32>,
+    /// The type declarations this computation put in its builder's table,
+    /// in order: for one answering for a definition, whose builder's table
+    /// starts empty, the declaration at each place of it, which a program
+    /// that links its fragment puts in its own table.
+    rt_decls: Vec<std::sync::Arc<ty::TypeDef>>,
     /// The pairs of types whose conversion is being worked out, for types
     /// that refer to themselves.
     coercing: Vec<(Ty, Ty)>,

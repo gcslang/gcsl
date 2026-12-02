@@ -297,6 +297,25 @@ impl Checker<'_> {
         }
     }
 
+    /// The place in the program's table of the conversion to `ty`, an alias
+    /// that refers to itself, whose conversion does too, putting it there
+    /// if it is not yet.
+    pub(crate) fn recursive_coercion(&mut self, ty: &Ty) -> u32 {
+        if let Some((_, index)) = self.recursive_coercions.iter().find(|(made, _)| made == ty) {
+            return *index;
+        }
+        let index = self.builder.reserve_coercion();
+        self.recursive_coercions.push((ty.clone(), index));
+        let Ty::Named(named) = ty else {
+            unreachable!("a conversion that refers to itself is to a declared type")
+        };
+        let payload = named.payload().clone();
+        if let Some(coercion) = self.full_coercion(&payload) {
+            self.builder.set_coercion(index, coercion);
+        }
+        index
+    }
+
     /// How to convert any value that fits `ty` to exactly `ty`, whatever
     /// its own type: `None` if no value ever needs converting, because `ty`
     /// holds no floats and no objects.
@@ -305,18 +324,7 @@ impl Checker<'_> {
             // A type that refers to itself has a conversion that refers to
             // itself, through the program's table.
             Ty::Named(named) if named.def.is_alias() && named.def.is_recursive() => {
-                if let Some((_, index)) =
-                    self.recursive_coercions.iter().find(|(made, _)| made == ty)
-                {
-                    return Some(Coercion::Recursive(*index));
-                }
-                let index = self.builder.reserve_coercion();
-                self.recursive_coercions.push((ty.clone(), index));
-                let payload = named.payload().clone();
-                if let Some(coercion) = self.full_coercion(&payload) {
-                    self.builder.set_coercion(index, coercion);
-                }
-                Some(Coercion::Recursive(index))
+                Some(Coercion::Recursive(self.recursive_coercion(ty)))
             }
             Ty::Named(named) if named.def.is_alias() => {
                 let payload = named.payload().clone();

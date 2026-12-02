@@ -574,6 +574,43 @@ fn implicit_enums_create_members_by_making_them() {
     )]);
 }
 
+/// Each top-level definition is checked alone, its code in a fragment of
+/// its own with its own tables of types and conversions, which a program
+/// that runs it renumbers into its own: a type is still one type wherever
+/// it is made.
+#[test]
+fn types_as_values_are_one_type_across_definitions() {
+    values(&[
+        // Made in two definitions and in the program.
+        (
+            "type Version = distinct String\nfn the(): Type { Version }\nfn also(): Type { Version }\nlet t = the()\nlet a = also()\n[t == a, t == Version, Version{ \"1\" } is t, \"1\" is a]",
+            "[true, true, true, false]",
+        ),
+        // Made in one definition and tested in another.
+        (
+            "type Toolchain = enum\ntype Toolchain::C = { root: Int }\ntype Toolchain::Rust = { root: Int }\nfn kind(): Type<Toolchain> { Toolchain::C }\nfn is_kind(x: Any): Bool { let k = kind()\nx is k }\n[is_kind(Toolchain::C{ root = 1 }), is_kind(Toolchain::Rust{ root = 1 }), kind() == Toolchain::C, kind() == Toolchain::Rust]",
+            "[true, false, true, false]",
+        ),
+        // A type that refers to itself, made in a definition and tested in
+        // another.
+        (
+            "type Node = { next: Node? }\nfn node(): Type { Node }\nfn holds(x: Any): Bool { let t = node()\nx is t }\n[holds({ next = { next = none } }), holds({ next = 1 })]",
+            "[true, false]",
+        ),
+        // Declared in a definition's body, made by each call.
+        (
+            "fn make(): Type { type Local = distinct Int\nLocal }\nfn same(): Bool { make() == make() }\n[same(), make() == Int]",
+            "[true, false]",
+        ),
+        // The conversion of a type that refers to itself, made in two
+        // definitions: each integer where a float is expected becomes one.
+        (
+            "type Tree = { value: Float; children: List<Tree> }\nfn leaf(): Tree { { value = 2; children = [] } }\nfn tree(): Tree { { value = 1; children = [leaf(), { value = 3; children = [] }] } }\nlet t = tree()\n[t.value, t.children[0].value, t.children[1].value]",
+            "[1.0, 2.0, 3.0]",
+        ),
+    ]);
+}
+
 #[test]
 fn types_are_values() {
     values(&[

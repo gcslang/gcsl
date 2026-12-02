@@ -27,7 +27,9 @@
 //!
 //! The tables of conversions and of type declarations are the program's,
 //! shared by its fragments: types and objects converted to them are values,
-//! which code in any fragment can be given.
+//! which code in any fragment can be given. A fragment built apart, with
+//! tables of its own, is renumbered into the program's when it is linked:
+//! see [`Fragment::retabled`].
 //!
 //! # Bodies and runs
 //!
@@ -1104,6 +1106,73 @@ impl NodeKind {
             .chain(extra.iter().copied())
     }
 
+    /// Replaces each type declaration and conversion this one refers to,
+    /// by its place in a table, with the place `types` and `coercions`
+    /// give for it: see [`Fragment::retabled`].
+    fn retable(&mut self, types: &[u32], coercions: &[u32]) {
+        match self {
+            NodeKind::Const(Value::Type(ty)) => *ty = Arc::new(ty.retabled(types)),
+            NodeKind::Is(tests, _) => *tests = retabled_tests(tests, types),
+            NodeKind::Match { tests, .. } => {
+                for test in tests {
+                    if let ArmTest::Kind(kinds) = test {
+                        *kinds = retabled_tests(kinds, types);
+                    }
+                }
+            }
+            NodeKind::Lookup { filter, .. } => *filter = Arc::new(retabled_filter(filter, types)),
+            NodeKind::Loop(looping) => {
+                if let Some(keys) = &mut looping.keys {
+                    *keys = Arc::new(retabled_filter(keys, types));
+                }
+            }
+            NodeKind::Coerce(_, coercion) => {
+                *coercion = Arc::new(coercion.retabled(types, coercions));
+            }
+            NodeKind::Const(_)
+            | NodeKind::Neg(..)
+            | NodeKind::IntToFloat(_)
+            | NodeKind::SpreadItems(_)
+            | NodeKind::Arith(..)
+            | NodeKind::Compare(..)
+            | NodeKind::Chain(..)
+            | NodeKind::Not(_)
+            | NodeKind::And(..)
+            | NodeKind::Or(..)
+            | NodeKind::Load(_)
+            | NodeKind::Global(_)
+            | NodeKind::Bind(..)
+            | NodeKind::Object(_)
+            | NodeKind::Field(..)
+            | NodeKind::Interpolate { .. }
+            | NodeKind::Join(..)
+            | NodeKind::List(_)
+            | NodeKind::Range { .. }
+            | NodeKind::Index(..)
+            | NodeKind::Slice(..)
+            | NodeKind::CheckLength { .. }
+            | NodeKind::Contains { .. }
+            | NodeKind::If { .. }
+            | NodeKind::FieldNamed { .. }
+            | NodeKind::Mark(..)
+            | NodeKind::TestType { .. }
+            | NodeKind::TypeUnion(..)
+            | NodeKind::Specialize { .. }
+            | NodeKind::Closure { .. }
+            | NodeKind::CallInPlace { .. }
+            | NodeKind::Call { .. }
+            | NodeKind::HasLength { .. }
+            | NodeKind::Unreachable
+            | NodeKind::DebugString(_)
+            | NodeKind::Fail(_)
+            | NodeKind::Try(_)
+            | NodeKind::Report(_)
+            | NodeKind::Guarded(_)
+            | NodeKind::Throw(..)
+            | NodeKind::Diverge(_) => {}
+        }
+    }
+
     /// Replaces each node and body this one refers to with what `node` and
     /// `body` give for it.
     fn renumber(&mut self, node: &impl Fn(NodeId) -> NodeId, body: &impl Fn(BodyId) -> BodyId) {
@@ -1239,6 +1308,123 @@ impl Fragment {
     /// Whether node `id`'s value, computed in full, can fail.
     pub fn node_fails(&self, id: NodeId) -> bool {
         self.fails[id.0 as usize]
+    }
+
+    /// A copy of it whose code refers to the program's tables of type
+    /// declarations and conversions, where it referred to tables of its
+    /// own: each type declaration numbered `n` in its own is numbered
+    /// `types[n]`, and each conversion `coercions[n]`. A fragment built
+    /// apart that has tables of its own is linked into a program so: see
+    /// [`Part::uses_tables`].
+    ///
+    /// # Panics
+    ///
+    /// If its code refers to a place that `types` or `coercions` does not
+    /// give.
+    pub fn retabled(&self, types: &[u32], coercions: &[u32]) -> Fragment {
+        let mut nodes = self.nodes.clone();
+        for node in &mut nodes {
+            node.kind.retable(types, coercions);
+        }
+        Fragment {
+            nodes,
+            bodies: self.bodies.clone(),
+            fails: self.fails.clone(),
+        }
+    }
+}
+
+impl TypeTest {
+    /// The test, with its types' declarations numbered as `types` gives:
+    /// see [`Fragment::retabled`].
+    fn retabled(&self, types: &[u32]) -> TypeTest {
+        match self {
+            TypeTest::Type(ty) => TypeTest::Type(Arc::new(ty.retabled(types))),
+            TypeTest::Exact(ty) => TypeTest::Exact(Arc::new(ty.retabled(types))),
+            TypeTest::Int
+            | TypeTest::Float
+            | TypeTest::Bool
+            | TypeTest::String
+            | TypeTest::None
+            | TypeTest::List
+            | TypeTest::Range
+            | TypeTest::Object
+            | TypeTest::Callable(_)
+            | TypeTest::Literal(_)
+            | TypeTest::Mark(_)
+            | TypeTest::Family(_) => self.clone(),
+        }
+    }
+}
+
+/// Each of `tests`, retabled: see [`Fragment::retabled`].
+fn retabled_tests(tests: &[TypeTest], types: &[u32]) -> Vec<TypeTest> {
+    tests.iter().map(|test| test.retabled(types)).collect()
+}
+
+/// `filter`, with its tests retabled: see [`Fragment::retabled`].
+fn retabled_filter(filter: &KeyFilter, types: &[u32]) -> KeyFilter {
+    KeyFilter {
+        keys: filter.keys.clone(),
+        tests: filter
+            .tests
+            .iter()
+            .map(|tests| tests.as_deref().map(|tests| retabled_tests(tests, types)))
+            .collect(),
+    }
+}
+
+impl Coercion {
+    /// The conversion, referring to the conversions and type declarations
+    /// `coercions` and `types` give: see [`Fragment::retabled`].
+    fn retabled(&self, types: &[u32], coercions: &[u32]) -> Coercion {
+        let each = |coercion: &Arc<Coercion>| Arc::new(coercion.retabled(types, coercions));
+        match self {
+            Coercion::Object {
+                shape,
+                fields,
+                rests,
+            } => Coercion::Object {
+                shape: shape.clone(),
+                fields: fields
+                    .iter()
+                    .map(|field| field.as_ref().map(each))
+                    .collect(),
+                rests: rests
+                    .iter()
+                    .map(|rest| KeptRest {
+                        keys: rest
+                            .keys
+                            .as_deref()
+                            .map(|tests| retabled_tests(tests, types)),
+                        within: rest
+                            .within
+                            .as_deref()
+                            .map(|tests| retabled_tests(tests, types)),
+                        coercion: rest.coercion.as_ref().map(each),
+                    })
+                    .collect(),
+            },
+            Coercion::List(item) => Coercion::List(each(item)),
+            Coercion::Tuple(items) => {
+                Coercion::Tuple(items.iter().map(|item| item.as_ref().map(each)).collect())
+            }
+            Coercion::Union(members) => Coercion::Union(
+                members
+                    .iter()
+                    .map(|member| member.retabled(types, coercions))
+                    .collect(),
+            ),
+            Coercion::Recursive(index) => Coercion::Recursive(coercions[*index as usize]),
+            Coercion::Keep(fields) => Coercion::Keep(
+                fields
+                    .iter()
+                    .map(|(name, coercion)| (name.clone(), each(coercion)))
+                    .collect(),
+            ),
+            Coercion::Plain(payload) => Coercion::Plain(payload.as_ref().map(each)),
+            Coercion::Float | Coercion::Method => self.clone(),
+        }
     }
 }
 
@@ -1381,9 +1567,16 @@ impl Part {
     }
 
     /// Whether its code refers to its own tables of type declarations or
-    /// conversions, which a program it is linked into does not have.
+    /// conversions, which a program it is linked into does not have: it is
+    /// then linked as [`Fragment::retabled`] renumbers it.
     pub fn uses_tables(&self) -> bool {
         !self.types.is_empty() || !self.coercions.is_empty()
+    }
+
+    /// How many type declarations, and how many conversions, its own
+    /// tables hold.
+    pub fn table_sizes(&self) -> (usize, usize) {
+        (self.types.len(), self.coercions.len())
     }
 }
 
@@ -2260,9 +2453,10 @@ impl ProgramBuilder {
     /// it is a slot of, built apart and finished, the slot, and the
     /// program's global that each of the fragment's globals is. Each is a
     /// fragment of the program, after this builder's, and reads the
-    /// program's globals through its links: see [`Program::linked`]. A
-    /// fragment built apart refers to no type declaration or conversion of
-    /// the program's tables.
+    /// program's globals through its links: see [`Program::linked`]. Each
+    /// refers to type declarations and conversions by their places in this
+    /// builder's tables: one built with tables of its own is given
+    /// renumbered, as [`Fragment::retabled`] renumbers it.
     ///
     /// # Panics
     ///

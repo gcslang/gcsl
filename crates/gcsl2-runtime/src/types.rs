@@ -181,6 +181,59 @@ impl RtType {
         }
     }
 
+    /// The type with each type declaration it refers to, by its place in a
+    /// fragment's table, given the place `types` gives for it: see
+    /// [`crate::ir::Fragment::retabled`].
+    pub(crate) fn retabled(&self, types: &[u32]) -> RtType {
+        let each = |ty: &RtType| ty.retabled(types);
+        match self {
+            RtType::List(element) => RtType::List(Arc::new(each(element))),
+            RtType::Tuple(items) => RtType::Tuple(items.iter().map(each).collect()),
+            RtType::Union(members) => RtType::Union(members.iter().map(each).collect()),
+            RtType::Object(object) => RtType::Object(Arc::new(RtObject {
+                fields: object
+                    .fields
+                    .iter()
+                    .map(|(key, written, ty)| (key.clone(), written.clone(), each(ty)))
+                    .collect(),
+                rests: object
+                    .rests
+                    .iter()
+                    .map(|(key, ty)| (each(key), each(ty)))
+                    .collect(),
+            })),
+            RtType::Callable(callable) => RtType::Callable(Arc::new(RtCallable {
+                shape: callable.shape.clone(),
+                params: callable.params.iter().map(each).collect(),
+                result: each(&callable.result),
+                written: callable.written.clone(),
+            })),
+            RtType::Named(named) => RtType::Named(Arc::new(RtNamed {
+                def: types[named.def as usize],
+                name: named.name.clone(),
+                args: named.args.iter().map(each).collect(),
+            })),
+            RtType::Implicit(member) => RtType::Implicit(Arc::new(RtImplicit {
+                family: types[member.family as usize],
+                mark: member.mark.clone(),
+                name: member.name.clone(),
+                payload: each(&member.payload),
+            })),
+            RtType::Type(inner) => RtType::Type(Arc::new(each(inner))),
+            RtType::Exact(inner) => RtType::Exact(Arc::new(each(inner))),
+            RtType::Any
+            | RtType::Never
+            | RtType::Int
+            | RtType::Float
+            | RtType::Bool
+            | RtType::String
+            | RtType::None
+            | RtType::Range
+            | RtType::Literal(_)
+            | RtType::Param(_) => self.clone(),
+        }
+    }
+
     /// The union of `members`, flattened.
     pub fn union(members: impl IntoIterator<Item = RtType>) -> RtType {
         let mut flat = Vec::new();

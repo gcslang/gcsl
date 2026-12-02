@@ -143,7 +143,7 @@ impl Checker<'_> {
 
     /// The place in the program's table of `def`, a type declaration,
     /// putting it there if it is not yet.
-    fn rt_def(&mut self, def: &Arc<crate::ty::TypeDef>) -> u32 {
+    pub(crate) fn rt_def(&mut self, def: &Arc<crate::ty::TypeDef>) -> u32 {
         if let Some(index) = self.rt_defs.get(def.id()) {
             return *index;
         }
@@ -168,6 +168,7 @@ impl Checker<'_> {
             target: RtType::Any,
         });
         self.rt_defs.insert(def.id().clone(), index);
+        self.rt_decls.push(def.clone());
         // Its meaning can refer to itself, which is now in the table.
         let params: Params = def
             .params
