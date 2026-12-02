@@ -2063,7 +2063,7 @@ impl Checker<'_> {
             body,
             Arc::new(CallShape {
                 params: Vec::new(),
-                pure: true,
+                ordered: false,
             }),
         );
         self.builder.end_body();

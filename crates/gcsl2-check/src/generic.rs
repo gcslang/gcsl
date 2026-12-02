@@ -220,7 +220,7 @@ impl Checker<'_> {
                     call_only: false,
                 })
                 .collect(),
-            pure: true,
+            ordered: false,
         };
         let lambda = self.builder.begin_body(0);
         self.builder.end_body();

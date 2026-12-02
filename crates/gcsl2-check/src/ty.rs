@@ -986,7 +986,7 @@ impl FnTy {
                         && !param.rest,
                 })
                 .collect(),
-            pure: !self.ordered,
+            ordered: self.ordered,
         }
     }
 
