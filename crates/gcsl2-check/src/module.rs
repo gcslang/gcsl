@@ -283,9 +283,10 @@ pub(crate) struct UnitState {
     /// The names its files declare themselves, without those its exports
     /// share: they hide names an `import *` brings.
     pub(crate) declared: HashSet<Arc<str>>,
-    /// Its statements, each with the file it is in, in the order they are
-    /// checked.
-    pub(crate) statements: Vec<(FileId, Stmt)>,
+    /// Its statements, in the order they are checked, each as the file it
+    /// is in and its place among that file's statements: see
+    /// [`Checker::unit_statements`].
+    pub(crate) statements: Vec<(FileId, u32)>,
     /// The guards at its top level, which run before its object is given,
     /// once it is checked.
     pub(crate) guards: Vec<SlotAt>,
@@ -720,7 +721,7 @@ impl Checker {
         let suspended = self.suspend(id);
         let entered = self.enter_chain(id);
         self.file_scope = self.scopes.scopes.len() - 1;
-        let statements = std::mem::take(&mut self.units[id.index()].statements);
+        let statements = self.unit_statements(id);
         let all: Vec<FileId> = self
             .modules
             .unit(id)
@@ -732,7 +733,6 @@ impl Checker {
         // Only the file run gives its own value.
         let values = self.entry_file.is_some_and(|file| all.contains(&file));
         let (guards, files) = self.unit_block(&statements, &all, span, values);
-        self.units[id.index()].statements = statements;
         for (file, value) in files {
             self.file_values.insert(file, value);
         }
@@ -741,6 +741,26 @@ impl Checker {
         let state = &mut self.units[id.index()];
         state.progress = Progress::Checked;
         state.guards = guards;
+    }
+
+    /// Unit `id`'s statements, each with the file it is in, in the order
+    /// they are checked, found again in its files' trees.
+    pub(crate) fn unit_statements(&self, id: UnitId) -> Vec<(FileId, Stmt)> {
+        let mut files: HashMap<FileId, Vec<Stmt>> = HashMap::new();
+        self.units[id.index()]
+            .statements
+            .iter()
+            .map(|&(file, index)| {
+                let statements = files.entry(file).or_insert_with(|| {
+                    let root = self
+                        .sources
+                        .get(&file)
+                        .expect("every file declared is known");
+                    root.children().filter_map(Stmt::cast).collect()
+                });
+                (file, statements[index as usize].clone())
+            })
+            .collect()
     }
 
     /// Where unit `id`'s object is shown: at its first file.
@@ -854,18 +874,10 @@ impl Checker {
                     .collect();
                 Arc::new(declarations(&files))
             });
-            let files: Vec<(FileId, Vec<Stmt>)> = unit
-                .files
-                .iter()
-                .map(|file| (file.file, file.parse.root().statements().collect()))
-                .collect();
             let statements = found
                 .order
                 .iter()
-                .map(|&(file, index)| {
-                    let (file, statements) = &files[file as usize];
-                    (*file, statements[index as usize].clone())
-                })
+                .map(|&(file, index)| (unit.files[file as usize].file, index))
                 .collect();
             let public: HashMap<Arc<str>, Span> = found.public.iter().cloned().collect();
             let declared = public.keys().cloned().collect();
@@ -898,7 +910,7 @@ impl Checker {
             let open = self.enter_fragment(id);
             self.file_scope = self.scopes.scopes.len() - 1;
             let (files, statements): (Vec<FileId>, Vec<Stmt>) =
-                self.units[id.index()].statements.iter().cloned().unzip();
+                self.unit_statements(id).into_iter().unzip();
             let types = self.declare_type_names(&statements, Some(&files));
             self.declare_definitions_in(&statements, Some(&files));
             pending.push((id, types));
@@ -910,7 +922,7 @@ impl Checker {
         for &id in &ids {
             let entered = self.enter_chain(id);
             let open = self.enter_fragment(id);
-            for (file, statement) in self.units[id.index()].statements.clone() {
+            for (file, statement) in self.unit_statements(id) {
                 if let Stmt::Import(import) = statement {
                     self.switch_file(file);
                     let bound = self.bind_import(&import);
@@ -925,7 +937,7 @@ impl Checker {
             let open = self.enter_fragment(id);
             self.file_scope = self.scopes.scopes.len() - 1;
             let (files, statements): (Vec<FileId>, Vec<Stmt>) =
-                self.units[id.index()].statements.iter().cloned().unzip();
+                self.unit_statements(id).into_iter().unzip();
             self.declare_type_meanings(types);
             self.collect_impls_in(&statements, Some(&files));
             self.builder.reopen_only(open);
@@ -966,12 +978,10 @@ impl Checker {
             }
             return;
         }
-        let exports: Vec<Vec<Export<UnitId>>> = self
-            .units
-            .iter()
-            .map(|state| {
-                state
-                    .statements
+        let exports: Vec<Vec<Export<UnitId>>> = modules
+            .units()
+            .map(|(id, _)| {
+                self.unit_statements(id)
                     .iter()
                     .filter_map(|(file, statement)| match statement {
                         Stmt::Import(import) if import.is_export() => {

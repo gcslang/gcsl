@@ -80,7 +80,11 @@ pub(crate) struct DefId(usize);
 
 /// A definition, `fn name(…) { … }`.
 pub(crate) struct Def {
-    syntax: FnDef,
+    /// Where its `fn` is written.
+    syntax: crate::Place,
+    /// Whether the errors it throws are written, as in `fn f() throws
+    /// Error::NotFound { … }`, so that it keeps them.
+    throws_written: bool,
     name: Arc<str>,
     binding: BindingId,
     /// The index of the scope of the block it is declared in.
@@ -575,7 +579,8 @@ impl Checker {
             let at = self.span(def.syntax());
             self.def_at.insert(at, DefId(self.defs.len()));
             self.defs.push(Def {
-                syntax: def.clone(),
+                syntax: crate::Place::new(self.file, def.syntax()),
+                throws_written: def.throws().is_some(),
                 name: name.clone(),
                 binding,
                 scope: self.scopes.scopes.len() - 1,
@@ -620,7 +625,8 @@ impl Checker {
         let at = self.span(def.syntax());
         self.def_at.insert(at, DefId(self.defs.len()));
         self.defs.push(Def {
-            syntax: def.clone(),
+            syntax: crate::Place::new(self.file, def.syntax()),
+            throws_written: def.throws().is_some(),
             name: full,
             binding,
             scope: self.scopes.scopes.len() - 1,
@@ -749,7 +755,9 @@ impl Checker {
                 Some(ty) => Some((body, ty)),
                 None => {
                     let name = quoted(&self.defs[id.0].name);
-                    let span = used.unwrap_or_else(|| self.span(self.defs[id.0].syntax.syntax()));
+                    let span = used.unwrap_or_else(|| {
+                        Span::new(self.file, self.defs[id.0].syntax.span().range)
+                    });
                     let declared = self.scopes.bindings[self.defs[id.0].binding.0].name_span;
                     self.report(
                         Diagnostic::error(
@@ -770,7 +778,9 @@ impl Checker {
             },
             DefState::Unchecked => {
                 if self.nesting() >= MAX_NESTED_DEFINITIONS {
-                    let span = used.unwrap_or_else(|| self.span(self.defs[id.0].syntax.syntax()));
+                    let span = used.unwrap_or_else(|| {
+                        Span::new(self.file, self.defs[id.0].syntax.span().range)
+                    });
                     self.report(
                         Diagnostic::error(
                             "too many definitions are used before they are declared, each by the one before",
@@ -791,7 +801,7 @@ impl Checker {
     /// scope and body, with what is known where its block begins.
     fn check_definition(&mut self, id: DefId) -> Option<(BodyId, Arc<FnTy>)> {
         let def = &self.defs[id.0];
-        let syntax = def.syntax.clone();
+        let syntax = self.fn_def(&def.syntax);
         // A definition without a body has been reported by the parser.
         let Some(body) = syntax.body() else {
             self.log_def(id);
@@ -993,7 +1003,7 @@ impl Checker {
         else {
             return false;
         };
-        if self.defs[caller.0].syntax.throws().is_some() {
+        if self.defs[caller.0].throws_written {
             return false;
         }
         let (Some(extra), Some(own)) = (&callee_ty.throws, &caller_ty.throws) else {
@@ -1053,7 +1063,8 @@ impl Checker {
             attached: None,
         });
         self.defs.push(Def {
-            syntax: syntax.clone(),
+            syntax: crate::Place::new(self.file, syntax.syntax()),
+            throws_written: syntax.throws().is_some(),
             name,
             binding,
             scope: self.scopes.scopes.len() - 1,
@@ -1306,10 +1317,11 @@ impl Checker {
             return diagnostic;
         };
         let def = &self.defs[id.0];
-        let Some(block) = def.syntax.syntax().parent() else {
+        let syntax = self.fn_def(&def.syntax);
+        let Some(block) = syntax.syntax().parent() else {
             return diagnostic;
         };
-        let def_start = def.syntax.syntax().text_range().start();
+        let def_start = syntax.syntax().text_range().start();
         let declared = block
             .children()
             .filter_map(Stmt::cast)

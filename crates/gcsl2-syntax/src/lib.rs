@@ -22,7 +22,7 @@ pub mod string;
 use gcsl2_diagnostics::{Diagnostic, FileId};
 use rowan::GreenNode;
 
-pub use kind::{Lang, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
+pub use kind::{Lang, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxNodePtr, SyntaxToken};
 pub use parser::MAX_NESTING;
 
 /// The result of parsing: a syntax tree and the problems found building it.

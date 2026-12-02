@@ -86,7 +86,8 @@ pub(crate) struct TraitMember {
     pub(crate) name: Arc<str>,
     /// Where its name is.
     pub(crate) span: Span,
-    pub(crate) syntax: FnDef,
+    /// Where its `fn` is written.
+    pub(crate) syntax: crate::Place,
     /// Its type, with the trait's `This` in it; `None` if it is wrong.
     pub(crate) ty: Option<Arc<FnTy>>,
     /// Its default method, if it has a body.
@@ -124,7 +125,8 @@ pub(crate) struct ImplInfo {
     pub(crate) methods: Vec<ImplMethod>,
     /// Where it is: from `impl` to the type it is for.
     pub(crate) span: Span,
-    pub(crate) syntax: Option<ImplDecl>,
+    /// Where it is written, if it is written.
+    pub(crate) syntax: Option<crate::Place>,
     pub(crate) kind: ImplKind,
     /// Whether it is reported as conflicting with another, so that it is
     /// left out when methods are found, rather than reported again.
@@ -353,7 +355,7 @@ impl Checker {
             members.push(TraitMember {
                 name,
                 span: name_span,
-                syntax,
+                syntax: crate::Place::new(self.file, syntax.syntax()),
                 ty: None,
                 default,
             });
@@ -380,7 +382,7 @@ impl Checker {
         let syntaxes: Vec<FnDef> = info
             .members
             .iter()
-            .map(|member| member.syntax.clone())
+            .map(|member| self.fn_def(&member.syntax))
             .collect();
         self.scopes.push();
         self.declare_type_binding("This".into(), span, TypeBinding::Plain(Ty::Var(this)));
@@ -664,7 +666,7 @@ impl Checker {
             this,
             methods: Vec::new(),
             span,
-            syntax: Some(decl.clone()),
+            syntax: Some(crate::Place::new(self.file, decl.syntax())),
             kind: ImplKind::Written,
             broken: false,
             prelude: self.in_prelude,
@@ -1066,7 +1068,7 @@ impl Checker {
             .map(|member| {
                 (
                     member.name.clone(),
-                    member.syntax.syntax().text().to_string(),
+                    self.fn_def(&member.syntax).syntax().text().to_string(),
                 )
             })
             .collect();
@@ -1145,10 +1147,11 @@ impl Checker {
             );
             return;
         }
+        let place = crate::Place::new(self.file, decl.syntax());
         let Some(index) = self
             .impls
             .iter()
-            .position(|info| info.syntax.as_ref() == Some(decl))
+            .position(|info| info.syntax.as_ref() == Some(&place))
         else {
             return;
         };
@@ -1197,7 +1200,7 @@ impl Checker {
                             member.name.clone(),
                             member.ty.clone(),
                             member.default.is_some(),
-                            member.syntax.syntax().text().to_string(),
+                            self.fn_def(&member.syntax).syntax().text().to_string(),
                         )
                     })
                     .collect(),
@@ -1312,7 +1315,9 @@ impl Checker {
     /// for each of `missing`, a member's name and signature: where, and
     /// what.
     fn stub_fix(&self, index: usize, missing: &[(Arc<str>, String)]) -> Option<(Span, String)> {
-        let list = self.impls[index].syntax.as_ref()?.members()?;
+        let list = self
+            .impl_decl(self.impls[index].syntax.as_ref()?)
+            .members()?;
         let close = list
             .syntax()
             .last_token()

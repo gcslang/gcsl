@@ -338,6 +338,30 @@ impl Checker {
     }
 }
 
+// What a program declares can be sent and shared between threads, so that
+// the computations that check it can start from it on any thread: it holds
+// places rather than syntax nodes. See `docs/design/checker-on-the-engine.md`,
+// "What step 8 must change".
+const _: fn() = {
+    fn shared<T: Send + Sync>() {}
+    fn declared() {
+        shared::<function::Def>();
+        shared::<traits::TraitInfo>();
+        shared::<traits::ImplInfo>();
+        shared::<traits::Candidate>();
+        shared::<traits::MethodIndex>();
+        shared::<traits::Prelude>();
+        shared::<module::UnitState>();
+        shared::<module::Imported>();
+        shared::<block::Scope>();
+        shared::<block::BindingInfo>();
+        shared::<named::Declared>();
+        shared::<PendingBound>();
+        shared::<Modules>();
+    }
+    declared
+};
+
 /// A checked expression: its type and, unless it is wrong, its node.
 #[derive(Clone, Debug)]
 pub(crate) struct Typed {
@@ -376,6 +400,72 @@ impl SlotAt {
             depth,
             slot,
             body: builder.open_bodies()[depth - 1],
+        }
+    }
+}
+
+/// Where a statement is written, or a definition or `impl` inside one:
+/// the file, and where in its tree. What is declared holds places rather
+/// than syntax nodes, which cannot be sent between threads, and a
+/// computation finds each again in a root of the file's tree of its own:
+/// see [`Checker::statement`].
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct Place {
+    file: FileId,
+    ptr: gcsl2_syntax::SyntaxNodePtr,
+}
+
+impl Place {
+    /// Where `node`, in `file`, is.
+    pub(crate) fn new(file: FileId, node: &SyntaxNode) -> Self {
+        Self {
+            file,
+            ptr: gcsl2_syntax::SyntaxNodePtr::new(node),
+        }
+    }
+
+    /// Where it is in its file.
+    pub(crate) fn span(&self) -> Span {
+        Span::new(self.file, self.ptr.text_range())
+    }
+}
+
+impl Checker {
+    /// The statement at `place`, found again in its file's tree.
+    ///
+    /// # Panics
+    ///
+    /// If `place` is not where a statement, a definition or an `impl` is.
+    pub(crate) fn statement(&self, place: &Place) -> gcsl2_syntax::ast::Stmt {
+        let root = self
+            .sources
+            .get(&place.file)
+            .expect("every file declared is known");
+        gcsl2_syntax::ast::Stmt::cast(place.ptr.to_node(root))
+            .expect("a place of a statement is where one is")
+    }
+
+    /// The definition at `place`.
+    ///
+    /// # Panics
+    ///
+    /// If no definition is there.
+    pub(crate) fn fn_def(&self, place: &Place) -> gcsl2_syntax::ast::FnDef {
+        match self.statement(place) {
+            gcsl2_syntax::ast::Stmt::FnDef(def) => def,
+            _ => panic!("a place of a definition is where one is"),
+        }
+    }
+
+    /// The `impl` at `place`.
+    ///
+    /// # Panics
+    ///
+    /// If no `impl` is there.
+    pub(crate) fn impl_decl(&self, place: &Place) -> gcsl2_syntax::ast::ImplDecl {
+        match self.statement(place) {
+            gcsl2_syntax::ast::Stmt::Impl(decl) => decl,
+            _ => panic!("a place of an `impl` is where one is"),
         }
     }
 }

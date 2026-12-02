@@ -486,6 +486,9 @@ pub type SyntaxNode = rowan::SyntaxNode<Lang>;
 pub type SyntaxToken = rowan::SyntaxToken<Lang>;
 /// A node or a token.
 pub type SyntaxElement = rowan::SyntaxElement<Lang>;
+/// Where a node is in its tree, which finds it again in any root of the
+/// same tree: unlike a node, it can be sent between threads.
+pub type SyntaxNodePtr = rowan::ast::SyntaxNodePtr<Lang>;
 
 #[cfg(test)]
 mod tests {
