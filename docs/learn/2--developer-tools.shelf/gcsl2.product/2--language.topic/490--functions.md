@@ -177,20 +177,28 @@ try ratio(1, 0) catch err { Error::DivisionByZero => 0.0 }    # 0.0
 A call throws what its function throws, and what any callable given to it
 throws. See [Errors](~gcsl2/language/errors#the-errors-code-can-throw).
 
-## Pure functions and effects
+## Unordered and ordered functions
 
-A function is pure unless it is declared with `->` in place of `:`:
-`fn log(text: String) -> { … }` can have effects. The language has no
-effects yet, so the marker is accepted and recorded, and has no other
-consequence.
+A function is unordered unless it is declared with `->` in place of `:`:
+`fn log(text: String) -> { … }` is ordered.
+
+When unordered code runs, and whether it runs at all, cannot be observed,
+so it runs when its result is first needed. Ordered code must happen in
+sequence, so it runs where evaluation reaches it, in program order, and
+always.
+
+The language has no effects yet, so the marker is accepted and recorded in
+the function's type, and has no other consequence: an ordered function
+still runs when its result is first needed.
 
 ## Functions as values
 
 A function is a value: it can be held in a binding, put in a list or an
 object, and given as an argument. A callable type describes one:
 
-- `(Int, Int): Int` is a pure function of two integers giving an integer;
-- `(Int) -> Int` is a function that can have effects. A pure function
+- `(Int, Int): Int` is an unordered function of two integers giving an
+  integer;
+- `(Int) -> Int` is a function that can be ordered. An unordered function
   fits it too.
 
 ```gcsl

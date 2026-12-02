@@ -675,14 +675,14 @@ pub enum TypeTest {
 }
 
 /// How a callable is called, as far as a test of its type can tell while
-/// the program runs: its parameters and whether it is pure, but not their
-/// types or its result's.
+/// the program runs: its parameters and whether it is ordered, but not
+/// their types or its result's.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct CallShape {
     /// Its parameters, in order.
     pub params: Vec<ParamShape>,
-    /// Whether it is pure.
-    pub pure: bool,
+    /// Whether it is ordered.
+    pub ordered: bool,
 }
 
 /// How a parameter is given its argument.
@@ -701,12 +701,13 @@ pub struct ParamShape {
 
 impl CallShape {
     /// Whether a callable of this shape can be called as one of shape
-    /// `other` is: it is pure if `other` is, it has a parameter for each of
-    /// `other`'s, given the same way, and any more it has can be left out.
+    /// `other` is: it is unordered if `other` is, it has a parameter for
+    /// each of `other`'s, given the same way, and any more it has can be
+    /// left out.
     /// This is the checker's rule for whether one callable type fits
     /// another, without the types.
     pub fn fits(&self, other: &CallShape) -> bool {
-        if !self.pure && other.pure {
+        if self.ordered && !other.ordered {
             return false;
         }
         if self.params.len() < other.params.len() {

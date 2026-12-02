@@ -183,7 +183,7 @@ is the union of the types the branches leave it with. See
 This changes nothing that already used the old value, and computes
 nothing: `jobs` after the `if` is computed only when it is needed, by
 computing the condition, then the chosen branch's value. A branch that
-changes a binding is still pure and lazy.
+changes a binding is still unordered and lazy.
 
 An `if` or `match` used as a statement must change a binding, or leave a
 loop with `break` or `continue`. One that does neither would never be

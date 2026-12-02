@@ -263,7 +263,7 @@ impl Checker<'_> {
     ///
     /// A test looks at how a callable is called: how many parameters it
     /// has, which have defaults, which are `...rest`, which take callables
-    /// that can be stored, and whether it is pure. It cannot look at the
+    /// that can be stored, and whether it is ordered. It cannot look at the
     /// types of its parameters or result. So it decides the test for a
     /// value whose callable types are all known, if every one either fits
     /// `pattern` or is called differently. For a value that can be `Any`,
@@ -296,7 +296,7 @@ impl Checker<'_> {
                 Ty::Any => diagnostic
                     .with_note("the value can be any callable")
                     .with_note(
-                        "a test can tell how a callable is called: how many parameters it has, how each is given, and whether it is pure; it cannot tell the types of its parameters or its result",
+                        "a test can tell how a callable is called: how many parameters it has, how each is given, and whether it is ordered; it cannot tell the types of its parameters or its result",
                     )
                     .with_help(
                         "give the value its callable type where it is made, rather than `Any`",

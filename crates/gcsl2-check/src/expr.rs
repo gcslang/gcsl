@@ -316,6 +316,9 @@ impl Checker<'_> {
         if self.method_callee != Some(span) {
             self.report_uncalled_dispatch(span);
         }
+        if self.recorder.is_some() && field.question_dot().is_none() {
+            self.note_dotted_read(field);
+        }
         typed
     }
 
@@ -479,7 +482,7 @@ impl Checker<'_> {
             },
             span,
         );
-        self.note_declared_field(name_span, &object.ty, name);
+        self.note_field(name_span, &object.ty, name, crate::facts::Access::Read);
         Some(Typed::new(node, ty))
     }
 

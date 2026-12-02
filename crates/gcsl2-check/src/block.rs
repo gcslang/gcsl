@@ -167,6 +167,8 @@ struct SpreadEntry {
     /// The spread expression's text, if it is short enough to read a
     /// field through, as in `base` or `config.defaults`.
     reference: Option<String>,
+    /// Where the spread object's fields were written, if that is known.
+    origins: Option<crate::ty::Origins>,
 }
 
 /// A block's names and fields.
@@ -419,16 +421,85 @@ impl Checker<'_> {
 
     /// The type of an object of the current block's fields that have
     /// names, without making one.
-    fn fields_ty(&self) -> Ty {
+    pub(crate) fn fields_ty(&self) -> Ty {
         let scope = self.scopes.scopes.last().expect("a block is being checked");
-        Ty::Object(Arc::new(ObjectTy::new(
-            scope
-                .fields
+        let fields: Vec<(Arc<str>, Ty)> = scope
+            .fields
+            .iter()
+            .filter(|field| !field.hidden && field.key.is_none())
+            .map(|field| (field.name.clone(), self.field_ty(field)))
+            .collect();
+        let origins = self.block_origins(self.scopes.scopes.len() - 1, &fields);
+        Ty::Object(Arc::new(ObjectTy::new(fields).with_origins(origins)))
+    }
+
+    /// Notes that each field of the current block's object, which were
+    /// written where `origins` says, is reached where a rename could not
+    /// follow it by each field of the block whose name is computed, which
+    /// can be the same name.
+    fn note_computed_names(&mut self, origins: &crate::ty::Origins) {
+        let scope = self.scopes.scopes.last().expect("a block is being checked");
+        let computed: Vec<Span> = scope
+            .dynamic
+            .iter()
+            .filter_map(|item| match item {
+                DynamicItem::Entry {
+                    key_ty, key_span, ..
+                } if key_ty.intersect(&Ty::String) != Ty::Never => Some(*key_span),
+                _ => None,
+            })
+            .collect();
+        for span in computed {
+            let fields: Vec<crate::facts::SymbolKey> = origins
                 .iter()
-                .filter(|field| !field.hidden && field.key.is_none())
-                .map(|field| (field.name.clone(), self.field_ty(field)))
-                .collect(),
-        )))
+                .flat_map(|(_, places)| places.iter().cloned())
+                .collect();
+            self.note_cold_fields(fields, span, crate::facts::Cold::ComputedName);
+        }
+    }
+
+    /// Where the fields `listed` of the object of the block whose scope is
+    /// `scope` were written, if this checker records facts: each where the
+    /// block declares it, or where the field of the last spread that gave
+    /// it was.
+    pub(crate) fn block_origins(
+        &self,
+        scope: usize,
+        listed: &[(Arc<str>, Ty)],
+    ) -> Option<crate::ty::Origins> {
+        self.recorder.as_ref()?;
+        let scope = self.scopes.scopes.get(scope)?;
+        let spread_origins = |spread: &SpreadEntry, name: &str| {
+            crate::ty::origins_of(spread.origins.as_ref()?, name).cloned()
+        };
+        let origins: Vec<(Arc<str>, Arc<[crate::facts::SymbolKey]>)> = listed
+            .iter()
+            .filter_map(|(name, _)| {
+                let field = scope
+                    .fields
+                    .iter()
+                    .find(|field| field.name == *name && !field.hidden && field.key.is_none());
+                let places = match field {
+                    Some(FieldEntry {
+                        spread: Some(spread),
+                        ..
+                    }) => spread_origins(&scope.spreads[*spread], name)?,
+                    Some(FieldEntry {
+                        binding: Some(id), ..
+                    }) => Arc::from([self.binding_key(*id)]),
+                    Some(_) => return None,
+                    // A field a spread whose fields the checker cannot list
+                    // is known to have.
+                    None => scope
+                        .spreads
+                        .iter()
+                        .rev()
+                        .find_map(|spread| spread_origins(spread, name))?,
+                };
+                Some((name.clone(), places))
+            })
+            .collect();
+        Some(origins.into())
     }
 
     /// Checks a block's statements, or, if `files` is given, a unit's,
@@ -853,7 +924,13 @@ impl Checker<'_> {
             .cloned()
             .collect();
         listed.extend(visible);
-        let ty = ObjectTy::keyed(scope.open_vars.clone(), listed, keyed, rests);
+        let origins = self.block_origins(self.scopes.scopes.len() - 1, &listed);
+        if let Some(origins) = &origins {
+            self.note_computed_names(origins);
+        }
+        let scope = self.scopes.scopes.last().expect("a block is being checked");
+        let ty =
+            ObjectTy::keyed(scope.open_vars.clone(), listed, keyed, rests).with_origins(origins);
         let mut keys: Vec<Option<(SlotAt, Span)>> = Vec::new();
         let mut dynamic: Vec<Option<gcsl2_runtime::ir::Dynamic>> = Vec::new();
         for item in &scope.dynamic {
@@ -1285,6 +1362,12 @@ impl Checker<'_> {
                     let (field_slot, field_ty) = if !is_object {
                         (None, Ty::Error)
                     } else if let Some(field_ty) = ty.field(&text) {
+                        // The name reads the field, as well as declaring a
+                        // local.
+                        if self.recorder.is_some() {
+                            let origins = ty.field_origins(&text);
+                            self.note_field_origins(name_span, origins, crate::facts::Access::Read);
+                        }
                         let field_slot = slot.map(|slot| {
                             let object = self.load(slot, name_span);
                             let node = self.add(
@@ -1748,6 +1831,10 @@ impl Checker<'_> {
                     .with_note(format!("{shown} is changed before it is used")),
             );
         }
+        // The name assigned has the type the binding has after it.
+        if self.recorder.is_some() {
+            self.note_type(target_span, &typed.ty);
+        }
         let slot = typed.node.map(|node| self.slot(node));
         let mut version = self.version(slot, typed.ty.clone(), value_span);
         version.assigned = Arc::new([Assigned { span, ty: typed.ty }]);
@@ -1808,6 +1895,7 @@ impl Checker<'_> {
             slot,
             span,
             reference,
+            origins: object_ty.origins().cloned(),
         });
 
         for (field_index, (name, ty)) in object_ty.fields().iter().enumerate() {
@@ -2079,7 +2167,7 @@ impl Checker<'_> {
     /// whatever they are, becomes a field of the block. Returns whether
     /// it was one.
     fn open_spread(&mut self, typed: &Typed, value_expr: &Expr, span: Span) -> bool {
-        let (vars, known, keyed, rests) = match typed.ty.unfold() {
+        let (vars, known, keyed, rests, origins) = match typed.ty.unfold() {
             Ty::Var(var) => {
                 if !var.is_spread() && !var.bound().is_object() {
                     let value_span = self.span(value_expr.syntax());
@@ -2100,7 +2188,13 @@ impl Checker<'_> {
                     self.scopes.current().broken = true;
                     return true;
                 }
-                (vec![typed.ty.clone()], Vec::new(), Vec::new(), Vec::new())
+                (
+                    vec![typed.ty.clone()],
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )
             }
             // An object whose type has fields whose keys are not names, or a
             // type for its other fields, is copied whole too.
@@ -2110,6 +2204,7 @@ impl Checker<'_> {
                     object.fields().to_vec(),
                     object.keyed_fields().to_vec(),
                     object.rests().to_vec(),
+                    object.origins().cloned(),
                 ),
                 _ => return false,
             },
@@ -2121,6 +2216,7 @@ impl Checker<'_> {
                 known,
                 keyed,
                 rests,
+                origins,
             },
             span,
         );
@@ -2170,6 +2266,7 @@ impl Checker<'_> {
             known,
             keyed,
             rests,
+            origins,
         } = fields;
         // What the spread could replace: anything, if it holds a type
         // parameter's value, or the fields its type lists or describes.
@@ -2226,6 +2323,7 @@ impl Checker<'_> {
             slot,
             span,
             reference: None,
+            origins,
         });
         let position = u32::try_from(scope.fields.len()).expect("fewer than 2 ** 32 fields");
         for item in &mut scope.dynamic {
@@ -2560,6 +2658,9 @@ struct OpenFields {
     keyed: Vec<(Ty, Ty)>,
     /// The types of its other fields: of their keys and of their values.
     rests: Vec<(Ty, Ty)>,
+    /// Where the fields it is known to have were written, if that is
+    /// known.
+    origins: Option<crate::ty::Origins>,
 }
 
 /// What a spread of a value that may be `none` or a list adds the fields

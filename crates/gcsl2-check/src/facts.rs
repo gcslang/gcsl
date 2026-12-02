@@ -15,15 +15,58 @@
 //!   symbol it is. A binding is numbered by the computation that made it,
 //!   so a fact names its symbol by where it is declared, a
 //!   [`SymbolKey`], which is the same in every computation.
-//! - **Uses:** each name read, assigned or called, each field read from a
-//!   directory or from a value of a declared object type, each method and
-//!   `static fn` found, each type named and each enum member.
+//! - **Uses:** each name read, assigned or called, each field read, each
+//!   method and `static fn` found, each type named and each enum member;
+//!   `this`, as a parameter of each definition it is read in; each name of
+//!   a dotted declaration, where it is declared and where it is read
+//!   through its object; and the directory an `import` of one names.
+//! - **Fields:** see below.
+//! - **Calls:** each call of something found callable, as soon as what it
+//!   calls is known, before its arguments are matched, so that a call that
+//!   is wrong or not finished is recorded too: where its arguments are
+//!   written, its signature, with the call's own types once they are worked
+//!   out, and the parameters each argument fills, by the rules calls are
+//!   matched by. See [`CallFact`].
 //! - **Types:** each expression's, as checked, which for a name is the
 //!   type narrowing gives it there; each binding's and parameter's whose
 //!   type was not written; and each definition's and lambda's result whose
 //!   type was not written.
 //! - **`impl`s:** what each is for and gives, from what the program
 //!   declares.
+//!
+//! # Fields
+//!
+//! Object types are structural, so a field is declared in no one place. A
+//! checker that records facts makes each object type say where each of its
+//! fields was written, its [origins](crate::ObjectTy::origins): an object
+//! block's field is its binding; a written object type's field, in a
+//! `type` declaration, an annotation, a parameter's or result's type or a
+//! bound, is a symbol of its own, declared at its name; each name of a
+//! dotted declaration is the symbol the declaration gives it. The origins
+//! are carried with the type wherever it goes: through spreads, which give
+//! each field the origins of the object it came from; through
+//! substitution, so that what a generic function returns keeps the origins
+//! of what it was given; through narrowing and widening; and through a
+//! definition's answer, which holds its result's type. A union gives the
+//! origins of every member, and where a union drops a member another holds,
+//! the other takes its origins. They are not part of the type: equality,
+//! fitting and showing ignore them, and a checker without a recorder makes
+//! none.
+//!
+//! A field read, `expr.name`, names each origin the type of `expr` has for
+//! `name` there: a type parameter's are its bound's, and a named type's
+//! its payload's. A key known while checking, `obj["name"]`, reads that
+//! field. A name of a destructuring pattern reads its field, and each field
+//! a `Type{ … }` block writes is the type's field too: those are further
+//! occurrences, at a place another occurrence is at already.
+//!
+//! - **Links:** where a value is given a type it fits, as an argument, in
+//!   a binding or field with a written type, as a declared result, in
+//!   `Type{ … }` or as a type parameter's argument, each field of it is
+//!   linked to the type's field of the same name, in objects inside them
+//!   too: a rename of one is a rename of the other.
+//! - **Where trails go cold:** each place a field is reached in a way a
+//!   rename could not follow; see [`Cold`].
 //!
 //! # Which computation a fact is
 //!
@@ -43,6 +86,19 @@
 //! place checked only on trial, and never again, keeps what the trial
 //! found. A lambda checked again at each call, with each call's types, is
 //! recorded only as it is checked where it is made.
+//!
+//! # What a fact costs
+//!
+//! A computation gives a symbol's type and signature only if it declared
+//! or checked the symbol; one that only reads it gives which symbol it
+//! is. Types are shown as text when the facts are finished, the types of
+//! expressions first, each let go as it is shown, and a type that holds
+//! no other type, or whose parts are shared with one shown already, is
+//! shown once. On the `scale` example, analysis costs about 1.7 times
+//! what checking does in time and 1.5 times in memory; most of the rest is
+//! the type of every expression, its occurrences, and merging the facts.
+//! Where fields were written adds about 4% to its time and 3% to its
+//! memory.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -91,6 +147,10 @@ pub enum Role {
     ImportedName,
     /// A built-in type, such as `Int`, which is written nowhere.
     BuiltIn,
+    /// A directory of a module, which an `import` of it stands for. It is
+    /// declared at the start of its first file: its marker file, if it has
+    /// one, as a module's top has.
+    Directory,
 }
 
 /// How an occurrence of a symbol uses it.
@@ -187,7 +247,7 @@ pub struct Signature {
     /// Its result's type.
     pub result: TypeText,
     /// Whether it is ordered: written with `->`, so that its calls happen
-    /// in order. The checker still calls this "not pure".
+    /// in order.
     pub ordered: bool,
     /// What a call of it can throw, if anything, and if that is known: the
     /// members of `Error`, and the callable parameters whose arguments'
@@ -360,11 +420,54 @@ pub enum ArgumentKind {
     Block,
 }
 
+/// How a field is reached in a way a rename could not follow: see
+/// [`ColdFact`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub enum Cold {
+    /// Read or written by a key computed while the program runs, as in
+    /// `obj[key]` or `obj.$key`, on an object that can have the field.
+    ComputedKey,
+    /// Written in an object that also has a field whose name is computed,
+    /// as `$name = …` is, which can have the same name.
+    ComputedName,
+    /// In a value that leaves the module: a field of its top directory's
+    /// object, which a host reads, or in one.
+    LeavesModule,
+    /// In a value that comes from outside the module: from a quoted
+    /// import, which names another module.
+    FromOutside,
+    /// In a value given the type `Any`, which forgets its fields.
+    Any,
+}
+
+/// A place where a field is reached in a way a rename could not follow.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ColdFact {
+    /// The field, by where it was written.
+    pub field: SymbolKey,
+    /// Where it is reached.
+    pub span: Span,
+    /// How.
+    pub kind: Cold,
+}
+
 /// What one computation learned: see the [module](self).
 #[derive(Clone, Default, Debug)]
 pub struct Facts {
     /// Each place a symbol is named, in order.
     pub occurrences: Vec<OccurrenceFact>,
+    /// Each further symbol named at a place `occurrences` names one at, in
+    /// order of their places and then of their symbols: the other places
+    /// a field read could have been written, and the field a name of a
+    /// destructuring pattern reads.
+    pub more: Vec<OccurrenceFact>,
+    /// Each pair of fields that are one field as far as a rename is
+    /// concerned, because a value with one was given a type with the other,
+    /// in order.
+    pub links: Vec<(SymbolKey, SymbolKey)>,
+    /// Each place a field is reached in a way a rename could not follow,
+    /// in order of the fields and then of the places.
+    pub cold: Vec<ColdFact>,
     /// What is known about each symbol named, or declared, in order of
     /// their keys.
     pub symbols: Vec<SymbolFact>,
@@ -424,11 +527,60 @@ struct CallRecord {
     arguments: Vec<Argument>,
 }
 
+/// A hasher for what a recorder keys its facts by, places and bindings,
+/// which are a few small numbers: much faster than the default, whose
+/// resistance to keys chosen to collide no program's places need.
+#[derive(Default, Clone, Copy)]
+struct FastHasher(u64);
+
+impl std::hash::Hasher for FastHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.add(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.add(u64::from(n));
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.add(n);
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.add(n as u64);
+    }
+}
+
+impl FastHasher {
+    /// Mixes `word` in, as rustc's hasher does.
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+/// A map keyed by place or binding, with [`FastHasher`].
+type Fast<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FastHasher>>;
+
 /// What a checker records while it checks: see the [module](self).
 #[derive(Default)]
 pub(crate) struct Recorder {
     /// Each place a symbol is named, by the place.
-    occurrences: HashMap<Span, (Target, Access, Within)>,
+    occurrences: Fast<Span, (Target, Access, Within)>,
+    /// Each place a field is named, by the place, with where the field
+    /// could have been written: see [`Checker::note_field`].
+    fields: Fast<Span, (Arc<[SymbolKey]>, Access, Within)>,
+    /// Each pair of fields found to be one field.
+    links: Vec<(SymbolKey, SymbolKey, Within)>,
+    /// Each place a field is reached in a way a rename could not follow.
+    cold: Vec<(ColdFact, Within)>,
     /// Each binding made, in order, with what it is, if where it is made
     /// says more than the binding does, and whether a tool may show its
     /// type where it is declared.
@@ -441,15 +593,18 @@ pub(crate) struct Recorder {
     /// What each binding an import made stands for.
     definitions: HashMap<BindingId, Target>,
     /// The type of each expression checked, by its place.
-    types: HashMap<Span, (Ty, Within)>,
+    types: Fast<Span, (Ty, Within)>,
     /// Each callable's result whose type is not written, by where a hint
     /// for it belongs.
-    results: HashMap<Span, (Ty, Within)>,
+    results: Fast<Span, (Ty, Within)>,
     /// The defaults written for each definition's parameters, by the
     /// binding of the definition's name.
     defaults: Defaults,
     /// Each call of something callable, by the call's place.
-    calls: HashMap<Span, (CallRecord, Within)>,
+    calls: Fast<Span, (CallRecord, Within)>,
+    /// What each path through a dotted binding names, as `dev.peios` and
+    /// `dev.peios.installerd` through `dev`: see [`Checker::note_dotted`].
+    dotted: HashMap<(BindingId, Arc<str>), Target>,
     /// The call whose callee was just checked, which is what it calls is
     /// found next: see [`Checker::calling`].
     calling: Option<gcsl2_syntax::ast::CallExpr>,
@@ -785,6 +940,237 @@ impl Checker<'_> {
         }
     }
 
+    /// Notes that `this`, read at `span`, is the object definition `def`
+    /// is called on, of type `ty`. Each definition's `this` is a symbol of
+    /// its own, a parameter declared at the definition's name.
+    pub(crate) fn note_this(&mut self, span: Span, def: DefId, ty: &Ty) {
+        let at = self.scopes.bindings[self.defs[def.0].binding().0].name_span;
+        let key = SymbolKey::At {
+            span: SpanKey::of(at),
+            name: "this".into(),
+        };
+        let Some((recorder, owner)) = self.recording() else {
+            return;
+        };
+        if recorder.keyed.contains_key(&key) {
+            recorder
+                .occurrences
+                .insert(span, (Target::Key(key), Access::Read, owner));
+            return;
+        }
+        // An `impl`'s `This` is its type.
+        let mut bound = ty.clone();
+        while let Ty::Var(var) = &bound {
+            bound = var.bound();
+        }
+        let fact = SymbolFact {
+            key,
+            name: "this".into(),
+            role: Role::Parameter,
+            declared: vec![at],
+            ty: Some(Texts::default().text(ty)),
+            signature: None,
+            type_definition: type_definition(&bound),
+            definition: None,
+            owned: true,
+        };
+        self.note_keyed(span, fact);
+    }
+
+    /// Notes the names of `parts`, the parts of dotted binding `id`, named
+    /// `head`, of type `ty`, each with where its names after the first
+    /// are. Each path through the binding, as `dev.peios` and
+    /// `dev.peios.installerd` are through `dev`, is a field of its object,
+    /// one symbol wherever it is written, declared where the first part
+    /// that writes it does: unless a part declares a definition or a type
+    /// by it, which is that binding. Reads through the binding by the
+    /// path's names name the same symbols: see
+    /// [`Checker::note_dotted_read`].
+    pub(crate) fn note_dotted(
+        &mut self,
+        id: BindingId,
+        head: &str,
+        parts: &[(&[Arc<str>], &[Span])],
+        ty: &Ty,
+    ) {
+        if self.recording().is_none() {
+            return;
+        }
+        let mut texts = Texts::default();
+        let mut found: HashMap<Arc<str>, Target> = HashMap::new();
+        let mut noted: Vec<(Span, Target, Option<SymbolFact>)> = Vec::new();
+        for (names, spans) in parts {
+            // An import's names are one path.
+            if names.len() != spans.len() {
+                continue;
+            }
+            let mut full = head.to_owned();
+            let mut field_ty = Some(ty.clone());
+            for (index, (name, span)) in names.iter().zip(spans.iter()).enumerate() {
+                full.push('.');
+                full.push_str(name);
+                field_ty = field_ty.and_then(|ty| ty.field(name));
+                let path: Arc<str> = full.as_str().into();
+                if let Some(target) = found.get(&path) {
+                    noted.push((*span, target.clone(), None));
+                    continue;
+                }
+                let declared = (index + 1 == names.len())
+                    .then(|| self.dotted_declared(&path, *span))
+                    .flatten();
+                let (target, fact) = match declared {
+                    Some(binding) => (Target::Binding(binding), None),
+                    None => {
+                        let key = dotted_key(*span, &path);
+                        let fact = SymbolFact {
+                            key: key.clone(),
+                            name: path.clone(),
+                            role: Role::Field,
+                            declared: vec![*span],
+                            type_definition: field_ty.as_ref().and_then(type_definition),
+                            ty: field_ty.as_ref().map(|ty| texts.text(ty)),
+                            signature: None,
+                            definition: None,
+                            owned: true,
+                        };
+                        (Target::Key(key), Some(fact))
+                    }
+                };
+                found.insert(path, target.clone());
+                noted.push((*span, target, fact));
+            }
+        }
+        let Some((recorder, owner)) = self.recording() else {
+            return;
+        };
+        for (span, target, fact) in noted {
+            match (&target, fact) {
+                (Target::Key(key), Some(fact)) => {
+                    recorder.keyed.insert(key.clone(), (fact, owner));
+                }
+                (Target::Key(key), None) => recorder.places.push((key.clone(), span, owner)),
+                (Target::Binding(_), _) => {}
+            }
+            recorder
+                .occurrences
+                .insert(span, (target, Access::Declaration, owner));
+        }
+        for (path, target) in found {
+            recorder.dotted.insert((id, path), target);
+        }
+    }
+
+    /// The binding of the definition or type that the last name of a part
+    /// of a dotted declaration, at `span`, declares by the whole dotted
+    /// name `path`, if it declares one: a type is in scope by its whole
+    /// dotted name, and a definition is found by where its name is.
+    pub(crate) fn dotted_declared(&self, path: &str, span: Span) -> Option<BindingId> {
+        let at = |binding: &BindingId| self.scopes.bindings[binding.0].name_span == span;
+        self.scopes
+            .lookup(path)
+            .map(|(binding, _)| binding)
+            .filter(at)
+            .or_else(|| {
+                (0..self.defs.len())
+                    .map(|def| self.defs[def].binding())
+                    .find(at)
+            })
+    }
+
+    /// Notes that `field`, just read, names what a path through a dotted
+    /// binding names, if its object is such a binding or a field of one
+    /// read by name: `installerd` in `dev.peios.installerd`.
+    #[inline(never)]
+    pub(crate) fn note_dotted_read(&mut self, field: &gcsl2_syntax::ast::FieldExpr) {
+        let Some((recorder, _)) = self.recording() else {
+            return;
+        };
+        if recorder.dotted.is_empty() {
+            return;
+        }
+        let Some(name) = field.field() else {
+            return;
+        };
+        let span = self.span(name.syntax());
+        let Some(path) = self.dotted_path(field) else {
+            return;
+        };
+        self.note_dotted_name(span, &path);
+    }
+
+    /// Notes that `span` names what `path`, a dotted path whose first name
+    /// is a dotted binding in scope, names, if it names anything.
+    fn note_dotted_name(&mut self, span: Span, path: &[String]) {
+        let Some((head, _)) = path.first().and_then(|head| self.scopes.lookup(head)) else {
+            return;
+        };
+        let path: Arc<str> = path.join(".").into();
+        if let Some((recorder, owner)) = self.recording()
+            && let Some(target) = recorder.dotted.get(&(head, path)).cloned()
+        {
+            recorder
+                .occurrences
+                .insert(span, (target, Access::Read, owner));
+        }
+    }
+
+    /// The names `field` reads by, from the first: `dev`, `peios` and
+    /// `installerd` in `dev.peios.installerd`. `None` unless each is read
+    /// by name, from a name.
+    fn dotted_path(&self, field: &gcsl2_syntax::ast::FieldExpr) -> Option<Vec<String>> {
+        let mut names = vec![field.field()?.text()?];
+        let mut object = field.object()?;
+        loop {
+            match object {
+                Expr::Field(inner)
+                    if inner.question_dot().is_none() && inner.computed().is_none() =>
+                {
+                    names.push(inner.field()?.text()?);
+                    object = inner.object()?;
+                }
+                Expr::Name(name) => {
+                    names.push(name.text()?);
+                    break;
+                }
+                _ => return None,
+            }
+        }
+        names.reverse();
+        Some(names)
+    }
+
+    /// Notes that the names of `prefix`, before `last`, of a type path
+    /// that names the type a dotted declaration declares, as `dev` and
+    /// `peios` in `dev.peios.Version`, name the dotted binding and its
+    /// fields, as far as this computation knows them; and that `last`
+    /// names the type's binding, `id`.
+    pub(crate) fn note_dotted_type(
+        &mut self,
+        prefix: &[gcsl2_syntax::ast::NameRef],
+        last: Span,
+        id: BindingId,
+    ) {
+        if self.recording().is_none() {
+            return;
+        }
+        self.note_occurrence(last, id, Access::Read);
+        let mut path = Vec::new();
+        for (index, name) in prefix.iter().enumerate() {
+            let Some(text) = name.text() else {
+                return;
+            };
+            path.push(text);
+            let span = self.span(name.syntax());
+            if index == 0 {
+                if let Some((head, _)) = self.scopes.lookup(&path[0]) {
+                    self.note_occurrence(span, head, Access::Read);
+                }
+            } else {
+                self.note_dotted_name(span, &path);
+            }
+        }
+    }
+
     /// Notes that `span` names the member `name` of trait `trait_def`.
     pub(crate) fn note_trait_member(&mut self, span: Span, trait_def: &crate::TypeDef, name: &str) {
         if self.recorder.is_none() {
@@ -855,14 +1241,256 @@ impl Checker<'_> {
         self.note_keyed(span, fact);
     }
 
-    /// Notes that `span` names the field `name` of a value of the declared
-    /// type `ty`, if the declaration writes the field, as `type Rect = {
-    /// width: Int }` does.
+    /// Notes that `span` names the field `name` of a value of type `ty`,
+    /// as `access`: it names each place the field could have been
+    /// written, as the type's origins say, and, for a value of a declared
+    /// type whose declaration writes the field, as `type Rect = { width:
+    /// Int }` does, that field.
     #[inline]
-    pub(crate) fn note_declared_field(&mut self, span: Span, ty: &Ty, name: &str) {
+    pub(crate) fn note_field(&mut self, span: Span, ty: &Ty, name: &str, access: Access) {
         if self.recorder.is_some() {
-            self.record_declared_field(span, ty, name);
+            self.record_field(span, ty, name, access);
         }
+    }
+
+    #[inline(never)]
+    fn record_field(&mut self, span: Span, ty: &Ty, name: &str, access: Access) {
+        self.record_declared_field(span, ty, name);
+        let origins = ty.field_origins(name);
+        self.note_outside(span, &origins);
+        self.note_field_origins(span, origins, access);
+    }
+
+    /// Notes that `span` names a field that could have been written at
+    /// each of `origins`, as `access`.
+    pub(crate) fn note_field_origins(
+        &mut self,
+        span: Span,
+        origins: Vec<SymbolKey>,
+        access: Access,
+    ) {
+        if origins.is_empty() {
+            return;
+        }
+        if let Some((recorder, owner)) = self.recording() {
+            recorder
+                .fields
+                .insert(span, (origins.into(), access, owner));
+        }
+    }
+
+    /// Notes that a value of type `value`, at `span`, was given the type
+    /// `expected`, which it fits: each field of the value is linked to the
+    /// field of the same name of the type, in objects inside them too, and
+    /// a field of a value given `Any` is reached where a rename could not
+    /// follow it.
+    #[inline]
+    pub(crate) fn note_fitted(&mut self, value: &Ty, expected: &Ty, span: Span) {
+        if self.recorder.is_some() {
+            self.record_fitted(value, expected, span);
+        }
+    }
+
+    #[inline(never)]
+    fn record_fitted(&mut self, value: &Ty, expected: &Ty, span: Span) {
+        if self.recording().is_none() {
+            return;
+        }
+        let mut links = Vec::new();
+        let mut forgotten = Vec::new();
+        fitted(
+            value,
+            expected,
+            &mut links,
+            &mut forgotten,
+            &mut Unfolded::default(),
+        );
+        let Some((recorder, owner)) = self.recording() else {
+            return;
+        };
+        for (a, b) in links {
+            recorder.links.push((a, b, owner));
+        }
+        for field in forgotten {
+            let kind = Cold::Any;
+            recorder.cold.push((ColdFact { field, span, kind }, owner));
+        }
+    }
+
+    /// Notes that a value of type `ty` is read at `span` by a key of type
+    /// `key`, computed: a key that is one string, known while checking, is
+    /// the field of that name, and any other reaches each field it can
+    /// name where a rename could not follow it.
+    #[inline]
+    pub(crate) fn note_key_read(&mut self, ty: &Ty, key: &Ty, span: Span) {
+        if self.recorder.is_some() {
+            self.record_key_read(ty, key, span);
+        }
+    }
+
+    #[inline(never)]
+    fn record_key_read(&mut self, ty: &Ty, key: &Ty, span: Span) {
+        let members = key.members();
+        let names: Option<Vec<Arc<str>>> = members
+            .iter()
+            .map(|member| match member {
+                Ty::Literal(crate::ty::Literal::String(name)) => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        match names.as_deref() {
+            Some([name]) => self.note_field(span, ty, name, Access::Read),
+            Some(names) => {
+                for name in names {
+                    let origins = ty.field_origins(name);
+                    self.note_cold_fields(origins, span, Cold::ComputedKey);
+                }
+            }
+            None => {
+                let operational = ty.operational();
+                let mut names: Vec<Arc<str>> = Vec::new();
+                for member in operational.members().iter() {
+                    if let Ty::Object(object) = member {
+                        names.extend(object.fields().iter().map(|(name, _)| name.clone()));
+                    }
+                }
+                for name in names {
+                    let origins = ty.field_origins(&name);
+                    self.note_cold_fields(origins, span, Cold::ComputedKey);
+                }
+            }
+        }
+    }
+
+    /// Notes that a value of type `ty`, a module's top directory's object,
+    /// leaves the module: each of its fields, and each in an object inside
+    /// one, is reached where it is written by what the module is given to.
+    #[inline]
+    pub(crate) fn note_leaving(&mut self, ty: &Ty) {
+        if self.recorder.is_some() {
+            self.record_leaving(ty);
+        }
+    }
+
+    #[inline(never)]
+    fn record_leaving(&mut self, ty: &Ty) {
+        let mut fields = Vec::new();
+        every_origin(ty, &mut fields, &mut Vec::new());
+        if let Some((recorder, owner)) = self.recording() {
+            for field in fields {
+                let SymbolKey::At { span, .. } = &field else {
+                    continue;
+                };
+                let span = span.span();
+                let kind = Cold::LeavesModule;
+                recorder.cold.push((ColdFact { field, span, kind }, owner));
+            }
+        }
+    }
+
+    /// Notes that the field read at `span` from code in this computation's
+    /// file comes from outside its module, at each of `origins` that is
+    /// written in another module, or in no module, as the prelude is.
+    fn note_outside(&mut self, span: Span, origins: &[SymbolKey]) {
+        let here = self.module_of(span.file);
+        let outside: Vec<SymbolKey> = origins
+            .iter()
+            .filter(|origin| match origin {
+                SymbolKey::At { span: at, .. } => {
+                    at.file != span.file && self.module_of(at.file) != here
+                }
+                _ => false,
+            })
+            .cloned()
+            .collect();
+        self.note_cold_fields(outside, span, Cold::FromOutside);
+    }
+
+    /// The top unit of the module the file `file` is in, if it is in one.
+    fn module_of(&self, file: gcsl2_diagnostics::FileId) -> Option<crate::module::UnitId> {
+        let mut unit = self.modules.unit_of(file)?;
+        while let Some(parent) = self.modules.unit(unit).parent {
+            unit = parent;
+        }
+        Some(unit)
+    }
+
+    /// Notes that each of `fields` is reached at `span` in a way, `kind`,
+    /// that a rename could not follow.
+    pub(crate) fn note_cold_fields(&mut self, fields: Vec<SymbolKey>, span: Span, kind: Cold) {
+        if let Some((recorder, owner)) = self.recording() {
+            for field in fields {
+                recorder.cold.push((ColdFact { field, span, kind }, owner));
+            }
+        }
+    }
+
+    /// Notes that each field the block at `block`, of type `ty`, declares
+    /// is also the field of the same name of `target`, the type `Type{ …
+    /// }` makes of the block.
+    #[inline]
+    pub(crate) fn note_constructed(&mut self, block: Span, ty: &Ty, target: &Ty) {
+        if self.recorder.is_some() {
+            self.record_constructed(block, ty, target);
+        }
+    }
+
+    #[inline(never)]
+    fn record_constructed(&mut self, block: Span, ty: &Ty, target: &Ty) {
+        let Ty::Object(object) = ty else {
+            return;
+        };
+        let Some(origins) = object.origins() else {
+            return;
+        };
+        for (name, places) in origins.iter() {
+            for place in places.iter() {
+                // Only the fields the block writes itself, not those a
+                // spread in it gives.
+                let SymbolKey::At { span, .. } = place else {
+                    continue;
+                };
+                let span = span.span();
+                if span.file != block.file || !block.range.contains_range(span.range) {
+                    continue;
+                }
+                let found = target.field_origins(name);
+                self.note_field_origins(span, found, Access::Write);
+            }
+        }
+    }
+
+    /// Notes that the field `name` of a written object type is written at
+    /// `span`, with type `ty`, and gives the key of its symbol.
+    pub(crate) fn note_written_field(&mut self, span: Span, name: &Arc<str>, ty: &Ty) -> SymbolKey {
+        let key = SymbolKey::At {
+            span: SpanKey::of(span),
+            name: name.clone(),
+        };
+        if let Some((recorder, owner)) = self.recording()
+            && !recorder.keyed.contains_key(&key)
+        {
+            let mut texts = Texts::default();
+            let fact = SymbolFact {
+                key: key.clone(),
+                name: name.clone(),
+                role: Role::Field,
+                declared: vec![span],
+                type_definition: type_definition(ty),
+                signature: match ty {
+                    Ty::Function(function) => Some(Box::new(texts.signature(function, None))),
+                    _ => None,
+                },
+                ty: Some(texts.text(ty)),
+                definition: None,
+                owned: true,
+            };
+            recorder
+                .occurrences
+                .insert(span, (Target::Key(key.clone()), Access::Declaration, owner));
+            recorder.keyed.insert(key.clone(), (fact, owner));
+        }
+        key
     }
 
     #[inline(never)]
@@ -1001,6 +1629,8 @@ impl Checker<'_> {
             .map(|(span, (ty, _))| (SpanKey::of(span), texts.text(&ty)))
             .collect();
         types.sort_unstable_by_key(|(span, _)| *span);
+        // What the types shown hold is let go too.
+        texts.shared.clear();
         // Calls of one callable share its signature, shown once: what is
         // called is held until all are shown, so no two are at one place.
         let mut signatures: HashMap<*const FnTy, Arc<Signature>> = HashMap::new();
@@ -1045,15 +1675,26 @@ impl Checker<'_> {
         let mut hints: BTreeMap<SpanKey, HintFact> = BTreeMap::new();
         let mut definitions: HashMap<BindingId, Target> = recorder.definitions;
         // What a name an import made stands for, if no read found it: what
-        // the directory it names declares, without checking anything.
+        // the directory it names declares, without checking anything; and
+        // a directory an import made a name of.
+        let mut directories = Vec::new();
         for (id, ..) in &recorder.bindings {
             if definitions.contains_key(id) {
                 continue;
             }
-            if let Some(crate::module::Imported::Name(unit, name)) = self.imported.get(id).cloned()
-                && let Some(target) = self.unit_binding(unit, &name, false)
-            {
-                definitions.insert(*id, Target::Binding(target));
+            match self.imported.get(id).cloned() {
+                Some(crate::module::Imported::Name(unit, name)) => {
+                    if let Some(target) = self.unit_binding(unit, &name, false) {
+                        definitions.insert(*id, Target::Binding(target));
+                    }
+                }
+                Some(crate::module::Imported::Unit(unit)) => {
+                    if let Some(fact) = self.directory_fact(unit) {
+                        definitions.insert(*id, Target::Key(fact.key.clone()));
+                        directories.push(fact);
+                    }
+                }
+                _ => {}
             }
         }
         // A binding made again, as one in a body checked again is, has the
@@ -1144,6 +1785,62 @@ impl Checker<'_> {
                 },
             );
         }
+        // A field named where it could have been written in several places
+        // names the first where nothing else is named, and the others
+        // besides.
+        let mut more: Vec<OccurrenceFact> = Vec::new();
+        for (span, (origins, access, owner)) in &recorder.fields {
+            if !keep(owner) {
+                continue;
+            }
+            let at = SpanKey::of(*span);
+            let primary = match occurrences.get(&at) {
+                Some(occurrence) => occurrence.symbol.clone(),
+                None => {
+                    let first = origins[0].clone();
+                    occurrences.insert(
+                        at,
+                        OccurrenceFact {
+                            span: *span,
+                            symbol: first.clone(),
+                            access: *access,
+                        },
+                    );
+                    first
+                }
+            };
+            more.extend(
+                origins
+                    .iter()
+                    .filter(|origin| **origin != primary)
+                    .map(|origin| OccurrenceFact {
+                        span: *span,
+                        symbol: origin.clone(),
+                        access: *access,
+                    }),
+            );
+        }
+        more.sort_by(|a, b| {
+            (SpanKey::of(a.span), &a.symbol).cmp(&(SpanKey::of(b.span), &b.symbol))
+        });
+        let mut links: Vec<(SymbolKey, SymbolKey)> = recorder
+            .links
+            .iter()
+            .filter(|(.., owner)| keep(owner))
+            .map(|(a, b, _)| (a.clone(), b.clone()))
+            .collect();
+        links.sort();
+        links.dedup();
+        let mut cold: Vec<ColdFact> = recorder
+            .cold
+            .iter()
+            .filter(|(_, owner)| keep(owner))
+            .map(|(fact, _)| fact.clone())
+            .collect();
+        cold.sort_by(|a, b| {
+            (&a.field, SpanKey::of(a.span), a.kind).cmp(&(&b.field, SpanKey::of(b.span), b.kind))
+        });
+        cold.dedup();
         // Each definition this computation checked, which it knows best: one
         // checked again is a binding made again, and the last made wins.
         let mut checked: Vec<(&BindingId, &Within)> = recorder
@@ -1169,6 +1866,9 @@ impl Checker<'_> {
             if keep(&owner) {
                 symbols.entry(key).or_insert(fact);
             }
+        }
+        for fact in directories {
+            symbols.entry(fact.key.clone()).or_insert(fact);
         }
         for (key, span, owner) in &recorder.places {
             if !keep(owner) {
@@ -1197,6 +1897,9 @@ impl Checker<'_> {
         }
         Some(Facts {
             occurrences: occurrences.into_values().collect(),
+            more,
+            links,
+            cold,
             symbols: symbols.into_values().collect(),
             types: types
                 .into_iter()
@@ -1208,8 +1911,32 @@ impl Checker<'_> {
         })
     }
 
+    /// What is known about directory `unit`, if it is one with a file: it
+    /// is declared at the start of its first file, which is its marker
+    /// file if it has one, and is named as diagnostics name it.
+    fn directory_fact(&self, unit: crate::module::UnitId) -> Option<SymbolFact> {
+        let unit = self.modules.unit(unit);
+        let file = unit.files.first().filter(|_| unit.directory)?.file;
+        let at = Span::new(file, gcsl2_diagnostics::TextRange::default());
+        let name: Arc<str> = unit.name.as_str().into();
+        Some(SymbolFact {
+            key: SymbolKey::At {
+                span: SpanKey::of(at),
+                name: name.clone(),
+            },
+            name,
+            role: Role::Directory,
+            declared: vec![at],
+            ty: None,
+            signature: None,
+            type_definition: None,
+            definition: None,
+            owned: true,
+        })
+    }
+
     /// The key of binding `id`.
-    fn binding_key(&self, id: BindingId) -> SymbolKey {
+    pub(crate) fn binding_key(&self, id: BindingId) -> SymbolKey {
         let binding = &self.scopes.bindings[id.0];
         if binding.name_span.range.is_empty() {
             SymbolKey::BuiltIn(binding.name.clone())
@@ -1522,6 +2249,153 @@ pub(crate) fn fill_params<'a>(
     (filled, block.filter(|index| !given[*index]))
 }
 
+/// The declarations a walk of a type has unfolded on its way, on each side,
+/// so that a type that refers to itself is unfolded once on each path.
+#[derive(Default)]
+struct Unfolded {
+    value: Vec<DeclId>,
+    expected: Vec<DeclId>,
+}
+
+/// Puts in `links` each pair of fields that are one because a value of
+/// type `value` was given the type `expected`: each field of the value's
+/// objects and the field of the same name of the objects of the type it
+/// fits, in objects, lists and tuples inside them too. Puts in
+/// `forgotten` each field of a value given `Any`.
+fn fitted(
+    value: &Ty,
+    expected: &Ty,
+    links: &mut Vec<(SymbolKey, SymbolKey)>,
+    forgotten: &mut Vec<SymbolKey>,
+    unfolded: &mut Unfolded,
+) {
+    match (value, expected) {
+        (_, Ty::Any) => every_origin(value, forgotten, &mut Vec::new()),
+        (Ty::Named(named), _) => {
+            if unfolded.value.contains(named.def.id()) {
+                return;
+            }
+            unfolded.value.push(named.def.id().clone());
+            fitted(named.payload(), expected, links, forgotten, unfolded);
+            unfolded.value.pop();
+        }
+        (_, Ty::Named(named)) => {
+            if unfolded.expected.contains(named.def.id()) {
+                return;
+            }
+            unfolded.expected.push(named.def.id().clone());
+            fitted(value, named.payload(), links, forgotten, unfolded);
+            unfolded.expected.pop();
+        }
+        (Ty::Var(var), _) => {
+            if unfolded.value.contains(var.id()) {
+                return;
+            }
+            unfolded.value.push(var.id().clone());
+            fitted(&var.bound(), expected, links, forgotten, unfolded);
+            unfolded.value.pop();
+        }
+        (Ty::Union(members), _) => {
+            for member in members.iter() {
+                fitted(member, expected, links, forgotten, unfolded);
+            }
+        }
+        (_, Ty::Union(members)) => {
+            // The members the value fits, or, if it fits none alone, each.
+            let fitting: Vec<&Ty> = members
+                .iter()
+                .filter(|member| **member != Ty::Any && value.fits_converting(member))
+                .collect();
+            let fitting = if fitting.is_empty() {
+                members.iter().collect()
+            } else {
+                fitting
+            };
+            for member in fitting {
+                fitted(value, member, links, forgotten, unfolded);
+            }
+        }
+        (Ty::Object(object), Ty::Object(target)) => {
+            for (name, field) in object.fields() {
+                let Some(target_field) = target.lookup(name) else {
+                    continue;
+                };
+                let mine = value.field_origins(name);
+                let theirs = expected.field_origins(name);
+                if let (Some(first), Some(their_first)) = (mine.first(), theirs.first()) {
+                    links.extend(mine.iter().map(|key| (key.clone(), their_first.clone())));
+                    links.extend(theirs.iter().map(|key| (first.clone(), key.clone())));
+                }
+                fitted(field, &target_field, links, forgotten, unfolded);
+            }
+        }
+        (Ty::List(item), Ty::List(target)) => fitted(item, target, links, forgotten, unfolded),
+        (Ty::Tuple(items), Ty::List(target)) => {
+            for item in items.iter() {
+                fitted(item, target, links, forgotten, unfolded);
+            }
+        }
+        (Ty::Tuple(items), Ty::Tuple(targets)) => {
+            for (item, target) in items.iter().zip(targets.iter()) {
+                fitted(item, target, links, forgotten, unfolded);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Puts in `found` where each field of a value of type `ty` was written,
+/// as far as its type says, in objects, lists and tuples inside it too,
+/// unfolding each declaration in `unfolded` once on each path.
+fn every_origin(ty: &Ty, found: &mut Vec<SymbolKey>, unfolded: &mut Vec<DeclId>) {
+    match ty {
+        Ty::Named(named) => {
+            if unfolded.contains(named.def.id()) {
+                return;
+            }
+            unfolded.push(named.def.id().clone());
+            every_origin(named.payload(), found, unfolded);
+            unfolded.pop();
+        }
+        Ty::Var(var) => {
+            if unfolded.contains(var.id()) {
+                return;
+            }
+            unfolded.push(var.id().clone());
+            every_origin(&var.bound(), found, unfolded);
+            unfolded.pop();
+        }
+        Ty::Union(members) | Ty::Tuple(members) => {
+            for member in members.iter() {
+                every_origin(member, found, unfolded);
+            }
+        }
+        Ty::List(item) => every_origin(item, found, unfolded),
+        Ty::Object(object) => {
+            for (name, field) in object.fields() {
+                if let Some(places) = object.field_origins(name) {
+                    found.extend(places.iter().cloned());
+                }
+                every_origin(field, found, unfolded);
+            }
+            for spread in object.spreads() {
+                every_origin(spread, found, unfolded);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The key of the field that the path `path` through a dotted binding
+/// names, which the first part that writes it writes at `span`: see
+/// [`Checker::note_dotted`].
+pub(crate) fn dotted_key(span: Span, path: &Arc<str>) -> SymbolKey {
+    SymbolKey::At {
+        span: SpanKey::of(span),
+        name: path.clone(),
+    }
+}
+
 /// The key of the declaration of `def`, if it is written.
 fn decl_key(def: &crate::TypeDef) -> Option<SymbolKey> {
     match def.id() {
@@ -1560,14 +2434,35 @@ fn type_definition(ty: &Ty) -> Option<SymbolKey> {
 #[derive(Default)]
 struct Texts {
     shown: HashMap<String, Arc<str>>,
-    /// The texts of the types that hold no other type, which most
-    /// expressions have, each worked out once: by the types' order in
-    /// [`Texts::plain`], and by literal.
-    plain: [Option<TypeText>; 9],
+    /// The texts of literal types, by literal.
     literals: HashMap<crate::ty::Literal, TypeText>,
+    /// The texts of types whose parts are shared, as a definition's type
+    /// is wherever it is read, by which type they are and where its parts
+    /// are, each with the type, which keeps its parts there.
+    shared: Fast<(u8, usize), (TypeText, Ty)>,
 }
 
+/// The texts of the types that hold no other type, by their order in
+/// [`Texts::plain`]: worked out once a process, since most expressions'
+/// types are these.
+static PLAIN: [std::sync::OnceLock<TypeText>; 9] = [const { std::sync::OnceLock::new() }; 9];
+
 impl Texts {
+    /// Which type `ty` is, and where its parts are, if its parts are an
+    /// `Arc` that is often shared: a type declared, without type
+    /// arguments, a callable's, a list's or a union's.
+    fn shared_key(ty: &Ty) -> Option<(u8, usize)> {
+        Some(match ty {
+            Ty::Named(named) if named.args.is_empty() => {
+                (0, Arc::as_ptr(&named.def) as *const () as usize)
+            }
+            Ty::Function(function) => (1, Arc::as_ptr(function) as *const () as usize),
+            Ty::List(item) => (2, Arc::as_ptr(item) as *const () as usize),
+            Ty::Union(members) => (3, Arc::as_ptr(members) as *const () as usize),
+            _ => return None,
+        })
+    }
+
     /// Where the text of `ty` is kept in `plain`, if it is kept there.
     fn plain(ty: &Ty) -> Option<usize> {
         Some(match ty {
@@ -1584,16 +2479,14 @@ impl Texts {
         })
     }
 
-    /// `ty`, shown in full and widened, as [`Texts::shown`] shows it, and
-    /// worked out only once if it holds no other type.
+    /// `ty`, shown in full and widened, as [`Texts::shown`] shows it:
+    /// worked out only once for a type that holds no other type, or whose
+    /// parts are shared with one shown already.
     fn text(&mut self, ty: &Ty) -> TypeText {
         if let Some(index) = Self::plain(ty) {
-            if let Some(text) = &self.plain[index] {
-                return text.clone();
-            }
-            let text = self.shown(ty);
-            self.plain[index] = Some(text.clone());
-            return text;
+            return PLAIN[index]
+                .get_or_init(|| Texts::default().shown(ty))
+                .clone();
         }
         if let Ty::Literal(literal) = ty {
             if let Some(text) = self.literals.get(literal) {
@@ -1601,6 +2494,14 @@ impl Texts {
             }
             let text = self.shown(ty);
             self.literals.insert(literal.clone(), text.clone());
+            return text;
+        }
+        if let Some(key) = Self::shared_key(ty) {
+            if let Some((text, _)) = self.shared.get(&key) {
+                return text.clone();
+            }
+            let text = self.shown(ty);
+            self.shared.insert(key, (text.clone(), ty.clone()));
             return text;
         }
         self.shown(ty)
@@ -1701,7 +2602,7 @@ impl Texts {
                 .collect(),
             params,
             result: self.text(&function.result),
-            ordered: !function.pure,
+            ordered: function.ordered,
             throws,
         }
     }

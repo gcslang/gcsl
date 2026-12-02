@@ -1,6 +1,9 @@
 //! What checking learned about a program, for tools: the symbol each name
-//! refers to, where each symbol is declared, and the types of what the
-//! code names and computes. See [`Analysis`].
+//! refers to, where each symbol is declared, the types of what the code
+//! names and computes, and what each call calls, for signature help. A
+//! field read names each place the field could have been written, and the
+//! fields a value was given a type by are linked to the type's. See
+//! [`Analysis`].
 //!
 //! An analysis is made by [`analyze_module`](crate::analyze_module) and
 //! [`analyze_file`](crate::analyze_file), which check exactly as
@@ -13,19 +16,20 @@
 //! what each top-level definition's answer found, a later fact about a
 //! place replacing an earlier one.
 //!
-//! It holds no types and no syntax: types are shown as text when they are
-//! recorded, and places are a file and a range, as diagnostics' are. So
-//! it can be sent and shared between threads, and outlives the request
-//! that made it.
+//! It holds no types and no syntax: types are shown as text when the facts
+//! are finished, and places are a file and a range, as diagnostics' are.
+//! So it can be sent and shared between threads, and outlives the request
+//! that made it. Merging moves the facts, rather than copying them, and
+//! sorts each kind in place, so that few are held twice at once.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 pub use gcsl2_check::facts::{
-    Access, Argument, ArgumentKind, HintKind, Param, Role, Signature, Throws, TypeText,
+    Access, Argument, ArgumentKind, Cold, HintKind, Param, Role, Signature, Throws, TypeText,
 };
 use gcsl2_check::facts::{
-    CallFact, Facts, OccurrenceFact, ProgramFacts, SpanKey, SymbolFact, SymbolKey,
+    CallFact, ColdFact, Facts, OccurrenceFact, ProgramFacts, SpanKey, SymbolFact, SymbolKey,
 };
 use gcsl2_diagnostics::{Diagnostic, FileId, SourceMap, Span, TextSize};
 
@@ -46,6 +50,17 @@ pub struct Analysis {
     symbols: Vec<Symbol>,
     /// Each file's occurrences, in order of where they start.
     occurrences: BTreeMap<FileId, Vec<Occurrence>>,
+    /// Each file's further occurrences, at places `occurrences` has one,
+    /// in order of where they start and then of their symbols.
+    more: BTreeMap<FileId, Vec<Occurrence>>,
+    /// Which group of linked fields each field linked to another is in,
+    /// by its place in `groups`.
+    linked: BTreeMap<SymbolId, usize>,
+    /// Each group of fields linked to each other, in order.
+    groups: Vec<Vec<SymbolId>>,
+    /// Each place a field is reached in a way a rename could not follow,
+    /// in order of the fields and then of the places.
+    cold: Vec<ColdPlace>,
     /// The types of every file's expressions, in order of their files, and
     /// of where they start and then end: one list, so that merging makes
     /// it in place.
@@ -128,6 +143,18 @@ pub struct Occurrence {
     pub symbol: SymbolId,
     /// Whether it declares the symbol, or reads, assigns or calls it.
     pub access: Access,
+}
+
+/// A place where a field is reached in a way a rename could not follow:
+/// what [`Analysis::cold_places`] gives.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ColdPlace {
+    /// The field, by the symbol declared where it was written.
+    pub field: SymbolId,
+    /// Where it is reached.
+    pub span: Span,
+    /// How.
+    pub kind: Cold,
 }
 
 /// What is known about a symbol.
@@ -259,16 +286,87 @@ impl Analysis {
             })
     }
 
-    /// Every occurrence of `symbol` in `file`, in order: what highlighting
-    /// a symbol shows.
+    /// Every occurrence of a symbol at the place of the occurrence at
+    /// `offset` in `file`, as [`occurrence_at`](Self::occurrence_at) finds
+    /// it: that one first, then the further ones there, in order of their
+    /// symbols. A place names several symbols where a field read could
+    /// have been written in several places, as `pkg.name` can when `pkg`
+    /// is one of two objects, and where a name of a destructuring pattern
+    /// declares a local and reads a field, as `name` in `let { name } =
+    /// pkg` does. For go to definition, which offers each.
+    pub fn occurrences_at(&self, file: FileId, offset: TextSize) -> Vec<&Occurrence> {
+        let Some(first) = self.occurrence_at(file, offset) else {
+            return Vec::new();
+        };
+        let mut found = vec![first];
+        found.extend(self.more_at(first.span));
+        found
+    }
+
+    /// The further occurrences at exactly `span`, in order of their
+    /// symbols.
+    fn more_at(&self, span: Span) -> &[Occurrence] {
+        let more = self.further_occurrences(span.file);
+        let start =
+            more.partition_point(|occurrence| SpanKey::of(occurrence.span) < SpanKey::of(span));
+        let end =
+            more.partition_point(|occurrence| SpanKey::of(occurrence.span) <= SpanKey::of(span));
+        &more[start..end]
+    }
+
+    /// Every further occurrence in `file`, in order of where it starts and
+    /// then of its symbol: each at a place that
+    /// [`occurrences`](Self::occurrences) has one at, which names another
+    /// symbol there. See [`occurrences_at`](Self::occurrences_at).
+    pub fn further_occurrences(&self, file: FileId) -> &[Occurrence] {
+        self.more.get(&file).map_or(&[], Vec::as_slice)
+    }
+
+    /// Every occurrence of `symbol` in `file`, in order, further ones
+    /// included: what highlighting a symbol shows.
     pub fn occurrences_of(
         &self,
         file: FileId,
         symbol: SymbolId,
     ) -> impl Iterator<Item = &Occurrence> {
-        self.occurrences(file)
+        let mut found: Vec<&Occurrence> = self
+            .occurrences(file)
             .iter()
-            .filter(move |occurrence| occurrence.symbol == symbol)
+            .chain(self.further_occurrences(file))
+            .filter(|occurrence| occurrence.symbol == symbol)
+            .collect();
+        found.sort_by_key(|occurrence| SpanKey::of(occurrence.span));
+        found.into_iter()
+    }
+
+    /// Every field linked to `field`, directly or through others, in
+    /// order, without `field` itself: two fields are linked where a value
+    /// with one was given a type with the other, as an argument, in a
+    /// binding or a field with a written type, as a declared result, or
+    /// in `Type{ … }`, so that a rename of one is a rename of the other.
+    /// Empty for a symbol that is not a field, or is linked to none.
+    pub fn linked_fields(&self, field: SymbolId) -> Vec<SymbolId> {
+        match self.linked.get(&field) {
+            Some(group) => self.groups[*group]
+                .iter()
+                .copied()
+                .filter(|linked| *linked != field)
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Each place `field`, or a field linked to it, is reached in a way a
+    /// rename could not follow, in order of the fields and then of the
+    /// places: see [`Cold`]. Empty if there are none, so that a rename
+    /// that follows the links reaches every use of the field.
+    pub fn cold_places(&self, field: SymbolId) -> Vec<&ColdPlace> {
+        let mut fields = self.linked_fields(field);
+        fields.push(field);
+        self.cold
+            .iter()
+            .filter(|place| fields.contains(&place.field))
+            .collect()
     }
 
     /// The type of the expression at exactly `span`, or of the binding or
@@ -277,12 +375,6 @@ impl Analysis {
     /// declared type.
     pub fn type_at(&self, span: Span) -> Option<&TypeText> {
         let types = self.types_in(span.file);
-        // A file with no expression's type, as the prelude has none, has
-        // none for its declarations either, as it always has: whether it
-        // should is for a later change to say.
-        if types.is_empty() {
-            return None;
-        }
         let start = types.partition_point(|(at, _)| at.range.start() < span.range.start());
         types[start..]
             .iter()
@@ -496,6 +588,17 @@ struct Merged {
     /// Each fact about a place, in the order added, which a later one
     /// about the same place replaces: see [`last_of_each`].
     occurrences: Vec<OccurrenceFact>,
+    /// Each further occurrence, with the facts it came from, by their
+    /// place in the order added: kept only if no later facts named a
+    /// symbol at its place.
+    more: Vec<(usize, OccurrenceFact)>,
+    /// The facts, by their place in the order added, that last named a
+    /// symbol at each place a further occurrence is at.
+    latest: HashMap<Span, usize>,
+    /// How many facts have been added.
+    added: usize,
+    links: Vec<(SymbolKey, SymbolKey)>,
+    cold: Vec<ColdFact>,
     types: Vec<(Span, TypeText)>,
     hints: Vec<gcsl2_check::facts::HintFact>,
     calls: Vec<CallFact>,
@@ -508,6 +611,12 @@ impl Merged {
         let room = |count: fn(&Facts) -> usize| all.iter().map(count).sum();
         Self {
             occurrences: Vec::with_capacity(room(|facts| facts.occurrences.len())),
+            more: Vec::with_capacity(room(|facts| facts.more.len())),
+            latest: all
+                .iter()
+                .flat_map(|facts| &facts.more)
+                .map(|occurrence| (occurrence.span, 0))
+                .collect(),
             types: Vec::with_capacity(room(|facts| facts.types.len())),
             hints: Vec::with_capacity(room(|facts| facts.hints.len())),
             calls: Vec::with_capacity(room(|facts| facts.calls.len())),
@@ -518,6 +627,19 @@ impl Merged {
     /// Adds `facts`, which replace what is known of each place they are
     /// about, and add to what is known of each symbol.
     fn add(&mut self, facts: Facts) {
+        let added = self.added;
+        self.added += 1;
+        if !self.latest.is_empty() {
+            for occurrence in &facts.occurrences {
+                if let Some(latest) = self.latest.get_mut(&occurrence.span) {
+                    *latest = added;
+                }
+            }
+        }
+        self.more
+            .extend(facts.more.into_iter().map(|occurrence| (added, occurrence)));
+        self.links.extend(facts.links);
+        self.cold.extend(facts.cold);
         for fact in facts.symbols {
             let found = self.symbols.get(&fact.key).copied();
             match found.and_then(|index| self.known[index].as_mut()) {
@@ -609,6 +731,95 @@ impl Merged {
                 });
             }
         }
+        // Further occurrences, of the facts that last named a symbol at
+        // their places.
+        let mut more: BTreeMap<FileId, Vec<Occurrence>> = BTreeMap::new();
+        for (added, occurrence) in self.more {
+            if self.latest.get(&occurrence.span) != Some(&added) {
+                continue;
+            }
+            let Some(symbol) = id(&occurrence.symbol) else {
+                continue;
+            };
+            let primary = occurrences.get(&occurrence.span.file).and_then(|found| {
+                let index = found
+                    .binary_search_by_key(&SpanKey::of(occurrence.span), |primary| {
+                        SpanKey::of(primary.span)
+                    })
+                    .ok()?;
+                Some(found[index].symbol)
+            });
+            if primary.is_none_or(|primary| primary == symbol) {
+                continue;
+            }
+            more.entry(occurrence.span.file)
+                .or_default()
+                .push(Occurrence {
+                    span: occurrence.span,
+                    symbol,
+                    access: occurrence.access,
+                });
+        }
+        for found in more.values_mut() {
+            found.sort_by_key(|occurrence| (SpanKey::of(occurrence.span), occurrence.symbol));
+            found.dedup();
+        }
+        // Fields linked to each other, in groups.
+        let mut parent: HashMap<SymbolId, SymbolId> = HashMap::new();
+        fn root(parent: &mut HashMap<SymbolId, SymbolId>, mut at: SymbolId) -> SymbolId {
+            while let Some(&up) = parent.get(&at) {
+                if up == at {
+                    break;
+                }
+                let grand = parent.get(&up).copied().unwrap_or(up);
+                parent.insert(at, grand);
+                at = up;
+            }
+            at
+        }
+        for (a, b) in &self.links {
+            let (Some(a), Some(b)) = (id(a), id(b)) else {
+                continue;
+            };
+            if a == b {
+                continue;
+            }
+            parent.entry(a).or_insert(a);
+            parent.entry(b).or_insert(b);
+            let (a, b) = (root(&mut parent, a), root(&mut parent, b));
+            if a != b {
+                // The smaller identity is the root, whatever the order.
+                let (low, high) = if a < b { (a, b) } else { (b, a) };
+                parent.insert(high, low);
+            }
+        }
+        let mut members: Vec<SymbolId> = parent.keys().copied().collect();
+        members.sort();
+        let mut groups: Vec<Vec<SymbolId>> = Vec::new();
+        let mut group_of: HashMap<SymbolId, usize> = HashMap::new();
+        let mut linked: BTreeMap<SymbolId, usize> = BTreeMap::new();
+        for member in members {
+            let top = root(&mut parent, member);
+            let group = *group_of.entry(top).or_insert_with(|| {
+                groups.push(Vec::new());
+                groups.len() - 1
+            });
+            groups[group].push(member);
+            linked.insert(member, group);
+        }
+        let mut cold: Vec<ColdPlace> = self
+            .cold
+            .iter()
+            .filter_map(|fact| {
+                Some(ColdPlace {
+                    field: id(&fact.field)?,
+                    span: fact.span,
+                    kind: fact.kind,
+                })
+            })
+            .collect();
+        cold.sort_by_key(|place| (place.field, SpanKey::of(place.span), place.kind));
+        cold.dedup();
         let mut found = self.hints;
         last_of_each(&mut found, |hint| hint.at);
         let mut hints: BTreeMap<FileId, Vec<InlayHint>> = BTreeMap::new();
@@ -657,6 +868,10 @@ impl Merged {
             diagnostics,
             symbols,
             occurrences,
+            more,
+            linked,
+            groups,
+            cold,
             types,
             hints,
             impls,
