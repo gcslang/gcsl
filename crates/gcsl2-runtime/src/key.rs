@@ -1,7 +1,8 @@
 //! The keys of objects' fields.
 //!
 //! A key is any value that can be compared: a name, which is a string, or
-//! an integer, a boolean, `none`, a float, or a list, an object or a
+//! an integer, a boolean, `none`, a float, a value of an `extern type`,
+//! which is compared by its type and identity, or a list, an object or a
 //! marked value made of such values. A callable, a range and a type are
 //! never keys, which the checker guarantees. `1` and `"1"` are different
 //! keys, and `1` and `1.0` are the same, as they are equal.
@@ -15,6 +16,7 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use crate::host::ExternValue;
 use crate::ir::TypeTest;
 use crate::value::{Mark, MarkId, Value};
 
@@ -23,6 +25,9 @@ use crate::value::{Mark, MarkId, Value};
 pub enum Key {
     /// A string, as every name is.
     Name(Arc<str>),
+    /// A value of an `extern type`, which is the same key as another of
+    /// its type with the same identity.
+    Extern(ExternValue),
     /// Any other value, computed in full, with its canonical encoding.
     Value {
         /// The value.
@@ -37,6 +42,7 @@ impl Key {
     pub fn from_value(value: Value) -> Key {
         match value.plain_ref() {
             Value::String(text) if !matches!(value, Value::Marked(_)) => Key::Name(text.clone()),
+            Value::Extern(host) if !matches!(value, Value::Marked(_)) => Key::Extern(host.clone()),
             _ => {
                 let encoded = encode(&value).into();
                 Key::Value { value, encoded }
@@ -48,6 +54,7 @@ impl Key {
     pub fn to_value(&self) -> Value {
         match self {
             Key::Name(name) => Value::String(name.clone()),
+            Key::Extern(host) => Value::Extern(host.clone()),
             Key::Value { value, .. } => value.clone(),
         }
     }
@@ -56,7 +63,7 @@ impl Key {
     pub fn as_name(&self) -> Option<&str> {
         match self {
             Key::Name(name) => Some(name),
-            Key::Value { .. } => None,
+            Key::Extern(_) | Key::Value { .. } => None,
         }
     }
 
@@ -70,6 +77,7 @@ impl Key {
     pub fn same(&self, other: &Key) -> bool {
         match (self, other) {
             (Key::Name(a), Key::Name(b)) => a == b,
+            (Key::Extern(a), Key::Extern(b)) => a.same(b),
             (Key::Value { encoded: a, .. }, Key::Value { encoded: b, .. }) => a == b,
             _ => false,
         }
@@ -81,6 +89,7 @@ impl Key {
     pub fn written(&self) -> Arc<str> {
         match self {
             Key::Name(name) => written_name(name),
+            Key::Extern(host) => format!("[{}]", host.data().debug()).into(),
             Key::Value { value, .. } => format!("[{value}]").into(),
         }
     }
@@ -187,12 +196,24 @@ fn encode(value: &Value) -> Vec<u8> {
                     work.push(Work::Mark(marked.mark.clone()));
                     work.push(Work::Value(marked.value.clone()));
                 }
+                // By its type and identity, as a key of its own is.
+                Value::Extern(host) => {
+                    made.push(tagged(
+                        b'x',
+                        &[
+                            tagged(b'k', mark_id(host.mark()).as_bytes()),
+                            tagged(b'i', host.identity().as_bytes()),
+                        ]
+                        .concat(),
+                    ));
+                }
                 // The checker guarantees these are never keys.
                 Value::Range(_) | Value::Function(_) | Value::Type(_) => {
                     made.push(tagged(b'?', &[]));
                 }
             },
             Work::Key(Key::Name(name)) => made.push(tagged(b's', name.as_bytes())),
+            Work::Key(Key::Extern(host)) => work.push(Work::Value(Value::Extern(host))),
             Work::Key(Key::Value { encoded, .. }) => made.push(encoded.to_vec()),
             Work::List(len) => {
                 let items = made.split_off(made.len() - len);
@@ -209,20 +230,26 @@ fn encode(value: &Value) -> Vec<u8> {
             }
             Work::Mark(mark) => {
                 let inner = made.pop().expect("the marked value was encoded");
-                let mut id = String::new();
-                match &mark.id {
-                    MarkId::Distinct(number) => {
-                        let _ = write!(id, "d{number}");
-                    }
-                    MarkId::Member { family, name } => {
-                        let _ = write!(id, "m{family}:{name}");
-                    }
-                }
+                let id = mark_id(&mark);
                 made.push(tagged(b'm', &[tagged(b'k', id.as_bytes()), inner].concat()));
             }
         }
     }
     made.pop().expect("the value was encoded")
+}
+
+/// The text that stands for the type a mark is of, in an encoding.
+fn mark_id(mark: &Mark) -> String {
+    let mut id = String::new();
+    match &mark.id {
+        MarkId::Distinct(number) => {
+            let _ = write!(id, "d{number}");
+        }
+        MarkId::Member { family, name } => {
+            let _ = write!(id, "m{family}:{name}");
+        }
+    }
+    id
 }
 
 /// `bytes`, with `tag` and their length before them, so that no encoding

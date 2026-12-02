@@ -128,6 +128,43 @@ impl GlobalId {
     }
 }
 
+/// Identifies an operation in a [`Program`]'s table of operations: see
+/// [`Operation`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct OpId(u32);
+
+impl OpId {
+    /// Its position in the program's table of operations.
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// An operation: an `extern fn`, a definition whose body the host
+/// provides. Its body in the program is a [`NodeKind::Operation`] that
+/// reads the body's inputs, so it is called, passed and stored as any
+/// function is; what it says here is what a host's binding is checked
+/// against, when a program is loaded and at each answer.
+///
+/// Types are as they are declared, each type parameter `Any`.
+#[derive(Clone, Debug)]
+pub struct Operation {
+    /// Its name, as a host binds it: the module that declares it, a
+    /// colon, and its dotted name there, as in `"io:Handle.write"`.
+    pub name: Arc<str>,
+    /// Whether it is ordered, written with `->`: an ordered call is issued
+    /// where evaluation reaches it, and an unordered one when its result is
+    /// first needed.
+    pub ordered: bool,
+    /// The types of its parameters, in order, a method's `this` first.
+    pub params: Vec<crate::types::RtType>,
+    /// The type of its result.
+    pub result: crate::types::RtType,
+    /// The members of `Error` it can throw, as written with `throws`: none
+    /// if it cannot throw.
+    pub throws: Vec<crate::types::RtType>,
+}
+
 /// A global: the slot of a fragment's root body that holds its value.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Global {
@@ -1025,6 +1062,20 @@ pub enum NodeKind {
     /// either. The checker makes it for an operation whose operand has the
     /// type `Never`.
     Diverge(Vec<NodeId>),
+    /// A call of an operation, which the host answers: the entry of an
+    /// `extern fn`'s body, given the body's inputs. The inputs are slots,
+    /// not nodes, so that the operation is given them not computed, and
+    /// computes only those its binding needs.
+    ///
+    /// Nothing evaluates it yet: see `docs/design/effects-and-requests.md`,
+    /// step 4.
+    Operation {
+        /// The operation, in the program's table.
+        op: OpId,
+        /// Its arguments, in the order of its parameters: slots of the
+        /// run the node is in, as a body's inputs are.
+        inputs: Vec<SlotRef>,
+    },
 }
 
 impl NodeKind {
@@ -1044,7 +1095,8 @@ impl NodeKind {
             | NodeKind::Unreachable
             | NodeKind::Fail(_)
             | NodeKind::Try(_)
-            | NodeKind::Closure { .. } => (None, None, &[]),
+            | NodeKind::Closure { .. }
+            | NodeKind::Operation { .. } => (None, None, &[]),
             NodeKind::Throw(error, cause) => (Some(*error), *cause, &[]),
             NodeKind::Call { callee, .. } | NodeKind::CallInPlace { callee, .. } => {
                 (Some(*callee), None, &[])
@@ -1170,6 +1222,10 @@ impl NodeKind {
             | NodeKind::Guarded(_)
             | NodeKind::Throw(..)
             | NodeKind::Diverge(_) => {}
+            // An operation is numbered in the program's table, which a
+            // fragment built apart does not have yet: see
+            // [`Part::operations`].
+            NodeKind::Operation { .. } => {}
         }
     }
 
@@ -1186,7 +1242,8 @@ impl NodeKind {
             | NodeKind::Load(_)
             | NodeKind::Global(_)
             | NodeKind::Unreachable
-            | NodeKind::Fail(_) => {}
+            | NodeKind::Fail(_)
+            | NodeKind::Operation { .. } => {}
             NodeKind::Neg(_, a)
             | NodeKind::IntToFloat(a)
             | NodeKind::SpreadItems(a)
@@ -1453,6 +1510,9 @@ pub struct Program {
     globals: Vec<Global>,
     coercions: Vec<Coercion>,
     types: Vec<crate::types::TypeDef>,
+    /// The operations its code calls, which [`NodeKind::Operation`]
+    /// refers to.
+    operations: Vec<Operation>,
     /// The number of the prelude's `Error`, whose members the language's
     /// own failures are.
     error_family: Option<u64>,
@@ -1530,6 +1590,16 @@ impl Program {
         &self.types[index as usize]
     }
 
+    /// The operation `id` identifies in the table.
+    pub fn operation(&self, id: OpId) -> &Operation {
+        &self.operations[id.index()]
+    }
+
+    /// How many operations the table holds.
+    pub fn operation_count(&self) -> usize {
+        self.operations.len()
+    }
+
     /// The number of the prelude's `Error`, if the program has one.
     pub fn error_family(&self) -> Option<u64> {
         self.error_family
@@ -1552,9 +1622,19 @@ pub struct Part {
     globals: usize,
     coercions: Vec<Coercion>,
     types: Vec<crate::types::TypeDef>,
+    operations: Vec<Operation>,
 }
 
 impl Part {
+    /// The operations its own table holds, which its code refers to by
+    /// their places there. Nothing makes one yet: linking a part that has
+    /// some, by renumbering its operations into the program's table as
+    /// [`Fragment::retabled`] renumbers types, is built with the checker's
+    /// `extern fn` (step 7 of `docs/design/effects-and-requests.md`).
+    pub fn operations(&self) -> &[Operation] {
+        &self.operations
+    }
+
     /// Its fragment.
     pub fn fragment(&self) -> &Arc<Fragment> {
         &self.fragment
@@ -1669,6 +1749,8 @@ pub struct ProgramBuilder {
     coercions: Vec<Coercion>,
     /// The type declarations that types as values refer to.
     types: Vec<crate::types::TypeDef>,
+    /// The operations [`NodeKind::Operation`] refers to.
+    operations: Vec<Operation>,
     /// Whether each node's value, computed in full, can fail.
     fails: Vec<bool>,
     error_family: Option<u64>,
@@ -1691,6 +1773,7 @@ impl Default for ProgramBuilder {
             open: vec![BodyId::ROOT],
             coercions: Vec::new(),
             types: Vec::new(),
+            operations: Vec::new(),
             fails: Vec::new(),
             error_family: None,
             message: None,
@@ -1767,6 +1850,15 @@ impl ProgramBuilder {
                     self.check_slot(*slot);
                 }
                 self.check_slot(*state);
+            }
+            NodeKind::Operation { op, inputs } => {
+                assert!(
+                    op.index() < self.operations.len(),
+                    "an operation is added to the table first"
+                );
+                for slot in inputs {
+                    self.check_slot(*slot);
+                }
             }
             NodeKind::Closure {
                 this: Some(this), ..
@@ -2334,6 +2426,23 @@ impl ProgramBuilder {
         self.coercions[index as usize] = coercion;
     }
 
+    /// Adds an operation to the table, for [`NodeKind::Operation`] to
+    /// call, and returns its identifier.
+    ///
+    /// # Panics
+    ///
+    /// If the table has `u32::MAX` operations.
+    pub fn add_operation(&mut self, operation: Operation) -> OpId {
+        let id = OpId(u32::try_from(self.operations.len()).expect("fewer than 2 ** 32 operations"));
+        self.operations.push(operation);
+        id
+    }
+
+    /// The operation `id` identifies in the table.
+    pub fn operation(&self, id: OpId) -> &Operation {
+        &self.operations[id.index()]
+    }
+
     /// How many bodies there are.
     pub fn body_count(&self) -> usize {
         self.bodies.len()
@@ -2437,6 +2546,7 @@ impl ProgramBuilder {
             mut fragments,
             coercions,
             types,
+            operations,
             ..
         } = self.finish(root);
         Some(Part {
@@ -2444,6 +2554,7 @@ impl ProgramBuilder {
             globals,
             coercions,
             types,
+            operations,
         })
     }
 
@@ -2629,6 +2740,7 @@ impl ProgramBuilder {
             globals,
             coercions: self.coercions,
             types: self.types,
+            operations: self.operations,
             error_family: self.error_family,
             message,
         }
@@ -2786,6 +2898,7 @@ impl ProgramBuilder {
                     slots.extend(args.iter().flatten());
                     slots.push(*state);
                 }
+                NodeKind::Operation { inputs, .. } => slots.extend(inputs),
                 _ => {}
             }
             stack.extend(kind.operands());

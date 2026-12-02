@@ -1583,6 +1583,9 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::Eval(*first));
             }
             NodeKind::Unreachable => unreachable!("the checker guarantees nothing needs this"),
+            NodeKind::Operation { .. } => {
+                unreachable!("nothing makes an operation's call until operations are answered")
+            }
             NodeKind::Fail(kind) => self
                 .tasks
                 .push(Task::Fail(EvalError::new(kind.clone(), code.node(id).span))),
@@ -1827,7 +1830,8 @@ impl<'p> Machine<'p> {
             | NodeKind::Contains {
                 kind: ContainsKind::Item,
                 ..
-            } => {
+            }
+            | NodeKind::Operation { .. } => {
                 unreachable!("evaluated without `Apply`")
             }
             NodeKind::Diverge(_) => {
@@ -2785,6 +2789,7 @@ fn equal(left: &Value, right: &Value) -> bool {
         (Value::String(a), Value::String(b)) => a == b,
         (Value::None, Value::None) => true,
         (Value::Function(a), Value::Function(b)) => a.same(b),
+        (Value::Extern(a), Value::Extern(b)) => a.same(b),
         _ => false,
     }
 }

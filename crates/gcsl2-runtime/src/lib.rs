@@ -10,6 +10,7 @@
 mod error;
 mod eval;
 mod float;
+mod host;
 mod int;
 pub mod ir;
 mod key;
@@ -21,6 +22,7 @@ mod value;
 pub use error::{ArithError, ErrorKind, EvalError, Sequence, TraceStep};
 pub use eval::{MAX_CALL_DEPTH, evaluate, message};
 pub use float::Float;
+pub use host::{ExternValue, HostData, Identity};
 pub use int::{Int, MAX_INT_BITS};
 pub use key::{Key, KeyFilter, written_name};
 #[cfg(feature = "count-cells")]
@@ -471,6 +473,355 @@ mod tests {
         );
         let value = evaluate(&builder.finish(equal)).unwrap();
         assert!(matches!(value, Value::Bool(true)));
+    }
+
+    /// A host's data for the tests: a thing with a number, which is its
+    /// identity.
+    struct Thing(u64);
+
+    impl HostData for Thing {
+        fn identity(&self) -> Identity {
+            Identity::from_bytes(&self.0.to_le_bytes())
+        }
+
+        fn debug(&self) -> String {
+            format!("Thing({})", self.0)
+        }
+    }
+
+    /// A value of the `extern type` `Thing`, declared with the number 7.
+    fn thing(number: u64) -> Value {
+        Value::Extern(ExternValue::new(
+            Mark {
+                id: MarkId::Distinct(7),
+                shown: "Thing".into(),
+            },
+            std::sync::Arc::new(Thing(number)),
+        ))
+    }
+
+    #[test]
+    fn values_from_a_host_are_equal_by_type_and_identity() {
+        let compare = |a: u64, b: u64| {
+            let mut builder = ProgramBuilder::new();
+            let left = builder.add(NodeKind::Const(thing(a)), span(0));
+            let right = builder.add(NodeKind::Const(thing(b)), span(0));
+            let equal = builder.add(
+                NodeKind::Compare(CmpOp::Eq, CmpKind::Deep, left, right),
+                span(0),
+            );
+            evaluate(&builder.finish(equal)).unwrap().to_string()
+        };
+        assert_eq!(compare(1, 1), "true");
+        assert_eq!(compare(1, 2), "false");
+        // Inside a list, compared item by item.
+        let mut builder = ProgramBuilder::new();
+        let lists: Vec<NodeId> = [1, 1]
+            .iter()
+            .map(|number| {
+                let item = builder.add(NodeKind::Const(thing(*number)), span(0));
+                let slot = builder.slot(item);
+                builder.add(
+                    NodeKind::List(ListNode {
+                        spreads: Vec::new(),
+                        items: vec![ListSource::Slot(SlotRef::local(slot))],
+                    }),
+                    span(0),
+                )
+            })
+            .collect();
+        let equal = builder.add(
+            NodeKind::Compare(CmpOp::Eq, CmpKind::Deep, lists[0], lists[1]),
+            span(0),
+        );
+        assert_eq!(
+            evaluate(&builder.finish(equal)).unwrap().to_string(),
+            "true"
+        );
+    }
+
+    #[test]
+    fn a_value_from_a_host_is_shown_as_its_host_shows_it_and_carries_its_mark() {
+        let value = thing(3);
+        assert_eq!(value.to_string(), "Thing(3)");
+        assert_eq!(value.to_text(), None);
+        assert_eq!(
+            value
+                .marks()
+                .map(|mark| mark.id.clone())
+                .collect::<Vec<_>>(),
+            [MarkId::Distinct(7)]
+        );
+        let mut builder = ProgramBuilder::new();
+        let operand = builder.add(NodeKind::Const(value), span(0));
+        let is = builder.add(
+            NodeKind::Is(
+                vec![crate::ir::TypeTest::Mark(MarkId::Distinct(7))],
+                operand,
+            ),
+            span(0),
+        );
+        assert_eq!(evaluate(&builder.finish(is)).unwrap().to_string(), "true");
+    }
+
+    #[test]
+    fn a_value_from_a_host_is_a_key_by_its_type_and_identity() {
+        assert!(Key::from_value(thing(1)).same(&Key::from_value(thing(1))));
+        assert!(!Key::from_value(thing(1)).same(&Key::from_value(thing(2))));
+        assert!(!Key::from_value(thing(1)).same(&Key::from_value(Value::Int(Int::from(1)))));
+        assert_eq!(&*Key::from_value(thing(4)).written(), "[Thing(4)]");
+        // Inside a key, by the same.
+        let list = |number: u64| {
+            let mut builder = ProgramBuilder::new();
+            let item = builder.add(NodeKind::Const(thing(number)), span(0));
+            let slot = builder.slot(item);
+            let list = builder.add(
+                NodeKind::List(ListNode {
+                    spreads: Vec::new(),
+                    items: vec![ListSource::Slot(SlotRef::local(slot))],
+                }),
+                span(0),
+            );
+            Key::from_value(evaluate(&builder.finish(list)).unwrap())
+        };
+        assert!(list(5).same(&list(5)));
+        assert!(!list(5).same(&list(6)));
+        // An object finds a field by one.
+        let mut builder = ProgramBuilder::new();
+        let key = builder.add(NodeKind::Const(thing(8)), span(0));
+        let one = int(&mut builder, 1);
+        let value = builder.slot(one);
+        let object = builder.add(
+            NodeKind::Object(ObjectNode {
+                keys: vec![key],
+                dynamic: vec![crate::ir::Dynamic::Entry {
+                    key: 0,
+                    value: SlotRef::local(value),
+                    before: 0,
+                }],
+                shape: shape(&[]),
+                spreads: Vec::new(),
+                fields: Vec::new(),
+            }),
+            span(0),
+        );
+        let same = builder.add(NodeKind::Const(thing(8)), span(0));
+        let found = builder.add(
+            NodeKind::Lookup {
+                object,
+                key: same,
+                filter: std::sync::Arc::new(KeyFilter {
+                    keys: Vec::new(),
+                    tests: vec![None],
+                }),
+            },
+            span(0),
+        );
+        assert_eq!(evaluate(&builder.finish(found)).unwrap().to_string(), "1");
+    }
+
+    /// What the checker is to lower a small block of ordered code to, as
+    /// the plan's step 9 does it, and its pieces: the IR a body of ordered
+    /// statements becomes, written out here so that the runtime's track
+    /// and the checker's agree on it. In GCSL:
+    ///
+    /// ```gcsl
+    /// extern fn write(text: String) -> {}
+    /// extern fn read() -> Int
+    ///
+    /// fn f() -> Int {
+    ///     write("a")
+    ///     let x = read()
+    ///     write("b")
+    ///     x + 1
+    /// }
+    ///
+    /// f()
+    /// ```
+    ///
+    /// Each `extern fn` is a function whose body's entry is a
+    /// [`NodeKind::Operation`] reading the body's inputs. Each ordered
+    /// statement of `f`, and the ordered `let`, is a slot; the slots are
+    /// steps of a [`NodeKind::Guarded`], in the order written, before the
+    /// block's value, so that the block runs them in order before it gives
+    /// its value. That is the reviewer's ruling 8: ordered code lowered as
+    /// guard steps, not as a node of its own.
+    struct OrderedBlock {
+        program: Program,
+        /// The body of `f`.
+        f: BodyId,
+        /// The slots of `f`'s steps, in the order written.
+        steps: [crate::ir::Slot; 3],
+        write: crate::ir::OpId,
+        read: crate::ir::OpId,
+    }
+
+    fn ordered_block() -> OrderedBlock {
+        use crate::ir::Operation;
+        use crate::types::RtType;
+
+        let mut builder = ProgramBuilder::new();
+        let write = builder.add_operation(Operation {
+            name: "test:write".into(),
+            ordered: true,
+            params: vec![RtType::String],
+            result: RtType::Object(std::sync::Arc::new(crate::types::RtObject {
+                fields: Vec::new(),
+                rests: Vec::new(),
+            })),
+            throws: Vec::new(),
+        });
+        let read = builder.add_operation(Operation {
+            name: "test:read".into(),
+            ordered: true,
+            params: Vec::new(),
+            result: RtType::Int,
+            throws: Vec::new(),
+        });
+        // The two `extern fn`s, each a function of the root body.
+        let extern_fn = |builder: &mut ProgramBuilder, name: &str, op, inputs: usize| {
+            let body = builder.begin_body(inputs);
+            let inputs = (0..inputs)
+                .map(|index| SlotRef::local(builder.input(index)))
+                .collect();
+            let entry = builder.add(NodeKind::Operation { op, inputs }, span(0));
+            builder.set_entry(body, entry);
+            builder.end_body();
+            let closure = builder.add(
+                NodeKind::Closure {
+                    body,
+                    up: 0,
+                    name: name.into(),
+                    this: None,
+                },
+                span(0),
+            );
+            (body, builder.slot(closure))
+        };
+        let (write_body, write_fn) = extern_fn(&mut builder, "write", write, 1);
+        let (read_body, read_fn) = extern_fn(&mut builder, "read", read, 0);
+        // `f`, whose steps call them.
+        let f = builder.begin_body(0);
+        let call = |builder: &mut ProgramBuilder, callee: crate::ir::Slot, args: Vec<_>| {
+            let callee = builder.add(
+                NodeKind::Load(SlotRef {
+                    up: 1,
+                    slot: callee,
+                }),
+                span(0),
+            );
+            let call = builder.add(NodeKind::Call { callee, args }, span(0));
+            builder.slot(call)
+        };
+        let a = builder.add(NodeKind::Const(Value::String("a".into())), span(0));
+        let a = builder.slot(a);
+        let first = call(&mut builder, write_fn, vec![Some(SlotRef::local(a))]);
+        let x = call(&mut builder, read_fn, Vec::new());
+        let b = builder.add(NodeKind::Const(Value::String("b".into())), span(0));
+        let b = builder.slot(b);
+        let second = call(&mut builder, write_fn, vec![Some(SlotRef::local(b))]);
+        let steps: Vec<NodeId> = [first, x, second]
+            .iter()
+            .map(|slot| builder.add(NodeKind::Load(SlotRef::local(*slot)), span(0)))
+            .collect();
+        let x_again = builder.add(NodeKind::Load(SlotRef::local(x)), span(0));
+        let one = int(&mut builder, 1);
+        let value = builder.add(
+            NodeKind::Arith(ArithOp::Add, NumKind::Int, x_again, one),
+            span(0),
+        );
+        let entry = builder.add(
+            NodeKind::Guarded(steps.into_iter().chain([value]).collect()),
+            span(0),
+        );
+        builder.set_entry(f, entry);
+        builder.end_body();
+        let closure = builder.add(
+            NodeKind::Closure {
+                body: f,
+                up: 0,
+                name: "f".into(),
+                this: None,
+            },
+            span(0),
+        );
+        let f_fn = builder.slot(closure);
+        let callee = builder.add(NodeKind::Load(SlotRef::local(f_fn)), span(0));
+        let root = builder.add(
+            NodeKind::Call {
+                callee,
+                args: Vec::new(),
+            },
+            span(0),
+        );
+        let program = builder.finish(root);
+        // The bodies of the `extern fn`s read their inputs.
+        for (body, inputs) in [(write_body, 1), (read_body, 0)] {
+            let entry = program
+                .fragment(program.entry())
+                .body(body)
+                .entry_captures();
+            assert_eq!(entry.len(), inputs);
+        }
+        OrderedBlock {
+            program,
+            f,
+            steps: [first, x, second],
+            write,
+            read,
+        }
+    }
+
+    #[test]
+    fn a_block_of_ordered_code_is_lowered_to_guard_steps_in_the_order_written() {
+        let block = ordered_block();
+        let code = block.program.fragment(block.program.entry());
+        let body = code.body(block.f);
+        let NodeKind::Guarded(nodes) = &code.node(body.entry_node().unwrap()).kind else {
+            panic!("an ordered block's value is guarded by its steps");
+        };
+        let (value, steps) = nodes.split_last().unwrap();
+        assert!(matches!(code.node(*value).kind, NodeKind::Arith(..)));
+        // Each step reads its slot, in the order written.
+        let read: Vec<crate::ir::Slot> = steps
+            .iter()
+            .map(|step| match code.node(*step).kind {
+                NodeKind::Load(slot) if slot.up == 0 => slot.slot,
+                ref other => panic!("a step reads its slot, not {other:?}"),
+            })
+            .collect();
+        assert_eq!(read, block.steps);
+        // Each slot calls an `extern fn`: a function whose body's entry is
+        // an operation, ordered, the first and last `write` and the second
+        // `read`.
+        let ops: Vec<crate::ir::OpId> = block
+            .steps
+            .iter()
+            .map(|slot| {
+                let NodeKind::Call { callee, .. } =
+                    code.node(body.initializer(*slot).unwrap()).kind
+                else {
+                    panic!("a step is a call");
+                };
+                let NodeKind::Load(function) = code.node(callee).kind else {
+                    panic!("of a function read from around it");
+                };
+                let root = code.body(BodyId::ROOT);
+                let NodeKind::Closure { body: called, .. } =
+                    code.node(root.initializer(function.slot).unwrap()).kind
+                else {
+                    panic!("which is an `extern fn`");
+                };
+                let entry = code.body(called).entry_node().unwrap();
+                let NodeKind::Operation { op, .. } = code.node(entry).kind else {
+                    panic!("whose body is an operation");
+                };
+                assert!(block.program.operation(op).ordered);
+                op
+            })
+            .collect();
+        assert_eq!(ops, [block.write, block.read, block.write]);
+        assert_eq!(block.program.operation_count(), 2);
     }
 
     #[test]

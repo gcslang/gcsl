@@ -4,6 +4,7 @@ use std::fmt::{self, Write as _};
 use std::sync::Arc;
 
 use crate::float::Float;
+use crate::host::ExternValue;
 use crate::int::Int;
 use crate::ir::{BodyId, FragmentId};
 use crate::key::Key;
@@ -36,6 +37,8 @@ pub enum Value {
     Marked(Arc<Marked>),
     /// A type.
     Type(Arc<crate::types::RtType>),
+    /// A value of an `extern type`: a host's data, with its type's mark.
+    Extern(ExternValue),
 }
 
 /// A value of a distinct type or an enum's member.
@@ -100,13 +103,18 @@ impl Value {
         value
     }
 
-    /// The marks the value carries, outermost first.
+    /// The marks the value carries, outermost first. A value of an `extern
+    /// type` carries its type's last: it is a mark with nothing under it.
     pub fn marks(&self) -> impl Iterator<Item = &Mark> {
-        let mut value = self;
-        std::iter::from_fn(move || match value {
+        let mut value = Some(self);
+        std::iter::from_fn(move || match value? {
             Value::Marked(marked) => {
-                value = &marked.value;
+                value = Some(&marked.value);
                 Some(&marked.mark)
+            }
+            Value::Extern(host) => {
+                value = None;
+                Some(host.mark())
             }
             _ => None,
         })
@@ -487,7 +495,8 @@ impl Value {
             | Value::Object(_)
             | Value::Function(_)
             | Value::Marked(_)
-            | Value::Type(_) => None,
+            | Value::Type(_)
+            | Value::Extern(_) => None,
         }
     }
 }
@@ -547,6 +556,8 @@ impl fmt::Display for Value {
                 Value::Range(range) => write!(f, "{range}")?,
                 Value::Function(function) => write!(f, "<fn {}>", function.name())?,
                 Value::Type(ty) => write!(f, "{ty}")?,
+                // As its host shows it.
+                Value::Extern(host) => f.write_str(&host.data().debug())?,
                 // As it is made: `Version{ "1.3" }`, `Rectangle{ width = 3 }`.
                 Value::Marked(marked) => {
                     f.write_str(&marked.mark.shown)?;
