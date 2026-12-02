@@ -732,6 +732,89 @@ impl Tables {
     }
 }
 
+#[cfg(test)]
+impl Tables {
+    /// These tables, as lines of text, for
+    /// [`Analysis::canonical`](crate::Analysis): each unit by its name,
+    /// since units are numbered in the order they were loaded.
+    pub(crate) fn canonical(&self) -> Vec<String> {
+        let unit = |id: &u32| {
+            self.units
+                .get(id)
+                .map_or_else(|| format!("unit {id}"), |scope| format!("<{}>", scope.name))
+        };
+        let mut lines = Vec::new();
+        for (file, scopes) in &self.blocks {
+            for scope in scopes {
+                // Its parent by where it is, not its place in the list.
+                let parent = scope.parent.map(|parent| scopes[parent].range);
+                lines.push(format!(
+                    "block {file:?} {:?} in {parent:?}: {:?}",
+                    scope.range, scope.names
+                ));
+            }
+        }
+        for (id, scope) in &self.units {
+            let imports: Vec<(FileId, Vec<String>)> = scope
+                .imports
+                .iter()
+                .map(|(file, units)| (*file, units.iter().map(unit).collect()))
+                .collect();
+            let preludes: Vec<(FileId, String)> = scope
+                .preludes
+                .iter()
+                .map(|(file, prelude)| (*file, unit(prelude)))
+                .collect();
+            lines.push(format!(
+                "unit {} in {:?}: {imports:?} {preludes:?} {:?} {:?}",
+                unit(id),
+                scope.parent.as_ref().map(unit),
+                scope.directory,
+                scope.names
+            ));
+        }
+        for (file, id) in &self.unit_of {
+            lines.push(format!("file {file:?} in {}", unit(id)));
+        }
+        lines.push(format!("prelude {:?}", self.prelude));
+        lines.push(format!("built-in {:?}", self.builtins));
+        for (file, receivers) in &self.receivers {
+            for receiver in receivers {
+                let has = match &receiver.has {
+                    Has::Unit(id) => unit(id),
+                    Has::Members(members) => format!("{members:?}"),
+                };
+                lines.push(format!(
+                    "receiver {file:?} {:?} {} {has}",
+                    receiver.range, receiver.of_type
+                ));
+            }
+        }
+        for (file, found) in &self.expected {
+            lines.extend(
+                found
+                    .iter()
+                    .map(|entry| format!("expected {file:?} {entry:?}")),
+            );
+        }
+        for (file, found) in &self.cases {
+            lines.extend(
+                found
+                    .iter()
+                    .map(|entry| format!("cases {file:?} {entry:?}")),
+            );
+        }
+        for (file, found) in &self.targets {
+            lines.extend(
+                found
+                    .iter()
+                    .map(|(range, id)| format!("target {file:?} {range:?} {}", unit(id))),
+            );
+        }
+        lines
+    }
+}
+
 /// The member `fact` describes, with its symbols numbered by `id`.
 fn member(fact: &MemberFact, id: &dyn Fn(&SymbolKey) -> Option<SymbolId>) -> Member {
     Member {

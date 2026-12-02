@@ -658,6 +658,8 @@ impl Analysis {
             )
         });
         let _ = writeln!(text, "calls\n{}", sorted(calls.collect()));
+        let completion = self.tables.canonical().into_iter().map(show);
+        let _ = writeln!(text, "completion\n{}", sorted(completion.collect()));
         text
     }
 }

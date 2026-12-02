@@ -3,11 +3,13 @@
 //! which is taken out before the module is analyzed.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 use gcsl2::diagnostics::{Color, TextSize, render};
 use gcsl2::{
-    Analysis, Candidate, Completions, FileId, MemoryHost, Options, Origin, Place, Role, Sequential,
-    SourceMap, analyze_module,
+    Analysis, Candidate, Completions, FileId, Jobs, MemoryHost, Options, Origin, Place, Role,
+    Sequential, SourceMap, analyze_module,
 };
 
 /// The mark of the place asked about.
@@ -40,6 +42,12 @@ impl Asked {
 /// The module of `files` at `/proj`, analyzed, where one file marks a
 /// place with [`HERE`].
 fn ask(files: &[(&str, &str)]) -> Asked {
+    ask_with(files, &Sequential)
+}
+
+/// The module of `files` at `/proj`, analyzed with `jobs`, where one file
+/// marks a place with [`HERE`].
+fn ask_with(files: &[(&str, &str)], jobs: &dyn Jobs) -> Asked {
     let mut marked = None;
     let host = files.iter().fold(MemoryHost::new(), |host, (path, text)| {
         let text = match text.find(HERE) {
@@ -57,7 +65,7 @@ fn ask(files: &[(&str, &str)]) -> Asked {
         &mut sources,
         Arc::new(host),
         &Options::new(),
-        &Sequential,
+        jobs,
         "/proj".as_ref(),
     )
     .expect("a module");
@@ -194,7 +202,290 @@ fn a_binding_is_not_visible_in_its_own_value_and_shadows_after() {
     );
 }
 
+#[test]
+fn scopes_of_loops_lambdas_catches_and_definitions() {
+    let text = "fn f(xs: List<Int>): Int {
+    let total = for x in xs if x > PLACE_A { x }
+    let g = (y: Int) => y + PLACE_B
+    let n = try g(1) catch err { else => PLACE_C }
+    helper(n) + total.length()
+}
+fn helper(k: Int): Int { k }";
+    let at = |mark: &str, names: &[&str], not: &[&str]| {
+        let text = text
+            .replace(mark, "‸")
+            .replace("PLACE_A", "1")
+            .replace("PLACE_B", "1")
+            .replace("PLACE_C", "1");
+        let asked = one(&text);
+        let found = asked.completions();
+        for name in names {
+            assert!(offers(&found, name), "`{name}` at {mark}");
+        }
+        for name in not {
+            assert!(!offers(&found, name), "no `{name}` at {mark}");
+        }
+    };
+    // A `for`'s name in its filter; a lambda's parameter in its body; a
+    // `catch`'s name in its arms; a definition before it is declared.
+    at("PLACE_A", &["x", "xs", "helper"], &["total", "y", "err"]);
+    at("PLACE_B", &["y", "total", "x"][..2], &["g", "err"]);
+    at("PLACE_C", &["err", "g", "total"], &["n", "y"]);
+}
+
+#[test]
+fn what_a_file_sees_of_its_directory_and_those_above() {
+    let files = [
+        (MOD, "top = 1\nlet topPrivate = 2"),
+        (
+            "/proj/lib/a.gcsl",
+            "shared = 1\nlet own = 2\nfn helper(): Int { 3 }",
+        ),
+        (
+            "/proj/lib/b.gcsl",
+            "import ext\nlet mine = 1\nx = ‸\nbelow = 2",
+        ),
+        ("/proj/ext/e.gcsl", "fn tool(): Int { 1 }"),
+        ("/proj/lib/sub/c.gcsl", "deep = 1"),
+    ];
+    let found = ask(&files).completions();
+    let list = names(&found.candidates);
+    for name in ["mine", "shared", "helper", "top", "ext"] {
+        assert!(list.contains(&name), "`{name}` in {list:?}");
+    }
+    // Another file's private names, a name declared below in this file,
+    // the top's private names, and a submodule's names are not seen.
+    for name in ["own", "below", "topPrivate", "deep", "tool", "x"] {
+        assert!(!list.contains(&name), "no `{name}` in {list:?}");
+    }
+    assert_eq!(named(&found, "mine").origin, Origin::Directory);
+    assert_eq!(named(&found, "shared").origin, Origin::Directory);
+    assert_eq!(named(&found, "top").origin, Origin::DirectoryAbove);
+    assert_eq!(named(&found, "ext").origin, Origin::Imported);
+    let position = |name: &str| list.iter().position(|found| *found == name).unwrap();
+    assert!(position("mine") < position("shared"));
+    assert!(position("shared") < position("top"));
+}
+
+#[test]
+fn a_spread_adds_no_name_and_a_field_is_a_name() {
+    let asked = one("base = { a = 1; b = 2 }
+copy = {
+    ...base
+    c = 3
+    d = ‸
+}");
+    let found = asked.completions();
+    assert!(offers(&found, "c"));
+    assert!(offers(&found, "base"));
+    assert!(!offers(&found, "a"));
+    assert!(!offers(&found, "b"));
+    assert!(!offers(&found, "d"));
+}
+
+/// Declarations the places in [`every_kind_amid_unfinished_code`] use.
+const DECLARED: &str = "type Size = { width: Int; height: Int }
+type Shape = enum
+type Shape::Square = { side: Int }
+impl Size {
+    static fn unit(): Size { { width = 1; height = 1 } }
+}
+fn area(s: Size, scale: Int = 1): Int { s.width * s.height * scale }
+fn parse(text: String): Int {
+    if text == \"\" { throw Error::Empty{ reason = \"empty\" } }
+    1
+}";
+
+#[test]
+fn every_kind_amid_unfinished_code() {
+    // Each place, at the end of a line in the middle of the file, with
+    // what kind it is and a candidate it gives.
+    /// A place, what kind it must be, and a candidate it must give.
+    type Expected = (&'static str, fn(&Place) -> bool, &'static str);
+    let places: [Expected; 9] = [
+        (
+            "fn f(s: Size): Int {\n    let n = s.‸\n    n\n}",
+            |place| matches!(place, Place::Member { .. }),
+            "width",
+        ),
+        (
+            "fn f(s: Size): Int {\n    let n = s.width\n    n + ‸\n}",
+            |place| *place == Place::Name,
+            "n",
+        ),
+        (
+            "fn f(s: Size): Int {\n    area(s, ‸\n}",
+            |place| matches!(place, Place::Argument { .. }),
+            "scale",
+        ),
+        (
+            "fn f(): Int {\n    area({ width = 1\n        ‸\n    })\n}",
+            |place| matches!(place, Place::Field { .. }),
+            "height",
+        ),
+        (
+            "fn f(): Shape {\n    Shape::‸\n}",
+            |place| matches!(place, Place::EnumMember { .. }),
+            "Square",
+        ),
+        (
+            "fn f(): Size {\n    Size.‸\n}",
+            |place| matches!(place, Place::TypeMember { .. }),
+            "unit",
+        ),
+        (
+            "fn f(x: Si‸): Int { 1 }",
+            |place| *place == Place::TypeName,
+            "Size",
+        ),
+        (
+            "fn f(b: Bool): Int {\n    match b {\n        true => 1\n        ‸\n    }\n}",
+            |place| matches!(place, Place::MatchArm { .. }),
+            "false",
+        ),
+        (
+            "fn f(): Int {\n    try parse(\"1\") catch err {\n        ‸\n    }\n}",
+            |place| matches!(place, Place::CatchArm { .. }),
+            "Error::Empty",
+        ),
+    ];
+    // What else is unfinished in the file, before and after the place.
+    let around = [
+        ("", ""),
+        (
+            "let before = (1 +\n",
+            "\nfn after(): Int {\n    let y = after.\n",
+        ),
+        ("fn early(): Int { area(\n", "\nlater = { width = \n"),
+    ];
+    for (place, is, candidate) in places {
+        for (before, after) in around {
+            let text = format!("{DECLARED}\n{before}{place}{after}");
+            let asked = one(&text);
+            let found = asked.completions();
+            assert!(is(&found.place), "{:?} in\n{text}", found.place);
+            assert!(
+                offers(&found, candidate),
+                "`{candidate}` in {:?} in\n{text}",
+                names(&found.candidates)
+            );
+        }
+    }
+}
+
+/// Jobs on four threads, counting how many ran.
+struct Threads(AtomicUsize);
+
+impl Jobs for Threads {
+    fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        self.0.fetch_add(count, Ordering::Relaxed);
+        let next = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        if index >= count {
+                            break;
+                        }
+                        job(index);
+                    }
+                });
+            }
+        });
+    }
+}
+
+#[test]
+fn two_threads_analyzing_give_the_same_completions() {
+    let text = format!(
+        "{DECLARED}
+fn f(s: Size, b: Bool): Int {{
+    let n = s.width
+    let m = match b {{ true => 1; false => 2 }}
+    let k = try parse(\"1\") catch err {{ else => 0 }}
+    area({{ width = 1; height = 2 }}) + n + m + k + ‸
+}}
+fn g(): Int {{ area(Size.unit(), scale = 2) }}"
+    );
+    let files = [(MOD, text.as_str())];
+    let shown = |asked: &Asked| format!("{:?}\n{:?}", asked.analysis, asked.completions());
+    let expected = shown(&ask(&files));
+    for _ in 0..5 {
+        let threads = Threads(AtomicUsize::new(0));
+        let (first, second) = thread::scope(|scope| {
+            let analyze = || scope.spawn(|| shown(&ask_with(&files, &threads)));
+            let first = analyze();
+            let second = analyze();
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        assert!(threads.0.load(Ordering::Relaxed) > 0, "jobs ran on threads");
+        assert_eq!(first, expected);
+        assert_eq!(second, expected);
+    }
+}
+
 // Members after a dot.
+
+#[test]
+fn members_of_a_narrowed_value_and_after_a_question_dot() {
+    let asked = one(
+        "fn f(s: { kind: \"git\"; url: String } | { kind: \"tar\"; path: String }): String {
+    if s.kind == \"git\" { s.‸ } else { \"\" }
+}",
+    );
+    let found = asked.completions();
+    assert!(offers(&found, "url"), "{:?}", names(&found.candidates));
+    assert!(!offers(&found, "path"));
+    assert_eq!(
+        named(&found, "kind").ty.as_ref().map(|ty| &*ty.full),
+        Some("\"git\"")
+    );
+    let asked = one("type Size = { width: Int }
+fn f(s: Size?): Int? {
+    s?.wi‸
+}");
+    let found = asked.completions();
+    assert!(matches!(found.place, Place::Member { .. }));
+    assert_eq!(typed(&asked, &found), "wi");
+    assert!(offers(&found, "width"));
+}
+
+#[test]
+fn members_of_an_imported_directory() {
+    let files = [
+        (MOD, "base = 1"),
+        (
+            "/proj/lib/maths.gcsl",
+            "fn double(x: Int): Int { x * 2 }\nlet hidden = 1\nunit = 1",
+        ),
+        (
+            "/proj/app/main.gcsl",
+            "import lib\nvalue = lib.‸\nother = 1",
+        ),
+    ];
+    let found = ask(&files).completions();
+    assert!(
+        matches!(found.place, Place::Member { .. }),
+        "{:?}",
+        found.place
+    );
+    let list = names(&found.candidates);
+    assert!(
+        list.contains(&"double") && list.contains(&"unit"),
+        "{list:?}"
+    );
+    assert!(!list.contains(&"hidden"));
+    assert_eq!(named(&found, "double").origin, Origin::Shared);
+}
+
+#[test]
+fn nothing_after_a_dot_on_a_value_whose_type_is_not_known() {
+    let asked = one("x = nowhere.‸\ny = 1");
+    let found = asked.completions();
+    assert_eq!(found.place, Place::Nothing);
+    assert!(found.candidates.is_empty());
+}
 
 #[test]
 fn members_of_a_value_after_a_dot() {
@@ -517,4 +808,123 @@ fn names_a_directory_shares_and_directories_to_import() {
     let found = asked.completions();
     assert_eq!(found.place, Place::ImportPath);
     assert_eq!(names(&found.candidates), ["lib"]);
+}
+
+// The list of members and the lookup of one agree.
+
+/// A module whose type `Size` has members of every kind, from `impl`s in
+/// its own directory, in one `app` imports and in one it does not, with
+/// `app/main.gcsl` given `main`.
+fn sized(main: &str) -> [(&'static str, String); 4] {
+    [
+        (
+            MOD,
+            "type Size = { width: Int; height: Int }
+type Named = trait { fn label(): String }
+impl Size {
+    fn area(): Int { this.width * this.height }
+    static fn unit(): Size { { width = 1; height = 1 } }
+}
+impl Named for Size {
+    fn label(): String { \"size\" }
+}"
+            .to_owned(),
+        ),
+        (
+            "/proj/ext/more.gcsl",
+            "impl Size {\n    fn doubled(): Int { this.width * 2 }\n}".to_owned(),
+        ),
+        (
+            "/proj/other/hidden.gcsl",
+            "impl Size {\n    fn secret(): Int { 1 }\n}".to_owned(),
+        ),
+        ("/proj/app/main.gcsl", format!("import ext\n{main}")),
+    ]
+}
+
+/// Whether reading `read` from `app/main.gcsl` in [`sized`] finds
+/// something, with no error.
+fn finds(read: &str) -> bool {
+    let files = sized(&format!("fn probe(v: Size) {{ {read} }}"));
+    let files: Vec<(&str, &str)> = files.iter().map(|(path, text)| (*path, &**text)).collect();
+    let host = files.iter().fold(MemoryHost::new(), |host, (path, text)| {
+        host.with_file(*path, *text)
+    });
+    let checked = gcsl2::check_module(
+        &mut SourceMap::new(),
+        Arc::new(host),
+        &Options::new(),
+        &Sequential,
+        "/proj".as_ref(),
+    )
+    .expect("a module");
+    !checked.diagnostics.iter().any(gcsl2::Diagnostic::is_error)
+}
+
+#[test]
+fn members_listed_are_exactly_those_a_lookup_finds() {
+    // Every name a member could have here: fields, the methods of every
+    // `impl`, visible or not, a `static fn`, a trait's member and the
+    // prelude's methods.
+    let every = [
+        "width",
+        "height",
+        "area",
+        "unit",
+        "label",
+        "doubled",
+        "secret",
+        "toString",
+        "debugString",
+        "message",
+        "nothing",
+    ];
+    for (receiver, written) in [("v", "v.‸"), ("Size", "Size.‸")] {
+        let files = sized(&format!("fn probe(v: Size) {{ {written} }}"));
+        let files: Vec<(&str, &str)> = files.iter().map(|(path, text)| (*path, &**text)).collect();
+        let found = ask(&files).completions();
+        let listed = names(&found.candidates);
+        for name in every {
+            assert_eq!(
+                listed.contains(&name),
+                finds(&format!("{receiver}.{name}")),
+                "`{receiver}.{name}`, listed: {listed:?}"
+            );
+        }
+        // And nothing listed that is not among them.
+        for name in &listed {
+            assert!(every.contains(name), "`{name}` listed for `{receiver}`");
+        }
+        let expected: &[&str] = match receiver {
+            // An object has no `toString`.
+            "v" => &["width", "height", "area", "label", "doubled", "debugString"],
+            _ => &["unit"],
+        };
+        for name in expected {
+            assert!(
+                listed.contains(name),
+                "`{name}` for `{receiver}`: {listed:?}"
+            );
+        }
+    }
+    // The extension the file imports is an extension's; the type's own
+    // is not.
+    let files = sized("fn probe(v: Size) { v.‸ }");
+    let files: Vec<(&str, &str)> = files.iter().map(|(path, text)| (*path, &**text)).collect();
+    let found = ask(&files).completions();
+    assert!(matches!(
+        named(&found, "doubled").origin,
+        Origin::Method {
+            extension: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        named(&found, "area").origin,
+        Origin::Method {
+            extension: false,
+            ..
+        }
+    ));
+    assert!(!offers(&found, "secret"));
 }
