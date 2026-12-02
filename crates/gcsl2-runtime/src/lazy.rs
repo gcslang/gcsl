@@ -2,7 +2,7 @@
 //!
 //! Every binding and every field holds a [`Lazy`]: the value, if it has
 //! been computed, or what computes it, if not. This is the language's first
-//! kind of future. Pure code is lazy, so a value nobody needs is never
+//! kind of future. Unordered code is lazy, so a value nobody needs is never
 //! computed, and a value needed many times is computed once.
 //!
 //! # What a pending value keeps

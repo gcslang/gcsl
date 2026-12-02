@@ -24,8 +24,8 @@
 //! own in the program, whose value is computed when first needed. A
 //! mutable binding is a sequence of slots: assigning to it gives its name a
 //! new slot from there on, and changes nothing that already refers to the
-//! old one. So changing a binding is not an effect, and pure code stays
-//! lazy however its bindings change.
+//! old one. So changing a binding is not an effect, and unordered code
+//! stays lazy however its bindings change.
 //!
 //! # Types
 //!

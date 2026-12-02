@@ -8,8 +8,8 @@
 //!
 //! The parts are found by [`condition_parts`], from the condition's syntax
 //! alone, and are checked a second time where the condition is false, so
-//! that the report is computed only then. Pure code gives the same value
-//! each time, so this shows the values the condition saw. A part is
+//! that the report is computed only then. Unordered code gives the same
+//! value each time, so this shows the values the condition saw. A part is
 //! checked again rather than shared with the condition so that what the
 //! condition narrows, as in `x != none and x > 0`, narrows it in the same
 //! way. `inspect.explain` can use the same parts once it exists.

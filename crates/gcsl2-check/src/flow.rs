@@ -11,7 +11,7 @@
 //! binding a branch changed gets a new version whose slot chooses among the
 //! branches' versions the way the branches were chosen: `if c { x := 1 }`
 //! gives `x` a slot that is `if c { 1 } else { x as it was }`. So a branch
-//! that assigns is as pure and lazy as one that does not. A binding whose
+//! that assigns is as unordered and lazy as one that does not. A binding whose
 //! type is inferred has the union of the branches' types after them.
 //!
 //! A branch that never finishes, because it always leaves a loop, has the
