@@ -560,6 +560,140 @@ fn next_parameter(call: &Call, offset: TextSize) -> Option<usize> {
         .or_else(|| params.iter().position(|param| param.rest))
 }
 
+#[cfg(test)]
+impl Analysis {
+    /// This analysis, as text, with each file named as `sources` names it
+    /// and each symbol shown by its name, its role and where it is
+    /// declared, rather than by identifiers, which follow the order files
+    /// were given theirs: so that analyses of one program by requests that
+    /// numbered its files differently, as a session and a one-shot
+    /// function do, can be compared. What is in the order of symbols, or
+    /// of files, is sorted; the diagnostics are kept in their order.
+    pub(crate) fn canonical(&self, sources: &SourceMap) -> String {
+        use std::fmt::Write;
+
+        let named = |text: String| with_file_names(&text, sources);
+        let mut keys: Vec<String> = Vec::with_capacity(self.symbols.len());
+        for symbol in &self.symbols {
+            let mut declared: Vec<String> = symbol
+                .declared
+                .iter()
+                .map(|span| named(format!("{span:?}")))
+                .collect();
+            declared.sort();
+            keys.push(format!("{}|{:?}|{declared:?}", symbol.name, symbol.role));
+        }
+        let mut unique = keys.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), keys.len(), "two symbols look the same");
+        let show = |text: String| {
+            let text = replace_numbered(&text, "SymbolId(", |id| keys[id as usize].clone());
+            named(text)
+        };
+        let sorted = |mut lines: Vec<String>| {
+            lines.sort();
+            lines.join("\n")
+        };
+        let by_file = |map: &BTreeMap<FileId, Vec<Occurrence>>, sort: bool| {
+            sorted(
+                map.iter()
+                    .map(|(file, found)| {
+                        let mut found: Vec<String> = found
+                            .iter()
+                            .map(|occurrence| show(format!("{occurrence:?}")))
+                            .collect();
+                        if sort {
+                            found.sort();
+                        }
+                        format!("{}: {found:?}", sources.file(*file).name())
+                    })
+                    .collect(),
+            )
+        };
+        let mut text = String::new();
+        for diagnostic in &self.diagnostics {
+            let _ = writeln!(text, "{}", named(format!("{diagnostic:?}")));
+        }
+        let symbols = self.symbols.iter().map(|symbol| {
+            let mut symbol = symbol.clone();
+            symbol
+                .declared
+                .sort_by_key(|span| named(format!("{span:?}")));
+            show(format!("{symbol:?}"))
+        });
+        let _ = writeln!(text, "symbols\n{}", sorted(symbols.collect()));
+        let _ = writeln!(text, "occurrences\n{}", by_file(&self.occurrences, false));
+        let _ = writeln!(text, "more\n{}", by_file(&self.more, true));
+        let groups = self.groups.iter().map(|group| {
+            let mut group: Vec<String> = group
+                .iter()
+                .map(|member| keys[member.0 as usize].clone())
+                .collect();
+            group.sort();
+            format!("{group:?}")
+        });
+        let _ = writeln!(text, "groups\n{}", sorted(groups.collect()));
+        let cold = self.cold.iter().map(|place| show(format!("{place:?}")));
+        let _ = writeln!(text, "cold\n{}", sorted(cold.collect()));
+        let types = self.types.iter().map(|ty| show(format!("{ty:?}")));
+        let _ = writeln!(text, "types\n{}", sorted(types.collect()));
+        let hints = self.hints.iter().map(|(file, hints)| {
+            format!(
+                "{}: {}",
+                sources.file(*file).name(),
+                show(format!("{hints:?}"))
+            )
+        });
+        let _ = writeln!(text, "hints\n{}", sorted(hints.collect()));
+        let impls = self.impls.iter().map(|info| show(format!("{info:?}")));
+        let _ = writeln!(text, "impls\n{}", sorted(impls.collect()));
+        let calls = self.calls.iter().map(|(file, calls)| {
+            format!(
+                "{}: {}",
+                sources.file(*file).name(),
+                show(format!("{calls:?}"))
+            )
+        });
+        let _ = writeln!(text, "calls\n{}", sorted(calls.collect()));
+        text
+    }
+}
+
+/// `text`, the `Debug` of something holding [`FileId`]s, with each shown
+/// by the name `sources` gives its file instead.
+#[cfg(test)]
+pub(crate) fn with_file_names(text: &str, sources: &SourceMap) -> String {
+    replace_numbered(text, "FileId(", |id| {
+        format!("<{}>", sources.file(FileId::from_index(id)).name())
+    })
+}
+
+/// `text` with each `prefix` followed by a number and `)` replaced by what
+/// `with` gives for the number.
+#[cfg(test)]
+fn replace_numbered(text: &str, prefix: &str, with: impl Fn(u32) -> String) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(prefix) {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + prefix.len()..];
+        let digits = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        match after[digits..].strip_prefix(')') {
+            Some(tail) if digits > 0 => {
+                out.push_str(&with(after[..digits].parse().expect("a number")));
+                rest = tail;
+            }
+            _ => {
+                out.push_str(prefix);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 // An analysis is plain data, which tools share between threads.
 const _: fn() = {
     fn shared<T: Send + Sync>() {}

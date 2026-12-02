@@ -253,6 +253,22 @@ impl Session {
         self.front.env().known_file(&Source::Path(normalize(path)))
     }
 
+    /// How many computations of each kind of question the session has
+    /// begun since this was last asked, those cut short included, by the
+    /// question's name: to measure what a request computes again after an
+    /// edit. Only with the `count-computations` feature.
+    #[cfg(feature = "count-computations")]
+    pub fn computations(&self) -> BTreeMap<&'static str, usize> {
+        std::mem::take(
+            &mut *self
+                .front
+                .env()
+                .computed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
     /// Every file found, as the engine has them now.
     fn snapshot(&self) -> SourceMap {
         let mut sources = SourceMap::new();
@@ -506,3 +522,6 @@ const _: () = {
     const fn shared<T: Send + Sync>() {}
     shared::<Session>();
 };
+
+#[cfg(test)]
+mod tests;

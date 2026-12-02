@@ -1807,6 +1807,20 @@ fn deep_nesting_of_every_kind_is_refused_without_overflowing() {
     }
 }
 
+/// Of names as close as each other to one that is not defined, the first
+/// in order is offered, every time: they were offered in the order of a
+/// map, which each run orders differently.
+#[test]
+fn a_likely_typo_is_offered_the_same_name_every_time() {
+    for _ in 0..20 {
+        let shown = failure("fn f1(x: Int) { x }\nfn f3(x: Int) { x }\nf2(1)");
+        assert!(
+            shown.contains("a binding with a similar name exists: `f1`"),
+            "{shown}"
+        );
+    }
+}
+
 #[test]
 fn long_chains_of_operators_do_not_nest() {
     // A chain of operators that group to the left nests no deeper than one
