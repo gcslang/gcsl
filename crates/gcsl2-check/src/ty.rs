@@ -370,11 +370,11 @@ impl TypeDef {
 /// the types outlives what made them, so nothing forgets a meaning still in
 /// use. A type kept after that can be shown, but not checked further.
 ///
-/// It does not break every cycle: a use of a type that refers to itself
-/// keeps its meaning, worked out once, in [`NamedTy`], and that meaning can
-/// hold the same use, which forgetting the declaration's meaning does not
-/// reach. Such a type is not freed. See "Memory" in
-/// `docs/design/checker-on-the-engine.md`.
+/// A use of a type keeps its meaning too, worked out once, in [`NamedTy`],
+/// which no one can forget while the use is borrowed. So that meaning
+/// holds only uses made for it, never the use itself or one made before
+/// it, and the meanings that uses keep make no cycle: see
+/// [`NamedTy::payload`].
 #[derive(Default)]
 pub(crate) struct Meanings(Vec<Arc<TypeDef>>);
 
@@ -442,6 +442,13 @@ impl NamedTy {
     /// Its meaning: what an alias names, a distinct type's or a member's
     /// payload, or an enum's bound, with its type arguments in place of its
     /// parameters.
+    ///
+    /// It is worked out once and kept, with every use of a type in it made
+    /// anew, as [`Ty::with_fresh_uses`] does. A type that refers to itself
+    /// holds a use of itself in its meaning: kept as it is, that use's
+    /// meaning would hold that very use, a cycle of references that no one
+    /// could break, since the meaning is borrowed from the use. Made anew,
+    /// a use only ever holds uses made after it.
     pub fn payload(&self) -> &Ty {
         // While the declarations of a block are being worked out, one may
         // be used before its meaning is known: it is an error until then,
@@ -453,7 +460,7 @@ impl NamedTy {
         self.expanded.get_or_init(|| {
             let target = self.def.target();
             if self.def.params.is_empty() {
-                return target;
+                return target.with_fresh_uses();
             }
             let map: HashMap<DeclId, Ty> = self
                 .def
@@ -462,7 +469,7 @@ impl NamedTy {
                 .zip(&self.args)
                 .map(|(param, arg)| (param.id.clone(), arg.clone()))
                 .collect();
-            target.substitute(&map)
+            target.substitute(&map).with_fresh_uses()
         })
     }
 }
@@ -1162,6 +1169,67 @@ impl Ty {
                 named.def.clone(),
                 named.args.iter().map(each).collect(),
             ))),
+            Ty::Type(inner) => Ty::Type(Arc::new(each(inner))),
+            Ty::Exact(inner) => Ty::Exact(Arc::new(each(inner))),
+            _ => self.clone(),
+        }
+    }
+
+    /// The same type, with each use of a declared type in it made anew,
+    /// with its meaning not yet worked out: for a meaning a use keeps,
+    /// which must not hold a use made before it. See
+    /// [`NamedTy::payload`]. A member of an implicit enum is kept as it
+    /// is: its fields were given when it was made, so it holds only what
+    /// was made before it, and never a use made after it.
+    pub(crate) fn with_fresh_uses(&self) -> Ty {
+        let each = Ty::with_fresh_uses;
+        match self {
+            Ty::Named(named) if !named.def.is_implicit() => Ty::Named(Arc::new(NamedTy {
+                def: named.def.clone(),
+                args: named.args.iter().map(each).collect(),
+                expanded: OnceLock::new(),
+                origin: named.origin,
+            })),
+            Ty::List(element) => Ty::List(Arc::new(each(element))),
+            Ty::Tuple(items) => Ty::Tuple(items.iter().map(each).collect()),
+            Ty::Union(members) => Ty::Union(members.iter().map(each).collect()),
+            Ty::Object(object) => {
+                let pairs = |pairs: &[(Ty, Ty)]| -> Vec<(Ty, Ty)> {
+                    pairs
+                        .iter()
+                        .map(|(key, ty)| (each(key), each(ty)))
+                        .collect()
+                };
+                Ty::Object(Arc::new(ObjectTy {
+                    fields: object
+                        .fields
+                        .iter()
+                        .map(|(name, ty)| (name.clone(), each(ty)))
+                        .collect(),
+                    spreads: object.spreads.iter().map(each).collect(),
+                    keyed: pairs(&object.keyed),
+                    rests: pairs(&object.rests),
+                }))
+            }
+            Ty::Function(function) => Ty::Function(Arc::new(FnTy {
+                type_params: function.type_params.clone(),
+                params: function
+                    .params
+                    .iter()
+                    .map(|param| ParamTy {
+                        ty: each(&param.ty),
+                        ..param.clone()
+                    })
+                    .collect(),
+                result: each(&function.result),
+                pure: function.pure,
+                throws: function.throws.as_ref().map(|throws| {
+                    Arc::new(Throws {
+                        errors: each(&throws.errors),
+                        params: throws.params.clone(),
+                    })
+                }),
+            })),
             Ty::Type(inner) => Ty::Type(Arc::new(each(inner))),
             Ty::Exact(inner) => Ty::Exact(Arc::new(each(inner))),
             _ => self.clone(),
