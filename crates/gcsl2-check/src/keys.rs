@@ -55,41 +55,57 @@ pub(crate) fn key_filter(object: &ObjectTy) -> KeyFilter {
 /// The member of `ty` that keeps a value of it from being a key, if one
 /// does: a callable, a range, a type, or `Any`, which can be any of them.
 pub(crate) fn not_a_key(ty: &Ty) -> Option<Ty> {
-    let mut seen = Vec::new();
-    not_a_key_in(ty, &mut seen)
+    not_a_key_in(ty, &mut Vec::new(), &mut Vec::new())
 }
 
-fn not_a_key_in(ty: &Ty, seen: &mut Vec<DeclId>) -> Option<Ty> {
-    for member in ty.members().iter() {
-        let found = match member {
-            Ty::Int | Ty::Float | Ty::Bool | Ty::String | Ty::None | Ty::Literal(_) => None,
-            Ty::Never | Ty::Error => None,
-            Ty::List(element) => not_a_key_in(element, seen),
-            Ty::Tuple(items) => items.iter().find_map(|item| not_a_key_in(item, seen)),
-            Ty::Object(object) => object
-                .fields()
-                .iter()
-                .map(|(_, ty)| ty)
-                .chain(object.keyed_fields().iter().map(|(_, ty)| ty))
-                .chain(object.rests().iter().map(|(_, ty)| ty))
-                .chain(object.spreads())
-                .find_map(|ty| not_a_key_in(ty, seen)),
-            Ty::Named(named) => {
-                if seen.contains(named.def.id()) {
-                    None
-                } else {
-                    seen.push(named.def.id().clone());
-                    not_a_key_in(named.payload(), seen)
+/// [`not_a_key`], with the declarations looked inside already in `seen`,
+/// and the aliases that refer to themselves in `aliases`: what one holds
+/// when it comes round again, it held the first time.
+fn not_a_key_in(ty: &Ty, seen: &mut Vec<DeclId>, aliases: &mut Vec<Ty>) -> Option<Ty> {
+    // `members` unfolds aliases, so they are looked for first.
+    match ty {
+        Ty::Named(named) if named.def.is_alias() => {
+            if named.def.is_recursive() {
+                if aliases.contains(ty) {
+                    return None;
                 }
+                aliases.push(ty.clone());
             }
-            Ty::Var(var) => not_a_key_in(&var.bound(), seen),
-            other => Some(other.clone()),
-        };
-        if found.is_some() {
-            return found;
+            return not_a_key_in(named.payload(), seen, aliases);
         }
+        Ty::Union(members) => {
+            return members
+                .iter()
+                .find_map(|member| not_a_key_in(member, seen, aliases));
+        }
+        _ => {}
     }
-    None
+    match ty {
+        Ty::Int | Ty::Float | Ty::Bool | Ty::String | Ty::None | Ty::Literal(_) => None,
+        Ty::Never | Ty::Error => None,
+        Ty::List(element) => not_a_key_in(element, seen, aliases),
+        Ty::Tuple(items) => items
+            .iter()
+            .find_map(|item| not_a_key_in(item, seen, aliases)),
+        Ty::Object(object) => object
+            .fields()
+            .iter()
+            .map(|(_, ty)| ty)
+            .chain(object.keyed_fields().iter().map(|(_, ty)| ty))
+            .chain(object.rests().iter().map(|(_, ty)| ty))
+            .chain(object.spreads())
+            .find_map(|ty| not_a_key_in(ty, seen, aliases)),
+        Ty::Named(named) => {
+            if seen.contains(named.def.id()) {
+                None
+            } else {
+                seen.push(named.def.id().clone());
+                not_a_key_in(named.payload(), seen, aliases)
+            }
+        }
+        Ty::Var(var) => not_a_key_in(&var.bound(), seen, aliases),
+        other => Some(other.clone()),
+    }
 }
 
 /// The literal key a key of type `ty` is, if it can be only one: a literal

@@ -976,11 +976,34 @@ pub(crate) fn escaping_note(value: &Ty, expected: &Ty) -> Option<&'static str> {
 /// Whether a value of type `ty` can be, or hold, a lambda checked at each
 /// call.
 pub(crate) fn has_lambda(ty: &Ty) -> bool {
-    match ty.unfold() {
+    has_lambda_in(ty, &mut Vec::new())
+}
+
+/// [`has_lambda`], with the aliases that refer to themselves already
+/// looked inside in `seen`: what one holds when it comes round again, it
+/// held the first time.
+fn has_lambda_in(ty: &Ty, seen: &mut Vec<Ty>) -> bool {
+    if let Ty::Named(named) = ty
+        && named.def.is_alias()
+    {
+        if named.def.is_recursive() {
+            if seen.contains(ty) {
+                return false;
+            }
+            seen.push(ty.clone());
+        }
+        return has_lambda_in(named.payload(), seen);
+    }
+    match ty {
         Ty::Lambda(_) => true,
-        Ty::Union(members) | Ty::Tuple(members) => members.iter().any(has_lambda),
-        Ty::List(element) => has_lambda(element),
-        Ty::Object(object) => object.fields().iter().any(|(_, field)| has_lambda(field)),
+        Ty::Union(members) | Ty::Tuple(members) => {
+            members.iter().any(|member| has_lambda_in(member, seen))
+        }
+        Ty::List(element) => has_lambda_in(element, seen),
+        Ty::Object(object) => object
+            .fields()
+            .iter()
+            .any(|(_, field)| has_lambda_in(field, seen)),
         _ => false,
     }
 }
@@ -1599,9 +1622,31 @@ impl Ty {
     /// Whether some value is of both types, as far as `==` is concerned:
     /// literal types are widened, and an `Int` can equal a `Float`.
     pub fn may_equal(&self, other: &Ty) -> bool {
+        self.may_equal_in(other, &mut Vec::new())
+    }
+
+    /// [`Ty::may_equal`], with the pairs being worked out that enclose
+    /// this one in `assumed`. An alias that refers to itself is unfolded
+    /// without end, so a pair that may hold one is taken to hold while it
+    /// is being worked out, and the comparison stops where it comes round.
+    fn may_equal_in(&self, other: &Ty, assumed: &mut Vec<(Ty, Ty)>) -> bool {
+        let unfolds = |ty: &Ty| matches!(ty, Ty::Named(_) | Ty::Union(_));
+        let tracked = unfolds(self) || unfolds(other);
+        if tracked {
+            let pair = (self.clone(), other.clone());
+            if assumed.contains(&pair) {
+                return true;
+            }
+            assumed.push(pair);
+        }
         let (mine, theirs) = (self.members(), other.members());
-        mine.iter()
-            .any(|a| theirs.iter().any(|b| members_may_equal(a, b)))
+        let may = mine
+            .iter()
+            .any(|a| theirs.iter().any(|b| members_may_equal(a, b, assumed)));
+        if tracked {
+            assumed.pop();
+        }
+        may
     }
 
     /// The kind of number every value of this type is, if they are all
@@ -1947,18 +1992,18 @@ pub(crate) fn spread_into(base: &Ty, given: &Ty) -> Ty {
 /// as far as `==` is concerned: literal types are widened, and an `Int`
 /// can equal a `Float`. A distinct type's values are marked, so they are
 /// never equal to a plain literal: `Version{ "1" } == "1"` cannot hold.
-fn members_may_equal(a: &Ty, b: &Ty) -> bool {
+fn members_may_equal(a: &Ty, b: &Ty, assumed: &mut Vec<(Ty, Ty)>) -> bool {
     let nominal = |ty: &Ty| matches!(ty, Ty::Named(named) if !named.def.is_alias());
     match (a, b) {
-        (Ty::Var(var), _) => var.bound().may_equal(b),
-        (_, Ty::Var(var)) => a.may_equal(&var.bound()),
+        (Ty::Var(var), _) => var.bound().may_equal_in(b, assumed),
+        (_, Ty::Var(var)) => a.may_equal_in(&var.bound(), assumed),
         // Any two types can be equal.
         (Ty::Type(_) | Ty::Exact(_), Ty::Type(_) | Ty::Exact(_)) => true,
         // Two objects can be equal unless a field both have cannot.
         (Ty::Object(mine), Ty::Object(theirs)) => mine.fields.iter().all(|(name, mine)| {
             theirs
                 .lookup(name)
-                .is_none_or(|theirs| mine.may_equal(&theirs))
+                .is_none_or(|theirs| mine.may_equal_in(&theirs, assumed))
         }),
         // Every value of a distinct type, an enum or a member is marked, so
         // it shares values only with a type it fits, or that fits it.
@@ -1968,7 +2013,7 @@ fn members_may_equal(a: &Ty, b: &Ty) -> bool {
             if (mine.def.is_implicit() || theirs.def.is_implicit())
                 && same_member(&mine.def, &theirs.def) =>
         {
-            mine.payload().may_equal(theirs.payload())
+            mine.payload().may_equal_in(theirs.payload(), assumed)
         }
         _ if nominal(a) || nominal(b) => a.fits(b) || b.fits(a),
         _ => {

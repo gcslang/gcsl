@@ -698,6 +698,61 @@ fn types_that_refer_to_themselves_are_compared_as_values() {
 }
 
 #[test]
+fn values_of_types_that_refer_to_themselves_are_checked() {
+    // Comparing them, using them as keys, and reading a field, whether the
+    // type refers to itself through a field, a list's items, a tuple's
+    // items, or a type for other fields.
+    values(&[
+        (
+            "type R = { x: R?; n: Int }\nlet r: R = { x = { x = none; n = 2 }; n = 1 }\n[r == r, r.x == r, r in [r]]",
+            "[true, false, true]",
+        ),
+        (
+            "type R = { x: R?; n: Int }\nlet r: R = { x = none; n = 1 }\n{ [r] = 1 }",
+            "{ [{ x = none; n = 1 }] = 1 }",
+        ),
+        (
+            "type J = Int | String | List<J> | { [String]: J }\nlet j: J = [1, \"a\", [2]]\nj == j",
+            "true",
+        ),
+        (
+            "type R = [Int, R?]\nlet r: R = [1, [2, none]]\nr == r",
+            "true",
+        ),
+        (
+            "type R = { [String]: R }\nlet r: R = { a = { b = {} } }\n[r == r, r[\"a\"] == { b = {} }]",
+            "[true, true]",
+        ),
+        (
+            "type R = { [String]: R }\nlet r: R = { a = {} }\n{ [r] = 1 }",
+            "{ [{ a = {} }] = 1 }",
+        ),
+    ]);
+    // A value of such a type where it does not fit is reported.
+    for (text, message) in [
+        (
+            "type R = { x: R?; n: Int }\nlet r: R = { x = none; n = 1 }\nlet n: Int = r\nn",
+            "error: `n` is declared as `Int`, but its value is a `R`",
+        ),
+        (
+            "type R = { x: R? }\ntype D = distinct { x: D? }\nlet r: R = { x = none }\nlet d: D = r\nd",
+            "error: `d` is declared as `D`, but its value is a `R`",
+        ),
+        (
+            "type R = { x: R?; n: Int }\nlet r: R = { x = none; n = 1 }\nr()",
+            "error: only a function can be called",
+        ),
+        (
+            "type R = { [String]: R }\nlet r: R = {}\nlet n: Int = r\nn",
+            "error: `n` is declared as `Int`, but its value is a `R`",
+        ),
+    ] {
+        let rendered = failure(text);
+        assert!(rendered.starts_with(message), "`{text}`:\n{rendered}");
+    }
+}
+
+#[test]
 fn types_are_fields_and_functions_are_attached_to_them() {
     values(&[
         // A type declared in an object block is a field of it, unless it

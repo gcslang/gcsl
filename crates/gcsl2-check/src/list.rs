@@ -399,10 +399,27 @@ fn present(end: Option<Option<NodeId>>) -> Option<Option<NodeId>> {
 /// Whether a value of type `ty` may be, or hold, a range, which cannot be
 /// compared.
 pub(crate) fn has_range(ty: &Ty) -> bool {
-    ty.members().iter().any(|member| match member {
+    has_range_in(ty, &mut Vec::new())
+}
+
+/// [`has_range`], with the aliases that refer to themselves already
+/// looked inside in `seen`: what one holds when it comes round again, it
+/// held the first time.
+fn has_range_in(ty: &Ty, seen: &mut Vec<Ty>) -> bool {
+    match ty {
+        Ty::Named(named) if named.def.is_alias() => {
+            if named.def.is_recursive() {
+                if seen.contains(ty) {
+                    return false;
+                }
+                seen.push(ty.clone());
+            }
+            has_range_in(named.payload(), seen)
+        }
+        Ty::Union(members) => members.iter().any(|member| has_range_in(member, seen)),
         Ty::Range => true,
-        Ty::List(element) => has_range(element),
-        Ty::Tuple(items) => items.iter().any(has_range),
+        Ty::List(element) => has_range_in(element, seen),
+        Ty::Tuple(items) => items.iter().any(|item| has_range_in(item, seen)),
         _ => false,
-    })
+    }
 }

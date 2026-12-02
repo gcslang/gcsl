@@ -1704,7 +1704,11 @@ pub(crate) fn refers_to(ty: &Ty, id: &DeclId, path: &mut Vec<DeclId>) -> bool {
         }
         Ty::List(element) | Ty::Type(element) | Ty::Exact(element) => each(element),
         Ty::Tuple(items) | Ty::Union(items) => items.iter().any(each),
-        Ty::Object(object) => object.fields().iter().any(|(_, ty)| each(ty)),
+        Ty::Object(object) => {
+            object.fields().iter().any(|(_, ty)| each(ty))
+                || object.keyed_fields().iter().any(|(_, ty)| each(ty))
+                || object.rests().iter().any(|(key, ty)| each(key) || each(ty))
+        }
         Ty::Function(function) => {
             function.params.iter().any(|param| each(&param.ty)) || each(&function.result)
         }
