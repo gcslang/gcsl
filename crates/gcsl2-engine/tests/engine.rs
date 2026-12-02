@@ -565,6 +565,48 @@ fn a_cycle_longer_than_the_budget_is_found_on_many_threads_at_once() {
     }
 }
 
+/// A short ring whose questions each say what the next gave them, so that
+/// one computed with the next's recovery gives other than its own.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct Told(u32);
+
+const TOLD: u32 = 3;
+
+impl Question<World> for Told {
+    type Answer = String;
+
+    fn compute(&self, cx: &Cx<'_, World>) -> Result<String, CutShort> {
+        let next = cx.ask(&Told((self.0 + 1) % TOLD))?;
+        Ok(format!("{} was told {next}", self.0))
+    }
+
+    fn recover(&self, cycle: &Cycle) -> String {
+        cycle.to_string()
+    }
+}
+
+/// A question of a cycle longer than the budget that another runner is
+/// computing when a request finds the cycle gets its recovery too, as one
+/// asked for after does: which questions get theirs does not depend on
+/// timing. Each runner here can hold one question, so every cycle is
+/// found by a request.
+#[test]
+fn a_cycle_longer_than_the_budget_entered_on_many_threads_gives_each_its_recovery() {
+    let questions: Vec<Told> = (0..TOLD).cycle().take(8).map(Told).collect();
+    for round in 0..2_000 {
+        let mut engine = Engine::new(World::default());
+        engine.set_max_depth(1);
+        let answers = if round == 0 {
+            engine.ask_all(&Sequential, &questions)
+        } else {
+            engine.ask_all(&Threads(4), &questions)
+        };
+        for answer in answers {
+            assert_eq!(answer, "Told(0) -> Told(1) -> Told(2) -> Told(0)");
+        }
+    }
+}
+
 /// A ring that ends at the question the input `"end"` names, if it names
 /// one of its questions, and is a cycle otherwise.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
