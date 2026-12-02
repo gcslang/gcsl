@@ -765,5 +765,25 @@ fn analyses_on_many_threads_are_the_same_as_on_one() {
 fn an_analysis_can_be_sent_and_shared() {
     fn shared<T: Send + Sync + 'static>(_: &T) {}
     shared(&module_with(SPREAD, &Sequential).analysis);
-    let _: Option<HintKind> = None;
+}
+
+#[test]
+fn hints_say_what_they_are_the_types_of() {
+    let a = one("fn f(n: Int) { n + 1 }\nlet g = (m) => m * 2\nx = g(f(1))\n");
+    let kinds: Vec<HintKind> = a
+        .analysis
+        .inlay_hints(a.file(MOD))
+        .iter()
+        .map(|hint| hint.kind)
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            HintKind::Result,
+            HintKind::Binding,
+            HintKind::Parameter,
+            HintKind::Result,
+            HintKind::Binding,
+        ]
+    );
 }

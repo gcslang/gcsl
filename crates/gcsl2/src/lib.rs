@@ -42,7 +42,9 @@ pub use analysis::{
     Symbol, SymbolId, Throws, TypeText,
 };
 pub use gcsl2_check::{MAX_CHECK_DEPTH, ObjectTy, Ty};
-pub use gcsl2_diagnostics::{self as diagnostics, Diagnostic, FileId, SourceMap, Span};
+pub use gcsl2_diagnostics::{
+    self as diagnostics, Diagnostic, FileId, SourceMap, Span, TextRange, TextSize,
+};
 pub use gcsl2_engine::{Jobs, Sequential};
 pub use gcsl2_runtime::{Float, Int, Object, Value};
 pub use gcsl2_syntax::{MAX_NESTING, Parse};

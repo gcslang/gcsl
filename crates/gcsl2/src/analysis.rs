@@ -25,8 +25,14 @@ use gcsl2_check::facts::{Facts, ProgramFacts, SpanKey, SymbolFact, SymbolKey};
 use gcsl2_diagnostics::{Diagnostic, FileId, SourceMap, Span, TextSize};
 
 /// What checking a program learned: its diagnostics, and the facts tools
-/// need about what its code names and computes. See the
-/// [module](self).
+/// need about what its code names and computes, made by
+/// [`analyze_module`](crate::analyze_module) and
+/// [`analyze_file`](crate::analyze_file). It holds no types and no
+/// syntax, so it can be shared between threads and outlives the request
+/// that made it. Facts come from every computation that checked part of
+/// the program: what the program declares, what its own computation
+/// found, then what each top-level definition's answer found, a later
+/// fact about a place replacing an earlier one.
 #[derive(Debug, Default)]
 pub struct Analysis {
     /// The problems found, exactly as the matching check gives them.
@@ -45,9 +51,11 @@ pub struct Analysis {
 }
 
 /// A symbol's identity, which is the same for every occurrence of one
-/// declaration across an analysis, in any file. Identities are numbered
-/// by where symbols are declared, so two analyses of one program give
-/// them the same.
+/// declaration across an analysis, in any file. It means something only
+/// within its analysis: identities are numbered by where symbols are
+/// declared, files by their [`FileId`]s, so two analyses give one program
+/// the same only if their source maps gave its files the same
+/// identifiers, and an edit renumbers them.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct SymbolId(u32);
 
