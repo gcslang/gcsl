@@ -149,6 +149,18 @@ struct Parser<'t> {
     in_index: bool,
 }
 
+/// A significant token ahead of the parser, as [`Parser::ahead`] reads
+/// them.
+#[derive(Clone, Copy)]
+struct Ahead {
+    kind: SyntaxKind,
+    /// Whether it directly follows the token before it, with nothing
+    /// between them.
+    glued: bool,
+    /// Whether it is on the line of the significant token before it.
+    same_line: bool,
+}
+
 /// An infix operator's binding power on each side.
 fn infix_power(kind: SyntaxKind) -> Option<(u8, u8)> {
     use SyntaxKind as K;
@@ -797,16 +809,25 @@ impl Parser<'_> {
     /// with nothing between them, then one of `after`.
     fn dotted_name_follows(&self, at: usize, after: &[SyntaxKind]) -> bool {
         use SyntaxKind as K;
-        let mut at = at;
+        let mut ahead = self.ahead().skip(at);
+        if !ahead.next().is_some_and(|first| first.kind.is_name()) {
+            return false;
+        }
         let mut dots = 0;
-        while self.nth(at).is_name() && self.nth(at + 1) == K::Dot && self.glued(at + 1) {
-            if !self.nth(at + 2).is_name() || !self.glued(at + 2) {
+        loop {
+            let next = ahead.next();
+            match next {
+                Some(dot) if dot.kind == K::Dot && dot.glued => {}
+                _ => return dots > 0 && after.contains(&next.map_or(K::Eof, |next| next.kind)),
+            }
+            if !ahead
+                .next()
+                .is_some_and(|name| name.kind.is_name() && name.glued)
+            {
                 return false;
             }
             dots += 1;
-            at += 2;
         }
-        dots > 0 && self.nth(at).is_name() && after.contains(&self.nth(at + 1))
     }
 
     /// Whether a binding's dotted name starts at significant token `at`, as
@@ -821,20 +842,62 @@ impl Parser<'_> {
     /// `util.Version{ … }`. Without them, `a.b` reads a field.
     fn qualified_path_follows(&self) -> bool {
         use SyntaxKind as K;
-        let mut at = 0;
-        while self.nth(at + 1) == K::Dot
-            && self.glued(at + 1)
-            && self.nth(at + 2).is_name()
-            && self.glued(at + 2)
-        {
-            at += 2;
-        }
-        at > 0
-            && match self.nth(at + 1) {
-                K::ColonColon => self.glued(at + 1),
-                K::LBrace => !self.no_block && self.same_line(at + 1),
-                _ => false,
+        let mut ahead = self.ahead().skip(1);
+        let mut dots = 0;
+        loop {
+            let next = ahead.next();
+            match next {
+                Some(dot) if dot.kind == K::Dot && dot.glued => {}
+                _ => {
+                    return dots > 0
+                        && next.is_some_and(|next| match next.kind {
+                            K::ColonColon => next.glued,
+                            K::LBrace => !self.no_block && next.same_line,
+                            _ => false,
+                        });
+                }
             }
+            if !ahead
+                .next()
+                .is_some_and(|name| name.kind.is_name() && name.glued)
+            {
+                return false;
+            }
+            dots += 1;
+        }
+    }
+
+    /// The significant tokens from the next one on, read in one pass, each
+    /// with what [`Parser::glued`] and [`Parser::same_line`] would say of
+    /// it.
+    ///
+    /// A lookahead that reads token after token reads them through this:
+    /// `nth`, `glued` and `same_line` each count again from the next
+    /// token, so reading along a chain through them, as along the dots of
+    /// `a.b.c`, takes time in the square of its length.
+    fn ahead(&self) -> impl Iterator<Item = Ahead> + '_ {
+        let (mut index, mut offset) = self.next_significant();
+        let mut broken = false;
+        std::iter::from_fn(move || {
+            while let Some(&token) = self.tokens.get(index) {
+                let start = offset as usize;
+                offset += token.len;
+                index += 1;
+                if token.kind.is_trivia() {
+                    let text = &self.text[start..offset as usize];
+                    broken |= token.kind == SyntaxKind::Whitespace && line_breaks(text) > 0;
+                    continue;
+                }
+                let ahead = Ahead {
+                    kind: token.kind,
+                    glued: index > 1 && !self.tokens[index - 2].kind.is_trivia(),
+                    same_line: !broken,
+                };
+                broken = false;
+                return Some(ahead);
+            }
+            None
+        })
     }
 
     /// Whether significant token `n` after the next one is on the line of
