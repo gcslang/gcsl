@@ -166,6 +166,80 @@ mod tests {
     }
 
     #[test]
+    fn fragments_built_apart_read_each_other_through_their_links() {
+        // `c` is 5; `b`, built apart, is twice its one global; `a`, built
+        // apart, adds its two. Linked so that `b` reads `c` and `a` reads
+        // `b` and `c`, numbered differently in each, the program's value is
+        // 15.
+        let apart = |globals: usize, make: &dyn Fn(&mut ProgramBuilder, &[NodeId]) -> NodeId| {
+            let mut builder = ProgramBuilder::new();
+            let reads: Vec<NodeId> = (0..globals)
+                .map(|_| {
+                    let global = builder.external_global();
+                    builder.add(NodeKind::Global(global), span(0))
+                })
+                .collect();
+            let value = make(&mut builder, &reads);
+            let slot = builder.slot(value);
+            let part = builder
+                .finish_apart(value)
+                .expect("one fragment, built apart");
+            assert_eq!(part.global_count(), globals);
+            assert!(!part.uses_tables());
+            (part, slot)
+        };
+        let c = apart(0, &|builder, _| int(builder, 5));
+        let b = apart(1, &|builder, reads| {
+            let two = int(builder, 2);
+            builder.add(
+                NodeKind::Arith(ArithOp::Mul, NumKind::Int, reads[0], two),
+                span(0),
+            )
+        });
+        let a = apart(2, &|builder, reads| {
+            builder.add(
+                NodeKind::Arith(ArithOp::Add, NumKind::Int, reads[0], reads[1]),
+                span(0),
+            )
+        });
+        let mut builder = ProgramBuilder::new();
+        let (global_a, global_b, global_c) = (
+            builder.external_global(),
+            builder.external_global(),
+            builder.external_global(),
+        );
+        let root = builder.add(NodeKind::Global(global_a), span(0));
+        let link =
+            |(part, slot): (crate::ir::Part, crate::ir::Slot), links: &[_]| crate::ir::Linked {
+                fragment: part.fragment().clone(),
+                slot,
+                links: links.into(),
+            };
+        let program = builder.finish_linked(
+            root,
+            vec![
+                link(a, &[global_b, global_c]),
+                link(b, &[global_c]),
+                link(c, &[]),
+            ],
+        );
+        assert_eq!(program.fragment_count(), 4);
+        assert_eq!(evaluate(&program).unwrap().to_string(), "15");
+    }
+
+    #[test]
+    fn a_builder_of_more_than_one_fragment_is_not_built_apart() {
+        let mut builder = ProgramBuilder::new();
+        let other = builder.begin_fragment();
+        let saved = builder.open_only(vec![other]);
+        let one = int(&mut builder, 1);
+        builder.slot(one);
+        builder.reopen_only(saved);
+        let root = int(&mut builder, 2);
+        assert!(builder.finish_apart(root).is_none());
+    }
+
+    #[test]
     fn going_back_forgets_what_was_added_to_other_fragments() {
         let mut builder = ProgramBuilder::new();
         let other = builder.begin_fragment();

@@ -1257,6 +1257,11 @@ pub struct Program {
     /// slots, by fragment: a program's own, so that a fragment can be
     /// shared.
     fragment_globals: Vec<Vec<(GlobalId, Slot)>>,
+    /// For each fragment built apart, the program's global that each of
+    /// its globals is, by its number there; empty for a fragment of the
+    /// program's own builder, whose globals are the program's. See
+    /// [`Program::linked`].
+    links: Vec<Box<[GlobalId]>>,
     entry: FragmentId,
     root: NodeId,
     globals: Vec<Global>,
@@ -1308,6 +1313,20 @@ impl Program {
         self.globals[id.index()]
     }
 
+    /// The program's global that a [`NodeKind::Global`] of fragment
+    /// `fragment` reads as `id`: `id` itself, unless the fragment was built
+    /// apart, whose globals are numbered in it from zero, in the order
+    /// they were made, and linked to the program's: see
+    /// [`ProgramBuilder::finish_apart`].
+    pub fn linked(&self, fragment: FragmentId, id: GlobalId) -> GlobalId {
+        let links = &self.links[fragment.index()];
+        if links.is_empty() {
+            id
+        } else {
+            links[id.index()]
+        }
+    }
+
     /// How many globals it has.
     pub fn global_count(&self) -> usize {
         self.globals.len()
@@ -1335,18 +1354,50 @@ impl Program {
     pub fn message_body(&self) -> Option<(FragmentId, BodyId)> {
         self.message
     }
+}
 
-    /// Its one fragment, if it refers to nothing outside it: no global,
-    /// no type declaration and no conversion of its tables. Such a fragment
-    /// can be linked into another program, as a definition checked alone
-    /// is: see [`ProgramBuilder::finish_linked`].
-    pub fn alone(&self) -> Option<&Arc<Fragment>> {
-        let alone = self.fragments.len() == 1
-            && self.globals.is_empty()
-            && self.types.is_empty()
-            && self.coercions.is_empty();
-        alone.then(|| &self.fragments[0])
+/// A fragment built apart from the program it is linked into, as a
+/// definition checked alone is: see [`ProgramBuilder::finish_apart`].
+#[derive(Clone, Debug)]
+pub struct Part {
+    fragment: Arc<Fragment>,
+    /// How many globals it reads, each a slot of a fragment built apart
+    /// from it, numbered from zero in the order they were made.
+    globals: usize,
+    coercions: Vec<Coercion>,
+    types: Vec<crate::types::TypeDef>,
+}
+
+impl Part {
+    /// Its fragment.
+    pub fn fragment(&self) -> &Arc<Fragment> {
+        &self.fragment
     }
+
+    /// How many globals it reads: a program it is linked into gives one
+    /// of its own for each, in order.
+    pub fn global_count(&self) -> usize {
+        self.globals
+    }
+
+    /// Whether its code refers to its own tables of type declarations or
+    /// conversions, which a program it is linked into does not have.
+    pub fn uses_tables(&self) -> bool {
+        !self.types.is_empty() || !self.coercions.is_empty()
+    }
+}
+
+/// A fragment built apart, to link into a program: see
+/// [`ProgramBuilder::finish_linked`].
+#[derive(Clone, Debug)]
+pub struct Linked {
+    /// The fragment.
+    pub fragment: Arc<Fragment>,
+    /// The slot of its root body that the program's global is.
+    pub slot: Slot,
+    /// The program's global that each of the fragment's globals is, by
+    /// its number in the fragment.
+    pub links: Box<[GlobalId]>,
 }
 
 /// A point in building a program, which a [`ProgramBuilder`] can go back
@@ -2158,19 +2209,55 @@ impl ProgramBuilder {
         self.finish_linked(root, Vec::new())
     }
 
+    /// The finished fragment of a builder that built one, as a definition
+    /// checked alone is built, to be linked into a program built apart
+    /// from it: see [`finish_linked`](Self::finish_linked). Its globals
+    /// are those [`external_global`](Self::external_global) made, which
+    /// it reads by their numbers here, from zero in the order they were
+    /// made, and which a program it is linked into gives globals of its
+    /// own. `root` is a node of its root body, as for
+    /// [`finish`](Self::finish).
+    ///
+    /// `None` if it built more than one fragment, or made a global that is
+    /// a slot of one of them, which only a program of its own can have.
+    ///
+    /// # Panics
+    ///
+    /// As [`finish`](Self::finish) does.
+    pub fn finish_apart(mut self, root: NodeId) -> Option<Part> {
+        if self.roots.len() != 1 || self.globals.iter().any(|global| !global.external) {
+            return None;
+        }
+        let globals = std::mem::take(&mut self.globals).len();
+        let Program {
+            mut fragments,
+            coercions,
+            types,
+            ..
+        } = self.finish(root);
+        Some(Part {
+            fragment: fragments.pop()?,
+            globals,
+            coercions,
+            types,
+        })
+    }
+
     /// The finished program, as [`finish`](Self::finish) gives it, linked
     /// with `linked`: for each global made by
     /// [`external_global`](Self::external_global), in order, the fragment
-    /// it is a slot of, built apart and finished, and the slot. Each is a
-    /// fragment of the program, after this builder's. A fragment built
-    /// apart refers to nothing outside itself: no global, no type
-    /// declaration and no conversion of the program's tables.
+    /// it is a slot of, built apart and finished, the slot, and the
+    /// program's global that each of the fragment's globals is. Each is a
+    /// fragment of the program, after this builder's, and reads the
+    /// program's globals through its links: see [`Program::linked`]. A
+    /// fragment built apart refers to no type declaration or conversion of
+    /// the program's tables.
     ///
     /// # Panics
     ///
     /// As [`finish`](Self::finish) does, and if `linked` does not give a
     /// fragment for each such global.
-    pub fn finish_linked(mut self, root: NodeId, linked: Vec<(Arc<Fragment>, Slot)>) -> Program {
+    pub fn finish_linked(mut self, root: NodeId, linked: Vec<Linked>) -> Program {
         assert_eq!(self.open.len(), 1, "every body must be ended");
         debug_assert_eq!(self.trials, 0, "every checkpoint is gone back to or kept");
         let root_body = self.node_bodies[root.0 as usize];
@@ -2260,6 +2347,7 @@ impl ProgramBuilder {
         let fragment_of = |id: BodyId| FragmentId(self.fragments[id.index()]);
         let mut fragments: Vec<Arc<Fragment>> = fragments.into_iter().map(Arc::new).collect();
         let mut fragment_globals = vec![Vec::new(); fragments.len()];
+        let mut links: Vec<Box<[GlobalId]>> = vec![Box::default(); fragments.len()];
         let mut linked = linked.into_iter();
         let globals: Vec<Global> = self
             .globals
@@ -2267,11 +2355,16 @@ impl ProgramBuilder {
             .enumerate()
             .map(|(index, made)| {
                 let (fragment, slot) = if made.external {
-                    let (fragment, slot) = linked
+                    let Linked {
+                        fragment,
+                        slot,
+                        links: its,
+                    } = linked
                         .next()
                         .expect("a fragment is given for each global built apart");
                     fragments.push(fragment);
                     fragment_globals.push(Vec::new());
+                    links.push(its);
                     let id =
                         u32::try_from(fragments.len() - 1).expect("fewer than 2 ** 32 fragments");
                     (FragmentId(id), slot)
@@ -2289,9 +2382,17 @@ impl ProgramBuilder {
             linked.next().is_none(),
             "a fragment is given only for each global built apart"
         );
+        debug_assert!(
+            links
+                .iter()
+                .flatten()
+                .all(|global| global.index() < globals.len()),
+            "a fragment built apart is linked to globals of the program"
+        );
         Program {
             fragments,
             fragment_globals,
+            links,
             entry: fragment_of(root_body),
             root,
             globals,

@@ -680,6 +680,7 @@ impl Checker<'_> {
         if self.instances_checking >= MAX_NESTED_INSTANCES
             || self.nesting() >= crate::function::MAX_NESTED_DEFINITIONS
         {
+            self.too_deep_here();
             self.report(
                 Diagnostic::error(
                     "too many lambdas are checked for calls one inside another",

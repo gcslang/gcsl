@@ -14,6 +14,20 @@
 //!   what is reported in it, and its body, in a fragment of its own, or
 //!   nothing if it cannot be checked alone yet. Definitions checked at once
 //!   on several threads give the same answers as on one.
+//! - [`DefinitionCallees`]: the other top-level definitions a definition
+//!   may use, found from its syntax: see
+//!   [`gcsl2_check::Declared::callees`].
+//!
+//! A definition's computation takes each other top-level definition it
+//! uses from that one's answer, which it asks for, rather than checking
+//! it: so each is checked once, and definitions that use each other, as
+//! two that call each other do, are a cycle, which the engine finds
+//! wherever it is entered, and none of which has an answer. A runner
+//! computes one [`CheckDefinition`] at a time, since two, one inside the
+//! other, could overflow a host's thread: one that needs another not known
+//! yet is cut short, and asked again once that one is. So it asks for its
+//! [`DefinitionCallees`] first, before it checks anything, and a cut there
+//! costs it no checking.
 //!
 //! A run, and [`check_module`](crate::check_module), ask them for every
 //! top-level definition of the program at once, as jobs
@@ -23,10 +37,13 @@
 //! fragment into the program: see [`gcsl2_check::Answers`].
 //! [`check_definitions`](crate::check_definitions) asks them alone.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 
-use gcsl2_check::{CheckedDefinition, Declared, Definition, Modules};
+use gcsl2_check::{Answers, CheckedDefinition, Declared, Definition, Modules, Stopped};
 use gcsl2_diagnostics::FileId;
 use gcsl2_engine::{CutShort, Cx, Cycle, Input, Jobs, Question};
 use gcsl2_syntax::Parse;
@@ -92,23 +109,90 @@ impl Question<Env> for CheckDefinition {
     type Answer = Option<Arc<CheckedDefinition>>;
 
     /// Checking a body can take much of a thread's stack, as much as
-    /// [`gcsl2_check::MAX_CHECK_DEPTH`] allows, about a mebibyte in a
-    /// build without optimizations: so with the engine's default budget of
-    /// 128, two can be computed one inside another, and a thread needs room
-    /// for that and the request. See "Stack depth" in the plan.
-    const WEIGHT: usize = 64;
+    /// [`gcsl2_check::MAX_CHECK_DEPTH`] allows. Measured with calls nested
+    /// to the limit, the kind that takes the most: 1.0 to 1.25 MiB in a
+    /// build without optimizations, and 0.5 to 1 MiB with them. The
+    /// engine's default budget of 128 is for a thread of two mebibytes,
+    /// sixteen kibibytes a unit, so one such computation weighs about 80:
+    /// at 96, a runner computes one at a
+    /// time, with room for small questions, and never two, which could
+    /// overflow such a thread. A definition that uses one not known yet is
+    /// cut short and asked again once that one is: see "Stack depth" in
+    /// the plan.
+    const WEIGHT: usize = 96;
 
     fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
         #[cfg(test)]
-        cx.env()
-            .definitions_checked
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        cx.env().counts.started.fetch_add(1, Ordering::Relaxed);
         let declared = cx.ask(&ProgramDeclared)?;
-        Ok(declared.check_definition(self.0).map(Arc::new))
+        // The definitions it may use first, before anything is checked: a
+        // runner computes one of these at a time, so one not known yet is
+        // cut short here, which costs no checking, and asked for first.
+        for callee in cx.ask(&DefinitionCallees(self.0))?.iter() {
+            cx.ask(&CheckDefinition(*callee))?;
+        }
+        let callees = Callees {
+            cx,
+            cut: Cell::new(None),
+        };
+        match declared.check_definition(self.0, Some(&callees)) {
+            Ok(answer) => {
+                #[cfg(test)]
+                cx.env().counts.finished.fetch_add(1, Ordering::Relaxed);
+                Ok(answer.map(Arc::new))
+            }
+            Err(Stopped) => {
+                #[cfg(test)]
+                cx.env().counts.cut_checking.fetch_add(1, Ordering::Relaxed);
+                Err(callees
+                    .cut
+                    .get()
+                    .expect("checking stops only when an ask is cut short"))
+            }
+        }
+    }
+
+    /// Definitions that use each other, as two that call each other with
+    /// their results written do, are a cycle of questions where checking
+    /// the program in place finds none: none of them has an answer, and a
+    /// computation that needs one checks it itself, as the program does.
+    fn recover(&self, _: &Cycle) -> Self::Answer {
+        None
+    }
+}
+
+/// The other top-level definitions a definition may use, found from its
+/// syntax: see [`Declared::callees`].
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct DefinitionCallees(pub(crate) Definition);
+
+impl Question<Env> for DefinitionCallees {
+    type Answer = Arc<[Definition]>;
+
+    fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
+        Ok(cx.ask(&ProgramDeclared)?.callees(self.0).into())
     }
 
     fn recover(&self, _: &Cycle) -> Self::Answer {
-        unreachable!("checking a definition alone asks only for what the program declares")
+        unreachable!("a definition's callees ask only for what the program declares")
+    }
+}
+
+/// The answers of the definitions a definition checked alone uses, asked
+/// for through its computation's `Cx`, so that each is checked once and
+/// the engine finds definitions that use each other. An ask cut short
+/// stops the computation, which gives the cut back.
+struct Callees<'c, 'e> {
+    cx: &'c Cx<'e, Env>,
+    cut: Cell<Option<CutShort>>,
+}
+
+impl Answers for Callees<'_, '_> {
+    fn answer(&self, definition: Definition) -> Result<Option<Arc<CheckedDefinition>>, Stopped> {
+        self.cx.ask(&CheckDefinition(definition)).map_err(|cut| {
+            self.cut.set(Some(cut));
+            Stopped
+        })
     }
 }
 
@@ -266,12 +350,19 @@ mod tests {
     }
 
     /// Two threads that need the same definition at once share one
-    /// computation of it.
+    /// computation of it: one that uses no other, which is never cut short.
     #[test]
     fn two_threads_needing_one_definition_share_its_answer() {
+        let definition = definitions(&front())
+            .into_iter()
+            .find(|definition| {
+                let front = front();
+                answer(&front, *definition);
+                front.env().counts.started.load(Ordering::Relaxed) == 1
+            })
+            .expect("a definition uses no other");
         for _ in 0..20 {
             let front = front();
-            let definition = definitions(&front)[0];
             let start = Barrier::new(2);
             let (first, second) = thread::scope(|scope| {
                 let ask = || {
@@ -286,7 +377,7 @@ mod tests {
             });
             let (first, second) = (first.unwrap(), second.unwrap());
             assert!(Arc::ptr_eq(&first, &second));
-            assert_eq!(front.env().definitions_checked.load(Ordering::Relaxed), 1);
+            assert_eq!(front.env().counts.started.load(Ordering::Relaxed), 1);
         }
     }
 
@@ -321,35 +412,82 @@ mod tests {
             for found in answers {
                 assert_eq!(found, expected);
             }
+            // Each answer is finished once, though a computation cut short
+            // is begun again.
             assert_eq!(
-                front.env().definitions_checked.load(Ordering::Relaxed),
+                front.env().counts.finished.load(Ordering::Relaxed),
                 all.len()
             );
         }
     }
 
+    /// Calls nested `depth` deep around `inner`: the kind of expression
+    /// that takes the most of the stack to check for each unit of
+    /// [`gcsl2_check::MAX_CHECK_DEPTH`] it is counted as.
+    fn calls(depth: usize, inner: &str) -> String {
+        format!("{}{inner}{}", "f(".repeat(depth), ")".repeat(depth))
+    }
+
+    /// How deeply calls nest at most in a body that checks.
+    const CALLS: usize = (gcsl2_check::MAX_CHECK_DEPTH - 25) / 12;
+
     /// A definition whose body is nested as deeply as checking allows,
-    /// checked alone on a thread of two mebibytes, as a host's thread
-    /// usually is: what one computation of [`CheckDefinition`] takes of the
-    /// stack, of which its weight allows two at once.
+    /// with calls, checked alone on a thread of two mebibytes, as a host's
+    /// thread usually is: what one computation of [`CheckDefinition`] takes
+    /// of the stack, of which its weight allows one at a time.
     #[test]
     fn a_definition_nested_to_the_limit_is_checked_on_a_small_thread() {
-        // Five units of the checker's budget for each of the parentheses,
-        // the negation and the innermost literal, as in the tests of
-        // nesting.
-        let pairs = (gcsl2_check::MAX_CHECK_DEPTH - 25) / 10;
-        let deep = format!("{}1{}", "(-".repeat(pairs), ")".repeat(pairs));
-        let main = format!("fn deep(): Int {{ {deep} }}");
+        let main = |depth| {
+            format!(
+                "fn deep(): Any {{ {} }}\nfn f(x: Any): Any {{ x }}",
+                calls(depth, "1")
+            )
+        };
+        let check = |depth| {
+            let front = front_of(&[("/proj/mod.gcsl", &main(depth))]);
+            thread::Builder::new()
+                .stack_size(2 << 20)
+                .spawn(move || {
+                    let definition = definitions(&front)[0];
+                    answer(&front, definition)
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+                .expect("it is checked alone")
+        };
+        assert!(check(CALLS).ends_with("[]"));
+        // Which is the limit.
+        assert!(check(CALLS + 5).contains("nested too deeply"));
+    }
+
+    /// Two definitions nested as deeply as checking allows, one calling the
+    /// other at its deepest, checked alone on a thread of two mebibytes:
+    /// the second is not checked inside the first, which could overflow
+    /// it, but first, and the first again after it.
+    #[test]
+    fn a_definition_at_the_limit_calling_another_is_checked_on_a_small_thread() {
+        let main = format!(
+            "fn outer(): Any {{ {} }}\nfn inner(): Any {{ {} }}\nfn f(x: Any): Any {{ x }}",
+            calls(CALLS - 2, "inner()"),
+            calls(CALLS, "1"),
+        );
         let front = front_of(&[("/proj/mod.gcsl", &main)]);
-        let found = thread::Builder::new()
+        let (found, front) = thread::Builder::new()
             .stack_size(2 << 20)
             .spawn(move || {
                 let definition = definitions(&front)[0];
-                answer(&front, definition)
+                (answer(&front, definition), front)
             })
             .unwrap()
             .join()
             .unwrap();
         assert!(found.is_some_and(|found| found.ends_with("[]")));
+        let counts = &front.env().counts;
+        // `outer`, cut short asking for `inner`; `inner`, which asks for
+        // `f`; `f`; `inner` again; and `outer` again.
+        assert_eq!(counts.finished.load(Ordering::Relaxed), 3);
+        assert!(counts.started.load(Ordering::Relaxed) > 3);
+        assert_eq!(counts.cut_checking.load(Ordering::Relaxed), 0);
     }
 }

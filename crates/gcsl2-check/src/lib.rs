@@ -283,16 +283,22 @@ impl Declared {
     /// inside it, as checking the program would check it. A computation
     /// that does this can run on any thread, at the same time as others.
     ///
-    /// A definition it uses is checked in this computation as well, but
-    /// what is reported in that one is that one's, not this answer's.
+    /// Each other top-level definition it uses is taken from `answers`, as
+    /// a computation that checks the program takes it, but without what
+    /// is reported in it, which is that one's: so a definition is checked
+    /// once, however many use it. One that `answers` has no answer for is
+    /// checked in this computation, and what is reported in it is that
+    /// one's too. Without `answers`, every one is.
     ///
-    /// Its body is built in a program of its own, a fragment whose root
+    /// Its body is built in a fragment of its own, built apart, whose root
     /// holds a function of it, with the bodies of what it uses that the
-    /// program declares: a computation that checks the program takes the
-    /// answer rather than checking it again, and links the fragment into
-    /// its program. See [`Answers`] and [`Declared::check_program`].
+    /// program declares and that it checked itself; what it took from an
+    /// answer it reads through a global, which the answer lists: see
+    /// [`CheckedDefinition`]. A computation that checks the program takes
+    /// the answer rather than checking it again, and links the fragment
+    /// into its program. See [`Answers`] and [`Declared::check_program`].
     ///
-    /// `None` if it cannot be checked alone yet:
+    /// `Ok(None)` if it cannot be checked alone yet:
     ///
     /// - if it reads a field of a unit, whose value only checking the
     ///   unit's statements gives, which waits for top-level statements to
@@ -300,17 +306,31 @@ impl Declared {
     ///   `docs/design/checker-on-the-engine.md`;
     /// - if it needs the inferred result of a definition that needs its,
     ///   which is reported in whichever of them is checked second, so in
-    ///   another one depending on where checking starts. That waits for
-    ///   definitions to ask each other for their answers, so that the
-    ///   engine finds the cycle wherever it is entered.
-    pub fn check_definition(self: &Arc<Self>, definition: Definition) -> Option<CheckedDefinition> {
+    ///   another one depending on where checking starts;
+    /// - if checking a definition it checked itself went deeper than
+    ///   checking allows, which depends on where that one is checked from.
+    ///
+    /// # Errors
+    ///
+    /// [`Stopped`] if `answers` stopped giving answers, so that this
+    /// computation gave up.
+    pub fn check_definition(
+        self: &Arc<Self>,
+        definition: Definition,
+        answers: Option<&dyn Answers>,
+    ) -> Result<Option<CheckedDefinition>, Stopped> {
         let mut checker = Checker::over(self, None, true);
+        checker.answers = answers;
         let id = function::DefId(definition.0);
-        checker.ensure_checked(id, None);
-        if checker.unanswerable {
-            return None;
+        // Never from its own answer.
+        checker.check_definition(id);
+        if checker.stopped {
+            return Err(Stopped);
         }
-        let (result, program) = match checker.defs[id.0].state.clone() {
+        if checker.unanswerable {
+            return Ok(None);
+        }
+        let (result, part) = match checker.defs[id.0].state.clone() {
             function::DefState::Checked {
                 body: function::DefBody::Built(body),
                 ty,
@@ -330,11 +350,21 @@ impl Declared {
                 );
                 let slot = checker.builder.slot(node);
                 let builder = std::mem::take(&mut checker.builder);
-                (Ok(ty), Some((builder.finish(node), slot)))
+                (Ok(ty), Some((builder, node, slot)))
             }
             function::DefState::Failed { ty } => (Err(ty), None),
             state => unreachable!("a definition checked alone is checked, not {state:?}"),
         };
+        // The definition each of its globals reads, in the order they were
+        // made, which is their order in its part.
+        let links = part.as_ref().map_or_else(Vec::new, |(builder, ..)| {
+            builder
+                .external_globals()
+                .into_iter()
+                .map(|global| Definition(checker.linked[&global].0.0))
+                .collect()
+        });
+        let part = part.and_then(|(builder, node, slot)| Some((builder.finish_apart(node)?, slot)));
         let ty = checker.defs[id.0].checked_type();
         let too_deep = checker.too_deep && !self.too_deep;
         // What this computation changed of the program's bindings that
@@ -373,11 +403,12 @@ impl Declared {
         let lambda = ty
             .as_ref()
             .is_some_and(|ty| Ty::Function(ty.clone()).mentions_lambda());
-        Some(CheckedDefinition {
+        Ok(Some(CheckedDefinition {
             ty: ty.map(Ty::Function),
             diagnostics: reported,
             result,
-            program,
+            part,
+            links,
             reads,
             flags,
             excused,
@@ -385,24 +416,45 @@ impl Declared {
             checked,
             lambda,
             _meanings: type_defs,
-        })
+        }))
     }
 }
 
-/// Where a computation that checks a program finds the answers for its
-/// top-level definitions, each checked alone: so that it takes them rather
-/// than checking them again. See [`Declared::check_program`].
+/// Where a computation finds the answers for a program's top-level
+/// definitions, each checked alone, so that it takes them rather than
+/// checking them again: a computation that checks the program, or one
+/// that checks a definition alone, for the definitions it uses. See
+/// [`Declared::check_program`] and [`Declared::check_definition`].
 pub trait Answers {
     /// The answer for `definition`, if it has one: `None` if it cannot be
-    /// checked alone, which the program then checks itself.
-    fn answer(&self, definition: Definition) -> Option<Arc<CheckedDefinition>>;
+    /// checked alone, which the computation then checks itself.
+    ///
+    /// # Errors
+    ///
+    /// [`Stopped`] if the computation that asks must give up, as one that
+    /// would go beyond the engine's depth budget must: it then checks no
+    /// more definitions, and gives no answer.
+    fn answer(&self, definition: Definition) -> Result<Option<Arc<CheckedDefinition>>, Stopped>;
 }
 
 impl Answers for HashMap<Definition, Arc<CheckedDefinition>> {
-    fn answer(&self, definition: Definition) -> Option<Arc<CheckedDefinition>> {
-        self.get(&definition).cloned()
+    fn answer(&self, definition: Definition) -> Result<Option<Arc<CheckedDefinition>>, Stopped> {
+        Ok(self.get(&definition).cloned())
     }
 }
+
+/// Why [`Answers::answer`] gave nothing: the computation that asked must
+/// give up, and gives no answer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Stopped;
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("checking was stopped")
+    }
+}
+
+impl std::error::Error for Stopped {}
 
 /// What [`Checker::nest`] reports, once.
 const TOO_DEEP: &str = "this expression is nested too deeply to check";
@@ -423,10 +475,14 @@ pub struct CheckedDefinition {
     pub diagnostics: Vec<Diagnostic>,
     /// Its type, if it is checked without fault, or what is known of it.
     result: Result<Arc<ty::FnTy>, Option<Arc<ty::FnTy>>>,
-    /// If it is checked without fault, its body, as a program of one
-    /// fragment, and the slot of that fragment's root that holds a function
-    /// of it, which captures nothing.
-    program: Option<(Program, Slot)>,
+    /// If it is checked without fault, its body, in a fragment built apart,
+    /// and the slot of that fragment's root that holds a function of it,
+    /// which captures nothing. `None` if its computation could not build
+    /// it apart.
+    part: Option<(gcsl2_runtime::ir::Part, Slot)>,
+    /// The top-level definition each of its part's globals reads, by the
+    /// global's number there: those it took from their answers.
+    links: Vec<Definition>,
     /// The bindings from outside it that its body read, as
     /// `verify_reads` checks them where it is declared.
     reads: Vec<function::OuterRead>,
@@ -463,17 +519,17 @@ impl std::fmt::Debug for CheckedDefinition {
 }
 
 impl CheckedDefinition {
-    /// Whether a computation that checks the program can take it rather
-    /// than check it: unless its type names a lambda checked at each call,
-    /// and, if the program is to be linked, its body refers to nothing
-    /// outside its fragment.
+    /// Whether a computation can take it rather than check it: unless its
+    /// type names a lambda checked at each call, and, if the program is to
+    /// be linked, its body was built apart without tables of its own.
     fn takeable(&self, linking: bool) -> bool {
         !self.lambda
             && (!linking
-                || self
-                    .program
-                    .as_ref()
-                    .is_none_or(|(program, _)| program.alone().is_some()))
+                || match (&self.result, &self.part) {
+                    (Err(_), _) => true,
+                    (Ok(_), Some((part, _))) => !part.uses_tables(),
+                    (Ok(_), None) => false,
+                })
     }
 }
 
@@ -491,18 +547,35 @@ impl Checker<'_> {
         let program = match typed.node {
             Some(node) if !has_errors => {
                 // Each definition taken from its answer is a fragment of
-                // the program, read through its global.
-                let linked = self
-                    .builder
-                    .external_globals()
-                    .into_iter()
+                // the program, read through its global, which reads the
+                // definitions it took from theirs through the program's
+                // globals of them.
+                let externals = self.builder.external_globals();
+                let links: Vec<Box<[gcsl2_runtime::ir::GlobalId]>> = externals
+                    .iter()
                     .map(|global| {
-                        let (program, slot) = self.linked[&global]
-                            .program
+                        let answer = Arc::clone(&self.linked[global].1);
+                        answer
+                            .links
+                            .iter()
+                            .map(|definition| self.def_global(function::DefId(definition.0)))
+                            .collect()
+                    })
+                    .collect();
+                let linked = externals
+                    .into_iter()
+                    .zip(links)
+                    .map(|(global, links)| {
+                        let (part, slot) = self.linked[&global]
+                            .1
+                            .part
                             .as_ref()
                             .expect("a definition read through a global has a body");
-                        let fragment = program.alone().expect("only a fragment alone is linked");
-                        (Arc::clone(fragment), *slot)
+                        gcsl2_runtime::ir::Linked {
+                            fragment: Arc::clone(part.fragment()),
+                            slot: *slot,
+                            links,
+                        }
                     })
                     .collect();
                 Some(self.builder.finish_linked(node, linked))
@@ -670,6 +743,7 @@ impl Checker<'_> {
             found_defs: Vec::new(),
             answers: None,
             linked: HashMap::new(),
+            stopped: false,
             declared_defs: 0,
             checked_top_level: Vec::new(),
         };
@@ -890,6 +964,7 @@ impl Checker<'_> {
             found_defs: Vec::new(),
             answers: None,
             linked: HashMap::new(),
+            stopped: false,
             declared_defs: declared.defs.len(),
             checked_top_level: Vec::new(),
         }
@@ -1357,9 +1432,13 @@ pub(crate) struct Checker<'a> {
     /// checked alone, to take rather than check them: see
     /// [`Checker::take_answer`].
     answers: Option<&'a dyn Answers>,
-    /// The answers taken, by the globals that read their definitions,
-    /// whose fragments the program is linked with.
-    linked: HashMap<gcsl2_runtime::ir::GlobalId, Arc<CheckedDefinition>>,
+    /// The answers taken, with their definitions, by the globals that read
+    /// them, whose fragments the program is linked with.
+    linked: HashMap<gcsl2_runtime::ir::GlobalId, (function::DefId, Arc<CheckedDefinition>)>,
+    /// Whether its answers stopped giving answers, so that it gives up:
+    /// see [`Answers::answer`]. It then checks no other top-level
+    /// definition.
+    stopped: bool,
     /// How many definitions the program declares, which a computation that
     /// answers for one builds in a fragment of its own.
     declared_defs: usize,
@@ -1493,6 +1572,17 @@ impl Checker<'_> {
         self.reported_in.push(self.checking_definition());
     }
 
+    /// Notes that checking went deeper than it allows, which is reported.
+    /// Met, answering, in another top-level definition this computation
+    /// checks, it depends on where that one was checked from, which its
+    /// own answer would not say: so this computation gives no answer, and
+    /// the program checks the definition where it is used.
+    fn too_deep_here(&mut self) {
+        if self.answering && self.checking_definition() != self.on_demand.first().copied() {
+            self.unanswerable = true;
+        }
+    }
+
     /// The innermost top-level definition being checked, if one is, and
     /// no unit's statements are being checked inside it: what they report
     /// is theirs.
@@ -1525,6 +1615,7 @@ impl Checker<'_> {
             self.depth += cost;
             return true;
         }
+        self.too_deep_here();
         if !self.too_deep {
             self.too_deep = true;
             let span = self.span(node);

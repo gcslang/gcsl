@@ -58,10 +58,24 @@ pub(crate) struct Env {
     pub(crate) host: Arc<dyn Host>,
     pub(crate) options: Options,
     files: Mutex<Files>,
-    /// How many definitions have been checked alone, to test that each is
+    /// How often definitions have been checked alone, to test that each is
     /// checked once however many threads need it.
     #[cfg(test)]
-    pub(crate) definitions_checked: std::sync::atomic::AtomicUsize,
+    pub(crate) counts: Counts,
+}
+
+/// How often definitions have been checked alone: see [`Env::counts`].
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Counts {
+    /// Computations begun, including those cut short.
+    pub(crate) started: std::sync::atomic::AtomicUsize,
+    /// Computations that gave an answer, which is remembered: one for each
+    /// definition, however many threads need it.
+    pub(crate) finished: std::sync::atomic::AtomicUsize,
+    /// Computations cut short while checking, not before: by a definition
+    /// their callees did not list.
+    pub(crate) cut_checking: std::sync::atomic::AtomicUsize,
 }
 
 /// The files found, each with its identifier.
@@ -91,7 +105,7 @@ impl Env {
                 ids: HashMap::new(),
             }),
             #[cfg(test)]
-            definitions_checked: std::sync::atomic::AtomicUsize::new(0),
+            counts: Counts::default(),
         }
     }
 

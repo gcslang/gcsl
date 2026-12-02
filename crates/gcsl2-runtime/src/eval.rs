@@ -1550,7 +1550,8 @@ impl<'p> Machine<'p> {
             // Read as a slot is, so that what needed it, and a value that
             // needs itself, are found as for a slot.
             NodeKind::Global(global) => {
-                let lazy = self.global(*global);
+                let global = self.program.linked(self.env().fragment, *global);
+                let lazy = self.global(global);
                 self.force_at(&lazy, Some(code.node(id).span));
             }
             &NodeKind::Bind(function, this) => {

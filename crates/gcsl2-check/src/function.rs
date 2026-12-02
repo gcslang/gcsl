@@ -67,7 +67,7 @@ use crate::control::LoopContext;
 use crate::expr::quoted;
 use crate::suggest::similar;
 use crate::ty::{FnTy, ObjectTy, ParamTy, Throws};
-use crate::{Checker, SlotAt, Ty, Typed};
+use crate::{Checker, Definition, SlotAt, Ty, Typed, UnitId};
 
 /// How many definitions can be checked one inside another, each first used
 /// in the one before it, before it is reported. Instances of lambdas being
@@ -826,6 +826,7 @@ impl Checker<'_> {
             },
             DefState::Unchecked => {
                 if self.nesting() >= MAX_NESTED_DEFINITIONS {
+                    self.too_deep_here();
                     let span = used.unwrap_or_else(|| {
                         Span::new(self.file, self.defs[id.0].syntax.span().range)
                     });
@@ -852,25 +853,47 @@ impl Checker<'_> {
     }
 
     /// Takes top-level definition `id` from its answer, checked alone, if
-    /// this computation checks a program, was given answers, and has one it
-    /// can take, rather than checking it: whether it took one. It ends as
-    /// checking it here would have left it: what is reported in it is
-    /// reported, with what is reported in the other top-level definitions
-    /// its computation checked, which are taken first, as checking it would
-    /// check them; its type is its binding's; the bindings it read, and
-    /// what it found of how they are used, are noted; and its body, a
-    /// fragment of its own, is read through a global, which the program is
-    /// linked with. Taken on trial, it is undone as a definition checked
-    /// on trial is.
+    /// this computation was given answers and has one it can take, rather
+    /// than checking it: whether it took one. It ends as checking it here
+    /// would have left it: the other top-level definitions its computation
+    /// checked are taken too, after it, as checking it would check them;
+    /// its type is its binding's; and its body, a fragment of its own, is
+    /// read through a global, which the program is linked with. Taken on
+    /// trial, it is undone as a definition checked on trial is.
+    ///
+    /// A computation that checks the program reports what is reported in
+    /// it, and notes the bindings it read and what it found of how they
+    /// are used. One that answers for another definition does not: those
+    /// are the answer's own, which the program takes too, since this one
+    /// lists it among the definitions it checked.
+    ///
+    /// If its answers stop giving answers, the computation gives up: it
+    /// takes this definition, and every other top-level one it meets, as
+    /// wrong, without reporting it or checking it, and gives no answer.
     pub(crate) fn take_answer(&mut self, id: DefId) -> bool {
-        if self.answering || id.0 >= self.declared_defs || !self.defs[id.0].is_top_level() {
+        if id.0 >= self.declared_defs || !self.defs[id.0].is_top_level() {
             return false;
         }
         let Some(answers) = self.answers else {
             return false;
         };
-        let Some(answer) = answers.answer(crate::Definition(id.0)) else {
-            return false;
+        let answer = if self.stopped {
+            Err(crate::Stopped)
+        } else {
+            answers.answer(crate::Definition(id.0))
+        };
+        let answer = match answer {
+            Ok(Some(answer)) => answer,
+            Ok(None) => return false,
+            Err(crate::Stopped) => {
+                self.stopped = true;
+                self.log_def(id);
+                self.defs[id.0].state = DefState::Failed { ty: None };
+                let binding = self.defs[id.0].binding;
+                self.scopes.bindings[binding.0].declared = Ty::Error;
+                self.scopes.bindings[binding.0].current.ty = Ty::Error;
+                return true;
+            }
         };
         if !answer.takeable(self.entry_file.is_some()) {
             return false;
@@ -878,7 +901,7 @@ impl Checker<'_> {
         let state = match &answer.result {
             Ok(ty) => {
                 let global = self.builder.external_global();
-                self.linked.insert(global, answer.clone());
+                self.linked.insert(global, (id, answer.clone()));
                 DefState::Checked {
                     body: DefBody::Answered(global),
                     ty: ty.clone(),
@@ -903,6 +926,11 @@ impl Checker<'_> {
                 self.ensure_checked(other, None);
             }
         }
+        if self.answering {
+            self.checked_top_level.push(id);
+            self.propagate_throws();
+            return true;
+        }
         // An expression nested too deeply to check is reported once in a
         // program.
         let reported_too_deep = self.too_deep;
@@ -926,7 +954,7 @@ impl Checker<'_> {
 
     /// Checks definition `id` as if where it is declared: in its block's
     /// scope and body, with what is known where its block begins.
-    fn check_definition(&mut self, id: DefId) -> Option<(DefBody, Arc<FnTy>)> {
+    pub(crate) fn check_definition(&mut self, id: DefId) -> Option<(DefBody, Arc<FnTy>)> {
         let syntax = self.def_syntax(id);
         let def = &self.defs[id.0];
         // A definition without a body has been reported by the parser.
@@ -1333,26 +1361,65 @@ impl Checker<'_> {
         name: Arc<str>,
         span: Span,
     ) -> gcsl2_runtime::ir::NodeId {
-        let global = match self.builder.global_function(body) {
-            Some(global) => global,
-            None => {
-                let root = self.builder.root_of(body);
-                let open = self.builder.open_only(vec![root]);
-                let node = self.add(
-                    NodeKind::Closure {
-                        body,
-                        up: 0,
-                        name,
-                        this: None,
-                    },
-                    span,
-                );
-                let slot = self.builder.slot(node);
-                self.builder.reopen_only(open);
-                self.builder.function_global(root, slot, body)
-            }
-        };
+        let global = self.function_global(body, name, span);
         self.add(NodeKind::Global(global), span)
+    }
+
+    /// The global that holds a function of `body`, named `name`, a
+    /// top-level definition's body, made in its fragment's root, at
+    /// `span`, the first time one is needed.
+    fn function_global(
+        &mut self,
+        body: BodyId,
+        name: Arc<str>,
+        span: Span,
+    ) -> gcsl2_runtime::ir::GlobalId {
+        if let Some(global) = self.builder.global_function(body) {
+            return global;
+        }
+        let root = self.builder.root_of(body);
+        let open = self.builder.open_only(vec![root]);
+        let node = self.add(
+            NodeKind::Closure {
+                body,
+                up: 0,
+                name,
+                this: None,
+            },
+            span,
+        );
+        let slot = self.builder.slot(node);
+        self.builder.reopen_only(open);
+        self.builder.function_global(root, slot, body)
+    }
+
+    /// The global that holds a function of top-level definition `id`, for
+    /// a fragment built apart that took it from its answer: the global its
+    /// own answer is read through, if the program took it too, or one made
+    /// in its unit's fragment, if the program checked it.
+    ///
+    /// # Panics
+    ///
+    /// If it is not checked without fault, as it is in a program without
+    /// errors that took an answer that reads it.
+    pub(crate) fn def_global(&mut self, id: DefId) -> gcsl2_runtime::ir::GlobalId {
+        match self.defs[id.0].state {
+            DefState::Checked {
+                body: DefBody::Answered(global),
+                ..
+            } => global,
+            DefState::Checked {
+                body: DefBody::Built(body),
+                ..
+            } => {
+                let name = self.defs[id.0].name.clone();
+                let span = self.scopes.bindings[self.defs[id.0].binding.0].name_span;
+                self.function_global(body, name, span)
+            }
+            ref state => {
+                panic!("a definition an answer reads is checked in its program, not {state:?}")
+            }
+        }
     }
 
     /// A reference, at `span`, to definition `id`: a new function value.
@@ -3634,6 +3701,149 @@ pub(crate) enum StateArg {
 /// `escaping`. A callable given to one runs in place.
 pub(crate) fn is_call_only(param: &ParamTy) -> bool {
     matches!(param.ty, Ty::Function(_)) && !param.escaping && !param.rest
+}
+
+/// How many methods of one name [`Declared::callees`] lists, at most: a
+/// name more `impl`s give than this is left for checking to ask for.
+///
+/// [`Declared::callees`]: crate::Declared::callees
+const MAX_CALLEE_METHODS: usize = 8;
+
+impl crate::Declared {
+    /// The other top-level definitions `definition` may use, found from its
+    /// syntax alone, without checking it: those that each name it reads
+    /// means at its unit's top level, its own unit's or one above it,
+    /// directly or through an import; those named by a field read through
+    /// an import of a unit; and the methods of each name it reads that
+    /// fewer than [`MAX_CALLEE_METHODS`] `impl`s give. In the order they
+    /// are first named, without `definition` itself.
+    ///
+    /// It can list one it does not use, as one whose name a local hides,
+    /// and leave out one it does, as a method of a name many `impl`s give.
+    /// A computation that checks `definition` alone asks for these first,
+    /// before it checks anything: so that one its engine cannot compute
+    /// inside it, which it must give up for, costs it no checking. See
+    /// [`Declared::check_definition`].
+    pub fn callees(&self, definition: Definition) -> Vec<Definition> {
+        let def = &self.defs[definition.0];
+        let Some(unit) = def.unit else {
+            return Vec::new();
+        };
+        let file = def.syntax.span().file;
+        let mut chain = Vec::new();
+        let mut at = Some(unit);
+        while let Some(unit) = at {
+            if let Some(scope) = &self.units[unit.index()].scope {
+                chain.push(scope);
+            }
+            at = self.modules.unit(unit).parent;
+        }
+        // As `Scopes::in_scope` finds a name at a unit's top level, from
+        // `file`.
+        let lookup = |name: &str| {
+            chain.iter().find_map(|scope| {
+                let public = scope.names.get(name).copied();
+                let private = scope
+                    .private
+                    .get(&file)
+                    .and_then(|names| names.get(name))
+                    .copied();
+                match (public, private) {
+                    (Some(public), Some(private))
+                        if public > private && self.bindings[public.0].name_span.file == file =>
+                    {
+                        Some(public)
+                    }
+                    (public, None) => public,
+                    (_, private) => private,
+                }
+            })
+        };
+        let declared_in = |unit: UnitId, name: &str| {
+            let binding = self.units[unit.index()]
+                .scope
+                .as_ref()?
+                .names
+                .get(name)
+                .copied()?;
+            self.bindings[binding.0].def
+        };
+        let mut found = Vec::new();
+        let mut seen = std::collections::HashSet::from([definition]);
+        let mut add = |id: DefId| {
+            if self.defs[id.0].is_top_level() && seen.insert(Definition(id.0)) {
+                found.push(Definition(id.0));
+            }
+        };
+        let root = self.files[&file].syntax();
+        for node in def.syntax.ptr.to_node(&root).descendants() {
+            let Some(expr) = Expr::cast(node) else {
+                continue;
+            };
+            let name = match &expr {
+                Expr::Name(name) => name.text(),
+                Expr::Field(field) => {
+                    let imported = field
+                        .object()
+                        .and_then(|object| match object {
+                            Expr::Name(object) => object.text(),
+                            _ => None,
+                        })
+                        .and_then(|object| lookup(&object))
+                        .and_then(|binding| self.imported.get(&binding));
+                    let name = field.field().and_then(|field| field.text());
+                    if let (Some(crate::module::Imported::Unit(unit)), Some(name)) =
+                        (imported, &name)
+                        && let Some(id) = declared_in(*unit, name)
+                    {
+                        add(id);
+                    }
+                    name
+                }
+                _ => None,
+            };
+            let Some(name) = name else {
+                continue;
+            };
+            if let Some(binding) = lookup(&name) {
+                if let Some(id) = self.bindings[binding.0].def {
+                    add(id);
+                } else if let Some(crate::module::Imported::Name(unit, name)) =
+                    self.imported.get(&binding)
+                    && let Some(id) = declared_in(*unit, name)
+                {
+                    add(id);
+                }
+            }
+            let methods = self
+                .methods
+                .get(name.as_str())
+                .map_or(&[][..], Vec::as_slice);
+            if methods.len() <= MAX_CALLEE_METHODS {
+                for method in methods {
+                    if let crate::traits::MethodSource::Def(id) = method.source {
+                        add(id);
+                    }
+                }
+            }
+            let statics = self
+                .statics
+                .get(name.as_str())
+                .map_or(&[][..], Vec::as_slice);
+            if statics.len() <= MAX_CALLEE_METHODS {
+                for &index in statics {
+                    for method in &self.impls[index].methods {
+                        if let crate::traits::MethodSource::Def(id) = method.source
+                            && *method.name == *name
+                        {
+                            add(id);
+                        }
+                    }
+                }
+            }
+        }
+        found
+    }
 }
 
 /// A lambda's body, if it has one.
