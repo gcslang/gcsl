@@ -2267,13 +2267,18 @@ impl Checker<'_> {
         // What each scope declared: a scope opened again, as a body checked
         // again is, has the same place, and the last opened is what
         // checking settled on.
-        let mut found: HashMap<ScopeAt, Vec<ScopeName>> = HashMap::new();
+        let made: Fast<BindingId, ()> = recorder
+            .bindings
+            .iter()
+            .filter(|(.., owner)| keep(owner))
+            .map(|(id, ..)| (*id, ()))
+            .collect();
         let mut name_of = |id: BindingId, symbols: &mut BTreeMap<SymbolKey, SymbolFact>| {
             let key = self.binding_key(id);
             // A name declared again, as a definition is where it is
             // written, is of a binding another computation may have made,
             // which knows it best.
-            if !symbols.contains_key(&key) {
+            if !made.contains_key(&id) && !symbols.contains_key(&key) {
                 let fact = self.binding_fact(
                     id,
                     None,
@@ -2286,32 +2291,67 @@ impl Checker<'_> {
             }
             key
         };
-        for (span, _, names, owner) in &recorder.scopes {
-            if !keep(owner) {
-                continue;
+        // Each name once, by its binding, where it can be used from first,
+        // in the order first declared.
+        let once = |names: &mut dyn Iterator<Item = (&NamedHere, Option<FileId>)>| {
+            let mut seen: Fast<BindingId, usize> = Fast::default();
+            let mut kept: Vec<(NamedHere, Option<FileId>)> = Vec::new();
+            for ((name, id, from), private) in names {
+                match seen.get(id) {
+                    Some(&index) => kept[index].0.2 = kept[index].0.2.min(*from),
+                    None => {
+                        seen.insert(*id, kept.len());
+                        kept.push(((name.clone(), *id, *from), private));
+                    }
+                }
             }
-            let names = names
-                .iter()
-                .map(|(name, id, from)| ScopeName {
-                    name: name.clone(),
-                    symbol: name_of(*id, &mut symbols),
-                    from: *from,
-                    private: None,
+            kept
+        };
+        let mut last: Fast<Span, usize> = Fast::default();
+        for (index, (span, _, _, owner)) in recorder.scopes.iter().enumerate() {
+            if keep(owner) {
+                last.insert(*span, index);
+            }
+        }
+        let mut last: Vec<usize> = last.into_values().collect();
+        last.sort_unstable();
+        let mut found: Vec<ScopeFact> = Vec::with_capacity(last.len() + 3);
+        for index in last {
+            let (span, _, names, _) = &recorder.scopes[index];
+            let names = once(&mut names.iter().map(|named| (named, None)))
+                .into_iter()
+                .map(|((name, id, from), private)| ScopeName {
+                    name,
+                    symbol: name_of(id, &mut symbols),
+                    from,
+                    private,
                 })
                 .collect();
-            found.insert(ScopeAt::Block(*span), names);
+            found.push(ScopeFact {
+                at: ScopeAt::Block(*span),
+                names,
+            });
         }
-        for (at, (name, id, from), private, owner) in &recorder.outer {
+        let mut outer: HashMap<ScopeAt, Vec<(&NamedHere, Option<FileId>)>> = HashMap::new();
+        for (at, named, private, owner) in &recorder.outer {
             if keep(owner) {
-                found.entry(*at).or_default().push(ScopeName {
-                    name: name.clone(),
-                    symbol: name_of(*id, &mut symbols),
-                    from: *from,
-                    private: *private,
-                });
+                outer.entry(*at).or_default().push((named, *private));
             }
         }
-        let scopes = scope_facts(found);
+        for (at, names) in outer {
+            let names = once(&mut names.into_iter())
+                .into_iter()
+                .map(|((name, id, from), private)| ScopeName {
+                    name,
+                    symbol: name_of(id, &mut symbols),
+                    from,
+                    private,
+                })
+                .collect();
+            found.push(ScopeFact { at, names });
+        }
+        found.sort_by_key(|scope| scope_order(scope.at));
+        let scopes = found;
         let mut receivers: Vec<ReceiverFact> = recorder
             .receivers
             .into_iter()
@@ -2753,25 +2793,10 @@ pub(crate) fn fill_params<'a>(
     (filled, block.filter(|index| !given[*index]))
 }
 
-/// The facts of the scopes `found` gives the names of, in order of the
-/// scopes: those around files, then blocks, in order of where they are.
-/// A symbol named twice in one scope, as a definition is where its block
-/// begins and again where it is written, is named once, where it can be
-/// used from first.
-pub(crate) fn scope_facts(found: HashMap<ScopeAt, Vec<ScopeName>>) -> Vec<ScopeFact> {
-    let mut scopes: Vec<ScopeFact> = found
-        .into_iter()
-        .map(|(at, names)| ScopeFact {
-            at,
-            names: once_each(names),
-        })
-        .collect();
-    scopes.sort_by_key(|scope| scope_order(scope.at));
-    scopes
-}
-
 /// `names`, each symbol once, where it can be used from first, in the
-/// order each was first named.
+/// order each was first named: a symbol named twice in one scope, as a
+/// definition is where its block begins and again where it is written, or
+/// by two computations, is named once.
 pub fn once_each(names: Vec<ScopeName>) -> Vec<ScopeName> {
     let mut seen: HashMap<SymbolKey, usize> = HashMap::with_capacity(names.len());
     let mut kept: Vec<ScopeName> = Vec::with_capacity(names.len());

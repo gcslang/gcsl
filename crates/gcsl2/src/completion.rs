@@ -249,7 +249,7 @@ impl Recorded {
 }
 
 /// A member of a value read with a dot, as the analysis keeps it.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 struct Member {
     name: Arc<str>,
     role: Role,
@@ -376,11 +376,13 @@ impl Tables {
             found.dedup();
         }
         // A later fact about one value replaces an earlier one. Lists of
-        // members shared by many values are made once.
-        // Each list is held while the lists are made, so that no other
-        // takes its place in memory.
+        // members shared by many values are made once, and lists that are
+        // the same, as computations that each checked values of one type
+        // make, are one. Each list is held while the lists are made, so
+        // that no other takes its place in memory.
         type Made = (Arc<[MemberFact]>, Arc<[Member]>);
         let mut shared: HashMap<*const [MemberFact], Made> = HashMap::new();
+        let mut same: HashSet<Arc<[Member]>> = HashSet::new();
         let mut latest: HashMap<Span, (bool, Has)> = HashMap::new();
         for fact in receivers {
             let has = match &fact.receiver {
@@ -389,10 +391,17 @@ impl Tables {
                     shared
                         .entry(Arc::as_ptr(members))
                         .or_insert_with(|| {
-                            let made = members
+                            let made: Arc<[Member]> = members
                                 .iter()
                                 .map(|member| self::member(member, id))
                                 .collect();
+                            let made = match same.get(&made) {
+                                Some(known) => known.clone(),
+                                None => {
+                                    same.insert(made.clone());
+                                    made
+                                }
+                            };
                             (members.clone(), made)
                         })
                         .1
@@ -428,6 +437,21 @@ impl Tables {
                 at => outer.entry(at).or_default().extend(scope.names),
             }
         }
+        // A block's names come from one computation, each once; those of a
+        // scope around files, from several.
+        let plain = |names: Vec<gcsl2_check::facts::ScopeName>| -> Vec<Named> {
+            names
+                .into_iter()
+                .filter_map(|name| {
+                    Some(Named {
+                        symbol: id(&name.symbol)?,
+                        name: name.name,
+                        from: name.from,
+                        private: name.private,
+                    })
+                })
+                .collect()
+        };
         let named = |names: Vec<gcsl2_check::facts::ScopeName>| -> Vec<Named> {
             gcsl2_check::facts::once_each(names)
                 .into_iter()
@@ -466,7 +490,7 @@ impl Tables {
             by_file.entry(span.file).or_default().push(BlockScope {
                 range: span.range,
                 parent: None,
-                names: named(names),
+                names: plain(names),
             });
         }
         for scopes in by_file.values_mut() {

@@ -113,8 +113,11 @@ impl Checker<'_> {
             return;
         }
         let span = self.span(object.syntax());
-        // An imported directory is read through by its names.
-        if let Some(unit) = self.unit_named(object) {
+        // An imported directory is read through by its names: its object,
+        // if it is read as a value.
+        if matches!(ty, Ty::Error | Ty::Object(_))
+            && let Some(unit) = self.unit_named(object)
+        {
             let unit = u32::try_from(unit.index()).expect("few units");
             if let Some((recorder, owner)) = self.recording() {
                 recorder
