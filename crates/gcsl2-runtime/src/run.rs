@@ -531,6 +531,45 @@ mod tests {
         assert!(overtaken.is_empty());
     }
 
+    #[test]
+    fn a_call_issued_after_a_try_caught_a_failure_was_not_overtaken() {
+        // { try { write("bad"); write("b"); 5 } catch 0; write("c"); 1 }:
+        // the `try` waits for both its calls, so `write("c")` is issued
+        // once it has caught the first's failure, and is performed.
+        let mut builder = ProgramBuilder::new();
+        let write_fn = declare_write(&mut builder);
+        let tried = try_catch(
+            &mut builder,
+            |builder| {
+                let a = write(builder, write_fn, 1, "bad", 10);
+                let b = write(builder, write_fn, 1, "b", 20);
+                let five = int(builder, 5);
+                ordered(builder, &[a, b], five)
+            },
+            0,
+        );
+        let c = write(&mut builder, write_fn, 0, "c", 30);
+        let one = int(&mut builder, 1);
+        let root = ordered(&mut builder, &[tried, c], one);
+        let program = builder.finish(root);
+        let (host, ids) = writing(1, |_| unreachable!("only `write`"));
+        let at_once = outcome_at_once(program.clone(), &host).unwrap();
+        assert_eq!(at_once.to_string(), "1");
+        assert_eq!(host.calls(), [r#"write("bad") #0"#, r#"write("c") #1"#]);
+        ids.lock().unwrap().clear();
+        let later = Deferred::new(host.again());
+        let mut run = Run::new(Arc::new(Graph::with_operations(program, later.clone())));
+        let (outcome, stops) = drive(&mut run, |_| {
+            later.give();
+        });
+        assert_eq!(outcome.unwrap().to_string(), "1");
+        assert_eq!(stops, 2);
+        let ids = ids.lock().unwrap().clone();
+        let written: Vec<&str> = ids.iter().map(|(text, _)| text.as_str()).collect();
+        assert_eq!(written, ["bad", "b", "c"]);
+        assert_eq!(run.overtaken(), [ids[1].1]);
+    }
+
     /// The outcome of a run of `program` with `host`, answered at once.
     fn outcome_at_once(program: Program, host: &Arc<Host>) -> Result<Value, EvalError> {
         let host = host.clone();

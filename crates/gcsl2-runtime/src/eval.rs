@@ -4412,3 +4412,15 @@ fn compare(op: CmpOp, kind: CmpKind, left: &Value, right: &Value) -> bool {
         CmpOp::Ge => ordering != Ordering::Less,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_task_is_no_larger_than_before_several_strands() {
+        // Every value computed pushes a `Fill`, and every node evaluated a
+        // task: a larger task costs every program. 112 bytes at `56a8c66`.
+        assert!(std::mem::size_of::<Task>() <= 112);
+    }
+}
