@@ -1006,6 +1006,19 @@ impl Checker<'_> {
         // A method sees its `impl`'s or its trait's type parameters, and
         // `This`.
         let receiver = owner.clone().map(|owner| self.enter_owner(owner));
+        // What it sees from its `impl` or trait can be used in all of it.
+        if owner.is_some()
+            && self.recorder.is_some()
+            && let Some(around) = syntax.syntax().ancestors().skip(1).find(|node| {
+                matches!(
+                    node.kind(),
+                    gcsl2_syntax::SyntaxKind::ImplDecl | gcsl2_syntax::SyntaxKind::TypeDecl
+                )
+            })
+        {
+            let inside = self.inside_braces(&around);
+            self.note_scope(inside, false);
+        }
         let static_fn = matches!(
             owner,
             Some(Owner::Impl {
@@ -1624,8 +1637,24 @@ impl Checker<'_> {
         // A generic definition's type parameters are in a scope around its
         // parameters'.
         let type_vars = self.type_vars(spec.type_params.as_ref());
+        // Its parameters can be used anywhere in it, and, while its body is
+        // being written, after it.
+        let inside = self.recorder.is_some().then(|| {
+            let body = match &spec.body {
+                BodySyntax::Block(block) => self.inside_braces(block.syntax()).range.end(),
+                other => other.syntax().text_range().end(),
+            };
+            let range = spec.span.range;
+            Span::new(
+                spec.span.file,
+                TextRange::new(range.start(), range.end().max(body)),
+            )
+        });
         if spec.type_params.is_some() {
             self.scopes.push();
+            if let Some(inside) = inside {
+                self.note_scope(inside, false);
+            }
             self.declare_type_params(&type_vars, spec.type_params.as_ref());
         }
         // A definition's callable parameter is call-only unless it is
@@ -1678,6 +1707,9 @@ impl Checker<'_> {
                 Some((This::method(slot, ty), Vec::new()))
             });
         self.scopes.push();
+        if let Some(inside) = inside {
+            self.note_scope(inside, false);
+        }
         let scope = self.scopes.scopes.len() - 1;
         self.callables.push(Callable {
             scope,
@@ -2689,6 +2721,7 @@ impl Checker<'_> {
             }
             return Some(Typed::ERROR);
         };
+        self.note_receiver(&object_expr, &object.ty, true);
         if !object.ty.members().contains(&Ty::None) {
             // Read as a plain call, which reports the needless `?.`.
             let callee_span = self.span(field.syntax());

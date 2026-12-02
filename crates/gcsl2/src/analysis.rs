@@ -71,6 +71,8 @@ pub struct Analysis {
     impls: Vec<Impl>,
     /// Each file's calls, in order of where they are.
     calls: BTreeMap<FileId, Vec<Call>>,
+    /// What completion needs: see [`crate::completion`].
+    pub(crate) tables: crate::completion::Tables,
 }
 
 /// A call of something callable, as signature help shows it: see
@@ -736,6 +738,9 @@ struct Merged {
     types: Vec<(Span, TypeText)>,
     hints: Vec<gcsl2_check::facts::HintFact>,
     calls: Vec<CallFact>,
+    scopes: Vec<gcsl2_check::facts::ScopeFact>,
+    units: Vec<gcsl2_check::facts::UnitFact>,
+    receivers: Vec<gcsl2_check::facts::ReceiverFact>,
 }
 
 impl Merged {
@@ -822,6 +827,9 @@ impl Merged {
         self.types.extend(facts.types);
         self.hints.extend(facts.hints);
         self.calls.extend(facts.calls);
+        self.scopes.extend(facts.scopes);
+        self.units.extend(facts.units);
+        self.receivers.extend(facts.receivers);
     }
 
     /// The analysis these facts make, with `diagnostics`, and `impls`,
@@ -1010,6 +1018,7 @@ impl Merged {
             hints,
             impls,
             calls: BTreeMap::new(),
+            tables: crate::completion::Tables::new(self.scopes, self.units, self.receivers, &id),
         };
         let mut defaulted: HashMap<(*const Signature, SymbolId), Arc<Signature>> = HashMap::new();
         // Calls of one callable, which the checker gives signatures of
