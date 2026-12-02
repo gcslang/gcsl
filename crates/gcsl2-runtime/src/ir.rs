@@ -180,6 +180,20 @@ pub struct Operation {
     pub throws: Vec<crate::types::RtType>,
 }
 
+impl Operation {
+    /// The operation, with its types' declarations numbered as `types`
+    /// gives: see [`Fragment::retabled`].
+    pub fn retabled(&self, types: &[u32]) -> Operation {
+        Operation {
+            name: self.name.clone(),
+            ordered: self.ordered,
+            params: self.params.iter().map(|ty| ty.retabled(types)).collect(),
+            result: self.result.retabled(types),
+            throws: self.throws.iter().map(|ty| ty.retabled(types)).collect(),
+        }
+    }
+}
+
 /// A global: the slot of a fragment's root body that holds its value.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Global {
@@ -1180,10 +1194,11 @@ impl NodeKind {
             .chain(extra.iter().copied())
     }
 
-    /// Replaces each type declaration and conversion this one refers to,
-    /// by its place in a table, with the place `types` and `coercions`
-    /// give for it: see [`Fragment::retabled`].
-    fn retable(&mut self, types: &[u32], coercions: &[u32]) {
+    /// Replaces each type declaration, conversion and operation this one
+    /// refers to, by its place in a table, with the place `types`,
+    /// `coercions` and `operations` give for it: see
+    /// [`Fragment::retabled`].
+    fn retable(&mut self, types: &[u32], coercions: &[u32], operations: &[u32]) {
         match self {
             NodeKind::Const(Value::Type(ty)) => *ty = Arc::new(ty.retabled(types)),
             NodeKind::Is(tests, _) => *tests = retabled_tests(tests, types),
@@ -1244,10 +1259,9 @@ impl NodeKind {
             | NodeKind::Guarded(_)
             | NodeKind::Throw(..)
             | NodeKind::Diverge(_) => {}
-            // An operation is numbered in the program's table, which a
-            // fragment built apart does not have yet: see
+            // An operation is numbered in its builder's table: see
             // [`Part::operations`].
-            NodeKind::Operation { .. } => {}
+            NodeKind::Operation { op, .. } => *op = OpId::new(operations[op.index()] as usize),
         }
     }
 
@@ -1395,20 +1409,20 @@ impl Fragment {
     }
 
     /// A copy of it whose code refers to the program's tables of type
-    /// declarations and conversions, where it referred to tables of its
-    /// own: each type declaration numbered `n` in its own is numbered
-    /// `types[n]`, and each conversion `coercions[n]`. A fragment built
-    /// apart that has tables of its own is linked into a program so: see
-    /// [`Part::uses_tables`].
+    /// declarations, conversions and operations, where it referred to
+    /// tables of its own: each type declaration numbered `n` in its own is
+    /// numbered `types[n]`, each conversion `coercions[n]`, and each
+    /// operation `operations[n]`. A fragment built apart that has tables of
+    /// its own is linked into a program so: see [`Part::uses_tables`].
     ///
     /// # Panics
     ///
-    /// If its code refers to a place that `types` or `coercions` does not
-    /// give.
-    pub fn retabled(&self, types: &[u32], coercions: &[u32]) -> Fragment {
+    /// If its code refers to a place that `types`, `coercions` or
+    /// `operations` does not give.
+    pub fn retabled(&self, types: &[u32], coercions: &[u32], operations: &[u32]) -> Fragment {
         let mut nodes = self.nodes.clone();
         for node in &mut nodes {
-            node.kind.retable(types, coercions);
+            node.kind.retable(types, coercions, operations);
         }
         Fragment {
             nodes,
@@ -1664,10 +1678,9 @@ pub struct Part {
 
 impl Part {
     /// The operations its own table holds, which its code refers to by
-    /// their places there. Nothing makes one yet: linking a part that has
-    /// some, by renumbering its operations into the program's table as
-    /// [`Fragment::retabled`] renumbers types, is built with the checker's
-    /// `extern fn` (step 7 of `docs/design/effects-and-requests.md`).
+    /// their places there, with their types numbered in its own table of
+    /// type declarations. A program that links it puts each in its own
+    /// table, and renumbers its code as [`Fragment::retabled`] does.
     pub fn operations(&self) -> &[Operation] {
         &self.operations
     }
@@ -1683,11 +1696,11 @@ impl Part {
         self.globals
     }
 
-    /// Whether its code refers to its own tables of type declarations or
-    /// conversions, which a program it is linked into does not have: it is
-    /// then linked as [`Fragment::retabled`] renumbers it.
+    /// Whether its code refers to its own tables of type declarations,
+    /// conversions or operations, which a program it is linked into does
+    /// not have: it is then linked as [`Fragment::retabled`] renumbers it.
     pub fn uses_tables(&self) -> bool {
-        !self.types.is_empty() || !self.coercions.is_empty()
+        !self.types.is_empty() || !self.coercions.is_empty() || !self.operations.is_empty()
     }
 
     /// How many type declarations, and how many conversions, its own

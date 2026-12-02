@@ -2153,6 +2153,11 @@ impl<'p> Machine<'p> {
                             matches!(&mark.id, crate::value::MarkId::Member { family: of, .. } if of == family)
                         }),
                     ),
+                    // A host's value, which has no payload to test.
+                    TypeDefKind::Extern(mark) => answer(
+                        testing,
+                        matches!(value.plain_ref(), Value::Extern(host) if host.mark().id == *mark),
+                    ),
                 }
             }
             RtType::Implicit(member) => match under_mark(&value, &member.mark) {

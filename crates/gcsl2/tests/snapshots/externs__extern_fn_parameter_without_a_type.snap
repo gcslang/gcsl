@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/externs.rs
+assertion_line: 53
+expression: "failure(\"extern fn f(x): Int\\nx = 1\")"
+---
+error: the parameter `x` needs a type
+  ╭▸ input:1:13
+  │
+1 │ extern fn f(x): Int
+  │             ━
+  │
+  ├ note: a definition's parameter needs a written type, unless its default gives one
+  ╰ help: write its type after its name, as in `count: Int`

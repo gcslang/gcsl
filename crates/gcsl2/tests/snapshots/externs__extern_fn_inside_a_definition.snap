@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/externs.rs
+assertion_line: 53
+expression: "failure(\"fn f(): Int {\\n    extern fn g(): Int\\n    1\\n}\\nx = f()\")"
+---
+error: an `extern fn` belongs at the top level of a file
+  ╭▸ input:2:5
+  │
+2 │     extern fn g(): Int
+  │     ━━━━━━━━━━━━━━━━━━
+  │
+  ╰ note: a host provides what it declares to the whole program, so it belongs where the program can see it

@@ -2026,7 +2026,7 @@ impl Checker<'_> {
         match &binding.ty_binding {
             Some(TypeBinding::Decl(def)) => {
                 return match def.kind {
-                    DefKind::Alias | DefKind::Distinct => Role::Type,
+                    DefKind::Alias | DefKind::Distinct | DefKind::Extern => Role::Type,
                     DefKind::Enum { .. } => Role::Enum,
                     DefKind::Trait => Role::Trait,
                     DefKind::Member { .. } => Role::EnumMember,

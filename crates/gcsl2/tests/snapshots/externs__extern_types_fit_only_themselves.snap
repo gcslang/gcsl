@@ -1,0 +1,26 @@
+---
+source: crates/gcsl2/tests/externs.rs
+assertion_line: 53
+expression: "failure(\"extern type A\\nextern type B\\nfn f(a: A): B { a }\\nfn g(a: A): Int { a }\\nfn h(a: A): String { a + \\\"\\\" }\\nx = 1\")"
+---
+error: this is an `A`, but the result is declared as `B`
+  ╭▸ input:3:15
+  │
+3 │ fn f(a: A): B { a }
+  │             ┬ ━━━━━
+  │             │
+  ╰╴            the result's type is written here
+
+error: this is an `A`, but the result is declared as `Int`
+  ╭▸ input:4:17
+  │
+4 │ fn g(a: A): Int { a }
+  │             ┬── ━━━━━
+  │             │
+  ╰╴            the result's type is written here
+
+error: `+` works on numbers, strings and lists, not `A`
+  ╭▸ input:5:22
+  │
+5 │ fn h(a: A): String { a + "" }
+  ╰╴                     ━ this is an `A`

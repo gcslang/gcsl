@@ -300,7 +300,10 @@ impl Checker<'_> {
             };
             let span = self.span(name_node.syntax());
             let trait_members = decl.trait_members();
-            let kind = if decl.word("enum").is_some() {
+            let kind = if decl.extern_token().is_some() {
+                self.check_extern_placed(decl.syntax(), "an `extern type`");
+                DefKind::Extern
+            } else if decl.word("enum").is_some() {
                 DefKind::Enum {
                     implicit: decl.word("implicit").is_some(),
                 }
@@ -337,6 +340,7 @@ impl Checker<'_> {
             let unparameterized = match kind {
                 DefKind::Enum { .. } => Some("an enum"),
                 DefKind::Trait => Some("a trait"),
+                DefKind::Extern => Some("an `extern type`"),
                 _ => None,
             };
             if let (Some(what), Some(params)) = (unparameterized, decl.type_params()) {
@@ -481,6 +485,10 @@ impl Checker<'_> {
             self.scopes.push();
             self.declare_type_params(&def.params, decl.type_params().as_ref());
             let target = match decl.ty() {
+                // A host's value has no payload, and is a value of no other
+                // type but `Any`; a meaning written for one has been
+                // reported.
+                _ if matches!(def.kind, DefKind::Extern) => Ty::Any,
                 Some(ty) => self.type_expr(&ty, true).unwrap_or(Ty::Error),
                 // An enum's bound can be left out.
                 None if matches!(def.kind, DefKind::Enum { .. }) => Ty::Any,
@@ -819,6 +827,9 @@ impl Checker<'_> {
             }
             Some(TypeBinding::Type) => Some(Ty::Type(Arc::new(Ty::Any))),
             Some(TypeBinding::Decl(def)) if def.params.is_empty() => {
+                if matches!(def.kind, DefKind::Extern) {
+                    self.note_extern_use(crate::ExternKind::Type, id, span);
+                }
                 Some(Ty::Named(Arc::new(NamedTy::new(def, Vec::new()))))
             }
             Some(TypeBinding::Decl(def)) => {
@@ -1327,6 +1338,22 @@ impl Checker<'_> {
                     span,
                 )
                 .with_note("make a value of a type that implements it"),
+            );
+            return Typed { node: None, ty };
+        }
+        // A host's type is made only by its host.
+        if let Ty::Named(named) = ty.unfold()
+            && matches!(named.def.kind, DefKind::Extern)
+        {
+            let at = expr
+                .target()
+                .map_or(span, |target| self.span(target.syntax()));
+            self.report(
+                Diagnostic::error(
+                    format!("`{shown}` is an `extern type`, so only its host makes one"),
+                    at,
+                )
+                .with_note("a value of it comes from an `extern fn` that gives one"),
             );
             return Typed { node: None, ty };
         }

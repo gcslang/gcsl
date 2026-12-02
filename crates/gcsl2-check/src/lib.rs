@@ -68,6 +68,7 @@ mod layered;
 mod list;
 mod module;
 mod named;
+mod operation;
 mod shared;
 mod string;
 mod suggest;
@@ -84,6 +85,7 @@ use gcsl2_runtime::ir::{NodeId, NodeKind, Program, ProgramBuilder, Slot, SlotRef
 use gcsl2_syntax::{Parse, SyntaxNode};
 
 pub use module::{Declarations, Modules, Unit, UnitFile, UnitId, declarations};
+pub use operation::{ExternKind, ExternUse};
 pub use shared::{Export, Member, Shared, export_of, exports_of, share};
 pub use ty::{
     DeclId, DefKind, FnTy, Literal, NamedTy, ObjectTy, ParamTy, Role, Ty, TypeDef, TypeVar,
@@ -111,6 +113,10 @@ pub struct Checked {
     pub ty: Ty,
     /// The problems found.
     pub diagnostics: Vec<Diagnostic>,
+    /// Each use of an `extern` declaration written in the code checked,
+    /// in the order of where they are, each once: what a host's bindings
+    /// are compared with. See [`ExternUse`].
+    pub externs: Vec<ExternUse>,
     /// What checking learned, if what the program declares was made
     /// [`recording`](Declared::recording).
     pub facts: Option<facts::ProgramFacts>,
@@ -169,6 +175,9 @@ pub struct Declared {
     prelude_span: Span,
     body_kinds: Vec<Option<failure::BodyKind>>,
     body_fails: Vec<failure::BodyFails>,
+    /// The uses of `extern` declarations in what it declares, such as an
+    /// `extern type` named in a type declaration's meaning.
+    extern_uses: Arc<Vec<ExternUse>>,
     /// What declaring the program learned, if every computation over it
     /// records what it learns: see [`Declared::recording`].
     facts: Option<Arc<facts::Facts>>,
@@ -373,13 +382,20 @@ impl Declared {
         let mut coercions = std::mem::take(&mut checker.recursive_coercions);
         coercions.sort_by_key(|(_, index)| *index);
         let coercions: Vec<Ty> = coercions.into_iter().map(|(ty, _)| ty).collect();
+        let operations = checker.operation_places();
         if let Some(body) = &body {
             debug_assert_eq!(
                 body.part.table_sizes(),
                 (types.len(), coercions.len()),
                 "what is at each place of an answer's tables is known"
             );
+            debug_assert_eq!(
+                body.part.operations().len(),
+                operations.len(),
+                "where each operation of an answer's table is declared is known"
+            );
         }
+        let externs = checker.extern_uses_of(Some(id));
         let ty = checker.defs[id.0].checked_type();
         let too_deep = checker.too_deep && !self.too_deep;
         // What this computation changed of the program's bindings that
@@ -426,6 +442,8 @@ impl Declared {
             links,
             types,
             coercions,
+            operations,
+            externs,
             reads,
             flags,
             excused,
@@ -507,6 +525,13 @@ pub struct CheckedDefinition {
     /// each place of its part's own table converts to, which a program
     /// that links the part puts in its own.
     coercions: Vec<Ty>,
+    /// Where the `extern fn` of the operation at each place of its part's
+    /// own table is written, by which a program that links the part finds
+    /// it in its own: see [`operation`].
+    operations: Vec<Span>,
+    /// Each use of an `extern` declaration written in it, in the order of
+    /// where they are, each once. See [`ExternUse`].
+    pub externs: Vec<ExternUse>,
     /// The bindings from outside it that its body read, as
     /// `verify_reads` checks them where it is declared.
     reads: Vec<function::OuterRead>,
@@ -585,6 +610,7 @@ impl Checker<'_> {
             self.message_body();
         }
         let facts = self.program_facts();
+        let externs = self.extern_uses_of(None);
         let has_errors = self.diagnostics.iter().any(Diagnostic::is_error);
         let program = match typed.node {
             Some(node) if !has_errors => {
@@ -625,6 +651,7 @@ impl Checker<'_> {
             program,
             ty: typed.ty,
             diagnostics: std::mem::take(&mut self.diagnostics),
+            externs,
             facts,
         }
     }
@@ -655,7 +682,8 @@ impl Checker<'_> {
     /// conversion of its tables is put in the program's, where it is
     /// found by what it is, so that a type is at one place in the
     /// program's table however many fragments use it, as types as values
-    /// need.
+    /// need; and so is each operation, found by where its `extern fn` is
+    /// written, so that identical calls of it are one call.
     fn retabled(
         &mut self,
         answer: &CheckedDefinition,
@@ -670,7 +698,17 @@ impl Checker<'_> {
             .iter()
             .map(|ty| self.recursive_coercion(ty))
             .collect();
-        Arc::new(body.part.fragment().retabled(&types, &coercions))
+        let operations: Vec<u32> = answer
+            .operations
+            .iter()
+            .zip(body.part.operations())
+            .map(|(place, operation)| self.linked_operation(*place, operation, &types))
+            .collect();
+        Arc::new(
+            body.part
+                .fragment()
+                .retabled(&types, &coercions, &operations),
+        )
     }
 
     /// Checks `units`, as [`Declared::check_units`] does.
@@ -780,6 +818,8 @@ impl Checker<'_> {
             declared_at: layered::Layered::default(),
             implicit_members: layered::Layered::default(),
             recursive_coercions: Vec::new(),
+            operations: Vec::new(),
+            extern_uses: Vec::new(),
             prechecked: Vec::new(),
             generic_ok: None,
             implicit_scope: None,
@@ -916,6 +956,12 @@ impl Checker<'_> {
             prelude_span: self.prelude_span,
             body_kinds: self.body_kinds,
             body_fails: self.body_fails,
+            extern_uses: Arc::new(
+                self.extern_uses
+                    .into_iter()
+                    .map(|(_, found)| found)
+                    .collect(),
+            ),
             facts: None,
         }
     }
@@ -989,6 +1035,13 @@ impl Checker<'_> {
             declared_at: layered::Layered::over(declared.declared_at.clone()),
             implicit_members: layered::Layered::over(declared.implicit_members.clone()),
             recursive_coercions: Vec::new(),
+            operations: Vec::new(),
+            // What declaring found is the program's, not a definition's.
+            extern_uses: declared
+                .extern_uses
+                .iter()
+                .map(|found| (None, found.clone()))
+                .collect(),
             prechecked: Vec::new(),
             generic_ok: None,
             implicit_scope: None,
@@ -1334,6 +1387,13 @@ pub(crate) struct Checker<'a> {
     /// The conversions made for types that refer to themselves, and where
     /// each is in the program's table.
     recursive_coercions: Vec<(Ty, u32)>,
+    /// The operation of each `extern fn` this computation put in the
+    /// program's table, by where the `extern fn` is written: see
+    /// [`operation`].
+    operations: Vec<(Span, gcsl2_runtime::ir::OpId)>,
+    /// Each use of an `extern` declaration found, with the top-level
+    /// definition being checked when it was, as for `reported_in`.
+    extern_uses: Vec<(Option<function::DefId>, ExternUse)>,
     /// The arguments of the generic call being checked that were checked
     /// already, to work out its type arguments, by their places in the
     /// source.

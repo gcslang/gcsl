@@ -87,6 +87,9 @@ pub(crate) struct Def {
     /// Whether the errors it throws are written, as in `fn f() throws
     /// Error::NotFound { … }`, so that it keeps them.
     throws_written: bool,
+    /// Whether it is an `extern fn`, whose body is its host's operation:
+    /// see [`operation`](crate::operation).
+    pub(crate) operation: bool,
     name: Arc<str>,
     binding: BindingId,
     /// The index of the scope of the block it is declared in.
@@ -129,6 +132,11 @@ impl Def {
     /// The binding of its name.
     pub(crate) fn binding(&self) -> BindingId {
         self.binding
+    }
+
+    /// The unit at whose top level it is declared, if it is.
+    pub(crate) fn unit(&self) -> Option<crate::module::UnitId> {
+        self.unit
     }
 
     /// Its type, once it is checked, unless it is wrong in a way that
@@ -264,6 +272,9 @@ pub(crate) enum BodySyntax {
     /// A lambda's body that is an assignment, which acts as a block that
     /// holds only it: `x => total += x` is `x => { total += x }`.
     Assignment(Assignment),
+    /// An `extern fn`'s, which has none: its host's operation. See
+    /// [`operation`](crate::operation).
+    Operation(FnDef),
 }
 
 impl This {
@@ -284,6 +295,7 @@ impl BodySyntax {
             BodySyntax::Block(block) => block.syntax(),
             BodySyntax::Expr(expr) => expr.syntax(),
             BodySyntax::Assignment(assignment) => assignment.syntax(),
+            BodySyntax::Operation(def) => def.syntax(),
         }
     }
 }
@@ -488,6 +500,9 @@ impl Checker<'_> {
                 self.not_built(computed.syntax(), "computed definition names");
                 continue;
             }
+            if def.extern_token().is_some() {
+                self.check_extern_placed(def.syntax(), "an `extern fn`");
+            }
             if let Some(word) = def.static_token() {
                 self.report(
                     Diagnostic::error(
@@ -619,6 +634,7 @@ impl Checker<'_> {
             self.defs.push(Def {
                 syntax: crate::Place::new(self.file, def.syntax()),
                 throws_written: def.throws().is_some(),
+                operation: def.extern_token().is_some(),
                 name: name.clone(),
                 binding,
                 scope: self.scopes.scopes.len() - 1,
@@ -667,6 +683,7 @@ impl Checker<'_> {
         self.defs.push(Def {
             syntax: crate::Place::new(self.file, def.syntax()),
             throws_written: def.throws().is_some(),
+            operation: def.extern_token().is_some(),
             name: full,
             binding,
             scope: self.scopes.scopes.len() - 1,
@@ -790,6 +807,12 @@ impl Checker<'_> {
         id: DefId,
         used: Option<Span>,
     ) -> Option<(DefBody, Arc<FnTy>)> {
+        if let Some(at) = used
+            && self.defs[id.0].operation
+        {
+            let binding = self.defs[id.0].binding;
+            self.note_extern_use(crate::ExternKind::Fn, binding, at);
+        }
         match self.defs[id.0].state.clone() {
             DefState::Checked { body, ty } => Some((body, ty)),
             DefState::Failed { .. } => None,
@@ -951,6 +974,13 @@ impl Checker<'_> {
             binding.current.read |= current_read;
         }
         self.excused.extend(answer.excused.iter().copied());
+        let definition = self.checking_definition();
+        self.extern_uses.extend(
+            answer
+                .externs
+                .iter()
+                .map(|found| (definition, found.clone())),
+        );
         // What it learned, as what it reports, is the program's too.
         if let Some(recorder) = &mut self.recorder
             && let Some(facts) = answer.facts()
@@ -966,8 +996,13 @@ impl Checker<'_> {
     pub(crate) fn check_definition(&mut self, id: DefId) -> Option<(DefBody, Arc<FnTy>)> {
         let syntax = self.def_syntax(id);
         let def = &self.defs[id.0];
-        // A definition without a body has been reported by the parser.
-        let Some(body) = syntax.body() else {
+        // An `extern fn`'s body is its host's: see `crate::operation`. A
+        // definition without a body has been reported by the parser.
+        let body = if syntax.extern_token().is_some() {
+            BodySyntax::Operation(syntax.clone())
+        } else if let Some(body) = syntax.body() {
+            BodySyntax::Block(body)
+        } else {
             self.log_def(id);
             self.defs[id.0].state = DefState::Failed { ty: None };
             return None;
@@ -1019,15 +1054,17 @@ impl Checker<'_> {
             expected: None,
             result: syntax.result(),
             ordered: syntax.arrow().is_some(),
-            body: BodySyntax::Block(body),
+            body,
             def: Some(id),
             inferred: Vec::new(),
             probing: false,
-            // A part of a dotted declaration is a plain function.
+            // A part of a dotted declaration is a plain function, and so is
+            // an `extern fn`.
             method: (self.scopes.scopes[scope].object
                 && owner.is_none()
-                && syntax.prefix().is_none())
-            .then_some(scope),
+                && syntax.prefix().is_none()
+                && !self.defs[id.0].operation)
+                .then_some(scope),
             receiver: receiver.flatten(),
             static_fn,
             carried: Vec::new(),
@@ -1254,6 +1291,7 @@ impl Checker<'_> {
         self.defs.push(Def {
             syntax: crate::Place::new(self.file, syntax.syntax()),
             throws_written: syntax.throws().is_some(),
+            operation: syntax.extern_token().is_some(),
             name,
             binding,
             scope: self.scopes.scopes.len() - 1,
@@ -1444,10 +1482,12 @@ impl Checker<'_> {
         };
         // A function in an object called from another in the same object is
         // called on the same object.
+        // An `extern fn` is called on no object.
         let def_scope = self.defs[id.0].scope;
         let this = self
             .this()
             .filter(|this| this.scope == def_scope && self.scopes.scopes[def_scope].object)
+            .filter(|_| !self.defs[id.0].operation)
             .map(|this| this.slot);
         let node = self.def_function(id, body, this, span);
         Typed::new(node, Ty::Function(ty))
@@ -1945,6 +1985,16 @@ impl Checker<'_> {
                 };
             }
 
+            // An `extern fn` has no code: its entry is its operation, made
+            // once its type is known.
+            if matches!(spec.body, BodySyntax::Operation(_)) {
+                // The host is given every parameter.
+                let params = &this.callables.last().expect("this callable").params;
+                for (binding, _) in params.clone() {
+                    this.scopes.bindings[binding.0].read = true;
+                }
+                return (ok, param_tys, result.map(|result| (result, result_span)));
+            }
             let body_span = this.span(spec.body.syntax());
             this.control = true;
             let mut value = match &spec.body {
@@ -1955,6 +2005,7 @@ impl Checker<'_> {
                     this.assignment(assignment);
                     this.empty_object(body_span)
                 }
+                BodySyntax::Operation(_) => unreachable!("an `extern fn` has no code"),
             };
             this.control = false;
             // A lambda given where a callable that gives `{}` is expected has
@@ -1977,6 +2028,24 @@ impl Checker<'_> {
             (ok, param_tys, result.map(|result| (result, result_span)))
         });
         let (mut ok, params_ty, written) = branch.value;
+        // An `extern fn`'s result has nothing to be inferred from.
+        let operation = match &spec.body {
+            BodySyntax::Operation(syntax) => Some(syntax),
+            _ => None,
+        };
+        if let Some(syntax) = operation
+            && spec.result.is_none()
+        {
+            let at = syntax
+                .name()
+                .map_or(spec.span, |name| self.span(name.syntax()));
+            self.report(
+                Diagnostic::error("an `extern fn` needs its result's type written", at)
+                    .with_note("it has no body to infer its result from")
+                    .with_help("write the type after its parameters, as in `extern fn now(): Int`, or `-> {}` for an ordered one that gives nothing"),
+            );
+            ok = false;
+        }
 
         let context = self.loops.pop().expect("the callable's own context");
         self.loops = outer_loops;
@@ -2025,6 +2094,8 @@ impl Checker<'_> {
                 }
                 written.clone()
             }
+            // Reported above.
+            None if operation.is_some() => Ty::Error,
             None => {
                 let result = Ty::union(exits.iter().map(|exit| exit.ty.clone()));
                 self.report_implicit_conflicts(&result, spec.span);
@@ -2101,6 +2172,26 @@ impl Checker<'_> {
             let own = this.slot(own);
             Some(pair_object(this, &[value, own], span))
         });
+        // An `extern fn`'s entry is its operation, given its parameters,
+        // and the states of its call-only ones as they were given.
+        let entry =
+            match (operation, spec.def) {
+                (Some(_), Some(def)) if ok => {
+                    let inputs = first + params.len();
+                    let call = self.operation_node(def, &ty, inputs, spec.receiver.as_ref(), span);
+                    if states == 0 {
+                        Some(call)
+                    } else {
+                        let mut fields = vec![self.slot(call)];
+                        fields.extend((inputs..inputs + states).map(|input| {
+                            SlotAt::at(&self.builder, depth, self.builder.input(input))
+                        }));
+                        Some(pair_object(self, &fields, span))
+                    }
+                }
+                (Some(_), _) => None,
+                (None, _) => entry,
+            };
         let entry = entry.filter(|_| ok);
         if let Some(entry) = entry {
             self.builder.set_entry(body, entry);

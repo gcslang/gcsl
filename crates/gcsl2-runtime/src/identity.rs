@@ -456,7 +456,9 @@ impl CodeIdentities {
             let mut marks = HashMap::new();
             for def in self.program.type_defs() {
                 match &def.kind {
-                    TypeDefKind::Distinct(mark) | TypeDefKind::Member { mark, .. } => {
+                    TypeDefKind::Distinct(mark)
+                    | TypeDefKind::Member { mark, .. }
+                    | TypeDefKind::Extern(mark) => {
                         marks.insert(mark.clone(), def.name.clone());
                     }
                     TypeDefKind::Enum(family) => {
@@ -1169,6 +1171,7 @@ impl CodeIdentities {
                             TypeDefKind::Alias => frame.out.push(b'a'),
                             TypeDefKind::Distinct(_) => frame.out.push(b'd'),
                             TypeDefKind::Enum(_) => frame.out.push(b'e'),
+                            TypeDefKind::Extern(_) => frame.out.push(b'x'),
                             TypeDefKind::Member { family, .. } => {
                                 frame.out.push(b'm');
                                 text(&mut frame.out, &program.type_def(*family).name);

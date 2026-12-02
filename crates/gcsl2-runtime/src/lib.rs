@@ -590,6 +590,46 @@ mod tests {
         assert_eq!(evaluate(builder.finish(is)).unwrap().to_string(), "true");
     }
 
+    /// An `extern type`'s declaration holds its mark: a value is of the
+    /// type exactly when it is a host's value with that mark, and a
+    /// distinct type's value with the same number is not.
+    #[test]
+    fn a_value_is_of_an_extern_type_when_a_host_made_it_with_its_mark() {
+        use crate::types::{RtNamed, RtType, TypeDef, TypeDefKind};
+        let test = |value: Value, mark: u64| {
+            let mut builder = ProgramBuilder::new();
+            let def = builder.add_type_def(TypeDef {
+                name: "Thing".into(),
+                kind: TypeDefKind::Extern(MarkId::Distinct(mark)),
+                target: RtType::Any,
+            });
+            let ty = RtType::Named(std::sync::Arc::new(RtNamed {
+                def,
+                name: "Thing".into(),
+                args: Vec::new(),
+            }));
+            let value = builder.add(NodeKind::Const(value), span(0));
+            let ty = builder.add(
+                NodeKind::Const(Value::Type(std::sync::Arc::new(ty))),
+                span(0),
+            );
+            let is = builder.add(NodeKind::TestType { value, ty }, span(0));
+            evaluate(builder.finish(is)).unwrap().to_string()
+        };
+        assert_eq!(test(thing(1), 7), "true");
+        assert_eq!(test(thing(1), 8), "false");
+        assert_eq!(test(Value::Int(Int::from(7)), 7), "false");
+        let distinct = Value::Marked(std::sync::Arc::new(crate::value::Marked {
+            mark: Mark {
+                id: MarkId::Distinct(7),
+                shown: "Thing".into(),
+            },
+            value: Value::Int(Int::from(1)),
+            thrown: None,
+        }));
+        assert_eq!(test(distinct, 7), "false");
+    }
+
     #[test]
     fn a_value_from_a_host_is_a_key_by_its_type_and_identity() {
         assert!(Key::from_value(thing(1)).same(&Key::from_value(thing(1))));

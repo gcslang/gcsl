@@ -154,6 +154,7 @@ impl Checker<'_> {
                 TypeDefKind::Distinct(NamedTy::new(def.clone(), Vec::new()).mark().id)
             }
             DefKind::Enum { .. } => TypeDefKind::Enum(def.mark_number()),
+            DefKind::Extern => TypeDefKind::Extern(NamedTy::new(def.clone(), Vec::new()).mark().id),
             DefKind::Member { family, .. } => {
                 let family_index = self.rt_def(family);
                 TypeDefKind::Member {

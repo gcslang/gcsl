@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/externs.rs
+assertion_line: 53
+expression: "failure(\"type W = trait { extern fn write(text: String) -> {} }\\nx = 1\")"
+---
+error: a trait's member is not `extern`
+  ╭▸ input:1:18
+  │
+1 │ type W = trait { extern fn write(text: String) -> {} }
+  │                  ━━━━━━
+  │
+  ╰ note: a trait says what its types' methods are; an `impl` of it for an `extern type` can declare an `extern fn`

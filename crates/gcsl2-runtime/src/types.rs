@@ -155,6 +155,10 @@ pub enum TypeDefKind {
         /// The enum's place in the program's table.
         family: u32,
     },
+    /// An `extern type`, whose values a host makes, each a
+    /// [`Value::Extern`] with this mark. It has no payload: its meaning is
+    /// `Any`, since its values are values of no other type.
+    Extern(MarkId),
 }
 
 impl RtType {

@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/externs.rs
+assertion_line: 53
+expression: "failure(\"x = {\\n    extern type T\\n    1\\n}\")"
+---
+error: an `extern type` belongs at the top level of a file
+  ╭▸ input:2:5
+  │
+2 │     extern type T
+  │     ━━━━━━━━━━━━━
+  │
+  ╰ note: a host provides what it declares to the whole program, so it belongs where the program can see it

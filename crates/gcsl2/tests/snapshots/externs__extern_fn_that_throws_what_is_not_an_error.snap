@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/externs.rs
+assertion_line: 53
+expression: "failure(\"extern fn f(): Int throws Int\\nx = 1\")"
+---
+error: only members of `Error` are thrown, not `Int`
+  ╭▸ input:1:27
+  │
+1 │ extern fn f(): Int throws Int
+  │                           ━━━
+  │
+  ╰ note: `throws` lists the errors a call can throw

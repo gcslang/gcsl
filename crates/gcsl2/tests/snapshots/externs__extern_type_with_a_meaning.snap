@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/externs.rs
+assertion_line: 53
+expression: "failure(\"extern type T = Int\\nx = 1\")"
+---
+error: an `extern type` has no meaning written
+  ╭▸ input:1:15
+  │
+1 │ extern type T = Int
+  │               ━
+  │
+  ├ note: its host makes its values, and nothing else can, so it is a type of its own
+  ╰ help: to name another type, write `type Name = …` without `extern`

@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/externs.rs
+assertion_line: 53
+expression: "failure(\"extern type T\\nx = T{ 1 }\")"
+---
+error: `T` is an `extern type`, so only its host makes one
+  ╭▸ input:2:5
+  │
+2 │ x = T{ 1 }
+  │     ━
+  │
+  ╰ note: a value of it comes from an `extern fn` that gives one
