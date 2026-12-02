@@ -446,6 +446,41 @@ impl Checker<'_> {
         }
     }
 
+    /// Notes that `name` names the method or function of definition `id`.
+    #[inline]
+    pub(crate) fn note_def_named(&mut self, name: &gcsl2_syntax::ast::NameRef, id: DefId) {
+        if self.recorder.is_some() {
+            self.record_def_named(name, id);
+        }
+    }
+
+    #[inline(never)]
+    fn record_def_named(&mut self, name: &gcsl2_syntax::ast::NameRef, id: DefId) {
+        let span = self.span(name.syntax());
+        self.note_def_use(span, id);
+    }
+
+    /// Notes that the expression `expr` has the type `typed` gives it.
+    #[inline(never)]
+    pub(crate) fn note_expr(&mut self, expr: &gcsl2_syntax::ast::Expr, typed: &crate::Typed) {
+        let span = self.span(expr.syntax());
+        self.note_type(span, &typed.ty);
+    }
+
+    /// Notes that `callee` is what a call calls, if it names something.
+    #[inline(never)]
+    pub(crate) fn note_callee(&mut self, callee: &gcsl2_syntax::ast::Expr) {
+        use gcsl2_syntax::ast::Expr;
+        let named = match callee {
+            Expr::Name(name) => Some(name.syntax().text_range()),
+            Expr::Field(field) => field.field().map(|name| name.syntax().text_range()),
+            _ => None,
+        };
+        if let Some(range) = named {
+            self.note_call(Span::new(self.file, range));
+        }
+    }
+
     /// Notes that `span` names the method or function of definition `id`.
     #[inline]
     pub(crate) fn note_def_use(&mut self, span: Span, id: DefId) {
@@ -607,12 +642,17 @@ impl Checker<'_> {
     }
 
     /// Notes that `span` names the field `name` of a value of the declared
-    /// type `named`, if the declaration writes the field, as `type Rect =
-    /// { width: Int }` does.
+    /// type `ty`, if the declaration writes the field, as `type Rect = {
+    /// width: Int }` does.
+    #[inline]
     pub(crate) fn note_declared_field(&mut self, span: Span, ty: &Ty, name: &str) {
-        if self.recorder.is_none() {
-            return;
+        if self.recorder.is_some() {
+            self.record_declared_field(span, ty, name);
         }
+    }
+
+    #[inline(never)]
+    fn record_declared_field(&mut self, span: Span, ty: &Ty, name: &str) {
         let Some(field) = self.declared_field(ty, name) else {
             return;
         };

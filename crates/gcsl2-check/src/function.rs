@@ -2624,14 +2624,7 @@ impl Checker<'_> {
         let callee = self.expr(&callee_expr);
         self.method_callee = outer_method_callee;
         if self.recorder.is_some() {
-            let named = match &callee_expr {
-                Expr::Name(name) => Some(name.syntax().text_range()),
-                Expr::Field(field) => field.field().map(|name| name.syntax().text_range()),
-                _ => None,
-            };
-            if let Some(range) = named {
-                self.note_call(Span::new(self.file, range));
-            }
+            self.note_callee(&callee_expr);
         }
         self.callee_binding = match &callee_expr {
             Expr::Name(name) => name
