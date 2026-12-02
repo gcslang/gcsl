@@ -314,13 +314,15 @@ impl Checker<'_> {
     }
 
     /// A call, at `span`, of `callee`, the lambda `lambda`, with `args` and
-    /// the block after them, `trailing`.
+    /// the block after them, `trailing`. `site` is the call written, if it
+    /// is recorded for tools.
     pub(crate) fn call_lambda(
         &mut self,
         lambda: &Arc<LambdaTy>,
         callee: Typed,
         args: &[Arg],
         trailing: Option<&BlockExpr>,
+        site: Option<&gcsl2_syntax::ast::CallExpr>,
         span: Span,
     ) -> Typed {
         let Some(generic) = self.generics.get(&lambda.id) else {
@@ -351,6 +353,10 @@ impl Checker<'_> {
             throws: None,
         };
         let mut spreads: HashMap<TextRange, Spreading> = self.spreads(args);
+        if let Some(call) = site {
+            let declared = Arc::new(function.clone());
+            self.note_call_site(call, &declared, undecided.clone(), args, &spreads, span);
+        }
         let shown = lambda.shown.to_string();
         let Some(given) = self.match_args(&function, &shown, args, trailing, &spreads, span) else {
             for arg in args {
@@ -391,7 +397,12 @@ impl Checker<'_> {
             gives_nothing: false,
         };
         let (body, ty) = match self.instance(&lambda.id, key, span) {
-            Checked::Done(body, ty) => (body, ty),
+            Checked::Done(body, ty) => {
+                if site.is_some() {
+                    self.note_instantiated(span, &ty);
+                }
+                (body, ty)
+            }
             Checked::Failed(problems) => {
                 let names: Vec<String> = undecided
                     .iter()
