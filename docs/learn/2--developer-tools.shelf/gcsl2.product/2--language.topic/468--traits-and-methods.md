@@ -90,6 +90,18 @@ type Ordered = trait {
 A member's parameters and result must have their types written, since a
 trait describes what its implementations accept and give.
 
+In a trait, what follows `->` is always the result's type, wherever it is
+on the line. So `fn write(text: String) -> {}` is a required member that
+gives `{}`, not a default method with an empty body. An ordered default
+method writes its result's type before its body:
+
+```gcsl
+type Log = trait {
+    fn write(text: String) -> {}
+    fn twice(text: String) -> {} { this.write(text); this.write(text) }
+}
+```
+
 `This` is the type of the value a method is called on. In `Ordered`,
 `compare` takes another value of the same type. A default method is
 checked once, for every type that could implement the trait, so it can use
