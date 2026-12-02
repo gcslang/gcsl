@@ -1,0 +1,769 @@
+//! What checking learns for tools: symbols, occurrences, types, hints,
+//! and implementations, from modules held in memory. See
+//! `gcsl2::Analysis`.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
+use gcsl2::diagnostics::{Color, TextRange, TextSize, render};
+use gcsl2::{
+    Access, Analysis, FileId, HintKind, Jobs, MemoryHost, Options, Role, Sequential, SourceMap,
+    Span, SymbolId, analyze_file, analyze_module, check_file, check_module,
+};
+
+/// A host holding `files`, each a path and its text.
+fn host(files: &[(&str, &str)]) -> MemoryHost {
+    files.iter().fold(MemoryHost::new(), |host, (path, text)| {
+        host.with_file(*path, *text)
+    })
+}
+
+/// The module of `files` at `/proj`, analyzed whole with `jobs`, with its
+/// sources, checked to give exactly the diagnostics checking it gives.
+fn module_with(files: &[(&str, &str)], jobs: &dyn Jobs) -> Analyzed {
+    let mut sources = SourceMap::new();
+    let analysis = analyze_module(
+        &mut sources,
+        Arc::new(host(files)),
+        &Options::new(),
+        jobs,
+        "/proj".as_ref(),
+    )
+    .expect("a module");
+    let checked = check_module(
+        &mut SourceMap::new(),
+        Arc::new(host(files)),
+        &Options::new(),
+        &Sequential,
+        "/proj".as_ref(),
+    )
+    .expect("a module");
+    assert_eq!(analysis.diagnostics, checked.diagnostics);
+    Analyzed { analysis, sources }
+}
+
+/// The module of `files` at `/proj`, analyzed whole, which must have no
+/// diagnostic.
+fn clean(files: &[(&str, &str)]) -> Analyzed {
+    let analyzed = module_with(files, &Sequential);
+    assert!(
+        analyzed.analysis.diagnostics.is_empty(),
+        "{}",
+        render(
+            &analyzed.analysis.diagnostics,
+            &analyzed.sources,
+            Color::Never
+        )
+    );
+    analyzed
+}
+
+/// A module of one file, `/proj/mod.gcsl`, of `text`, analyzed, which must
+/// have no diagnostic.
+fn one(text: &str) -> Analyzed {
+    clean(&[(MOD, text)])
+}
+
+/// The path of a module's top file.
+const MOD: &str = "/proj/mod.gcsl";
+
+/// An analysis, with the sources its places are in.
+struct Analyzed {
+    analysis: Analysis,
+    sources: SourceMap,
+}
+
+impl Analyzed {
+    /// The file at `path`.
+    fn file(&self, path: &str) -> FileId {
+        (0..self.sources.len())
+            .map(|index| FileId::from_index(u32::try_from(index).unwrap()))
+            .find(|file| self.sources.file(*file).name() == path)
+            .unwrap_or_else(|| panic!("no file `{path}`"))
+    }
+
+    /// Where `name`, as a whole word, is first in the first `context` in
+    /// the file at `path`.
+    fn find(&self, path: &str, context: &str, name: &str) -> Span {
+        let file = self.file(path);
+        let source = self.sources.file(file).text();
+        let at = source
+            .find(context)
+            .unwrap_or_else(|| panic!("no `{context}` in `{path}`"));
+        let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+        let within = context
+            .match_indices(name)
+            .map(|(index, _)| index)
+            .find(|&index| {
+                !word(context[..index].chars().next_back())
+                    && !word(context[index + name.len()..].chars().next())
+            })
+            .unwrap_or_else(|| panic!("no `{name}` in `{context}`"));
+        let start = TextSize::try_from(at + within).unwrap();
+        Span::new(
+            file,
+            TextRange::at(start, TextSize::try_from(name.len()).unwrap()),
+        )
+    }
+
+    /// The symbol named by `name` in the first `context` in `path`, and
+    /// how: the occurrence must be exactly the name.
+    fn at(&self, path: &str, context: &str, name: &str) -> (SymbolId, Access) {
+        let span = self.find(path, context, name);
+        let occurrence = self
+            .analysis
+            .occurrence_at(span.file, span.range.start())
+            .unwrap_or_else(|| panic!("nothing named at `{name}` in `{context}`\n{}", self.dump()));
+        assert_eq!(
+            occurrence.span,
+            span,
+            "`{name}` in `{context}`\n{}",
+            self.dump()
+        );
+        (occurrence.symbol, occurrence.access)
+    }
+
+    /// The symbol named by `name` in the first `context` in `path`.
+    fn symbol(&self, path: &str, context: &str, name: &str) -> SymbolId {
+        self.at(path, context, name).0
+    }
+
+    /// Whether anything is named where `name` is in `context`.
+    fn named(&self, path: &str, context: &str, name: &str) -> bool {
+        let span = self.find(path, context, name);
+        self.analysis
+            .occurrence_at(span.file, span.range.start())
+            .is_some_and(|occurrence| occurrence.span == span)
+    }
+
+    /// The full type of the expression or name exactly at `name` in
+    /// `context`.
+    fn ty(&self, path: &str, context: &str, name: &str) -> String {
+        let span = self.find(path, context, name);
+        self.analysis
+            .type_at(span)
+            .unwrap_or_else(|| panic!("no type at `{name}` in `{context}`"))
+            .full
+            .to_string()
+    }
+
+    /// Where `span` is, as `file:line:column`.
+    fn shown(&self, span: Span) -> String {
+        let file = self.sources.file(span.file);
+        let start = usize::from(span.range.start());
+        let before = &file.text()[..start];
+        let line = before.matches('\n').count() + 1;
+        let column = start - before.rfind('\n').map_or(0, |at| at + 1) + 1;
+        format!("{}:{line}:{column}", file.name())
+    }
+
+    /// Where symbol `id` is declared, as `shown` shows places.
+    fn declared(&self, id: SymbolId) -> Vec<String> {
+        self.analysis
+            .symbol(id)
+            .declared
+            .iter()
+            .map(|span| self.shown(*span))
+            .collect()
+    }
+
+    /// Every occurrence outside the prelude, as text, to read when a test
+    /// fails.
+    fn dump(&self) -> String {
+        let mut out = String::new();
+        for index in 0..self.sources.len() {
+            let file = FileId::from_index(u32::try_from(index).unwrap());
+            if self.sources.file(file).name().starts_with('<') {
+                continue;
+            }
+            for occurrence in self.analysis.occurrences(file) {
+                let symbol = self.analysis.symbol(occurrence.symbol);
+                let text = &self.sources.file(file).text()[occurrence.span.range];
+                out += &format!(
+                    "{} `{text}` {:?} -> {} {:?} at {:?}: {:?}\n",
+                    self.shown(occurrence.span),
+                    occurrence.access,
+                    symbol.name,
+                    symbol.role,
+                    self.declared(occurrence.symbol),
+                    symbol.ty.as_ref().map(|ty| &ty.full),
+                );
+            }
+        }
+        out
+    }
+
+    /// Each inlay hint of the file at `path`, as `line:column kind type`.
+    fn hints(&self, path: &str) -> Vec<String> {
+        self.analysis
+            .inlay_hints(self.file(path))
+            .iter()
+            .map(|hint| {
+                let at = self.shown(hint.at);
+                let mut parts = at.rsplitn(3, ':');
+                let (column, line) = (parts.next().unwrap(), parts.next().unwrap());
+                format!("{line}:{column} {:?} {}", hint.kind, hint.ty.full)
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn locals_and_shadowing() {
+    let a = one("x = 1
+fn shadow(): String {
+    let x = \"inner\"
+    let y = x
+    y
+}
+fn outer(): Int { x + 1 }
+");
+    let (field, access) = a.at(MOD, "x = 1", "x");
+    assert_eq!(access, Access::Declaration);
+    let (local, access) = a.at(MOD, "let x", "x");
+    assert_eq!(access, Access::Declaration);
+    assert_ne!(field, local, "the local hides the field");
+    assert_eq!(a.at(MOD, "let y = x", "x"), (local, Access::Read));
+    assert_eq!(a.at(MOD, "{ x + 1", "x"), (field, Access::Read));
+    assert_eq!(a.analysis.symbol(field).role, Role::Field);
+    assert_eq!(a.analysis.symbol(local).role, Role::Local);
+    assert_eq!(a.declared(local), ["/proj/mod.gcsl:3:9"]);
+    // Every occurrence of the local, in order: for highlighting.
+    let file = a.file(MOD);
+    let found: Vec<(String, Access)> = a
+        .analysis
+        .occurrences_of(file, local)
+        .map(|occurrence| (a.shown(occurrence.span), occurrence.access))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("/proj/mod.gcsl:3:9".to_owned(), Access::Declaration),
+            ("/proj/mod.gcsl:4:13".to_owned(), Access::Read),
+        ]
+    );
+    // A symbol's type, in full, and widened as signature help shows it.
+    let ty = a.analysis.symbol(local).ty.clone().expect("a type");
+    assert_eq!((&*ty.full, &*ty.widened), ("\"inner\"", "String"));
+    assert_eq!(a.ty(MOD, "{ x + 1", "x + 1"), "Int");
+    // A cursor just after a name is on it.
+    let span = a.find(MOD, "let y = x", "x");
+    let occurrence = a
+        .analysis
+        .occurrence_at(file, span.range.end())
+        .expect("on it");
+    assert_eq!(occurrence.span, span);
+    // Inferred types, where the code writes none.
+    assert_eq!(
+        a.hints(MOD),
+        [
+            "1:2 Binding 1",
+            "3:10 Binding \"inner\"",
+            "4:10 Binding \"inner\""
+        ]
+    );
+}
+
+#[test]
+fn definitions_and_their_signatures() {
+    let a = one("# Bumps a version.
+# By one, unless told otherwise.
+fn bump(v: Version, by: Int = 1): Version { { major = v.major; minor = v.minor + by } }
+
+type Version = { major: Int; minor: Int }
+fn twice(f: (Int): Int, n: Int) { f(f(n)) }
+fn fails(n: Int): Int { if n < 0 { throw \"negative\" }; n }
+z = twice((k) => k + 1, bump({ major = 1; minor = 2 }).minor) + fails(1)
+");
+    let bump = a.symbol(MOD, "fn bump", "bump");
+    let symbol = a.analysis.symbol(bump);
+    assert_eq!(symbol.role, Role::Function);
+    assert_eq!(
+        symbol.documentation.as_deref(),
+        Some("Bumps a version.\nBy one, unless told otherwise.")
+    );
+    let signature = symbol.signature.as_ref().expect("a signature");
+    let params: Vec<String> = signature
+        .params
+        .iter()
+        .map(|param| {
+            format!(
+                "{}: {} {:?} {}",
+                param.name.as_deref().unwrap_or("?"),
+                param.ty.full,
+                param.default.as_deref(),
+                param.has_default
+            )
+        })
+        .collect();
+    assert_eq!(
+        params,
+        ["v: Version None false", "by: Int Some(\"1\") true"]
+    );
+    assert_eq!(&*signature.result.full, "Version");
+    assert!(!signature.ordered);
+    assert!(signature.throws.is_none());
+    let fails = a.analysis.symbol(a.symbol(MOD, "fn fails", "fails"));
+    let throws = fails
+        .signature
+        .as_ref()
+        .and_then(|signature| signature.throws.as_ref())
+        .expect("it throws");
+    assert_eq!(&*throws.errors, "Error::Message");
+    // A call, and the parameter its argument is read through.
+    assert_eq!(a.at(MOD, "bump({", "bump"), (bump, Access::Call));
+    let f = a.symbol(MOD, "fn twice(f", "f");
+    assert_eq!(a.analysis.symbol(f).role, Role::Parameter);
+    assert_eq!(a.at(MOD, "{ f(f(n)) }", "f"), (f, Access::Call));
+    // A parameter of a declared type has it as its type's definition.
+    let v = a.symbol(MOD, "bump(v", "v");
+    let version = a.symbol(MOD, "type Version", "Version");
+    assert_eq!(a.analysis.type_definition(v), Some(version));
+    assert_eq!(a.analysis.symbol(version).role, Role::Type);
+    // Inferred: the fields of objects written out, `twice`'s result, `z`,
+    // and the lambda's parameter and result.
+    assert_eq!(
+        a.hints(MOD),
+        [
+            "3:52 Binding Int",
+            "3:69 Binding Int",
+            "6:32 Result Int",
+            "8:2 Binding Int",
+            "8:13 Parameter Int",
+            "8:14 Result Int",
+            "8:37 Binding 1",
+            "8:48 Binding 2",
+        ]
+    );
+}
+
+#[test]
+fn fields_of_declared_types_and_of_blocks() {
+    let a = one("type Size = {
+    # How wide.
+    width: Int
+    height: Int
+}
+fn area(s: Size): Int { s.width * s.height }
+let loose = { width = 2 }
+w = loose.width
+box = { inner = 1; outer = inner + 1 }
+");
+    // A field a type declaration writes is declared there.
+    let (width, access) = a.at(MOD, "    width: Int", "width");
+    assert_eq!(access, Access::Declaration);
+    let symbol = a.analysis.symbol(width);
+    assert_eq!(symbol.role, Role::Field);
+    assert_eq!(symbol.documentation.as_deref(), Some("How wide."));
+    assert_eq!(symbol.ty.as_ref().map(|ty| &*ty.full), Some("Int"));
+    assert_eq!(a.at(MOD, "s.width", "width"), (width, Access::Read));
+    // A field of a block's own object is a binding of the block.
+    let inner = a.symbol(MOD, "{ inner = 1", "inner");
+    assert_eq!(a.at(MOD, "outer = inner", "inner"), (inner, Access::Read));
+    // A field read from a value of a structural type is declared in no
+    // one place: the checker does not say which declaration it is.
+    assert!(!a.named(MOD, "loose.width", "width"), "{}", a.dump());
+    assert_eq!(a.ty(MOD, "loose.width", "loose.width"), "2");
+}
+
+#[test]
+fn methods_traits_and_their_implementations() {
+    let a = one("type Shape = trait {
+    fn area(): Int
+    fn describe(): String { \"a shape\" }
+}
+type Square = { side: Int }
+type Circle = distinct { r: Int }
+impl Shape for Square { fn area(): Int { this.side * this.side } }
+impl Shape for Circle { fn area(): Int { 3 } }
+impl Square {
+    fn grow(): Square { { side = this.side + 1 } }
+    static fn unit(): Square { { side = 1 } }
+}
+fn total(s: Shape): Int { s.area() }
+a = Square.unit().grow().area()
+d = Circle{ { r = 1 } }.describe()
+");
+    let shape = a.symbol(MOD, "type Shape", "Shape");
+    let square = a.symbol(MOD, "type Square", "Square");
+    assert_eq!(a.analysis.symbol(shape).role, Role::Trait);
+    // A trait's member, called on a value whose type is the trait.
+    let member = a.symbol(MOD, "    fn area(): Int\n", "area");
+    assert_eq!(a.analysis.symbol(member).role, Role::Method);
+    assert_eq!(a.at(MOD, "s.area()", "area"), (member, Access::Call));
+    // A method of one `impl`, found while checking.
+    let square_area = a.symbol(MOD, "for Square { fn area", "area");
+    assert_eq!(
+        a.at(MOD, "grow().area()", "area"),
+        (square_area, Access::Call)
+    );
+    let grow = a.symbol(MOD, "fn grow", "grow");
+    assert_eq!(a.analysis.symbol(grow).role, Role::Method);
+    assert_eq!(a.at(MOD, ".grow()", "grow"), (grow, Access::Call));
+    let unit = a.symbol(MOD, "static fn unit", "unit");
+    assert_eq!(a.analysis.symbol(unit).role, Role::StaticFunction);
+    assert_eq!(a.at(MOD, "Square.unit", "unit"), (unit, Access::Call));
+    assert_eq!(a.at(MOD, "a = Square", "Square"), (square, Access::Read));
+    // A default method.
+    let describe = a.symbol(MOD, "fn describe", "describe");
+    assert_eq!(
+        a.at(MOD, ".describe()", "describe"),
+        (describe, Access::Call)
+    );
+    // `this` reads a field of the `impl`'s type.
+    let side = a.symbol(MOD, "{ side: Int }", "side");
+    assert_eq!(a.symbol(MOD, "this.side * this", "side"), side);
+    assert_eq!(a.ty(MOD, "{ this.side * ", "this"), "This");
+    // Implementations: of a trait, its `impl`s; of a member, the methods
+    // that implement it; of a type, its `impl`s.
+    let shown = |found: Vec<gcsl2::Implementation>| -> Vec<String> {
+        found.iter().map(|found| a.shown(found.span)).collect()
+    };
+    assert_eq!(
+        shown(a.analysis.implementations(shape)),
+        ["/proj/mod.gcsl:7:1", "/proj/mod.gcsl:8:1"]
+    );
+    assert_eq!(
+        shown(a.analysis.implementations(member)),
+        ["/proj/mod.gcsl:7:28", "/proj/mod.gcsl:8:28"]
+    );
+    assert_eq!(
+        a.analysis.implementations(member)[0].method,
+        Some(square_area)
+    );
+    assert_eq!(
+        shown(a.analysis.implementations(square)),
+        ["/proj/mod.gcsl:7:1", "/proj/mod.gcsl:9:1"]
+    );
+    assert!(a.analysis.implementations(grow).is_empty());
+}
+
+#[test]
+fn generics_and_type_parameters() {
+    let a = one("fn first<T>(xs: List<T>): T { xs[0] }
+type Box<V> = { value: V }
+n = first([1, 2])
+b: Box<Int> = { value = 1 }
+v = b.value
+");
+    let t = a.symbol(MOD, "first<T>", "T");
+    assert_eq!(a.analysis.symbol(t).role, Role::TypeParameter);
+    assert_eq!(a.at(MOD, "List<T>", "T"), (t, Access::Read));
+    assert_eq!(a.at(MOD, "): T {", "T"), (t, Access::Read));
+    let first = a.analysis.symbol(a.symbol(MOD, "fn first", "first"));
+    let signature = first.signature.as_ref().expect("a signature");
+    assert_eq!(signature.type_params.len(), 1);
+    assert_eq!(&*signature.type_params[0], "T");
+    assert_eq!(a.ty(MOD, "n = first([1, 2])", "first([1, 2])"), "1 | 2");
+    let value = a.symbol(MOD, "{ value: V }", "value");
+    assert_eq!(a.at(MOD, "b.value", "value"), (value, Access::Read));
+    assert_eq!(a.ty(MOD, "v = b.value", "b.value"), "Int");
+    let boxed = a.symbol(MOD, "type Box", "Box");
+    assert_eq!(a.at(MOD, "b: Box", "Box"), (boxed, Access::Read));
+    assert_eq!(
+        a.analysis.type_definition(a.symbol(MOD, "b: Box", "b")),
+        Some(boxed)
+    );
+}
+
+#[test]
+fn enums_their_members_and_narrowing() {
+    let a = one("type Shape = enum
+type Shape::Square = { side: Int }
+type Problem = enum implicit { reason: String }
+fn area(s: Shape): Int { match s { Shape::Square => s.side * s.side; Any => 0 } }
+fn check(n: Int) { if n == 0 { Problem::Zero{ reason = \"zero\" } } else { none } }
+fn explain(n: Int): String {
+    let r = check(n)
+    match r { Problem::Zero => r.reason; None => \"fine\" }
+}
+fn pick(x: Int | String): Int { if x is Int { x + 1 } else { 0 } }
+");
+    let shape = a.symbol(MOD, "type Shape =", "Shape");
+    assert_eq!(a.analysis.symbol(shape).role, Role::Enum);
+    // A member's declaration is where its own name is written.
+    let square = a.symbol(MOD, "type Shape::Square", "Square");
+    assert_eq!(&*a.analysis.symbol(square).name, "Shape::Square");
+    assert_eq!(a.analysis.symbol(square).role, Role::EnumMember);
+    assert_eq!(
+        a.at(MOD, "{ Shape::Square =>", "Shape"),
+        (shape, Access::Read)
+    );
+    assert_eq!(
+        a.at(MOD, "Shape::Square => s", "Square"),
+        (square, Access::Read)
+    );
+    // A member of an implicit enum, made by making one, is one symbol
+    // wherever it is named, and declared nowhere.
+    let zero = a.symbol(MOD, "Problem::Zero{", "Zero");
+    assert_eq!(a.symbol(MOD, "Problem::Zero =>", "Zero"), zero);
+    let symbol = a.analysis.symbol(zero);
+    assert_eq!(symbol.role, Role::EnumMember);
+    assert!(symbol.declared.is_empty());
+    // Narrowing: the type at a place differs from the declared one.
+    let s = a.analysis.symbol(a.symbol(MOD, "area(s", "s"));
+    assert_eq!(s.ty.as_ref().map(|ty| &*ty.full), Some("Shape"));
+    assert_eq!(a.ty(MOD, "=> s.side", "s"), "Shape::Square");
+    let x = a.analysis.symbol(a.symbol(MOD, "pick(x", "x"));
+    assert_eq!(x.ty.as_ref().map(|ty| &*ty.full), Some("Int | String"));
+    assert_eq!(a.ty(MOD, "{ x + 1 }", "x"), "Int");
+    assert_eq!(a.ty(MOD, "=> r.reason", "r"), "Problem::Zero");
+}
+
+#[test]
+fn imports_and_exports_across_directories() {
+    let a = clean(&[
+        ("/proj/mod.gcsl", "base = 1"),
+        (
+            "/proj/lib/maths.gcsl",
+            "# Twice `x`.\nfn double(x: Int): Int { x * 2 }\ntype Rect = { w: Int }",
+        ),
+        ("/proj/again/all.gcsl", "export double from lib"),
+        (
+            "/proj/app/main.gcsl",
+            "import lib\nimport double from lib\nimport again\nvalue = lib.double(1) + double(2) + again.double(3)\nfn r(x: lib.Rect): Int { x.w }",
+        ),
+    ]);
+    const MAIN: &str = "/proj/app/main.gcsl";
+    let double = a.symbol("/proj/lib/maths.gcsl", "fn double", "double");
+    assert_eq!(
+        a.analysis.symbol(double).documentation.as_deref(),
+        Some("Twice `x`.")
+    );
+    let lib = a.symbol(MAIN, "import lib", "lib");
+    assert_eq!(a.analysis.symbol(lib).role, Role::ImportedModule);
+    assert_eq!(a.at(MAIN, "lib.double", "lib"), (lib, Access::Read));
+    assert_eq!(a.at(MAIN, "lib.double", "double"), (double, Access::Call));
+    // A name an import binds is declared at the import, and stands for
+    // what it imports: go to declaration and go to definition differ.
+    let imported = a.symbol(MAIN, "import double", "double");
+    assert_eq!(a.analysis.symbol(imported).role, Role::ImportedName);
+    assert_eq!(
+        a.at(MAIN, "+ double(2)", "double"),
+        (imported, Access::Call)
+    );
+    assert_eq!(a.analysis.definition(imported), double);
+    // Through a directory that exports it, it is read as what it is.
+    assert_eq!(a.at(MAIN, "again.double", "double"), (double, Access::Call));
+    let exported = a.symbol("/proj/again/all.gcsl", "export double", "double");
+    assert_eq!(a.analysis.symbol(exported).role, Role::ImportedName);
+    assert_eq!(a.analysis.definition(exported), double, "{}", a.dump());
+    // A type read through an imported directory.
+    let rect = a.symbol("/proj/lib/maths.gcsl", "type Rect", "Rect");
+    assert_eq!(a.at(MAIN, "lib.Rect", "Rect"), (rect, Access::Read));
+    assert_eq!(
+        a.analysis.type_definition(a.symbol(MAIN, "r(x", "x")),
+        Some(rect)
+    );
+    let w = a.symbol("/proj/lib/maths.gcsl", "{ w: Int }", "w");
+    assert_eq!(a.at(MAIN, "x.w", "w"), (w, Access::Read));
+}
+
+#[test]
+fn dotted_declarations_merge_into_one_symbol() {
+    let a = clean(&[
+        ("/proj/mod.gcsl", "dev.peios.installerd = \"hello\""),
+        (
+            "/proj/b.gcsl",
+            "dev.peios.kernel = \"there\"\nfn dev.peios.greet(name: String): String { \"hi {name}\" }",
+        ),
+        (
+            "/proj/c.gcsl",
+            "x = [dev.peios.installerd, dev.peios.greet(\"x\")]",
+        ),
+    ]);
+    let dev = a.symbol("/proj/c.gcsl", "[dev", "dev");
+    assert_eq!(
+        a.declared(dev),
+        ["/proj/mod.gcsl:1:1", "/proj/b.gcsl:1:1", "/proj/b.gcsl:2:4"]
+    );
+    assert_eq!(a.symbol(MOD, "dev.peios", "dev"), dev);
+    assert_eq!(
+        a.at("/proj/b.gcsl", "fn dev", "dev"),
+        (dev, Access::Declaration)
+    );
+    let greet = a.symbol("/proj/b.gcsl", "peios.greet(name", "greet");
+    let symbol = a.analysis.symbol(greet);
+    assert_eq!(
+        (&*symbol.name, symbol.role),
+        ("dev.peios.greet", Role::Function)
+    );
+}
+
+#[test]
+fn lambdas_patterns_and_catch_arms() {
+    let a = one("fn f(xs: List<Int>): Int {
+    let [head, ...rest] = xs
+    let { kind } = { kind = \"git\" }
+    let add = (n) => n + head
+    let got = try xs[5] catch err { Error::IndexOutOfRange => err.index }
+    let sum = for item in rest { item }
+    add(1) + got + sum[0] + (if kind == \"git\" { 1 } else { 0 })
+}
+");
+    for (context, name) in [
+        ("[head", "head"),
+        ("...rest", "rest"),
+        ("{ kind }", "kind"),
+        ("let add", "add"),
+        ("catch err", "err"),
+        ("for item", "item"),
+    ] {
+        let (symbol, access) = a.at(MOD, context, name);
+        assert_eq!(access, Access::Declaration, "`{name}`");
+        assert_eq!(a.analysis.symbol(symbol).role, Role::Local, "`{name}`");
+    }
+    let head = a.symbol(MOD, "[head", "head");
+    assert_eq!(a.at(MOD, "n + head", "head"), (head, Access::Read));
+    let n = a.symbol(MOD, "(n)", "n");
+    assert_eq!(a.analysis.symbol(n).role, Role::Parameter);
+    assert_eq!(a.at(MOD, "=> n +", "n"), (n, Access::Read));
+    let err = a.symbol(MOD, "catch err", "err");
+    assert_eq!(a.at(MOD, "=> err.index", "err"), (err, Access::Read));
+    assert_eq!(a.ty(MOD, "=> err.index", "err"), "Error::IndexOutOfRange");
+    let member = a
+        .analysis
+        .symbol(a.symbol(MOD, "Error::IndexOutOfRange", "IndexOutOfRange"));
+    assert_eq!(member.role, Role::EnumMember);
+    assert_eq!(
+        a.symbol(MOD, "add(1)", "add"),
+        a.symbol(MOD, "let add", "add")
+    );
+    let hints = a.hints(MOD);
+    for expected in [
+        "2:14 Binding Int",
+        "2:23 Binding List<Int>",
+        "3:15 Binding \"git\"",
+        "4:17 Parameter Int",
+        "4:18 Result Int",
+        "5:34 Binding Error::IndexOutOfRange",
+        "6:23 Binding Int",
+    ] {
+        assert!(
+            hints.iter().any(|hint| hint == expected),
+            "{expected} in {hints:#?}"
+        );
+    }
+}
+
+#[test]
+fn diagnostics_are_those_checking_gives() {
+    let files = [
+        (
+            "/proj/mod.gcsl",
+            "x = 1\ny = x + \"no\"\nfn f(): Int { missing }",
+        ),
+        ("/proj/lib/a.gcsl", "z = undefined"),
+    ];
+    let a = module_with(&files, &Sequential);
+    assert!(
+        a.analysis.diagnostics.len() >= 3,
+        "{:#?}",
+        a.analysis.diagnostics
+    );
+    // What is right is analyzed all the same.
+    let x = a.symbol(MOD, "x = 1", "x");
+    assert_eq!(a.at(MOD, "y = x", "x"), (x, Access::Read));
+}
+
+#[test]
+fn a_file_is_analyzed_as_it_is_checked() {
+    let files = [
+        ("/proj/mod.gcsl", "base = 1"),
+        ("/proj/run/go.gcsls", "import lib\nlet n = lib.k + 1\nn"),
+        ("/proj/lib/a.gcsl", "k = 2\nbad = 1 + \"x\""),
+    ];
+    let mut sources = SourceMap::new();
+    let analysis = analyze_file(
+        &mut sources,
+        Arc::new(host(&files)),
+        &Options::new(),
+        &Sequential,
+        "/proj/run/go.gcsls".as_ref(),
+    )
+    .expect("a file");
+    let checked = check_file(
+        &mut SourceMap::new(),
+        Arc::new(host(&files)),
+        &Options::new(),
+        &Sequential,
+        "/proj/run/go.gcsls".as_ref(),
+    )
+    .expect("a file");
+    assert_eq!(analysis.diagnostics, checked.diagnostics);
+    assert!(!analysis.diagnostics.is_empty());
+    let a = Analyzed { analysis, sources };
+    let k = a.symbol("/proj/lib/a.gcsl", "k = 2", "k");
+    assert_eq!(a.at("/proj/run/go.gcsls", "lib.k", "k"), (k, Access::Read));
+    assert_eq!(a.hints("/proj/run/go.gcsls"), ["2:6 Binding Int"]);
+}
+
+/// Jobs on four threads.
+struct Threads(AtomicUsize);
+
+impl Jobs for Threads {
+    fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        self.0.fetch_add(count, Ordering::Relaxed);
+        let next = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        if index >= count {
+                            break;
+                        }
+                        job(index);
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// A module of several directories, whose definitions use each other.
+const SPREAD: &[(&str, &str)] = &[
+    (
+        "/proj/mod.gcsl",
+        "type Version = { major: Int; minor: Int }",
+    ),
+    (
+        "/proj/a/one.gcsl",
+        "fn bump(v: Version): Version { { major = v.major; minor = v.minor + 1 } }\nfn twice(v: Version) { bump(bump(v)) }\nlet mut t = 0\nfor i in 0..3 { t += i }\ntotal = t",
+    ),
+    (
+        "/proj/b/two.gcsl",
+        "import a\nfn use(): Int { a.twice({ major = 1; minor = 0 }).minor }\nfn more(x: Int | String) { if x is Int { x * use() } else { 0 } }\nvalue = more(2) + a.total",
+    ),
+    (
+        "/proj/c/three.gcsl",
+        "import b\nimport bump from a\nfn last() { bump(b.value) }",
+    ),
+];
+
+#[test]
+fn analyses_on_many_threads_are_the_same_as_on_one() {
+    // `three.gcsl` is wrong: `b.value` is not a `Version`.
+    let expected = format!("{:?}", module_with(SPREAD, &Sequential).analysis);
+    for _ in 0..10 {
+        let threads = Threads(AtomicUsize::new(0));
+        let (first, second) = thread::scope(|scope| {
+            let analyze =
+                || scope.spawn(|| format!("{:?}", module_with(SPREAD, &threads).analysis));
+            let first = analyze();
+            let second = analyze();
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        assert!(threads.0.load(Ordering::Relaxed) > 0, "jobs ran on threads");
+        assert_eq!(first, expected);
+        assert_eq!(second, expected);
+    }
+}
+
+#[test]
+fn an_analysis_can_be_sent_and_shared() {
+    fn shared<T: Send + Sync + 'static>(_: &T) {}
+    shared(&module_with(SPREAD, &Sequential).analysis);
+    let _: Option<HintKind> = None;
+}
