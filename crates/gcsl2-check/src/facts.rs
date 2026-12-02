@@ -94,9 +94,11 @@
 //! is. Types are shown as text when the facts are finished, the types of
 //! expressions first, each let go as it is shown, and a type that holds
 //! no other type, or whose parts are shared with one shown already, is
-//! shown once. On the `scale` example, analysis costs about 1.6 times
-//! what checking does in time and 1.4 times in memory; most of the rest is
+//! shown once. On the `scale` example, analysis costs about 1.7 times
+//! what checking does in time and 1.5 times in memory; most of the rest is
 //! the type of every expression, its occurrences, and merging the facts.
+//! Where fields were written adds about 4% to its time and 2.5% to its
+//! memory.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
