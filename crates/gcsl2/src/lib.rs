@@ -387,24 +387,22 @@ pub fn check_definitions(
     files::add_files(&front, sources);
     let mut order = loaded.order;
     order.push(prelude.0);
-    let Some(file) = loaded
+    if loaded
         .units
         .iter()
-        .find_map(|unit| loaded.modules.unit(*unit).files.first())
-        .map(|file| file.file)
-    else {
+        .all(|unit| loaded.modules.unit(*unit).files.is_empty())
+    {
         return Ok(CheckedDefinitions {
             top,
             checked: 0,
             not_alone: 0,
             diagnostics: Vec::new(),
         });
-    };
+    }
     front.set(
         &checked::Program,
         Some(Arc::new(checked::Loaded {
             modules: loaded.modules,
-            file,
             prelude,
         })),
     );

@@ -39,8 +39,6 @@ pub(crate) struct Program;
 pub(crate) struct Loaded {
     /// Its units.
     pub(crate) modules: Modules,
-    /// The file checking starts in: see [`gcsl2_check::Declared::new`].
-    pub(crate) file: FileId,
     /// The language's prelude, and its file.
     pub(crate) prelude: (FileId, Arc<Parse>),
 }
@@ -74,7 +72,6 @@ impl Question<Env> for ProgramDeclared {
         let (prelude_file, prelude) = &loaded.prelude;
         Ok(Arc::new(Declared::new(
             loaded.modules.clone(),
-            loaded.file,
             (*prelude_file, prelude),
         )))
     }
@@ -159,12 +156,10 @@ mod tests {
         let mut front = Front::new(Env::new(Arc::new(host), Options::new(), &SourceMap::new()));
         let loaded = load::load_module(&front, &Sequential, Path::new("/proj"));
         let prelude = files::language_prelude(&front);
-        let file = loaded.modules.unit(loaded.units[0]).files[0].file;
         front.set(
             &Program,
             Some(Arc::new(Loaded {
                 modules: loaded.modules,
-                file,
                 prelude,
             })),
         );

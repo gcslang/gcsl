@@ -1579,12 +1579,15 @@ impl Checker {
         };
         if !self.may_change(id, found) {
             let shown = quoted(&name);
+            let declared = |diagnostic: Diagnostic| match self.place_of(id) {
+                Some(place) => diagnostic.with_label(place, "declared here"),
+                None => diagnostic,
+            };
             let diagnostic = if self.changed_across_try(found) {
-                Diagnostic::error(
+                declared(Diagnostic::error(
                     format!("a `try` cannot change {shown}, which is declared outside it"),
                     target_span,
-                )
-                .with_label(self.scopes.bindings[id.0].name_span, "declared here")
+                ))
                 .with_note(
                     "if the `try` failed part of the way through, the change would be half made",
                 )
@@ -1592,11 +1595,10 @@ impl Checker {
                     "give the `try`'s value to the binding instead, as in `x := try … catch …`",
                 )
             } else {
-                Diagnostic::error(
+                declared(Diagnostic::error(
                     format!("a function cannot change {shown}, which is declared outside it"),
                     target_span,
-                )
-                .with_label(self.scopes.bindings[id.0].name_span, "declared here")
+                ))
                 .with_note(
                     "a function's body runs when it is called, not where it is written, so it cannot change the bindings around it",
                 )
@@ -1635,20 +1637,22 @@ impl Checker {
         let binding = &self.scopes.bindings[id.0];
         if binding.mut_range.is_none() {
             let shown = quoted(&name);
-            let declared = binding.name_span;
-            self.report(
-                Diagnostic::error(
-                    format!("{shown} cannot be changed"),
-                    Span::new(self.file, op_token.text_range()),
-                )
-                .with_label(target_span, format!("{shown} is not declared `mut`"))
-                .with_label(declared, "declared here")
-                .with_suggestion(
-                    format!("to let {shown} change, declare it `mut`"),
-                    Span::new(declared.file, TextRange::empty(declared.range.start())),
-                    "mut ",
-                ),
-            );
+            let mut diagnostic = Diagnostic::error(
+                format!("{shown} cannot be changed"),
+                Span::new(self.file, op_token.text_range()),
+            )
+            .with_label(target_span, format!("{shown} is not declared `mut`"));
+            // A built-in type is declared nowhere that could say `mut`.
+            if let Some(declared) = self.place_of(id) {
+                diagnostic = diagnostic
+                    .with_label(declared, "declared here")
+                    .with_suggestion(
+                        format!("to let {shown} change, declare it `mut`"),
+                        Span::new(declared.file, TextRange::empty(declared.range.start())),
+                        "mut ",
+                    );
+            }
+            self.report(diagnostic);
             let value_span = self.span(value_expr.syntax());
             self.failed_assignment(id, value_span);
             return;
@@ -2383,9 +2387,13 @@ impl Checker {
                 format!("{shown} here is not the field {shown} from the spread above"),
                 span,
             )
-            .with_label(spread_span, format!("this spread has a field {shown}"))
-            .with_label(binding.name_span, format!("{shown} refers to {refers_to}"))
-            .with_note("a spread adds fields, but never names: only declarations add names");
+            .with_label(spread_span, format!("this spread has a field {shown}"));
+            if let Some(declared) = self.place_of(id) {
+                diagnostic =
+                    diagnostic.with_label(declared, format!("{shown} refers to {refers_to}"));
+            }
+            let mut diagnostic = diagnostic
+                .with_note("a spread adds fields, but never names: only declarations add names");
             if let Some(reference) = reference {
                 diagnostic = diagnostic.with_possible_suggestion(
                     "to use the spread's field, read it from the spread object",

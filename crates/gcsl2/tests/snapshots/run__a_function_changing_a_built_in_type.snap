@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"fn f() { Int := 1 }\\nf()\")"
+---
+error: a function cannot change `Int`, which is declared outside it
+  ╭▸ input:1:10
+  │
+1 │ fn f() { Int := 1 }
+  │          ━━━
+  │
+  ├ note: a function's body runs when it is called, not where it is written, so it cannot change the bindings around it
+  ╰ note: only a lambda given to a call-only parameter runs in place, and can change them

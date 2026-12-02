@@ -1958,6 +1958,8 @@ failures! {
     // Bindings.
     changing_a_let: "let x = 1\nx := 2\nx",
     changing_a_field: "x = 1\nx += 1",
+    changing_a_built_in_type: "let n = 1\nInt := n\nn",
+    a_function_changing_a_built_in_type: "fn f() { Int := 1 }\nf()",
     changing_a_written_type: "let mut x: Int = 1\nx := true\nx",
     compound_assignment_changing_a_written_type: "let mut count: Int = 1\ncount += 1.5\ncount",
     wrong_annotation: "let x: Bool = 1\nx",

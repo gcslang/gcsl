@@ -143,7 +143,7 @@ pub fn check_program(
     file: FileId,
     prelude: (FileId, &Parse),
 ) -> Checked {
-    Checker::declaring(modules, file, prelude, Some(file)).check_program(entry, file)
+    Checker::declaring(modules, prelude, Some(file)).check_program(entry, file)
 }
 
 /// Checks every unit of `units`, of a program of many files, `modules`,
@@ -159,10 +159,13 @@ pub fn check_units(
     units: &[UnitId],
     prelude: (FileId, &Parse),
 ) -> Vec<Diagnostic> {
-    let Some(file) = Declared::first_file(&modules, units) else {
+    if units
+        .iter()
+        .all(|unit| modules.unit(*unit).files.is_empty())
+    {
         return Vec::new();
-    };
-    Checker::declaring(modules, file, prelude, None).check_units(units)
+    }
+    Checker::declaring(modules, prelude, None).check_units(units)
 }
 
 /// What a program declares: the language's prelude, and every unit's
@@ -176,8 +179,8 @@ pub fn check_units(
 /// What it holds is worked out in the order checking always has: the
 /// built-in types, the prelude, then the units, in the order given.
 pub struct Declared {
-    /// The file checking starts in, which the built-in types are shown
-    /// in: see [`Declared::new`].
+    /// The language's prelude's file, which a computation over it starts
+    /// in, whatever file a request starts in.
     file: FileId,
     files: Arc<HashMap<FileId, Parse>>,
     syntax_errors: layered::Fixed<HashMap<FileId, Vec<gcsl2_diagnostics::TextRange>>>,
@@ -222,19 +225,10 @@ pub struct Declared {
 
 impl Declared {
     /// Declares `modules`, which every file of sees the language's
-    /// `prelude`, as for [`check`]. `file` is the file checking starts in:
-    /// the built-in types are given places in it, of no length.
-    pub fn new(modules: Modules, file: FileId, prelude: (FileId, &Parse)) -> Self {
-        Checker::start(modules, file, prelude).into_declared()
-    }
-
-    /// The first file of the first of `units` that has one: where
-    /// checking them starts.
-    fn first_file(modules: &Modules, units: &[UnitId]) -> Option<FileId> {
-        units
-            .iter()
-            .find_map(|unit| modules.unit(*unit).files.first())
-            .map(|file| file.file)
+    /// `prelude`, as for [`check`]. What it declares depends on the
+    /// program alone, not on which file a request starts in.
+    pub fn new(modules: Modules, prelude: (FileId, &Parse)) -> Self {
+        Checker::start(modules, prelude).into_declared()
     }
 
     /// Checks the program as [`check_program`] does: its value is that of
@@ -358,8 +352,10 @@ impl Checker {
 
 impl Checker {
     /// A checker of `modules`, with the prelude and every unit declared,
-    /// which starts in `file`.
-    fn start(modules: Modules, file: FileId, (prelude_file, prelude): (FileId, &Parse)) -> Self {
+    /// which starts in the prelude's file and ends there: what it declares
+    /// depends on the program alone.
+    fn start(modules: Modules, (prelude_file, prelude): (FileId, &Parse)) -> Self {
+        let file = prelude_file;
         let modules = std::sync::Arc::new(modules);
         let mut files = HashMap::new();
         let mut sources = std::collections::HashMap::new();
@@ -502,9 +498,10 @@ impl Checker {
         // The built-in types are in a scope around the prelude's, which is
         // around each unit's chain.
         checker.scopes.push();
-        checker.declare_prelude();
+        checker.declare_prelude(prelude_file);
         checker.load_prelude(prelude_file, prelude);
         checker.declare_units();
+        checker.switch_file(prelude_file);
         checker
     }
 
@@ -692,13 +689,8 @@ impl Checker {
     /// computation, as [`owning`](Self::owning) does. It keeps what
     /// declaring found in the files' trees, which another computation
     /// finds again.
-    fn declaring(
-        modules: Modules,
-        file: FileId,
-        prelude: (FileId, &Parse),
-        entry: Option<FileId>,
-    ) -> Self {
-        let mut declaring = Checker::start(modules, file, prelude);
+    fn declaring(modules: Modules, prelude: (FileId, &Parse), entry: Option<FileId>) -> Self {
+        let mut declaring = Checker::start(modules, prelude);
         let found_statements = std::mem::take(&mut declaring.found_statements);
         let found_defs = std::mem::take(&mut declaring.found_defs);
         let sources = std::mem::take(&mut declaring.sources);

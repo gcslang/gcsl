@@ -69,6 +69,22 @@ fn files_of_a_directory_share_a_scope() {
     assert_eq!(value(&files, "/proj/b.gcsl"), "{ width = 40 }");
 }
 
+/// What a program declares does not depend on which of its files is run:
+/// a built-in type is written nowhere, and shown nowhere, whichever file a
+/// request starts in.
+#[test]
+fn a_built_in_type_has_no_place_in_the_file_run() {
+    let files = [
+        ("/proj/mod.gcsl", "base = 1"),
+        ("/proj/a.gcsl", "fn change() { Int := 1 }\nfirst = change()"),
+        ("/proj/b.gcsl", "second = base"),
+    ];
+    let from_a = failure(&files, "/proj/a.gcsl");
+    assert_eq!(from_a, failure(&files, "/proj/b.gcsl"));
+    assert_eq!(from_a, failure(&files, "/proj/mod.gcsl"));
+    assert!(!from_a.contains("declared here"), "{from_a}");
+}
+
 #[test]
 fn a_file_with_no_fields_gives_its_last_expression() {
     let files = [

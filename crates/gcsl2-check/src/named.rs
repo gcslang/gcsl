@@ -128,8 +128,12 @@ const BUILTINS: [&str; 10] = [
 
 impl Checker {
     /// Declares the built-in types, in the scope that is open, which is the
-    /// one around the file's.
-    pub(crate) fn declare_prelude(&mut self) {
+    /// one around the file's. They are written nowhere: each is given a
+    /// place of no length at the start of the prelude's file, `prelude`,
+    /// so that what a program declares is the same whichever file a request
+    /// starts in, and a diagnostic shows no place for one (see
+    /// [`Checker::place_of`]).
+    pub(crate) fn declare_prelude(&mut self, prelude: gcsl2_diagnostics::FileId) {
         for name in BUILTINS {
             let binding = match name {
                 "Int" => TypeBinding::Plain(Ty::Int),
@@ -143,9 +147,17 @@ impl Checker {
                 "List" => TypeBinding::List,
                 _ => TypeBinding::Type,
             };
-            let span = Span::new(self.file, gcsl2_diagnostics::TextRange::default());
+            let span = Span::new(prelude, gcsl2_diagnostics::TextRange::default());
             self.declare_type_binding(name.into(), span, binding);
         }
+    }
+
+    /// Where binding `id` is declared, to show: `None` for a built-in
+    /// type, which is written nowhere. Every other binding's name has a
+    /// length.
+    pub(crate) fn place_of(&self, id: crate::block::BindingId) -> Option<Span> {
+        let span = self.scopes.bindings[id.0].name_span;
+        (!span.range.is_empty()).then_some(span)
     }
 
     /// Declares `name`, at `span`, as naming a type, in the current scope,
