@@ -1451,6 +1451,18 @@ fn fields_are_followed_across_definitions_and_directories() {
 }
 
 #[test]
+fn a_declaration_in_a_file_with_no_expression_types_has_its_type() {
+    let a = one("shown = 1.toString()\n");
+    let method = a.symbol(MOD, "1.toString()", "toString");
+    let declared = a.analysis.symbol(method).declared[0];
+    assert!(a.sources.file(declared.file).name().starts_with('<'));
+    assert_eq!(
+        a.analysis.type_at(declared).map(|ty| &*ty.full),
+        Some("(): String")
+    );
+}
+
+#[test]
 fn fields_given_a_type_are_linked_to_its_fields() {
     let a = one("fn show(p: { name: String }): String { p.name }
 type Package = { name: String }

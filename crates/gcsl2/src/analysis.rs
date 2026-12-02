@@ -373,12 +373,6 @@ impl Analysis {
     /// declared type.
     pub fn type_at(&self, span: Span) -> Option<&TypeText> {
         let types = self.types_in(span.file);
-        // A file with no expression's type, as the prelude has none, has
-        // none for its declarations either, as it always has: whether it
-        // should is for a later change to say.
-        if types.is_empty() {
-            return None;
-        }
         let start = types.partition_point(|(at, _)| at.range.start() < span.range.start());
         types[start..]
             .iter()
