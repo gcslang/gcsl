@@ -678,6 +678,21 @@ v = Version.‸");
     );
     assert!(offers(&found, "parse"), "{:?}", names(&found.candidates));
     assert_eq!(named(&found, "parse").role, Some(Role::StaticFunction));
+    assert!(!offers(&found, "text"));
+    // A type held in a binding allows what the type does.
+    let asked = one("type Version = distinct String
+impl Version {
+    static fn parse(text: String): Version { Version{ text } }
+}
+let held = Version
+v = held.‸");
+    let found = asked.completions();
+    assert!(
+        matches!(found.place, Place::TypeMember { .. }),
+        "{:?}",
+        found.place
+    );
+    assert!(offers(&found, "parse"), "{:?}", names(&found.candidates));
 }
 
 // Names of types.
@@ -753,6 +768,23 @@ fn cases_a_match_has_not_handled() {
 }
 
 #[test]
+fn members_an_open_enum_has_not_handled_and_else() {
+    let asked = one("type Shape = enum
+type Shape::Square = { side: Int }
+type Shape::Rect = { width: Int; height: Int }
+fn f(s: Shape): Int {
+    match s {
+        Shape::Square => 1
+        ‸
+    }
+}");
+    let found = asked.completions();
+    assert!(matches!(found.place, Place::MatchArm { .. }));
+    assert_eq!(names(&found.candidates), ["Shape::Rect", "else"]);
+    assert_eq!(named(&found, "Shape::Rect").role, Some(Role::EnumMember));
+}
+
+#[test]
 fn errors_a_catch_has_not_handled() {
     let asked = one("fn parse(text: String): Int {
     if text == \"\" { throw Error::Empty{ reason = \"empty\" } }
@@ -799,6 +831,14 @@ fn names_a_directory_shares_and_directories_to_import() {
         "{list:?}"
     );
     assert!(!list.contains(&"hidden"));
+    // With nothing typed yet, today's parser reads `from` as the name
+    // imported, and what the path names is not known.
+    let files = [
+        (MOD, "base = 1"),
+        ("/proj/lib/maths.gcsl", "fn double(x: Int): Int { x * 2 }"),
+        ("/proj/app/main.gcsl", "import ‸ from lib\nvalue = 1"),
+    ];
+    assert_eq!(ask(&files).completions().place, Place::Nothing);
     let files = [
         (MOD, "base = 1"),
         ("/proj/lib/maths.gcsl", "fn double(x: Int): Int { x * 2 }"),

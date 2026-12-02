@@ -16,6 +16,11 @@
 //! what each top-level definition's answer found, a later fact about a
 //! place replacing an earlier one.
 //!
+//! What could be written at a place, for completion, is answered from
+//! facts recorded for it, the scopes and the names each declares, what a
+//! value read with a dot has, and the rest: see
+//! [`Analysis::completions`].
+//!
 //! It holds no types and no syntax: types are shown as text when the facts
 //! are finished, and places are a file and a range, as diagnostics' are.
 //! So it can be sent and shared between threads, and outlives the request

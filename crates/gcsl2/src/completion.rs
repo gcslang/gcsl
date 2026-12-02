@@ -1068,15 +1068,11 @@ impl Analysis {
         offset: TextSize,
         colons: &SyntaxToken,
     ) -> Option<(Place, Vec<Candidate>)> {
-        let family = colons
-            .prev_sibling_or_token()
-            .into_iter()
-            .chain(std::iter::successors(
-                colons.prev_sibling_or_token(),
-                |element| element.prev_sibling_or_token(),
-            ))
-            .find_map(|element| element.into_node())
-            .filter(|node| node.kind() == SyntaxKind::NameRef)?;
+        let family = std::iter::successors(colons.prev_sibling_or_token(), |element| {
+            element.prev_sibling_or_token()
+        })
+        .find_map(|element| element.into_node())
+        .filter(|node| node.kind() == SyntaxKind::NameRef)?;
         let name = family.text().to_string();
         let name = name.trim_matches('`');
         let span = Span::new(file, family.text_range());
@@ -1246,6 +1242,16 @@ impl Analysis {
         let path = import
             .children()
             .find(|node| node.kind() == SyntaxKind::ImportPath);
+        // With nothing written before it, the parser reads `from` as the
+        // name imported, and the path after it as an error: what it names
+        // is not known.
+        let misread = import
+            .children()
+            .filter(|node| node.kind() == SyntaxKind::ImportItem)
+            .any(|item| item.text() == "from" && offset <= item.text_range().start());
+        if from.is_none() && misread {
+            return None;
+        }
         match (from, &path) {
             (Some(from), Some(path)) if offset <= from => {
                 let span = Span::new(file, path.text_range());

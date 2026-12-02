@@ -33,6 +33,36 @@
 //!   type was not written.
 //! - **`impl`s:** what each is for and gives, from what the program
 //!   declares.
+//! - **For completion:** what each scope declares, and what a value read
+//!   with a dot, an object block given a known type and a `match` or
+//!   `catch` leave to be written; see below.
+//!
+//! # Scopes
+//!
+//! Each scope a block, a definition, a lambda, a loop, a `catch` or a type
+//! declaration opens is recorded by where its names can be used: inside a
+//! block's braces, a definition's or lambda's whole text, a loop's filter
+//! and body, a `catch`'s arms, an `impl`'s or a type declaration's text.
+//! Scopes inside a file nest, so a tool finds those around a place by
+//! where they are, and needs no other link between them. Each name a
+//! scope declares is recorded as it is declared, with the symbol it names
+//! and where it can be used from: in a block, the end of the statement
+//! that declares it, so that a binding is not in scope in its own value
+//! and a local below a place is not visible there; elsewhere, and for a
+//! definition or a type, which can be used before it is declared,
+//! anywhere. A spread declares no name, so a field that only a spread
+//! gives has none. Around a file's scopes are its unit's, whose names
+//! private to one file are recorded as such, the units above it, a host's
+//! prelude, the language's prelude and the built-in types', which the
+//! program's declaration records with each unit's files, the units each
+//! file imports and where each import path leads: see [`ScopeFact`] and
+//! [`UnitFact`]. A scope opened again, as a body checked again is, has the
+//! same place, and the last opened is what checking settled on.
+//!
+//! What a value read with a dot has, what an object block given a type
+//! can write, and what a `match` or a `catch` has not handled are recorded
+//! as checking finds them: see [`crate::complete`], [`ReceiverFact`],
+//! [`ExpectedFact`] and [`CasesFact`].
 //!
 //! # Fields
 //!
