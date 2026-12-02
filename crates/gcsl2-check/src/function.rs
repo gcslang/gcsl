@@ -60,6 +60,7 @@ use gcsl2_syntax::ast::{
     Arg, Assignment, BlockExpr, CallExpr, Expr, FnDef, LambdaExpr, ParamList, Pattern, ReturnExpr,
     Stmt,
 };
+use gcsl2_syntax::green::GreenRef;
 use gcsl2_syntax::name;
 
 use crate::block::{BindingId, BindingInfo};
@@ -3782,18 +3783,26 @@ impl crate::Declared {
                 .map(str::to_owned)
         };
         let root = self.files[&file].syntax();
-        // Each name read, whether as a name or as a field's, once.
-        let mut names: Vec<gcsl2_syntax::SyntaxToken> = Vec::new();
-        for node in def.syntax.ptr.to_node(&root).descendants() {
-            match Expr::cast(node) {
-                Some(Expr::Name(name)) => {
-                    let token = name.token();
-                    if !names.iter().any(|seen| seen.text() == token.text()) {
-                        names.push(token);
+        let node = def.syntax.ptr.to_node(&root);
+        // Each name read, whether as a name or as a field's, once. The body
+        // is read from its green tree, since a walk of its syntax nodes
+        // would make each of them, which cost more than the rest of the
+        // walk: only a field read is made a syntax node.
+        let mut names: Vec<(gcsl2_syntax::SyntaxKind, &str)> = Vec::new();
+        for each in GreenRef::of(&node).descendants() {
+            match each.kind() {
+                gcsl2_syntax::SyntaxKind::NameRef => {
+                    if let Some((kind, name)) = each.first_token()
+                        && !names.iter().any(|(_, seen)| *seen == name)
+                    {
+                        names.push((kind, name));
                     }
                 }
                 // A field read through an import of a unit.
-                Some(Expr::Field(field)) => {
+                gcsl2_syntax::SyntaxKind::FieldExpr => {
+                    let Some(Expr::Field(field)) = Expr::cast(each.to_node()) else {
+                        continue;
+                    };
                     let Some(Expr::Name(object)) = field.object() else {
                         continue;
                     };
@@ -3810,8 +3819,8 @@ impl crate::Declared {
                 _ => {}
             }
         }
-        for token in &names {
-            let Ok(name) = name::text(token.kind(), token.text()) else {
+        for &(kind, name) in &names {
+            let Ok(name) = name::text(kind, name) else {
                 continue;
             };
             if let Some(binding) = lookup(name) {

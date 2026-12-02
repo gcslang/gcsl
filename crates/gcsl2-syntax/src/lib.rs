@@ -12,6 +12,7 @@
 //! for walking.
 
 pub mod ast;
+pub mod green;
 mod kind;
 pub mod lexer;
 pub mod literal;
