@@ -746,6 +746,11 @@ fn values_of_types_that_refer_to_themselves_are_checked() {
             "type R = { [String]: R }\nlet r: R = {}\nlet n: Int = r\nn",
             "error: `n` is declared as `Int`, but its value is a `R`",
         ),
+        // A comparison that failed is not taken to hold afterwards.
+        (
+            "type R = { x: R? }\ntype S = { x: String }\nlet r: R = { x = none }\nlet o = { p = r; q = \"s\" }\nlet w: { p: S; q: Int } | { p: S } = o\nw.p.x",
+            "error: `w` is declared as `{ p: S; q: Int } | { p: S }`, but its value is an object",
+        ),
     ] {
         let rendered = failure(text);
         assert!(rendered.starts_with(message), "`{text}`:\n{rendered}");

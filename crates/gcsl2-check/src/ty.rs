@@ -1792,15 +1792,25 @@ impl Fitting {
         }
         // A type that refers to itself is compared by unfolding it, which
         // could go on without end: a comparison already under way is taken
-        // to hold.
+        // to hold. Once it has been worked out it is not: it may have
+        // failed, and must not hold for the comparisons after it.
         let recursive = |ty: &Ty| matches!(ty, Ty::Named(named) if named.def.is_recursive());
-        if recursive(a) || recursive(b) {
-            let pair = (a.clone(), b.clone());
-            if self.assumed.contains(&pair) {
-                return true;
-            }
-            self.assumed.push(pair);
+        if !recursive(a) && !recursive(b) {
+            return self.unfold(a, b);
         }
+        let pair = (a.clone(), b.clone());
+        if self.assumed.contains(&pair) {
+            return true;
+        }
+        self.assumed.push(pair);
+        let fits = self.unfold(a, b);
+        self.assumed.pop();
+        fits
+    }
+
+    /// Whether `a` fits `b`, taking an alias on either side as what it
+    /// names.
+    fn unfold(&mut self, a: &Ty, b: &Ty) -> bool {
         // A type parameter fits its bound as written, before the bound is
         // taken as what it stands for: `T: ToString` fits `ToString`.
         if let (Ty::Var(var), Ty::Named(named)) = (a, b)
