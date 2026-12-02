@@ -135,9 +135,11 @@ pub struct CallAt<'a> {
 /// A symbol's identity, which is the same for every occurrence of one
 /// declaration across an analysis, in any file. It means something only
 /// within its analysis: identities are numbered by where symbols are
-/// declared, files by their [`FileId`]s, so two analyses give one program
-/// the same only if their source maps gave its files the same
-/// identifiers, and an edit renumbers them.
+/// declared, with files in the order the request found them, the order
+/// its diagnostics are shown in. So two analyses of the same files from
+/// the same file give the same symbols the same identities, whatever
+/// [`FileId`]s their files were given, and an edit that declares a symbol
+/// renumbers those after it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct SymbolId(u32);
 
@@ -174,7 +176,8 @@ pub struct Symbol {
     pub role: Role,
     /// Where it is declared: nowhere for a built-in type or a member of an
     /// implicit enum, and in several places for a dotted declaration whose
-    /// parts are merged, each part's first name, in order.
+    /// parts are merged, each part's first name, in order, with files in
+    /// the order the request found them.
     pub declared: Vec<Span>,
     /// The comment lines written directly above where it is first
     /// declared, without their `#`s, if there are any.
@@ -246,7 +249,7 @@ impl Analysis {
         all.push(declared);
         all.push(facts.program);
         all.extend(facts.answers.into_iter().map(owned));
-        let mut merged = Merged::with_room(&all);
+        let mut merged = Merged::with_room(&all, Places::new(&facts.order));
         for facts in all {
             merged.add(facts);
         }
@@ -718,9 +721,40 @@ fn owned(facts: Arc<Facts>) -> Facts {
     Arc::try_unwrap(facts).unwrap_or_else(|shared| (*shared).clone())
 }
 
+/// Where each file comes in the order the request found its files, which
+/// is what puts places in different files, and the symbols declared at
+/// them, in order, rather than the numbers the files were given: see
+/// [`Modules::set_order`](gcsl2_check::Modules::set_order).
+#[derive(Default)]
+struct Places(HashMap<FileId, u32>);
+
+impl Places {
+    /// The places of the files of `order`, each at its first.
+    fn new(order: &[FileId]) -> Self {
+        let mut places = HashMap::with_capacity(order.len());
+        for (place, file) in (0..).zip(order) {
+            places.entry(*file).or_insert(place);
+        }
+        Self(places)
+    }
+
+    /// Where `file` comes: after every file of the order if it is not one
+    /// of them, as the language's prelude is not.
+    fn of(&self, file: FileId) -> (u32, FileId) {
+        (self.0.get(&file).copied().unwrap_or(u32::MAX), file)
+    }
+
+    /// Where `span` comes: by its file, then where it starts and ends.
+    fn span(&self, span: Span) -> ((u32, FileId), TextSize, TextSize) {
+        (self.of(span.file), span.range.start(), span.range.end())
+    }
+}
+
 /// Facts being merged: see [`Analysis::new`].
 #[derive(Default)]
 struct Merged {
+    /// Where each file comes.
+    places: Places,
     /// Where in `known` each symbol is, by its key, in their order.
     symbols: BTreeMap<SymbolKey, usize>,
     /// What is known of each symbol, in the order found, and whether a
@@ -751,10 +785,12 @@ struct Merged {
 
 impl Merged {
     /// Facts being merged, with room for every fact about a place in
-    /// `all`, which are merged into lists made once, not grown.
-    fn with_room(all: &[Facts]) -> Self {
+    /// `all`, which are merged into lists made once, not grown, and files
+    /// in order by `places`.
+    fn with_room(all: &[Facts], places: Places) -> Self {
         let room = |count: fn(&Facts) -> usize| all.iter().map(count).sum();
         Self {
+            places,
             occurrences: Vec::with_capacity(room(|facts| facts.occurrences.len())),
             more: Vec::with_capacity(room(|facts| facts.more.len())),
             latest: all
@@ -805,7 +841,7 @@ impl Merged {
                         let definition = known.definition.take();
                         declared.extend(fact.declared.iter().copied());
                         *known = fact;
-                        declared.sort_by_key(|span| SpanKey::of(*span));
+                        declared.sort_by_key(|span| self.places.span(*span));
                         declared.dedup();
                         known.declared = declared;
                         known.definition = known.definition.take().or(definition);
@@ -816,7 +852,7 @@ impl Merged {
                             known.declared.push(*span);
                         }
                     }
-                    known.declared.sort_by_key(|span| SpanKey::of(*span));
+                    known.declared.sort_by_key(|span| self.places.span(*span));
                     if known.ty.is_none() && fact.ty.is_some() {
                         known.ty = fact.ty;
                         known.signature = fact.signature;
@@ -846,13 +882,23 @@ impl Merged {
         sources: &SourceMap,
     ) -> Analysis {
         let mut known = self.known;
-        let ids: HashMap<&SymbolKey, SymbolId> = self
+        let places = &self.places;
+        // Symbols are numbered by where they are declared, with files in
+        // the order the request found them, so that one program's symbols
+        // are numbered the same by any request that found its files in
+        // that order, whatever numbers the files were given.
+        let mut keys: Vec<(&SymbolKey, usize)> = self
             .symbols
-            .keys()
+            .iter()
+            .map(|(key, index)| (key, *index))
+            .collect();
+        keys.sort_by_cached_key(|(key, _)| key.ordered_by(|file| places.of(file)));
+        let ids: HashMap<&SymbolKey, SymbolId> = keys
+            .iter()
             .enumerate()
-            .map(|(index, key)| {
+            .map(|(index, (key, _))| {
                 (
-                    key,
+                    *key,
                     SymbolId(u32::try_from(index).expect("fewer than 2 ** 32 symbols")),
                 )
             })
@@ -964,7 +1010,7 @@ impl Merged {
                 })
             })
             .collect();
-        cold.sort_by_key(|place| (place.field, SpanKey::of(place.span), place.kind));
+        cold.sort_by_key(|place| (place.field, places.span(place.span), place.kind));
         cold.dedup();
         let mut found = self.hints;
         last_of_each(&mut found, |hint| hint.at);
@@ -976,10 +1022,15 @@ impl Merged {
                 ty: hint.ty,
             });
         }
-        let symbols = self
-            .symbols
-            .values()
-            .map(|index| known[*index].take().expect("each symbol once").0)
+        let symbols = keys
+            .iter()
+            .map(|(_, index)| known[*index].take().expect("each symbol once").0)
+            .map(|mut fact| {
+                // One computation's facts give a symbol's places in the
+                // order of the files' numbers.
+                fact.declared.sort_by_key(|span| places.span(*span));
+                fact
+            })
             .map(|fact| Symbol {
                 documentation: fact
                     .declared

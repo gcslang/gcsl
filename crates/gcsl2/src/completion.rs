@@ -841,10 +841,14 @@ impl Tables {
 
 /// The member `fact` describes, with its symbols numbered by `id`.
 fn member(fact: &MemberFact, id: &dyn Fn(&SymbolKey) -> Option<SymbolId>) -> Member {
+    // In the order of their symbols, which is that of where they are
+    // declared, with files in the order the request found them.
+    let mut symbols: Vec<SymbolId> = fact.symbols.iter().filter_map(id).collect();
+    symbols.sort_unstable();
     Member {
         name: fact.name.clone(),
         role: fact.role,
-        symbols: fact.symbols.iter().filter_map(id).collect(),
+        symbols,
         ty: fact.ty.clone(),
         signature: fact.signature.as_deref().cloned(),
         origin: match fact.from {

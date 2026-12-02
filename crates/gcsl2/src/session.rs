@@ -40,11 +40,14 @@ use crate::{Analysis, CheckedFile, CheckedModule, Target, checked, load};
 ///
 /// After any edits, each request gives exactly what the matching one-shot
 /// function gives for the same files: the same diagnostics, in the same
-/// order, and the same analysis. Only the [`FileId`]s differ: a file keeps
-/// the one it was first given for as long as the session lives, whatever
-/// is edited, where a one-shot function numbers files in the order it
-/// finds them. A [`SymbolId`](crate::SymbolId) means something only within
-/// one [`Analysis`].
+/// order, and the same analysis, its symbols numbered the same. Only the
+/// [`FileId`]s differ: a file keeps the one it was first given for as long
+/// as the session lives, whatever is edited, where a one-shot function
+/// numbers files in the order it finds them. Nothing a request gives
+/// depends on those numbers: where it chooses between places in different
+/// files, or puts them in order, it follows the order the request found
+/// its files in. A [`SymbolId`](crate::SymbolId) means something only
+/// within one [`Analysis`].
 ///
 /// # Threads
 ///
