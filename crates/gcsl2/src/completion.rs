@@ -195,6 +195,9 @@ struct BlockScope {
     /// file's list.
     parent: Option<usize>,
     names: Vec<Named>,
+    /// For a definition's parameters' scope, what `this` is in it: see
+    /// [`ScopeFact::this`].
+    this: Option<Option<SymbolId>>,
 }
 
 /// A unit's scope.
@@ -427,12 +430,16 @@ impl Tables {
         }
         // A later scope at one place replaces an earlier: it was checked
         // again, or by the computation whose facts win.
-        let mut blocks: HashMap<Span, Vec<gcsl2_check::facts::ScopeName>> = HashMap::new();
+        type Block = (
+            Vec<gcsl2_check::facts::ScopeName>,
+            Option<Option<SymbolKey>>,
+        );
+        let mut blocks: HashMap<Span, Block> = HashMap::new();
         let mut outer: HashMap<ScopeAt, Vec<gcsl2_check::facts::ScopeName>> = HashMap::new();
         for scope in scopes {
             match scope.at {
                 ScopeAt::Block(span) => {
-                    blocks.insert(span, scope.names);
+                    blocks.insert(span, (scope.names, scope.this));
                 }
                 at => outer.entry(at).or_default().extend(scope.names),
             }
@@ -486,11 +493,12 @@ impl Tables {
             scope.directory = unit.directory.as_ref().and_then(id);
         }
         let mut by_file: BTreeMap<FileId, Vec<BlockScope>> = BTreeMap::new();
-        for (span, names) in blocks {
+        for (span, (names, this)) in blocks {
             by_file.entry(span.file).or_default().push(BlockScope {
                 range: span.range,
                 parent: None,
                 names: plain(names),
+                this: this.map(|key| key.as_ref().and_then(id)),
             });
         }
         for scopes in by_file.values_mut() {
@@ -658,9 +666,23 @@ impl Tables {
         if let Some(scopes) = self.blocks.get(&file) {
             let mut at = self.innermost(file, offset);
             let mut origin = Origin::Block;
+            // Whether the innermost definition around the offset has been
+            // found, which decides what `this` is.
+            let mut in_definition = false;
             while let Some(index) = at {
                 let scope = &scopes[index];
                 add(latest(&scope.names, offset, origin), &mut found);
+                // `this`, in a definition called on an object, as a name
+                // its parameters' scope declares: a keyword, which no other
+                // name can be.
+                if let Some(this) = scope.this
+                    && !in_definition
+                {
+                    in_definition = true;
+                    if let Some(symbol) = this {
+                        found.push(("this".into(), symbol, origin));
+                    }
+                }
                 origin = Origin::EnclosingBlock;
                 at = scope.parent;
             }

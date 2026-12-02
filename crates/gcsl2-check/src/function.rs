@@ -1717,6 +1717,9 @@ impl Checker<'_> {
             }
             self.note_scope(inside, false);
         }
+        if let Some(def) = spec.def {
+            self.note_this_in_scope(def, this.as_ref().map(|(this, _)| &this.ty));
+        }
         let scope = self.scopes.scopes.len() - 1;
         self.callables.push(Callable {
             scope,

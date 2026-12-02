@@ -120,6 +120,69 @@ fn typed(asked: &Asked, completions: &Completions) -> String {
 
 // Names in an expression.
 
+/// `this` is offered where it can be written, in a definition called on
+/// an object, with the object's type: a method of an `impl`, a definition
+/// in an object block, as one at the top level of a directory's file is,
+/// and a lambda in either. A definition that is not called on one has
+/// none, even inside one that is.
+#[test]
+fn this_is_offered_in_a_definition_called_on_an_object() {
+    let method = "type Square = { side: Int }
+impl Square {
+    fn area(): Int { ‸ }
+}";
+    let found = one(method).completions();
+    let this = named(&found, "this");
+    assert_eq!(this.role, Some(Role::Parameter));
+    assert_eq!(this.ty.as_ref().map(|ty| &*ty.full), Some("This"));
+    assert!(this.symbol.is_some());
+    let object = one("box = { size = 2; fn double(): Int { [1].map((x) => x * ‸) } }");
+    let found = object.completions();
+    assert_eq!(
+        named(&found, "this").ty.as_ref().map(|ty| &*ty.full),
+        Some("{ size: Int }"),
+        "{}",
+        object.diagnostics()
+    );
+    let directory = one("fn top(): Int { ‸ }");
+    assert_eq!(
+        named(&directory.completions(), "this")
+            .ty
+            .as_ref()
+            .map(|ty| &*ty.full),
+        Some("{}")
+    );
+    for (text, why) in [
+        (
+            "type Square = { side: Int }
+impl Square {
+    static fn unit(): Square { ‸ }
+}",
+            "a `static fn`",
+        ),
+        (
+            "fn outer(): Int {
+    fn inner(): Int { ‸ }
+    1
+}",
+            "a definition in a definition's body",
+        ),
+        (
+            "type Square = { side: Int }
+impl Square {
+    fn area(): Int {
+        fn helper(): Int { ‸ }
+        1
+    }
+}",
+            "a definition in a method's body",
+        ),
+    ] {
+        let found = one(text).completions();
+        assert!(!offers(&found, "this"), "`this` is offered in {why}");
+    }
+}
+
 #[test]
 fn names_visible_in_a_body_nearest_first() {
     let asked = one("base = 10
