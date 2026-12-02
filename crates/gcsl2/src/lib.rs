@@ -126,6 +126,7 @@ fn check_text(sources: &mut SourceMap, name: &str, text: &str) -> gcsl2_check::C
             prelude: (prelude_file, prelude),
             analyze: false,
         },
+        &mut files::Phases::start(),
     );
     let mut checked = declared.check_program(unit, file, Some(&answers));
     let mut diagnostics = parse.diagnostics().to_vec();

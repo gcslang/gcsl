@@ -48,7 +48,7 @@ use gcsl2_diagnostics::FileId;
 use gcsl2_engine::{CutShort, Cx, Cycle, Input, Jobs, Question};
 use gcsl2_syntax::Parse;
 
-use crate::files::{Env, Front, computing};
+use crate::files::{Env, Front, Phases, computing};
 
 /// The program a request loaded: an input, which the request gives once
 /// it has loaded the program, before anything asks what it declares.
@@ -221,9 +221,11 @@ pub(crate) fn declare_and_answer(
     front: &mut Front,
     jobs: &dyn Jobs,
     loaded: Loaded,
+    phases: &mut Phases,
 ) -> (Arc<Declared>, HashMap<Definition, Arc<CheckedDefinition>>) {
     front.set(&Program, Some(Arc::new(loaded)));
     let declared = front.ask(&ProgramDeclared);
+    phases.end(front.env(), "declaring");
     let questions: Vec<CheckDefinition> = declared
         .definitions()
         .into_iter()
@@ -235,6 +237,7 @@ pub(crate) fn declare_and_answer(
         .zip(answers)
         .filter_map(|(question, answer)| Some((question.0, answer?)))
         .collect();
+    phases.end(front.env(), "definitions");
     (declared, answers)
 }
 
