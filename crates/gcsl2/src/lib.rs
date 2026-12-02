@@ -309,8 +309,10 @@ fn finish(
     mut diagnostics: Vec<Diagnostic>,
     program: Option<gcsl2_runtime::ir::Program>,
 ) -> Outcome {
-    let program = match program {
-        Some(program) if !diagnostics.iter().any(Diagnostic::is_error) => Arc::new(program),
+    let graph = match program {
+        Some(program) if !diagnostics.iter().any(Diagnostic::is_error) => {
+            gcsl2_runtime::Graph::new(program)
+        }
         _ => {
             return Outcome {
                 value: None,
@@ -318,7 +320,7 @@ fn finish(
             };
         }
     };
-    match gcsl2_runtime::evaluate(program.clone()) {
+    match graph.evaluate() {
         Ok(value) => Outcome {
             value: Some(value),
             diagnostics,
@@ -327,7 +329,7 @@ fn finish(
             // An error the program threw says its own message, with its
             // `message()` method, unless giving it fails too.
             let message = |error: &gcsl2_runtime::EvalError| {
-                gcsl2_runtime::message(&program, error).unwrap_or_else(|| {
+                graph.message(error).unwrap_or_else(|| {
                     error
                         .error
                         .as_deref()

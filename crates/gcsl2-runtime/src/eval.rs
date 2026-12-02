@@ -46,11 +46,12 @@ use gcsl2_diagnostics::Span;
 
 use crate::error::{ArithError, ErrorKind, EvalError, Sequence, TraceStep};
 use crate::float::Float;
+use crate::graph::Graph;
 use crate::int::Int;
 use crate::ir::{
     ArithOp, ArmTest, BodyId, CmpKind, CmpOp, Coercion, ContainsKind, Dynamic, ExitKind,
-    FieldSource, Fragment, FragmentId, GlobalId, Iterate, JoinKind, ListSource, NodeId, NodeKind,
-    NumKind, Program, Slot, SlotRef, TypeTest,
+    FieldSource, Fragment, FragmentId, Iterate, JoinKind, ListSource, NodeId, NodeKind, NumKind,
+    Program, Slot, SlotRef, TypeTest,
 };
 use crate::key::{Key, KeyFilter};
 use crate::lazy::{Activation, Code, Context, Env, Lazy, State, capture, catcher, within};
@@ -64,25 +65,13 @@ use crate::value::{FieldName, Function, List, Marked, Object, Range, Shape, Valu
 ///
 /// The first error raised while evaluating.
 pub fn evaluate(program: impl Into<Arc<Program>>) -> Result<Value, EvalError> {
-    let program = program.into();
-    #[cfg(feature = "cut-check")]
-    return cut::compare(
-        |cutting| {
-            let mut machine = Machine::new(&program);
-            machine.cutting = cutting;
-            machine.run()
-        },
-        same_outcome,
-        |outcome| format!("{outcome:?}"),
-    );
-    #[cfg(not(feature = "cut-check"))]
-    Machine::new(&program).run()
+    Graph::new(program).evaluate()
 }
 
 /// Whether two evaluations had the same outcome: the same value, as its
 /// debug form shows it, or the same failure, with the same trace.
 #[cfg(feature = "cut-check")]
-fn same_outcome(a: &Result<Value, EvalError>, b: &Result<Value, EvalError>) -> bool {
+pub(crate) fn same_outcome(a: &Result<Value, EvalError>, b: &Result<Value, EvalError>) -> bool {
     match (a, b) {
         (Ok(a), Ok(b)) => a.to_string() == b.to_string(),
         (Err(a), Err(b)) => format!("{a:?}") == format!("{b:?}"),
@@ -91,13 +80,14 @@ fn same_outcome(a: &Result<Value, EvalError>, b: &Result<Value, EvalError>) -> b
 }
 
 /// The message of `error`, an error that was thrown and not caught, as its
-/// `message()` method gives it: `None` if the program has no way to give
-/// it, or giving it fails.
-pub fn message(program: &Program, error: &EvalError) -> Option<String> {
+/// `message()` method gives it, reading `graph`'s values: `None` if the
+/// program has no way to give it, or giving it fails.
+pub(crate) fn message(graph: &Graph, error: &EvalError) -> Option<String> {
+    let program = &**graph.program();
     let (fragment, body) = program.message_body()?;
     let value = *error.error.clone()?;
     let entry = program.fragment(fragment).body(body).entry_node()?;
-    let give = |cutting: bool| {
+    let give = |graph: &Graph, cutting: bool| {
         let (_, env) = run(
             program,
             fragment,
@@ -113,26 +103,26 @@ pub fn message(program: &Program, error: &EvalError) -> Option<String> {
             calls: 0,
             context: None,
         };
-        #[cfg_attr(
-            not(feature = "cut-check"),
-            expect(unused_mut, reason = "set when cutting")
-        )]
-        let mut machine = Machine::resume(program, vec![None; program.global_count()], strand);
-        #[cfg(feature = "cut-check")]
-        {
-            machine.cutting = cutting;
-        }
-        #[cfg(not(feature = "cut-check"))]
-        let _ = cutting;
-        match machine.run() {
+        match Machine::resume(graph, strand, cutting).run() {
             Ok(Value::String(text)) => Some(text.to_string()),
             _ => None,
         }
     };
+    // As for `Graph::evaluate`, the plain run on a graph of its own.
     #[cfg(feature = "cut-check")]
-    return cut::compare(give, Option::eq, |message| format!("{message:?}"));
+    return cut::compare(
+        |cutting| {
+            if cutting {
+                give(graph, true)
+            } else {
+                give(&Graph::new(graph.program().clone()), false)
+            }
+        },
+        Option::eq,
+        |message| format!("{message:?}"),
+    );
     #[cfg(not(feature = "cut-check"))]
-    give(false)
+    give(graph, false)
 }
 
 /// How many steps a failure's trace records: past this, its message would
@@ -494,8 +484,9 @@ pub(crate) struct Strand {
     context: Context,
 }
 
-/// Runs a [`Strand`] of `program`, which it borrows while it runs.
-struct Machine<'p> {
+/// Runs a [`Strand`] of a graph's program, which it borrows while it runs.
+pub(crate) struct Machine<'p> {
+    graph: &'p Graph,
     program: &'p Program,
     tasks: Vec<Task>,
     values: Vec<Value>,
@@ -506,9 +497,6 @@ struct Machine<'p> {
     /// Where the code being run runs: the `try` whose body made it, if
     /// any.
     context: Context,
-    /// The lazy value of each global, once its fragment's root body has
-    /// run: see [`crate::ir`].
-    globals: Vec<Option<Lazy>>,
     /// Whether to cut the strand at every value being computed, and take
     /// the work up again, each time a value's computation begins: see
     /// [`cut`].
@@ -521,23 +509,23 @@ struct Machine<'p> {
 }
 
 impl<'p> Machine<'p> {
-    /// A machine that computes `program`'s value in full.
-    fn new(program: &'p Program) -> Self {
+    /// A machine that computes the value of `graph`'s program in full,
+    /// cutting its strand as [`cut`] says if `cutting` is set and the
+    /// check is built.
+    pub(crate) fn new(graph: &'p Graph, cutting: bool) -> Self {
+        let program = &**graph.program();
         let strand = Strand {
             tasks: vec![Task::Complete, Task::Eval(program.root())],
             values: Vec::new(),
-            envs: Vec::new(),
+            envs: vec![graph.root(program.entry())],
             calls: 0,
             context: None,
         };
-        let mut machine = Self::resume(program, vec![None; program.global_count()], strand);
-        let env = machine.run_root(program.entry());
-        machine.envs.push(env);
-        machine
+        Self::resume(graph, strand, cutting)
     }
 
-    /// A machine that runs `strand`, reading `globals`.
-    fn resume(program: &'p Program, globals: Vec<Option<Lazy>>, strand: Strand) -> Self {
+    /// A machine that runs `strand`, reading `graph`'s values.
+    fn resume(graph: &'p Graph, strand: Strand, cutting: bool) -> Self {
         let Strand {
             tasks,
             values,
@@ -545,47 +533,24 @@ impl<'p> Machine<'p> {
             calls,
             context,
         } = strand;
+        #[cfg(not(feature = "cut-check"))]
+        let _ = cutting;
         Self {
-            program,
+            graph,
+            program: graph.program(),
             tasks,
             values,
             envs,
             calls,
             context,
-            globals,
             #[cfg(feature = "cut-check")]
-            cutting: false,
+            cutting,
             #[cfg(feature = "cut-check")]
             cut_due: false,
         }
     }
 
-    /// Runs `fragment`'s root body, which is run once, at the top level,
-    /// and keeps the lazy values of its slots that are globals. The rest of
-    /// its slots are kept by what reads them. Returns what its entry node,
-    /// if it has one, can read.
-    fn run_root(&mut self, fragment: FragmentId) -> Env {
-        let program = self.program;
-        let (slots, env) = run(program, fragment, BodyId::ROOT, Vec::new(), &[], &None);
-        for (global, slot) in program.fragment_globals(fragment) {
-            self.globals[global.index()] = Some(slots[slot.index()].clone());
-        }
-        env
-    }
-
-    /// The lazy value of `global`, after running its fragment's root body
-    /// if this is the first of its globals read.
-    fn global(&mut self, global: GlobalId) -> Lazy {
-        if let Some(lazy) = &self.globals[global.index()] {
-            return lazy.clone();
-        }
-        self.run_root(self.program.global(global).fragment);
-        self.globals[global.index()]
-            .clone()
-            .expect("running a fragment's root body makes its globals")
-    }
-
-    fn run(mut self) -> Result<Value, EvalError> {
+    pub(crate) fn run(mut self) -> Result<Value, EvalError> {
         loop {
             #[cfg(feature = "cut-check")]
             if std::mem::take(&mut self.cut_due) && self.cutting {
@@ -1715,7 +1680,7 @@ impl<'p> Machine<'p> {
             // needs itself, are found as for a slot.
             NodeKind::Global(global) => {
                 let global = self.program.linked(self.env().fragment, *global);
-                let lazy = self.global(global);
+                let lazy = self.graph.global(global);
                 self.force_at(&lazy, Some(code.node(id).span));
             }
             &NodeKind::Bind(function, this) => {
@@ -2429,7 +2394,7 @@ pub(crate) mod cut {
     /// Runs `evaluate` twice, without cutting and with, and panics unless
     /// both give the same outcome, as `same` compares them. Gives the
     /// first.
-    pub(super) fn compare<T>(
+    pub(crate) fn compare<T>(
         evaluate: impl Fn(bool) -> T,
         same: impl Fn(&T, &T) -> bool,
         shown: impl Fn(&T) -> String,
@@ -2595,7 +2560,7 @@ fn rebase(tasks: &mut [Task], (values, envs, calls): (usize, usize, usize), up: 
 /// that can read it. Returns its slots, each pending one holding what its
 /// initializer can read, and what its entry node can read. Its values are
 /// made in `context`.
-fn run(
+pub(crate) fn run(
     program: &Program,
     fragment: FragmentId,
     body: BodyId,
