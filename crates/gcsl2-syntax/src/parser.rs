@@ -63,6 +63,56 @@
 //!
 //! A range's `..` needs no spaces, as in `0..n`. Inside an index's
 //! brackets, either end of a range can be left out: `xs[2..]`, `xs[..2]`.
+//!
+//! # Recovery
+//!
+//! In an editor, code is unfinished most of the time: `f(` has been typed
+//! and its `)` not yet. An unfinished construct loses at most itself: the
+//! statements and declarations after it parse as they would if it were
+//! finished, so a tool still sees the rest of the file. Recovery only
+//! changes what happens once an error has been found, and input with no
+//! error parses as it would without it. It rests on these:
+//!
+//! - **What closes what.** Before parsing, [`Brackets`] matches the
+//!   brackets as a stack, as the lexer has matched each interpolation
+//!   already, and finds which no token closes.
+//! - **A closer that belongs to an enclosing bracket** ends the brackets
+//!   inside that one, with an error, and is left for the bracket it closes.
+//!   It is never skipped to find the inner one's closer, which took the
+//!   rest of the file. `>` is an operator too, so it ends nothing it does
+//!   not close.
+//! - **A line that starts a declaration** ends a `(`, `[`, `<` or
+//!   interpolation it is in: `fn`, `let`, `mut`, `static fn`, and `type`,
+//!   `impl`, `import` and `export` where they start one. None can be part
+//!   of an expression, so such a line is an error there. Where an operand
+//!   or a field's name is expected, such a line is left for the
+//!   declaration, so `let y = 1 +`, `obj.` or `x =` at the end of a line
+//!   loses only itself.
+//! - **Indentation**, which means nothing in correct code, is evidence of
+//!   where a bracket that nothing closes should have ended: a line indented
+//!   no deeper than the line the bracket opened on ends it. Only a bracket
+//!   the first pass found unclosed is ended this way, so it can change
+//!   nothing in input whose brackets all close.
+//! - **An interpolation the lexer closes** is followed by its string's
+//!   text, so only its own closer ends it: the brackets outside it do not
+//!   count inside it.
+//! - **A string never closed** is ended at the end of its line by the
+//!   lexer; see [`crate::lexer`].
+//!
+//! Each error is reported once, where the missing thing was expected: at
+//! the token found instead, if it is on the line, and otherwise at the end
+//! of the line, as `obj.` with nothing after it is. A bracket, definition
+//! or binding reported unfinished at the end of its line is not reported
+//! again for the contents, body or value it has yet to have. Text skipped
+//! after an error passes over a bracket to its closer, but the rest of a
+//! statement skipped stops at the end of its line inside a bracket that
+//! nothing closes.
+//!
+//! A `}` meant for an outer block can still close an inner one left open,
+//! as in a `match` whose last arm is unfinished: the brackets then balance,
+//! so neither the first pass nor indentation can tell. The outer block is
+//! then the one reported unclosed, and a line indented as a declaration
+//! after it ends it, so the declarations after it are kept.
 
 use std::cell::Cell;
 
