@@ -1223,8 +1223,6 @@ pub struct Fragment {
     bodies: Vec<Body>,
     /// Whether each node's value, computed in full, can fail.
     fails: Vec<bool>,
-    /// The globals that are slots of its root body.
-    globals: Vec<(GlobalId, Slot)>,
 }
 
 impl Fragment {
@@ -1242,11 +1240,6 @@ impl Fragment {
     pub fn node_fails(&self, id: NodeId) -> bool {
         self.fails[id.0 as usize]
     }
-
-    /// The globals that are slots of its root body, with their slots.
-    pub fn globals(&self) -> &[(GlobalId, Slot)] {
-        &self.globals
-    }
 }
 
 /// A program the evaluator can run: fragments, one of which is the entry,
@@ -1257,7 +1250,13 @@ impl Fragment {
 /// is given operands of the kinds it names. The evaluator relies on that.
 #[derive(Clone, Debug)]
 pub struct Program {
-    fragments: Vec<Fragment>,
+    /// Its fragments, which a program built apart can share: see
+    /// [`ProgramBuilder::finish_linked`].
+    fragments: Vec<Arc<Fragment>>,
+    /// The globals that are slots of each fragment's root body, with their
+    /// slots, by fragment: a program's own, so that a fragment can be
+    /// shared.
+    fragment_globals: Vec<Vec<(GlobalId, Slot)>>,
     entry: FragmentId,
     root: NodeId,
     globals: Vec<Global>,
@@ -1286,6 +1285,12 @@ impl Program {
     /// The fragment `id` identifies.
     pub fn fragment(&self, id: FragmentId) -> &Fragment {
         &self.fragments[id.index()]
+    }
+
+    /// The globals that are slots of fragment `id`'s root body, with their
+    /// slots.
+    pub fn fragment_globals(&self, id: FragmentId) -> &[(GlobalId, Slot)] {
+        &self.fragment_globals[id.index()]
     }
 
     /// Body `body` of fragment `fragment`.
@@ -1335,7 +1340,7 @@ impl Program {
     /// no type declaration and no conversion of its tables. Such a fragment
     /// can be linked into another program, as a definition checked alone
     /// is: see [`ProgramBuilder::finish_linked`].
-    pub fn alone(&self) -> Option<&Fragment> {
+    pub fn alone(&self) -> Option<&Arc<Fragment>> {
         let alone = self.fragments.len() == 1
             && self.globals.is_empty()
             && self.types.is_empty()
@@ -2165,7 +2170,7 @@ impl ProgramBuilder {
     ///
     /// As [`finish`](Self::finish) does, and if `linked` does not give a
     /// fragment for each such global.
-    pub fn finish_linked(mut self, root: NodeId, linked: Vec<(Fragment, Slot)>) -> Program {
+    pub fn finish_linked(mut self, root: NodeId, linked: Vec<(Arc<Fragment>, Slot)>) -> Program {
         assert_eq!(self.open.len(), 1, "every body must be ended");
         debug_assert_eq!(self.trials, 0, "every checkpoint is gone back to or kept");
         let root_body = self.node_bodies[root.0 as usize];
@@ -2211,7 +2216,6 @@ impl ProgramBuilder {
                 nodes: Vec::new(),
                 bodies: Vec::with_capacity(*bodies as usize),
                 fails: Vec::new(),
-                globals: Vec::new(),
             })
             .collect();
         // A chunk at a time, each let go once its nodes are moved; each
@@ -2254,6 +2258,8 @@ impl ProgramBuilder {
             fragments[self.fragments[index] as usize].bodies.push(made);
         }
         let fragment_of = |id: BodyId| FragmentId(self.fragments[id.index()]);
+        let mut fragments: Vec<Arc<Fragment>> = fragments.into_iter().map(Arc::new).collect();
+        let mut fragment_globals = vec![Vec::new(); fragments.len()];
         let mut linked = linked.into_iter();
         let globals: Vec<Global> = self
             .globals
@@ -2265,13 +2271,14 @@ impl ProgramBuilder {
                         .next()
                         .expect("a fragment is given for each global built apart");
                     fragments.push(fragment);
+                    fragment_globals.push(Vec::new());
                     let id =
                         u32::try_from(fragments.len() - 1).expect("fewer than 2 ** 32 fragments");
                     (FragmentId(id), slot)
                 } else {
                     (fragment_of(made.root), made.slot)
                 };
-                fragments[fragment.index()].globals.push((
+                fragment_globals[fragment.index()].push((
                     GlobalId(u32::try_from(index).expect("fewer than 2 ** 32 globals")),
                     slot,
                 ));
@@ -2284,6 +2291,7 @@ impl ProgramBuilder {
         );
         Program {
             fragments,
+            fragment_globals,
             entry: fragment_of(root_body),
             root,
             globals,

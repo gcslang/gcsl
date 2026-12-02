@@ -502,7 +502,7 @@ impl Checker {
                             .as_ref()
                             .expect("a definition read through a global has a body");
                         let fragment = program.alone().expect("only a fragment alone is linked");
-                        (fragment.clone(), *slot)
+                        (Arc::clone(fragment), *slot)
                     })
                     .collect();
                 Some(self.builder.finish_linked(node, linked))

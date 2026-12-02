@@ -457,7 +457,7 @@ impl<'p> Machine<'p> {
     fn run_root(&mut self, fragment: FragmentId) -> Env<'p> {
         let program = self.program;
         let (slots, env) = run(program, fragment, BodyId::ROOT, Vec::new(), &[], &None);
-        for (global, slot) in program.fragment(fragment).globals() {
+        for (global, slot) in program.fragment_globals(fragment) {
             self.globals[global.index()] = Some(slots[slot.index()].clone());
         }
         env
