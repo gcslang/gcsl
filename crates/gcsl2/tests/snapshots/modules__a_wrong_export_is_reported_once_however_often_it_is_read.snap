@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/modules.rs
+assertion_line: 659
+expression: "failure(&files, \"/proj/main.gcsl\")"
+---
+error: `lib/other` declares no `w`
+  ╭▸ /proj/lib/a.gcsl:1:8
+  │
+1 │ export w from lib/other
+  │        ━
+  │
+  ╰ note: an import gives what a directory's own files declare publicly: not its submodules, nor what is declared with `let`

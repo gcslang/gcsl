@@ -1,0 +1,21 @@
+---
+source: crates/gcsl2/tests/modules.rs
+assertion_line: 677
+expression: "failure(&files, \"/proj/lib/a.gcsl\")"
+---
+error: `lib/other` declares no `w`
+  ╭▸ /proj/lib/a.gcsl:1:8
+  │
+1 │ export w from lib/other
+  │        ━
+  │
+  ╰ note: an import gives what a directory's own files declare publicly: not its submodules, nor what is declared with `let`
+
+error: `lib` is used as a value while it is being checked
+  ╭▸ /proj/lib/b.gcsl:3:5
+  │
+3 │ y = lib
+  │     ━━━
+  │
+  ├ note: a directory's object is made once its files are checked, and one of them needs this
+  ╰ help: read the name you need through it, as in `helpers.join`, which can be done while it is being checked

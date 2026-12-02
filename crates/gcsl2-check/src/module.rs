@@ -326,9 +326,10 @@ pub(crate) struct UnitState {
     /// Its scope, while it is not on the stack.
     pub(crate) scope: Option<Scope>,
     pub(crate) progress: Progress,
-    /// The slot holding its object, once it is checked, unless it is
-    /// wrong, and the object's type.
-    pub(crate) object: Option<(SlotAt, crate::Ty)>,
+    /// Its object, once it is made: the slot holding it and its type,
+    /// unless it is wrong, as when an `export` is, which has been
+    /// reported then, once.
+    pub(crate) object: Option<Option<(SlotAt, crate::Ty)>>,
     /// Whether its object is being made: then what its `export`s share
     /// needs the object itself.
     pub(crate) making: bool,
@@ -911,7 +912,7 @@ impl Checker<'_> {
         self.leave_chain(entered);
         self.resume(suspended);
         self.unit_log.push(Logged::Made(id));
-        self.units[id.index()].object = made;
+        self.units[id.index()].object = Some(made);
     }
 
     /// Gives each of `exports`, the bindings an `export` made, the value of
@@ -1408,10 +1409,12 @@ impl Checker<'_> {
         }
         let state = &self.units[unit.index()];
         match &state.object {
-            Some((slot, ty)) => {
+            Some(Some((slot, ty))) => {
                 let (slot, ty) = (*slot, ty.clone());
                 Typed::new(self.load(slot, span), ty)
             }
+            // Made, and wrong, which was reported when it was made.
+            Some(None) => Typed::ERROR,
             None if state.progress == Progress::Checking => {
                 self.report(
                     Diagnostic::error(
