@@ -66,6 +66,10 @@ impl Checker<'_> {
                 let statements: Vec<_> = block.statements().collect();
                 let span = self.span(block.syntax());
                 self.scopes.push();
+                if self.recorder.is_some() {
+                    let inside = self.inside_braces(block.syntax());
+                    self.note_scope(inside, true);
+                }
                 let typed = self.block(&statements, span, control);
                 self.pop_scope();
                 typed
@@ -243,26 +247,29 @@ impl Checker<'_> {
             let key_span = self.span(key_expr.syntax());
             return self.computed_field(&object, &key, key_span, span);
         }
+        let optional = field.question_dot().is_some();
         let (Some(object), Some(name_ref)) = (field.object(), field.field()) else {
             if let Some(object) = field.object() {
-                self.expr(&object);
+                let typed = self.expr(&object);
+                self.note_receiver(&object, &typed.ty, optional);
             }
             return Typed::ERROR;
         };
         // A name of an imported directory is read from it directly, which
         // works while it is being checked.
-        if field.question_dot().is_none()
-            && let Some(unit) = self.imported_unit(&object)
-        {
+        if !optional && let Some(unit) = self.imported_unit(&object) {
+            self.note_receiver(&object, &Ty::Error, false);
             let Some(member) = name_ref.text() else {
                 return Typed::ERROR;
             };
             let span = self.span(name_ref.syntax());
             return self.unit_member(unit, &member, span);
         }
-        let Some(object) = self.operand(&object) else {
+        let object_expr = object;
+        let Some(object) = self.operand(&object_expr) else {
             return Typed::ERROR;
         };
+        self.note_receiver(&object_expr, &object.ty, optional);
         let Some(field_name) = name_ref.text() else {
             return Typed::ERROR;
         };

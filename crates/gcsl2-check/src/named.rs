@@ -479,6 +479,10 @@ impl Checker<'_> {
                 continue;
             }
             self.scopes.push();
+            if self.recorder.is_some() {
+                let span = self.span(decl.syntax());
+                self.note_scope(span, false);
+            }
             self.declare_type_params(&def.params, decl.type_params().as_ref());
             let target = match decl.ty() {
                 Some(ty) => self.type_expr(&ty, true).unwrap_or(Ty::Error),
@@ -1314,6 +1318,7 @@ impl Checker<'_> {
         let Some(ty) = ty else {
             return Typed::ERROR;
         };
+        self.note_expected(&Expr::Block(block.clone()), &ty);
         let shown = expr.target().map_or_else(
             || ty.to_string(),
             |target| target.syntax().text().to_string(),

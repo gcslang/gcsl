@@ -1,0 +1,1694 @@
+//! What can be written at a place in a file, for a tool's completion: see
+//! [`Analysis::completions`].
+//!
+//! The core answers what a place means and what could be written there;
+//! a tool filters what it gives by what has been typed, ranks it, and
+//! decides what text to insert. The query reads the file's text again,
+//! parsed, to tell what kind of place the offset is, since an analysis
+//! holds no syntax, and answers from what checking recorded:
+//!
+//! - **Scopes:** each scope inside a file, by where its names can be
+//!   used, with the names it declares and where each can be used from;
+//!   each unit's names, with which are private to which file; the units
+//!   each file's directory is inside, and imports, and the prelude's and
+//!   built-in types' names. See [`gcsl2_check::facts::ScopeFact`].
+//!
+//! The parser keeps what is unfinished in the tree: an unclosed bracket
+//! loses at most itself, and `obj.` with nothing after it is a field read
+//! with no name. So the query answers in code being written, as far as
+//! checking could make sense of the code around the place.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+use gcsl2_check::facts::{
+    CasesFact, ExpectedFact, MemberFact, MemberFrom, Receiver, ReceiverFact, ScopeAt, ScopeFact,
+    SymbolKey, UnitFact,
+};
+use gcsl2_diagnostics::{FileId, SourceMap, Span, TextRange, TextSize};
+use gcsl2_syntax::{SyntaxKind, SyntaxNode, SyntaxToken};
+
+use crate::analysis::{Analysis, Role, Signature, SymbolId, TypeText};
+
+/// What can be written at a place: what [`Analysis::completions`] gives.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Completions {
+    /// What kind of place it is.
+    pub place: Place,
+    /// The part of a name already typed at the offset, from the name's
+    /// start to the offset, which may be empty: what a tool replaces. The
+    /// candidates are not filtered by it.
+    pub typed: Span,
+    /// What could be written there, each once. Names are in the order a
+    /// lookup would find them, nearest first.
+    pub candidates: Vec<Candidate>,
+}
+
+/// What kind of place an offset is, for completion.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Place {
+    /// After `value.` or `value?.`, whose span is `receiver`: the fields
+    /// and methods of the value's type there, or what a directory shares.
+    Member {
+        /// The value before the dot.
+        receiver: Span,
+    },
+    /// After a type's name and a dot, as in `Version.`, or a dot after a
+    /// value that is a type: what a type allows, its `static fn`s and the
+    /// methods called through it.
+    TypeMember {
+        /// The type before the dot.
+        receiver: Span,
+    },
+    /// After `Enum::`: the enum's members visible there.
+    EnumMember {
+        /// The enum's name, before `::`.
+        family: Span,
+    },
+    /// A name in an expression: every name visible there.
+    Name,
+    /// A name in a type: the types and type parameters visible there.
+    TypeName,
+    /// Inside a call's parentheses, where an argument can begin: the
+    /// parameters not given yet, and every name visible there.
+    Argument {
+        /// The call.
+        call: Span,
+    },
+    /// At the start of a statement of an object block that has to fit a
+    /// known type: the type's fields the block has not written yet, and
+    /// every name visible there.
+    Field {
+        /// The block.
+        block: Span,
+    },
+    /// At the start of an arm of a `match`: the cases it has not handled.
+    MatchArm {
+        /// The `match`.
+        expr: Span,
+    },
+    /// At the start of an arm of a `catch`: the errors its `try` can throw
+    /// that no arm handles.
+    CatchArm {
+        /// The `try`.
+        expr: Span,
+    },
+    /// In an `import` or `export`, after `import ` and before `from`: the
+    /// names the directory it names shares.
+    ImportName {
+        /// The path after `from`.
+        path: Span,
+    },
+    /// In the path of an `import` or `export`: the directories of the
+    /// module.
+    ImportPath,
+    /// A place where nothing can be offered: in a comment, a string or a
+    /// number, where a name is being declared, or after a dot on a value
+    /// whose type is not known.
+    Nothing,
+}
+
+/// Something that could be written at a place.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Candidate {
+    /// What is written: a name, or, for a case of a `match`, a type.
+    pub name: Arc<str>,
+    /// What it is, if it is a symbol, a field or a method.
+    pub role: Option<Role>,
+    /// Its type, in full and widened, if it is known: for a member, its
+    /// type on the value at the place.
+    pub ty: Option<TypeText>,
+    /// For a callable, its signature.
+    pub signature: Option<Signature>,
+    /// Its documentation, if it has any.
+    pub documentation: Option<String>,
+    /// The symbol it is, if it is one, which the other queries of the
+    /// analysis can be asked about: for a field, the first place it could
+    /// have been written.
+    pub symbol: Option<SymbolId>,
+    /// For a field that could have been written in several places, the
+    /// others.
+    pub more: Vec<SymbolId>,
+    /// Where it comes from, for ranking.
+    pub origin: Origin,
+}
+
+/// Where a candidate comes from, in the terms that matter for ranking.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Origin {
+    /// Declared in the innermost scope around the place: its block, or a
+    /// definition's parameters, a loop's names or a `catch`'s.
+    Block,
+    /// Declared in a scope further out in the file.
+    EnclosingBlock,
+    /// Declared in the file's directory, by this file or another.
+    Directory,
+    /// Declared in a directory above the file's.
+    DirectoryAbove,
+    /// Made by an `import`.
+    Imported,
+    /// Declared by a prelude: the language's, or one a host gives files
+    /// of an extension.
+    Prelude,
+    /// A built-in type.
+    BuiltIn,
+    /// A field of the value's type.
+    Field,
+    /// A method from the `impl` at `span`, which is written where the
+    /// value's type or the method's trait is, unless `extension` is set.
+    Method {
+        /// The `impl`, from `impl` to its type.
+        span: Span,
+        /// Whether it is an extension's: written elsewhere, and found
+        /// only where its directory is in scope.
+        extension: bool,
+    },
+    /// A member of a trait the value's type is, or is bounded by.
+    TraitMember,
+    /// A name a directory shares.
+    Shared,
+    /// A parameter of the call not given yet.
+    Parameter,
+    /// A field of the type the block has to fit, not written yet.
+    ExpectedField,
+    /// A case a `match` has not handled, or an error a `catch` has not.
+    Case,
+}
+
+/// A name declared in a scope, as the analysis keeps it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct Named {
+    name: Arc<str>,
+    symbol: SymbolId,
+    /// Where it can be used from, in the file it is declared in.
+    from: Option<TextSize>,
+    /// In a unit's scope, the file it is private to.
+    private: Option<FileId>,
+}
+
+/// A scope inside a file.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct BlockScope {
+    /// Where its names can be used.
+    range: TextRange,
+    /// The innermost scope of the file around it, by its place in the
+    /// file's list.
+    parent: Option<usize>,
+    names: Vec<Named>,
+}
+
+/// A unit's scope.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+struct UnitScope {
+    /// How diagnostics name it.
+    name: Arc<str>,
+    is_directory: bool,
+    parent: Option<u32>,
+    imports: BTreeMap<FileId, Vec<u32>>,
+    preludes: BTreeMap<FileId, u32>,
+    directory: Option<SymbolId>,
+    names: Vec<Named>,
+}
+
+/// What a `match` or a `catch` has not handled.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct Cases {
+    cases: Vec<Case>,
+    has_else: bool,
+}
+
+/// A case a `match` or a `catch` has not handled.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct Case {
+    written: Arc<str>,
+    ty: TypeText,
+    symbol: Option<SymbolId>,
+    open: bool,
+}
+
+/// What every computation recorded for completion, merged in the order
+/// added: see [`Tables::new`].
+#[derive(Default)]
+pub(crate) struct Recorded {
+    pub(crate) scopes: Vec<ScopeFact>,
+    pub(crate) units: Vec<UnitFact>,
+    pub(crate) receivers: Vec<ReceiverFact>,
+    pub(crate) expected: Vec<ExpectedFact>,
+    pub(crate) cases: Vec<CasesFact>,
+}
+
+impl Recorded {
+    /// Adds what `facts` recorded, taking it from them.
+    pub(crate) fn add(&mut self, facts: &mut gcsl2_check::facts::Facts) {
+        self.scopes.append(&mut facts.scopes);
+        self.units.append(&mut facts.units);
+        self.receivers.append(&mut facts.receivers);
+        self.expected.append(&mut facts.expected);
+        self.cases.append(&mut facts.cases);
+    }
+}
+
+/// A member of a value read with a dot, as the analysis keeps it.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct Member {
+    name: Arc<str>,
+    role: Role,
+    symbols: Vec<SymbolId>,
+    ty: Option<TypeText>,
+    signature: Option<Signature>,
+    origin: Origin,
+}
+
+/// The fields of a type an object block has to fit.
+type Fields = Arc<[Member]>;
+
+/// What a value read with a dot has.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Has {
+    Members(Arc<[Member]>),
+    Unit(u32),
+}
+
+/// A value read with a dot.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct ReadWithDot {
+    range: TextRange,
+    of_type: bool,
+    has: Has,
+}
+
+/// What an analysis keeps for completion: see the [module](self).
+#[derive(Debug, Default)]
+pub(crate) struct Tables {
+    /// Each file's values read with a dot, in order of where they are.
+    receivers: BTreeMap<FileId, Vec<ReadWithDot>>,
+    /// Each file's scopes, in order of where they start, outer first.
+    blocks: BTreeMap<FileId, Vec<BlockScope>>,
+    /// Each unit's scope, by its number.
+    units: BTreeMap<u32, UnitScope>,
+    /// The unit of each file.
+    unit_of: BTreeMap<FileId, u32>,
+    prelude: Vec<Named>,
+    builtins: Vec<Named>,
+    /// Each file's object blocks that have to fit a known type, with the
+    /// type's fields, in order of where they are.
+    expected: BTreeMap<FileId, Vec<(TextRange, Fields)>>,
+    /// What each file's `match`es and `catch`es have not handled, by
+    /// where each `match` or `try` is, in order.
+    cases: BTreeMap<FileId, Vec<(TextRange, Cases)>>,
+    /// Where each import path in each file leads, in order.
+    targets: BTreeMap<FileId, Vec<(TextRange, u32)>>,
+}
+
+impl Tables {
+    /// The tables of what `recorded`, merged from every computation in
+    /// the order added, with symbols numbered by `id`.
+    pub(crate) fn new(recorded: Recorded, id: &dyn Fn(&SymbolKey) -> Option<SymbolId>) -> Self {
+        let Recorded {
+            scopes,
+            units,
+            receivers,
+            expected,
+            cases,
+        } = recorded;
+        let mut tables = Self::default();
+        // A later fact about one place replaces an earlier one.
+        let mut latest: HashMap<Span, Arc<[Member]>> = HashMap::new();
+        for fact in expected {
+            let fields = fact
+                .fields
+                .iter()
+                .map(|field| self::member(field, id))
+                .collect();
+            latest.insert(fact.block, fields);
+        }
+        for (span, fields) in latest {
+            tables
+                .expected
+                .entry(span.file)
+                .or_default()
+                .push((span.range, fields));
+        }
+        let mut latest: HashMap<Span, Cases> = HashMap::new();
+        for fact in cases {
+            let cases = fact
+                .cases
+                .into_iter()
+                .map(|case| Case {
+                    written: case.written,
+                    ty: case.ty,
+                    symbol: case.symbol.as_ref().and_then(id),
+                    open: case.open,
+                })
+                .collect();
+            latest.insert(
+                fact.at,
+                Cases {
+                    cases,
+                    has_else: fact.has_else,
+                },
+            );
+        }
+        for (span, cases) in latest {
+            tables
+                .cases
+                .entry(span.file)
+                .or_default()
+                .push((span.range, cases));
+        }
+        for unit in &units {
+            for (path, target) in &unit.targets {
+                tables
+                    .targets
+                    .entry(path.file)
+                    .or_default()
+                    .push((path.range, *target));
+            }
+        }
+        for found in tables.expected.values_mut() {
+            found.sort_by_key(|(range, _)| (range.start(), range.end()));
+        }
+        for found in tables.cases.values_mut() {
+            found.sort_by_key(|(range, _)| (range.start(), range.end()));
+        }
+        for found in tables.targets.values_mut() {
+            found.sort_by_key(|(range, _)| (range.start(), range.end()));
+            found.dedup();
+        }
+        // A later fact about one value replaces an earlier one. Lists of
+        // members shared by many values are made once, and lists that are
+        // the same, as computations that each checked values of one type
+        // make, are one. Each list is held while the lists are made, so
+        // that no other takes its place in memory.
+        type Made = (Arc<[MemberFact]>, Arc<[Member]>);
+        let mut shared: HashMap<*const [MemberFact], Made> = HashMap::new();
+        let mut same: HashSet<Arc<[Member]>> = HashSet::new();
+        let mut latest: HashMap<Span, (bool, Has)> = HashMap::new();
+        for fact in receivers {
+            let has = match &fact.receiver {
+                Receiver::Unit(unit) => Has::Unit(*unit),
+                Receiver::Members(members) => Has::Members(
+                    shared
+                        .entry(Arc::as_ptr(members))
+                        .or_insert_with(|| {
+                            let made: Arc<[Member]> = members
+                                .iter()
+                                .map(|member| self::member(member, id))
+                                .collect();
+                            let made = match same.get(&made) {
+                                Some(known) => known.clone(),
+                                None => {
+                                    same.insert(made.clone());
+                                    made
+                                }
+                            };
+                            (members.clone(), made)
+                        })
+                        .1
+                        .clone(),
+                ),
+            };
+            latest.insert(fact.span, (fact.of_type, has));
+        }
+        drop(shared);
+        for (span, (of_type, has)) in latest {
+            tables
+                .receivers
+                .entry(span.file)
+                .or_default()
+                .push(ReadWithDot {
+                    range: span.range,
+                    of_type,
+                    has,
+                });
+        }
+        for receivers in tables.receivers.values_mut() {
+            receivers.sort_by_key(|receiver| (receiver.range.start(), receiver.range.end()));
+        }
+        // A later scope at one place replaces an earlier: it was checked
+        // again, or by the computation whose facts win.
+        let mut blocks: HashMap<Span, Vec<gcsl2_check::facts::ScopeName>> = HashMap::new();
+        let mut outer: HashMap<ScopeAt, Vec<gcsl2_check::facts::ScopeName>> = HashMap::new();
+        for scope in scopes {
+            match scope.at {
+                ScopeAt::Block(span) => {
+                    blocks.insert(span, scope.names);
+                }
+                at => outer.entry(at).or_default().extend(scope.names),
+            }
+        }
+        // A block's names come from one computation, each once; those of a
+        // scope around files, from several.
+        let plain = |names: Vec<gcsl2_check::facts::ScopeName>| -> Vec<Named> {
+            names
+                .into_iter()
+                .filter_map(|name| {
+                    Some(Named {
+                        symbol: id(&name.symbol)?,
+                        name: name.name,
+                        from: name.from,
+                        private: name.private,
+                    })
+                })
+                .collect()
+        };
+        let named = |names: Vec<gcsl2_check::facts::ScopeName>| -> Vec<Named> {
+            gcsl2_check::facts::once_each(names)
+                .into_iter()
+                .filter_map(|name| {
+                    Some(Named {
+                        symbol: id(&name.symbol)?,
+                        name: name.name,
+                        from: name.from,
+                        private: name.private,
+                    })
+                })
+                .collect()
+        };
+        for (at, names) in outer {
+            match at {
+                ScopeAt::BuiltIn => tables.builtins = named(names),
+                ScopeAt::Prelude => tables.prelude = named(names),
+                ScopeAt::Unit(unit) => tables.units.entry(unit).or_default().names = named(names),
+                ScopeAt::Block(_) => {}
+            }
+        }
+        for unit in units {
+            for file in &unit.files {
+                tables.unit_of.insert(*file, unit.id);
+            }
+            let scope = tables.units.entry(unit.id).or_default();
+            scope.name = unit.name;
+            scope.is_directory = unit.is_directory;
+            scope.parent = unit.parent;
+            scope.imports = unit.imports.into_iter().collect();
+            scope.preludes = unit.preludes.into_iter().collect();
+            scope.directory = unit.directory.as_ref().and_then(id);
+        }
+        let mut by_file: BTreeMap<FileId, Vec<BlockScope>> = BTreeMap::new();
+        for (span, names) in blocks {
+            by_file.entry(span.file).or_default().push(BlockScope {
+                range: span.range,
+                parent: None,
+                names: plain(names),
+            });
+        }
+        for scopes in by_file.values_mut() {
+            scopes.sort_by_key(|scope| (scope.range.start(), std::cmp::Reverse(scope.range.end())));
+            // Scopes nest: each is inside the last one still open that
+            // holds it.
+            let mut open: Vec<usize> = Vec::new();
+            for index in 0..scopes.len() {
+                let range = scopes[index].range;
+                while let Some(&top) = open.last() {
+                    if scopes[top].range.contains_range(range) {
+                        break;
+                    }
+                    open.pop();
+                }
+                scopes[index].parent = open.last().copied();
+                open.push(index);
+            }
+        }
+        tables.blocks = by_file;
+        tables
+    }
+
+    /// The value read with a dot at exactly `range` in `file`, if one is.
+    fn receiver(&self, file: FileId, range: TextRange) -> Option<&ReadWithDot> {
+        let receivers = self.receivers.get(&file)?;
+        let index = receivers
+            .binary_search_by_key(&(range.start(), range.end()), |receiver| {
+                (receiver.range.start(), receiver.range.end())
+            })
+            .ok()?;
+        Some(&receivers[index])
+    }
+
+    /// The names unit `unit` shares: those its files declare publicly,
+    /// and, if `members` is set, the members of enums it declares, which
+    /// are written after their enum's name and `::`.
+    fn shared(&self, unit: u32, members: bool) -> impl Iterator<Item = &Named> {
+        self.units
+            .get(&unit)
+            .into_iter()
+            .flat_map(|scope| scope.names.iter())
+            .filter(move |named| named.private.is_none() && named.name.contains("::") == members)
+    }
+
+    /// The units the file `file` imports, in order of their numbers.
+    fn imports_of(&self, file: FileId) -> Vec<u32> {
+        self.unit_of
+            .get(&file)
+            .and_then(|unit| self.units.get(unit)?.imports.get(&file).cloned())
+            .unwrap_or_default()
+    }
+
+    /// The unit whose directory is `symbol`, if one is.
+    fn unit_of_directory(&self, symbol: SymbolId) -> Option<u32> {
+        self.units
+            .iter()
+            .find(|(_, scope)| scope.directory == Some(symbol))
+            .map(|(unit, _)| *unit)
+    }
+
+    /// The fields of the type the object block at exactly `range` in
+    /// `file` has to fit, if it has to fit one.
+    fn expected(&self, file: FileId, range: TextRange) -> Option<&Arc<[Member]>> {
+        let found = self.expected.get(&file)?;
+        let index = found
+            .binary_search_by_key(&(range.start(), range.end()), |(at, _)| {
+                (at.start(), at.end())
+            })
+            .ok()?;
+        Some(&found[index].1)
+    }
+
+    /// What the `match`, or the `try` whose `catch` it is, at exactly
+    /// `range` in `file`, has not handled.
+    fn cases(&self, file: FileId, range: TextRange) -> Option<&Cases> {
+        let found = self.cases.get(&file)?;
+        let index = found
+            .binary_search_by_key(&(range.start(), range.end()), |(at, _)| {
+                (at.start(), at.end())
+            })
+            .ok()?;
+        Some(&found[index].1)
+    }
+
+    /// The unit the import path at exactly `range` in `file` leads to, if
+    /// it leads to one.
+    fn target(&self, file: FileId, range: TextRange) -> Option<u32> {
+        let found = self.targets.get(&file)?;
+        let index = found
+            .binary_search_by_key(&(range.start(), range.end()), |(at, _)| {
+                (at.start(), at.end())
+            })
+            .ok()?;
+        Some(found[index].1)
+    }
+
+    /// The directories of the module `file` is in that it could import,
+    /// by their paths from the module's top, with their symbols: every
+    /// directory loaded, but the top and the file's own.
+    fn directories_beside(
+        &self,
+        file: FileId,
+    ) -> impl Iterator<Item = (Arc<str>, Option<SymbolId>)> {
+        let own = self.unit_of.get(&file).copied();
+        let top_of = move |mut unit: u32| {
+            let mut steps = 0;
+            while let Some(parent) = self.units.get(&unit).and_then(|scope| scope.parent) {
+                unit = parent;
+                steps += 1;
+                if steps > self.units.len() {
+                    break;
+                }
+            }
+            unit
+        };
+        let top = own.map(top_of);
+        self.units
+            .iter()
+            .filter(move |(unit, scope)| {
+                scope.is_directory
+                    && scope.parent.is_some()
+                    && Some(**unit) != own
+                    && top.is_some()
+                    && Some(top_of(**unit)) == top
+            })
+            .map(|(_, scope)| (scope.name.clone(), scope.directory))
+    }
+
+    /// The innermost scope of `file` whose names can be used at `offset`,
+    /// by its place in the file's list.
+    fn innermost(&self, file: FileId, offset: TextSize) -> Option<usize> {
+        let scopes = self.blocks.get(&file)?;
+        let after = scopes.partition_point(|scope| scope.range.start() <= offset);
+        let mut at = after.checked_sub(1)?;
+        // A scope that starts before the offset and does not hold it is
+        // inside the one that does, if any does.
+        loop {
+            if scopes[at].range.contains_inclusive(offset) {
+                return Some(at);
+            }
+            at = scopes[at].parent?;
+        }
+    }
+
+    /// Every name visible at `offset` in `file`, as a lookup would find
+    /// them, nearest first, each once, with where each comes from: see
+    /// [`Analysis::completions`].
+    fn visible(
+        &self,
+        analysis: &Analysis,
+        file: FileId,
+        offset: TextSize,
+    ) -> Vec<(Arc<str>, SymbolId, Origin)> {
+        let mut found: Vec<(Arc<str>, SymbolId, Origin)> = Vec::new();
+        let mut seen: HashSet<Arc<str>> = HashSet::new();
+        let mut add = |names: Vec<(&Named, Origin)>, found: &mut Vec<_>| {
+            for (named, origin) in names {
+                if seen.insert(named.name.clone()) {
+                    found.push((named.name.clone(), named.symbol, origin));
+                }
+            }
+        };
+        // The scopes inside the file, innermost first.
+        if let Some(scopes) = self.blocks.get(&file) {
+            let mut at = self.innermost(file, offset);
+            let mut origin = Origin::Block;
+            while let Some(index) = at {
+                let scope = &scopes[index];
+                add(latest(&scope.names, offset, origin), &mut found);
+                origin = Origin::EnclosingBlock;
+                at = scope.parent;
+            }
+        }
+        // The file's directory: what this file declares privately and
+        // imports, then what any of its files declares publicly.
+        let unit = self.unit_of.get(&file).copied();
+        if let Some(scope) = unit.and_then(|unit| self.units.get(&unit)) {
+            let in_file = |named: &Named| {
+                analysis
+                    .symbol(named.symbol)
+                    .declared
+                    .first()
+                    .is_none_or(|span| span.file == file)
+            };
+            let origin_of = |named: &Named| match analysis.symbol(named.symbol).role {
+                Role::ImportedModule | Role::ImportedName => Origin::Imported,
+                _ => Origin::Directory,
+            };
+            let private: Vec<&Named> = scope
+                .names
+                .iter()
+                .filter(|named| named.private == Some(file))
+                .collect();
+            let private = latest_of(private, offset);
+            add(
+                private
+                    .into_iter()
+                    .map(|named| (named, origin_of(named)))
+                    .collect(),
+                &mut found,
+            );
+            let public: Vec<&Named> = scope
+                .names
+                .iter()
+                .filter(|named| named.private.is_none())
+                .filter(|named| !in_file(named) || named.from.is_none_or(|from| from < offset))
+                .collect();
+            add(
+                public
+                    .into_iter()
+                    .map(|named| (named, origin_of(named)))
+                    .collect(),
+                &mut found,
+            );
+            // The directories above it, nearest first.
+            let mut above = scope.parent;
+            let mut steps = 0;
+            while let Some(parent) = above.and_then(|unit| self.units.get(&unit)) {
+                let public: Vec<(&Named, Origin)> = parent
+                    .names
+                    .iter()
+                    .filter(|named| named.private.is_none())
+                    .map(|named| (named, Origin::DirectoryAbove))
+                    .collect();
+                add(public, &mut found);
+                above = parent.parent;
+                steps += 1;
+                if steps > self.units.len() {
+                    break;
+                }
+            }
+            // A prelude a host gives the file.
+            if let Some(prelude) = scope
+                .preludes
+                .get(&file)
+                .and_then(|unit| self.units.get(unit))
+            {
+                let public: Vec<(&Named, Origin)> = prelude
+                    .names
+                    .iter()
+                    .filter(|named| named.private.is_none())
+                    .map(|named| (named, Origin::Prelude))
+                    .collect();
+                add(public, &mut found);
+            }
+        }
+        add(
+            self.prelude
+                .iter()
+                .map(|named| (named, Origin::Prelude))
+                .collect(),
+            &mut found,
+        );
+        add(
+            self.builtins
+                .iter()
+                .map(|named| (named, Origin::BuiltIn))
+                .collect(),
+            &mut found,
+        );
+        found
+    }
+}
+
+#[cfg(test)]
+impl Tables {
+    /// These tables, as lines of text, for
+    /// [`Analysis::canonical`](crate::Analysis): each unit by its name,
+    /// since units are numbered in the order they were loaded.
+    pub(crate) fn canonical(&self) -> Vec<String> {
+        let unit = |id: &u32| {
+            self.units
+                .get(id)
+                .map_or_else(|| format!("unit {id}"), |scope| format!("<{}>", scope.name))
+        };
+        let mut lines = Vec::new();
+        for (file, scopes) in &self.blocks {
+            for scope in scopes {
+                // Its parent by where it is, not its place in the list.
+                let parent = scope.parent.map(|parent| scopes[parent].range);
+                lines.push(format!(
+                    "block {file:?} {:?} in {parent:?}: {:?}",
+                    scope.range, scope.names
+                ));
+            }
+        }
+        for (id, scope) in &self.units {
+            let imports: Vec<(FileId, Vec<String>)> = scope
+                .imports
+                .iter()
+                .map(|(file, units)| (*file, units.iter().map(unit).collect()))
+                .collect();
+            let preludes: Vec<(FileId, String)> = scope
+                .preludes
+                .iter()
+                .map(|(file, prelude)| (*file, unit(prelude)))
+                .collect();
+            lines.push(format!(
+                "unit {} in {:?}: {imports:?} {preludes:?} {:?} {:?}",
+                unit(id),
+                scope.parent.as_ref().map(unit),
+                scope.directory,
+                scope.names
+            ));
+        }
+        for (file, id) in &self.unit_of {
+            lines.push(format!("file {file:?} in {}", unit(id)));
+        }
+        lines.push(format!("prelude {:?}", self.prelude));
+        lines.push(format!("built-in {:?}", self.builtins));
+        for (file, receivers) in &self.receivers {
+            for receiver in receivers {
+                let has = match &receiver.has {
+                    Has::Unit(id) => unit(id),
+                    Has::Members(members) => format!("{members:?}"),
+                };
+                lines.push(format!(
+                    "receiver {file:?} {:?} {} {has}",
+                    receiver.range, receiver.of_type
+                ));
+            }
+        }
+        for (file, found) in &self.expected {
+            lines.extend(
+                found
+                    .iter()
+                    .map(|entry| format!("expected {file:?} {entry:?}")),
+            );
+        }
+        for (file, found) in &self.cases {
+            lines.extend(
+                found
+                    .iter()
+                    .map(|entry| format!("cases {file:?} {entry:?}")),
+            );
+        }
+        for (file, found) in &self.targets {
+            lines.extend(
+                found
+                    .iter()
+                    .map(|(range, id)| format!("target {file:?} {range:?} {}", unit(id))),
+            );
+        }
+        lines
+    }
+}
+
+/// The member `fact` describes, with its symbols numbered by `id`.
+fn member(fact: &MemberFact, id: &dyn Fn(&SymbolKey) -> Option<SymbolId>) -> Member {
+    Member {
+        name: fact.name.clone(),
+        role: fact.role,
+        symbols: fact.symbols.iter().filter_map(id).collect(),
+        ty: fact.ty.clone(),
+        signature: fact.signature.as_deref().cloned(),
+        origin: match fact.from {
+            MemberFrom::Field => Origin::Field,
+            MemberFrom::Method { span, extension } => Origin::Method { span, extension },
+            MemberFrom::TraitMember => Origin::TraitMember,
+        },
+    }
+}
+
+/// Of `names`, declared in one scope, those that can be used at
+/// `offset`, each name once: where one is declared twice, as `let x = 1;
+/// let x = x + 1` does, the one declared last before the offset.
+fn latest(names: &[Named], offset: TextSize, origin: Origin) -> Vec<(&Named, Origin)> {
+    latest_of(names.iter().collect(), offset)
+        .into_iter()
+        .map(|named| (named, origin))
+        .collect()
+}
+
+/// [`latest`], of names given as references.
+fn latest_of(names: Vec<&Named>, offset: TextSize) -> Vec<&Named> {
+    // At the very end of the statement that declares it, the author is
+    // still writing its value.
+    let visible = |named: &Named| named.from.is_none_or(|from| from < offset);
+    let mut chosen: HashMap<&str, usize> = HashMap::new();
+    for (index, named) in names.iter().enumerate() {
+        if !visible(named) {
+            continue;
+        }
+        match chosen.get(&*named.name) {
+            Some(&other) if names[other].from > named.from => {}
+            _ => {
+                chosen.insert(&named.name, index);
+            }
+        }
+    }
+    let mut kept: Vec<usize> = chosen.into_values().collect();
+    kept.sort_unstable();
+    kept.into_iter().map(|index| names[index]).collect()
+}
+
+impl Analysis {
+    /// What could be written at `offset` in `file`, whose text is in
+    /// `sources`, as the analysis was made from: what kind of place it is,
+    /// the part of a name typed there, and the candidates, unfiltered.
+    /// See the [module](crate::completion).
+    ///
+    /// The file is parsed again, which costs as much as parsing it does;
+    /// the rest looks only at what is recorded about the place.
+    pub fn completions(&self, sources: &SourceMap, file: FileId, offset: TextSize) -> Completions {
+        let text = sources.file(file).text();
+        let offset = offset.min(TextSize::of(&**text));
+        let parse = gcsl2_syntax::parse(file, text);
+        let root = parse.syntax();
+        let at = At::new(&root, file, offset);
+        let empty = Completions {
+            place: Place::Nothing,
+            typed: at.typed,
+            candidates: Vec::new(),
+        };
+        if at.inert {
+            return empty;
+        }
+        let found = match at.before.as_ref().map(SyntaxToken::kind) {
+            Some(SyntaxKind::Dot | SyntaxKind::QuestionDot) => {
+                let dot = at.before.as_ref().expect("matched above");
+                self.after_dot(file, offset, dot)
+            }
+            Some(SyntaxKind::ColonColon) => {
+                let colons = at.before.as_ref().expect("matched above");
+                self.after_colons(file, offset, colons)
+            }
+            _ => self.place_at(&root, &at, file, offset),
+        };
+        let Some((place, candidates)) = found else {
+            return empty;
+        };
+        Completions {
+            place,
+            typed: at.typed,
+            candidates,
+        }
+    }
+
+    /// What can be written at `offset` in `file`, whose tree is `root`,
+    /// where no dot or `::` comes just before: `None` if nothing can.
+    fn place_at(
+        &self,
+        root: &SyntaxNode,
+        at: &At,
+        file: FileId,
+        offset: TextSize,
+    ) -> Option<(Place, Vec<Candidate>)> {
+        let anchor = match &at.name {
+            Some(name) => name.parent()?,
+            None => root
+                .token_at_offset(offset)
+                .left_biased()
+                .and_then(|token| token.parent())
+                .unwrap_or_else(|| root.clone()),
+        };
+        if let Some(import) = anchor
+            .ancestors()
+            .find(|node| node.kind() == SyntaxKind::Import)
+        {
+            return self.in_import(file, offset, &import);
+        }
+        if let Some(arms) = arm_start(at, &anchor) {
+            return Some(self.unhandled(file, offset, &arms));
+        }
+        // A name being declared is new, unless it is a parameter's, given
+        // by name, or a field of a block that has to fit a type.
+        let declaring = at
+            .name
+            .as_ref()
+            .and_then(|name| name.parent())
+            .is_some_and(|parent| parent.kind() == SyntaxKind::Name);
+        if !declaring && in_type(&anchor, offset) {
+            let names = self.names_at(file, offset, |symbol| self.names_type(symbol));
+            return Some((Place::TypeName, names));
+        }
+        if let Some(found) = self.argument_at(file, offset, at) {
+            return Some(found);
+        }
+        if let Some(block) = statement_start(at, &anchor) {
+            let span = Span::new(file, block.text_range());
+            if let Some(fields) = self.tables.expected(file, block.text_range()) {
+                let written = written_fields(&block, at.name.as_ref());
+                let mut candidates: Vec<Candidate> = fields
+                    .iter()
+                    .filter(|field| !written.contains(&field.name))
+                    .map(|field| {
+                        let mut candidate = self.member_candidate(field);
+                        candidate.origin = Origin::ExpectedField;
+                        candidate
+                    })
+                    .collect();
+                if !declaring {
+                    candidates.extend(self.names_at(file, offset, |_| true));
+                }
+                return Some((Place::Field { block: span }, candidates));
+            }
+        }
+        if declaring {
+            return None;
+        }
+        Some((Place::Name, self.names_at(file, offset, |_| true)))
+    }
+
+    /// Whether `symbol` names a type, or can lead to one, as a directory's
+    /// name can in `util.Version`.
+    fn names_type(&self, symbol: SymbolId) -> bool {
+        let is_type = |role: Role| {
+            matches!(
+                role,
+                Role::Type
+                    | Role::TypeParameter
+                    | Role::Enum
+                    | Role::Trait
+                    | Role::Kind
+                    | Role::BuiltIn
+                    | Role::ImportedModule
+                    | Role::Directory
+            )
+        };
+        match self.symbol(symbol).role {
+            Role::ImportedName => is_type(self.symbol(self.definition(symbol)).role),
+            role => is_type(role),
+        }
+    }
+
+    /// The parameters that can be given at `offset` in `file`, inside a
+    /// call's parentheses where an argument can begin, with every name
+    /// visible there unless a parameter's name is being written: `None`
+    /// if no argument begins there.
+    fn argument_at(
+        &self,
+        file: FileId,
+        offset: TextSize,
+        at: &At,
+    ) -> Option<(Place, Vec<Candidate>)> {
+        let before = at.before.as_ref()?;
+        if !matches!(before.kind(), SyntaxKind::LParen | SyntaxKind::Comma)
+            || before.parent()?.kind() != SyntaxKind::ArgList
+        {
+            return None;
+        }
+        // A name being written is an argument's value, by position, or the
+        // name of one given by name.
+        let named = match &at.name {
+            None => false,
+            Some(name) => {
+                let parent = name.parent()?;
+                let grand = parent.parent()?;
+                match (parent.kind(), grand.kind()) {
+                    (SyntaxKind::NameRef, SyntaxKind::ArgList) => false,
+                    (SyntaxKind::Name, SyntaxKind::NamedArg) => true,
+                    _ => return None,
+                }
+            }
+        };
+        let call = self.call_at(file, offset)?.call;
+        let mut given = vec![false; call.signature.params.len()];
+        for argument in &call.arguments {
+            if argument.span.range.contains_inclusive(offset) {
+                continue;
+            }
+            for index in &argument.parameters {
+                if let Some(given) = given.get_mut(*index) {
+                    *given = true;
+                }
+            }
+        }
+        let mut candidates: Vec<Candidate> = call
+            .signature
+            .params
+            .iter()
+            .zip(&given)
+            .filter(|(param, given)| !**given && !param.rest)
+            .filter_map(|(param, _)| {
+                Some(Candidate {
+                    name: param.name.clone()?,
+                    role: Some(Role::Parameter),
+                    ty: Some(param.ty.clone()),
+                    signature: None,
+                    documentation: None,
+                    symbol: None,
+                    more: Vec::new(),
+                    origin: Origin::Parameter,
+                })
+            })
+            .collect();
+        if !named {
+            candidates.extend(self.names_at(file, offset, |_| true));
+        }
+        Some((Place::Argument { call: call.span }, candidates))
+    }
+
+    /// The members of the enum named before `colons`, a `::` at `offset`
+    /// in `file`, visible there: `None` if it names no enum known there.
+    fn after_colons(
+        &self,
+        file: FileId,
+        offset: TextSize,
+        colons: &SyntaxToken,
+    ) -> Option<(Place, Vec<Candidate>)> {
+        let family = std::iter::successors(colons.prev_sibling_or_token(), |element| {
+            element.prev_sibling_or_token()
+        })
+        .find_map(|element| element.into_node())
+        .filter(|node| node.kind() == SyntaxKind::NameRef)?;
+        let name = family.text().to_string();
+        let name = name.trim_matches('`');
+        let span = Span::new(file, family.text_range());
+        let prefix = format!("{name}::");
+        let visible = self.tables.visible(self, file, offset);
+        let enum_symbol = visible
+            .iter()
+            .find(|(found, ..)| **found == *name)
+            .map(|(_, symbol, _)| self.definition(*symbol))
+            .filter(|symbol| self.symbol(*symbol).role == Role::Enum)?;
+        let mut seen: HashSet<Arc<str>> = HashSet::new();
+        let mut candidates = Vec::new();
+        let mut add = |written: &Arc<str>, symbol: SymbolId, origin: Origin| {
+            let Some(member) = written.strip_prefix(&prefix) else {
+                return;
+            };
+            if self.symbol(symbol).role != Role::EnumMember || !seen.insert(member.into()) {
+                return;
+            }
+            candidates.push(self.candidate(member.into(), symbol, origin));
+        };
+        for (written, symbol, origin) in &visible {
+            add(written, *symbol, *origin);
+        }
+        // A member declared in the enum's directory, or in a directory the
+        // file imports, though no scope around the place declares it.
+        let home = self
+            .symbol(enum_symbol)
+            .declared
+            .first()
+            .and_then(|span| self.tables.unit_of.get(&span.file).copied());
+        let imported = self.tables.imports_of(file);
+        for (unit, origin) in home
+            .map(|unit| (unit, Origin::Directory))
+            .into_iter()
+            .chain(imported.into_iter().map(|unit| (unit, Origin::Imported)))
+        {
+            for named in self.tables.shared(unit, true) {
+                add(&named.name, named.symbol, origin);
+            }
+        }
+        Some((Place::EnumMember { family: span }, candidates))
+    }
+
+    /// The cases the `match`, or the `catch`, `arms` has not handled, at
+    /// `offset` in `file`.
+    fn unhandled(
+        &self,
+        file: FileId,
+        offset: TextSize,
+        arms: &SyntaxNode,
+    ) -> (Place, Vec<Candidate>) {
+        // A `catch`'s are by its `try`.
+        let at = match arms.kind() {
+            SyntaxKind::CatchClause => arms.parent().unwrap_or_else(|| arms.clone()),
+            _ => arms.clone(),
+        };
+        let span = Span::new(file, at.text_range());
+        let place = match arms.kind() {
+            SyntaxKind::CatchClause => Place::CatchArm { expr: span },
+            _ => Place::MatchArm { expr: span },
+        };
+        let Some(cases) = self.tables.cases(file, at.text_range()) else {
+            return (place, Vec::new());
+        };
+        let written = written_patterns(arms);
+        let mut candidates: Vec<Candidate> = Vec::new();
+        for case in &cases.cases {
+            if case.open {
+                // An open enum: its members, then `else`.
+                let name = case.written.clone();
+                let members = case
+                    .symbol
+                    .and_then(|_| self.members_named(file, offset, &name))
+                    .unwrap_or_default();
+                for mut member in members {
+                    let full: Arc<str> = format!("{name}::{}", member.name).into();
+                    if written.contains(&full) {
+                        continue;
+                    }
+                    member.name = full;
+                    member.origin = Origin::Case;
+                    candidates.push(member);
+                }
+                continue;
+            }
+            let symbol = case.symbol;
+            let known = symbol.map(|symbol| self.symbol(symbol));
+            candidates.push(Candidate {
+                name: case.written.clone(),
+                role: known.map(|known| known.role),
+                ty: Some(case.ty.clone()),
+                signature: None,
+                documentation: known.and_then(|known| known.documentation.clone()),
+                symbol,
+                more: Vec::new(),
+                origin: Origin::Case,
+            });
+        }
+        let open = cases.cases.iter().any(|case| case.open);
+        if open && !cases.has_else {
+            candidates.push(Candidate {
+                name: "else".into(),
+                role: None,
+                ty: None,
+                signature: None,
+                documentation: None,
+                symbol: None,
+                more: Vec::new(),
+                origin: Origin::Case,
+            });
+        }
+        (place, candidates)
+    }
+
+    /// The members of the enum `name`, visible at `offset` in `file`.
+    fn members_named(&self, file: FileId, offset: TextSize, name: &str) -> Option<Vec<Candidate>> {
+        // As after `name::`, without the syntax.
+        let prefix = format!("{name}::");
+        let visible = self.tables.visible(self, file, offset);
+        let mut seen: HashSet<Arc<str>> = HashSet::new();
+        let mut found = Vec::new();
+        let mut units: Vec<u32> = self.tables.imports_of(file);
+        if let Some((_, symbol, _)) = visible.iter().find(|(found, ..)| **found == *name)
+            && let Some(span) = self.symbol(self.definition(*symbol)).declared.first()
+            && let Some(unit) = self.tables.unit_of.get(&span.file)
+        {
+            units.insert(0, *unit);
+        }
+        let all = visible
+            .iter()
+            .map(|(written, symbol, origin)| (written.clone(), *symbol, *origin));
+        let shared = units.into_iter().flat_map(|unit| {
+            self.tables
+                .shared(unit, true)
+                .map(|named| (named.name.clone(), named.symbol, Origin::Imported))
+                .collect::<Vec<_>>()
+        });
+        for (written, symbol, origin) in all.chain(shared) {
+            let Some(member) = written.strip_prefix(&prefix) else {
+                continue;
+            };
+            if self.symbol(symbol).role == Role::EnumMember && seen.insert(member.into()) {
+                found.push(self.candidate(member.into(), symbol, origin));
+            }
+        }
+        Some(found)
+    }
+
+    /// What can be written at `offset` in `file`, in `import`, an `import`
+    /// or `export`: the names its directory shares, before `from`, and the
+    /// directories of the module, in its path.
+    fn in_import(
+        &self,
+        file: FileId,
+        offset: TextSize,
+        import: &SyntaxNode,
+    ) -> Option<(Place, Vec<Candidate>)> {
+        let from = import
+            .children_with_tokens()
+            .find(|element| {
+                element
+                    .as_token()
+                    .is_some_and(|token| token.text() == "from")
+            })
+            .map(|element| element.text_range().start());
+        let path = import
+            .children()
+            .find(|node| node.kind() == SyntaxKind::ImportPath);
+        // With nothing written before it, the parser reads `from` as the
+        // name imported, and the path after it as an error: what it names
+        // is not known.
+        let misread = import
+            .children()
+            .filter(|node| node.kind() == SyntaxKind::ImportItem)
+            .any(|item| item.text() == "from" && offset <= item.text_range().start());
+        if from.is_none() && misread {
+            return None;
+        }
+        match (from, &path) {
+            (Some(from), Some(path)) if offset <= from => {
+                let span = Span::new(file, path.text_range());
+                let unit = self.tables.target(file, path.text_range());
+                let candidates = unit
+                    .into_iter()
+                    .flat_map(|unit| self.tables.shared(unit, false))
+                    .map(|named| self.candidate(named.name.clone(), named.symbol, Origin::Shared))
+                    .collect();
+                Some((Place::ImportName { path: span }, candidates))
+            }
+            _ => {
+                let candidates = self
+                    .tables
+                    .directories_beside(file)
+                    .map(|(name, symbol)| Candidate {
+                        name,
+                        role: Some(Role::Directory),
+                        ty: None,
+                        signature: None,
+                        documentation: None,
+                        symbol,
+                        more: Vec::new(),
+                        origin: Origin::Directory,
+                    })
+                    .collect();
+                Some((Place::ImportPath, candidates))
+            }
+        }
+    }
+
+    /// What can be read after `dot`, a `.` or `?.` in `file`, from the
+    /// value before it: `None` if what it is is not known.
+    fn after_dot(
+        &self,
+        file: FileId,
+        offset: TextSize,
+        dot: &SyntaxToken,
+    ) -> Option<(Place, Vec<Candidate>)> {
+        let parent = dot.parent()?;
+        if parent.kind() == SyntaxKind::Path {
+            // `util.` in a type: the types an imported directory shares.
+            let name = std::iter::successors(dot.prev_sibling_or_token(), |element| {
+                element.prev_sibling_or_token()
+            })
+            .find_map(|element| element.into_node())
+            .filter(|node| node.kind() == SyntaxKind::NameRef)?;
+            let name = name.text().to_string();
+            let (_, symbol, _) = self
+                .tables
+                .visible(self, file, offset)
+                .into_iter()
+                .find(|(found, ..)| **found == *name.trim_matches('`'))?;
+            let unit = self.tables.unit_of_directory(self.definition(symbol))?;
+            let candidates = self
+                .tables
+                .shared(unit, false)
+                .filter(|named| self.names_type(named.symbol))
+                .map(|named| self.candidate(named.name.clone(), named.symbol, Origin::Shared))
+                .collect();
+            return Some((Place::TypeName, candidates));
+        }
+        if parent.kind() != SyntaxKind::FieldExpr {
+            return None;
+        }
+        let before = dot.text_range().start();
+        let object = parent
+            .children()
+            .filter(|node| node.text_range().end() <= before)
+            .last()?;
+        let range = object.text_range();
+        let receiver = Span::new(file, range);
+        let read = self.tables.receiver(file, range)?;
+        Some(match &read.has {
+            Has::Unit(unit) => (
+                Place::Member { receiver },
+                self.tables
+                    .shared(*unit, false)
+                    .map(|named| self.candidate(named.name.clone(), named.symbol, Origin::Shared))
+                    .collect(),
+            ),
+            Has::Members(members) => {
+                let place = if read.of_type {
+                    Place::TypeMember { receiver }
+                } else {
+                    Place::Member { receiver }
+                };
+                let candidates = members
+                    .iter()
+                    .map(|member| self.member_candidate(member))
+                    .collect();
+                (place, candidates)
+            }
+        })
+    }
+
+    /// The candidate for `member`, a member of a value.
+    fn member_candidate(&self, member: &Member) -> Candidate {
+        let symbol = member.symbols.first().copied();
+        let known = symbol.map(|symbol| self.symbol(symbol));
+        Candidate {
+            name: member.name.clone(),
+            role: Some(member.role),
+            ty: member
+                .ty
+                .clone()
+                .or_else(|| known.and_then(|known| known.ty.clone())),
+            signature: member
+                .signature
+                .clone()
+                .or_else(|| known.and_then(|known| known.signature.clone())),
+            documentation: known.and_then(|known| known.documentation.clone()),
+            symbol,
+            more: member.symbols.iter().skip(1).copied().collect(),
+            origin: member.origin,
+        }
+    }
+
+    /// The candidates for the names visible at `offset` in `file` that
+    /// `keep` keeps.
+    fn names_at(
+        &self,
+        file: FileId,
+        offset: TextSize,
+        keep: impl Fn(SymbolId) -> bool,
+    ) -> Vec<Candidate> {
+        self.tables
+            .visible(self, file, offset)
+            .into_iter()
+            // A member of an enum is named after `::`, not here.
+            .filter(|(name, symbol, _)| !name.contains("::") && keep(*symbol))
+            .map(|(name, symbol, origin)| self.candidate(name, symbol, origin))
+            .collect()
+    }
+
+    /// The candidate for `symbol`, written `name`, from `origin`.
+    fn candidate(&self, name: Arc<str>, symbol: SymbolId, origin: Origin) -> Candidate {
+        let known = self.symbol(symbol);
+        // What an import makes stands for what it imports.
+        let target = self.symbol(self.definition(symbol));
+        Candidate {
+            name,
+            role: Some(known.role),
+            ty: known.ty.clone().or_else(|| target.ty.clone()),
+            signature: known.signature.clone().or_else(|| target.signature.clone()),
+            documentation: known
+                .documentation
+                .clone()
+                .or_else(|| target.documentation.clone()),
+            symbol: Some(symbol),
+            more: Vec::new(),
+            origin,
+        }
+    }
+}
+
+/// The `match`, or the `catch`, whose arm starts at the place `at`, whose
+/// node is `anchor`, if one does: a name written first in an arm, before
+/// its `=>`, or nothing yet, at the start of a line or after `{` or `;`
+/// in the braces of the arms.
+fn arm_start(at: &At, anchor: &SyntaxNode) -> Option<SyntaxNode> {
+    let is_arms = |node: &SyntaxNode| {
+        matches!(node.kind(), SyntaxKind::MatchExpr | SyntaxKind::CatchClause)
+            && node
+                .children_with_tokens()
+                .any(|element| element.kind() == SyntaxKind::LBrace)
+    };
+    match &at.name {
+        Some(name) => {
+            let start = name.text_range().start();
+            let mut node = name.parent()?;
+            loop {
+                if node.kind() == SyntaxKind::MatchArm {
+                    let arrow = node
+                        .children_with_tokens()
+                        .find(|element| element.kind() == SyntaxKind::FatArrow);
+                    let before_arrow = arrow
+                        .is_none_or(|arrow| name.text_range().end() <= arrow.text_range().start());
+                    let arms = node.parent()?;
+                    return (node.text_range().start() == start && before_arrow && is_arms(&arms))
+                        .then_some(arms);
+                }
+                if node.text_range().start() != start {
+                    return None;
+                }
+                node = node.parent()?;
+            }
+        }
+        None => {
+            // Between arms, or after the last.
+            let arms = match anchor.kind() {
+                SyntaxKind::MatchArm => anchor.parent()?,
+                _ => anchor.clone(),
+            };
+            if !is_arms(&arms) || !line_start(at) {
+                return None;
+            }
+            // Inside its braces.
+            let open = arms
+                .children_with_tokens()
+                .find(|element| element.kind() == SyntaxKind::LBrace)?;
+            (open.text_range().end() <= at.typed.range.start()).then_some(arms)
+        }
+    }
+}
+
+/// Whether the place `at`, where no name is being typed, is where a
+/// statement or an arm starts: after `{` or `;`, or on a line of its own.
+fn line_start(at: &At) -> bool {
+    match &at.before {
+        None => true,
+        Some(before) if matches!(before.kind(), SyntaxKind::LBrace | SyntaxKind::Semicolon) => true,
+        Some(before) => {
+            // A line break between it and the place.
+            let mut token = before.next_token();
+            while let Some(found) = token {
+                if found.text_range().start() >= at.typed.range.start() {
+                    break;
+                }
+                if found.kind() == SyntaxKind::Whitespace && found.text().contains('\n') {
+                    return true;
+                }
+                token = found.next_token();
+            }
+            false
+        }
+    }
+}
+
+/// The block whose statement starts at the place `at`, whose node is
+/// `anchor`, if one does: a name written first in a statement of a block,
+/// or nothing yet, where a statement could start.
+fn statement_start(at: &At, anchor: &SyntaxNode) -> Option<SyntaxNode> {
+    let is_block = |node: &SyntaxNode| node.kind() == SyntaxKind::BlockExpr;
+    match &at.name {
+        Some(name) => {
+            let start = name.text_range().start();
+            let mut node = name.parent()?;
+            loop {
+                let parent = node.parent()?;
+                if is_block(&parent) {
+                    return (node.text_range().start() == start).then_some(parent);
+                }
+                if parent.text_range().start() != start {
+                    return None;
+                }
+                node = parent;
+            }
+        }
+        None => (is_block(anchor) && line_start(at)).then(|| anchor.clone()),
+    }
+}
+
+/// The names of the fields `block` writes, by name, but the one whose name
+/// is `typing`, being typed.
+fn written_fields(block: &SyntaxNode, typing: Option<&SyntaxToken>) -> HashSet<Arc<str>> {
+    block
+        .children()
+        .filter(|node| node.kind() == SyntaxKind::Binding)
+        .filter_map(|binding| {
+            // `let` declares a local, which is no field.
+            if binding
+                .children_with_tokens()
+                .any(|element| element.kind() == SyntaxKind::LetKw)
+            {
+                return None;
+            }
+            let name = binding
+                .children()
+                .find(|node| node.kind() == SyntaxKind::Name)?;
+            let token = name.first_token()?;
+            if typing.is_some_and(|typing| *typing == token) {
+                return None;
+            }
+            Some(Arc::from(token.text().trim_matches('`')))
+        })
+        .collect()
+}
+
+/// The patterns the arms of `arms`, a `match` or a `catch`, write, as
+/// written.
+fn written_patterns(arms: &SyntaxNode) -> HashSet<Arc<str>> {
+    arms.children()
+        .filter(|node| node.kind() == SyntaxKind::MatchArm)
+        .filter_map(|arm| {
+            let arrow = arm
+                .children_with_tokens()
+                .find(|element| element.kind() == SyntaxKind::FatArrow)?;
+            let pattern = arm
+                .children()
+                .find(|node| node.text_range().end() <= arrow.text_range().start())?;
+            let text: String = pattern
+                .descendants_with_tokens()
+                .filter_map(|element| element.into_token())
+                .filter(|token| !token.kind().is_trivia())
+                .map(|token| token.text().to_string())
+                .collect();
+            Some(Arc::from(text))
+        })
+        .collect()
+}
+
+/// Whether the place at `offset`, whose node is `anchor`, is in a type:
+/// a written type, the pattern of an arm, or what `is` tests against.
+fn in_type(anchor: &SyntaxNode, offset: TextSize) -> bool {
+    let after = |node: &SyntaxNode, kind: SyntaxKind| {
+        node.children_with_tokens()
+            .find(|element| element.kind() == kind)
+            .is_some_and(|token| token.text_range().end() <= offset)
+    };
+    let before = |node: &SyntaxNode, kind: SyntaxKind| {
+        node.children_with_tokens()
+            .find(|element| element.kind() == kind)
+            .is_none_or(|token| offset <= token.text_range().start())
+    };
+    for node in anchor.ancestors() {
+        match node.kind() {
+            SyntaxKind::NameRef | SyntaxKind::Path => {}
+            SyntaxKind::TypeAnnotation
+            | SyntaxKind::UnionType
+            | SyntaxKind::OptionalType
+            | SyntaxKind::GenericType
+            | SyntaxKind::TupleType
+            | SyntaxKind::ObjectType
+            | SyntaxKind::ObjectTypeField
+            | SyntaxKind::ObjectTypeRest
+            | SyntaxKind::ObjectTypeSpread
+            | SyntaxKind::CallableType
+            | SyntaxKind::ParenType
+            | SyntaxKind::EscapingType
+            | SyntaxKind::TypeList
+            | SyntaxKind::ThrowsClause
+            | SyntaxKind::TypeParam
+            | SyntaxKind::TypeValue => return true,
+            SyntaxKind::TypeDecl => return after(&node, SyntaxKind::Eq),
+            SyntaxKind::ImplDecl => return true,
+            SyntaxKind::IsExpr => return after(&node, SyntaxKind::IsKw),
+            SyntaxKind::AscribeExpr => return after(&node, SyntaxKind::Colon),
+            SyntaxKind::MatchArm => return before(&node, SyntaxKind::FatArrow),
+            // Its result's type, after `:`, or `->` for an ordered one.
+            SyntaxKind::FnDef => {
+                return (after(&node, SyntaxKind::Colon) || after(&node, SyntaxKind::Arrow))
+                    && before(&node, SyntaxKind::LBrace);
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// What the syntax says about an offset.
+struct At {
+    /// The part of a name typed before the offset.
+    typed: Span,
+    /// Whether nothing can be written there: in a comment, a string or a
+    /// number.
+    inert: bool,
+    /// The name being typed, if one is.
+    name: Option<SyntaxToken>,
+    /// The token before the name, or before the offset if no name is
+    /// being typed, that is not space or a comment.
+    before: Option<SyntaxToken>,
+}
+
+impl At {
+    fn new(root: &SyntaxNode, file: FileId, offset: TextSize) -> Self {
+        let token = root.token_at_offset(offset).left_biased();
+        let mut inert = false;
+        let mut name = None;
+        if let Some(token) = &token {
+            let range = token.text_range();
+            let inside = range.start() < offset && offset <= range.end();
+            match token.kind() {
+                kind if kind.is_name() && inside => name = Some(token.clone()),
+                // A word typed that is a keyword so far, as `in` is of
+                // `index`.
+                kind if inside
+                    && offset == range.end()
+                    && token.text().chars().all(|c| c.is_ascii_alphabetic())
+                    && !matches!(kind, SyntaxKind::StringContent | SyntaxKind::StringTag) =>
+                {
+                    name = Some(token.clone());
+                }
+                SyntaxKind::Comment
+                | SyntaxKind::StringContent
+                | SyntaxKind::StringOpen
+                | SyntaxKind::IntNumber
+                | SyntaxKind::FloatNumber
+                    if inside =>
+                {
+                    inert = true;
+                }
+                SyntaxKind::Comment if offset == range.end() => inert = true,
+                _ => {}
+            }
+        }
+        let typed = match &name {
+            Some(name) => TextRange::new(name.text_range().start(), offset),
+            None => TextRange::empty(offset),
+        };
+        let start = typed.start();
+        let mut before = root.token_at_offset(start).left_biased();
+        while let Some(token) = before
+            .clone()
+            .filter(|token| token.kind().is_trivia() || token.text_range().end() > start)
+        {
+            before = token.prev_token();
+        }
+        Self {
+            typed: Span::new(file, typed),
+            inert,
+            name,
+            before,
+        }
+    }
+}

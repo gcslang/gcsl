@@ -30,6 +30,7 @@
 
 mod analysis;
 mod checked;
+mod completion;
 mod declared;
 mod files;
 mod host;
@@ -47,6 +48,7 @@ pub use analysis::{
     Implementation, InlayHint, Occurrence, Param, Role, Signature, Symbol, SymbolId, Throws,
     TypeText,
 };
+pub use completion::{Candidate, Completions, Origin, Place};
 pub use gcsl2_check::{MAX_CHECK_DEPTH, ObjectTy, Ty};
 pub use gcsl2_diagnostics::{
     self as diagnostics, Diagnostic, FileId, SourceMap, Span, TextRange, TextSize,

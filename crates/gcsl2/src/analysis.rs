@@ -16,6 +16,11 @@
 //! what each top-level definition's answer found, a later fact about a
 //! place replacing an earlier one.
 //!
+//! What could be written at a place, for completion, is answered from
+//! facts recorded for it, the scopes and the names each declares, what a
+//! value read with a dot has, and the rest: see
+//! [`Analysis::completions`].
+//!
 //! It holds no types and no syntax: types are shown as text when the facts
 //! are finished, and places are a file and a range, as diagnostics' are.
 //! So it can be sent and shared between threads, and outlives the request
@@ -71,6 +76,8 @@ pub struct Analysis {
     impls: Vec<Impl>,
     /// Each file's calls, in order of where they are.
     calls: BTreeMap<FileId, Vec<Call>>,
+    /// What completion needs: see [`crate::completion`].
+    pub(crate) tables: crate::completion::Tables,
 }
 
 /// A call of something callable, as signature help shows it: see
@@ -656,6 +663,8 @@ impl Analysis {
             )
         });
         let _ = writeln!(text, "calls\n{}", sorted(calls.collect()));
+        let completion = self.tables.canonical().into_iter().map(show);
+        let _ = writeln!(text, "completion\n{}", sorted(completion.collect()));
         text
     }
 }
@@ -736,6 +745,8 @@ struct Merged {
     types: Vec<(Span, TypeText)>,
     hints: Vec<gcsl2_check::facts::HintFact>,
     calls: Vec<CallFact>,
+    /// What was recorded for completion.
+    recorded: crate::completion::Recorded,
 }
 
 impl Merged {
@@ -760,7 +771,8 @@ impl Merged {
 
     /// Adds `facts`, which replace what is known of each place they are
     /// about, and add to what is known of each symbol.
-    fn add(&mut self, facts: Facts) {
+    fn add(&mut self, mut facts: Facts) {
+        self.recorded.add(&mut facts);
         let added = self.added;
         self.added += 1;
         if !self.latest.is_empty() {
@@ -1010,6 +1022,7 @@ impl Merged {
             hints,
             impls,
             calls: BTreeMap::new(),
+            tables: crate::completion::Tables::new(self.recorded, &id),
         };
         let mut defaulted: HashMap<(*const Signature, SymbolId), Arc<Signature>> = HashMap::new();
         // Calls of one callable, which the checker gives signatures of
