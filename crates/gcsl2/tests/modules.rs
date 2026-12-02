@@ -595,6 +595,48 @@ fn directories_that_export_each_other_by_name() {
     insta::assert_snapshot!(failure(&held, "/proj/main.gcsl"));
 }
 
+/// A directory that exports everything it shares, or its own name under
+/// another, adds nothing that holds itself.
+#[test]
+fn a_directory_that_exports_from_itself() {
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        ("/proj/lib/other/a.gcsl", "z = 3"),
+        (
+            "/proj/lib/deep/a.gcsl",
+            "export * from lib/deep\nexport z from lib/other\nexport x as w from lib/deep\nx = 1",
+        ),
+        (
+            "/proj/main.gcsl",
+            "import lib/deep\n[deep.x, deep.z, deep.w, deep]",
+        ),
+    ];
+    assert_eq!(
+        value(&files, "/proj/main.gcsl"),
+        "[1, 3, 1, { w = 1; z = 3; x = 1 }]"
+    );
+}
+
+/// A directory, or a script inside it, can import the directory, and use
+/// its names and its object.
+#[test]
+fn a_directory_that_imports_itself() {
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        (
+            "/proj/lib/a.gcsl",
+            "import lib\nx = 1\nfn f(): Int { lib.x }\nfn g(): Int { lib.f() }",
+        ),
+        ("/proj/lib/tool.gcsls", "import lib\n[lib.g(), lib == lib]"),
+        ("/proj/main.gcsl", "import lib\n[lib.g(), lib, lib == lib]"),
+    ];
+    assert_eq!(
+        value(&files, "/proj/main.gcsl"),
+        "[1, { x = 1; f = <fn f>; g = <fn g> }, true]"
+    );
+    assert_eq!(value(&files, "/proj/lib/tool.gcsls"), "[1, true]");
+}
+
 #[test]
 fn quoted_paths() {
     let host_files = [
