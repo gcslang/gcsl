@@ -564,10 +564,14 @@ impl Checker<'_> {
         // Where the narrowings that guards taught were added, and how many:
         // they hold only in this block, which runs its guards.
         let mut taught: Vec<(usize, usize)> = Vec::new();
+        // Its ordered code's steps, which join its guards in the order
+        // written: see `crate::steps`.
+        self.begin_steps(control);
         for (index, statement) in statements.iter().enumerate() {
             if let Some(files) = files {
                 self.switch_file(files[index]);
             }
+            let gathered = self.steps_gathered();
             if self.recorder.is_some() {
                 self.note_statement(Some(statement.syntax().text_range().end()));
             }
@@ -591,15 +595,34 @@ impl Checker<'_> {
             // A part of a dotted declaration.
             if !dotted_groups.is_empty() && self.dotted_part(statement).is_some() {
                 self.dotted_statement(statement, index, &mut dotted_groups);
+                guards.extend(self.take_steps(gathered));
                 continue;
             }
             match statement {
                 Stmt::Binding(binding) => {
+                    let mark = self.steps_mark();
+                    let bindings_before = self.scopes.bindings.len();
                     // A binding's value is checked a level deeper.
                     const COST: usize = 4;
                     if self.nest(COST, binding.syntax()) {
                         self.binding(binding);
                         self.depth -= COST;
+                    }
+                    // An ordered `let` or field is a step, after those in
+                    // its value.
+                    if self.stepped_since(mark) {
+                        let named = binding.name().map(|name| self.span(name.syntax()));
+                        let last = self.scopes.bindings.len();
+                        let slot = (last > bindings_before)
+                            .then(|| &self.scopes.bindings[last - 1])
+                            .filter(|info| Some(info.name_span) == named)
+                            .and_then(|info| info.current.slot);
+                        guards.extend(self.take_steps(gathered));
+                        if let Some(slot) = slot
+                            && !self.plan_guard(control, slot)
+                        {
+                            guards.push(slot);
+                        }
                     }
                 }
                 Stmt::Assignment(assignment) => self.assignment(assignment),
@@ -647,7 +670,10 @@ impl Checker<'_> {
                     let errors = self.end_errors();
                     self.control = false;
                     let throws = errors.can_throw();
+                    let ordered = errors.steps > 0;
                     self.merge_errors(errors);
+                    // The steps in it run before it.
+                    guards.extend(self.take_steps(gathered));
                     // A statement that changes a binding from outside it, or
                     // can leave a loop's iteration, is there for that,
                     // whatever its value.
@@ -669,25 +695,38 @@ impl Checker<'_> {
                         stmt.expr(),
                         Some(Expr::If(_) | Expr::For(_) | Expr::While(_) | Expr::Match(_))
                     );
+                    // An ordered statement is a step, which is never "never
+                    // used": it ran.
+                    let guard =
+                        !is_value && throws && (branching || typed.ty.fits(&Ty::empty_object()));
                     if let Some(node) = typed.node
                         && !is_value
-                        && throws
-                        && (branching || typed.ty.fits(&Ty::empty_object()))
+                        && (ordered || guard)
                     {
                         purposeful = true;
-                        let slot = self.slot(node);
-                        if !self.plan_guard(control, slot) {
-                            guards.push(slot);
+                        // One that is a step already, an ordered call, is
+                        // not made one again.
+                        if !crate::steps::is_step(self, typed.node) {
+                            let slot = self.slot(node);
+                            if !self.plan_guard(control, slot) {
+                                guards.push(slot);
+                            }
                         }
                         if let Some(facts) = guard_facts {
                             taught.push((self.narrowings.len(), facts.len()));
                             self.assume(&facts);
                         }
                     }
+                    if ordered {
+                        purposeful = true;
+                    }
                     exprs.push((index, stmt.clone(), typed, purposeful));
                 }
             }
+            guards.extend(self.take_steps(gathered));
         }
+        let unplaced = self.end_steps();
+        debug_assert!(unplaced.is_empty(), "a block's steps are placed");
         self.note_statement(statement_before);
 
         let scope = self.scopes.current();

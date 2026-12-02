@@ -5,7 +5,7 @@
 //! if anything it runs can be: its callable, and the callables given to
 //! the call-only parameters it calls. A callable given to an `escaping`
 //! parameter is stored, not run by the call. A lambda is ordered if its
-//! body is. Nothing here is run in order yet: that is lowering's.
+//! body is. How ordered code runs is tested in `order.rs`.
 
 use gcsl2::diagnostics::{Color, render};
 use gcsl2::{SourceMap, run};

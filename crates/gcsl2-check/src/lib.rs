@@ -71,6 +71,7 @@ mod module;
 mod named;
 mod operation;
 mod shared;
+mod steps;
 mod string;
 mod suggest;
 mod test;
@@ -870,6 +871,8 @@ impl Checker<'_> {
             callee_binding: None,
             operation_used: None,
             callee_operation: false,
+            steps: Vec::new(),
+            last_step: None,
             body_kinds: Vec::new(),
             body_fails: Vec::new(),
             reported_in: Vec::new(),
@@ -1101,6 +1104,8 @@ impl Checker<'_> {
             callee_binding: None,
             operation_used: None,
             callee_operation: false,
+            steps: Vec::new(),
+            last_step: None,
             body_kinds: if answering {
                 Vec::new()
             } else {
@@ -1515,6 +1520,11 @@ pub(crate) struct Checker<'a> {
     operation_used: Option<Span>,
     /// Whether a call's callee is an `extern fn`, an operation.
     callee_operation: bool,
+    /// The stretches of code whose steps are being gathered, innermost
+    /// last: see [`steps`].
+    steps: Vec<steps::StepScope>,
+    /// The read of the step made last: see [`Checker::step`].
+    last_step: Option<NodeId>,
     /// What each body that is not a function's is, by the body's number.
     body_kinds: Vec<Option<failure::BodyKind>>,
     /// What is known about whether each body's nodes can fail, by the

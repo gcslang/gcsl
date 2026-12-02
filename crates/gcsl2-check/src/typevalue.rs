@@ -233,7 +233,8 @@ impl Checker<'_> {
         let Some(operand) = expr.operand() else {
             return Typed::ERROR;
         };
-        let typed = self.expr(&operand);
+        // The operand is never run.
+        let (typed, _) = self.unevaluated(|this| this.expr(&operand));
         if typed.ty == Ty::Error {
             return Typed::ERROR;
         }

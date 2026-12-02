@@ -58,6 +58,19 @@ impl Checker<'_> {
     fn expr_nested(&mut self, expr: &Expr) -> Typed {
         // Only a block, a branch or an arm passes control position on.
         let control = std::mem::take(&mut self.control);
+        // An `if`, a `match` or a block with ordered code in it runs where
+        // it is written: in control position, its steps are items of the
+        // plan already.
+        if !control && matches!(expr, Expr::If(_) | Expr::Match(_) | Expr::Block(_)) {
+            let mark = self.steps_mark();
+            let typed = self.expr_kind(expr, control);
+            let span = self.span(expr.syntax());
+            return self.step_if_stepped(mark, typed, span);
+        }
+        self.expr_kind(expr, control)
+    }
+
+    fn expr_kind(&mut self, expr: &Expr, control: bool) -> Typed {
         match expr {
             Expr::Literal(literal) => self.literal(literal),
             Expr::Name(name) => self.name_ref(name),
@@ -575,7 +588,21 @@ impl Checker<'_> {
                 (Some(facts), BinaryOp::Or) => self.assume(&facts.when_false),
                 _ => {}
             }
-            let right = self.operand(&rhs);
+            // Its steps run only if it is computed, and then the whole runs
+            // where it is written.
+            let mark = self.steps_mark();
+            let right = if facts.is_some() {
+                let rhs_span = self.span(rhs.syntax());
+                let typed = self.lazily(false, rhs_span, |this| this.expr(&rhs));
+                typed.node.map(|node| Operand {
+                    node,
+                    ty: typed.ty,
+                    span: rhs_span,
+                })
+            } else {
+                self.operand(&rhs)
+            };
+            let stepped = facts.is_some() && self.stepped_since(mark);
             self.narrowings.truncate(narrowings);
             left_facts = facts.map(|facts| {
                 let right_facts = self.facts(&rhs);
@@ -599,6 +626,9 @@ impl Checker<'_> {
                 }
                 _ => Typed::ERROR,
             };
+            if stepped {
+                left = self.step(left, span);
+            }
             left_span = span;
         }
         left
@@ -616,12 +646,32 @@ impl Checker<'_> {
         let mut operands: Vec<(Option<Operand>, Span)> = Vec::with_capacity(steps.len() + 1);
         let mut ops = Vec::with_capacity(steps.len());
         let mut missing = false;
-        for expr in first
+        // Each operand of `??` after the first is computed only if those
+        // before it are `none`, so its steps run only then, and the whole
+        // runs where it is written.
+        let coalesce = steps
+            .first()
+            .is_some_and(|(op, _, _)| *op == BinaryOp::Coalesce);
+        let mark = self.steps_mark();
+        let mut start = None;
+        for (index, expr) in first
             .into_iter()
             .chain(steps.iter().filter_map(|(_, _, operand)| operand.clone()))
+            .enumerate()
         {
             let span = self.span(expr.syntax());
-            operands.push((self.operand(&expr), span));
+            start.get_or_insert(span.range.start());
+            let operand = if coalesce && index > 0 {
+                let typed = self.lazily(false, span, |this| this.expr(&expr));
+                typed.node.map(|node| Operand {
+                    node,
+                    ty: typed.ty,
+                    span,
+                })
+            } else {
+                self.operand(&expr)
+            };
+            operands.push((operand, span));
         }
         for (op, _, operand) in &steps {
             ops.push(*op);
@@ -651,7 +701,13 @@ impl Checker<'_> {
                 _ => None,
             };
         }
-        right.map_or(Typed::ERROR, |operand| Typed::new(operand.node, operand.ty))
+        let typed = right.map_or(Typed::ERROR, |operand| Typed::new(operand.node, operand.ty));
+        if coalesce && self.stepped_since(mark) {
+            let start = start.unwrap_or(end);
+            let span = Span::new(self.file, gcsl2_diagnostics::TextRange::new(start, end));
+            return self.step(typed, span);
+        }
+        typed
     }
 
     /// An operation at `span` on `operands`, of which one has the type
@@ -830,7 +886,29 @@ impl Checker<'_> {
     fn comparison(&mut self, comparison: &ComparisonExpr) -> Typed {
         let exprs: Vec<Expr> = comparison.operands().collect();
         let ops: Vec<CompareOp> = comparison.operators().map(|(op, _)| op).collect();
-        let operands: Vec<Option<Operand>> = exprs.iter().map(|expr| self.operand(expr)).collect();
+        // An operand after the second is computed only if the comparisons
+        // before it hold, so its steps run only then, and the chain runs
+        // where it is written.
+        let mut later_mark = self.steps_mark();
+        let operands: Vec<Option<Operand>> = exprs
+            .iter()
+            .enumerate()
+            .map(|(index, expr)| {
+                if index < 2 {
+                    let operand = self.operand(expr);
+                    later_mark = self.steps_mark();
+                    return operand;
+                }
+                let span = self.span(expr.syntax());
+                let typed = self.lazily(false, span, |this| this.expr(expr));
+                typed.node.map(|node| Operand {
+                    node,
+                    ty: typed.ty,
+                    span,
+                })
+            })
+            .collect();
+        let later_stepped = self.stepped_since(later_mark);
         // A missing operand, or a chain that cannot be one, has been
         // reported by the parser.
         let chains = ops.windows(2).all(|pair| pair[0].chains_with(pair[1]));
@@ -884,7 +962,11 @@ impl Checker<'_> {
                 comparisons,
             )
         };
-        Typed::new(self.add(node, span), Ty::Bool)
+        let typed = Typed::new(self.add(node, span), Ty::Bool);
+        if later_stepped {
+            return self.step(typed, span);
+        }
+        typed
     }
 
     /// Arithmetic. Integers stay integers, except under `/`; otherwise any

@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/order.rs
+assertion_line: 145
+expression: "render(&outcome.diagnostics, &sources, Color::Never)"
+---
+warning: this `try` is around code that cannot fail
+  ╭▸ input:6:14
+  │
+6 │     let _r = try write("a") catch {}
+  │              ━━━
+  │
+  ├ note: nothing in it can throw, so its `catch` never runs
+  ╰ note: it does wait for the ordered calls in it to finish before the code after it goes on, but no result depends on that

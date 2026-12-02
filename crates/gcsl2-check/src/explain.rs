@@ -140,9 +140,10 @@ impl Checker<'_> {
         let condition_span = self.span(condition_expr.syntax());
         let condition = self.expr(&condition_expr);
         let facts = self.facts(&condition_expr);
+        // A message is computed only if the condition is false.
         let message = expr.message().map(|message| {
             let span = self.span(message.syntax());
-            (span, self.expr(&message))
+            (span, self.lazily(false, span, |this| this.expr(&message)))
         });
         let ok = match &condition.ty {
             Ty::Error | Ty::Never => false,
@@ -234,11 +235,15 @@ impl Checker<'_> {
         self.throws(&Ty::Named(member.clone()));
         let (parts, compares) = condition_parts(condition);
         // Each part is checked again, without reporting what checking it
-        // the first time reported already.
+        // the first time reported already. A part with ordered code in it
+        // is left out: computing it again would run that code again.
         let reported = self.diagnostics.len();
         let mut checked: Vec<(Arc<str>, SlotAt)> = Vec::new();
         for part in &parts {
-            let typed = self.expr(part);
+            let (typed, ordered) = self.unevaluated(|this| this.expr(part));
+            if ordered {
+                continue;
+            }
             if let Some(node) = typed.node {
                 let text: Arc<str> = part.syntax().text().to_string().into();
                 checked.push((text, self.slot(node)));

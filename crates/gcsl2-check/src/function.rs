@@ -1836,7 +1836,8 @@ impl Checker<'_> {
                 let default = param.default();
                 if let Some(default) = &default {
                     let default_span = this.span(default.syntax());
-                    let typed = this.expr(default);
+                    // It runs only if no argument is given.
+                    let typed = this.lazily(false, default_span, |this| this.expr(default));
                     let converted = match &ty {
                         Some(expected) => match this.convert(typed.clone(), expected, default_span) {
                             Some(converted) => converted,
@@ -2036,6 +2037,8 @@ impl Checker<'_> {
                 return (ok, param_tys, result.map(|result| (result, result_span)));
             }
             let body_span = this.span(spec.body.syntax());
+            // Its steps are items of its plan, between its exits.
+            this.begin_steps(true);
             this.control = true;
             let mut value = match &spec.body {
                 BodySyntax::Block(block) => this.expr(&Expr::Block(block.clone())),
@@ -2065,6 +2068,8 @@ impl Checker<'_> {
                 let slot = value.node.map(|node| this.slot(node));
                 this.exit(ExitKind::Stop, Some(slot), value.ty.clone(), body_span);
             }
+            let unplanned = this.end_steps();
+            debug_assert!(unplanned.is_empty(), "a callable's steps are planned");
             (ok, param_tys, result.map(|result| (result, result_span)))
         });
         let (mut ok, params_ty, written) = branch.value;
@@ -2886,7 +2891,11 @@ impl Checker<'_> {
             self.note_callee(&Expr::Field(field.clone()));
             self.note_calling(call);
         }
-        let call = self.call_value(callee, callee_span, args, trailing, None, dispatch, span);
+        // The call, and its arguments, run only if the object is not `none`.
+        let mark = self.steps_mark();
+        let call = self.lazily(false, span, |this| {
+            this.call_value(callee, callee_span, args, trailing, None, dispatch, span)
+        });
         let Some(call_node) = call.node else {
             return Some(Typed {
                 node: None,
@@ -2906,7 +2915,8 @@ impl Checker<'_> {
             },
             span,
         );
-        Some(Typed::new(node, Ty::union([call.ty, Ty::None])))
+        let typed = Typed::new(node, Ty::union([call.ty, Ty::None]));
+        Some(self.step_if_stepped(mark, typed, span))
     }
 
     /// A call at `span` of `callee`, the value of what is written at
@@ -3072,7 +3082,8 @@ impl Checker<'_> {
             return Typed { node: None, ty };
         }
         let throws = self.call_throws(&function, &given_args, in_place.or(callee_binding));
-        self.call_ordered(&function, &given_args, in_place.is_some(), span);
+        // An ordered call is a step of the code it is in: see `steps`.
+        let stepped = self.call_ordered(&function, &given_args, in_place.is_some(), span);
         let mut callee_node = callee.node.expect("checked above");
         let given_slots = slots.clone();
         let mut args: Vec<Option<gcsl2_runtime::ir::SlotRef>> = slots
@@ -3100,7 +3111,16 @@ impl Checker<'_> {
             args.push(Some(self.slot_ref(slot)));
         }
         if let Some(state) = in_place {
-            return self.call_in_place(callee_node, args, state, &states, ty, throws, span);
+            return self.call_in_place(
+                callee_node,
+                args,
+                state,
+                &states,
+                ty,
+                throws,
+                stepped,
+                span,
+            );
         }
         if states.is_empty() {
             let node = self.add(
@@ -3111,7 +3131,12 @@ impl Checker<'_> {
                 span,
             );
             self.mark_fails(node, throws);
-            return Typed::new(node, ty);
+            let typed = Typed::new(node, ty);
+            return if stepped {
+                self.step(typed, span)
+            } else {
+                typed
+            };
         }
         let node = self.add(
             NodeKind::Call {
@@ -3122,6 +3147,9 @@ impl Checker<'_> {
         );
         self.mark_fails(node, throws);
         let call = self.slot(node);
+        if stepped {
+            self.step_slot(call);
+        }
         for (index, state) in states.iter().enumerate() {
             let index = u32::try_from(index + 1).expect("fewer than 2 ** 32 parameters");
             self.state_after(state, call, index, span);
@@ -3157,7 +3185,8 @@ impl Checker<'_> {
     /// it takes the state, and leaves a new one. If the parameter takes
     /// call-only parameters itself, `states` says what each is given, and
     /// `args` ends with their states; its result comes with the states
-    /// its calls of them left.
+    /// its calls of them left. If `stepped`, the call is a step of the code
+    /// it is in.
     #[allow(clippy::too_many_arguments)]
     fn call_in_place(
         &mut self,
@@ -3167,6 +3196,7 @@ impl Checker<'_> {
         states: &[StateArg],
         ty: Ty,
         throws: bool,
+        stepped: bool,
         span: Span,
     ) -> Typed {
         let Some(before) = self.scopes.bindings[state.0].current.slot else {
@@ -3191,10 +3221,20 @@ impl Checker<'_> {
         self.set_version(state, version);
         let load = self.load(call, span);
         let value = self.add(NodeKind::Field(load, 0), span);
+        // A callable that changes nothing gives its result only when it is
+        // needed, so a step needs the result, not the call.
         if states.is_empty() {
-            return Typed::new(value, ty);
+            let typed = Typed::new(value, ty);
+            return if stepped {
+                self.step(typed, span)
+            } else {
+                typed
+            };
         }
         let value = self.slot(value);
+        if stepped {
+            self.step_slot(value);
+        }
         for (index, state) in states.iter().enumerate() {
             let index = u32::try_from(index + 1).expect("fewer than 2 ** 32 parameters");
             self.state_after(state, value, index, span);

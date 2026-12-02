@@ -447,7 +447,7 @@ impl Checker<'_> {
             })
             .collect();
         let throws = self.call_throws(&ty, &[], None);
-        self.call_ordered(&ty, &[], false, span);
+        let stepped = self.call_ordered(&ty, &[], false, span);
         let node = self.add(
             NodeKind::Call {
                 callee: function,
@@ -456,7 +456,12 @@ impl Checker<'_> {
             span,
         );
         self.mark_fails(node, throws);
-        Typed::new(node, ty.result.clone())
+        let typed = Typed::new(node, ty.result.clone());
+        if stepped {
+            self.step(typed, span)
+        } else {
+            typed
+        }
     }
 
     /// Checks the arguments of a call of a lambda that is wrong, for their

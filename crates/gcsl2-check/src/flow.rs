@@ -309,10 +309,14 @@ impl Checker<'_> {
         let cond_slot = cond.node.map(|node| self.slot(node));
 
         self.plan_open(control);
+        // A branch's steps run only if it is chosen.
         let then = self.branch(&facts.when_true, |this| match expr.then_branch() {
             Some(block) => {
-                this.control = control;
-                this.expr(&Expr::Block(block))
+                let block_span = this.span(block.syntax());
+                this.lazily(control, block_span, |this| {
+                    this.control = control;
+                    this.expr(&Expr::Block(block))
+                })
             }
             None => Typed::ERROR,
         });
@@ -320,16 +324,21 @@ impl Checker<'_> {
         self.plan_open(control);
         let otherwise = self.branch(&facts.when_false, |this| match expr.else_branch() {
             Some(ElseBranch::Block(block)) => {
-                this.control = control;
-                this.expr(&Expr::Block(block))
+                let block_span = this.span(block.syntax());
+                this.lazily(control, block_span, |this| {
+                    this.control = control;
+                    this.expr(&Expr::Block(block))
+                })
             }
-            // Each `else if` nests another `if`.
+            // Each `else if` nests another `if`, whose steps run only if it
+            // is chosen.
             Some(ElseBranch::If(inner)) => {
                 const COST: usize = 7;
                 if !this.nest(COST, inner.syntax()) {
                     return Typed::ERROR;
                 }
-                let typed = this.if_expr(&inner, control);
+                let inner_span = this.span(inner.syntax());
+                let typed = this.lazily(control, inner_span, |this| this.if_expr(&inner, control));
                 this.depth -= COST;
                 typed
             }

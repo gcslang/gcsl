@@ -38,7 +38,8 @@ warning: this `try` is around code that cannot fail
 5 │ fn tried(): {} { try write("a") catch {} }
   │                  ━━━
   │
-  ╰ note: nothing in it can throw, so its `catch` never runs
+  ├ note: nothing in it can throw, so its `catch` never runs
+  ╰ note: it does wait for the ordered calls in it to finish before the code after it goes on, but no result depends on that
 
 error: this is ordered, but `tried` is not declared ordered
   ╭▸ input:5:22
