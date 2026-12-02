@@ -761,6 +761,44 @@ fn diagnostics_are_those_checking_gives() {
     assert_eq!(a.at(MOD, "y = x", "x"), (x, Access::Read));
 }
 
+/// Directories whose objects would hold themselves, through what they
+/// export by name, are reported, as checking reports them.
+#[test]
+fn a_directory_whose_object_would_hold_itself() {
+    let modules: [&[(&str, &str)]; 3] = [
+        &[
+            (MOD, ""),
+            ("/proj/lib/deep/a.gcsl", "export lib/deep\nx = 1"),
+            (
+                "/proj/lib/a.gcsl",
+                "import lib/deep\ny = deep.deep.deep\nz = deep.x",
+            ),
+        ],
+        &[
+            (MOD, "import libs/a\nz = a.b.y"),
+            ("/proj/libs/a/a.gcsl", "export libs/b\nx = 1"),
+            ("/proj/libs/b/a.gcsl", "export libs/a\ny = 2"),
+        ],
+        &[
+            (MOD, "import lib\nz = lib"),
+            ("/proj/lib/a.gcsl", "export lib/deep\nx = 1"),
+            ("/proj/lib/deep/a.gcsl", "export lib\ny = 2"),
+        ],
+    ];
+    for files in modules {
+        let a = module_with(files, &Sequential);
+        let shown = render(&a.analysis.diagnostics, &a.sources, Color::Never);
+        assert!(
+            shown.contains("is used as a value while its object is being made"),
+            "{shown}"
+        );
+    }
+    // What is right is analyzed all the same.
+    let a = module_with(modules[0], &Sequential);
+    let x = a.symbol("/proj/lib/deep/a.gcsl", "x = 1", "x");
+    assert_eq!(a.at("/proj/lib/a.gcsl", "deep.x", "x"), (x, Access::Read));
+}
+
 #[test]
 fn a_file_is_analyzed_as_it_is_checked() {
     let files = [

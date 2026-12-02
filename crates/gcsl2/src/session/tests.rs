@@ -121,9 +121,11 @@ const IMPORTS: &[&str] = &[
     "import \"example.org/ext\" as ext",
     "export * from lib",
     "export * from lib/deep",
-    // Not `export lib/deep`: written in `lib/deep` and read through, as
-    // `deep.deep`, it overflows the stack of a check, at `087bde8` and
-    // since.
+    // Not `export lib/deep`, with `deep.deep` among the values: written in
+    // `lib/deep` and read through, it overflowed the stack of a check, at
+    // `087bde8` and since, until it was reported. With both, the edits
+    // reach a session that names another file for a name declared in two
+    // files than a one-shot check does (PEI-1840).
 ];
 
 const FNS: &[&str] = &["f0", "f1", "f2", "f3"];

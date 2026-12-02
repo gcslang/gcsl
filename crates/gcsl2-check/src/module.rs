@@ -93,9 +93,11 @@
 //! time something needs it as a value, not when the unit is checked, with
 //! the fields its `export`s share: a directory that exports one below it,
 //! whose files read its names, is checked while that one is, and neither
-//! object can be made until both are checked. A name read through an
-//! import, as in `helpers.join`, is read from the unit's scope, which
-//! needs no object.
+//! object can be made until both are checked. An object cannot hold
+//! itself: a directory that exports itself by name, or two that export
+//! each other by name, is reported when one of the objects is first
+//! needed. A name read through an import, as in `helpers.join`, is read
+//! from the unit's scope, which needs no object.
 //!
 //! # Where the rules for effects will go
 //!
@@ -294,6 +296,9 @@ pub(crate) struct UnitState {
     /// The slot holding its object, once it is checked, unless it is
     /// wrong, and the object's type.
     pub(crate) object: Option<(SlotAt, crate::Ty)>,
+    /// Whether its object is being made: then what its `export`s share
+    /// needs the object itself.
+    pub(crate) making: bool,
     /// The names its files declare publicly at their top level, found
     /// from their syntax, and where, with those its `export`s share: those
     /// a read can find once it is checked.
@@ -855,7 +860,9 @@ impl Checker<'_> {
         let suspended = self.suspend(id);
         let entered = self.enter_chain(id);
         let exports = self.units[id.index()].exports.clone();
+        self.units[id.index()].making = true;
         self.resolve_exports(&exports);
+        self.units[id.index()].making = false;
         let span = self.unit_span(id);
         let object = self.unit_object(span);
         let guards = self.units[id.index()].guards.clone();
@@ -984,6 +991,7 @@ impl Checker<'_> {
                 scope: Some(scope),
                 progress: Progress::Unchecked,
                 object: None,
+                making: false,
                 public,
                 declared,
                 bound: std::sync::OnceLock::new(),
@@ -1337,6 +1345,21 @@ impl Checker<'_> {
 
     /// Unit `unit`'s object, of its fields, read at `span`.
     pub(crate) fn unit_value(&mut self, unit: UnitId, span: Span) -> Typed {
+        if self.units[unit.index()].making {
+            // An `export` of it, or of a directory that exports it, would
+            // make its object hold itself: a value that needs itself.
+            self.report(
+                Diagnostic::error(
+                    format!(
+                        "`{}` is used as a value while its object is being made",
+                        self.modules.unit(unit).name
+                    ),
+                    span,
+                )
+                .with_note("a directory's object holds what its `export`s share, and this would make it hold itself, directly or through other directories"),
+            );
+            return Typed::ERROR;
+        }
         self.check_unit(unit);
         if self.units[unit.index()].progress == Progress::Checked
             && self.units[unit.index()].object.is_none()

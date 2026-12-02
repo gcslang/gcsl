@@ -553,6 +553,48 @@ fn export_of_everything_between_directories_in_a_circle() {
     assert_eq!(value(&files, "/proj/main.gcsl"), "[2, 1, 1, 2, 3]");
 }
 
+/// A directory that exports itself by name would hold its own object, a
+/// value that needs itself, which is reported rather than made.
+#[test]
+fn a_directory_that_exports_itself_by_name() {
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        ("/proj/lib/deep/a.gcsl", "export lib/deep\nx = 1"),
+        ("/proj/lib/a.gcsl", "import lib/deep\ny = deep.deep.deep"),
+    ];
+    insta::assert_snapshot!(failure(&files, "/proj/lib/a.gcsl"));
+    // Running its own file, whose value holds what it exports.
+    insta::assert_snapshot!(failure(&files, "/proj/lib/deep/a.gcsl"));
+}
+
+/// So would directories that each export the other by name, whether
+/// side by side or one above the other.
+#[test]
+fn directories_that_export_each_other_by_name() {
+    let beside = [
+        ("/proj/mod.gcsl", ""),
+        ("/proj/libs/a/a.gcsl", "export libs/b\nx = 1"),
+        ("/proj/libs/b/a.gcsl", "export libs/a\ny = 2"),
+        ("/proj/main.gcsl", "import libs/a\na.b.y"),
+    ];
+    insta::assert_snapshot!(failure(&beside, "/proj/main.gcsl"));
+    let above = [
+        ("/proj/mod.gcsl", ""),
+        ("/proj/lib/a.gcsl", "export lib/deep\nx = 1"),
+        ("/proj/lib/deep/a.gcsl", "export lib\ny = 2"),
+        ("/proj/main.gcsl", "import lib\nlib"),
+    ];
+    insta::assert_snapshot!(failure(&above, "/proj/main.gcsl"));
+    // One below that holds the directory above as a value of its own.
+    let held = [
+        ("/proj/mod.gcsl", ""),
+        ("/proj/lib/a.gcsl", "export lib/deep\nx = 1"),
+        ("/proj/lib/deep/a.gcsl", "import lib\nw = lib"),
+        ("/proj/main.gcsl", "import lib\nlib"),
+    ];
+    insta::assert_snapshot!(failure(&held, "/proj/main.gcsl"));
+}
+
 #[test]
 fn quoted_paths() {
     let host_files = [
