@@ -499,18 +499,25 @@ pub fn declarations(files: &[(FileId, &Parse)]) -> Declarations {
         .iter()
         .map(|(file, parse)| (*file, parse.root().statements().collect()))
         .collect();
-    // A later declaration of a name replaces an earlier one.
-    let public: HashMap<Arc<str>, Span> = files
+    // A later declaration of a name replaces an earlier one. Each is kept
+    // with its file's place among the unit's files.
+    let public: HashMap<Arc<str>, (usize, Span)> = files
         .iter()
-        .flat_map(|(file, statements)| {
-            statements.iter().filter_map(|statement| {
+        .enumerate()
+        .flat_map(|(place, (file, statements))| {
+            statements.iter().filter_map(move |statement| {
                 let (name, range) = names_declared(statement)?;
-                Some((name, Span::new(*file, range)))
+                Some((name, (place, Span::new(*file, range))))
             })
         })
         .collect();
-    let mut public: Vec<(Arc<str>, Span)> = public.into_iter().collect();
-    public.sort_by_key(|(_, span)| (span.file.index(), span.range.start()));
+    let mut public: Vec<(Arc<str>, (usize, Span))> = public.into_iter().collect();
+    // In the unit's order of files, whatever they are numbered.
+    public.sort_by_key(|(_, (place, span))| (*place, span.range.start()));
+    let public = public
+        .into_iter()
+        .map(|(name, (_, span))| (name, span))
+        .collect();
     let exports = files.iter().any(|(_, statements)| {
         statements
             .iter()
