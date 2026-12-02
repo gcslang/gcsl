@@ -758,84 +758,44 @@ impl Tables {
 
 #[cfg(test)]
 impl Tables {
-    /// These tables, as lines of text, for
-    /// [`Analysis::canonical`](crate::Analysis): each unit by its name,
-    /// since units are numbered in the order they were loaded.
-    pub(crate) fn canonical(&self) -> Vec<String> {
-        let unit = |id: &u32| {
-            self.units
-                .get(id)
-                .map_or_else(|| format!("unit {id}"), |scope| format!("<{}>", scope.name))
-        };
-        let mut lines = Vec::new();
-        for (file, scopes) in &self.blocks {
-            for scope in scopes {
-                // Its parent by where it is, not its place in the list.
-                let parent = scope.parent.map(|parent| scopes[parent].range);
-                lines.push(format!(
-                    "block {file:?} {:?} in {parent:?}: {:?}",
-                    scope.range, scope.names
-                ));
-            }
+    /// These tables, as text, for
+    /// [`Analysis::canonical`](crate::Analysis): everything in its order,
+    /// except what is kept for each file, which is shown with files in
+    /// the order `by_name` puts them in.
+    pub(crate) fn canonical(&self, by_name: &dyn Fn(&mut Vec<FileId>)) -> String {
+        fn per_file<T: std::fmt::Debug>(
+            what: &str,
+            map: &BTreeMap<FileId, T>,
+            by_name: &dyn Fn(&mut Vec<FileId>),
+        ) -> String {
+            let mut files: Vec<FileId> = map.keys().copied().collect();
+            by_name(&mut files);
+            files
+                .into_iter()
+                .map(|file| format!("{what} {file:?} {:?}\n", map[&file]))
+                .collect()
         }
+        let mut text = per_file("blocks", &self.blocks, by_name);
         for (id, scope) in &self.units {
-            let imports: Vec<(FileId, Vec<String>)> = scope
-                .imports
-                .iter()
-                .map(|(file, units)| (*file, units.iter().map(unit).collect()))
-                .collect();
-            let preludes: Vec<(FileId, String)> = scope
-                .preludes
-                .iter()
-                .map(|(file, prelude)| (*file, unit(prelude)))
-                .collect();
-            lines.push(format!(
-                "unit {} in {:?}: {imports:?} {preludes:?} {:?} {:?}",
-                unit(id),
-                scope.parent.as_ref().map(unit),
+            text += &format!(
+                "unit {id} {:?} {} in {:?}: {}{} {:?} {:?}\n",
+                scope.name,
+                scope.is_directory,
+                scope.parent,
+                per_file("imports", &scope.imports, by_name),
+                per_file("preludes", &scope.preludes, by_name),
                 scope.directory,
                 scope.names
-            ));
-        }
-        for (file, id) in &self.unit_of {
-            lines.push(format!("file {file:?} in {}", unit(id)));
-        }
-        lines.push(format!("prelude {:?}", self.prelude));
-        lines.push(format!("built-in {:?}", self.builtins));
-        for (file, receivers) in &self.receivers {
-            for receiver in receivers {
-                let has = match &receiver.has {
-                    Has::Unit(id) => unit(id),
-                    Has::Members(members) => format!("{members:?}"),
-                };
-                lines.push(format!(
-                    "receiver {file:?} {:?} {} {has}",
-                    receiver.range, receiver.of_type
-                ));
-            }
-        }
-        for (file, found) in &self.expected {
-            lines.extend(
-                found
-                    .iter()
-                    .map(|entry| format!("expected {file:?} {entry:?}")),
             );
         }
-        for (file, found) in &self.cases {
-            lines.extend(
-                found
-                    .iter()
-                    .map(|entry| format!("cases {file:?} {entry:?}")),
-            );
-        }
-        for (file, found) in &self.targets {
-            lines.extend(
-                found
-                    .iter()
-                    .map(|(range, id)| format!("target {file:?} {range:?} {}", unit(id))),
-            );
-        }
-        lines
+        text += &per_file("unit of", &self.unit_of, by_name);
+        text += &format!("prelude {:?}\n", self.prelude);
+        text += &format!("built-in {:?}\n", self.builtins);
+        text += &per_file("receivers", &self.receivers, by_name);
+        text += &per_file("expected", &self.expected, by_name);
+        text += &per_file("cases", &self.cases, by_name);
+        text += &per_file("targets", &self.targets, by_name);
+        text
     }
 }
 

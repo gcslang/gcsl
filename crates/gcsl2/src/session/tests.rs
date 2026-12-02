@@ -121,11 +121,7 @@ const IMPORTS: &[&str] = &[
     "import \"example.org/ext\" as ext",
     "export * from lib",
     "export * from lib/deep",
-    // Not `export lib/deep`, with `deep.deep` among the values: written in
-    // `lib/deep` and read through, it overflowed the stack of a check, at
-    // `087bde8` and since, until it was reported. With both, the edits
-    // reach a session that names another file for a name declared in two
-    // files than a one-shot check does (PEI-1840).
+    "export lib/deep",
 ];
 
 const FNS: &[&str] = &["f0", "f1", "f2", "f3"];
@@ -162,6 +158,7 @@ const VALUES: &[&str] = &[
     "f1(\"no\")",
     "deep.v2",
     "app.v0",
+    "deep.deep",
 ];
 const SHAPES: &[&str] = &["{ a: Int }", "{ a: Int; b: String }", "Int | String"];
 const BROKEN: &[&str] = &["fn broken( {", "let = 1", "v0 = (1 +", "type = {"];
@@ -305,7 +302,7 @@ impl World {
             open: BTreeMap::new(),
             host,
             session,
-            log: Vec::new(),
+            log: vec![format!("seed {seed:#x}")],
         };
         world.write_disk();
         world
@@ -646,16 +643,96 @@ fn errors(result: io::Result<String>) -> String {
 /// one-shot function gives for the same files: checking and analyzing the
 /// module, classifying a path, and checking and analyzing what a file
 /// reaches.
+///
+/// It runs two seeds of 110 edits; `GCSL2_SESSION_SEEDS` and
+/// `GCSL2_SESSION_ROUNDS` give more of each, and `GCSL2_SESSION_FIRST`
+/// the first seed, to search further.
 #[test]
 fn a_session_gives_what_a_one_shot_function_gives_after_any_edits() {
-    for seed in [0x5eed_0001, 0x5eed_0002] {
+    let setting = |name: &str, default: u64| {
+        std::env::var(name).map_or(default, |value| value.parse().expect("a number"))
+    };
+    let first = setting("GCSL2_SESSION_FIRST", 0x5eed_0001);
+    let seeds = setting("GCSL2_SESSION_SEEDS", 2);
+    let rounds = setting("GCSL2_SESSION_ROUNDS", 110);
+    for seed in first..first + seeds {
         let mut world = World::new(seed);
         world.compare(0);
-        for round in 1..=110 {
+        for round in 1..=usize::try_from(rounds).expect("a number of rounds") {
             world.step();
             world.compare(round);
         }
     }
+}
+
+/// A session numbers files in the order it first found them, which edits
+/// can make the opposite of a one-shot function's, and still gives the
+/// same: the diagnostics, and the analysis, with the same symbols in the
+/// same order, a field read that could have been written in either of
+/// two files naming the first file's place first, and a name declared in
+/// both with the first file's place first, and its comment.
+#[test]
+fn a_session_that_numbers_files_in_another_order_gives_the_same() {
+    let mut files: BTreeMap<PathBuf, String> = [
+        (
+            "/proj/mod.gcsl",
+            "import lib\nfn pick(flag: Bool): Int {\n    (if flag { lib.x } else { lib.y }).name\n}\nn = lib.config.c + lib.v\n",
+        ),
+        (
+            "/proj/lib/c.gcsl",
+            "import shared from other\n# From c.\nconfig.c = 2\ny = { name = 2 }\n",
+        ),
+        ("/proj/other/a.gcsl", "shared = 1\n"),
+    ]
+    .into_iter()
+    .map(|(path, text)| (PathBuf::from(path), text.to_owned()))
+    .collect();
+    let host = Arc::new(Disk::default());
+    host.set(&files);
+    let mut session = Session::new(host.clone(), &Options::new());
+    let top = Path::new("/proj");
+    session.analyze_module(&Sequential, top).unwrap();
+    let (b, c) = (Path::new("/proj/lib/b.gcsl"), Path::new("/proj/lib/c.gcsl"));
+    files.insert(
+        b.to_path_buf(),
+        "import shared from other\n# From b.\nconfig.b = 1\nx = { name = 1 }\nv = 3\n".to_owned(),
+    );
+    files.insert(
+        PathBuf::from("/proj/lib/d.gcsl"),
+        "shared = 4\nv = 4\n".to_owned(),
+    );
+    host.set(&files);
+    session.disk_changed(b);
+    session.disk_changed(Path::new("/proj/lib/d.gcsl"));
+
+    let mine = session.analyze_module(&Sequential, top).unwrap();
+    let mut sources = SourceMap::new();
+    let once = crate::analyze_module(
+        &mut sources,
+        host.clone(),
+        &Options::new(),
+        &Sequential,
+        top,
+    )
+    .unwrap();
+    let in_once = |path: &Path| {
+        (0..u32::try_from(sources.len()).unwrap())
+            .map(gcsl2_diagnostics::FileId::from_index)
+            .find(|file| Path::new(sources.file(*file).name()) == path)
+    };
+    assert!(
+        session.file(b) > session.file(c),
+        "the session numbers c first"
+    );
+    assert!(
+        in_once(b) < in_once(c),
+        "a one-shot function numbers b first"
+    );
+    assert!(
+        !once.diagnostics.is_empty(),
+        "the names declared in several files are reported"
+    );
+    assert_eq!(mine.canonical(&session.sources()), once.canonical(&sources));
 }
 
 /// A session follows a module whose marker file is removed, so that

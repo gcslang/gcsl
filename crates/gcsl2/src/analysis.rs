@@ -573,101 +573,63 @@ fn next_parameter(call: &Call, offset: TextSize) -> Option<usize> {
 #[cfg(test)]
 impl Analysis {
     /// This analysis, as text, with each file named as `sources` names it
-    /// and each symbol shown by its name, its role and where it is
-    /// declared, rather than by identifiers, which follow the order files
-    /// were given theirs: so that analyses of one program by requests that
-    /// numbered its files differently, as a session and a one-shot
-    /// function do, can be compared. What is in the order of symbols, or
-    /// of files, is sorted; the diagnostics are kept in their order.
+    /// rather than by its number: so that analyses of one program by
+    /// requests that numbered its files differently, as a session and a
+    /// one-shot function do, can be compared. Everything is shown in its
+    /// order, symbols by their identifiers, except what is kept for each
+    /// file, which is shown with files in order of their names: a tool
+    /// asks for a file's, and never goes through the files in the order of
+    /// their numbers.
     pub(crate) fn canonical(&self, sources: &SourceMap) -> String {
         use std::fmt::Write;
 
         let named = |text: String| with_file_names(&text, sources);
-        let mut keys: Vec<String> = Vec::with_capacity(self.symbols.len());
-        for symbol in &self.symbols {
-            let mut declared: Vec<String> = symbol
-                .declared
-                .iter()
-                .map(|span| named(format!("{span:?}")))
-                .collect();
-            declared.sort();
-            keys.push(format!("{}|{:?}|{declared:?}", symbol.name, symbol.role));
-        }
-        let mut unique = keys.clone();
-        unique.sort();
-        unique.dedup();
-        assert_eq!(unique.len(), keys.len(), "two symbols look the same");
-        let show = |text: String| {
-            let text = replace_numbered(&text, "SymbolId(", |id| keys[id as usize].clone());
-            named(text)
+        let by_name = |files: &mut Vec<FileId>| {
+            files.sort_by_key(|file| sources.file(*file).name().to_owned());
         };
-        let sorted = |mut lines: Vec<String>| {
-            lines.sort();
-            lines.join("\n")
-        };
-        let by_file = |map: &BTreeMap<FileId, Vec<Occurrence>>, sort: bool| {
-            sorted(
-                map.iter()
-                    .map(|(file, found)| {
-                        let mut found: Vec<String> = found
-                            .iter()
-                            .map(|occurrence| show(format!("{occurrence:?}")))
-                            .collect();
-                        if sort {
-                            found.sort();
-                        }
-                        format!("{}: {found:?}", sources.file(*file).name())
-                    })
-                    .collect(),
-            )
+        let per_file = |files: Vec<FileId>, of: &dyn Fn(FileId) -> String| {
+            let mut files = files;
+            by_name(&mut files);
+            files
+                .into_iter()
+                .map(|file| format!("{}: {}\n", sources.file(file).name(), named(of(file))))
+                .collect::<String>()
         };
         let mut text = String::new();
         for diagnostic in &self.diagnostics {
             let _ = writeln!(text, "{}", named(format!("{diagnostic:?}")));
         }
-        let symbols = self.symbols.iter().map(|symbol| {
-            let mut symbol = symbol.clone();
-            symbol
-                .declared
-                .sort_by_key(|span| named(format!("{span:?}")));
-            show(format!("{symbol:?}"))
+        let _ = writeln!(text, "symbols");
+        for (id, symbol) in self.symbols() {
+            let _ = writeln!(text, "{id:?} {}", named(format!("{symbol:?}")));
+        }
+        let occurrences = per_file(self.occurrences.keys().copied().collect(), &|file| {
+            format!("{:?}", self.occurrences(file))
         });
-        let _ = writeln!(text, "symbols\n{}", sorted(symbols.collect()));
-        let _ = writeln!(text, "occurrences\n{}", by_file(&self.occurrences, false));
-        let _ = writeln!(text, "more\n{}", by_file(&self.more, true));
-        let groups = self.groups.iter().map(|group| {
-            let mut group: Vec<String> = group
-                .iter()
-                .map(|member| keys[member.0 as usize].clone())
-                .collect();
-            group.sort();
-            format!("{group:?}")
+        let more = per_file(self.more.keys().copied().collect(), &|file| {
+            format!("{:?}", self.further_occurrences(file))
         });
-        let _ = writeln!(text, "groups\n{}", sorted(groups.collect()));
-        let cold = self.cold.iter().map(|place| show(format!("{place:?}")));
-        let _ = writeln!(text, "cold\n{}", sorted(cold.collect()));
-        let types = self.types.iter().map(|ty| show(format!("{ty:?}")));
-        let _ = writeln!(text, "types\n{}", sorted(types.collect()));
-        let hints = self.hints.iter().map(|(file, hints)| {
-            format!(
-                "{}: {}",
-                sources.file(*file).name(),
-                show(format!("{hints:?}"))
-            )
+        let _ = write!(text, "occurrences\n{occurrences}more\n{more}");
+        let _ = writeln!(text, "linked {:?}", self.linked);
+        let _ = writeln!(text, "groups {:?}", self.groups);
+        let _ = writeln!(text, "cold {}", named(format!("{:?}", self.cold)));
+        let mut files: Vec<FileId> = self.types.iter().map(|(span, _)| span.file).collect();
+        files.dedup();
+        let types = per_file(files, &|file| format!("{:?}", self.types_in(file)));
+        let hints = per_file(self.hints.keys().copied().collect(), &|file| {
+            format!("{:?}", self.inlay_hints(file))
         });
-        let _ = writeln!(text, "hints\n{}", sorted(hints.collect()));
-        let impls = self.impls.iter().map(|info| show(format!("{info:?}")));
-        let _ = writeln!(text, "impls\n{}", sorted(impls.collect()));
-        let calls = self.calls.iter().map(|(file, calls)| {
-            format!(
-                "{}: {}",
-                sources.file(*file).name(),
-                show(format!("{calls:?}"))
-            )
+        let _ = write!(text, "types\n{types}hints\n{hints}");
+        let _ = writeln!(text, "impls {}", named(format!("{:?}", self.impls)));
+        let calls = per_file(self.calls.keys().copied().collect(), &|file| {
+            format!("{:?}", self.calls(file))
         });
-        let _ = writeln!(text, "calls\n{}", sorted(calls.collect()));
-        let completion = self.tables.canonical().into_iter().map(show);
-        let _ = writeln!(text, "completion\n{}", sorted(completion.collect()));
+        let _ = write!(text, "calls\n{calls}");
+        let _ = write!(
+            text,
+            "completion\n{}",
+            named(self.tables.canonical(&|files| by_name(files)))
+        );
         text
     }
 }
