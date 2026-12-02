@@ -614,8 +614,8 @@ impl fmt::Debug for TypeVar {
 /// same name.
 ///
 /// It can also say where each field was written, for tools: its
-/// [`Origins`]. They are not part of the type: two types that differ only
-/// in them are equal, and are shown the same.
+/// [origins](ObjectTy::origins). They are not part of the type: two types
+/// that differ only in them are equal, and are shown the same.
 #[derive(Clone)]
 pub struct ObjectTy {
     fields: Vec<(Arc<str>, Ty)>,
