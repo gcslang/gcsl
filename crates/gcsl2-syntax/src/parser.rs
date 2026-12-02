@@ -2204,6 +2204,11 @@ impl Parser<'_> {
         if self.names_listed() {
             if self.current() == K::Star {
                 self.bump();
+            } else if self.no_names_before_from() {
+                // `import from libs/helpers`, with the names still to be
+                // written: an import of none from the path.
+                let span = self.current_span();
+                self.report_with(|_| Diagnostic::error("expected a name before `from`", span));
             } else {
                 loop {
                     self.import_item();
@@ -2235,6 +2240,23 @@ impl Parser<'_> {
         }
         self.finish();
         1
+    }
+
+    /// Whether the next token is the word `from`, followed on its line by
+    /// a path that is not the word `from` or `as`: an import with no names
+    /// before `from`, as in `import from libs/helpers`, which would
+    /// otherwise read `from` as the name it imports, and stop at the path.
+    /// One that does import a name `from`, as `import from from a`,
+    /// `import from as f from a` or `import from, x from a` do, reads it
+    /// so.
+    fn no_names_before_from(&self) -> bool {
+        let next = self.nth(1);
+        if self.current_text() != "from" || !(is_path_token(next) || next == SyntaxKind::StringOpen)
+        {
+            return false;
+        }
+        let (spaced, broken) = self.gap_after_next();
+        spaced && !broken && !matches!(self.nth_text(1), "from" | "as")
     }
 
     /// Whether the word `from` is on the rest of the line, set apart by a

@@ -1252,16 +1252,6 @@ impl Analysis {
         let path = import
             .children()
             .find(|node| node.kind() == SyntaxKind::ImportPath);
-        // With nothing written before it, the parser reads `from` as the
-        // name imported, and the path after it as an error: what it names
-        // is not known.
-        let misread = import
-            .children()
-            .filter(|node| node.kind() == SyntaxKind::ImportItem)
-            .any(|item| item.text() == "from" && offset <= item.text_range().start());
-        if from.is_none() && misread {
-            return None;
-        }
         match (from, &path) {
             (Some(from), Some(path)) if offset <= from => {
                 let span = Span::new(file, path.text_range());

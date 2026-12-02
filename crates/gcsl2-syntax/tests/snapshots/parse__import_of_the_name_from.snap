@@ -1,0 +1,56 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+assertion_line: 39
+expression: "describe(\"import from from lib\\nimport from as f, x from lib\\nimport from, x from lib\")"
+---
+Root@0..73
+  Import@0..20
+    Ident@0..6 "import"
+    Whitespace@6..7 " "
+    ImportItem@7..11
+      Name@7..11
+        Ident@7..11 "from"
+    Whitespace@11..12 " "
+    Ident@12..16 "from"
+    Whitespace@16..17 " "
+    ImportPath@17..20
+      Ident@17..20 "lib"
+  Whitespace@20..21 "\n"
+  Import@21..49
+    Ident@21..27 "import"
+    Whitespace@27..28 " "
+    ImportItem@28..37
+      Name@28..32
+        Ident@28..32 "from"
+      Whitespace@32..33 " "
+      Ident@33..35 "as"
+      Whitespace@35..36 " "
+      Name@36..37
+        Ident@36..37 "f"
+    Comma@37..38 ","
+    Whitespace@38..39 " "
+    ImportItem@39..40
+      Name@39..40
+        Ident@39..40 "x"
+    Whitespace@40..41 " "
+    Ident@41..45 "from"
+    Whitespace@45..46 " "
+    ImportPath@46..49
+      Ident@46..49 "lib"
+  Whitespace@49..50 "\n"
+  Import@50..73
+    Ident@50..56 "import"
+    Whitespace@56..57 " "
+    ImportItem@57..61
+      Name@57..61
+        Ident@57..61 "from"
+    Comma@61..62 ","
+    Whitespace@62..63 " "
+    ImportItem@63..64
+      Name@63..64
+        Ident@63..64 "x"
+    Whitespace@64..65 " "
+    Ident@65..69 "from"
+    Whitespace@69..70 " "
+    ImportPath@70..73
+      Ident@70..73 "lib"

@@ -1,0 +1,22 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+assertion_line: 39
+expression: "describe(\"import from\\nlib\")"
+---
+Root@0..15
+  Import@0..11
+    Ident@0..6 "import"
+    Whitespace@6..7 " "
+    ImportItem@7..11
+      Name@7..11
+        Ident@7..11 "from"
+  Whitespace@11..12 "\n"
+  ExprStmt@12..15
+    NameRef@12..15
+      Ident@12..15 "lib"
+
+error: expected `from`, found a name
+  ╭▸ input:2:1
+  │
+2 │ lib
+  ╰╴━━━

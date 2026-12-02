@@ -916,14 +916,31 @@ fn names_a_directory_shares_and_directories_to_import() {
         "{list:?}"
     );
     assert!(!list.contains(&"hidden"));
-    // With nothing typed yet, today's parser reads `from` as the name
-    // imported, and what the path names is not known.
+    // With nothing typed yet, an import of no names yet from the path.
     let files = [
         (MOD, "base = 1"),
         ("/proj/lib/maths.gcsl", "fn double(x: Int): Int { x * 2 }"),
         ("/proj/app/main.gcsl", "import ‸ from lib\nvalue = 1"),
     ];
-    assert_eq!(ask(&files).completions().place, Place::Nothing);
+    let asked = ask(&files);
+    let found = asked.completions();
+    assert!(
+        matches!(found.place, Place::ImportName { .. }),
+        "{:?}",
+        found.place
+    );
+    assert_eq!(names(&found.candidates), ["double"]);
+    assert_eq!(typed(&asked, &found), "");
+    assert_eq!(
+        asked.diagnostics(),
+        "error: expected a name before `from`
+  ╭▸ /proj/app/main.gcsl:1:9
+  │
+1 │ import  from lib
+  ╰╴        ━━━━
+
+"
+    );
     let files = [
         (MOD, "base = 1"),
         ("/proj/lib/maths.gcsl", "fn double(x: Int): Int { x * 2 }"),
