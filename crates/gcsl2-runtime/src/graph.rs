@@ -25,14 +25,17 @@
 //!
 //! - fails with "depends on itself" if the other run is on its own thread,
 //!   which is running it now and so cannot finish it first: as when a
-//!   value needs itself, or a request made inside a host's callback needs
-//!   a value the calling request is computing;
+//!   request made inside a host's callback needs a value the calling
+//!   request is computing;
 //! - otherwise waits for it, blocking, as the engine's runners wait for
 //!   each other. Work on another thread is bounded by the program, not by
 //!   a host, while that thread runs it. Before blocking it follows what
 //!   each run waits for, from the run computing the value: if that comes
-//!   back to itself, the values need each other, and it fails with
-//!   "depends on itself" rather than deadlocking.
+//!   back to a value it computes itself, the values need each other, in a
+//!   cycle. Rather than deadlock, it sets its part of the cycle aside, for
+//!   the run that waits for it to take up and find the whole cycle on its
+//!   own stack, and waits until that run has: every value of a cycle fails
+//!   as itself, however many threads it spans (see `Machine::cycle`).
 //!
 //! The graph keeps, for each run under way, its thread and the value it
 //! waits for, behind one lock, which a run takes only to start, to stop,
@@ -665,8 +668,8 @@ mod tests {
         // until both have, so that each needs a value the other is
         // computing. The first to look waits for the other; the second
         // finds that the first waits for the value it is computing itself,
-        // and fails with "depends on itself"; the first then fails with
-        // the failure of the value it waited for.
+        // and hands its part of the cycle over; the first takes it up and
+        // fails both values, and the second then gives its value's failure.
         let (program, globals) = needing_each_other();
         let program = Arc::new(program);
         for _ in 0..50 {

@@ -29,10 +29,10 @@ pub trait HostData: Send + Sync + 'static {
 /// What identifies a thing: two things with the same identity are the
 /// same.
 ///
-/// For now it is the bytes a host gives. How the language's own values
-/// and code are identified, by a stable hash of how they are made, is
-/// built later in this stage (step 11 of the plan), and may change this
-/// type; until then nothing but a host's data has an identity.
+/// It is bytes: those a host gives for its data, or a stable hash of how
+/// code is made, which [`crate::CodeIdentities`] finds. The identity of
+/// the language's own values, by how they are made, is built later in this
+/// stage (step 11 of the plan).
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Identity(Arc<[u8]>);
 
