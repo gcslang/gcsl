@@ -70,3 +70,9 @@ cargo test
 Snapshot tests use [insta](https://insta.rs); after an intended change to a
 syntax tree or a diagnostic, review the new snapshots with `cargo insta
 review`.
+
+`cargo test` also runs the tests that hold each stage to its stack again
+with optimizations, as real builds are, through `cargo test --release` in
+`target/optimized` (`crates/gcsl2/tests/optimized.rs`). That takes about
+17 seconds the first time and after a change to the parser, and under a
+second when nothing has changed.
