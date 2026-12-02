@@ -1707,7 +1707,14 @@ impl Checker<'_> {
                 Some((This::method(slot, ty), Vec::new()))
             });
         self.scopes.push();
-        if let Some(inside) = inside {
+        if let Some(mut inside) = inside {
+            // Inside its type parameters' scope, from its parameters.
+            if spec.type_params.is_some()
+                && let Some(list) = &spec.params
+            {
+                let start = list.syntax().text_range().start().max(inside.range.start());
+                inside.range = TextRange::new(start, inside.range.end().max(start));
+            }
             self.note_scope(inside, false);
         }
         let scope = self.scopes.scopes.len() - 1;

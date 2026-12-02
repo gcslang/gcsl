@@ -232,3 +232,289 @@ fn f(s: Size): Int {
     ));
     assert!(area.signature.is_some());
 }
+
+// Arguments of a call.
+
+#[test]
+fn parameters_not_given_yet_and_names_inside_a_call() {
+    let asked = one(
+        "fn area(width: Int, height: Int, scale: Int = 1): Int { width * height * scale }
+fn f(): Int {
+    let w = 2
+    let a = area(w, ‸)
+    a
+}",
+    );
+    let found = asked.completions();
+    assert!(
+        matches!(found.place, Place::Argument { .. }),
+        "{:?}",
+        found.place
+    );
+    let list = names(&found.candidates);
+    assert_eq!(list[..2], ["height", "scale"], "{list:?}");
+    assert_eq!(named(&found, "height").origin, Origin::Parameter);
+    assert!(offers(&found, "w"));
+    assert!(!offers(&found, "width"));
+    // A parameter's name being written gives only parameters.
+    let asked = one(
+        "fn area(width: Int, height: Int, scale: Int = 1): Int { width * height * scale }
+x = area(1, 2, sc‸ = 2)",
+    );
+    let found = asked.completions();
+    assert!(matches!(found.place, Place::Argument { .. }));
+    assert_eq!(names(&found.candidates), ["scale"]);
+}
+
+#[test]
+fn parameters_in_an_unfinished_call() {
+    let asked = one(
+        "fn area(width: Int, height: Int, scale: Int = 1): Int { width * height * scale }
+fn f(): Int {
+    let w = 2
+    let a = area(w, ‸
+    a
+}
+fn g(): Int { 1 }",
+    );
+    let found = asked.completions();
+    assert!(
+        matches!(found.place, Place::Argument { .. }),
+        "{:?}",
+        found.place
+    );
+    assert!(offers(&found, "height"));
+    assert!(offers(&found, "w"));
+}
+
+// Fields of a block that has to fit a type.
+
+#[test]
+fn fields_a_block_given_a_type_has_not_written() {
+    let source = "type Size = { width: Int; height: Int; depth: Int }
+fn volume(s: Size): Int { s.width * s.height * s.depth }
+let given: Size = { width = 1; ‸ }";
+    let asked = one(&format!("{source}\nn = volume(given)"));
+    let found = asked.completions();
+    assert!(
+        matches!(found.place, Place::Field { .. }),
+        "{:?}",
+        found.place
+    );
+    let list = names(&found.candidates);
+    assert_eq!(list[..2], ["height", "depth"], "{list:?}");
+    assert_eq!(named(&found, "height").origin, Origin::ExpectedField);
+    assert_eq!(
+        named(&found, "height").ty.as_ref().map(|ty| &*ty.full),
+        Some("Int")
+    );
+    // As an argument, and in `Type{ … }`, unfinished.
+    for text in [
+        "type Size = { width: Int; height: Int }
+fn area(s: Size): Int { s.width * s.height }
+fn f(): Int {
+    area({ width = 2
+        ‸
+    })
+}",
+        "type Size = { width: Int; height: Int }
+fn f(): Size {
+    Size{ height = 1; ‸
+}
+fn g(): Int { 1 }",
+    ] {
+        let asked = one(text);
+        let found = asked.completions();
+        assert!(
+            matches!(found.place, Place::Field { .. }),
+            "{:?} in {text}",
+            found.place
+        );
+        let fields: Vec<&str> = found
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.origin == Origin::ExpectedField)
+            .map(|candidate| &*candidate.name)
+            .collect();
+        assert_eq!(fields.len(), 1, "{fields:?}");
+    }
+}
+
+// Members of an enum.
+
+#[test]
+fn members_of_an_enum_after_its_name() {
+    let asked = one("type Shape = enum
+type Shape::Square = { side: Int }
+type Shape::Rect = { width: Int; height: Int }
+fn f(): Shape {
+    Shape::‸
+}");
+    let found = asked.completions();
+    assert!(
+        matches!(found.place, Place::EnumMember { .. }),
+        "{:?}",
+        found.place
+    );
+    assert_eq!(names(&found.candidates), ["Square", "Rect"]);
+    assert_eq!(named(&found, "Square").role, Some(Role::EnumMember));
+    // Unfinished, with a line after it.
+    let asked = one("type Shape = enum
+type Shape::Square = { side: Int }
+x = Shape::Sq‸
+y = 1");
+    let found = asked.completions();
+    assert!(matches!(found.place, Place::EnumMember { .. }));
+    assert_eq!(typed(&asked, &found), "Sq");
+    assert!(offers(&found, "Square"));
+}
+
+// What a type allows.
+
+#[test]
+fn static_functions_after_a_type() {
+    let asked = one("type Version = distinct String
+impl Version {
+    static fn parse(text: String): Version { Version{ text } }
+    fn text(): String { this }
+}
+v = Version.‸");
+    let found = asked.completions();
+    assert!(
+        matches!(found.place, Place::TypeMember { .. }),
+        "{:?}",
+        found.place
+    );
+    assert!(offers(&found, "parse"), "{:?}", names(&found.candidates));
+    assert_eq!(named(&found, "parse").role, Some(Role::StaticFunction));
+}
+
+// Names of types.
+
+#[test]
+fn types_and_type_parameters_in_a_type() {
+    let asked = one("type Size = { width: Int }
+fn first<T>(xs: List<T>, fallback: T‸): T { fallback }");
+    let found = asked.completions();
+    assert_eq!(found.place, Place::TypeName);
+    for name in ["T", "Size", "Int", "List", "ToString"] {
+        assert!(
+            offers(&found, name),
+            "`{name}` in {:?}",
+            names(&found.candidates)
+        );
+    }
+    assert!(!offers(&found, "xs"));
+    assert!(!offers(&found, "first"));
+    // Unfinished: a name being typed that is no type yet, and none.
+    for text in [
+        "type Size = { width: Int }
+fn first<T>(xs: List<T>, fallback: Si‸): T { fallback }
+fn later(): Int { 1 }",
+        "type Size = { width: Int }
+fn first<T>(xs: List<T>, fallback: ‸): T { fallback }
+fn later(): Int { 1 }",
+    ] {
+        let asked = one(text);
+        let found = asked.completions();
+        assert_eq!(found.place, Place::TypeName, "{text}");
+        for name in ["T", "Size", "Int"] {
+            assert!(
+                offers(&found, name),
+                "`{name}` in {:?} in {text}",
+                names(&found.candidates)
+            );
+        }
+    }
+    let asked = one("let n: In‸ = 1");
+    let found = asked.completions();
+    assert_eq!(found.place, Place::TypeName);
+    assert!(offers(&found, "Int"));
+}
+
+// Arms of a `match` and a `catch`.
+
+#[test]
+fn cases_a_match_has_not_handled() {
+    let asked = one("fn f(mode: \"debug\" | \"release\" | \"test\"): Int {
+    match mode {
+        \"debug\" => 1
+        ‸
+    }
+}");
+    let found = asked.completions();
+    assert!(
+        matches!(found.place, Place::MatchArm { .. }),
+        "{:?}",
+        found.place
+    );
+    assert_eq!(names(&found.candidates), ["\"release\"", "\"test\""]);
+    let asked = one(
+        "fn f(s: { kind: \"git\"; url: String } | { kind: \"tar\"; path: String }): String {
+    match s {
+        { kind: \"git\" } => s.url
+        ‸
+    }
+}",
+    );
+    let found = asked.completions();
+    assert_eq!(names(&found.candidates), ["{ kind: \"tar\" }"]);
+}
+
+#[test]
+fn errors_a_catch_has_not_handled() {
+    let asked = one("fn parse(text: String): Int {
+    if text == \"\" { throw Error::Empty{ reason = \"empty\" } }
+    if text == \"x\" { throw Error::Bad{ text = text } }
+    1
+}
+fn f(): Int {
+    try parse(\"1\") catch err {
+        Error::Empty => 0
+        ‸
+    }
+}");
+    let found = asked.completions();
+    assert!(
+        matches!(found.place, Place::CatchArm { .. }),
+        "{:?}",
+        found.place
+    );
+    assert_eq!(names(&found.candidates), ["Error::Bad"]);
+}
+
+// Imports.
+
+#[test]
+fn names_a_directory_shares_and_directories_to_import() {
+    let files = [
+        (MOD, "base = 1"),
+        (
+            "/proj/lib/maths.gcsl",
+            "fn double(x: Int): Int { x * 2 }\nlet hidden = 1\ntype Ratio = { n: Int }",
+        ),
+        ("/proj/app/main.gcsl", "import do‸ from lib\nvalue = 1"),
+    ];
+    let asked = ask(&files);
+    let found = asked.completions();
+    assert!(
+        matches!(found.place, Place::ImportName { .. }),
+        "{:?}",
+        found.place
+    );
+    let list = names(&found.candidates);
+    assert!(
+        list.contains(&"double") && list.contains(&"Ratio"),
+        "{list:?}"
+    );
+    assert!(!list.contains(&"hidden"));
+    let files = [
+        (MOD, "base = 1"),
+        ("/proj/lib/maths.gcsl", "fn double(x: Int): Int { x * 2 }"),
+        ("/proj/app/main.gcsl", "import l‸\nvalue = 1"),
+    ];
+    let asked = ask(&files);
+    let found = asked.completions();
+    assert_eq!(found.place, Place::ImportPath);
+    assert_eq!(names(&found.candidates), ["lib"]);
+}
