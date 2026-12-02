@@ -76,6 +76,11 @@ pub struct Graph {
     /// both.
     #[cfg(test)]
     counts: [std::sync::atomic::AtomicUsize; 2],
+    /// What a test does each time a run begins computing a slot's value,
+    /// once the value records the run: so that a test can hold runs where
+    /// it wants them.
+    #[cfg(test)]
+    began: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 /// A run of the evaluator under way, as the graph knows it.
@@ -112,6 +117,17 @@ impl Graph {
             finished: Condvar::new(),
             #[cfg(test)]
             counts: Default::default(),
+            #[cfg(test)]
+            began: OnceLock::new(),
+        }
+    }
+
+    /// Calls what a test asked to be called when a run begins computing a
+    /// slot's value, if it asked.
+    #[cfg(test)]
+    pub(crate) fn began(&self) {
+        if let Some(began) = self.began.get() {
+            began();
         }
     }
 
@@ -446,16 +462,15 @@ mod tests {
     }
 
     /// A program of two fragments, built apart, each with one global that
-    /// works a while and then needs the other's, and the two globals.
-    fn needing_each_other(steps: usize) -> (Program, [GlobalId; 2]) {
+    /// needs the other's, and the two globals.
+    fn needing_each_other() -> (Program, [GlobalId; 2]) {
         let apart = || {
             let mut builder = ProgramBuilder::new();
             let other = builder.external_global();
             let zero = int(&mut builder, 0);
-            let work = slowly(&mut builder, zero, steps);
             let read = builder.add(NodeKind::Global(other), span());
             let value = builder.add(
-                NodeKind::Arith(ArithOp::Add, NumKind::Int, work, read),
+                NodeKind::Arith(ArithOp::Add, NumKind::Int, zero, read),
                 span(),
             );
             let slot = builder.slot(value);
@@ -477,16 +492,26 @@ mod tests {
 
     #[test]
     fn values_that_need_each_other_from_two_threads_depend_on_themselves() {
-        // Either thread may find the cycle, by waiting for the other, or
-        // compute both values itself and find that a value needs itself;
-        // each run that does not find it fails with the failure of the
-        // value it waited for. Each value works for a while before it needs
-        // the other, so that most runs find it across the threads.
-        let (program, globals) = needing_each_other(5_000);
+        // Each thread begins computing its own value, and neither goes on
+        // until both have, so that each needs a value the other is
+        // computing. The first to look waits for the other; the second
+        // finds that the first waits for the value it is computing itself,
+        // and fails with "depends on itself"; the first then fails with
+        // the failure of the value it waited for.
+        let (program, globals) = needing_each_other();
         let program = Arc::new(program);
-        let mut across = 0;
         for _ in 0..50 {
             let graph = Graph::new(program.clone());
+            let both = Arc::new(std::sync::Barrier::new(2));
+            let begun = std::sync::atomic::AtomicUsize::new(0);
+            let made = graph.began.set(Box::new(move || {
+                // Only the values the two threads begin with: each of the
+                // two values is the first and only slot a thread computes.
+                if begun.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2 {
+                    both.wait();
+                }
+            }));
+            assert!(made.is_ok());
             let got: Vec<Vec<String>> = std::thread::scope(|scope| {
                 let threads: Vec<_> = globals
                     .iter()
@@ -501,9 +526,16 @@ mod tests {
                     .collect()
             });
             assert_eq!(got, [["DependsOnItself"], ["DependsOnItself"]]);
-            across += graph.counts[1].load(std::sync::atomic::Ordering::Relaxed);
+            let [blocked, across] = graph
+                .counts
+                .each_ref()
+                .map(|count| count.load(std::sync::atomic::Ordering::Relaxed));
+            // A thread that waits can be woken before the value it waits
+            // for is finished, and waits again, so it can block more than
+            // once.
+            assert!(blocked >= 1, "one thread waited");
+            assert_eq!(across, 1, "the other found the cycle through it");
         }
-        assert!(across > 0, "a cycle was found across the threads");
     }
 
     #[test]

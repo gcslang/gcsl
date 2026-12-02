@@ -1611,6 +1611,8 @@ impl<'p> Machine<'p> {
                 // and is let go of once it has.
                 *state = State::running(code.node(initializer).span, self.run);
                 drop(state);
+                #[cfg(test)]
+                self.graph.began();
                 self.begin_computing(lazy, need);
                 self.tasks.push(Task::Leave);
                 self.tasks.push(Task::Eval(initializer));
