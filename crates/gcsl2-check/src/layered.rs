@@ -11,6 +11,12 @@
 //! adds and its own copy of each entry of the program's it changes. Code
 //! reads and writes a table as one, and nothing a computation does is seen
 //! by another.
+//!
+//! A computation that no other shares the program with, as a run that
+//! declares its program and checks it at once, makes every entry its own
+//! (`make_owned`), so that it pays for no second layer: it reads and
+//! changes each entry where it is, with no look at another layer and no
+//! atomic look at whether the program is shared.
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
@@ -80,6 +86,9 @@ impl Hasher for NumberHasher {
 pub(crate) struct Table<T> {
     /// The program's entries.
     base: Arc<Vec<T>>,
+    /// How many there are, kept here so that finding an entry reads
+    /// nothing else first.
+    base_len: usize,
     /// The program's entries this computation has changed, by number.
     changed: HashMap<usize, T, BuildHasherDefault<NumberHasher>>,
     /// The entries this computation added, numbered after the program's.
@@ -97,6 +106,7 @@ impl<T> Table<T> {
     /// itself.
     pub(crate) fn over(base: Arc<Vec<T>>) -> Self {
         Self {
+            base_len: base.len(),
             base,
             changed: HashMap::default(),
             own: Vec::new(),
@@ -104,7 +114,7 @@ impl<T> Table<T> {
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.base.len() + self.own.len()
+        self.base_len + self.own.len()
     }
 
     pub(crate) fn push(&mut self, entry: T) {
@@ -119,7 +129,7 @@ impl<T> Table<T> {
     /// If that would forget one of the program's.
     pub(crate) fn truncate(&mut self, len: usize) {
         let own = len
-            .checked_sub(self.base.len())
+            .checked_sub(self.base_len)
             .expect("a computation forgets only what it added");
         self.own.truncate(own);
     }
@@ -132,13 +142,13 @@ impl<T> Table<T> {
     /// If `start` is one of the program's.
     pub(crate) fn added_from(&self, start: usize) -> impl Iterator<Item = (usize, &T)> {
         let own = start
-            .checked_sub(self.base.len())
+            .checked_sub(self.base_len)
             .expect("a computation forgets only what it added");
         self.own
             .iter()
             .enumerate()
             .skip(own)
-            .map(|(index, entry)| (self.base.len() + index, entry))
+            .map(|(index, entry)| (self.base_len + index, entry))
     }
 }
 
@@ -148,9 +158,26 @@ impl<T: Clone> Table<T> {
         (index < self.len()).then(|| &mut self[index])
     }
 
+    /// Makes every entry this computation's own, once no other shares the
+    /// program's: so that a computation that has the program to itself
+    /// pays for no second layer, and changes each entry where it is.
+    pub(crate) fn make_owned(&mut self) {
+        let base = std::mem::take(&mut self.base);
+        self.base_len = 0;
+        let mut entries = Arc::unwrap_or_clone(base);
+        for (index, entry) in self.changed.drain() {
+            entries[index] = entry;
+        }
+        entries.append(&mut self.own);
+        self.own = entries;
+    }
+
     /// Every entry, the program's as this computation changed them, in
     /// order: to share as the program's, below another computation.
     pub(crate) fn into_shared(mut self) -> Arc<Vec<T>> {
+        if self.base.is_empty() {
+            return Arc::new(self.own);
+        }
         let mut entries = Arc::unwrap_or_clone(self.base);
         for (index, entry) in self.changed.drain() {
             entries[index] = entry;
@@ -164,7 +191,7 @@ impl<T> Index<usize> for Table<T> {
     type Output = T;
 
     fn index(&self, index: usize) -> &T {
-        match index.checked_sub(self.base.len()) {
+        match index.checked_sub(self.base_len) {
             Some(own) => &self.own[own],
             None if self.changed.is_empty() => &self.base[index],
             None => self.changed.get(&index).unwrap_or(&self.base[index]),
@@ -174,14 +201,9 @@ impl<T> Index<usize> for Table<T> {
 
 impl<T: Clone> IndexMut<usize> for Table<T> {
     /// Entry `index`, to change. One of the program's is copied for this
-    /// computation first, unless no other shares the program's entries,
-    /// when it is changed where it is.
+    /// computation first.
     fn index_mut(&mut self, index: usize) -> &mut T {
-        let Some(own) = index.checked_sub(self.base.len()) else {
-            if self.changed.is_empty() && Arc::get_mut(&mut self.base).is_some() {
-                let base = Arc::get_mut(&mut self.base).expect("no other shares it");
-                return &mut base[index];
-            }
+        let Some(own) = index.checked_sub(self.base_len) else {
             let base = &self.base;
             return self
                 .changed
@@ -195,14 +217,16 @@ impl<T: Clone> IndexMut<usize> for Table<T> {
 /// A map: the program's entries, below the computation's own.
 #[derive(Clone)]
 pub(crate) struct Layered<K, V> {
-    base: Arc<HashMap<K, V>>,
+    /// The program's entries, unless this computation has them to itself,
+    /// when they are its own.
+    base: Option<Arc<HashMap<K, V>>>,
     own: HashMap<K, V>,
 }
 
 impl<K, V> Default for Layered<K, V> {
     fn default() -> Self {
         Self {
-            base: Arc::new(HashMap::new()),
+            base: None,
             own: HashMap::new(),
         }
     }
@@ -212,56 +236,37 @@ impl<K: Eq + Hash, V> Layered<K, V> {
     /// A map of `base`'s entries, which this one changes only for itself.
     pub(crate) fn over(base: Arc<HashMap<K, V>>) -> Self {
         Self {
-            base,
+            base: Some(base),
             own: HashMap::new(),
         }
     }
 
-    /// The program's entries, to change where they are, if no other
-    /// computation shares them and this one has added none of its own: as
-    /// for a [`Table`], a computation that has the program to itself pays
-    /// for no second layer.
-    fn sole(&mut self) -> Option<&mut HashMap<K, V>> {
-        if self.own.is_empty() {
-            Arc::get_mut(&mut self.base)
-        } else {
-            None
-        }
-    }
-
     pub(crate) fn get(&self, key: &K) -> Option<&V> {
-        if self.own.is_empty() {
-            return self.base.get(key);
+        match &self.base {
+            None => self.own.get(key),
+            Some(base) if self.own.is_empty() => base.get(key),
+            Some(base) => self.own.get(key).or_else(|| base.get(key)),
         }
-        self.own.get(key).or_else(|| self.base.get(key))
     }
 
     /// Adds `value` as `key`'s, for this computation, and gives the value
     /// it had in this computation's own layer.
     pub(crate) fn insert(&mut self, key: K, value: V) -> Option<V> {
-        if let Some(entries) = self.sole() {
-            return entries.insert(key, value);
-        }
         self.own.insert(key, value)
     }
 
     /// Keeps only the entries this computation added that `keep` takes,
     /// which must take every one of the program's.
     pub(crate) fn retain_own(&mut self, keep: impl FnMut(&K, &mut V) -> bool) {
-        if let Some(entries) = self.sole() {
-            return entries.retain(keep);
-        }
         self.own.retain(keep);
     }
 
     /// Forgets `key`'s entry, which this computation added.
     pub(crate) fn forget(&mut self, key: &K) {
-        if let Some(entries) = self.sole() {
-            entries.remove(key);
-            return;
-        }
         debug_assert!(
-            !self.base.contains_key(key),
+            self.base
+                .as_ref()
+                .is_none_or(|base| !base.contains_key(key)),
             "a computation forgets only what it added"
         );
         self.own.remove(key);
@@ -272,22 +277,30 @@ impl<K: Eq + Hash + Clone, V: Clone> Layered<K, V> {
     /// `key`'s value, to change, if it has one: the program's is copied
     /// into this computation's own layer first.
     pub(crate) fn get_mut(&mut self, key: &K) -> Option<&mut V> {
-        if self.sole().is_some() {
-            return self.sole().expect("no other shares it").get_mut(key);
-        }
-        if !self.own.contains_key(key) {
-            let value = self.base.get(key)?.clone();
+        if let Some(base) = &self.base
+            && !self.own.contains_key(key)
+        {
+            let value = base.get(key)?.clone();
             self.own.insert(key.clone(), value);
         }
         self.own.get_mut(key)
     }
 
+    /// Makes every entry this computation's own, as
+    /// [`Table::make_owned`] does.
+    pub(crate) fn make_owned(&mut self) {
+        if let Some(base) = self.base.take() {
+            let mut entries = Arc::unwrap_or_clone(base);
+            entries.extend(std::mem::take(&mut self.own));
+            self.own = entries;
+        }
+    }
+
     /// Every entry, the program's as this computation changed them: to
     /// share as the program's, below another computation.
-    pub(crate) fn into_shared(self) -> Arc<HashMap<K, V>> {
-        let mut entries = Arc::unwrap_or_clone(self.base);
-        entries.extend(self.own);
-        Arc::new(entries)
+    pub(crate) fn into_shared(mut self) -> Arc<HashMap<K, V>> {
+        self.make_owned();
+        Arc::new(self.own)
     }
 }
 
@@ -303,14 +316,16 @@ impl<K: Eq + Hash, V> Index<&K> for Layered<K, V> {
 /// computation's own.
 #[derive(Clone)]
 pub(crate) struct LayeredOrdered<K, V> {
-    base: Arc<BTreeMap<K, V>>,
+    /// The program's entries, unless this computation has them to itself,
+    /// when they are its own.
+    base: Option<Arc<BTreeMap<K, V>>>,
     own: BTreeMap<K, V>,
 }
 
 impl<K, V> Default for LayeredOrdered<K, V> {
     fn default() -> Self {
         Self {
-            base: Arc::new(BTreeMap::new()),
+            base: None,
             own: BTreeMap::new(),
         }
     }
@@ -321,43 +336,34 @@ impl<K: Ord + Clone, V: Clone> LayeredOrdered<K, V> {
     /// with keys after all of `base`'s.
     pub(crate) fn over(base: Arc<BTreeMap<K, V>>) -> Self {
         Self {
-            base,
+            base: Some(base),
             own: BTreeMap::new(),
         }
     }
 
-    /// The program's entries, to change where they are, as for a
-    /// [`Layered`] map.
-    fn sole(&mut self) -> Option<&mut BTreeMap<K, V>> {
-        if self.own.is_empty() {
-            Arc::get_mut(&mut self.base)
-        } else {
-            None
-        }
-    }
-
     pub(crate) fn get(&self, key: &K) -> Option<&V> {
-        if self.own.is_empty() {
-            return self.base.get(key);
+        match &self.base {
+            None => self.own.get(key),
+            Some(base) if self.own.is_empty() => base.get(key),
+            Some(base) => self.own.get(key).or_else(|| base.get(key)),
         }
-        self.own.get(key).or_else(|| self.base.get(key))
     }
 
     pub(crate) fn contains_key(&self, key: &K) -> bool {
-        self.own.contains_key(key) || self.base.contains_key(key)
+        self.own.contains_key(key)
+            || self
+                .base
+                .as_ref()
+                .is_some_and(|base| base.contains_key(key))
     }
 
     /// Adds `value` as `key`'s, which must come after every key of the
     /// program's.
     pub(crate) fn insert(&mut self, key: K, value: V) {
-        if let Some(entries) = self.sole() {
-            entries.insert(key, value);
-            return;
-        }
         debug_assert!(
             self.base
-                .last_key_value()
-                .is_none_or(|(last, _)| *last < key),
+                .as_ref()
+                .is_none_or(|base| base.last_key_value().is_none_or(|(last, _)| *last < key)),
             "a computation adds keys after the program's"
         );
         self.own.insert(key, value);
@@ -365,17 +371,22 @@ impl<K: Ord + Clone, V: Clone> LayeredOrdered<K, V> {
 
     /// Forgets the entries this computation added from `key` on.
     pub(crate) fn forget_from(&mut self, key: &K) {
-        if let Some(entries) = self.sole() {
-            entries.split_off(key);
-            return;
-        }
         self.own.split_off(key);
     }
 
+    /// Makes every entry this computation's own, as
+    /// [`Table::make_owned`] does.
+    pub(crate) fn make_owned(&mut self) {
+        if let Some(base) = self.base.take() {
+            let mut entries = Arc::unwrap_or_clone(base);
+            entries.append(&mut self.own);
+            self.own = entries;
+        }
+    }
+
     /// Every entry: to share as the program's, below another computation.
-    pub(crate) fn into_shared(self) -> Arc<BTreeMap<K, V>> {
-        let mut entries = Arc::unwrap_or_clone(self.base);
-        entries.extend(self.own);
-        Arc::new(entries)
+    pub(crate) fn into_shared(mut self) -> Arc<BTreeMap<K, V>> {
+        self.make_owned();
+        Arc::new(self.own)
     }
 }

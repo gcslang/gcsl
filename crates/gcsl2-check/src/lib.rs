@@ -143,7 +143,7 @@ pub fn check_program(
     file: FileId,
     prelude: (FileId, &Parse),
 ) -> Checked {
-    Checker::owning(Declared::new(modules, file, prelude), Some(file)).check_program(entry, file)
+    Checker::declaring(modules, file, prelude, Some(file)).check_program(entry, file)
 }
 
 /// Checks every unit of `units`, of a program of many files, `modules`,
@@ -162,7 +162,7 @@ pub fn check_units(
     let Some(file) = Declared::first_file(&modules, units) else {
         return Vec::new();
     };
-    Checker::owning(Declared::new(modules, file, prelude), None).check_units(units)
+    Checker::declaring(modules, file, prelude, None).check_units(units)
 }
 
 /// What a program declares: the language's prelude, and every unit's
@@ -494,6 +494,8 @@ impl Checker {
             units_begun_at: Vec::new(),
             answering: false,
             unanswerable: false,
+            found_statements: Vec::new(),
+            found_defs: Vec::new(),
         };
         checker.scopes.file = Some(file);
         checker.root_depth = checker.builder.depth();
@@ -680,22 +682,68 @@ impl Checker {
             units_begun_at: Vec::new(),
             answering: false,
             unanswerable: false,
+            found_statements: Vec::new(),
+            found_defs: Vec::new(),
         }
+    }
+
+    /// A checker of `modules`, which it declares, as [`start`](Self::start)
+    /// does, and then checks, sharing what is declared with no other
+    /// computation, as [`owning`](Self::owning) does. It keeps what
+    /// declaring found in the files' trees, which another computation
+    /// finds again.
+    fn declaring(
+        modules: Modules,
+        file: FileId,
+        prelude: (FileId, &Parse),
+        entry: Option<FileId>,
+    ) -> Self {
+        let mut declaring = Checker::start(modules, file, prelude);
+        let found_statements = std::mem::take(&mut declaring.found_statements);
+        let found_defs = std::mem::take(&mut declaring.found_defs);
+        let sources = std::mem::take(&mut declaring.sources);
+        let mut checker = Checker::owning(declaring.into_declared(), entry);
+        checker.found_statements = found_statements;
+        checker.found_defs = found_defs;
+        checker.sources = sources;
+        checker
     }
 
     /// A checker of the program `declared` declares, as
     /// [`over`](Self::over) gives, that no other computation shares it
     /// with: what it changes of what is declared, it changes where it is.
-    fn owning(declared: Declared, entry: Option<FileId>) -> Self {
+    fn owning(mut declared: Declared, entry: Option<FileId>) -> Self {
+        // What `over` would copy is moved instead.
+        let builder = std::mem::take(&mut declared.builder);
+        let body_kinds = std::mem::take(&mut declared.body_kinds);
+        let body_fails = std::mem::take(&mut declared.body_fails);
+        let trait_order = std::mem::take(&mut declared.trait_order);
         let declared = Arc::new(declared);
         let mut checker = Checker::over(&declared, entry);
         checker.declared = None;
+        checker.builder = builder;
+        checker.body_kinds = body_kinds;
+        checker.body_fails = body_fails;
+        checker.trait_order = trait_order;
         let Ok(mut declared) = Arc::try_unwrap(declared) else {
             unreachable!("only the checker made from them has the declarations")
         };
         // The checker keeps what the types declared mean while it lasts.
         checker.type_defs = std::mem::take(&mut declared.type_defs);
         drop(declared);
+        // No other computation shares what is declared, so each table is
+        // the checker's own.
+        checker.units.make_owned();
+        checker.scopes.bindings.make_owned();
+        checker.defs.make_owned();
+        checker.imported.make_owned();
+        checker.reads.make_owned();
+        checker.def_at.make_owned();
+        checker.declared_at.make_owned();
+        checker.implicit_members.make_owned();
+        checker.rt_defs.make_owned();
+        checker.traits.make_owned();
+        checker.native_bodies.make_owned();
         checker
     }
 
@@ -1093,6 +1141,15 @@ pub(crate) struct Checker {
     /// alone with yet, so that it gives no answer: a unit's statements, or
     /// definitions that need each other's inferred results.
     unanswerable: bool,
+    /// Each unit's statements as declaring the program found them, until
+    /// the unit is checked: so that a computation that declares a program
+    /// and checks it, as a run does, finds them in its files' trees once.
+    /// Another finds them from their places: see
+    /// [`Checker::unit_statements`].
+    found_statements: Vec<Option<Vec<(FileId, gcsl2_syntax::ast::Stmt)>>>,
+    /// The syntax of each definition declared while the program was, by
+    /// its identifier, kept the same way: see [`Checker::def_syntax`].
+    found_defs: Vec<gcsl2_syntax::ast::FnDef>,
 }
 
 /// A type given to a type parameter whose bound holds a trait, before the

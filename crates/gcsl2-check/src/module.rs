@@ -285,8 +285,10 @@ pub(crate) struct UnitState {
     /// share: they hide names an `import *` brings.
     pub(crate) declared: HashSet<Arc<str>>,
     /// The names its top-level bindings bind, publicly or privately:
-    /// those that only checking its statements declares.
-    pub(crate) bound: Arc<HashSet<Arc<str>>>,
+    /// those that only checking its statements declares. Found the first
+    /// time a computation that answers for one definition needs them: see
+    /// [`Checker::unit_binds`].
+    pub(crate) bound: std::sync::OnceLock<Arc<HashSet<Arc<str>>>>,
     /// Its statements, in the order they are checked, each as the file it
     /// is in and its place among that file's statements: see
     /// [`Checker::unit_statements`].
@@ -741,7 +743,11 @@ impl Checker {
         let suspended = self.suspend(id);
         let entered = self.enter_chain(id);
         self.file_scope = self.scopes.scopes.len() - 1;
-        let statements = self.unit_statements(id);
+        let statements = self
+            .found_statements
+            .get_mut(id.index())
+            .and_then(Option::take)
+            .unwrap_or_else(|| self.unit_statements(id));
         let all: Vec<FileId> = self
             .modules
             .unit(id)
@@ -766,17 +772,46 @@ impl Checker {
     /// Unit `id`'s statements, each with the file it is in, in the order
     /// they are checked, found again in its files' trees.
     pub(crate) fn unit_statements(&self, id: UnitId) -> Vec<(FileId, Stmt)> {
-        let mut files: HashMap<FileId, Vec<Stmt>> = HashMap::new();
+        // Each of its files' statements, by its place among its files.
+        let files: Vec<(FileId, Vec<Stmt>)> = self
+            .modules
+            .unit(id)
+            .files
+            .iter()
+            .map(|file| {
+                let statements = self.root(file.file).children().filter_map(Stmt::cast);
+                (file.file, statements.collect())
+            })
+            .collect();
         self.units[id.index()]
             .statements
             .iter()
             .map(|&(file, index)| {
-                let statements = files
-                    .entry(file)
-                    .or_insert_with(|| self.root(file).children().filter_map(Stmt::cast).collect());
+                let (_, statements) = files
+                    .iter()
+                    .find(|(other, _)| *other == file)
+                    .expect("a unit's statements are in its files");
                 (file, statements[index as usize].clone())
             })
             .collect()
+    }
+
+    /// Whether one of unit `id`'s top-level bindings binds `name`,
+    /// publicly or privately: found from its statements' syntax the first
+    /// time it is asked, and kept with what the program declares. Only a
+    /// computation that answers for one definition asks it.
+    pub(crate) fn unit_binds(&self, id: UnitId, name: &str) -> bool {
+        self.units[id.index()]
+            .bound
+            .get_or_init(|| {
+                let bound = self
+                    .unit_statements(id)
+                    .iter()
+                    .filter_map(|(_, statement)| name_bound(statement))
+                    .collect();
+                Arc::new(bound)
+            })
+            .contains(name)
     }
 
     /// Where unit `id`'s object is shown: at its first file.
@@ -839,8 +874,11 @@ impl Checker {
                 }
                 let unit = self.unit_stack[at];
                 let state = &self.units[unit.index()];
+                if state.progress != Progress::Unchecked {
+                    continue;
+                }
                 let declared = self.scopes.scopes[position].names.contains_key(name);
-                if self.answering && state.progress == Progress::Unchecked {
+                if self.answering {
                     // A name the unit's scope declares already, a
                     // definition's, a type's or an import's, means what it
                     // is declared as, whatever its statements do. One its
@@ -848,15 +886,13 @@ impl Checker {
                     if declared {
                         break;
                     }
-                    if state.public.contains_key(name) || state.bound.contains(name) {
+                    if state.public.contains_key(name) || self.unit_binds(unit, name) {
                         self.unanswerable = true;
                         break;
                     }
                     continue;
                 }
-                if state.progress == Progress::Unchecked
-                    && (state.public.contains_key(name) || declared)
-                {
+                if state.public.contains_key(name) || declared {
                     self.check_unit(unit);
                     continue 'search;
                 }
@@ -895,6 +931,9 @@ impl Checker {
     pub(crate) fn declare_units(&mut self) {
         let modules = self.modules.clone();
         let mut all_found = Vec::new();
+        // Each unit's statements, found once in its files' trees for every
+        // pass below.
+        let mut all_statements: Vec<Vec<(FileId, Stmt)>> = Vec::new();
         for (_, unit) in modules.units() {
             let found = unit.declarations.clone().unwrap_or_else(|| {
                 let files: Vec<(FileId, &Parse)> = unit
@@ -923,21 +962,16 @@ impl Checker {
                 object: None,
                 public,
                 declared,
-                bound: Arc::default(),
+                bound: std::sync::OnceLock::new(),
                 statements,
                 guards: Vec::new(),
                 exports: Vec::new(),
             });
             all_found.push(found);
             let id = UnitId(u32::try_from(self.units.len() - 1).expect("fewer than 2 ** 32 units"));
-            let bound = self
-                .unit_statements(id)
-                .iter()
-                .filter_map(|(_, statement)| name_bound(statement))
-                .collect();
-            self.units[id.index()].bound = Arc::new(bound);
+            all_statements.push(self.unit_statements(id));
         }
-        self.add_exported_names(&all_found);
+        self.add_exported_names(&all_found, &all_statements);
         // Parents first, so that a unit's types can be declared in terms of
         // those of the directories above it.
         let mut ids: Vec<UnitId> = modules.units().map(|(id, _)| id).collect();
@@ -948,7 +982,7 @@ impl Checker {
             let open = self.enter_fragment(id);
             self.file_scope = self.scopes.scopes.len() - 1;
             let (files, statements): (Vec<FileId>, Vec<Stmt>) =
-                self.unit_statements(id).into_iter().unzip();
+                all_statements[id.index()].iter().cloned().unzip();
             let types = self.declare_type_names(&statements, Some(&files));
             self.declare_definitions_in(&statements, Some(&files));
             pending.push((id, types));
@@ -960,10 +994,10 @@ impl Checker {
         for &id in &ids {
             let entered = self.enter_chain(id);
             let open = self.enter_fragment(id);
-            for (file, statement) in self.unit_statements(id) {
+            for (file, statement) in &all_statements[id.index()] {
                 if let Stmt::Import(import) = statement {
-                    self.switch_file(file);
-                    let bound = self.bind_import(&import);
+                    self.switch_file(*file);
+                    let bound = self.bind_import(import);
                     let span = self.span(import.syntax());
                     self.unit_imports.insert(span, bound);
                 }
@@ -976,12 +1010,13 @@ impl Checker {
             let open = self.enter_fragment(id);
             self.file_scope = self.scopes.scopes.len() - 1;
             let (files, statements): (Vec<FileId>, Vec<Stmt>) =
-                self.unit_statements(id).into_iter().unzip();
+                all_statements[id.index()].iter().cloned().unzip();
             self.declare_type_meanings(types);
             self.collect_impls_in(&statements, Some(&files));
             self.builder.reopen_only(open);
             self.leave_chain(entered);
         }
+        self.found_statements = all_statements.into_iter().map(Some).collect();
         self.finish_traits();
     }
 
@@ -998,8 +1033,12 @@ impl Checker {
     /// with every unit that has an `export`, or, if one is not, worked out
     /// for every unit at once, from `found`, what each declares. A unit
     /// with no `export` shares what it declares. See
-    /// [`shared`](crate::shared).
-    fn add_exported_names(&mut self, found: &[Arc<Declarations>]) {
+    /// [`shared`](crate::shared). `statements` are each unit's.
+    fn add_exported_names(
+        &mut self,
+        found: &[Arc<Declarations>],
+        statements: &[Vec<(FileId, Stmt)>],
+    ) {
         let modules = self.modules.clone();
         let given: Option<Vec<Option<Arc<Shared>>>> = modules
             .units()
@@ -1020,7 +1059,7 @@ impl Checker {
         let exports: Vec<Vec<Export<UnitId>>> = modules
             .units()
             .map(|(id, _)| {
-                self.unit_statements(id)
+                statements[id.index()]
                     .iter()
                     .filter_map(|(file, statement)| match statement {
                         Stmt::Import(import) if import.is_export() => {

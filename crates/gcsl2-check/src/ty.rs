@@ -1182,6 +1182,10 @@ impl Ty {
     /// is: its fields were given when it was made, so it holds only what
     /// was made before it, and never a use made after it.
     pub(crate) fn with_fresh_uses(&self) -> Ty {
+        // A part that holds no use is shared as it is, rather than copied.
+        if !self.holds_uses() {
+            return self.clone();
+        }
         let each = Ty::with_fresh_uses;
         match self {
             Ty::Named(named) if !named.def.is_implicit() => Ty::Named(Arc::new(NamedTy {
@@ -1233,6 +1237,34 @@ impl Ty {
             Ty::Type(inner) => Ty::Type(Arc::new(each(inner))),
             Ty::Exact(inner) => Ty::Exact(Arc::new(each(inner))),
             _ => self.clone(),
+        }
+    }
+
+    /// Whether this type holds a use of a declared type that
+    /// [`with_fresh_uses`](Self::with_fresh_uses) makes anew.
+    fn holds_uses(&self) -> bool {
+        match self {
+            Ty::Named(named) => !named.def.is_implicit(),
+            Ty::List(inner) | Ty::Type(inner) | Ty::Exact(inner) => inner.holds_uses(),
+            Ty::Tuple(items) | Ty::Union(items) => items.iter().any(Ty::holds_uses),
+            Ty::Object(object) => {
+                object.fields.iter().any(|(_, ty)| ty.holds_uses())
+                    || object.spreads.iter().any(Ty::holds_uses)
+                    || object
+                        .keyed
+                        .iter()
+                        .chain(&object.rests)
+                        .any(|(key, ty)| key.holds_uses() || ty.holds_uses())
+            }
+            Ty::Function(function) => {
+                function.params.iter().any(|param| param.ty.holds_uses())
+                    || function.result.holds_uses()
+                    || function
+                        .throws
+                        .as_ref()
+                        .is_some_and(|throws| throws.errors.holds_uses())
+            }
+            _ => false,
         }
     }
 

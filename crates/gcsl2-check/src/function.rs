@@ -620,6 +620,7 @@ impl Checker {
                 unit: self.unit_at(self.scopes.scopes.len() - 1),
                 at: Some(at),
             });
+            self.found_def(def);
             if type_binding.is_none() {
                 self.declare_name(name, binding, private);
             }
@@ -666,6 +667,7 @@ impl Checker {
             unit: self.unit_at(self.scopes.scopes.len() - 1),
             at: Some(at),
         });
+        self.found_def(def);
     }
 
     /// The function a part of a dotted declaration, definition `id`
@@ -834,8 +836,8 @@ impl Checker {
     /// Checks definition `id` as if where it is declared: in its block's
     /// scope and body, with what is known where its block begins.
     fn check_definition(&mut self, id: DefId) -> Option<(BodyId, Arc<FnTy>)> {
+        let syntax = self.def_syntax(id);
         let def = &self.defs[id.0];
-        let syntax = self.fn_def(&def.syntax);
         // A definition without a body has been reported by the parser.
         let Some(body) = syntax.body() else {
             self.log_def(id);
@@ -1113,7 +1115,24 @@ impl Checker {
             unit: self.unit_at(self.scopes.scopes.len() - 1),
             at: None,
         });
+        self.found_def(syntax);
         Some(id)
+    }
+
+    /// Keeps `syntax`, of the definition just declared, if it is declared
+    /// while the program is: see [`Checker::found_defs`].
+    fn found_def(&mut self, syntax: &FnDef) {
+        if !self.traits_ready && self.found_defs.len() + 1 == self.defs.len() {
+            self.found_defs.push(syntax.clone());
+        }
+    }
+
+    /// The syntax of definition `id`'s `fn`.
+    pub(crate) fn def_syntax(&self, id: DefId) -> FnDef {
+        match self.found_defs.get(id.0) {
+            Some(syntax) => syntax.clone(),
+            None => self.fn_def(&self.defs[id.0].syntax),
+        }
     }
 
     /// The type of method `id`, checking it if it has not been; `None` if
@@ -1350,8 +1369,8 @@ impl Checker {
         let Some(&id) = self.on_demand.last() else {
             return diagnostic;
         };
+        let syntax = self.def_syntax(id);
         let def = &self.defs[id.0];
-        let syntax = self.fn_def(&def.syntax);
         let Some(block) = syntax.syntax().parent() else {
             return diagnostic;
         };
