@@ -48,7 +48,7 @@ use gcsl2_diagnostics::FileId;
 use gcsl2_engine::{CutShort, Cx, Cycle, Input, Jobs, Question};
 use gcsl2_syntax::Parse;
 
-use crate::files::{Env, Front};
+use crate::files::{Env, Front, computing};
 
 /// The program a request loaded: an input, which the request gives once
 /// it has loaded the program, before anything asks what it declares.
@@ -73,7 +73,8 @@ pub(crate) struct Loaded {
 impl Question<Env> for Program {
     type Answer = Option<Arc<Loaded>>;
 
-    fn compute(&self, _: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
+    fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
+        computing::<Self>(cx);
         // Until a request gives it, there is no program.
         Ok(None)
     }
@@ -93,6 +94,7 @@ impl Question<Env> for ProgramDeclared {
     type Answer = Arc<Declared>;
 
     fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
+        computing::<Self>(cx);
         let loaded = cx
             .ask(&Program)?
             .expect("a request gives its program before asking what it declares");
@@ -134,6 +136,7 @@ impl Question<Env> for CheckDefinition {
     const WEIGHT: usize = 96;
 
     fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
+        computing::<Self>(cx);
         #[cfg(test)]
         cx.env().counts.started.fetch_add(1, Ordering::Relaxed);
         let declared = cx.ask(&ProgramDeclared)?;
@@ -182,6 +185,7 @@ impl Question<Env> for DefinitionCallees {
     type Answer = Arc<[Definition]>;
 
     fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
+        computing::<Self>(cx);
         Ok(cx.ask(&ProgramDeclared)?.callees(self.0).into())
     }
 

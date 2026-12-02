@@ -1,0 +1,25 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"obj.\\nfoo = 1\")"
+---
+Root@0..12
+  ExprStmt@0..4
+    FieldExpr@0..4
+      NameRef@0..3
+        Ident@0..3 "obj"
+      Dot@3..4 "."
+  Whitespace@4..5 "\n"
+  Binding@5..12
+    Name@5..8
+      Ident@5..8 "foo"
+    Whitespace@8..9 " "
+    Eq@9..10 "="
+    Whitespace@10..11 " "
+    Literal@11..12
+      IntNumber@11..12 "1"
+
+error: expected a field name after `.`
+  ╭▸ input:1:5
+  │
+1 │ obj.
+  ╰╴    ━

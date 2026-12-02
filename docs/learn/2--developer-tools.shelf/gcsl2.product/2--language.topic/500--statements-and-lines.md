@@ -82,6 +82,41 @@ A statement that starts with `+` is an error. One that starts with `-` is
 usually an unused value, which is an error too. Both diagnostics offer to
 move the operator to the end of the line before.
 
+### A dot at the end of a line
+
+A line that ends with `.`, `?.` or `::` doesn't continue, even inside `(`
+or `[`. The name on the next line is never the field or member the dot
+reads. To split a chain over lines, start each line with the dot:
+
+```gcsl
+names = packages
+    .filter(p => p.enabled)
+    .map(p => p.name)
+```
+
+A dot at the end of a line is an error, and the next line is a statement of
+its own. If the next line starts with a name, the diagnostic offers to move
+the dot to the start of that line:
+
+```text
+error: expected a field name after `.`
+  ╭▸ input.gcsl:1:15
+  │
+1 │ name = config.
+  │               ━
+  │
+  ╰ help: a field access is written with the dot on the line of the name
+help: move the `.` to the start of the next line
+  ╭╴
+1 ± name = config
+2 ±     .package
+  ╰╴
+```
+
+This keeps code below a dot as it was while you type. When you type
+`config.` on a line above other code, an editor completes the field's name
+instead of taking the first name on the next line as the field.
+
 ### `\`
 
 `\` at the end of a line continues the statement onto the next, whatever

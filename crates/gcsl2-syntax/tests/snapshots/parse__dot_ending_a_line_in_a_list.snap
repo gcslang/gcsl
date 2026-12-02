@@ -1,0 +1,33 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"[obj.\\nfoo, 2]\")"
+---
+Root@0..13
+  ExprStmt@0..13
+    ListExpr@0..13
+      LBracket@0..1 "["
+      FieldExpr@1..5
+        NameRef@1..4
+          Ident@1..4 "obj"
+        Dot@4..5 "."
+      Whitespace@5..6 "\n"
+      NameRef@6..9
+        Ident@6..9 "foo"
+      Comma@9..10 ","
+      Whitespace@10..11 " "
+      Literal@11..12
+        IntNumber@11..12 "2"
+      RBracket@12..13 "]"
+
+error: expected a field name after `.`
+  ╭▸ input:1:6
+  │
+1 │ [obj.
+  │      ━
+  │
+  ╰ help: a field access is written with the dot on the line of the name
+help: move the `.` to the start of the next line
+  ╭╴
+1 ± [obj
+2 ± .foo, 2]
+  ╰╴

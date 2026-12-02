@@ -24,10 +24,13 @@
 //!
 //! A file's [`FileId`] is given by the request that first finds it, in
 //! the order it finds files, before the file is parsed: a parse's
-//! diagnostics point into its file, and the order of the identifiers is
-//! the order diagnostics are shown in. So parsing many files at once on
-//! the host's threads gives the same identifiers, and the same
-//! diagnostics, as parsing them one at a time.
+//! diagnostics point into its file. So parsing many files at once on the
+//! host's threads gives the same identifiers, and the same diagnostics,
+//! as parsing them one at a time. A file keeps its identifier for as long
+//! as the engine lives, so in a [`Session`](crate::Session) the
+//! identifiers are in the order the session's requests first found the
+//! files, not the order the latest request found them in. Diagnostics are
+//! shown in the latest request's order whatever the identifiers.
 
 use std::collections::HashMap;
 use std::io;
@@ -58,6 +61,10 @@ pub(crate) struct Env {
     pub(crate) host: Arc<dyn Host>,
     pub(crate) options: Options,
     files: Mutex<Files>,
+    /// How many computations of each kind of question have begun, by the
+    /// question's type's name: see [`computing`].
+    #[cfg(feature = "count-computations")]
+    pub(crate) computed: Mutex<std::collections::BTreeMap<&'static str, usize>>,
     /// How often definitions have been checked alone, to test that each is
     /// checked once however many threads need it.
     #[cfg(test)]
@@ -104,6 +111,8 @@ impl Env {
                 found: Vec::new(),
                 ids: HashMap::new(),
             }),
+            #[cfg(feature = "count-computations")]
+            computed: Mutex::default(),
             #[cfg(test)]
             counts: Counts::default(),
         }
@@ -162,6 +171,26 @@ impl Env {
     }
 }
 
+/// Counts a computation of a question of type `Q` begun, one cut short
+/// included, with the `count-computations` feature, to measure what a
+/// session computes again after an edit. Without it, it does nothing.
+#[inline]
+pub(crate) fn computing<Q>(cx: &Cx<'_, Env>) {
+    #[cfg(feature = "count-computations")]
+    {
+        let name = std::any::type_name::<Q>();
+        let name = name.rsplit("::").next().unwrap_or(name);
+        *cx.env()
+            .computed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(name)
+            .or_default() += 1;
+    }
+    #[cfg(not(feature = "count-computations"))]
+    let _ = (cx, std::marker::PhantomData::<Q>);
+}
+
 /// Adds every file `front` has found to `sources`, in the order of their
 /// identifiers, which follow those `sources` held when it was made.
 pub(crate) fn add_files(front: &Front, sources: &mut SourceMap) {
@@ -190,6 +219,7 @@ impl Question<Env> for Text {
     type Answer = TextAnswer;
 
     fn compute(&self, cx: &Cx<'_, Env>) -> Result<TextAnswer, CutShort> {
+        computing::<Self>(cx);
         Ok(match &self.0 {
             Source::Path(path) => cx
                 .env()
@@ -230,6 +260,7 @@ impl Question<Env> for Entries {
     type Answer = Option<Arc<[DirEntry]>>;
 
     fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
+        computing::<Self>(cx);
         Ok(cx.env().host.read_dir(&self.0).ok().map(Arc::from))
     }
 
@@ -264,6 +295,7 @@ impl Question<Env> for Listing {
     type Answer = Arc<DirListing>;
 
     fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
+        computing::<Self>(cx);
         let Some(entries) = cx.ask(&Entries(self.0.clone()))? else {
             return Ok(Arc::default());
         };
@@ -307,6 +339,7 @@ impl Question<Env> for Parsed {
     type Answer = Arc<Parse>;
 
     fn compute(&self, cx: &Cx<'_, Env>) -> Result<Arc<Parse>, CutShort> {
+        computing::<Self>(cx);
         let text = cx
             .ask(&Text(cx.env().source(self.0)))?
             .unwrap_or_else(|_| Arc::from(""));

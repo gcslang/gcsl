@@ -1,0 +1,33 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"type Toolchain::\\nC = Int\")"
+---
+Root@0..24
+  TypeDecl@0..16
+    Ident@0..4 "type"
+    Whitespace@4..5 " "
+    Name@5..14
+      Ident@5..14 "Toolchain"
+    ColonColon@14..16 "::"
+  Whitespace@16..17 "\n"
+  Binding@17..24
+    Name@17..18
+      Ident@17..18 "C"
+    Whitespace@18..19 " "
+    Eq@19..20 "="
+    Whitespace@20..21 " "
+    NameRef@21..24
+      Ident@21..24 "Int"
+
+error: expected a member's name after `::`
+  ╭▸ input:1:17
+  │
+1 │ type Toolchain::
+  │                 ━
+  │
+  ╰ help: a member is written with `::` on the line of its name
+help: move the `::` to the start of the next line
+  ╭╴
+1 ± type Toolchain
+2 ± ::C = Int
+  ╰╴

@@ -22,6 +22,23 @@
 //! and `+` behaves the same way for consistency. Inside `{`, line breaks
 //! separate statements again.
 //!
+//! A line that ends with `.`, `?.` or `::` does not go on, wherever it is,
+//! inside `(` and `[` too: the name on the next line is never the one the
+//! dot reads. A chain is written with the dot at the start of each line:
+//!
+//! ```text
+//! packages
+//!     .filter(p => p.enabled)
+//!     .map(p => p.name)
+//! ```
+//!
+//! So `obj.`, typed above a line that is already there, is a field access
+//! whose name is missing, for an editor to complete, and the line after it
+//! is left as it was. The error is reported once, with a fix that moves the
+//! dot to the start of the next line, if that line starts with what could
+//! be the name. Inside a bracket, the next line then starts the next item,
+//! and a missing `,` or closer before it is not reported too.
+//!
 //! # Expressions
 //!
 //! Expressions are parsed by precedence climbing. From loosest to tightest:
@@ -174,6 +191,7 @@ pub(crate) fn parse(
         type_args: TypeArgs::default(),
         // Nothing read yet: no token is between the two.
         names_read: (1, 0, false),
+        dot_left: None,
     };
     parser.check_backslashes();
     parser.root();
@@ -228,6 +246,10 @@ struct Parser<'t> {
     /// ended the reading, and whether that was a `from`. A reading that
     /// starts between the two ends there too.
     names_read: (usize, usize, bool),
+    /// The token that starts the line after a `.`, `?.` or `::` that ends
+    /// its line without a name, by its index. The dot's error covers a
+    /// `,` or closer missing before it.
+    dot_left: Option<usize>,
 }
 
 /// What [`Parser::read_type_args`] found: for each `<` it passed, whether
@@ -1316,20 +1338,20 @@ impl Parser<'_> {
         self.name_token();
         self.finish();
         while self.current() == K::ColonColon && !self.too_deep {
+            let dot = self.current_range();
             self.bump();
-            if self.current().is_name() {
+            if self.current().is_name() && !self.line_break_before() {
                 self.start(K::Name);
                 self.name_token();
                 self.finish();
             } else {
-                let span = self.current_span();
-                let found = self.current().describe();
-                self.report_with(|_| {
-                    Diagnostic::error(
-                        format!("expected a member's name after `::`, found {found}"),
-                        span,
-                    )
-                });
+                self.missing_name(dot, true);
+                // Unfinished at the end of its line, the declaration is not
+                // reported again for the `=` it has yet to have.
+                if self.current() == K::Eof || self.line_break_before() {
+                    self.finish();
+                    return 1;
+                }
                 break;
             }
         }
@@ -1430,6 +1452,7 @@ impl Parser<'_> {
                         K::Eof | K::Gt => break,
                         kind if is_closing(kind) => break,
                         _ if parser.bracket_ends() => break,
+                        _ if parser.after_dot_left() => {}
                         kind => {
                             let span = parser.current_span();
                             parser.report_with(|_| {
@@ -2111,16 +2134,18 @@ impl Parser<'_> {
                 break;
             }
             self.start_at(checkpoint, SyntaxKind::FieldExpr);
-            let dot_kind = self.current();
+            let dot = self.current_range();
             self.bump();
+            // A line that ends with the dot does not go on: the name on the
+            // next line is not the field's.
             match self.current() {
-                kind if kind.is_name() && !self.declaration_starts_line() => {
+                kind if kind.is_name() && !self.line_break_before() => {
                     self.start(SyntaxKind::NameRef);
                     self.name_token();
                     self.finish();
                 }
-                SyntaxKind::Dollar => self.computed_name(),
-                kind => self.missing_field_name(dot_kind, kind),
+                SyntaxKind::Dollar if !self.line_break_before() => self.computed_name(),
+                _ => self.missing_name(dot, false),
             }
             self.finish();
             depth += 1;
@@ -2606,6 +2631,7 @@ impl Parser<'_> {
                         K::Eof | K::RParen => break,
                         kind if is_closing(kind) => break,
                         _ if parser.bracket_ends() => break,
+                        _ if parser.after_dot_left() => {}
                         kind => {
                             let span = parser.current_span();
                             parser.report_with(|_| {
@@ -2979,6 +3005,9 @@ impl Parser<'_> {
                 K::Eof | K::RParen => break,
                 kind if is_closing(kind) => break,
                 _ if self.bracket_ends() => break,
+                // The line after a dot left without a name starts the
+                // next argument.
+                _ if self.after_dot_left() => {}
                 kind => {
                     let span = self.current_span();
                     self.report_with(|_| {
@@ -3033,25 +3062,94 @@ impl Parser<'_> {
         inner.unwrap_or(0) + 1
     }
 
-    /// Reports that `found` follows `dot`, a `.` or `?.`, where a field's
-    /// name belongs. Kept out of [`operand`](Self::operand), which nests,
-    /// so that its frame stays small.
+    /// Reports that the name `dot` reads is missing: the `.` or `?.` before
+    /// a field's name, or the `::` before a member's. Kept out of
+    /// [`operand`](Self::operand), which nests, so that its frame stays
+    /// small.
+    ///
+    /// If the dot ends its line, the name on the next line may be the one
+    /// meant, written after a dot that belongs at the start of its line,
+    /// so the fix moves the dot there. That line is left to start what
+    /// follows, and a missing `,` or closer before it is not reported too.
+    /// `declared` is set for the `::` in a type declaration's name.
     #[cold]
-    fn missing_field_name(&mut self, dot: SyntaxKind, found: SyntaxKind) {
+    fn missing_name(&mut self, dot: TextRange, declared: bool) {
+        let kind = self.current();
+        let text = self.text;
+        let dot_text = &text[dot];
+        let wanted = if dot_text == "::" {
+            "a member's name"
+        } else {
+            "a field name"
+        };
+        if kind == SyntaxKind::Eof || !self.line_break_before() {
+            self.report_with(|p| {
+                let (span, found) = p.expected_place();
+                Diagnostic::error(format!("expected {wanted} after `{dot_text}`{found}"), span)
+            });
+            // A number in a field's place, as in `a.1`, is taken with the
+            // error rather than reported again.
+            if dot_text != "::" && matches!(kind, SyntaxKind::IntNumber | SyntaxKind::FloatNumber) {
+                self.bump_error();
+            }
+            return;
+        }
+        self.dot_left = Some(self.next_significant().0);
+        let fix = self.name_could_follow(dot_text, declared);
         self.report_with(|p| {
-            let (span, found) = p.expected_place();
-            Diagnostic::error(
-                format!("expected a field name after {}{found}", dot.describe()),
-                span,
+            let (span, _) = p.expected_place();
+            let diagnostic =
+                Diagnostic::error(format!("expected {wanted} after `{dot_text}`"), span);
+            if !fix {
+                return diagnostic;
+            }
+            let diagnostic = diagnostic.with_help(if dot_text == "::" {
+                "a member is written with `::` on the line of its name"
+            } else {
+                "a field access is written with the dot on the line of the name"
+            });
+            // The dot goes, with any space after it on its line.
+            let rest = &p.text[usize::from(dot.end())..];
+            let after = rest.trim_start_matches([' ', '\t']);
+            let gone = if after.starts_with(['\n', '\r']) {
+                TextRange::new(dot.start(), TextSize::of(p.text) - TextSize::of(after))
+            } else {
+                dot
+            };
+            let next = TextRange::empty(p.current_range().start());
+            diagnostic.with_edits(
+                format!("move the `{dot_text}` to the start of the next line"),
+                vec![
+                    Edit::new(p.span(gone), ""),
+                    Edit::new(p.span(next), dot_text),
+                ],
+                Applicability::Possible,
             )
         });
-        // A number in a field's place, as in `a.1`, is taken with the
-        // error rather than reported again.
-        if matches!(found, SyntaxKind::IntNumber | SyntaxKind::FloatNumber)
-            && !self.line_break_before()
-        {
-            self.bump_error();
+    }
+
+    /// Whether the next token starts the line after a dot left without a
+    /// name, which has been reported.
+    fn after_dot_left(&self) -> bool {
+        self.dot_left == Some(self.next_significant().0)
+    }
+
+    /// Whether the next token, which starts a line, could be the name
+    /// `dot` reads: a name, or for a field a computed one, which does not
+    /// start a declaration, or a binding or a lambda unless the name is
+    /// `declared`, so that an `=` can follow it.
+    fn name_could_follow(&self, dot: &str, declared: bool) -> bool {
+        use SyntaxKind as K;
+        let kind = self.current();
+        let name = kind.is_name() || (kind == K::Dollar && dot != "::");
+        if !name || self.declaration_follows() {
+            return false;
         }
+        let starts_statement = matches!(self.nth(1), K::Eq | K::Colon | K::FatArrow)
+            || is_assignment_operator(self.nth(1))
+            || self.dotted_declaration_follows(0)
+            || (kind == K::Dollar && self.computed_entry_follows());
+        declared || !starts_statement
     }
 
     /// A literal, name, or parenthesized, block or negated expression.
@@ -3139,15 +3237,19 @@ impl Parser<'_> {
 
     /// Reports `$` where an expression belongs, and takes it with the
     /// name or parenthesized expression after it: a computed name names a
-    /// field, never a binding.
+    /// field, never a binding. After a dot left at the end of the line
+    /// before, it is the field that dot meant, and the dot's error covers
+    /// it.
     fn dollar(&mut self) {
         let span = self.current_span();
-        self.report_with(|_| {
-            Diagnostic::error("a computed name can only name a field", span)
-                .with_note(
-                    "`$` computes a field's name from a string, where a field is read, as in `obj.$key`, or declared, as in `$key = 1`",
-                )
-        });
+        if !self.after_dot_left() {
+            self.report_with(|_| {
+                Diagnostic::error("a computed name can only name a field", span)
+                    .with_note(
+                        "`$` computes a field's name from a string, where a field is read, as in `obj.$key`, or declared, as in `$key = 1`",
+                    )
+            });
+        }
         self.start(SyntaxKind::Error);
         self.bump();
         match self.current() {
@@ -3181,20 +3283,14 @@ impl Parser<'_> {
                 SyntaxKind::ColonColon => members = true,
                 _ => break,
             }
+            let dot = self.current_range();
             self.bump();
-            if self.current().is_name() {
+            if self.current().is_name() && !self.line_break_before() {
                 self.start(SyntaxKind::NameRef);
                 self.name_token();
                 self.finish();
             } else {
-                let span = self.current_span();
-                let found = self.current().describe();
-                self.report_with(|_| {
-                    Diagnostic::error(
-                        format!("expected a member's name after `::`, found {found}"),
-                        span,
-                    )
-                });
+                self.missing_name(dot, false);
                 break;
             }
         }
@@ -3527,6 +3623,9 @@ impl Parser<'_> {
                 K::Eof | K::RBracket => break,
                 kind if is_closing(kind) => break,
                 _ if self.bracket_ends() => break,
+                // The line after a dot left without a name starts the next
+                // item.
+                kind if (starts_expression(kind) || kind == K::Dot3) && self.after_dot_left() => {}
                 kind if starts_expression(kind) || kind == K::Dot3 => {
                     let at = self.span(TextRange::empty(TextSize::new(self.offset)));
                     self.report_with(|p| {
@@ -3828,6 +3927,7 @@ impl Parser<'_> {
                         K::Eof | K::RBracket => break,
                         kind if is_closing(kind) => break,
                         _ if parser.bracket_ends() => break,
+                        _ if parser.after_dot_left() => {}
                         kind => {
                             let span = parser.current_span();
                             parser.report_with(|_| {
@@ -4186,6 +4286,7 @@ impl Parser<'_> {
                 K::Eof => break,
                 kind if Some(kind) == self.closer || is_closing(kind) => break,
                 _ if self.bracket_ends() => break,
+                _ if self.after_dot_left() => {}
                 kind => {
                     let span = self.current_span();
                     let closer = self.closer.map_or("`)`", SyntaxKind::describe);
@@ -4575,14 +4676,19 @@ impl Parser<'_> {
             self.bump();
             return;
         }
-        self.report_with(|p| {
-            let (span, found) = p.expected_place();
-            let found = if kind == SyntaxKind::Eof { "" } else { &found };
-            Diagnostic::error(format!("expected {}{found}", closer.describe()), span)
-                .with_label(p.span(open), "to close this")
-        });
         let unclosed = self.brackets.unclosed_at(open.start().into());
-        if kind == SyntaxKind::Eof || self.ends(closer, unclosed) {
+        let ended = kind == SyntaxKind::Eof || self.ends(closer, unclosed);
+        // A dot left without a name at the end of its line has been
+        // reported, and the line after it is skipped to the closer.
+        if ended || !self.after_dot_left() {
+            self.report_with(|p| {
+                let (span, found) = p.expected_place();
+                let found = if kind == SyntaxKind::Eof { "" } else { &found };
+                Diagnostic::error(format!("expected {}{found}", closer.describe()), span)
+                    .with_label(p.span(open), "to close this")
+            });
+        }
+        if ended {
             return;
         }
 
