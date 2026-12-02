@@ -537,6 +537,16 @@ mod tests {
         assert_eq!(evaluate(builder.finish(equal)).unwrap().to_string(), "true");
     }
 
+    /// Every lazy value holds a value, so a larger value makes every
+    /// program take more memory: a host's data, held inline, once made
+    /// each value twice as large, and a run of 3,000 directories 12 MB
+    /// larger.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn a_value_is_no_larger_than_five_words() {
+        assert!(std::mem::size_of::<Value>() <= 40);
+    }
+
     #[test]
     fn a_value_from_a_host_is_shown_as_its_host_shows_it_and_carries_its_mark() {
         let value = thing(3);

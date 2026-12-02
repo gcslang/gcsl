@@ -50,8 +50,15 @@ impl Identity {
 
 /// A value of an `extern type`: the host's data, with the mark of its
 /// declaration.
+///
+/// It is one pointer, so that it does not make every [`Value`] larger:
+/// every lazy value holds one.
+///
+/// [`Value`]: crate::Value
 #[derive(Clone)]
-pub struct ExternValue {
+pub struct ExternValue(Arc<ExternData>);
+
+struct ExternData {
     /// Which type it is of.
     mark: Mark,
     /// The identity the data gave, asked for once, when the value was made.
@@ -63,41 +70,41 @@ impl ExternValue {
     /// A value of the `extern type` that `mark` names, holding `data`.
     pub fn new(mark: Mark, data: Arc<dyn HostData>) -> Self {
         let identity = data.identity();
-        Self {
+        Self(Arc::new(ExternData {
             mark,
             identity,
             data,
-        }
+        }))
     }
 
     /// The mark of the type it is of.
     pub fn mark(&self) -> &Mark {
-        &self.mark
+        &self.0.mark
     }
 
     /// Which thing it is, as its data said when it was made.
     pub fn identity(&self) -> &Identity {
-        &self.identity
+        &self.0.identity
     }
 
     /// The host's data.
     pub fn data(&self) -> &Arc<dyn HostData> {
-        &self.data
+        &self.0.data
     }
 
     /// Whether two values are the same thing: of the same type, with the
     /// same identity.
     pub fn same(&self, other: &ExternValue) -> bool {
-        self.mark.id == other.mark.id && self.identity == other.identity
+        self.mark().id == other.mark().id && self.identity() == other.identity()
     }
 }
 
 impl fmt::Debug for ExternValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ExternValue")
-            .field("mark", &self.mark)
-            .field("identity", &self.identity)
-            .field("data", &self.data.debug())
+            .field("mark", self.mark())
+            .field("identity", self.identity())
+            .field("data", &self.data().debug())
             .finish()
     }
 }
