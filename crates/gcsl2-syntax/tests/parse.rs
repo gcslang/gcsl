@@ -94,6 +94,25 @@ cases! {
     spread: "{ ...base; version = 2 }",
     field_access: "a.b.c ** 2",
     field_access_on_a_new_line: "x = a\n  .b",
+    chain_with_a_dot_starting_each_line: "packages\n    .filter(p => p.enabled)\n    ?.map(p => p.name)",
+    dot_ending_a_line: "obj.\nfoo()",
+    dot_ending_a_line_before_spaces_and_a_comment: "obj.  \n    foo\nobj. # c\n    `q`",
+    question_dot_ending_a_line: "obj?.\nfoo",
+    dot_ending_a_line_before_a_computed_name: "obj.\n$key",
+    dot_ending_a_line_before_a_binding: "obj.\nfoo = 1",
+    dot_ending_a_line_continued_by_a_backslash: "obj. \\\nfoo",
+    dot_alone_on_a_line: "obj\n.\nfoo",
+    dot_ending_a_line_in_arguments: "f(\n    obj.\n    other,\n)",
+    dot_ending_a_line_in_a_list: "[obj.\nfoo, 2]",
+    dot_ending_a_line_in_parentheses: "(obj.\nfoo)",
+    dot_ending_a_line_in_an_index: "xs[obj.\nfoo]",
+    dot_ending_a_line_in_an_interpolation: "\"{obj.\nfoo}\"",
+    dot_ending_a_line_in_a_block: "x = {\n    obj.\n    foo\n}",
+    path_ending_a_line: "Toolchain::\nC",
+    path_ending_a_line_in_a_type: "fn f(x: Toolchain::\nC) { 1 }",
+    path_ending_a_line_in_a_type_declaration: "type Toolchain::\nC = Int",
+    path_continued_on_the_next_line: "Toolchain\n    ::C",
+    path_at_the_end_of_the_input: "Toolchain:: ",
     missing_field_name: "a.1",
     unclosed_block: "{ a = 1",
     stray_close_brace: "}",
@@ -308,6 +327,64 @@ cases! {
     wrong_closers_in_nested_calls: "fn first() {\n    f(a, g(b, ]\n}\nfn second() { 2 }",
     closer_of_an_enclosing_bracket_in_an_interpolation: "f(\"a{x)\")",
     return_on_a_dedented_line: "fn f() {\n    let x = g(1, 2\n    return 3\n}",
+}
+
+#[test]
+fn a_dot_ending_a_line_is_a_field_access_without_a_name() {
+    // An editor completing after `obj.`, typed above existing code, finds
+    // a field access with its name missing, and the next line a statement
+    // of its own.
+    use gcsl2_syntax::ast::{Expr, Stmt};
+    let parse = parse_text("obj.\nfoo()");
+    let statements: Vec<Stmt> = parse.root().statements().collect();
+    let [Stmt::Expr(first), Stmt::Expr(second)] = statements.as_slice() else {
+        panic!("two statements: {statements:?}");
+    };
+    let Some(Expr::Field(field)) = first.expr() else {
+        panic!("a field access: {first:?}");
+    };
+    assert!(matches!(field.object(), Some(Expr::Name(_))));
+    assert_eq!(field.field(), None);
+    assert_eq!(field.computed(), None);
+    assert!(matches!(second.expr(), Some(Expr::Call(_))));
+}
+
+#[test]
+fn the_fix_for_a_dot_ending_a_line_moves_it_down() {
+    use gcsl2_diagnostics::Applicability;
+    for (text, fixed) in [
+        ("obj.\nfoo()", "obj\n.foo()"),
+        ("obj?.  \n    `q`", "obj\n    ?.`q`"),
+        ("obj. # c\n\n$key", "obj # c\n\n.$key"),
+        ("f(\n    obj.\n    other,\n)", "f(\n    obj\n    .other,\n)"),
+        ("Toolchain::\nC", "Toolchain\n::C"),
+        ("type Toolchain::\nC = Int", "type Toolchain\n::C = Int"),
+    ] {
+        let parse = parse_text(text);
+        let [diagnostic] = parse.diagnostics() else {
+            panic!("one diagnostic for {text:?}: {:?}", parse.diagnostics());
+        };
+        let [suggestion] = diagnostic.suggestions.as_slice() else {
+            panic!("one fix for {text:?}: {diagnostic:?}");
+        };
+        assert_eq!(suggestion.applicability, Applicability::Possible);
+        let mut result = text.to_owned();
+        let mut edits = suggestion.edits.clone();
+        edits.sort_by_key(|edit| std::cmp::Reverse(edit.span.range.start()));
+        for edit in edits {
+            result.replace_range(
+                std::ops::Range::<usize>::from(edit.span.range),
+                &edit.replacement,
+            );
+        }
+        assert_eq!(result, fixed);
+        let parse = parse_text(&result);
+        assert!(
+            parse.diagnostics().is_empty(),
+            "{result:?}: {:?}",
+            parse.diagnostics()
+        );
+    }
 }
 
 #[test]

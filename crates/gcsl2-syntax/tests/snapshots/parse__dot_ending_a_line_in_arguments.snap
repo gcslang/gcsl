@@ -1,0 +1,35 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"f(\\n    obj.\\n    other,\\n)\")"
+---
+Root@0..24
+  ExprStmt@0..24
+    CallExpr@0..24
+      NameRef@0..1
+        Ident@0..1 "f"
+      ArgList@1..24
+        LParen@1..2 "("
+        Whitespace@2..7 "\n    "
+        FieldExpr@7..11
+          NameRef@7..10
+            Ident@7..10 "obj"
+          Dot@10..11 "."
+        Whitespace@11..16 "\n    "
+        NameRef@16..21
+          Ident@16..21 "other"
+        Comma@21..22 ","
+        Whitespace@22..23 "\n"
+        RParen@23..24 ")"
+
+error: expected a field name after `.`
+  ╭▸ input:2:9
+  │
+2 │     obj.
+  │         ━
+  │
+  ╰ help: a field access is written with the dot on the line of the name
+help: move the `.` to the start of the next line
+  ╭╴
+2 ±     obj
+3 ±     .other,
+  ╰╴

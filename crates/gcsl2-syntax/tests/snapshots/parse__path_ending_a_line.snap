@@ -1,0 +1,27 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"Toolchain::\\nC\")"
+---
+Root@0..13
+  ExprStmt@0..11
+    Path@0..11
+      NameRef@0..9
+        Ident@0..9 "Toolchain"
+      ColonColon@9..11 "::"
+  Whitespace@11..12 "\n"
+  ExprStmt@12..13
+    NameRef@12..13
+      Ident@12..13 "C"
+
+error: expected a member's name after `::`
+  ╭▸ input:1:12
+  │
+1 │ Toolchain::
+  │            ━
+  │
+  ╰ help: a member is written with `::` on the line of its name
+help: move the `::` to the start of the next line
+  ╭╴
+1 ± Toolchain
+2 ± ::C
+  ╰╴
