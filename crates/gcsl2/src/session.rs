@@ -506,3 +506,6 @@ const _: () = {
     const fn shared<T: Send + Sync>() {}
     shared::<Session>();
 };
+
+#[cfg(test)]
+mod tests;
