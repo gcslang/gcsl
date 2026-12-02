@@ -1192,6 +1192,12 @@ fn callables_are_told_apart_by_how_they_are_called() {
             "let x: Any = (n: Int) => n\n[x is (Never): Any, x is (Never, Never): Any, x is () -> Any]",
             "[true, false, false]",
         ),
+        // An ordered callable fits only a pattern that can be ordered; an
+        // unordered one fits either.
+        (
+            "fn f(n: Int) -> { n }\nfn g(n: Int) { n }\nlet x: Any = f\nlet y: Any = g\n[x is (Never): Any, x is (Never) -> Any, y is (Never): Any, y is (Never) -> Any]",
+            "[false, true, true, true]",
+        ),
         (
             "let x: Any = 1\nmatch x { (Never) -> Any => \"callable\"; Int => \"int\"; else => \"other\" }",
             "\"int\"",
