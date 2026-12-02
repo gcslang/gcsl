@@ -23,10 +23,6 @@ const TARGETS: [(&str, &str); 4] = [
 /// The words in the names of those tests.
 const FILTERS: [&str; 3] = ["overflow", "stack", "deep"];
 
-/// Those not run again: a long chain of fields does not recurse, and the
-/// parser takes 28 seconds over it even with optimizations (PEI-1840).
-const SKIPPED: [&str; 1] = ["long_field_chains_are_refused_without_overflowing"];
-
 #[test]
 fn stages_keep_to_their_stacks_when_optimized() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -39,9 +35,6 @@ fn stages_keep_to_their_stacks_when_optimized() {
         command.args(["-p", package, "--test", target]);
     }
     command.arg("--").args(FILTERS);
-    for skipped in SKIPPED {
-        command.args(["--skip", skipped]);
-    }
     let output = command.output().expect("cargo runs");
     assert!(
         output.status.success(),
