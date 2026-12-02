@@ -187,9 +187,30 @@ so it runs when its result is first needed. Ordered code must happen in
 sequence, so it runs where evaluation reaches it, in program order, and
 always.
 
-The language has no effects yet, so the marker is accepted and recorded in
-the function's type, and has no other consequence: an ordered function
-still runs when its result is first needed.
+An unordered function can't do anything ordered. Calling an ordered
+function, or an ordered [extern function](~gcsl2/language/extern-declarations),
+from one is an error, and the fix declares it with `->`:
+
+```text
+error: this is ordered, but `log` is not declared ordered
+  ╭▸ input:2:16
+  │
+2 │ fn log(): {} { write("a") }
+  │    ┬──         ━━━━━━━━━━
+  │    │
+  │    `log` is declared here, with no `->`
+```
+
+A call is ordered if anything it runs can be: the function it calls, and
+any function given to a parameter that the call runs in place. A function
+given to an `escaping` parameter is stored, not run by the call, so it
+doesn't make the call ordered; a function that calls its own `escaping`
+parameter of an ordered type must be declared with `->`. A lambda is
+ordered if its body is, and its type says so. A file's top level can be
+ordered without a marker.
+
+The checker checks this, but ordered code isn't yet run in order: an
+ordered function still runs when its result is first needed.
 
 ## Functions as values
 

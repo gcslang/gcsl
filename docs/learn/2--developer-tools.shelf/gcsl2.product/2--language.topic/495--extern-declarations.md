@@ -127,5 +127,6 @@ error: no host performs `compile`
   ╰╴       ━━━━━━━━━━━━━━━━━ this calls it
 ```
 
-The checker doesn't yet check that ordered code is called only from
-ordered code.
+An `extern fn` declared with `->` is ordered, and can be called only from
+ordered code. See
+[Unordered and ordered functions](~gcsl2/language/functions#unordered-and-ordered-functions).
