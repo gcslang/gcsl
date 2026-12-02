@@ -158,6 +158,26 @@ Here every directory of the module sees `zlib` and `label`, and a module
 that imports this directory reads them as its fields. A directory can
 export directories below it whose files read its own names.
 
+A directory's object can't hold itself. A directory that exports itself by
+name, as `export lib/deep` written in `lib/deep` does, would make a field
+of its object that is the object again. So would two directories that
+export each other by name. Either is reported, at the `export`, when the
+object is first needed:
+
+```text
+error: `lib/deep` is used as a value while its object is being made
+  ╭▸ lib/deep/a.gcsl:1:8
+  │
+1 │ export lib/deep
+  │        ━━━━━━━━
+  │
+  ╰ note: a directory's object holds what its `export`s share, and this would make it hold itself, directly or through other directories
+```
+
+`export * from` the directory itself adds nothing, since the directory
+shares those names already. Two directories can each `export *` from the
+other, and then share each other's names.
+
 ## Not yet available
 
 - Importing many directories at once, as in `import pkgs/*`.
