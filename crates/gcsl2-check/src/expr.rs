@@ -50,8 +50,7 @@ impl Checker<'_> {
         let typed = self.expr_nested(expr);
         self.depth -= cost;
         if self.recorder.is_some() {
-            let span = self.span(expr.syntax());
-            self.note_type(span, &typed.ty);
+            self.note_expr(expr, &typed);
         }
         typed
     }

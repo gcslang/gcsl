@@ -48,6 +48,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use gcsl2_diagnostics::{FileId, Span};
+use gcsl2_syntax::ast::{Arg, CallExpr, Expr};
 
 use crate::Checker;
 use crate::block::BindingId;
@@ -176,7 +177,7 @@ pub struct TypeText {
 }
 
 /// The whole signature of a callable.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Signature {
     /// Its type parameters, each with its bound if it has one, as written
     /// in a signature: `T: { jobs: Int }`.
@@ -195,7 +196,7 @@ pub struct Signature {
 }
 
 /// What a call of a callable throws: see [`Signature::throws`].
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Throws {
     /// The members of `Error` it throws, as a type: `Error` if any.
     pub errors: Arc<str>,
@@ -205,7 +206,7 @@ pub struct Throws {
 }
 
 /// A parameter of a callable.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Param {
     /// Its name, if it has one: a definition's and a lambda's parameters
     /// have names, and a written callable type's do not.
@@ -251,8 +252,8 @@ pub struct SymbolFact {
     /// value it was declared with; for a type, the type it names. `None` if
     /// it is not known.
     pub ty: Option<TypeText>,
-    /// For a callable, its signature.
-    pub signature: Option<Signature>,
+    /// For a callable, its signature, boxed, since most symbols have none.
+    pub signature: Option<Box<Signature>>,
     /// The declaration of its type, if its type is a declared one, or one
     /// such type or `none`: `Version` for a binding of type `Version?`.
     pub type_definition: Option<SymbolKey>,
@@ -261,7 +262,10 @@ pub struct SymbolFact {
     pub definition: Option<SymbolKey>,
     /// Whether the computation that gave it declared the symbol, or checked
     /// it, as one answering for a definition checks that definition: what
-    /// it knows of it, its signature's defaults included, is the most.
+    /// it knows of it, its signature's defaults included, is the most. A
+    /// binding's fact from a computation that only read it has no type,
+    /// signature or type definition: the one that declared or checked it
+    /// gives those.
     pub owned: bool,
 }
 
@@ -303,6 +307,59 @@ pub struct ImplFact {
     pub methods: Vec<(SymbolKey, Option<SymbolKey>)>,
 }
 
+/// A call of something callable, as signature help shows it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct CallFact {
+    /// The whole call.
+    pub span: Span,
+    /// What it calls, as written: a name, the name of the field read, as
+    /// `f` is in `a.f(…)`, or else the whole expression.
+    pub callee: Span,
+    /// Where its arguments are written: from just after `(` to just before
+    /// `)`, or, if it has no `)` yet, to the next token after its last
+    /// argument, or the end of the file. `None` if it has no parentheses.
+    pub inside: Option<Span>,
+    /// The signature of what it calls, as the call sees it before working
+    /// out its own type arguments. Calls of one callable share one.
+    pub signature: Arc<Signature>,
+    /// The signature with this call's types in place, if it has any: a
+    /// generic callable's, with the type arguments the checker worked out
+    /// for the call, and a lambda's checked at each call, with the types
+    /// of the parameters this call decides. `None` if the checker worked
+    /// none out, as for a call it found wrong before it could.
+    pub instantiated: Option<Arc<Signature>>,
+    /// Each argument written, in order, the block after them last.
+    pub arguments: Vec<Argument>,
+}
+
+/// An argument written in a call.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Argument {
+    /// Where it is: for a named one, from its name to the end of its value.
+    pub span: Span,
+    /// How it is given.
+    pub kind: ArgumentKind,
+    /// The parameters it fills, by their places in the signature: one
+    /// mostly; one for each item of a spread list of known length, as
+    /// `...[1, 2]` is; the rest parameter, for an argument it takes; none
+    /// for one no parameter takes, which is wrong.
+    pub parameters: Vec<usize>,
+}
+
+/// How an argument is given.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ArgumentKind {
+    /// By position.
+    Positional,
+    /// By name: `name = value`.
+    Named,
+    /// A list's items, by position: `...list`.
+    Spread,
+    /// The block after the arguments, which fills the last parameter
+    /// without a default that is not `...rest`.
+    Block,
+}
+
 /// What one computation learned: see the [module](self).
 #[derive(Clone, Default, Debug)]
 pub struct Facts {
@@ -319,6 +376,8 @@ pub struct Facts {
     /// The `impl`s the program declares, in the order declared: only what
     /// the program declares has them.
     pub impls: Vec<ImplFact>,
+    /// Each call of something callable, in order of where it is.
+    pub calls: Vec<CallFact>,
 }
 
 /// The facts of a whole check of a program, from which a tool's analysis
@@ -351,6 +410,20 @@ enum Target {
     Key(SymbolKey),
 }
 
+/// A call, as recorded: see [`CallFact`].
+struct CallRecord {
+    callee: Span,
+    inside: Option<Span>,
+    /// What it calls, as the call sees it.
+    function: Arc<FnTy>,
+    /// For a lambda checked at each call, which of its parameters each
+    /// call decides the type of; empty for anything else.
+    undecided: Vec<bool>,
+    /// What it calls, with this call's types in place.
+    instantiated: Option<Arc<FnTy>>,
+    arguments: Vec<Argument>,
+}
+
 /// What a checker records while it checks: see the [module](self).
 #[derive(Default)]
 pub(crate) struct Recorder {
@@ -375,6 +448,11 @@ pub(crate) struct Recorder {
     /// The defaults written for each definition's parameters, by the
     /// binding of the definition's name.
     defaults: Defaults,
+    /// Each call of something callable, by the call's place.
+    calls: HashMap<Span, (CallRecord, Within)>,
+    /// The call whose callee was just checked, which is what it calls is
+    /// found next: see [`Checker::calling`].
+    calling: Option<gcsl2_syntax::ast::CallExpr>,
     /// What the bindings declared now are, if where they are declared says
     /// more than the binding does: a parameter, which may be inferred.
     pub(crate) declaring: Option<(Role, bool)>,
@@ -444,6 +522,177 @@ impl Checker<'_> {
         {
             *access = Access::Call;
         }
+    }
+
+    /// Notes that `name` names the method or function of definition `id`.
+    #[inline]
+    pub(crate) fn note_def_named(&mut self, name: &gcsl2_syntax::ast::NameRef, id: DefId) {
+        if self.recorder.is_some() {
+            self.record_def_named(name, id);
+        }
+    }
+
+    #[inline(never)]
+    fn record_def_named(&mut self, name: &gcsl2_syntax::ast::NameRef, id: DefId) {
+        let span = self.span(name.syntax());
+        self.note_def_use(span, id);
+    }
+
+    /// Notes that the expression `expr` has the type `typed` gives it.
+    #[inline(never)]
+    pub(crate) fn note_expr(&mut self, expr: &gcsl2_syntax::ast::Expr, typed: &crate::Typed) {
+        let span = self.span(expr.syntax());
+        self.note_type(span, &typed.ty);
+    }
+
+    /// Notes that `callee` is what a call calls, if it names something.
+    #[inline(never)]
+    pub(crate) fn note_callee(&mut self, callee: &gcsl2_syntax::ast::Expr) {
+        use gcsl2_syntax::ast::Expr;
+        let named = match callee {
+            Expr::Name(name) => Some(name.syntax().text_range()),
+            Expr::Field(field) => field.field().map(|name| name.syntax().text_range()),
+            _ => None,
+        };
+        if let Some(range) = named {
+            self.note_call(Span::new(self.file, range));
+        }
+    }
+
+    /// Notes that the callee of `call` was just checked, so that the call
+    /// is recorded with what it calls, which is found next: see
+    /// [`Checker::calling`].
+    #[inline]
+    pub(crate) fn note_calling(&mut self, call: &CallExpr) {
+        if let Some(recorder) = self.recorder.as_deref_mut() {
+            recorder.calling = Some(call.clone());
+        }
+    }
+
+    /// The call whose callee was just checked, if this computation records
+    /// facts: what is found to be called next is what it calls.
+    #[inline]
+    pub(crate) fn calling(&mut self) -> Option<CallExpr> {
+        self.recorder.as_deref_mut()?.calling.take()
+    }
+
+    /// Notes that `call`, at `span`, with the arguments `args`, among which
+    /// the lists spread are `spreads`, calls `function`. For a lambda
+    /// checked at each call, `undecided` says which of its parameters each
+    /// call decides the type of; it is empty for anything else.
+    #[inline(never)]
+    pub(crate) fn note_call_site(
+        &mut self,
+        call: &CallExpr,
+        function: &Arc<FnTy>,
+        undecided: Vec<bool>,
+        args: &[Arg],
+        spreads: &HashMap<gcsl2_diagnostics::TextRange, crate::function::Spreading>,
+        span: Span,
+    ) {
+        if self.recording().is_none() {
+            return;
+        }
+        let trailing = call.trailing();
+        let (filled, block) = fill_params(&function.params, args, trailing.is_some(), |spread| {
+            spreads
+                .get(&spread.syntax().text_range())
+                .map(|spreading| &spreading.ty)
+        });
+        let mut arguments: Vec<Argument> = args
+            .iter()
+            .zip(filled)
+            .map(|(arg, parameters)| Argument {
+                span: self.span(arg.syntax()),
+                kind: match arg {
+                    Arg::Positional(_) => ArgumentKind::Positional,
+                    Arg::Named(_) => ArgumentKind::Named,
+                    Arg::Spread(_) => ArgumentKind::Spread,
+                },
+                parameters,
+            })
+            .collect();
+        if let Some(written) = &trailing {
+            arguments.push(Argument {
+                span: self.span(written.syntax()),
+                kind: ArgumentKind::Block,
+                parameters: block.into_iter().collect(),
+            });
+        }
+        let callee = match call.callee() {
+            Some(Expr::Name(name)) => Some(self.span(name.syntax())),
+            Some(Expr::Field(field)) => field
+                .field()
+                .map(|name| self.span(name.syntax()))
+                .or_else(|| Some(self.span(field.syntax()))),
+            Some(other) => Some(self.span(other.syntax())),
+            None => None,
+        };
+        let Some(callee) = callee else {
+            return;
+        };
+        let record = CallRecord {
+            callee,
+            inside: call.args().map(|list| self.inside(&list)),
+            function: function.clone(),
+            undecided,
+            instantiated: None,
+            arguments,
+        };
+        if let Some((recorder, owner)) = self.recording() {
+            recorder.calls.insert(span, (record, owner));
+        }
+    }
+
+    /// Notes that the call at `span`, recorded already, calls `function`
+    /// with its types in place.
+    #[inline(never)]
+    pub(crate) fn note_instantiated(&mut self, span: Span, function: &Arc<FnTy>) {
+        if let Some((recorder, _)) = self.recording()
+            && let Some((record, _)) = recorder.calls.get_mut(&span)
+        {
+            record.instantiated = Some(function.clone());
+        }
+    }
+
+    /// Where the arguments in `list` are written: from just after its
+    /// `(` to just before its `)`, or, if it has none, to the next token
+    /// after the arguments, or the end of the file.
+    fn inside(&self, list: &gcsl2_syntax::ast::ArgList) -> Span {
+        use gcsl2_syntax::SyntaxKind;
+        let node = list.syntax();
+        let mut start = node.text_range().start();
+        let mut end = None;
+        let mut last = None;
+        for element in node.children_with_tokens() {
+            match element.kind() {
+                SyntaxKind::LParen => start = element.text_range().end(),
+                SyntaxKind::RParen => {
+                    end = Some(element.text_range().start());
+                    break;
+                }
+                kind if !kind.is_trivia() => last = Some(element),
+                _ => {}
+            }
+        }
+        let end = end.unwrap_or_else(|| match last {
+            // What could not be read as an argument, as a `}` closing the
+            // block around, ends them.
+            Some(error) if error.kind() == SyntaxKind::Error => error.text_range().start(),
+            _ => {
+                let mut end = node.text_range().end();
+                let mut next = node.last_token().and_then(|token| token.next_token());
+                while let Some(token) = next.filter(|token| token.kind().is_trivia()) {
+                    end = token.text_range().end();
+                    next = token.next_token();
+                }
+                end
+            }
+        });
+        Span::new(
+            self.file,
+            gcsl2_diagnostics::TextRange::new(start, end.max(start)),
+        )
     }
 
     /// Notes that `span` names the method or function of definition `id`.
@@ -570,7 +819,7 @@ impl Checker<'_> {
             signature: member
                 .ty
                 .as_ref()
-                .map(|function| texts.signature(function, None)),
+                .map(|function| Box::new(texts.signature(function, None))),
             ty: ty.as_ref().map(|ty| texts.text(ty)),
             type_definition: None,
             definition: None,
@@ -607,12 +856,17 @@ impl Checker<'_> {
     }
 
     /// Notes that `span` names the field `name` of a value of the declared
-    /// type `named`, if the declaration writes the field, as `type Rect =
-    /// { width: Int }` does.
+    /// type `ty`, if the declaration writes the field, as `type Rect = {
+    /// width: Int }` does.
+    #[inline]
     pub(crate) fn note_declared_field(&mut self, span: Span, ty: &Ty, name: &str) {
-        if self.recorder.is_none() {
-            return;
+        if self.recorder.is_some() {
+            self.record_declared_field(span, ty, name);
         }
+    }
+
+    #[inline(never)]
+    fn record_declared_field(&mut self, span: Span, ty: &Ty, name: &str) {
         let Some(field) = self.declared_field(ty, name) else {
             return;
         };
@@ -629,7 +883,7 @@ impl Checker<'_> {
             type_definition: field_ty.as_ref().and_then(type_definition),
             ty: field_ty.as_ref().map(|ty| texts.text(ty)),
             signature: match &field_ty {
-                Some(Ty::Function(function)) => Some(texts.signature(function, None)),
+                Some(Ty::Function(function)) => Some(Box::new(texts.signature(function, None))),
                 _ => None,
             },
             definition: None,
@@ -718,7 +972,9 @@ impl Checker<'_> {
                     declared: vec![span],
                     type_definition: field_ty.as_ref().and_then(type_definition),
                     signature: match &field_ty {
-                        Some(Ty::Function(function)) => Some(texts.signature(function, None)),
+                        Some(Ty::Function(function)) => {
+                            Some(Box::new(texts.signature(function, None)))
+                        }
                         _ => None,
                     },
                     ty: field_ty.as_ref().map(|ty| texts.text(ty)),
@@ -735,6 +991,55 @@ impl Checker<'_> {
         let recorder = *self.recorder.take()?;
         let keep = |owner: &Within| only.is_none() || *owner == only;
         let mut texts = Texts::default();
+        // The types first, letting each go as it is shown: what they hold,
+        // which would otherwise be freed already, is not kept while the
+        // rest is made.
+        let mut types: Vec<(SpanKey, TypeText)> = recorder
+            .types
+            .into_iter()
+            .filter(|(_, (_, owner))| keep(owner))
+            .map(|(span, (ty, _))| (SpanKey::of(span), texts.text(&ty)))
+            .collect();
+        types.sort_unstable_by_key(|(span, _)| *span);
+        // Calls of one callable share its signature, shown once: what is
+        // called is held until all are shown, so no two are at one place.
+        let mut signatures: HashMap<*const FnTy, Arc<Signature>> = HashMap::new();
+        let mut shown = |function: &Arc<FnTy>, texts: &mut Texts| {
+            signatures
+                .entry(Arc::as_ptr(function))
+                .or_insert_with(|| Arc::new(texts.signature(function, None)))
+                .clone()
+        };
+        let mut records: Vec<(Span, CallRecord)> = recorder
+            .calls
+            .into_iter()
+            .filter(|(_, (_, owner))| keep(owner))
+            .map(|(span, (record, _))| (span, record))
+            .collect();
+        let mut calls: Vec<(SpanKey, CallFact)> = records
+            .iter_mut()
+            .map(|(span, record)| {
+                let signature = if record.undecided.is_empty() {
+                    shown(&record.function, &mut texts)
+                } else {
+                    Arc::new(texts.lambda_signature(&record.function, &record.undecided))
+                };
+                let call = CallFact {
+                    span: *span,
+                    callee: record.callee,
+                    inside: record.inside,
+                    signature,
+                    instantiated: record
+                        .instantiated
+                        .as_ref()
+                        .map(|function| shown(function, &mut texts)),
+                    arguments: std::mem::take(&mut record.arguments),
+                };
+                (SpanKey::of(*span), call)
+            })
+            .collect();
+        calls.sort_unstable_by_key(|(span, _)| *span);
+        drop(records);
         let mut symbols: BTreeMap<SymbolKey, SymbolFact> = BTreeMap::new();
         let mut occurrences: BTreeMap<SpanKey, OccurrenceFact> = BTreeMap::new();
         let mut hints: BTreeMap<SpanKey, HintFact> = BTreeMap::new();
@@ -811,17 +1116,21 @@ impl Checker<'_> {
                 continue;
             }
             let key = match target {
+                // Most names read are of a symbol known already: what is
+                // known of it is worked out once.
                 Target::Binding(id) => {
-                    let fact = self.binding_fact(
-                        *id,
-                        None,
-                        false,
-                        &recorder.defaults,
-                        &mut definitions,
-                        &mut texts,
-                    );
-                    let key = fact.key.clone();
-                    symbols.entry(key.clone()).or_insert(fact);
+                    let key = self.binding_key(*id);
+                    if !symbols.contains_key(&key) {
+                        let fact = self.binding_fact(
+                            *id,
+                            None,
+                            false,
+                            &recorder.defaults,
+                            &mut definitions,
+                            &mut texts,
+                        );
+                        symbols.insert(key.clone(), fact);
+                    }
                     key
                 }
                 Target::Key(key) => key.clone(),
@@ -886,13 +1195,6 @@ impl Checker<'_> {
                 );
             }
         }
-        let mut types: Vec<(SpanKey, TypeText)> = recorder
-            .types
-            .iter()
-            .filter(|(_, (_, owner))| keep(owner))
-            .map(|(span, (ty, _))| (SpanKey::of(*span), texts.text(ty)))
-            .collect();
-        types.sort_by_key(|(span, _)| *span);
         Some(Facts {
             occurrences: occurrences.into_values().collect(),
             symbols: symbols.into_values().collect(),
@@ -902,6 +1204,7 @@ impl Checker<'_> {
                 .collect(),
             hints: hints.into_values().collect(),
             impls: Vec::new(),
+            calls: calls.into_iter().map(|(_, call)| call).collect(),
         })
     }
 
@@ -920,7 +1223,8 @@ impl Checker<'_> {
 
     /// What is known about binding `id`, which `role` says what it is if
     /// where it was made said more than it does, and which this
-    /// computation declared or checked if `owned` is set.
+    /// computation declared or checked if `owned` is set: only one that
+    /// did gives its type, its signature and its type's declaration.
     fn binding_fact(
         &self,
         id: BindingId,
@@ -933,7 +1237,11 @@ impl Checker<'_> {
         let binding = &self.scopes.bindings[id.0];
         let key = self.binding_key(id);
         let role = role.unwrap_or_else(|| self.binding_role(id));
+        // Its type, and what follows from it, is for the computation that
+        // declared or checked it to give, which knows it best: one that
+        // only reads it gives only which symbol it is.
         let ty = match &binding.ty_binding {
+            _ if !owned => None,
             Some(TypeBinding::Decl(def)) => Some(Ty::Named(Arc::new(crate::NamedTy::new(
                 def.clone(),
                 Vec::new(),
@@ -947,9 +1255,9 @@ impl Checker<'_> {
             },
         };
         let signature = match &ty {
-            Some(Ty::Function(function)) if binding.ty_binding.is_none() => {
-                Some(texts.signature(function, defaults.get(&id).map(|(defaults, _)| defaults)))
-            }
+            Some(Ty::Function(function)) if binding.ty_binding.is_none() => Some(Box::new(
+                texts.signature(function, defaults.get(&id).map(|(defaults, _)| defaults)),
+            )),
             _ => None,
         };
         let definition = match definitions.get(&id) {
@@ -1108,9 +1416,13 @@ impl Checker<'_> {
         if element.text_range() != span.range {
             return false;
         }
+        let node_text;
         let written = match (element.as_token(), element.as_node()) {
-            (Some(token), _) => token.text().to_owned(),
-            (_, Some(node)) => node.text().to_string(),
+            (Some(token), _) => token.text(),
+            (_, Some(node)) => {
+                node_text = node.text().to_string();
+                &node_text
+            }
             _ => return false,
         };
         let written = written.trim_matches('`');
@@ -1119,6 +1431,95 @@ impl Checker<'_> {
                 .strip_suffix(written)
                 .is_some_and(|head| head.ends_with('.') || head.ends_with("::"))
     }
+}
+
+/// Which of `params` each of a call's arguments, `args`, fills, and which
+/// the block after them fills, if the call has one, `trailing`: by the
+/// rules [`Checker::match_args`] matches them by, which reports what is
+/// wrong and keeps only a call that is right. Here an argument that is
+/// wrong fills nothing, and the others fill what they would, so that a
+/// call being written is mapped as far as it goes. `spread` gives the type
+/// of a spread list, if it was checked.
+///
+/// Positional arguments fill the parameters with no default that are not
+/// `...rest`, in order, except the last, which the block fills if there
+/// is one; a spread list of known length fills one for each item; those
+/// left go to the rest parameter. Named ones fill the parameter of their
+/// name, unless it is filled already or is the rest parameter, and come
+/// after those given by position.
+pub(crate) fn fill_params<'a>(
+    params: &[crate::ty::ParamTy],
+    args: &'a [Arg],
+    trailing: bool,
+    spread: impl Fn(&'a gcsl2_syntax::ast::Spread) -> Option<&'a Ty>,
+) -> (Vec<Vec<usize>>, Option<usize>) {
+    let positional: Vec<usize> = (0..params.len())
+        .filter(|index| !params[*index].default && !params[*index].rest)
+        .collect();
+    let rest = params.iter().position(|param| param.rest);
+    let block = positional.last().copied().filter(|_| trailing);
+    let fill: Vec<usize> = positional
+        .into_iter()
+        .filter(|index| Some(*index) != block)
+        .collect();
+    let mut given = vec![false; params.len()];
+    let mut next = 0;
+    let mut named_seen = false;
+    let mut filled = Vec::with_capacity(args.len());
+    for arg in args {
+        let mut fills = Vec::new();
+        match arg {
+            Arg::Named(named) => {
+                named_seen = true;
+                let name = named.name().and_then(|name| name.text());
+                let index = name.and_then(|name| {
+                    params
+                        .iter()
+                        .position(|param| param.name.as_deref() == Some(name.as_str()))
+                });
+                if let Some(index) = index
+                    && !params[index].rest
+                    && !given[index]
+                {
+                    given[index] = true;
+                    fills.push(index);
+                }
+            }
+            // By position after a name is wrong.
+            Arg::Positional(_) | Arg::Spread(_) if named_seen => {}
+            Arg::Positional(_) | Arg::Spread(_) => 'fill: {
+                if let Arg::Spread(list) = arg {
+                    let length = match spread(list) {
+                        Some(Ty::Tuple(items)) => Some(items.len()),
+                        Some(Ty::Error) => break 'fill,
+                        _ => None,
+                    };
+                    match length {
+                        Some(length) if next + length <= fill.len() => {
+                            for index in &fill[next..next + length] {
+                                given[*index] = true;
+                                fills.push(*index);
+                            }
+                            next += length;
+                            break 'fill;
+                        }
+                        // One of unknown length can only fill the rest.
+                        _ if next < fill.len() => break 'fill,
+                        _ => {}
+                    }
+                }
+                if next < fill.len() {
+                    given[fill[next]] = true;
+                    fills.push(fill[next]);
+                    next += 1;
+                } else if let Some(rest) = rest {
+                    fills.push(rest);
+                }
+            }
+        }
+        filled.push(fills);
+    }
+    (filled, block.filter(|index| !given[*index]))
 }
 
 /// The key of the declaration of `def`, if it is written.
@@ -1159,9 +1560,52 @@ fn type_definition(ty: &Ty) -> Option<SymbolKey> {
 #[derive(Default)]
 struct Texts {
     shown: HashMap<String, Arc<str>>,
+    /// The texts of the types that hold no other type, which most
+    /// expressions have, each worked out once: by the types' order in
+    /// [`Texts::plain`], and by literal.
+    plain: [Option<TypeText>; 9],
+    literals: HashMap<crate::ty::Literal, TypeText>,
 }
 
 impl Texts {
+    /// Where the text of `ty` is kept in `plain`, if it is kept there.
+    fn plain(ty: &Ty) -> Option<usize> {
+        Some(match ty {
+            Ty::Int => 0,
+            Ty::Float => 1,
+            Ty::Bool => 2,
+            Ty::String => 3,
+            Ty::None => 4,
+            Ty::Range => 5,
+            Ty::Any => 6,
+            Ty::Never => 7,
+            Ty::Error => 8,
+            _ => return None,
+        })
+    }
+
+    /// `ty`, shown in full and widened, as [`Texts::shown`] shows it, and
+    /// worked out only once if it holds no other type.
+    fn text(&mut self, ty: &Ty) -> TypeText {
+        if let Some(index) = Self::plain(ty) {
+            if let Some(text) = &self.plain[index] {
+                return text.clone();
+            }
+            let text = self.shown(ty);
+            self.plain[index] = Some(text.clone());
+            return text;
+        }
+        if let Ty::Literal(literal) = ty {
+            if let Some(text) = self.literals.get(literal) {
+                return text.clone();
+            }
+            let text = self.shown(ty);
+            self.literals.insert(literal.clone(), text.clone());
+            return text;
+        }
+        self.shown(ty)
+    }
+
     /// `text`, shared with any other the same.
     fn intern(&mut self, text: String) -> Arc<str> {
         if let Some(shared) = self.shown.get(&text) {
@@ -1173,7 +1617,7 @@ impl Texts {
     }
 
     /// `ty`, shown in full and widened.
-    fn text(&mut self, ty: &Ty) -> TypeText {
+    fn shown(&mut self, ty: &Ty) -> TypeText {
         let full = self.intern(ty.to_string());
         let widened = ty.widen().to_string();
         let widened = if *widened == *full {
@@ -1182,6 +1626,24 @@ impl Texts {
             self.intern(widened)
         };
         TypeText { full, widened }
+    }
+
+    /// The signature of `function`, a lambda checked at each call, which
+    /// decides the types of the parameters `undecided` marks: those, and
+    /// its result, which depends on them, are shown as empty texts.
+    fn lambda_signature(&mut self, function: &FnTy, undecided: &[bool]) -> Signature {
+        let mut signature = self.signature(function, None);
+        let unknown = TypeText {
+            full: "".into(),
+            widened: "".into(),
+        };
+        for (param, undecided) in signature.params.iter_mut().zip(undecided) {
+            if *undecided {
+                param.ty = unknown.clone();
+            }
+        }
+        signature.result = unknown;
+        signature
     }
 
     /// The signature of `function`, whose parameters' defaults, as

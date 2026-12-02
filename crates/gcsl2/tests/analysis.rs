@@ -8,8 +8,8 @@ use std::thread;
 
 use gcsl2::diagnostics::{Color, TextRange, TextSize, render};
 use gcsl2::{
-    Access, Analysis, FileId, HintKind, Jobs, MemoryHost, Options, Role, Sequential, SourceMap,
-    Span, SymbolId, analyze_file, analyze_module, check_file, check_module,
+    Access, Analysis, FileId, HintKind, Jobs, MemoryHost, Options, Role, Sequential, Signature,
+    SourceMap, Span, SymbolId, analyze_file, analyze_module, check_file, check_module,
 };
 
 /// A host holding `files`, each a path and its text.
@@ -699,6 +699,303 @@ fn a_file_is_analyzed_as_it_is_checked() {
     assert_eq!(a.hints("/proj/run/go.gcsls"), ["2:6 Binding Int"]);
 }
 
+/// The cursor in a test's text, which [`help_in`] takes out.
+const CURSOR: char = '‸';
+
+/// Signature help at the cursor in the file at `path` of `files`, the
+/// module at `/proj`, which may be wrong: what is called, as written, and
+/// its signature, with the parameter the argument at the cursor fills, or
+/// that one written there would, in brackets; then the signature with the
+/// call's own types, if it has one; then each argument, with the
+/// parameters it fills. `None` if no call holds the cursor.
+fn help_in(files: &[(&str, &str)], path: &str) -> Option<String> {
+    let mut at = None;
+    let mut taken = Vec::new();
+    for (file, text) in files {
+        if *file == path {
+            at = text.find(CURSOR);
+        }
+        taken.push((*file, text.replacen(CURSOR, "", 1)));
+    }
+    let at = TextSize::try_from(at.expect("a cursor")).unwrap();
+    let files: Vec<(&str, &str)> = taken.iter().map(|(file, text)| (*file, &**text)).collect();
+    let a = module_with(&files, &Sequential);
+    let file = a.file(path);
+    let text = a.sources.file(file).text();
+    let found = a.analysis.call_at(file, at)?;
+    let call = found.call;
+    let name = |index: &usize| call.signature.params[*index].name.as_deref().unwrap_or("_");
+    let shown = |signature: &Signature| -> String {
+        let params: Vec<String> = signature
+            .params
+            .iter()
+            .enumerate()
+            .map(|(index, param)| {
+                let rest = if param.rest { "..." } else { "" };
+                let name = param.name.as_deref().unwrap_or("_");
+                let mut shown = format!("{rest}{name}: {}", param.ty.full);
+                match &param.default {
+                    Some(default) => shown += &format!(" = {default}"),
+                    None if param.has_default => shown += " = …",
+                    None => {}
+                }
+                if Some(index) == found.parameter {
+                    shown = format!("[{shown}]");
+                }
+                shown
+            })
+            .collect();
+        let type_params = match &signature.type_params[..] {
+            [] => String::new(),
+            names => format!("<{}>", names.join(", ")),
+        };
+        format!(
+            "{type_params}({}): {}",
+            params.join(", "),
+            signature.result.full
+        )
+    };
+    let mut out = format!("{}{}", &text[call.callee.range], shown(&call.signature));
+    if let Some(instantiated) = &call.instantiated {
+        out += &format!(" as {}", shown(instantiated));
+    }
+    for argument in &call.arguments {
+        let names: Vec<&str> = argument.parameters.iter().map(name).collect();
+        let names = if names.is_empty() {
+            "-".to_owned()
+        } else {
+            names.join(", ")
+        };
+        out += &format!("; {} -> {names}", text[argument.span.range].trim());
+    }
+    if let Some(argument) = found.argument {
+        out += &format!("; at {argument}");
+    }
+    Some(out)
+}
+
+/// Signature help at the cursor in a module of one file of `text`.
+fn help(text: &str) -> Option<String> {
+    help_in(&[(MOD, text)], MOD)
+}
+
+#[test]
+fn signature_help_for_each_kind_of_callable() {
+    let square = "type Square = { side: Int }
+impl Square {
+    fn grow(by: Int): Square { { side = this.side + by } }
+    static fn of(n: Int): Square { { side = n } }
+}
+let s: Square = { side = 1 }
+";
+    // A function, a method, a `static fn`, and a type's attached function.
+    assert_eq!(
+        help("fn f(a: Int, b: String): Int { a }\nx = f(1, ‸\"b\")").as_deref(),
+        Some("f(a: Int, [b: String]): Int; 1 -> a; \"b\" -> b; at 1")
+    );
+    assert_eq!(
+        help(&format!("{square}x = s.grow(‸1)")).as_deref(),
+        Some("grow([by: Int]): Square; 1 -> by; at 0")
+    );
+    assert_eq!(
+        help(&format!("{square}x = Square.of(‸2)")).as_deref(),
+        Some("of([n: Int]): Square; 2 -> n; at 0")
+    );
+    assert_eq!(
+        help(
+            "type Version = distinct String
+fn Version(text: String): Version { Version{ text } }
+v = Version(‸\"1\")"
+        )
+        .as_deref(),
+        Some("Version([text: String]): Version; \"1\" -> text; at 0")
+    );
+    // A lambda held in a binding, and one checked at each call, whose
+    // parameters each call gives types.
+    assert_eq!(
+        help("let add = (n: Int) => n + 1\nx = add(‸2)").as_deref(),
+        Some("add([n: Int]): Int; 2 -> n; at 0")
+    );
+    assert_eq!(
+        help("let add = (a, b) => a + b\nx = add(1, ‸2)").as_deref(),
+        Some("add(a: , [b: ]):  as (a: Int, [b: Int]): Int; 1 -> a; 2 -> b; at 1")
+    );
+    // Imported from another directory, by name and through the directory.
+    // A parameter's default is the declaration's.
+    let lib = (
+        "/proj/lib/maths.gcsl",
+        "fn double(x: Int, by: Int = 2): Int { x * by }",
+    );
+    const MAIN: &str = "/proj/app/main.gcsl";
+    assert_eq!(
+        help_in(
+            &[
+                (MOD, "base = 1"),
+                lib,
+                (MAIN, "import double from lib\nvalue = double(‸2)")
+            ],
+            MAIN
+        )
+        .as_deref(),
+        Some("double([x: Int], by: Int = 2): Int; 2 -> x; at 0")
+    );
+    assert_eq!(
+        help_in(
+            &[
+                (MOD, "base = 1"),
+                lib,
+                (MAIN, "import lib\nvalue = lib.double(1, ‸by = 3)")
+            ],
+            MAIN
+        )
+        .as_deref(),
+        Some("double(x: Int, [by: Int = 2]): Int; 1 -> x; by = 3 -> by; at 1")
+    );
+    // What is called is the symbol named there.
+    let a = one(&format!("{square}x = s.grow(1)"));
+    let call = &a.analysis.calls(a.file(MOD))[0];
+    assert_eq!(call.symbol, Some(a.symbol(MOD, "fn grow", "grow")));
+}
+
+#[test]
+fn signature_help_maps_each_kind_of_argument() {
+    let g = "fn g(a: Int, b: Int = 2, ...rest: Int): Int { a }\n";
+    // By name; with a default, which is only given by name; to the rest.
+    assert_eq!(
+        help(&format!("{g}x = g(1, b = ‸3)")).as_deref(),
+        Some("g(a: Int, [b: Int = 2], ...rest: Int): Int; 1 -> a; b = 3 -> b; at 1")
+    );
+    assert_eq!(
+        help(&format!("{g}x = g(1, 5, ‸6)")).as_deref(),
+        Some("g(a: Int, b: Int = 2, [...rest: Int]): Int; 1 -> a; 5 -> rest; 6 -> rest; at 2")
+    );
+    // Between arguments: what one written there would fill.
+    assert_eq!(
+        help("fn f(a: Int, b: String): Int { a }\nx = f(1,‸ \"b\")").as_deref(),
+        Some("f(a: Int, [b: String]): Int; 1 -> a; \"b\" -> b")
+    );
+    // A spread list: of unknown length, to the rest; of known length, one
+    // parameter for each item.
+    assert_eq!(
+        help(&format!("{g}let xs: List<Int> = [1]\nx = g(1, ...xs‸)")).as_deref(),
+        Some("g(a: Int, b: Int = 2, [...rest: Int]): Int; 1 -> a; ...xs -> rest; at 1")
+    );
+    assert_eq!(
+        help("fn h(a: Int, c: Int): Int { a }\nx = h(...[1, 2]‸)").as_deref(),
+        Some("h([a: Int], c: Int): Int; ...[1, 2] -> a, c; at 0")
+    );
+    // The block after the arguments fills the last positional parameter,
+    // in it and in the parentheses alike.
+    let run = "fn run(times: Int, body: (): Int): Int { body() }\n";
+    assert_eq!(
+        help(&format!("{run}x = run(3) {{ ‸1 }}")).as_deref(),
+        Some("run(times: Int, [body: (): Int]): Int; 3 -> times; { 1 } -> body; at 1")
+    );
+    assert_eq!(
+        help(&format!("{run}x = run(‸3) {{ 1 }}")).as_deref(),
+        Some("run([times: Int], body: (): Int): Int; 3 -> times; { 1 } -> body; at 0")
+    );
+    // The innermost call holds the cursor.
+    assert_eq!(
+        help("fn f(a: Int, b: String): Int { a }\nx = f(f(‸1, \"a\"), \"b\")").as_deref(),
+        Some("f([a: Int], b: String): Int; 1 -> a; \"a\" -> b; at 0")
+    );
+}
+
+#[test]
+fn arguments_that_are_wrong_fill_nothing() {
+    let f = "fn f(a: Int, b: Int = 2, ...rest: Int): Int { a }\n";
+    // Given twice; the rest by name; by position after a name; more than
+    // a call without a rest parameter takes.
+    assert_eq!(
+        help(&format!("{f}x = f(a = 1, a = ‸2)")).as_deref(),
+        Some("f(a: Int, b: Int = 2, ...rest: Int): Int; a = 1 -> a; a = 2 -> -; at 1")
+    );
+    assert_eq!(
+        help(&format!("{f}x = f(1, rest = ‸2)")).as_deref(),
+        Some("f(a: Int, b: Int = 2, ...rest: Int): Int; 1 -> a; rest = 2 -> -; at 1")
+    );
+    assert_eq!(
+        help(&format!("{f}x = f(b = 1, ‸2)")).as_deref(),
+        Some("f(a: Int, b: Int = 2, ...rest: Int): Int; b = 1 -> b; 2 -> -; at 1")
+    );
+    assert_eq!(
+        help("fn h(a: Int): Int { a }\nx = h(1, ‸2)").as_deref(),
+        Some("h(a: Int): Int; 1 -> a; 2 -> -; at 1")
+    );
+    // After an argument given by name, only another can follow.
+    assert_eq!(
+        help(&format!("{f}x = f(1, b = 2, ‸)")).as_deref(),
+        Some("f(a: Int, b: Int = 2, ...rest: Int): Int; 1 -> a; b = 2 -> b")
+    );
+}
+
+#[test]
+fn signature_help_for_generic_callables() {
+    // As declared, and with the types this call gives.
+    assert_eq!(
+        help("fn first<T>(xs: List<T>): T { xs[0] }\nn = first(‸[1, 2])").as_deref(),
+        Some("first<T>([xs: List<T>]): T as ([xs: List<1 | 2>]): 1 | 2; [1, 2] -> xs; at 0")
+    );
+    // A call that is wrong has its types worked out only as far as the
+    // checker got.
+    assert_eq!(
+        help("fn first<T>(xs: List<T>): T { xs[0] }\nn = first(‸").as_deref(),
+        Some("first<T>([xs: List<T>]): T")
+    );
+}
+
+#[test]
+fn signature_help_for_unfinished_calls() {
+    let f = "fn f(a: Int, b: String): Int { a }\n";
+    let g = "fn g(a: Int, b: Int = 2, ...rest: Int): Int { a }\n";
+    let square = "type Square = { side: Int }
+impl Square { fn grow(by: Int): Square { { side = this.side + by } } }
+let s: Square = { side = 1 }
+";
+    // `f(1, `, at the end of the file: the next argument, by position.
+    assert_eq!(
+        help(&format!("{f}x = f(1, ‸")).as_deref(),
+        Some("f(a: Int, [b: String]): Int; 1 -> a")
+    );
+    assert_eq!(
+        help(&format!("{g}x = g(1, ‸")).as_deref(),
+        Some("g(a: Int, b: Int = 2, [...rest: Int]): Int; 1 -> a")
+    );
+    // `f(a, b = `, with an argument that is not defined.
+    assert_eq!(
+        help(&format!("{g}x = g(a, b = ‸")).as_deref(),
+        Some("g(a: Int, [b: Int = 2], ...rest: Int): Int; a -> a; b = -> b; at 1")
+    );
+    // `obj.method(` and `f(`.
+    assert_eq!(
+        help(&format!("{square}x = s.grow(‸")).as_deref(),
+        Some("grow([by: Int]): Square")
+    );
+    assert_eq!(
+        help(&format!("{f}x = f(‸")).as_deref(),
+        Some("f([a: Int], b: String): Int")
+    );
+    // Not closed before the block around it is.
+    assert_eq!(
+        help(&format!("{f}fn k() {{ f(1, ‸\n}}")).as_deref(),
+        Some("f(a: Int, [b: String]): Int; 1 -> a")
+    );
+    assert_eq!(
+        help(&format!("{square}fn k() {{ s.grow(‸ }}")).as_deref(),
+        Some("grow([by: Int]): Square")
+    );
+}
+
+#[test]
+fn no_signature_help_where_nothing_callable_is_called() {
+    // Not callable; not defined; outside the parentheses.
+    assert_eq!(help("x = 5\ny = x(‸1)"), None);
+    assert_eq!(help("y = nope(‸1)"), None);
+    assert_eq!(help("fn f(a: Int): Int { a }\nx = f‸(1)"), None);
+    assert_eq!(help("fn f(a: Int): Int { a }\nx = f(1)‸"), None);
+}
+
 /// Jobs on four threads.
 struct Threads(AtomicUsize);
 
@@ -765,5 +1062,25 @@ fn analyses_on_many_threads_are_the_same_as_on_one() {
 fn an_analysis_can_be_sent_and_shared() {
     fn shared<T: Send + Sync + 'static>(_: &T) {}
     shared(&module_with(SPREAD, &Sequential).analysis);
-    let _: Option<HintKind> = None;
+}
+
+#[test]
+fn hints_say_what_they_are_the_types_of() {
+    let a = one("fn f(n: Int) { n + 1 }\nlet g = (m) => m * 2\nx = g(f(1))\n");
+    let kinds: Vec<HintKind> = a
+        .analysis
+        .inlay_hints(a.file(MOD))
+        .iter()
+        .map(|hint| hint.kind)
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            HintKind::Result,
+            HintKind::Binding,
+            HintKind::Parameter,
+            HintKind::Result,
+            HintKind::Binding,
+        ]
+    );
 }

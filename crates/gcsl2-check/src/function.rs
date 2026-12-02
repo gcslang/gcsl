@@ -2614,7 +2614,7 @@ impl Checker<'_> {
         }
         // `a?.f(…)` calls `f` unless `a` is `none`.
         if let Expr::Field(field) = &callee_expr
-            && let Some(typed) = self.optional_call(field, &args, trailing.as_ref(), span)
+            && let Some(typed) = self.optional_call(call, field, &args, trailing.as_ref(), span)
         {
             return typed;
         }
@@ -2624,14 +2624,7 @@ impl Checker<'_> {
         let callee = self.expr(&callee_expr);
         self.method_callee = outer_method_callee;
         if self.recorder.is_some() {
-            let named = match &callee_expr {
-                Expr::Name(name) => Some(name.syntax().text_range()),
-                Expr::Field(field) => field.field().map(|name| name.syntax().text_range()),
-                _ => None,
-            };
-            if let Some(range) = named {
-                self.note_call(Span::new(self.file, range));
-            }
+            self.note_callee(&callee_expr);
         }
         self.callee_binding = match &callee_expr {
             Expr::Name(name) => name
@@ -2643,6 +2636,7 @@ impl Checker<'_> {
         let dispatch = method_callee.and_then(|span| self.take_dispatch(span));
         self.call_only_ok = None;
         self.generic_ok = None;
+        self.note_calling(call);
         self.call_value(
             callee,
             callee_span,
@@ -2654,12 +2648,13 @@ impl Checker<'_> {
         )
     }
 
-    /// `object?.name(…)`, the call at `span` with `args` and `trailing`, of
+    /// `object?.name(…)`, `call`, at `span` with `args` and `trailing`, of
     /// what `field` reads: the call, unless the object is `none`, when it
     /// gives `none`. `None` if `field` is not read with `?.`, or its object
     /// is never `none`, when it is an ordinary call.
     fn optional_call(
         &mut self,
+        call: &CallExpr,
         field: &gcsl2_syntax::ast::FieldExpr,
         args: &[Arg],
         trailing: Option<&BlockExpr>,
@@ -2703,6 +2698,10 @@ impl Checker<'_> {
                 .unwrap_or(Typed::ERROR);
             self.method_callee = outer;
             let dispatch = self.take_dispatch(callee_span);
+            if self.recorder.is_some() {
+                self.note_callee(&Expr::Field(field.clone()));
+                self.note_calling(call);
+            }
             return Some(self.call_value(
                 callee,
                 callee_span,
@@ -2726,6 +2725,10 @@ impl Checker<'_> {
             .unwrap_or(Typed::ERROR);
         self.method_callee = outer;
         let dispatch = self.take_dispatch(callee_span);
+        if self.recorder.is_some() {
+            self.note_callee(&Expr::Field(field.clone()));
+            self.note_calling(call);
+        }
         let call = self.call_value(callee, callee_span, args, trailing, None, dispatch, span);
         let Some(call_node) = call.node else {
             return Some(Typed {
@@ -2769,11 +2772,12 @@ impl Checker<'_> {
         if let Some(def) = callee_binding.and_then(|binding| self.scopes.bindings[binding.0].def) {
             self.note_def_call(def);
         }
+        let site = self.calling();
         let function = match callee.ty.unfold() {
             Ty::Function(function) => function.clone(),
             Ty::Lambda(lambda) => {
                 let lambda = lambda.clone();
-                return self.call_lambda(&lambda, callee, args, trailing, span);
+                return self.call_lambda(&lambda, callee, args, trailing, site.as_ref(), span);
             }
             Ty::Error | Ty::Never => {
                 // Check the arguments anyway, for their own errors.
@@ -2817,6 +2821,9 @@ impl Checker<'_> {
         };
 
         let mut spreads = self.spreads(args);
+        if let Some(call) = &site {
+            self.note_call_site(call, &function, Vec::new(), args, &spreads, span);
+        }
         let shown = function.to_string();
         let Some(given) = self.match_args(&function, &shown, args, trailing, &spreads, span) else {
             for arg in args {
@@ -2836,7 +2843,12 @@ impl Checker<'_> {
             function
         } else {
             match self.instantiate(&function, &given, &spreads, span) {
-                Some(function) => function,
+                Some(function) => {
+                    if site.is_some() {
+                        self.note_instantiated(span, &function);
+                    }
+                    function
+                }
                 None => {
                     for (param, given) in function.params.iter().zip(given) {
                         let mut state = StateArg::Unchanged;

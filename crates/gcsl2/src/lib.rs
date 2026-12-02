@@ -13,7 +13,9 @@
 //! top-level definitions alone, on the host's threads. For a tool,
 //! [`classify`] says whether a file is a member of a module's directory or
 //! stands alone, and [`check_file`] checks a file that stands alone, as
-//! running it would, without running it.
+//! running it would, without running it. [`analyze_module`] and
+//! [`analyze_file`] check as [`check_module`] and [`check_file`] do and
+//! keep what checking learned, for a language server: see [`Analysis`].
 //!
 //! Files are read and parsed as questions with remembered answers, which
 //! the front end is being rebuilt around: see [`gcsl2_engine`] and
@@ -36,11 +38,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub use analysis::{
-    Access, Analysis, HintKind, Implementation, InlayHint, Occurrence, Param, Role, Signature,
-    Symbol, SymbolId, Throws, TypeText,
+    Access, Analysis, Argument, ArgumentKind, Call, CallAt, HintKind, Implementation, InlayHint,
+    Occurrence, Param, Role, Signature, Symbol, SymbolId, Throws, TypeText,
 };
 pub use gcsl2_check::{MAX_CHECK_DEPTH, ObjectTy, Ty};
-pub use gcsl2_diagnostics::{self as diagnostics, Diagnostic, FileId, SourceMap, Span};
+pub use gcsl2_diagnostics::{
+    self as diagnostics, Diagnostic, FileId, SourceMap, Span, TextRange, TextSize,
+};
 pub use gcsl2_engine::{Jobs, Sequential};
 pub use gcsl2_runtime::{Float, Int, Object, Value};
 pub use gcsl2_syntax::{MAX_NESTING, Parse};
@@ -261,8 +265,16 @@ pub fn analyze_file(
     jobs: &dyn Jobs,
     path: &Path,
 ) -> std::io::Result<Analysis> {
-    let checked = load_and_check(sources, host, options, jobs, path, true)?;
-    Ok(Analysis::new(checked.diagnostics, checked.facts, sources))
+    let FileChecked {
+        diagnostics,
+        facts,
+        _request: request,
+        ..
+    } = load_and_check(sources, host, options, jobs, path, true)?;
+    // Let go first, so that the facts its answers hold are the analysis's
+    // alone, and are moved into it rather than copied.
+    drop(request);
+    Ok(Analysis::new(diagnostics, facts, sources))
 }
 
 /// Loads and checks the program that running the file at `path` would
