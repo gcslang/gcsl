@@ -206,6 +206,7 @@ impl Checker<'_> {
             ty_binding: Some(binding),
             attached: None,
         });
+        self.note_binding(id, false);
         self.declare_name(name, id, private);
         id
     }
@@ -701,7 +702,14 @@ impl Checker<'_> {
             }
             return None;
         };
+        let named = id;
         let id = self.imported_type_binding(id, &text, span, report)?;
+        if self.recorder.is_some() {
+            self.note_occurrence(span, id, crate::facts::Access::Read);
+            if named != id {
+                self.note_imported_use(span, named);
+            }
+        }
         self.binding_type(id, &text, span, report)
     }
 
@@ -860,6 +868,9 @@ impl Checker<'_> {
                 None => self.scopes.lookup(&text).map(|(id, _)| id),
                 Some(unit) => self.unit_binding(unit, &text, false),
             };
+            if let Some(id) = id {
+                self.note_occurrence(span, id, crate::facts::Access::Read);
+            }
             match id.and_then(|id| {
                 self.scopes.bindings[id.0].read = true;
                 self.imported.get(&id).cloned()
@@ -888,6 +899,7 @@ impl Checker<'_> {
         let full = names.join("::");
         match self.unit_binding(unit, &full, false) {
             Some(id) if !self.imported.contains_key(&id) => {
+                self.note_occurrence(span, id, crate::facts::Access::Read);
                 self.binding_type(id, &full, span, report)
             }
             _ => {
@@ -924,7 +936,14 @@ impl Checker<'_> {
             }
             return None;
         };
+        let named = id;
         let id = self.imported_type_binding(id, &text, name_span, report)?;
+        if self.recorder.is_some() {
+            self.note_occurrence(name_span, id, crate::facts::Access::Read);
+            if named != id {
+                self.note_imported_use(name_span, named);
+            }
+        }
         self.scopes.bindings[id.0].read = true;
         let binding = self.scopes.bindings[id.0].ty_binding.clone();
         let wanted = match &binding {
@@ -1137,6 +1156,12 @@ impl Checker<'_> {
                 _ => return None,
             }
         };
+        if self.recorder.is_some()
+            && let Some(id) = self.scopes.lookup(&family_name).map(|(id, _)| id)
+        {
+            self.note_occurrence(family_span, id, crate::facts::Access::Read);
+        }
+        let member_span = self.span(member.syntax());
         let full = format!("{family_name}::{member_name}");
         let found = self.member_lookup(&full, &def).and_then(|id| {
             match &self.scopes.bindings[id.0].ty_binding {
@@ -1146,6 +1171,7 @@ impl Checker<'_> {
         });
         if let Some((id, member)) = found {
             self.scopes.bindings[id.0].read = true;
+            self.note_occurrence(member_span, id, crate::facts::Access::Read);
             return Some(Ty::Named(Arc::new(NamedTy::new(member, Vec::new()))));
         }
         // A member of an implicit enum that is not declared is found in the
@@ -1161,6 +1187,10 @@ impl Checker<'_> {
                 })
                 .map(Ty::Named)
                 .collect();
+            if let [Ty::Named(named)] = &found[..] {
+                let member = named.def.clone();
+                self.note_implicit_member(member_span, &member);
+            }
             if !found.is_empty() {
                 return Some(Ty::union(found));
             }
@@ -1475,6 +1505,19 @@ impl Checker<'_> {
             return Typed::ERROR;
         }
         let def = self.implicit_member(&family, &member);
+        if self.recorder.is_some() {
+            let segments = path.segments();
+            if let Some(family_name) = segments.first().and_then(|name| name.text())
+                && let Some((id, _)) = self.scopes.lookup(&family_name)
+            {
+                let family_span = self.span(segments[0].syntax());
+                self.note_occurrence(family_span, id, crate::facts::Access::Read);
+            }
+            if let Some(name) = segments.get(1) {
+                let member_span = self.span(name.syntax());
+                self.note_implicit_member(member_span, &def);
+            }
+        }
         let named = NamedTy::implicit(def, typed.ty.clone(), Some(span));
         let mark = named.mark();
         let node = typed

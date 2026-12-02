@@ -57,6 +57,7 @@ mod convert;
 mod dotted;
 mod explain;
 mod expr;
+pub mod facts;
 mod failure;
 mod flow;
 mod function;
@@ -110,6 +111,9 @@ pub struct Checked {
     pub ty: Ty,
     /// The problems found.
     pub diagnostics: Vec<Diagnostic>,
+    /// What checking learned, if what the program declares was made
+    /// [`recording`](Declared::recording).
+    pub facts: Option<facts::ProgramFacts>,
 }
 
 /// What a program declares: the language's prelude, and every unit's
@@ -165,6 +169,9 @@ pub struct Declared {
     prelude_span: Span,
     body_kinds: Vec<Option<failure::BodyKind>>,
     body_fails: Vec<failure::BodyFails>,
+    /// What declaring the program learned, if every computation over it
+    /// records what it learns: see [`Declared::recording`].
+    facts: Option<Arc<facts::Facts>>,
 }
 
 impl Declared {
@@ -174,7 +181,34 @@ impl Declared {
     /// `ToString` and the rest. What it declares depends on the program
     /// alone, not on which file a request starts in.
     pub fn new(modules: Modules, prelude: (FileId, &Parse)) -> Self {
-        Checker::start(modules, prelude).into_declared()
+        Checker::start(modules, prelude, false).into_declared()
+    }
+
+    /// Declares `modules` as [`Declared::new`] does, recording what it
+    /// learns, as every computation over it then does, for tools: see
+    /// [`facts`]. What is checked, and what is reported, is the same.
+    pub fn recording(modules: Modules, prelude: (FileId, &Parse)) -> Self {
+        let mut checker = Checker::start(modules, prelude, true);
+        let facts = checker.finish_facts(None).map(|mut facts| {
+            checker.declared_facts(&mut facts);
+            Arc::new(facts)
+        });
+        let mut declared = checker.into_declared();
+        declared.facts = facts;
+        declared
+    }
+
+    /// Checks every unit of `units`, as [`Declared::check_units`] does,
+    /// and gives what checking learned besides, if this was made
+    /// [`recording`](Declared::recording).
+    pub fn analyze_units(
+        self: &Arc<Self>,
+        units: &[UnitId],
+        answers: Option<&dyn Answers>,
+    ) -> (Vec<Diagnostic>, Option<facts::ProgramFacts>) {
+        let mut checker = Checker::over(self, None, false);
+        checker.answers = answers;
+        checker.check_units(units)
     }
 
     /// Checks the program, whose value is that of `file`, a file of unit
@@ -216,7 +250,7 @@ impl Declared {
     ) -> Vec<Diagnostic> {
         let mut checker = Checker::over(self, None, false);
         checker.answers = answers;
-        checker.check_units(units)
+        checker.check_units(units).0
     }
 
     /// The program's top-level definitions, each declared at a unit's top
@@ -291,6 +325,8 @@ impl Declared {
         if checker.unanswerable {
             return Ok(None);
         }
+        // What it learned, as it reports what it found: its own.
+        let facts = checker.finish_facts(Some(id)).map(Arc::new);
         let (result, part) = match checker.defs[id.0].state.clone() {
             function::DefState::Checked {
                 body: function::DefBody::Built(body),
@@ -396,6 +432,7 @@ impl Declared {
             too_deep: too_deep_at,
             checked,
             lambda,
+            facts,
             _meanings: type_defs,
         }))
     }
@@ -491,6 +528,9 @@ pub struct CheckedDefinition {
     /// instances only its computation can check: step 11 of
     /// `docs/design/checker-on-the-engine.md`.
     lambda: bool,
+    /// What its computation learned in it, if it recorded what it learned:
+    /// see [`facts`].
+    facts: Option<Arc<facts::Facts>>,
     /// The meanings of the types its computation declared, which its type
     /// can name, kept while it lasts.
     _meanings: ty::Meanings,
@@ -511,6 +551,12 @@ impl CheckedDefinition {
     /// be linked, its body was built apart.
     fn takeable(&self, linking: bool) -> bool {
         !self.lambda && (!linking || self.result.is_err() || self.body.is_some())
+    }
+
+    /// What its computation learned in it, if it recorded what it learned:
+    /// see [`facts`].
+    pub fn facts(&self) -> Option<&Arc<facts::Facts>> {
+        self.facts.as_ref()
     }
 }
 
@@ -538,6 +584,7 @@ impl Checker<'_> {
         if !self.diagnostics.iter().any(Diagnostic::is_error) {
             self.message_body();
         }
+        let facts = self.program_facts();
         let has_errors = self.diagnostics.iter().any(Diagnostic::is_error);
         let program = match typed.node {
             Some(node) if !has_errors => {
@@ -578,7 +625,28 @@ impl Checker<'_> {
             program,
             ty: typed.ty,
             diagnostics: std::mem::take(&mut self.diagnostics),
+            facts,
         }
+    }
+
+    /// What checking the program learned, if this computation recorded
+    /// it: what declaring it learned, what each answer it took learned,
+    /// and what it learned itself.
+    fn program_facts(&mut self) -> Option<facts::ProgramFacts> {
+        let answers = self
+            .recorder
+            .as_mut()
+            .map(|recorder| std::mem::take(&mut recorder.taken))?;
+        let program = self.finish_facts(None)?;
+        Some(facts::ProgramFacts {
+            declared: self
+                ._declared
+                .as_ref()
+                .and_then(|declared| declared.facts.clone())
+                .unwrap_or_default(),
+            answers: answers.into_values().collect(),
+            program,
+        })
     }
 
     /// The fragment of `body`, `answer`'s, to link into the program: its
@@ -606,12 +674,13 @@ impl Checker<'_> {
     }
 
     /// Checks `units`, as [`Declared::check_units`] does.
-    fn check_units(mut self, units: &[UnitId]) -> Vec<Diagnostic> {
+    fn check_units(mut self, units: &[UnitId]) -> (Vec<Diagnostic>, Option<facts::ProgramFacts>) {
         for unit in units {
             self.check_unit(*unit);
         }
         self.finish_units();
-        std::mem::take(&mut self.diagnostics)
+        let facts = self.program_facts();
+        (std::mem::take(&mut self.diagnostics), facts)
     }
 }
 
@@ -619,7 +688,7 @@ impl Checker<'_> {
     /// A checker of `modules`, with the prelude and every unit declared,
     /// which starts in the prelude's file and ends there: what it declares
     /// depends on the program alone.
-    fn start(modules: Modules, (prelude_file, prelude): (FileId, &Parse)) -> Self {
+    fn start(modules: Modules, (prelude_file, prelude): (FileId, &Parse), record: bool) -> Self {
         let file = prelude_file;
         let modules = std::sync::Arc::new(modules);
         let mut files = HashMap::new();
@@ -763,6 +832,7 @@ impl Checker<'_> {
             stopped: false,
             declared_defs: 0,
             checked_top_level: Vec::new(),
+            recorder: record.then(Box::default),
         };
         checker.scopes.file = Some(file);
         checker.root_depth = checker.builder.depth();
@@ -846,6 +916,7 @@ impl Checker<'_> {
             prelude_span: self.prelude_span,
             body_kinds: self.body_kinds,
             body_fails: self.body_fails,
+            facts: None,
         }
     }
 
@@ -985,6 +1056,7 @@ impl Checker<'_> {
             stopped: false,
             declared_defs: declared.defs.len(),
             checked_top_level: Vec::new(),
+            recorder: declared.facts.is_some().then(Box::default),
         }
     }
 
@@ -1413,6 +1485,8 @@ pub(crate) struct Checker<'a> {
     /// The top-level definitions an answering computation has checked, in
     /// the order they were finished.
     checked_top_level: Vec<function::DefId>,
+    /// What it learns, if it records it: see [`facts`].
+    recorder: Option<Box<facts::Recorder>>,
 }
 
 /// A type given to a type parameter whose bound holds a trait, before the

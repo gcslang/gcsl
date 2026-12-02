@@ -24,7 +24,7 @@ use gcsl2_diagnostics::{Diagnostic, FileId};
 use rowan::GreenNode;
 
 pub use kind::{Lang, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxNodePtr, SyntaxToken};
-pub use parser::MAX_NESTING;
+pub use parser::{MAX_NESTING, PARSE_STACK};
 
 /// The result of parsing: a syntax tree and the problems found building it.
 #[derive(Clone, Debug)]

@@ -22,6 +22,7 @@
 //! many files are parsed at once. Without one, everything runs on the
 //! calling thread. The language starts no thread of its own.
 
+mod analysis;
 mod checked;
 mod declared;
 mod files;
@@ -34,8 +35,12 @@ mod units;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub use analysis::{
+    Access, Analysis, HintKind, Implementation, InlayHint, Occurrence, Param, Role, Signature,
+    Symbol, SymbolId, Throws, TypeText,
+};
 pub use gcsl2_check::{MAX_CHECK_DEPTH, ObjectTy, Ty};
-pub use gcsl2_diagnostics::{self as diagnostics, Diagnostic, FileId, SourceMap};
+pub use gcsl2_diagnostics::{self as diagnostics, Diagnostic, FileId, SourceMap, Span};
 pub use gcsl2_engine::{Jobs, Sequential};
 pub use gcsl2_runtime::{Float, Int, Object, Value};
 pub use gcsl2_syntax::{MAX_NESTING, Parse};
@@ -157,7 +162,7 @@ pub fn run_file_with(
     jobs: &dyn Jobs,
     path: &Path,
 ) -> std::io::Result<Outcome> {
-    let checked = load_and_check(sources, host, options, jobs, path)?;
+    let checked = load_and_check(sources, host, options, jobs, path, false)?;
     // What else the request made is let go once the program has run.
     Ok(finish(checked.diagnostics, checked.program))
 }
@@ -230,23 +235,50 @@ pub fn check_file(
     jobs: &dyn Jobs,
     path: &Path,
 ) -> std::io::Result<CheckedFile> {
-    let checked = load_and_check(sources, host, options, jobs, path)?;
+    let checked = load_and_check(sources, host, options, jobs, path, false)?;
     Ok(CheckedFile {
         path: checked.path,
         diagnostics: checked.diagnostics,
     })
 }
 
+/// Checks the program that running `path` would load, as [`check_file`]
+/// does, keeping what checking learned, for tools: see [`Analysis`]. Its
+/// diagnostics are exactly those [`check_file`] gives.
+///
+/// Like [`check_file`], it checks only what `path` reaches: on a
+/// [`Target::Member`] of [`classify`], what the module's other
+/// directories declare, and their uses, are in the analysis only as far
+/// as that file reaches them. [`analyze_module`] has every directory.
+///
+/// # Errors
+///
+/// If the file at `path` cannot be read.
+pub fn analyze_file(
+    sources: &mut SourceMap,
+    host: Arc<dyn Host>,
+    options: &Options,
+    jobs: &dyn Jobs,
+    path: &Path,
+) -> std::io::Result<Analysis> {
+    let checked = load_and_check(sources, host, options, jobs, path, true)?;
+    Ok(Analysis::new(checked.diagnostics, checked.facts, sources))
+}
+
 /// Loads and checks the program that running the file at `path` would
-/// run, as [`run_file_with`] and [`check_file`] do.
+/// run, as [`run_file_with`] and [`check_file`] do, recording what
+/// checking learns if `analyze` is set.
 fn load_and_check(
     sources: &mut SourceMap,
     host: Arc<dyn Host>,
     options: &Options,
     jobs: &dyn Jobs,
     path: &Path,
+    analyze: bool,
 ) -> std::io::Result<FileChecked> {
-    let mut front = files::Front::new(files::Env::new(host, options.clone(), sources));
+    let mut env = files::Env::new(host, options.clone(), sources);
+    env.analyze = analyze;
+    let mut front = files::Front::new(env);
     let loaded = match load::load(&front, jobs, path) {
         Ok(loaded) => loaded,
         Err(error) => {
@@ -279,6 +311,7 @@ fn load_and_check(
         path: loaded.path,
         diagnostics,
         program: checked.program,
+        facts: checked.facts,
         _request: (front, declared, answers),
     })
 }
@@ -291,6 +324,8 @@ struct FileChecked {
     diagnostics: Vec<Diagnostic>,
     /// The program, if it could be built.
     program: Option<gcsl2_runtime::ir::Program>,
+    /// What checking learned, if the request recorded it.
+    facts: Option<gcsl2_check::facts::ProgramFacts>,
     /// The request's engine, what it declared and its answers, which a run
     /// lets go only once the program has run: letting them go before made
     /// a run of 3,000 directories 2.5% slower, though it does no more
@@ -490,7 +525,41 @@ pub fn check_module(
     jobs: &dyn Jobs,
     path: &Path,
 ) -> std::io::Result<CheckedModule> {
-    let mut front = files::Front::new(files::Env::new(host, options.clone(), sources));
+    module_checked(sources, host, options, jobs, path, false).map(|(checked, _)| checked)
+}
+
+/// Checks every file of the module that the directory or file at `path`
+/// is in, as [`check_module`] does, keeping what checking learned, for
+/// tools: see [`Analysis`]. Its diagnostics are exactly those
+/// [`check_module`] gives.
+///
+/// # Errors
+///
+/// If `path` is in no module.
+pub fn analyze_module(
+    sources: &mut SourceMap,
+    host: Arc<dyn Host>,
+    options: &Options,
+    jobs: &dyn Jobs,
+    path: &Path,
+) -> std::io::Result<Analysis> {
+    let (checked, facts) = module_checked(sources, host, options, jobs, path, true)?;
+    Ok(Analysis::new(checked.diagnostics, facts, sources))
+}
+
+/// Checks a module as [`check_module`] does, and gives what checking
+/// learned too if `analyze` is set.
+fn module_checked(
+    sources: &mut SourceMap,
+    host: Arc<dyn Host>,
+    options: &Options,
+    jobs: &dyn Jobs,
+    path: &Path,
+    analyze: bool,
+) -> std::io::Result<(CheckedModule, Option<gcsl2_check::facts::ProgramFacts>)> {
+    let mut env = files::Env::new(host, options.clone(), sources);
+    env.analyze = analyze;
+    let mut front = files::Front::new(env);
     let top = module_top(&front, path)?;
     let loaded = load::load_module(&front, jobs, &top);
     let (prelude_file, prelude) = files::language_prelude(&front);
@@ -507,6 +576,7 @@ pub fn check_module(
         .units
         .iter()
         .any(|unit| !loaded.modules.unit(*unit).files.is_empty());
+    let mut facts = None;
     if any_file {
         let (declared, answers) = checked::declare_and_answer(
             &mut front,
@@ -516,10 +586,12 @@ pub fn check_module(
                 prelude: (prelude_file, prelude),
             },
         );
-        diagnostics.extend(declared.check_units(&loaded.units, Some(&answers)));
+        let (found, learned) = declared.analyze_units(&loaded.units, Some(&answers));
+        diagnostics.extend(found);
+        facts = learned;
     }
     sort_diagnostics(&mut diagnostics, &order);
-    Ok(CheckedModule { top, diagnostics })
+    Ok((CheckedModule { top, diagnostics }, facts))
 }
 
 /// What [`check_definitions`] gives.

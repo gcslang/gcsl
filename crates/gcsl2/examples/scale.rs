@@ -5,6 +5,8 @@
 //! scale gen DIR COUNT        writes a module of COUNT directories at DIR
 //! scale parse DIR THREADS    parses every file of the module at DIR
 //! scale check DIR THREADS    checks every file of the module at DIR
+//! scale analyze DIR THREADS  checks every file of the module at DIR,
+//!                            keeping what tools need
 //! scale definitions DIR THREADS
 //!                            checks each top-level definition of the
 //!                            module at DIR alone, as jobs
@@ -74,13 +76,14 @@ fn main() {
         ["gen", dir, count] => generate(Path::new(dir), count.parse().expect("a count")),
         ["parse", dir, threads] => parse(Path::new(dir), threads.parse().expect("a count")),
         ["check", dir, threads] => check(Path::new(dir), threads.parse().expect("a count")),
+        ["analyze", dir, threads] => analyze(Path::new(dir), threads.parse().expect("a count")),
         ["definitions", dir, threads] => {
             definitions(Path::new(dir), threads.parse().expect("a count"));
         }
         ["run", file] => run(Path::new(file)),
         _ => {
             eprintln!(
-                "usage: scale gen DIR COUNT | parse DIR THREADS | check DIR THREADS | definitions DIR THREADS | run FILE"
+                "usage: scale gen DIR COUNT | parse DIR THREADS | check DIR THREADS | analyze DIR THREADS | definitions DIR THREADS | run FILE"
             );
             std::process::exit(2);
         }
@@ -148,6 +151,33 @@ fn check(dir: &Path, threads: usize) {
     let took = start.elapsed();
     assert!(module.diagnostics.is_empty(), "the module is checked clean");
     report("check", threads, sources.len() - 1, took);
+}
+
+/// Analyzes every file of the module at `dir` for tools, as jobs on
+/// `threads` threads where checking is: see `gcsl2::analyze_module`.
+fn analyze(dir: &Path, threads: usize) {
+    let jobs = Threads(threads);
+    let mut sources = SourceMap::new();
+    let start = Instant::now();
+    let analysis = gcsl2::analyze_module(&mut sources, Arc::new(Disk), &Options::new(), &jobs, dir)
+        .expect("a module");
+    let took = start.elapsed();
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "the module is checked clean"
+    );
+    let files = sources.len() - 1;
+    let occurrences: usize = (0..sources.len())
+        .map(|index| {
+            let file = gcsl2::FileId::from_index(u32::try_from(index).expect("few files"));
+            analysis.occurrences(file).len()
+        })
+        .sum();
+    println!(
+        "{} symbols, {occurrences} occurrences",
+        analysis.symbols().count()
+    );
+    report("analyze", threads, files, took);
 }
 
 /// Checks each top-level definition of the module at `dir` alone, as jobs

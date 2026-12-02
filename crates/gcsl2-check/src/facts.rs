@@ -1,0 +1,1246 @@
+//! What checking learns about a program, kept for tools.
+//!
+//! Checking works out what every name refers to and the type of every
+//! expression, and then keeps only diagnostics. A computation that checks
+//! with a recorder, as one over a [`Declared`](crate::Declared) made with
+//! [`Declared::recording`](crate::Declared::recording) does, keeps those
+//! facts too, and gives them as [`Facts`]: plain data, which holds no
+//! types and no syntax, and which can be sent between threads and merged
+//! with the facts of other computations. A checker without a recorder pays
+//! one test of an `Option` at each place a fact comes from.
+//!
+//! # Where facts come from
+//!
+//! - **Declarations:** each binding made, as it is made, with what kind of
+//!   symbol it is. A binding is numbered by the computation that made it,
+//!   so a fact names its symbol by where it is declared, a
+//!   [`SymbolKey`], which is the same in every computation.
+//! - **Uses:** each name read, assigned or called, each field read from a
+//!   directory or from a value of a declared object type, each method and
+//!   `static fn` found, each type named and each enum member.
+//! - **Types:** each expression's, as checked, which for a name is the
+//!   type narrowing gives it there; each binding's and parameter's whose
+//!   type was not written; and each definition's and lambda's result whose
+//!   type was not written.
+//! - **`impl`s:** what each is for and gives, from what the program
+//!   declares.
+//!
+//! # Which computation a fact is
+//!
+//! A fact is recorded with the top-level definition being checked when it
+//! was found, as a diagnostic is, and a definition's answer keeps only its
+//! own: see [`Declared::check_definition`](crate::Declared::check_definition).
+//! A computation that checks the program keeps every fact it finds, and
+//! the facts of each answer it takes. So the facts of a program are those
+//! of its declarations, of each answer the program took, and of the
+//! program's own computation, whichever computations those are.
+//!
+//! # Code checked more than once
+//!
+//! A loop's body, and a lambda's, can be checked more than once, on trial,
+//! until the types of what they change settle. Facts are kept by the
+//! place they are about, so a later check replaces an earlier one's. A
+//! place checked only on trial, and never again, keeps what the trial
+//! found. A lambda checked again at each call, with each call's types, is
+//! recorded only as it is checked where it is made.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use gcsl2_diagnostics::{FileId, Span};
+
+use crate::Checker;
+use crate::block::BindingId;
+use crate::function::{DefId, Owner};
+use crate::named::TypeBinding;
+use crate::ty::{DeclId, DefKind, FnTy, Ty};
+
+/// What a symbol is.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Role {
+    /// A binding declared with `let`, by a pattern, a `for` or a `catch`.
+    Local,
+    /// A binding that is a field of its block's object, as `x = 1` is.
+    Field,
+    /// A parameter of a definition or a lambda.
+    Parameter,
+    /// A definition, `fn name(…) { … }`, that is not a method.
+    Function,
+    /// A method of an `impl` or a trait.
+    Method,
+    /// A `static fn` of an `impl`.
+    StaticFunction,
+    /// A type declared as an alias or a distinct type.
+    Type,
+    /// A type parameter, or `This`.
+    TypeParameter,
+    /// An enum.
+    Enum,
+    /// A member of an enum.
+    EnumMember,
+    /// A trait.
+    Trait,
+    /// A kind. Kinds are not built, so nothing has this role yet.
+    Kind,
+    /// A binding an `import` made of a directory, as `import lib` makes
+    /// `lib`.
+    ImportedModule,
+    /// A binding an `import` made of a name a directory shares, as
+    /// `import join from lib` makes `join`.
+    ImportedName,
+    /// A built-in type, such as `Int`, which is written nowhere.
+    BuiltIn,
+}
+
+/// How an occurrence of a symbol uses it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Access {
+    /// Where it is declared.
+    Declaration,
+    /// Its value, or the type it names, is read.
+    Read,
+    /// It is given a new value, as in `x := 1` or `x += 1`.
+    Write,
+    /// It is what a call calls.
+    Call,
+}
+
+/// Which symbol a fact is about: where it is declared, which is the same
+/// in every computation that meets it.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub enum SymbolKey {
+    /// Declared with the name `name` at `span`: a binding's name, a
+    /// trait's member's or a field's of a declared object type. Several
+    /// type parameters of one `impl` are declared at the `impl`, each by
+    /// its own name.
+    At {
+        /// Where it is declared.
+        span: SpanKey,
+        /// Its name.
+        name: Arc<str>,
+    },
+    /// A built-in type, by its name.
+    BuiltIn(Arc<str>),
+    /// The member `name` of the implicit enum declared at `family`, which
+    /// is made by making a value of it, not declared.
+    ImplicitMember {
+        /// Where its enum is declared.
+        family: SpanKey,
+        /// Its name.
+        name: Arc<str>,
+    },
+}
+
+/// A [`Span`], ordered by its file and then where it starts and ends, so
+/// that facts can be put in an order that does not depend on how they
+/// were found.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub struct SpanKey {
+    /// The file.
+    pub file: FileId,
+    /// Where it starts, in bytes.
+    pub start: u32,
+    /// Where it ends, in bytes.
+    pub end: u32,
+}
+
+impl SpanKey {
+    /// The key of `span`.
+    pub fn of(span: Span) -> Self {
+        Self {
+            file: span.file,
+            start: span.range.start().into(),
+            end: span.range.end().into(),
+        }
+    }
+
+    /// The span it is the key of.
+    pub fn span(self) -> Span {
+        Span::new(
+            self.file,
+            gcsl2_diagnostics::TextRange::new(self.start.into(), self.end.into()),
+        )
+    }
+}
+
+/// A type, shown as text: in full, as a tool shows it on hover, and
+/// widened, with its literal types widened to their bases, as signature
+/// help shows it: see section 13 of the language's design.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct TypeText {
+    /// The type in full.
+    pub full: Arc<str>,
+    /// The type widened: `1` is `Int`, and `{ kind: "git" }` is `{ kind:
+    /// String }`.
+    pub widened: Arc<str>,
+}
+
+/// The whole signature of a callable.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Signature {
+    /// Its type parameters, each with its bound if it has one, as written
+    /// in a signature: `T: { jobs: Int }`.
+    pub type_params: Vec<Arc<str>>,
+    /// Its parameters, in order.
+    pub params: Vec<Param>,
+    /// Its result's type.
+    pub result: TypeText,
+    /// Whether it is ordered: written with `->`, so that its calls happen
+    /// in order. The checker still calls this "not pure".
+    pub ordered: bool,
+    /// What a call of it can throw, if anything, and if that is known: the
+    /// members of `Error`, and the callable parameters whose arguments'
+    /// errors a call throws too.
+    pub throws: Option<Throws>,
+}
+
+/// What a call of a callable throws: see [`Signature::throws`].
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Throws {
+    /// The members of `Error` it throws, as a type: `Error` if any.
+    pub errors: Arc<str>,
+    /// The names of its callable parameters whose arguments' errors a call
+    /// throws too, as written, or their positions if they have no names.
+    pub params: Vec<Arc<str>>,
+}
+
+/// A parameter of a callable.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Param {
+    /// Its name, if it has one: a definition's and a lambda's parameters
+    /// have names, and a written callable type's do not.
+    pub name: Option<Arc<str>>,
+    /// Its type: for a rest parameter, each item's.
+    pub ty: TypeText,
+    /// Whether it has a default, and so can only be passed by name.
+    pub has_default: bool,
+    /// Its default, as written, if it has one and it is known.
+    pub default: Option<Arc<str>>,
+    /// Whether it is `...rest`, which takes the arguments left.
+    pub rest: bool,
+    /// Whether it is a callable that can be stored, `escaping`, rather
+    /// than only called.
+    pub escaping: bool,
+}
+
+/// A place in a file where a symbol is named.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct OccurrenceFact {
+    /// Where the name is.
+    pub span: Span,
+    /// The symbol it names.
+    pub symbol: SymbolKey,
+    /// How it uses it.
+    pub access: Access,
+}
+
+/// What is known about a symbol.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SymbolFact {
+    /// Which symbol it is.
+    pub key: SymbolKey,
+    /// Its name.
+    pub name: Arc<str>,
+    /// What it is.
+    pub role: Role,
+    /// Where it is declared: nowhere for a built-in type, and in several
+    /// places for a dotted declaration whose parts are merged, as `dev` is
+    /// by `dev.a = 1` and `dev.b = 2`, each part's first name.
+    pub declared: Vec<Span>,
+    /// Its type: for a binding, its written type, or else the type of the
+    /// value it was declared with; for a type, the type it names. `None` if
+    /// it is not known.
+    pub ty: Option<TypeText>,
+    /// For a callable, its signature.
+    pub signature: Option<Signature>,
+    /// The declaration of its type, if its type is a declared one, or one
+    /// such type or `none`: `Version` for a binding of type `Version?`.
+    pub type_definition: Option<SymbolKey>,
+    /// What it stands for, if it is another name for something declared
+    /// elsewhere: for a name an `import` made, what it imports.
+    pub definition: Option<SymbolKey>,
+    /// Whether the computation that gave it declared the symbol, or checked
+    /// it, as one answering for a definition checks that definition: what
+    /// it knows of it, its signature's defaults included, is the most.
+    pub owned: bool,
+}
+
+/// A place where a tool can show a type the code does not write.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct HintFact {
+    /// Where the hint belongs: a place of no length, after the name of a
+    /// binding or a parameter, or after the parameters of a callable.
+    pub at: Span,
+    /// What has the type.
+    pub kind: HintKind,
+    /// The type, inferred.
+    pub ty: TypeText,
+}
+
+/// What an inlay hint is the type of.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum HintKind {
+    /// A binding, declared without a written type.
+    Binding,
+    /// A parameter, of a lambda or with a default, declared without a
+    /// written type.
+    Parameter,
+    /// The result of a definition or a lambda, whose type is not written.
+    Result,
+}
+
+/// An `impl` block.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ImplFact {
+    /// Where it is: from `impl` to the type it is for.
+    pub span: Span,
+    /// The declaration of the type it is for, if that is a declared type.
+    pub ty: Option<SymbolKey>,
+    /// The trait it implements, if it implements one.
+    pub implements: Option<SymbolKey>,
+    /// Its methods written in it, each with the trait's member it
+    /// implements, if it implements one.
+    pub methods: Vec<(SymbolKey, Option<SymbolKey>)>,
+}
+
+/// What one computation learned: see the [module](self).
+#[derive(Clone, Default, Debug)]
+pub struct Facts {
+    /// Each place a symbol is named, in order.
+    pub occurrences: Vec<OccurrenceFact>,
+    /// What is known about each symbol named, or declared, in order of
+    /// their keys.
+    pub symbols: Vec<SymbolFact>,
+    /// The type of each expression checked, by its place, in order.
+    pub types: Vec<(Span, TypeText)>,
+    /// Each type a tool can show where the code does not write it, in
+    /// order.
+    pub hints: Vec<HintFact>,
+    /// The `impl`s the program declares, in the order declared: only what
+    /// the program declares has them.
+    pub impls: Vec<ImplFact>,
+}
+
+/// The facts of a whole check of a program, from which a tool's analysis
+/// is made: see [`Declared::analyze_units`](crate::Declared::analyze_units).
+#[derive(Debug)]
+pub struct ProgramFacts {
+    /// What declaring the program found.
+    pub declared: Arc<Facts>,
+    /// What each top-level definition taken from its answer found, in the
+    /// order of the definitions.
+    pub answers: Vec<Arc<Facts>>,
+    /// What the computation that checked the rest of the program found.
+    pub program: Facts,
+}
+
+/// The top-level definition being checked when a fact was found, if one
+/// was.
+type Within = Option<DefId>;
+
+/// The defaults written for each definition's parameters, as written, by
+/// the binding of the definition's name, with where each was found.
+type Defaults = HashMap<BindingId, (Vec<Option<Arc<str>>>, Within)>;
+
+/// What a fact names.
+#[derive(Clone, Debug)]
+enum Target {
+    /// A binding of this computation's.
+    Binding(BindingId),
+    /// A symbol that is not a binding.
+    Key(SymbolKey),
+}
+
+/// What a checker records while it checks: see the [module](self).
+#[derive(Default)]
+pub(crate) struct Recorder {
+    /// Each place a symbol is named, by the place.
+    occurrences: HashMap<Span, (Target, Access, Within)>,
+    /// Each binding made, in order, with what it is, if where it is made
+    /// says more than the binding does, and whether a tool may show its
+    /// type where it is declared.
+    bindings: Vec<(BindingId, Option<Role>, bool, Within)>,
+    /// What symbols that are not bindings are, by their keys.
+    keyed: HashMap<SymbolKey, (SymbolFact, Within)>,
+    /// Places a symbol is declared besides its binding's: the parts of a
+    /// dotted declaration.
+    places: Vec<(SymbolKey, Span, Within)>,
+    /// What each binding an import made stands for.
+    definitions: HashMap<BindingId, Target>,
+    /// The type of each expression checked, by its place.
+    types: HashMap<Span, (Ty, Within)>,
+    /// Each callable's result whose type is not written, by where a hint
+    /// for it belongs.
+    results: HashMap<Span, (Ty, Within)>,
+    /// The defaults written for each definition's parameters, by the
+    /// binding of the definition's name.
+    defaults: Defaults,
+    /// What the bindings declared now are, if where they are declared says
+    /// more than the binding does: a parameter, which may be inferred.
+    pub(crate) declaring: Option<(Role, bool)>,
+    /// The facts of the answers taken, by their definitions.
+    pub(crate) taken: BTreeMap<usize, Arc<Facts>>,
+}
+
+impl Checker<'_> {
+    /// Whether this computation records facts, and is recording now: not
+    /// while a lambda checked at each call is checked for a call's types.
+    fn recording(&mut self) -> Option<(&mut Recorder, Within)> {
+        if self.recorder.is_none() || self.instances_checking > 0 {
+            return None;
+        }
+        let within = self.checking_definition();
+        self.recorder
+            .as_deref_mut()
+            .map(|recorder| (recorder, within))
+    }
+
+    /// Notes that binding `id` was just made. A tool may show its type
+    /// where it is declared if `hint` is set and it has no written type.
+    ///
+    /// This and the other notes called where checking does not test for a
+    /// recorder itself test for one here, inline, and record out of line,
+    /// so that a checker without one pays only the test.
+    #[inline]
+    pub(crate) fn note_binding(&mut self, id: BindingId, hint: bool) {
+        if self.recorder.is_some() {
+            self.record_binding(id, hint);
+        }
+    }
+
+    #[inline(never)]
+    fn record_binding(&mut self, id: BindingId, hint: bool) {
+        if let Some((recorder, owner)) = self.recording() {
+            let (role, hint) = match recorder.declaring {
+                Some((role, inferred)) => (Some(role), hint && inferred),
+                None => (None, hint),
+            };
+            recorder.bindings.push((id, role, hint, owner));
+        }
+    }
+
+    /// Notes that `span` names binding `id`, as `access`.
+    #[inline]
+    pub(crate) fn note_occurrence(&mut self, span: Span, id: BindingId, access: Access) {
+        if self.recorder.is_some() {
+            self.record_occurrence(span, id, access);
+        }
+    }
+
+    #[inline(never)]
+    fn record_occurrence(&mut self, span: Span, id: BindingId, access: Access) {
+        if let Some((recorder, owner)) = self.recording() {
+            recorder
+                .occurrences
+                .insert(span, (Target::Binding(id), access, owner));
+        }
+    }
+
+    /// Notes that the name at `span`, read already, is what a call calls.
+    pub(crate) fn note_call(&mut self, span: Span) {
+        if let Some((recorder, _)) = self.recording()
+            && let Some((_, access, _)) = recorder.occurrences.get_mut(&span)
+            && *access == Access::Read
+        {
+            *access = Access::Call;
+        }
+    }
+
+    /// Notes that `span` names the method or function of definition `id`.
+    #[inline]
+    pub(crate) fn note_def_use(&mut self, span: Span, id: DefId) {
+        if self.recorder.is_some() {
+            let binding = self.defs[id.0].binding();
+            self.note_occurrence(span, binding, Access::Read);
+        }
+    }
+
+    /// Notes that `span` names the symbol `fact` is about, which is not a
+    /// binding.
+    fn note_keyed(&mut self, span: Span, fact: SymbolFact) {
+        if let Some((recorder, owner)) = self.recording() {
+            recorder
+                .occurrences
+                .insert(span, (Target::Key(fact.key.clone()), Access::Read, owner));
+            recorder.keyed.insert(fact.key.clone(), (fact, owner));
+        }
+    }
+
+    /// Notes that binding `import`, which an import made, read at `span`,
+    /// stands for what was recorded at `span` while it was read, which it
+    /// then names there instead.
+    #[inline]
+    pub(crate) fn note_imported_use(&mut self, span: Span, import: BindingId) {
+        if self.recorder.is_some() {
+            self.record_imported_use(span, import);
+        }
+    }
+
+    #[inline(never)]
+    fn record_imported_use(&mut self, span: Span, import: BindingId) {
+        if let Some((recorder, owner)) = self.recording() {
+            if let Some((target, _, _)) = recorder.occurrences.remove(&span) {
+                recorder.definitions.insert(import, target);
+            }
+            recorder
+                .occurrences
+                .insert(span, (Target::Binding(import), Access::Read, owner));
+        }
+    }
+
+    /// Notes that the expression at `span` has type `ty`.
+    #[inline(never)]
+    pub(crate) fn note_type(&mut self, span: Span, ty: &Ty) {
+        if let Some((recorder, owner)) = self.recording() {
+            recorder.types.insert(span, (ty.clone(), owner));
+        }
+    }
+
+    /// Notes that a callable's result, whose type is not written, has type
+    /// `ty`, which a tool can show at `at`.
+    pub(crate) fn note_result(&mut self, at: Span, ty: &Ty) {
+        if let Some((recorder, owner)) = self.recording() {
+            recorder.results.insert(at, (ty.clone(), owner));
+        }
+    }
+
+    /// Notes the defaults written for the parameters of the definition
+    /// whose name's binding is `binding`.
+    pub(crate) fn note_defaults(&mut self, binding: BindingId, defaults: Vec<Option<Arc<str>>>) {
+        if let Some((recorder, within)) = self.recording() {
+            recorder.defaults.insert(binding, (defaults, within));
+        }
+    }
+
+    /// Notes that the first name of a part of a dotted declaration, at
+    /// `span`, declares the binding named `head` whose first part's first
+    /// name is at `first`.
+    #[inline]
+    pub(crate) fn note_dotted_part(&mut self, span: Span, head: &Arc<str>, first: Span) {
+        if self.recorder.is_some() {
+            self.record_dotted_part(span, head, first);
+        }
+    }
+
+    #[inline(never)]
+    fn record_dotted_part(&mut self, span: Span, head: &Arc<str>, first: Span) {
+        if let Some((recorder, owner)) = self.recording() {
+            let key = SymbolKey::At {
+                span: SpanKey::of(first),
+                name: head.clone(),
+            };
+            recorder.places.push((key.clone(), span, owner));
+            recorder
+                .occurrences
+                .insert(span, (Target::Key(key), Access::Declaration, owner));
+        }
+    }
+
+    /// Notes that `span` names the member `name` of trait `trait_def`.
+    pub(crate) fn note_trait_member(&mut self, span: Span, trait_def: &crate::TypeDef, name: &str) {
+        if self.recorder.is_none() {
+            return;
+        }
+        let Some(info) = self.traits.get(trait_def.id()) else {
+            return;
+        };
+        let Some(member) = info.members.iter().find(|member| &*member.name == name) else {
+            return;
+        };
+        if let Some(default) = member.default {
+            self.note_def_use(span, default);
+            return;
+        }
+        let fact = self.trait_member_fact(member);
+        self.note_keyed(span, fact);
+    }
+
+    /// What is known about `member`, a trait's member without a body.
+    fn trait_member_fact(&self, member: &crate::traits::TraitMember) -> SymbolFact {
+        let mut texts = Texts::default();
+        let ty = member.ty.clone().map(Ty::Function);
+        SymbolFact {
+            key: SymbolKey::At {
+                span: SpanKey::of(member.span),
+                name: member.name.clone(),
+            },
+            name: member.name.clone(),
+            role: Role::Method,
+            declared: vec![member.span],
+            signature: member
+                .ty
+                .as_ref()
+                .map(|function| texts.signature(function, None)),
+            ty: ty.as_ref().map(|ty| texts.text(ty)),
+            type_definition: None,
+            definition: None,
+            owned: true,
+        }
+    }
+
+    /// Notes that `span` names the member `name` of the implicit enum
+    /// `family`, which is not declared.
+    pub(crate) fn note_implicit_member(&mut self, span: Span, member: &Arc<crate::TypeDef>) {
+        if self.recorder.is_none() {
+            return;
+        }
+        let (Some(family), DeclId::Member(at, name)) = (member.family(), member.id()) else {
+            return;
+        };
+        let _ = family;
+        let key = SymbolKey::ImplicitMember {
+            family: SpanKey::of(*at),
+            name: name.clone(),
+        };
+        let fact = SymbolFact {
+            key,
+            name: member.name.clone(),
+            role: Role::EnumMember,
+            declared: Vec::new(),
+            ty: None,
+            signature: None,
+            type_definition: None,
+            definition: None,
+            owned: false,
+        };
+        self.note_keyed(span, fact);
+    }
+
+    /// Notes that `span` names the field `name` of a value of the declared
+    /// type `named`, if the declaration writes the field, as `type Rect =
+    /// { width: Int }` does.
+    pub(crate) fn note_declared_field(&mut self, span: Span, ty: &Ty, name: &str) {
+        if self.recorder.is_none() {
+            return;
+        }
+        let Some(field) = self.declared_field(ty, name) else {
+            return;
+        };
+        let mut texts = Texts::default();
+        let field_ty = ty.field(name);
+        let fact = SymbolFact {
+            key: SymbolKey::At {
+                span: SpanKey::of(field),
+                name: name.into(),
+            },
+            name: name.into(),
+            role: Role::Field,
+            declared: vec![field],
+            type_definition: field_ty.as_ref().and_then(type_definition),
+            ty: field_ty.as_ref().map(|ty| texts.text(ty)),
+            signature: match &field_ty {
+                Some(Ty::Function(function)) => Some(texts.signature(function, None)),
+                _ => None,
+            },
+            definition: None,
+            owned: false,
+        };
+        self.note_keyed(span, fact);
+    }
+
+    /// Where the declaration of `ty`, a declared type, or a distinct type
+    /// or alias of one, writes its field `name`, if it does: only a type
+    /// whose declaration is an object type written out.
+    fn declared_field(&self, ty: &Ty, name: &str) -> Option<Span> {
+        // A type parameter's value, as `this` in an `impl`, has its bound's
+        // fields.
+        let mut ty = ty.clone();
+        while let Ty::Var(var) = &ty {
+            ty = var.bound();
+        }
+        let Ty::Named(named) = &ty else {
+            return None;
+        };
+        self.written_fields(&named.def)?
+            .into_iter()
+            .find(|(field, _)| **field == *name)
+            .map(|(_, span)| span)
+    }
+
+    /// The fields the declaration of `def` writes, with where each name is,
+    /// if it is declared as an object type written out, as `type Rect = {
+    /// width: Int }` is.
+    fn written_fields(&self, def: &crate::TypeDef) -> Option<Vec<(Arc<str>, Span)>> {
+        let DeclId::At(at, _) = def.id() else {
+            return None;
+        };
+        let root = self.try_root(at.file)?;
+        let decl = root
+            .covering_element(at.range)
+            .parent()?
+            .ancestors()
+            .find_map(|node| match gcsl2_syntax::ast::Stmt::cast(node)? {
+                gcsl2_syntax::ast::Stmt::TypeDecl(decl) => Some(decl),
+                _ => None,
+            })?;
+        let gcsl2_syntax::ast::TypeExpr::Object(object) = decl.ty()? else {
+            return None;
+        };
+        Some(
+            object
+                .fields()
+                .filter_map(|field| {
+                    let name = field.name()?;
+                    let span = Span::new(at.file, name.syntax().text_range());
+                    Some((name.text()?.into(), span))
+                })
+                .collect(),
+        )
+    }
+
+    /// What is known about each field the declaration of the type binding
+    /// `id` names writes, if it is a type declared as an object type
+    /// written out.
+    fn written_field_facts(&self, id: BindingId, texts: &mut Texts) -> Vec<SymbolFact> {
+        let Some(TypeBinding::Decl(def)) = &self.scopes.bindings[id.0].ty_binding else {
+            return Vec::new();
+        };
+        if matches!(def.kind, DefKind::Trait | DefKind::Enum { .. }) {
+            return Vec::new();
+        }
+        let Some(fields) = self.written_fields(def) else {
+            return Vec::new();
+        };
+        // A generic type's fields, with its parameters as they are.
+        let params = def.params.iter().map(|var| Ty::Var(var.clone())).collect();
+        let ty = Ty::Named(Arc::new(crate::NamedTy::new(def.clone(), params)));
+        fields
+            .into_iter()
+            .map(|(name, span)| {
+                let field_ty = ty.field(&name);
+                SymbolFact {
+                    key: SymbolKey::At {
+                        span: SpanKey::of(span),
+                        name: name.clone(),
+                    },
+                    name,
+                    role: Role::Field,
+                    declared: vec![span],
+                    type_definition: field_ty.as_ref().and_then(type_definition),
+                    signature: match &field_ty {
+                        Some(Ty::Function(function)) => Some(texts.signature(function, None)),
+                        _ => None,
+                    },
+                    ty: field_ty.as_ref().map(|ty| texts.text(ty)),
+                    definition: None,
+                    owned: true,
+                }
+            })
+            .collect()
+    }
+
+    /// The facts recorded, made plain data, as of this computation's end:
+    /// those found while checking `only`, if it is given, else all of them.
+    pub(crate) fn finish_facts(&mut self, only: Option<DefId>) -> Option<Facts> {
+        let recorder = *self.recorder.take()?;
+        let keep = |owner: &Within| only.is_none() || *owner == only;
+        let mut texts = Texts::default();
+        let mut symbols: BTreeMap<SymbolKey, SymbolFact> = BTreeMap::new();
+        let mut occurrences: BTreeMap<SpanKey, OccurrenceFact> = BTreeMap::new();
+        let mut hints: BTreeMap<SpanKey, HintFact> = BTreeMap::new();
+        let mut definitions: HashMap<BindingId, Target> = recorder.definitions;
+        // What a name an import made stands for, if no read found it: what
+        // the directory it names declares, without checking anything.
+        for (id, ..) in &recorder.bindings {
+            if definitions.contains_key(id) {
+                continue;
+            }
+            if let Some(crate::module::Imported::Name(unit, name)) = self.imported.get(id).cloned()
+                && let Some(target) = self.unit_binding(unit, &name, false)
+            {
+                definitions.insert(*id, Target::Binding(target));
+            }
+        }
+        // A binding made again, as one in a body checked again is, has the
+        // same key: the last made is what checking settled on.
+        for (id, role, hint, owner) in &recorder.bindings {
+            if !keep(owner) {
+                continue;
+            }
+            let fact = self.binding_fact(
+                *id,
+                *role,
+                true,
+                &recorder.defaults,
+                &mut definitions,
+                &mut texts,
+            );
+            let binding = &self.scopes.bindings[id.0];
+            if self.declares_name(binding.name_span, &binding.name) {
+                occurrences.insert(
+                    SpanKey::of(binding.name_span),
+                    OccurrenceFact {
+                        span: binding.name_span,
+                        symbol: fact.key.clone(),
+                        access: Access::Declaration,
+                    },
+                );
+            }
+            if *hint
+                && binding.written.is_none()
+                && !binding.name_span.range.is_empty()
+                && let Some(ty) = fact.ty.clone()
+            {
+                let at = Span::new(
+                    binding.name_span.file,
+                    gcsl2_diagnostics::TextRange::empty(binding.name_span.range.end()),
+                );
+                let kind = if fact.role == Role::Parameter {
+                    HintKind::Parameter
+                } else {
+                    HintKind::Binding
+                };
+                hints.insert(SpanKey::of(at), HintFact { at, kind, ty });
+            }
+            symbols.insert(fact.key.clone(), fact);
+            for field in self.written_field_facts(*id, &mut texts) {
+                let span = field.declared[0];
+                occurrences.insert(
+                    SpanKey::of(span),
+                    OccurrenceFact {
+                        span,
+                        symbol: field.key.clone(),
+                        access: Access::Declaration,
+                    },
+                );
+                symbols.insert(field.key.clone(), field);
+            }
+        }
+        for (span, (target, access, owner)) in &recorder.occurrences {
+            if !keep(owner) {
+                continue;
+            }
+            let key = match target {
+                Target::Binding(id) => {
+                    let fact = self.binding_fact(
+                        *id,
+                        None,
+                        false,
+                        &recorder.defaults,
+                        &mut definitions,
+                        &mut texts,
+                    );
+                    let key = fact.key.clone();
+                    symbols.entry(key.clone()).or_insert(fact);
+                    key
+                }
+                Target::Key(key) => key.clone(),
+            };
+            occurrences.insert(
+                SpanKey::of(*span),
+                OccurrenceFact {
+                    span: *span,
+                    symbol: key,
+                    access: *access,
+                },
+            );
+        }
+        // Each definition this computation checked, which it knows best: one
+        // checked again is a binding made again, and the last made wins.
+        let mut checked: Vec<(&BindingId, &Within)> = recorder
+            .defaults
+            .iter()
+            .map(|(id, (_, owner))| (id, owner))
+            .collect();
+        checked.sort_by_key(|(id, _)| id.0);
+        for (id, owner) in checked {
+            if keep(owner) {
+                let fact = self.binding_fact(
+                    *id,
+                    None,
+                    true,
+                    &recorder.defaults,
+                    &mut definitions,
+                    &mut texts,
+                );
+                symbols.insert(fact.key.clone(), fact);
+            }
+        }
+        for (key, (fact, owner)) in recorder.keyed {
+            if keep(&owner) {
+                symbols.entry(key).or_insert(fact);
+            }
+        }
+        for (key, span, owner) in &recorder.places {
+            if !keep(owner) {
+                continue;
+            }
+            if let Some(fact) = symbols.get_mut(key)
+                && !fact.declared.contains(span)
+            {
+                fact.declared.push(*span);
+            }
+        }
+        for fact in symbols.values_mut() {
+            fact.declared.sort_by_key(|span| SpanKey::of(*span));
+        }
+        for (at, (ty, owner)) in &recorder.results {
+            if keep(owner) {
+                hints.insert(
+                    SpanKey::of(*at),
+                    HintFact {
+                        at: *at,
+                        kind: HintKind::Result,
+                        ty: texts.text(ty),
+                    },
+                );
+            }
+        }
+        let mut types: Vec<(SpanKey, TypeText)> = recorder
+            .types
+            .iter()
+            .filter(|(_, (_, owner))| keep(owner))
+            .map(|(span, (ty, _))| (SpanKey::of(*span), texts.text(ty)))
+            .collect();
+        types.sort_by_key(|(span, _)| *span);
+        Some(Facts {
+            occurrences: occurrences.into_values().collect(),
+            symbols: symbols.into_values().collect(),
+            types: types
+                .into_iter()
+                .map(|(span, text)| (span.span(), text))
+                .collect(),
+            hints: hints.into_values().collect(),
+            impls: Vec::new(),
+        })
+    }
+
+    /// The key of binding `id`.
+    fn binding_key(&self, id: BindingId) -> SymbolKey {
+        let binding = &self.scopes.bindings[id.0];
+        if binding.name_span.range.is_empty() {
+            SymbolKey::BuiltIn(binding.name.clone())
+        } else {
+            SymbolKey::At {
+                span: SpanKey::of(binding.name_span),
+                name: binding.name.clone(),
+            }
+        }
+    }
+
+    /// What is known about binding `id`, which `role` says what it is if
+    /// where it was made said more than it does, and which this
+    /// computation declared or checked if `owned` is set.
+    fn binding_fact(
+        &self,
+        id: BindingId,
+        role: Option<Role>,
+        owned: bool,
+        defaults: &Defaults,
+        definitions: &mut HashMap<BindingId, Target>,
+        texts: &mut Texts,
+    ) -> SymbolFact {
+        let binding = &self.scopes.bindings[id.0];
+        let key = self.binding_key(id);
+        let role = role.unwrap_or_else(|| self.binding_role(id));
+        let ty = match &binding.ty_binding {
+            Some(TypeBinding::Decl(def)) => Some(Ty::Named(Arc::new(crate::NamedTy::new(
+                def.clone(),
+                Vec::new(),
+            )))),
+            Some(TypeBinding::Plain(ty)) => Some(ty.clone()),
+            Some(TypeBinding::List | TypeBinding::Type) => None,
+            None => match &binding.written {
+                Some((written, _)) => Some(written.clone()),
+                None if binding.declared == Ty::Error => None,
+                None => Some(binding.declared.clone()),
+            },
+        };
+        let signature = match &ty {
+            Some(Ty::Function(function)) if binding.ty_binding.is_none() => {
+                Some(texts.signature(function, defaults.get(&id).map(|(defaults, _)| defaults)))
+            }
+            _ => None,
+        };
+        let definition = match definitions.get(&id) {
+            Some(Target::Binding(target)) => Some(self.binding_key(*target)),
+            Some(Target::Key(key)) => Some(key.clone()),
+            None => None,
+        };
+        SymbolFact {
+            name: binding.name.clone(),
+            role,
+            declared: if binding.name_span.range.is_empty() {
+                Vec::new()
+            } else {
+                vec![binding.name_span]
+            },
+            type_definition: match &binding.ty_binding {
+                Some(_) => None,
+                None => ty.as_ref().and_then(type_definition),
+            },
+            ty: ty.as_ref().map(|ty| texts.text(ty)),
+            signature,
+            definition,
+            owned,
+            key,
+        }
+    }
+
+    /// What binding `id` is, from what it holds.
+    fn binding_role(&self, id: BindingId) -> Role {
+        let binding = &self.scopes.bindings[id.0];
+        if let Some(imported) = self.imported.get(&id) {
+            return match imported {
+                crate::module::Imported::Unit(_) => Role::ImportedModule,
+                crate::module::Imported::Name(..) | crate::module::Imported::Nothing => {
+                    Role::ImportedName
+                }
+            };
+        }
+        match &binding.ty_binding {
+            Some(TypeBinding::Decl(def)) => {
+                return match def.kind {
+                    DefKind::Alias | DefKind::Distinct => Role::Type,
+                    DefKind::Enum { .. } => Role::Enum,
+                    DefKind::Trait => Role::Trait,
+                    DefKind::Member { .. } => Role::EnumMember,
+                };
+            }
+            Some(TypeBinding::Plain(Ty::Var(_))) => return Role::TypeParameter,
+            Some(_) if binding.name_span.range.is_empty() => return Role::BuiltIn,
+            Some(_) => return Role::TypeParameter,
+            None => {}
+        }
+        if let Some(def) = binding.def {
+            return match &self.defs[def.0].owner {
+                None => Role::Function,
+                Some(Owner::Impl {
+                    is_static: true, ..
+                }) => Role::StaticFunction,
+                Some(_) => Role::Method,
+            };
+        }
+        if binding.local {
+            Role::Local
+        } else {
+            Role::Field
+        }
+    }
+
+    /// The facts of what the program declares besides its bindings: its
+    /// `impl`s, and its traits' members without bodies.
+    pub(crate) fn declared_facts(&self, facts: &mut Facts) {
+        let mut symbols: BTreeMap<SymbolKey, SymbolFact> = std::mem::take(&mut facts.symbols)
+            .into_iter()
+            .map(|fact| (fact.key.clone(), fact))
+            .collect();
+        let mut occurrences: BTreeMap<SpanKey, OccurrenceFact> =
+            std::mem::take(&mut facts.occurrences)
+                .into_iter()
+                .map(|occurrence| (SpanKey::of(occurrence.span), occurrence))
+                .collect();
+        for id in &self.trait_order {
+            let Some(info) = self.traits.get(id) else {
+                continue;
+            };
+            for member in &info.members {
+                if member.default.is_none() {
+                    let fact = self.trait_member_fact(member);
+                    occurrences.insert(
+                        SpanKey::of(member.span),
+                        OccurrenceFact {
+                            span: member.span,
+                            symbol: fact.key.clone(),
+                            access: Access::Declaration,
+                        },
+                    );
+                    symbols.entry(fact.key.clone()).or_insert(fact);
+                }
+            }
+        }
+        facts.symbols = symbols.into_values().collect();
+        facts.occurrences = occurrences.into_values().collect();
+        for info in self.impls.iter() {
+            let implements = info.trait_def.as_ref().and_then(|def| decl_key(def));
+            let members = info
+                .trait_def
+                .as_ref()
+                .and_then(|def| self.traits.get(def.id()));
+            let methods = info
+                .methods
+                .iter()
+                .filter_map(|method| {
+                    let crate::traits::MethodSource::Def(def) = method.source else {
+                        return None;
+                    };
+                    let key = self.binding_key(self.defs[def.0].binding());
+                    let member = members.and_then(|info| {
+                        let member = info
+                            .members
+                            .iter()
+                            .find(|member| member.name == method.name)?;
+                        Some(SymbolKey::At {
+                            span: SpanKey::of(member.span),
+                            name: member.name.clone(),
+                        })
+                    });
+                    Some((key, member))
+                })
+                .collect();
+            facts.impls.push(ImplFact {
+                span: info.span,
+                ty: type_definition(&info.ty),
+                implements,
+                methods,
+            });
+        }
+    }
+}
+
+impl Checker<'_> {
+    /// Whether `span`, where binding `name` is declared, is its name as
+    /// written, or the last name of a dotted one, and so where a tool
+    /// shows it declared: a type parameter of an `impl`, and `This`, are
+    /// declared at the whole `impl` or at their trait's name.
+    fn declares_name(&self, span: Span, name: &str) -> bool {
+        if span.range.is_empty() {
+            return false;
+        }
+        let Some(root) = self.try_root(span.file) else {
+            return false;
+        };
+        if span.range.end() > root.text_range().end() {
+            return false;
+        }
+        // Only the element that covers it, not the whole file's text.
+        let element = root.covering_element(span.range);
+        if element.text_range() != span.range {
+            return false;
+        }
+        let written = match (element.as_token(), element.as_node()) {
+            (Some(token), _) => token.text().to_owned(),
+            (_, Some(node)) => node.text().to_string(),
+            _ => return false,
+        };
+        let written = written.trim_matches('`');
+        name == written
+            || name
+                .strip_suffix(written)
+                .is_some_and(|head| head.ends_with('.') || head.ends_with("::"))
+    }
+}
+
+/// The key of the declaration of `def`, if it is written.
+fn decl_key(def: &crate::TypeDef) -> Option<SymbolKey> {
+    match def.id() {
+        DeclId::At(span, _) => Some(SymbolKey::At {
+            span: SpanKey::of(*span),
+            name: def.name.clone(),
+        }),
+        DeclId::Member(family, name) => Some(SymbolKey::ImplicitMember {
+            family: SpanKey::of(*family),
+            name: name.clone(),
+        }),
+    }
+}
+
+/// The declaration of `ty`, if it is a declared type, or one such type or
+/// `none`.
+fn type_definition(ty: &Ty) -> Option<SymbolKey> {
+    // A declared type is its own declaration's, whatever it names: its
+    // members are not unfolded.
+    let members = match ty {
+        Ty::Union(members) => &members[..],
+        _ => std::slice::from_ref(ty),
+    };
+    let mut found = None;
+    for member in members {
+        match member {
+            Ty::None => {}
+            Ty::Named(named) if found.is_none() => found = decl_key(&named.def),
+            _ => return None,
+        }
+    }
+    found
+}
+
+/// Types shown as text, each shown once.
+#[derive(Default)]
+struct Texts {
+    shown: HashMap<String, Arc<str>>,
+}
+
+impl Texts {
+    /// `text`, shared with any other the same.
+    fn intern(&mut self, text: String) -> Arc<str> {
+        if let Some(shared) = self.shown.get(&text) {
+            return shared.clone();
+        }
+        let shared: Arc<str> = text.as_str().into();
+        self.shown.insert(text, shared.clone());
+        shared
+    }
+
+    /// `ty`, shown in full and widened.
+    fn text(&mut self, ty: &Ty) -> TypeText {
+        let full = self.intern(ty.to_string());
+        let widened = ty.widen().to_string();
+        let widened = if *widened == *full {
+            full.clone()
+        } else {
+            self.intern(widened)
+        };
+        TypeText { full, widened }
+    }
+
+    /// The signature of `function`, whose parameters' defaults, as
+    /// written, are `defaults`, if they are known.
+    fn signature(
+        &mut self,
+        function: &FnTy,
+        defaults: Option<&Vec<Option<Arc<str>>>>,
+    ) -> Signature {
+        let params: Vec<Param> = function
+            .params
+            .iter()
+            .enumerate()
+            .map(|(index, param)| Param {
+                name: param.name.clone(),
+                ty: self.text(&param.ty),
+                has_default: param.default,
+                default: defaults.and_then(|defaults| defaults.get(index).cloned().flatten()),
+                rest: param.rest,
+                escaping: param.escaping,
+            })
+            .collect();
+        let throws = function
+            .throws
+            .as_ref()
+            .filter(|throws| throws.errors != Ty::Never || !throws.params.is_empty())
+            .map(|throws| Throws {
+                errors: self.intern(throws.errors.to_string()),
+                params: throws
+                    .params
+                    .iter()
+                    .map(|&index| {
+                        params
+                            .get(index)
+                            .and_then(|param| param.name.clone())
+                            .unwrap_or_else(|| index.to_string().into())
+                    })
+                    .collect(),
+            });
+        Signature {
+            type_params: function
+                .type_params
+                .iter()
+                .map(|var| {
+                    let bound = var.bound();
+                    if bound == Ty::Any {
+                        var.name.clone()
+                    } else {
+                        self.intern(format!(
+                            "{}: {bound}",
+                            gcsl2_syntax::name::display(&var.name)
+                        ))
+                    }
+                })
+                .collect(),
+            params,
+            result: self.text(&function.result),
+            ordered: !function.pure,
+            throws,
+        }
+    }
+}

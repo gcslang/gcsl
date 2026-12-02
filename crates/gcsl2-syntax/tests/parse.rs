@@ -1,7 +1,7 @@
 //! Parsing whole inputs: the tree built and the diagnostics reported.
 
 use gcsl2_diagnostics::{Color, SourceMap, render};
-use gcsl2_syntax::{MAX_NESTING, parse};
+use gcsl2_syntax::{MAX_NESTING, PARSE_STACK, parse};
 
 /// The tree and rendered diagnostics for `text`, checking on the way that
 /// the tree holds the input exactly.
@@ -345,6 +345,116 @@ fn nesting_up_to_the_limit_is_accepted() {
     let depth = MAX_NESTING as usize - 2;
     let text = format!("{}1{}", "(".repeat(depth), ")".repeat(depth));
     assert!(parse_text(&text).diagnostics().is_empty());
+}
+
+#[test]
+fn deepest_nesting_of_every_kind_keeps_to_the_parsers_stack() {
+    // Each kind of nesting, to the parser's limit and past it, on a thread
+    // with `PARSE_STACK`, and a little for the test's own frames.
+    type Form = (&'static str, fn(usize) -> String);
+    let forms: [Form; 31] = [
+        ("blocks", |n| format!("{}1{}", "{".repeat(n), "}".repeat(n))),
+        ("parentheses", |n| {
+            format!("{}1{}", "(".repeat(n), ")".repeat(n))
+        }),
+        ("lambdas", |n| {
+            format!("{}1{}", "(x => ".repeat(n), ")".repeat(n))
+        }),
+        ("ifs", |n| {
+            format!("{}1{}", "if true { ".repeat(n), " } else { 2 }".repeat(n))
+        }),
+        ("else ifs", |n| {
+            format!(
+                "x = if true {{ 1 }} {}else {{ 2 }}",
+                "else if true { 1 } ".repeat(n)
+            )
+        }),
+        ("conditions", |n| {
+            format!("{}true{}", "if (".repeat(n), ") { 1 }".repeat(n))
+        }),
+        ("lists", |n| format!("{}1{}", "[".repeat(n), "]".repeat(n))),
+        ("calls", |n| format!("{}1{}", "f(".repeat(n), ")".repeat(n))),
+        ("indexes", |n| {
+            format!("{}0{}", "x[".repeat(n), "]".repeat(n))
+        }),
+        ("lambdas given to calls", |n| {
+            format!("{}1{}", "f(x => ".repeat(n), ")".repeat(n))
+        }),
+        ("trailing blocks", |n| {
+            format!("{}1{}", "f() { ".repeat(n), " }".repeat(n))
+        }),
+        ("matches", |n| {
+            format!("{}1{}", "match 1 { else => ".repeat(n), " }".repeat(n))
+        }),
+        ("objects", |n| {
+            format!("{}1{}", "{ a = ".repeat(n), " }".repeat(n))
+        }),
+        ("fields with computed keys", |n| {
+            format!("{}1{}", "{ [".repeat(n), "] = 1 }".repeat(n))
+        }),
+        ("loops", |n| {
+            format!("{}1{}", "for i in [1] { ".repeat(n), " }".repeat(n))
+        }),
+        ("while loops", |n| {
+            format!("{}1{}", "while true { ".repeat(n), " }".repeat(n))
+        }),
+        ("functions", |n| {
+            format!("{}1{}", "fn f() { ".repeat(n), " }".repeat(n))
+        }),
+        ("nots", |n| format!("{}true", "not ".repeat(n))),
+        ("typeof", |n| format!("{}1", "typeof ".repeat(n))),
+        ("typed values", |n| {
+            format!("{}1{}", "A{ ".repeat(n), " }".repeat(n))
+        }),
+        ("interpolations", |n| {
+            format!("{}1{}", "\"{".repeat(n), "}\"".repeat(n))
+        }),
+        ("ascriptions", |n| {
+            format!("{}1{}", "(".repeat(n), ": Int)".repeat(n))
+        }),
+        ("list types", |n| {
+            format!("let x: {}Int{} = 1", "List<".repeat(n), ">".repeat(n))
+        }),
+        ("object types", |n| {
+            format!("let x: {}Int{} = 1", "{ a: ".repeat(n), " }".repeat(n))
+        }),
+        ("types in parentheses", |n| {
+            format!("let x: {}Int{} = 1", "(".repeat(n), ")".repeat(n))
+        }),
+        ("callable types", |n| {
+            format!("let x: {}Int{} = 1", "(".repeat(n), "): Int".repeat(n))
+        }),
+        ("types given to calls", |n| {
+            format!("f<{}Int{}>(1)", "List<".repeat(n), ">".repeat(n))
+        }),
+        ("tests of types", |n| {
+            format!("x is {}Int{}", "List<".repeat(n), ">".repeat(n))
+        }),
+        ("type declarations", |n| {
+            format!("type A = {}Int{}", "{ a: ".repeat(n), " }".repeat(n))
+        }),
+        ("list patterns", |n| {
+            format!("let {}a{} = 1", "[".repeat(n), "]".repeat(n))
+        }),
+        ("patterns in loops", |n| {
+            format!("for {}a{} in [] {{ 1 }}", "[".repeat(n), "]".repeat(n))
+        }),
+    ];
+    std::thread::Builder::new()
+        .stack_size(PARSE_STACK + 64 * 1024)
+        .spawn(move || {
+            for (name, form) in forms {
+                for depth in [MAX_NESTING as usize, 2 * MAX_NESTING as usize] {
+                    let parse = parse_text(&form(depth));
+                    if depth > MAX_NESTING as usize {
+                        assert!(parse.nested_too_deeply(), "{name} {depth} deep");
+                    }
+                }
+            }
+        })
+        .expect("the thread starts")
+        .join()
+        .expect("every form parses");
 }
 
 fn parse_text(text: &str) -> gcsl2_syntax::Parse {

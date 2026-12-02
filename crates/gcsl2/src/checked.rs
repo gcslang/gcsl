@@ -90,7 +90,12 @@ impl Question<Env> for ProgramDeclared {
             .ask(&Program)?
             .expect("a request gives its program before asking what it declares");
         let (prelude_file, prelude) = &loaded.prelude;
-        Ok(Arc::new(Declared::new(
+        let declare = if cx.env().analyze {
+            Declared::recording
+        } else {
+            Declared::new
+        };
+        Ok(Arc::new(declare(
             loaded.modules.clone(),
             (*prelude_file, prelude),
         )))
