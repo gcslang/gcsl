@@ -28,7 +28,7 @@ use gcsl2_diagnostics::{FileId, TextRange};
 use gcsl2_engine::{CutShort, Cx, Cycle, Input, Question};
 use gcsl2_syntax::ast::{ImportPath, StringPart};
 
-use crate::files::{Entries, Env, Front, Listing, Source, Text};
+use crate::files::{Entries, Env, Front, Listing, Source, Text, computing};
 use crate::host::{FileKind, normalize};
 
 /// What questions are asked through: the engine, from a request, or a
@@ -105,6 +105,7 @@ impl Question<Env> for UnitFiles {
     type Answer = Arc<FilesInfo>;
 
     fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
+        computing::<Self>(cx);
         let readable = |path: &Path| -> Result<Option<(FileId, PathBuf)>, CutShort> {
             let source = Source::Path(path.to_path_buf());
             Ok(cx
@@ -189,6 +190,7 @@ impl Question<Env> for DirUnit {
     type Answer = Arc<DirInfo>;
 
     fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
+        computing::<Self>(cx);
         let path = &self.0;
         let listing = cx.ask(&Listing(path.clone()))?;
         let markers = listing.markers.clone();
@@ -246,6 +248,7 @@ impl Question<Env> for FindModule {
     type Answer = Option<PathBuf>;
 
     fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
+        computing::<Self>(cx);
         Ok(cx
             .env()
             .host
@@ -366,6 +369,7 @@ impl Question<Env> for ImportTarget {
     type Answer = Result<UnitKey, ImportError>;
 
     fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
+        computing::<Self>(cx);
         match &self.spec {
             ImportSpec::Unquoted(text) => self.unquoted(cx, text),
             ImportSpec::Quoted(text) if is_relative(text) => {

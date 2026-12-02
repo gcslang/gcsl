@@ -31,7 +31,7 @@ use gcsl2_diagnostics::FileId;
 use gcsl2_engine::{CutShort, Cx, Cycle, Question};
 use gcsl2_syntax::Parse;
 
-use crate::files::{Env, Parsed};
+use crate::files::{Env, Parsed, computing};
 use crate::units::{ImportSpec, ImportTarget, UnitFiles, UnitKey};
 
 /// What the unit whose files are these, in its order, declares.
@@ -42,6 +42,7 @@ impl Question<Env> for Declared {
     type Answer = Arc<Declarations>;
 
     fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
+        computing::<Self>(cx);
         let parses = self
             .0
             .iter()
@@ -74,6 +75,7 @@ impl Question<Env> for ExportEdges {
     type Answer = Arc<[Export<UnitKey>]>;
 
     fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
+        computing::<Self>(cx);
         let unit = cx.ask(&UnitFiles(self.0.clone()))?;
         let declared = cx.ask(&Declared(unit.ids()))?;
         if !declared.exports() {
@@ -169,6 +171,7 @@ impl Question<Env> for Shared {
     type Answer = Arc<gcsl2_check::Shared>;
 
     fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
+        computing::<Self>(cx);
         let edges = cx.ask(&ExportEdges(self.0.clone()))?;
         if star_targets(&edges).next().is_none() {
             // A unit of its own, which needs no other's.
@@ -207,6 +210,7 @@ impl Question<Env> for ComponentShared {
     type Answer = Arc<BTreeMap<UnitKey, Arc<gcsl2_check::Shared>>>;
 
     fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
+        computing::<Self>(cx);
         let members = component(cx, &self.0)?;
         let mut found = Vec::new();
         let mut outside = BTreeMap::new();
