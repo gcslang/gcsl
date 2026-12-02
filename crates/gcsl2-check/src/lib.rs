@@ -117,6 +117,14 @@ pub struct Checked {
 /// produce [`Ty::Error`] here. A block with a syntax error in it may have
 /// lost the code that uses or changes its bindings, so its bindings are
 /// not reported as unused or unchanged.
+///
+/// It is checked as every program is, from answers, here without an
+/// engine: the file is declared ([`Declared`]), each top-level definition
+/// is checked alone, in the order declared, taking those answered before
+/// it ([`Declared::check_definition`]), and the file is checked from
+/// those answers ([`Declared::check_program`]). The `gcsl2` crate does the
+/// same with an engine, which answers each definition once, on any
+/// thread.
 pub fn check(file: FileId, parse: &Parse, prelude: (FileId, &Parse)) -> Checked {
     let mut modules = Modules::new();
     let unit = modules.add(Unit {
@@ -131,41 +139,15 @@ pub fn check(file: FileId, parse: &Parse, prelude: (FileId, &Parse)) -> Checked 
         declarations: None,
         shared: None,
     });
-    check_program(modules, unit, file, prelude)
-}
-
-/// Checks a program of many files, `modules`, whose value is that of
-/// `file`, a file of unit `entry`, and lowers it to a program. `prelude` is
-/// as for [`check`]. See [`module`](crate::module).
-pub fn check_program(
-    modules: Modules,
-    entry: UnitId,
-    file: FileId,
-    prelude: (FileId, &Parse),
-) -> Checked {
-    Checker::declaring(modules, prelude, Some(file)).check_program(entry, file)
-}
-
-/// Checks every unit of `units`, of a program of many files, `modules`,
-/// as one program, and gives the problems found: for checking a whole
-/// module, which no one file runs. `prelude` is as for [`check`]. No
-/// file's own value is made.
-///
-/// The units are checked in the order given, each, as for a file run, with
-/// the units it reads checked where it first reads them, so the
-/// diagnostics are those of one program that reads every unit given.
-pub fn check_units(
-    modules: Modules,
-    units: &[UnitId],
-    prelude: (FileId, &Parse),
-) -> Vec<Diagnostic> {
-    if units
-        .iter()
-        .all(|unit| modules.unit(*unit).files.is_empty())
-    {
-        return Vec::new();
+    let declared = Arc::new(Declared::new(modules, prelude));
+    let mut answers: HashMap<Definition, Arc<CheckedDefinition>> = HashMap::new();
+    for definition in declared.definitions() {
+        // A map of answers never stops giving them.
+        if let Ok(Some(answer)) = declared.check_definition(definition, Some(&answers)) {
+            answers.insert(definition, Arc::new(answer));
+        }
     }
-    Checker::declaring(modules, prelude, None).check_units(units)
+    declared.check_program(unit, file, Some(&answers))
 }
 
 /// What a program declares: the language's prelude, and every unit's
@@ -201,7 +183,7 @@ pub struct Declared {
     defs: Arc<Vec<function::Def>>,
     def_at: Arc<HashMap<Span, function::DefId>>,
     /// The meanings of the types declared, forgotten when this is dropped.
-    type_defs: ty::Meanings,
+    _meanings: ty::Meanings,
     declared_at: Arc<HashMap<ty::DeclId, named::Declared>>,
     implicit_members: Arc<HashMap<ty::DeclId, Arc<ty::TypeDef>>>,
     rt_defs: Arc<HashMap<ty::DeclId, u32>>,
@@ -231,10 +213,12 @@ impl Declared {
         Checker::start(modules, prelude).into_declared()
     }
 
-    /// Checks the program as [`check_program`] does: its value is that of
-    /// `file`, a file of unit `entry`. Each top-level definition that
-    /// `answers` has an answer for is taken from it, not checked again: see
-    /// [`Answers`].
+    /// Checks the program, whose value is that of `file`, a file of unit
+    /// `entry`, and lowers it, as [`check`] does one file: see
+    /// [`module`](crate::module). Each top-level definition that `answers`
+    /// has an answer for is taken from it, not checked again, and its body
+    /// is linked into the program; one it has none for is checked here:
+    /// see [`Answers`].
     pub fn check_program(
         self: &Arc<Self>,
         entry: UnitId,
@@ -246,8 +230,14 @@ impl Declared {
         checker.check_program(entry, file)
     }
 
-    /// Checks `units` of the program as [`check_units`] does, taking each
-    /// top-level definition `answers` has an answer for from it.
+    /// Checks every unit of `units` as one program, and gives the problems
+    /// found: for checking a whole module, which no one file runs. No
+    /// file's own value is made, and no program is linked. Each top-level
+    /// definition `answers` has an answer for is taken from it.
+    ///
+    /// The units are checked in the order given, each, as for a file run,
+    /// with the units it reads checked where it first reads them, so the
+    /// diagnostics are those of one program that reads every unit given.
     pub fn check_units(
         self: &Arc<Self>,
         units: &[UnitId],
@@ -573,7 +563,7 @@ impl Body {
 
 impl Checker<'_> {
     /// Checks the program, whose value is that of `file`, a file of unit
-    /// `entry`, and lowers it: see [`check_program`].
+    /// `entry`, and lowers it: see [`Declared::check_program`].
     fn check_program(mut self, entry: UnitId, file: FileId) -> Checked {
         self.check_unit(entry);
         let typed = self.file_values.get(&file).cloned().unwrap_or(Typed::ERROR);
@@ -627,7 +617,7 @@ impl Checker<'_> {
         }
     }
 
-    /// Checks `units`, as [`check_units`] does.
+    /// Checks `units`, as [`Declared::check_units`] does.
     fn check_units(mut self, units: &[UnitId]) -> Vec<Diagnostic> {
         for unit in units {
             self.check_unit(*unit);
@@ -687,7 +677,7 @@ impl Checker<'_> {
         files.insert(prelude_file, prelude.clone());
         let source = sources[&file].clone();
         let mut checker = Checker {
-            declared: None,
+            _declared: None,
             file,
             source,
             syntax_errors: layered::Fixed::new(syntax_errors),
@@ -848,7 +838,7 @@ impl Checker<'_> {
             reads: self.reads.into_shared(),
             defs: self.defs.into_shared(),
             def_at: self.def_at.into_shared(),
-            type_defs: self.type_defs,
+            _meanings: self.type_defs,
             declared_at: self.declared_at.into_shared(),
             implicit_members: self.implicit_members.into_shared(),
             rt_defs: self.rt_defs.into_shared(),
@@ -889,7 +879,7 @@ impl Checker<'_> {
         scopes.file = Some(declared.file);
         let source = declared.files[&declared.file].syntax();
         Checker {
-            declared: Some(declared.clone()),
+            _declared: Some(declared.clone()),
             file: declared.file,
             source: source.clone(),
             syntax_errors: declared.syntax_errors.share(),
@@ -1006,61 +996,6 @@ impl Checker<'_> {
             declared_defs: declared.defs.len(),
             checked_top_level: Vec::new(),
         }
-    }
-
-    /// A checker of `modules`, which it declares, as [`start`](Self::start)
-    /// does, and then checks, sharing what is declared with no other
-    /// computation, as [`owning`](Self::owning) does. It keeps what
-    /// declaring found in the files' trees, which another computation
-    /// finds again.
-    fn declaring(modules: Modules, prelude: (FileId, &Parse), entry: Option<FileId>) -> Self {
-        let mut declaring = Checker::start(modules, prelude);
-        let found_statements = std::mem::take(&mut declaring.found_statements);
-        let found_defs = std::mem::take(&mut declaring.found_defs);
-        let sources = std::mem::take(&mut declaring.sources);
-        let mut checker = Checker::owning(declaring.into_declared(), entry);
-        checker.found_statements = found_statements;
-        checker.found_defs = found_defs;
-        checker.sources = sources;
-        checker
-    }
-
-    /// A checker of the program `declared` declares, as
-    /// [`over`](Self::over) gives, that no other computation shares it
-    /// with: what it changes of what is declared, it changes where it is.
-    fn owning(mut declared: Declared, entry: Option<FileId>) -> Self {
-        // What `over` would copy is moved instead.
-        let builder = std::mem::take(&mut declared.builder);
-        let body_kinds = std::mem::take(&mut declared.body_kinds);
-        let body_fails = std::mem::take(&mut declared.body_fails);
-        let trait_order = std::mem::take(&mut declared.trait_order);
-        let declared = Arc::new(declared);
-        let mut checker = Checker::over(&declared, entry, false);
-        checker.declared = None;
-        checker.builder = builder;
-        checker.body_kinds = body_kinds;
-        checker.body_fails = body_fails;
-        checker.trait_order = trait_order;
-        let Ok(mut declared) = Arc::try_unwrap(declared) else {
-            unreachable!("only the checker made from them has the declarations")
-        };
-        // The checker keeps what the types declared mean while it lasts.
-        checker.type_defs = std::mem::take(&mut declared.type_defs);
-        drop(declared);
-        // No other computation shares what is declared, so each table is
-        // the checker's own.
-        checker.units.make_owned();
-        checker.scopes.bindings.make_owned();
-        checker.defs.make_owned();
-        checker.imported.make_owned();
-        checker.reads.make_owned();
-        checker.def_at.make_owned();
-        checker.declared_at.make_owned();
-        checker.implicit_members.make_owned();
-        checker.rt_defs.make_owned();
-        checker.traits.make_owned();
-        checker.native_bodies.make_owned();
-        checker
     }
 
     /// The root of `file`'s tree, as this checker finds the nodes in it:
@@ -1218,7 +1153,7 @@ pub(crate) struct Checker<'a> {
     /// The program's declarations it started from, if it did not make them
     /// itself: kept while it lasts, since what their types mean is
     /// forgotten when they are dropped.
-    declared: Option<Arc<Declared>>,
+    _declared: Option<Arc<Declared>>,
     file: FileId,
     /// The file's syntax tree, for reading the source around a node.
     source: SyntaxNode,

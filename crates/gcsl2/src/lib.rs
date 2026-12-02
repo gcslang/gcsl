@@ -58,12 +58,42 @@ impl Outcome {
 ///
 /// The program is only run when parsing and checking found no errors.
 /// Warnings do not stop it.
+///
+/// It is checked as a run of a file is, on the calling thread: each
+/// top-level definition alone, as an answer of a request's engine, and
+/// the rest of the program from those answers. See [`run_file_with`].
 pub fn run(sources: &mut SourceMap, name: &str, text: &str) -> Outcome {
-    let prelude_file = sources.add("<prelude>", gcsl2_check::PRELUDE);
-    let prelude = gcsl2_syntax::parse(prelude_file, gcsl2_check::PRELUDE);
     let file = sources.add(name, text);
     let parse = gcsl2_syntax::parse(file, text);
-    let checked = gcsl2_check::check(file, &parse, (prelude_file, &prelude));
+    let mut front = files::Front::new(files::Env::new(
+        Arc::new(MemoryHost::new()),
+        Options::new(),
+        sources,
+    ));
+    let (prelude_file, prelude) = files::language_prelude(&front);
+    files::add_files(&front, sources);
+    let mut modules = gcsl2_check::Modules::new();
+    let unit = modules.add(gcsl2_check::Unit {
+        name: String::new(),
+        files: vec![gcsl2_check::UnitFile {
+            file,
+            parse: parse.clone(),
+            prelude: None,
+        }],
+        parent: None,
+        directory: false,
+        declarations: None,
+        shared: None,
+    });
+    let (declared, answers) = checked::declare_and_answer(
+        &mut front,
+        &Sequential,
+        checked::Loaded {
+            modules,
+            prelude: (prelude_file, prelude),
+        },
+    );
+    let checked = declared.check_program(unit, file, Some(&answers));
     let mut diagnostics = parse.diagnostics().to_vec();
     diagnostics.extend(checked.diagnostics);
     finish(diagnostics, &[prelude_file, file], checked.program)

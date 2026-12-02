@@ -12,11 +12,8 @@
 //! reads and writes a table as one, and nothing a computation does is seen
 //! by another.
 //!
-//! A computation that no other shares the program with, as a run that
-//! declares its program and checks it at once, makes every entry its own
-//! (`make_owned`), so that it pays for no second layer: it reads and
-//! changes each entry where it is, with no look at another layer and no
-//! atomic look at whether the program is shared.
+//! The computation that declares a program makes every entry its own
+//! (`make_owned`, of a map) before it shares them (`into_shared`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
@@ -164,20 +161,6 @@ impl<T: Clone> Table<T> {
         self.changed.iter().map(|(index, entry)| (*index, entry))
     }
 
-    /// Makes every entry this computation's own, once no other shares the
-    /// program's: so that a computation that has the program to itself
-    /// pays for no second layer, and changes each entry where it is.
-    pub(crate) fn make_owned(&mut self) {
-        let base = std::mem::take(&mut self.base);
-        self.base_len = 0;
-        let mut entries = Arc::unwrap_or_clone(base);
-        for (index, entry) in self.changed.drain() {
-            entries[index] = entry;
-        }
-        entries.append(&mut self.own);
-        self.own = entries;
-    }
-
     /// Every entry, the program's as this computation changed them, in
     /// order: to share as the program's, below another computation.
     pub(crate) fn into_shared(mut self) -> Arc<Vec<T>> {
@@ -292,8 +275,8 @@ impl<K: Eq + Hash + Clone, V: Clone> Layered<K, V> {
         self.own.get_mut(key)
     }
 
-    /// Makes every entry this computation's own, as
-    /// [`Table::make_owned`] does.
+    /// Makes every entry this computation's own: the program's, copied
+    /// unless no other computation shares them, and its own.
     pub(crate) fn make_owned(&mut self) {
         if let Some(base) = self.base.take() {
             let mut entries = Arc::unwrap_or_clone(base);
@@ -381,7 +364,7 @@ impl<K: Ord + Clone, V: Clone> LayeredOrdered<K, V> {
     }
 
     /// Makes every entry this computation's own, as
-    /// [`Table::make_owned`] does.
+    /// [`Layered::make_owned`] does.
     pub(crate) fn make_owned(&mut self) {
         if let Some(base) = self.base.take() {
             let mut entries = Arc::unwrap_or_clone(base);
