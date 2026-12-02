@@ -1184,7 +1184,7 @@ impl Checker {
         // Units checked on trial are checked again when next needed.
         self.restore_units(checkpoint.units);
         self.builder.restore(checkpoint.builder);
-        self.diagnostics.truncate(checkpoint.diagnostics);
+        self.forget_diagnostics(checkpoint.diagnostics);
         self.scopes.bindings.truncate(checkpoint.bindings);
         self.imported
             .forget_from(&crate::block::BindingId(checkpoint.bindings));

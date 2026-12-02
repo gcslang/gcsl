@@ -703,6 +703,12 @@ impl Checker {
         if self.units[id.index()].progress != Progress::Unchecked {
             return;
         }
+        if self.answering {
+            // Answering for one definition, which needs a unit's
+            // statements: see `Declared::check_definition`.
+            self.needs_statements = true;
+            return;
+        }
         self.units[id.index()].progress = Progress::Checking;
         // So that checking it on trial, as part of a loop's body, can be
         // undone.
@@ -815,10 +821,18 @@ impl Checker {
                 }
                 let unit = self.unit_stack[at];
                 let state = &self.units[unit.index()];
+                let declared = self.scopes.scopes[position].names.contains_key(name);
                 if state.progress == Progress::Unchecked
-                    && (state.public.contains_key(name)
-                        || self.scopes.scopes[position].names.contains_key(name))
+                    && (state.public.contains_key(name) || declared)
                 {
+                    if self.answering {
+                        // A name the unit's scope declares already, a
+                        // definition's, a type's or an import's, means
+                        // what it is declared as, whatever its statements
+                        // do. Any other is a field, which only they make.
+                        self.needs_statements |= !declared;
+                        break;
+                    }
                     self.check_unit(unit);
                     continue 'search;
                 }
@@ -1157,7 +1171,15 @@ impl Checker {
         let mut unit = id;
         let mut name: Arc<str> = name.into();
         for _ in 0..MAX_HOPS {
-            if check {
+            if check && self.answering {
+                // As for a name read in a unit's chain: see `lookup`.
+                if self.units[unit.index()].progress == Progress::Unchecked
+                    && !self.unit_scope(unit).names.contains_key(&name)
+                {
+                    self.needs_statements = true;
+                    return None;
+                }
+            } else if check {
                 self.check_unit(unit);
             }
             let found = *self.unit_scope(unit).names.get(&name)?;

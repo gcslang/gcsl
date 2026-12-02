@@ -247,6 +247,73 @@ impl Declared {
     pub fn check_units(self: &Arc<Self>, units: &[UnitId]) -> Vec<Diagnostic> {
         Checker::over(self, None).check_units(units)
     }
+
+    /// The program's top-level definitions, each declared at a unit's top
+    /// level, with methods of the `impl`s and traits written there, in the
+    /// order they were declared: those [`check_definition`] can check.
+    ///
+    /// [`check_definition`]: Self::check_definition
+    pub fn definitions(&self) -> Vec<Definition> {
+        self.defs
+            .iter()
+            .enumerate()
+            .filter(|(_, def)| def.is_top_level())
+            .map(|(index, _)| Definition(index))
+            .collect()
+    }
+
+    /// Where `definition`'s name, or its `fn` if it has none, is written.
+    pub fn definition_span(&self, definition: Definition) -> Span {
+        let def = &self.defs[definition.0];
+        self.bindings[def.binding().0].name_span
+    }
+
+    /// Checks top-level `definition` alone, from what the program declares,
+    /// with state of its own: its signature, its body and the definitions
+    /// inside it, as checking the program would check it. A computation
+    /// that does this can run on any thread, at the same time as others.
+    ///
+    /// `None` if it cannot be checked alone yet: if it reads a field of a
+    /// unit, whose value only checking the unit's statements gives. That
+    /// waits for top-level statements to be checked alone too: see step 9
+    /// of `docs/design/checker-on-the-engine.md`. A definition it uses is
+    /// checked in this computation as well, but what is reported in that
+    /// one is that one's, not this answer's.
+    pub fn check_definition(self: &Arc<Self>, definition: Definition) -> Option<CheckedDefinition> {
+        let mut checker = Checker::over(self, None);
+        checker.answering = true;
+        let id = function::DefId(definition.0);
+        checker.ensure_checked(id, None);
+        if checker.needs_statements {
+            return None;
+        }
+        let ty = checker.defs[id.0].checked_type();
+        let diagnostics = checker
+            .diagnostics
+            .into_iter()
+            .zip(checker.reported_in)
+            .filter(|(_, reported_in)| *reported_in == Some(id))
+            .map(|(diagnostic, _)| diagnostic)
+            .collect();
+        Some(CheckedDefinition {
+            ty: ty.map(Ty::Function),
+            diagnostics,
+        })
+    }
+}
+
+/// A top-level definition of a program: see [`Declared::definitions`].
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct Definition(usize);
+
+/// A top-level definition, checked alone: see
+/// [`Declared::check_definition`].
+#[derive(Clone, Debug)]
+pub struct CheckedDefinition {
+    /// Its type, unless it is wrong in a way that leaves it unknown.
+    pub ty: Option<Ty>,
+    /// The problems found in it, in the order they were found.
+    pub diagnostics: Vec<Diagnostic>,
 }
 
 impl Checker {
@@ -415,6 +482,9 @@ impl Checker {
             callee_binding: None,
             body_kinds: Vec::new(),
             body_fails: Vec::new(),
+            reported_in: Vec::new(),
+            answering: false,
+            needs_statements: false,
         };
         checker.scopes.file = Some(file);
         checker.root_depth = checker.builder.depth();
@@ -597,6 +667,9 @@ impl Checker {
             callee_binding: None,
             body_kinds: declared.body_kinds.clone(),
             body_fails: declared.body_fails.clone(),
+            reported_in: vec![None; declared.diagnostics.len()],
+            answering: false,
+            needs_statements: false,
         }
     }
 
@@ -994,6 +1067,18 @@ pub(crate) struct Checker {
     /// What is known about whether each body's nodes can fail, by the
     /// body's number.
     body_fails: Vec<failure::BodyFails>,
+    /// The top-level definition being checked when each of `diagnostics`
+    /// was reported, if one was: the innermost, so that what is reported
+    /// in a definition it uses is that one's. See
+    /// [`Declared::check_definition`].
+    reported_in: Vec<Option<function::DefId>>,
+    /// Whether this computation answers for one top-level definition,
+    /// and so never checks a unit's statements: see
+    /// [`Declared::check_definition`].
+    answering: bool,
+    /// Whether, answering, it needed a unit's statements checked, so that
+    /// it cannot answer.
+    needs_statements: bool,
 }
 
 /// A type given to a type parameter whose bound holds a trait, before the
@@ -1118,6 +1203,22 @@ impl Checker {
 
     fn report(&mut self, diagnostic: Diagnostic) {
         self.diagnostics.push(diagnostic);
+        self.reported_in.push(self.checking_definition());
+    }
+
+    /// The innermost top-level definition being checked, if one is.
+    fn checking_definition(&self) -> Option<function::DefId> {
+        self.on_demand
+            .iter()
+            .rev()
+            .copied()
+            .find(|id| self.defs[id.0].is_top_level())
+    }
+
+    /// Forgets the diagnostics reported after the first `len`.
+    fn forget_diagnostics(&mut self, len: usize) {
+        self.diagnostics.truncate(len);
+        self.reported_in.truncate(len);
     }
 
     /// Takes `cost` more of the stack to check `node`, which nests inside

@@ -1028,7 +1028,9 @@ impl Checker {
                 );
             }
         }
-        self.diagnostics.extend(warnings);
+        for warning in warnings {
+            self.report(warning);
+        }
     }
 
     /// Whether the block around the name declared at `span` has a syntax

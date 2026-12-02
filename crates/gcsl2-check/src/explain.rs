@@ -244,7 +244,7 @@ impl Checker {
                 checked.push((text, self.slot(node)));
             }
         }
-        self.diagnostics.truncate(reported);
+        self.forget_diagnostics(reported);
         let condition_text: Arc<str> = condition.syntax().text().to_string().into();
         let text = |this: &mut Self, text: &Arc<str>| {
             let node = this.add(NodeKind::Const(Value::String(text.clone())), span);

@@ -76,7 +76,7 @@ pub(crate) const MAX_NESTED_DEFINITIONS: usize = 64;
 
 /// Identifies a definition.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(crate) struct DefId(usize);
+pub(crate) struct DefId(pub(crate) usize);
 
 /// A definition, `fn name(…) { … }`.
 #[derive(Clone)]
@@ -115,6 +115,30 @@ pub(crate) struct Def {
     /// Where its `fn` is, by which `def_at` finds it, unless it is a
     /// method.
     at: Option<Span>,
+}
+
+impl Def {
+    /// Whether it is declared at a unit's top level, as a method of an
+    /// `impl` or a trait written there is: what can be checked alone, from
+    /// what the program declares.
+    pub(crate) fn is_top_level(&self) -> bool {
+        self.unit.is_some()
+    }
+
+    /// The binding of its name.
+    pub(crate) fn binding(&self) -> BindingId {
+        self.binding
+    }
+
+    /// Its type, once it is checked, unless it is wrong in a way that
+    /// leaves it unknown.
+    pub(crate) fn checked_type(&self) -> Option<Arc<FnTy>> {
+        match &self.state {
+            DefState::Checked { ty, .. } => Some(ty.clone()),
+            DefState::Failed { ty } => ty.clone(),
+            DefState::Unchecked | DefState::Checking { .. } => None,
+        }
+    }
 }
 
 /// What a method belongs to.
