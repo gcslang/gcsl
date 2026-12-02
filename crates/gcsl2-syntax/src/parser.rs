@@ -79,6 +79,22 @@ use crate::string::check_text;
 /// which bounds the recursion of every stage that walks a tree.
 pub const MAX_NESTING: u32 = 512;
 
+/// How much of the stack parsing takes at most, whatever the input: two
+/// kibibytes for each level of nesting [`MAX_NESTING`] allows, which is a
+/// mebibyte, half of a thread's two unless it is made larger.
+///
+/// The parser recurses as expressions nest, and the frames of the
+/// functions it recurses through are as large as everything each does
+/// needs, and, once optimized, everything inlined into it does. So none of
+/// them makes a diagnostic itself: the parser makes each in a function
+/// that is never inlined. A level of the deepest nesting then took 1.5 KiB
+/// without optimizations and 0.8 KiB with them, where it had taken 3.7 KiB
+/// and 4.1 KiB, and 512 levels of the latter overflowed a thread of two
+/// mebibytes. A test parses each kind of nesting, to the limit and past
+/// it, on a thread of this size, in a build without optimizations and in
+/// one with them.
+pub const PARSE_STACK: usize = MAX_NESTING as usize * 2048;
+
 pub(crate) fn parse(
     file: FileId,
     text: &str,
@@ -468,16 +484,25 @@ impl Parser<'_> {
         self.span(range)
     }
 
-    /// Reports `diagnostic`, unless the input has been refused for nesting
-    /// too deeply: the parser stops there, so whatever it finds after is
-    /// only a consequence.
-    fn report(&mut self, diagnostic: Diagnostic) {
+    /// Reports the diagnostic `make` makes, unless the input has been
+    /// refused for nesting too deeply: the parser stops there, so whatever
+    /// it finds after is only a consequence.
+    ///
+    /// Every diagnostic is made here, in a function of its own that is
+    /// never inlined, so that the frames of the functions the parser
+    /// recurses through hold none: see [`PARSE_STACK`].
+    #[cold]
+    #[inline(never)]
+    fn report_with(&mut self, make: impl FnOnce(&Self) -> Diagnostic) {
         if !self.too_deep {
+            let diagnostic = make(self);
             self.diagnostics.push(diagnostic);
         }
     }
 
     /// Reports that the input nests too deeply, once, and stops the parser.
+    #[cold]
+    #[inline(never)]
     fn refuse_depth(&mut self) {
         if !self.too_deep {
             let span = self.current_span();
@@ -521,17 +546,18 @@ impl Parser<'_> {
                 continue;
             }
             let span = self.span(range);
-            let diagnostic = if at_end {
-                Diagnostic::error(
-                    "`\\` continues a statement onto the next line, but there is none",
-                    span,
-                )
-            } else {
-                Diagnostic::error("`\\` must be the last thing on its line", span).with_note(
-                    "`\\` continues a statement onto the next line; only a comment can follow it",
-                )
-            };
-            self.report(diagnostic);
+            self.report_with(|_| {
+                if at_end {
+                    Diagnostic::error(
+                        "`\\` continues a statement onto the next line, but there is none",
+                        span,
+                    )
+                } else {
+                    Diagnostic::error("`\\` must be the last thing on its line", span).with_note(
+                        "`\\` continues a statement onto the next line; only a comment can follow it",
+                    )
+                }
+            });
         }
     }
 
@@ -575,10 +601,9 @@ impl Parser<'_> {
                 }
                 kind if is_closing(kind) => {
                     let span = self.current_span();
-                    self.report(Diagnostic::error(
-                        format!("{} closes nothing", kind.describe()),
-                        span,
-                    ));
+                    self.report_with(|_| {
+                        Diagnostic::error(format!("{} closes nothing", kind.describe()), span)
+                    });
                     self.bump_error();
                     continue;
                 }
@@ -592,10 +617,9 @@ impl Parser<'_> {
                 // that parsing goes on.
                 let span = self.current_span();
                 let found = self.current().describe();
-                self.report(Diagnostic::error(
-                    format!("expected a statement, found {found}"),
-                    span,
-                ));
+                self.report_with(|_| {
+                    Diagnostic::error(format!("expected a statement, found {found}"), span)
+                });
                 self.bump_error();
             }
             previous_end = Some(TextSize::new(self.offset));
@@ -607,11 +631,11 @@ impl Parser<'_> {
     /// Reports a `,` used to separate statements, with a fix, and takes it.
     fn comma_separator(&mut self) {
         let span = self.current_span();
-        self.report(
+        self.report_with(|_| {
             Diagnostic::error("statements are separated by `;`, not `,`", span)
                 .with_note("`,` separates the items of a list")
-                .with_suggestion("use `;`", span, ";"),
-        );
+                .with_suggestion("use `;`", span, ";")
+        });
         self.bump_error();
     }
 
@@ -632,17 +656,20 @@ impl Parser<'_> {
             return;
         }
         let span = self.current_span();
-        let mut diagnostic = Diagnostic::error(
-            format!(
-                "expected `;` or a line break after the statement, found {}",
-                kind.describe()
-            ),
-            span,
-        );
-        if kind == SyntaxKind::Eq {
-            diagnostic = diagnostic.with_help("to compare, use `==`");
-        }
-        self.report(diagnostic);
+        self.report_with(|_| {
+            let diagnostic = Diagnostic::error(
+                format!(
+                    "expected `;` or a line break after the statement, found {}",
+                    kind.describe()
+                ),
+                span,
+            );
+            if kind == SyntaxKind::Eq {
+                diagnostic.with_help("to compare, use `==`")
+            } else {
+                diagnostic
+            }
+        });
         self.skip_rest_of_statement();
     }
 
@@ -738,10 +765,9 @@ impl Parser<'_> {
         } else {
             let span = self.current_span();
             let found = self.current().describe();
-            self.report(Diagnostic::error(
-                format!("expected a name, found {found}"),
-                span,
-            ));
+            self.report_with(|_| {
+                Diagnostic::error(format!("expected a name, found {found}"), span)
+            });
         }
 
         let mut type_depth = 0;
@@ -759,10 +785,7 @@ impl Parser<'_> {
         } else {
             let span = self.current_span();
             let found = self.current().describe();
-            self.report(Diagnostic::error(
-                format!("expected `=`, found {found}"),
-                span,
-            ));
+            self.report_with(|_| Diagnostic::error(format!("expected `=`, found {found}"), span));
             0
         };
         self.finish();
@@ -907,7 +930,7 @@ impl Parser<'_> {
         } else {
             " "
         };
-        self.report(
+        self.report_with(|_| {
             Diagnostic::error(
                 format!("`{text}=` reads as the name `{text}` followed by `=`"),
                 span,
@@ -922,8 +945,8 @@ impl Parser<'_> {
                 format!("to declare `{text}`, add the spaces"),
                 span,
                 format!("{text} ={space}"),
-            ),
-        );
+            )
+        });
         true
     }
 
@@ -983,10 +1006,12 @@ impl Parser<'_> {
             } else {
                 let span = self.current_span();
                 let found = self.current().describe();
-                self.report(Diagnostic::error(
-                    format!("expected a member's name after `::`, found {found}"),
-                    span,
-                ));
+                self.report_with(|_| {
+                    Diagnostic::error(
+                        format!("expected a member's name after `::`, found {found}"),
+                        span,
+                    )
+                });
                 break;
             }
         }
@@ -997,10 +1022,7 @@ impl Parser<'_> {
         if self.current() != K::Eq {
             let span = self.current_span();
             let found = self.current().describe();
-            self.report(Diagnostic::error(
-                format!("expected `=`, found {found}"),
-                span,
-            ));
+            self.report_with(|_| Diagnostic::error(format!("expected `=`, found {found}"), span));
             self.finish();
             return depth;
         }
@@ -1070,10 +1092,12 @@ impl Parser<'_> {
                     } else {
                         let span = parser.current_span();
                         let found = parser.current().describe();
-                        parser.report(Diagnostic::error(
-                            format!("expected a type parameter's name, found {found}"),
-                            span,
-                        ));
+                        parser.report_with(|_| {
+                            Diagnostic::error(
+                                format!("expected a type parameter's name, found {found}"),
+                                span,
+                            )
+                        });
                         parser.bump_error();
                     }
                     if parser.current() == K::Colon {
@@ -1088,10 +1112,12 @@ impl Parser<'_> {
                         kind if is_closing(kind) => break,
                         kind => {
                             let span = parser.current_span();
-                            parser.report(Diagnostic::error(
-                                format!("expected `,` or `>`, found {}", kind.describe()),
-                                span,
-                            ));
+                            parser.report_with(|_| {
+                                Diagnostic::error(
+                                    format!("expected `,` or `>`, found {}", kind.describe()),
+                                    span,
+                                )
+                            });
                             parser.bump_error();
                         }
                     }
@@ -1203,10 +1229,9 @@ impl Parser<'_> {
             if inner.is_none() {
                 let span = self.current_span();
                 let found = self.current().describe();
-                self.report(Diagnostic::error(
-                    format!("expected a key, found {found}"),
-                    span,
-                ));
+                self.report_with(|_| {
+                    Diagnostic::error(format!("expected a key, found {found}"), span)
+                });
             }
             self.close(open, SyntaxKind::RBracket);
         }
@@ -1233,13 +1258,13 @@ impl Parser<'_> {
             _ => {
                 let span = self.current_span();
                 let found = self.current().describe();
-                self.report(
+                self.report_with(|p| {
                     Diagnostic::error(
                         format!("expected a name or `(` after `$`, found {found}"),
                         span,
                     )
-                    .with_label(self.span(dollar), "`$` computes a name from a string"),
-                );
+                    .with_label(p.span(dollar), "`$` computes a name from a string")
+                });
             }
         }
         self.finish();
@@ -1342,36 +1367,39 @@ impl Parser<'_> {
     /// starting with `+` most likely meant to continue the line before.
     fn plus_statement(&mut self, previous_end: Option<TextSize>) -> u32 {
         let plus = self.current_range();
-        let span = self.span(plus);
-        let mut diagnostic = Diagnostic::error("a statement cannot start with `+`", span);
-        if let Some(end) = previous_end.filter(|_| self.line_break_before()) {
-            diagnostic = diagnostic
-                .with_note("a line break ends a statement before a line that starts with `+`");
-            // Move the `+` to the end of the line before. The edit runs to the
-            // end of the operand's first token, so that it shows both lines.
-            let (index, _) = self.next_significant();
-            let mut operand = plus.end();
-            let mut after = self.tokens[index + 1..].iter();
-            let mut token = after.next();
-            while let Some(next) = token.filter(|next| next.kind == SyntaxKind::Whitespace) {
-                operand += TextSize::new(next.len);
-                token = after.next();
+        self.report_with(|p| {
+            let span = p.span(plus);
+            let mut diagnostic = Diagnostic::error("a statement cannot start with `+`", span);
+            if let Some(end) = previous_end.filter(|_| p.line_break_before()) {
+                diagnostic = diagnostic
+                    .with_note("a line break ends a statement before a line that starts with `+`");
+                // Move the `+` to the end of the line before. The edit runs to
+                // the end of the operand's first token, so that it shows both
+                // lines.
+                let (index, _) = p.next_significant();
+                let mut operand = plus.end();
+                let mut after = p.tokens[index + 1..].iter();
+                let mut token = after.next();
+                while let Some(next) = token.filter(|next| next.kind == SyntaxKind::Whitespace) {
+                    operand += TextSize::new(next.len);
+                    token = after.next();
+                }
+                if let Some(token) = token.filter(|token| !token.kind.is_trivia()) {
+                    let operand = TextRange::at(operand, TextSize::new(token.len));
+                    let between = &p.text[TextRange::new(end, plus.start())];
+                    let replacement = format!(" +{between}{}", &p.text[operand]);
+                    diagnostic = diagnostic.with_edits(
+                        "to continue the line before, end it with `+`",
+                        vec![Edit::new(
+                            p.span(TextRange::new(end, operand.end())),
+                            replacement,
+                        )],
+                        Applicability::Possible,
+                    );
+                }
             }
-            if let Some(token) = token.filter(|token| !token.kind.is_trivia()) {
-                let operand = TextRange::at(operand, TextSize::new(token.len));
-                let between = &self.text[TextRange::new(end, plus.start())];
-                let replacement = format!(" +{between}{}", &self.text[operand]);
-                diagnostic = diagnostic.with_edits(
-                    "to continue the line before, end it with `+`",
-                    vec![Edit::new(
-                        self.span(TextRange::new(end, operand.end())),
-                        replacement,
-                    )],
-                    Applicability::Possible,
-                );
-            }
-        }
-        self.report(diagnostic);
+            diagnostic
+        });
         self.start(SyntaxKind::ExprStmt);
         self.bump_error();
         let depth = if starts_expression(self.current()) {
@@ -1388,14 +1416,13 @@ impl Parser<'_> {
         let kind = self.current();
         let span = self.current_span();
         if let Err(error) = name_text(kind, self.current_text()) {
-            let diagnostic = match error {
+            self.report_with(|_| match error {
                 QuotedNameError::Unclosed => {
                     Diagnostic::error("this name has no closing backtick", span)
                         .with_note("a name in backticks ends on the line it starts")
                 }
                 QuotedNameError::Empty => Diagnostic::error("a name cannot be empty", span),
-            };
-            self.report(diagnostic);
+            });
         }
         self.bump();
     }
@@ -1441,14 +1468,14 @@ impl Parser<'_> {
             if is_comparison_level(kind) {
                 let described = if not_in { "`not in`" } else { kind.describe() };
                 if let Some((before, before_range)) = comparison_before {
-                    self.report(
+                    self.report_with(|p| {
                         Diagnostic::error(
                             format!("{described} cannot follow {before}"),
-                            self.current_span(),
+                            p.current_span(),
                         )
-                        .with_label(self.span(before_range), "this comes first")
-                        .with_help("add parentheses to say which is done first"),
-                    );
+                        .with_label(p.span(before_range), "this comes first")
+                        .with_help("add parentheses to say which is done first")
+                    });
                     unchained = true;
                 }
                 comparison_before = Some((described, self.current_range()));
@@ -1458,13 +1485,13 @@ impl Parser<'_> {
                 self.comparison(checkpoint, depth)
             } else if matches!(kind, SyntaxKind::Dot2 | SyntaxKind::Dot2Eq) {
                 if let Some(before) = range_before {
-                    self.report(
+                    self.report_with(|p| {
                         Diagnostic::error(
                             "a range cannot be the start of another",
-                            self.current_span(),
+                            p.current_span(),
                         )
-                        .with_label(self.span(before), "this range comes first"),
-                    );
+                        .with_label(p.span(before), "this range comes first")
+                    });
                     // The whole is an error, reported once.
                     self.start_at(checkpoint, SyntaxKind::Error);
                     self.bump();
@@ -1581,10 +1608,9 @@ impl Parser<'_> {
                 && !reported
             {
                 reported = true;
-                self.report(bad_chain(
-                    (before, self.span(before_range)),
-                    (op, self.span(operator)),
-                ));
+                self.report_with(|p| {
+                    bad_chain((before, p.span(before_range)), (op, p.span(operator)))
+                });
             }
             previous = Some((op, operator));
             deepest = deepest.max(self.operator_and_operand(COMPARISON_POWER.1));
@@ -1621,11 +1647,11 @@ impl Parser<'_> {
             if spaced_after { "" } else { " " },
         );
         let span = self.span(operator);
-        self.report(
+        self.report_with(|_| {
             Diagnostic::error(format!("`{symbol}` needs a space on each side"), span)
                 .with_note("names can contain `-` and `+`, so spaces tell an operator apart")
-                .with_suggestion("add the spaces", span, replacement),
-        );
+                .with_suggestion("add the spaces", span, replacement)
+        });
     }
 
     /// Runs `parse` one level deeper, unless that is too deep.
@@ -1639,20 +1665,24 @@ impl Parser<'_> {
 
     /// Reports that the token at `operator` has no operand after it.
     fn expected_operand(&mut self, operator: TextRange) {
-        let span = self.current_span();
-        let found = self.current().describe();
-        let symbol = &self.text[operator];
-        let mut diagnostic =
-            Diagnostic::error(format!("expected an expression, found {found}"), span).with_label(
-                self.span(operator),
-                format!("`{symbol}` needs an expression after it"),
-            );
-        if self.no_block && self.current() == SyntaxKind::LBrace {
-            diagnostic = diagnostic
-                .with_note("a `{` after a condition starts the body")
-                .with_help("to use a block in the condition, put it in parentheses");
-        }
-        self.report(diagnostic);
+        self.report_with(|p| {
+            let span = p.current_span();
+            let found = p.current().describe();
+            let symbol = &p.text[operator];
+            let diagnostic =
+                Diagnostic::error(format!("expected an expression, found {found}"), span)
+                    .with_label(
+                        p.span(operator),
+                        format!("`{symbol}` needs an expression after it"),
+                    );
+            if p.no_block && p.current() == SyntaxKind::LBrace {
+                diagnostic
+                    .with_note("a `{` after a condition starts the body")
+                    .with_help("to use a block in the condition, put it in parentheses")
+            } else {
+                diagnostic
+            }
+        });
     }
 
     /// An operand and any field accesses after it. Skips, and reports,
@@ -1816,10 +1846,9 @@ impl Parser<'_> {
             } else {
                 let span = self.current_span();
                 let found = self.current().describe();
-                self.report(Diagnostic::error(
-                    format!("expected `from`, found {found}"),
-                    span,
-                ));
+                self.report_with(|_| {
+                    Diagnostic::error(format!("expected `from`, found {found}"), span)
+                });
             }
         } else {
             self.import_path(keyword);
@@ -1877,10 +1906,9 @@ impl Parser<'_> {
             } else {
                 let span = self.current_span();
                 let found = self.current().describe();
-                self.report(Diagnostic::error(
-                    format!("expected `*` after `::`, found {found}"),
-                    span,
-                ));
+                self.report_with(|_| {
+                    Diagnostic::error(format!("expected `*` after `::`, found {found}"), span)
+                });
             }
         }
         if self.current() == K::Ident && self.current_text() == "as" && !self.line_break_before() {
@@ -1899,10 +1927,9 @@ impl Parser<'_> {
         } else {
             let span = self.current_span();
             let found = self.current().describe();
-            self.report(Diagnostic::error(
-                format!("expected a name, found {found}"),
-                span,
-            ));
+            self.report_with(|_| {
+                Diagnostic::error(format!("expected a name, found {found}"), span)
+            });
         }
     }
 
@@ -1920,12 +1947,12 @@ impl Parser<'_> {
         if !is_path_token(self.current()) || self.line_break_before() {
             let span = self.current_span();
             let found = self.current().describe();
-            self.report(
+            self.report_with(|p| {
                 Diagnostic::error(format!("expected a path, found {found}"), span).with_label(
-                    self.span(keyword),
+                    p.span(keyword),
                     "an import names a directory, as in `libs/helpers`",
-                ),
-            );
+                )
+            });
             return;
         }
         self.start(K::ImportPath);
@@ -1984,10 +2011,10 @@ impl Parser<'_> {
         } else {
             let span = self.current_span();
             let found = self.current().describe();
-            self.report(
+            self.report_with(|p| {
                 Diagnostic::error(format!("expected `{{`, found {found}"), span)
-                    .with_label(self.span(keyword), "`impl` needs its methods in braces"),
-            );
+                    .with_label(p.span(keyword), "`impl` needs its methods in braces")
+            });
         }
         self.finish();
         depth
@@ -2031,16 +2058,16 @@ impl Parser<'_> {
                         } else {
                             "an `impl` block"
                         };
-                        parser.report(
+                        parser.report_with(|p| {
                             Diagnostic::error(
                                 format!("{holder} holds only definitions, written with `fn`"),
                                 span,
                             )
                             .with_note(format!(
                                 "found {}, where a definition belongs",
-                                parser.current().describe()
-                            )),
-                        );
+                                p.current().describe()
+                            ))
+                        });
                         parser.skip_rest_of_statement();
                     }
                     if parser.index == before {
@@ -2087,10 +2114,10 @@ impl Parser<'_> {
         } else {
             let span = self.current_span();
             let found = self.current().describe();
-            self.report(
+            self.report_with(|p| {
                 Diagnostic::error(format!("expected a name, found {found}"), span)
-                    .with_label(self.span(keyword), "`fn` names the function it defines"),
-            );
+                    .with_label(p.span(keyword), "`fn` names the function it defines")
+            });
         }
         let mut depth = 0;
         if self.current() == K::Lt {
@@ -2101,10 +2128,10 @@ impl Parser<'_> {
         } else if !self.too_deep {
             let span = self.current_span();
             let found = self.current().describe();
-            self.report(
+            self.report_with(|_| {
                 Diagnostic::error(format!("expected `(`, found {found}"), span)
-                    .with_note("a function's parameters are in parentheses, even if it has none"),
-            );
+                    .with_note("a function's parameters are in parentheses, even if it has none")
+            });
         }
         match self.current() {
             K::Colon => {
@@ -2134,10 +2161,10 @@ impl Parser<'_> {
         } else if needs_body {
             let span = self.current_span();
             let found = self.current().describe();
-            self.report(
+            self.report_with(|p| {
                 Diagnostic::error(format!("expected `{{`, found {found}"), span)
-                    .with_label(self.span(keyword), "`fn` needs a body in braces"),
-            );
+                    .with_label(p.span(keyword), "`fn` needs a body in braces")
+            });
         }
         self.finish();
         depth + 1
@@ -2216,10 +2243,12 @@ impl Parser<'_> {
                         kind if is_closing(kind) => break,
                         kind => {
                             let span = parser.current_span();
-                            parser.report(Diagnostic::error(
-                                format!("expected `,` or `)`, found {}", kind.describe()),
-                                span,
-                            ));
+                            parser.report_with(|_| {
+                                Diagnostic::error(
+                                    format!("expected `,` or `)`, found {}", kind.describe()),
+                                    span,
+                                )
+                            });
                             parser.bump_error();
                         }
                     }
@@ -2556,10 +2585,12 @@ impl Parser<'_> {
                 kind if is_closing(kind) => break,
                 kind => {
                     let span = self.current_span();
-                    self.report(Diagnostic::error(
-                        format!("expected `,` or `)`, found {}", kind.describe()),
-                        span,
-                    ));
+                    self.report_with(|_| {
+                        Diagnostic::error(
+                            format!("expected `,` or `)`, found {}", kind.describe()),
+                            span,
+                        )
+                    });
                     self.bump_error();
                 }
             }
@@ -2613,14 +2644,16 @@ impl Parser<'_> {
     #[cold]
     fn missing_field_name(&mut self, dot: SyntaxKind, found: SyntaxKind) {
         let span = self.current_span();
-        self.report(Diagnostic::error(
-            format!(
-                "expected a field name after {}, found {}",
-                dot.describe(),
-                found.describe()
-            ),
-            span,
-        ));
+        self.report_with(|_| {
+            Diagnostic::error(
+                format!(
+                    "expected a field name after {}, found {}",
+                    dot.describe(),
+                    found.describe()
+                ),
+                span,
+            )
+        });
         // A number in a field's place, as in `a.1`, is taken with the
         // error rather than reported again.
         if matches!(found, SyntaxKind::IntNumber | SyntaxKind::FloatNumber)
@@ -2714,12 +2747,12 @@ impl Parser<'_> {
     /// field, never a binding.
     fn dollar(&mut self) {
         let span = self.current_span();
-        self.report(
+        self.report_with(|_| {
             Diagnostic::error("a computed name can only name a field", span)
                 .with_note(
                     "`$` computes a field's name from a string, where a field is read, as in `obj.$key`, or declared, as in `$key = 1`",
-                ),
-        );
+                )
+        });
         self.start(SyntaxKind::Error);
         self.bump();
         match self.current() {
@@ -2761,10 +2794,12 @@ impl Parser<'_> {
             } else {
                 let span = self.current_span();
                 let found = self.current().describe();
-                self.report(Diagnostic::error(
-                    format!("expected a member's name after `::`, found {found}"),
-                    span,
-                ));
+                self.report_with(|_| {
+                    Diagnostic::error(
+                        format!("expected a member's name after `::`, found {found}"),
+                        span,
+                    )
+                });
                 break;
             }
         }
@@ -2823,10 +2858,12 @@ impl Parser<'_> {
         if operand.is_none() && !self.too_deep {
             let span = self.current_span();
             let found = self.current().describe();
-            self.report(Diagnostic::error(
-                format!("expected an expression after {symbol}, found {found}"),
-                span,
-            ));
+            self.report_with(|_| {
+                Diagnostic::error(
+                    format!("expected an expression after {symbol}, found {found}"),
+                    span,
+                )
+            });
         }
         self.finish();
         operand.unwrap_or(0) + 1
@@ -2842,7 +2879,7 @@ impl Parser<'_> {
         } else {
             format!("expected an expression, found {}", kind.describe())
         };
-        self.report(Diagnostic::error(message, self.span(range)));
+        self.report_with(|p| Diagnostic::error(message, p.span(range)));
 
         self.start(SyntaxKind::Error);
         loop {
@@ -2879,14 +2916,16 @@ impl Parser<'_> {
         let range = self.current_range();
         if let Err(error) = parse_number(self.current_text()) {
             let at = error.range + range.start();
-            let mut diagnostic = Diagnostic::error(error.message, self.span(at));
-            if at != range {
-                diagnostic = diagnostic.with_label(self.span(range), "in this number");
-            }
-            if let Some(help) = error.help {
-                diagnostic = diagnostic.with_help(help);
-            }
-            self.report(diagnostic);
+            self.report_with(|p| {
+                let mut diagnostic = Diagnostic::error(error.message, p.span(at));
+                if at != range {
+                    diagnostic = diagnostic.with_label(p.span(range), "in this number");
+                }
+                if let Some(help) = error.help {
+                    diagnostic = diagnostic.with_help(help);
+                }
+                diagnostic
+            });
         }
     }
 
@@ -2920,28 +2959,26 @@ impl Parser<'_> {
                 K::StringClose => {
                     let close = self.current_range();
                     if close.len() > quotes {
-                        self.report(
+                        self.report_with(|p| {
                             Diagnostic::error(
                                 "this string closes with more quotes than it opens with",
-                                self.span(close),
+                                p.span(close),
                             )
-                            .with_label(self.span(open), "it opens here")
+                            .with_label(p.span(open), "it opens here")
                             .with_help(
                                 "to end the text with a quote, escape it as `\\\"`, \
                                  or open and close the string with more quotes",
-                            ),
-                        );
+                            )
+                        });
                     }
                     self.bump();
                     break;
                 }
                 _ => {
-                    self.report(
-                        Diagnostic::error("this string is never closed", self.span(open))
-                            .with_note(
-                                "a string can span lines, so it runs to the end of the file",
-                            ),
-                    );
+                    self.report_with(|p| {
+                        Diagnostic::error("this string is never closed", p.span(open))
+                            .with_note("a string can span lines, so it runs to the end of the file")
+                    });
                     break;
                 }
             }
@@ -2955,18 +2992,20 @@ impl Parser<'_> {
         let start = self.current_range().start();
         for error in check_text(self.current_text()) {
             let span = self.span(error.range + start);
-            let mut diagnostic = Diagnostic::error(error.message, span);
-            if let Some(help) = error.help {
-                diagnostic = diagnostic.with_help(help);
-            }
-            if let Some(fix) = error.fix {
-                diagnostic = if fix.certain {
-                    diagnostic.with_suggestion(fix.message, span, fix.replacement)
-                } else {
-                    diagnostic.with_possible_suggestion(fix.message, span, fix.replacement)
-                };
-            }
-            self.report(diagnostic);
+            self.report_with(|_| {
+                let mut diagnostic = Diagnostic::error(error.message, span);
+                if let Some(help) = error.help {
+                    diagnostic = diagnostic.with_help(help);
+                }
+                if let Some(fix) = error.fix {
+                    diagnostic = if fix.certain {
+                        diagnostic.with_suggestion(fix.message, span, fix.replacement)
+                    } else {
+                        diagnostic.with_possible_suggestion(fix.message, span, fix.replacement)
+                    };
+                }
+                diagnostic
+            });
         }
     }
 
@@ -2985,11 +3024,11 @@ impl Parser<'_> {
         if inner.is_none() {
             let span = self.current_span();
             let found = self.current().describe();
-            self.report(
+            self.report_with(|p| {
                 Diagnostic::error(format!("expected an expression, found {found}"), span)
-                    .with_label(self.span(open), "this `{` starts an interpolation")
-                    .with_help("to write a brace in a string, double it: `{{`"),
-            );
+                    .with_label(p.span(open), "this `{` starts an interpolation")
+                    .with_help("to write a brace in a string, double it: `{{`")
+            });
         }
         self.close(open, SyntaxKind::InterpClose);
         self.finish();
@@ -3016,10 +3055,10 @@ impl Parser<'_> {
         };
         if end.is_none() && !self.too_deep {
             if inclusive {
-                self.report(
-                    Diagnostic::error("`..=` needs an end", self.span(operator))
-                        .with_note("`..=` includes its end, so it must have one"),
-                );
+                self.report_with(|p| {
+                    Diagnostic::error("`..=` needs an end", p.span(operator))
+                        .with_note("`..=` includes its end, so it must have one")
+                });
             } else if !self.in_index {
                 self.expected_operand(operator);
             }
@@ -3054,7 +3093,7 @@ impl Parser<'_> {
                 kind if is_closing(kind) => break,
                 K::Comma => {
                     let span = self.current_span();
-                    self.report(Diagnostic::error("expected an item, found `,`", span));
+                    self.report_with(|_| Diagnostic::error("expected an item, found `,`", span));
                     self.bump_error();
                     continue;
                 }
@@ -3076,24 +3115,26 @@ impl Parser<'_> {
                 kind if is_closing(kind) => break,
                 kind if starts_expression(kind) || kind == K::Dot3 => {
                     let at = self.span(TextRange::empty(TextSize::new(self.offset)));
-                    self.report(
+                    self.report_with(|p| {
                         Diagnostic::error(
                             format!("expected `,` or `]`, found {}", kind.describe()),
-                            self.current_span(),
+                            p.current_span(),
                         )
                         .with_possible_suggestion(
                             "to separate the items, add a `,`",
                             at,
                             ",",
-                        ),
-                    );
+                        )
+                    });
                 }
                 kind => {
                     let span = self.current_span();
-                    self.report(Diagnostic::error(
-                        format!("expected `,` or `]`, found {}", kind.describe()),
-                        span,
-                    ));
+                    self.report_with(|_| {
+                        Diagnostic::error(
+                            format!("expected `,` or `]`, found {}", kind.describe()),
+                            span,
+                        )
+                    });
                     self.bump_error();
                 }
             }
@@ -3125,10 +3166,10 @@ impl Parser<'_> {
         if inner.is_none() {
             let span = self.current_span();
             let found = self.current().describe();
-            self.report(
+            self.report_with(|p| {
                 Diagnostic::error(format!("expected an index, found {found}"), span)
-                    .with_label(self.span(open), "this `[` needs an index after it"),
-            );
+                    .with_label(p.span(open), "this `[` needs an index after it")
+            });
         }
         self.close(open, SyntaxKind::RBracket);
         self.finish();
@@ -3193,10 +3234,10 @@ impl Parser<'_> {
         } else if !self.too_deep {
             let span = self.current_span();
             let found = self.current().describe();
-            self.report(
+            self.report_with(|p| {
                 Diagnostic::error(format!("expected `in`, found {found}"), span)
-                    .with_label(self.span(keyword), "`for` names what it takes, then `in`"),
-            );
+                    .with_label(p.span(keyword), "`for` names what it takes, then `in`")
+            });
             // Take what follows as what is iterated, so that it is not
             // reported again.
             if starts_expression(self.current())
@@ -3236,10 +3277,9 @@ impl Parser<'_> {
             _ => {
                 let span = self.current_span();
                 let found = self.current().describe();
-                self.report(Diagnostic::error(
-                    format!("expected a name or a pattern, found {found}"),
-                    span,
-                ));
+                self.report_with(|_| {
+                    Diagnostic::error(format!("expected a name or a pattern, found {found}"), span)
+                });
                 0
             }
         }
@@ -3259,13 +3299,13 @@ impl Parser<'_> {
                     K::Semicolon => parser.bump(),
                     K::Comma => {
                         let span = parser.current_span();
-                        parser.report(
+                        parser.report_with(|_| {
                             Diagnostic::error(
                                 "the names in an object pattern are separated by `;`, not `,`",
                                 span,
                             )
-                            .with_suggestion("use `;`", span, ";"),
-                        );
+                            .with_suggestion("use `;`", span, ";")
+                        });
                         parser.bump_error();
                     }
                     kind if kind.is_name() => {
@@ -3274,10 +3314,10 @@ impl Parser<'_> {
                         parser.finish();
                         if parser.current() == K::Colon {
                             let span = parser.current_span();
-                            parser.report(
+                            parser.report_with(|_| {
                                 Diagnostic::error("a field cannot be renamed in a pattern", span)
-                                    .with_note("an object pattern names the fields it takes"),
-                            );
+                                    .with_note("an object pattern names the fields it takes")
+                            });
                             parser.skip_rest_of_statement();
                         } else {
                             parser.end_of_statement();
@@ -3285,10 +3325,12 @@ impl Parser<'_> {
                     }
                     kind => {
                         let span = parser.current_span();
-                        parser.report(Diagnostic::error(
-                            format!("expected a field's name, found {}", kind.describe()),
-                            span,
-                        ));
+                        parser.report_with(|_| {
+                            Diagnostic::error(
+                                format!("expected a field's name, found {}", kind.describe()),
+                                span,
+                            )
+                        });
                         if is_closing(kind) {
                             break;
                         }
@@ -3329,30 +3371,34 @@ impl Parser<'_> {
                             } else {
                                 let span = parser.current_span();
                                 let found = parser.current().describe();
-                                parser.report(Diagnostic::error(
-                                    format!("expected a name after `...`, found {found}"),
-                                    span,
-                                ));
+                                parser.report_with(|_| {
+                                    Diagnostic::error(
+                                        format!("expected a name after `...`, found {found}"),
+                                        span,
+                                    )
+                                });
                             }
                             parser.finish();
                             if let Some(first) = rest {
-                                parser.report(
+                                parser.report_with(|p| {
                                     Diagnostic::error(
                                         "a list pattern can only have one `...`",
-                                        parser.span(dots),
+                                        p.span(dots),
                                     )
-                                    .with_label(parser.span(first), "the first is here"),
-                                );
+                                    .with_label(p.span(first), "the first is here")
+                                });
                             }
                             rest = Some(dots);
                         }
                         _ => {
                             let before = parser.index;
                             if let Some(first) = rest {
-                                parser.report(Diagnostic::error(
-                                    "`...` takes the items left, so it must come last",
-                                    parser.span(first),
-                                ));
+                                parser.report_with(|p| {
+                                    Diagnostic::error(
+                                        "`...` takes the items left, so it must come last",
+                                        p.span(first),
+                                    )
+                                });
                                 rest = None;
                             }
                             deepest = deepest.max(parser.pattern());
@@ -3367,10 +3413,12 @@ impl Parser<'_> {
                         kind if is_closing(kind) => break,
                         kind => {
                             let span = parser.current_span();
-                            parser.report(Diagnostic::error(
-                                format!("expected `,` or `]`, found {}", kind.describe()),
-                                span,
-                            ));
+                            parser.report_with(|_| {
+                                Diagnostic::error(
+                                    format!("expected `,` or `]`, found {}", kind.describe()),
+                                    span,
+                                )
+                            });
                             parser.bump_error();
                         }
                     }
@@ -3406,10 +3454,10 @@ impl Parser<'_> {
             } else {
                 let span = self.current_span();
                 let found = self.current().describe();
-                self.report(
+                self.report_with(|p| {
                     Diagnostic::error(format!("expected `{{`, found {found}"), span)
-                        .with_label(self.span(keyword), "`match` needs arms in braces after it"),
-                );
+                        .with_label(p.span(keyword), "`match` needs arms in braces after it")
+                });
             }
         }
         self.finish();
@@ -3431,10 +3479,10 @@ impl Parser<'_> {
                 }
                 K::Comma => {
                     let span = self.current_span();
-                    self.report(
+                    self.report_with(|_| {
                         Diagnostic::error("arms are separated by `;`, not `,`", span)
-                            .with_suggestion("use `;`", span, ";"),
-                    );
+                            .with_suggestion("use `;`", span, ";")
+                    });
                     self.bump_error();
                     continue;
                 }
@@ -3461,10 +3509,9 @@ impl Parser<'_> {
             } else if self.index != before {
                 let span = self.current_span();
                 let found = self.current().describe();
-                self.report(Diagnostic::error(
-                    format!("expected `=>`, found {found}"),
-                    span,
-                ));
+                self.report_with(|_| {
+                    Diagnostic::error(format!("expected `=>`, found {found}"), span)
+                });
                 self.skip_rest_of_statement();
             }
             self.finish();
@@ -3487,18 +3534,18 @@ impl Parser<'_> {
         self.value(operator.range);
         self.finish();
         let end = TextSize::new(self.offset);
-        self.report(
+        self.report_with(|p| {
             Diagnostic::error("an arm's value cannot be an assignment", operator)
                 .with_note("an arm's value is an expression; an assignment is a statement")
                 .with_edits(
                     "to change a binding, put the assignment in braces",
                     vec![
-                        Edit::new(self.span(TextRange::empty(start)), "{ "),
-                        Edit::new(self.span(TextRange::empty(end)), " }"),
+                        Edit::new(p.span(TextRange::empty(start)), "{ "),
+                        Edit::new(p.span(TextRange::empty(end)), " }"),
                     ],
                     Applicability::Certain,
-                ),
-        );
+                )
+        });
     }
 
     /// The condition after `keyword`, in which a `{` starts the body.
@@ -3526,12 +3573,12 @@ impl Parser<'_> {
         let span = self.current_span();
         let found = self.current().describe();
         let symbol = &self.text[keyword];
-        self.report(
+        self.report_with(|p| {
             Diagnostic::error(format!("expected `{{`, found {found}"), span).with_label(
-                self.span(keyword),
+                p.span(keyword),
                 format!("`{symbol}` needs a block after it"),
-            ),
-        );
+            )
+        });
         0
     }
 
@@ -3655,23 +3702,25 @@ impl Parser<'_> {
             K::LBrace if !self.no_block => self.object_type(),
             K::LParen => self.paren_or_callable_type(checkpoint),
             _ => {
-                let span = self.current_span();
-                let found = self.current().describe();
-                let mut diagnostic =
-                    Diagnostic::error(format!("expected a type, found {found}"), span);
-                if let Some(after) = after {
-                    let symbol = &self.text[after];
-                    diagnostic = diagnostic.with_label(
-                        self.span(after),
-                        format!("`{symbol}` needs a type after it"),
-                    );
-                }
-                if self.no_block && self.current() == K::LBrace {
-                    diagnostic = diagnostic
-                        .with_note("a `{` after a condition starts the body")
-                        .with_help("to test against an object type, put the test in parentheses");
-                }
-                self.report(diagnostic);
+                self.report_with(|p| {
+                    let span = p.current_span();
+                    let found = p.current().describe();
+                    let mut diagnostic =
+                        Diagnostic::error(format!("expected a type, found {found}"), span);
+                    if let Some(after) = after {
+                        let symbol = &p.text[after];
+                        diagnostic = diagnostic
+                            .with_label(p.span(after), format!("`{symbol}` needs a type after it"));
+                    }
+                    if p.no_block && p.current() == K::LBrace {
+                        diagnostic = diagnostic
+                            .with_note("a `{` after a condition starts the body")
+                            .with_help(
+                                "to test against an object type, put the test in parentheses",
+                            );
+                    }
+                    diagnostic
+                });
                 return None;
             }
         };
@@ -3720,10 +3769,12 @@ impl Parser<'_> {
                 kind => {
                     let span = self.current_span();
                     let closer = self.closer.map_or("`)`", SyntaxKind::describe);
-                    self.report(Diagnostic::error(
-                        format!("expected `,` or {closer}, found {}", kind.describe()),
-                        span,
-                    ));
+                    self.report_with(|_| {
+                        Diagnostic::error(
+                            format!("expected `,` or {closer}, found {}", kind.describe()),
+                            span,
+                        )
+                    });
                     self.bump_error();
                 }
             }
@@ -3760,13 +3811,13 @@ impl Parser<'_> {
                         }
                         K::Comma => {
                             let span = parser.current_span();
-                            parser.report(
+                            parser.report_with(|_| {
                                 Diagnostic::error(
                                     "the fields of an object type are separated by `;`, not `,`",
                                     span,
                                 )
-                                .with_suggestion("use `;`", span, ";"),
-                            );
+                                .with_suggestion("use `;`", span, ";")
+                            });
                             parser.bump_error();
                         }
                         kind if kind.is_name() => {
@@ -3781,22 +3832,24 @@ impl Parser<'_> {
                             } else {
                                 let span = parser.current_span();
                                 let found = parser.current().describe();
-                                parser.report(
+                                parser.report_with(|_| {
                                     Diagnostic::error(format!("expected `:`, found {found}"), span)
                                         .with_note(
                                             "each field of an object type is written `name: Type`",
-                                        ),
-                                );
+                                        )
+                                });
                             }
                             parser.finish();
                             parser.end_of_statement();
                         }
                         kind => {
                             let span = parser.current_span();
-                            parser.report(Diagnostic::error(
-                                format!("expected a field's name, found {}", kind.describe()),
-                                span,
-                            ));
+                            parser.report_with(|_| {
+                                Diagnostic::error(
+                                    format!("expected a field's name, found {}", kind.describe()),
+                                    span,
+                                )
+                            });
                             if is_closing(kind) {
                                 break;
                             }
@@ -3834,11 +3887,11 @@ impl Parser<'_> {
             } else {
                 let span = self.current_span();
                 let found = self.current().describe();
-                self.report(
+                self.report_with(|_| {
                     Diagnostic::error(format!("expected `:`, found {found}"), span).with_note(
                         "a type for other fields is written `[Key]: Type`, as in `[String]: Int`",
-                    ),
-                );
+                    )
+                });
             }
         }
         self.finish();
@@ -3946,10 +3999,9 @@ impl Parser<'_> {
         if inner.is_none() {
             let span = self.current_span();
             let found = self.current().describe();
-            self.report(Diagnostic::error(
-                format!("expected an expression, found {found}"),
-                span,
-            ));
+            self.report_with(|_| {
+                Diagnostic::error(format!("expected an expression, found {found}"), span)
+            });
         }
         self.close(open, SyntaxKind::RParen);
         self.finish();
@@ -3985,7 +4037,9 @@ impl Parser<'_> {
         } else {
             format!("expected {}, found {}", closer.describe(), kind.describe())
         };
-        self.report(Diagnostic::error(message, span).with_label(self.span(open), "to close this"));
+        self.report_with(|p| {
+            Diagnostic::error(message, span).with_label(p.span(open), "to close this")
+        });
         if kind == SyntaxKind::Eof {
             return;
         }
