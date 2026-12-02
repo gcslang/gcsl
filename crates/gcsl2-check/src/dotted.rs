@@ -230,6 +230,10 @@ impl Checker<'_> {
         let typed = self.dotted_value(statement);
         let slot = typed.node.map(|node| self.slot(node));
         let head = dotted.names[0].clone();
+        if let Some(group) = groups.get(&head) {
+            let first = group.span;
+            self.note_dotted_part(Span::new(self.file, dotted.first), &head, first);
+        }
         let Some(group) = groups.get_mut(&head) else {
             return;
         };
@@ -268,6 +272,7 @@ impl Checker<'_> {
             ty_binding: None,
             attached: None,
         });
+        self.note_binding(id, false);
         self.declare_name(head.clone(), id, group.private);
         if !group.private {
             self.add_field(head, id, group.span);

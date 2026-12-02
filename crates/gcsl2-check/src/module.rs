@@ -1221,6 +1221,7 @@ impl Checker<'_> {
             ty_binding: None,
             attached: None,
         });
+        self.note_binding(id, false);
         self.imported.insert(id, imported);
         self.declare_name(name, id, private);
         id
@@ -1376,6 +1377,10 @@ impl Checker<'_> {
             _ => return None,
         };
         self.scopes.bindings[id.0].read = true;
+        if self.recorder.is_some() {
+            let span = self.span(name.syntax());
+            self.note_occurrence(span, id, crate::facts::Access::Read);
+        }
         Some(unit)
     }
 

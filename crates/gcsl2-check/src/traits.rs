@@ -1606,19 +1606,33 @@ impl Checker<'_> {
         name_ref: &NameRef,
         span: Span,
     ) -> Option<Typed> {
+        let name_span = self.span(name_ref.syntax());
         if let Ty::Exact(inner) = &object.ty
-            && let Some(typed) = self.static_member(inner, name, span)
+            && let Some(typed) = self.static_member(inner, name, span, name_span)
         {
             return Some(typed);
         }
         // A value whose type is a trait, or a type parameter or an enum
         // bounded by one, has the trait's members, whatever its `impl`s.
         if let Some((trait_def, ty)) = self.trait_member(&object.ty, name) {
+            self.note_trait_member(name_span, &trait_def, name);
             return self.trait_method_value(object, name, &trait_def, ty, span);
         }
         match self.find_methods(&object.ty, name, &|_| true) {
             Lookup::None => self.read_field(object, name, name_ref, span),
-            Lookup::Found(candidates) => self.method_value(object, name, &candidates, span),
+            Lookup::Found(candidates) => {
+                // One method found while checking, not while running.
+                if let [
+                    Candidate {
+                        source: MethodSource::Def(def),
+                        ..
+                    },
+                ] = candidates[..]
+                {
+                    self.note_def_use(name_span, def);
+                }
+                self.method_value(object, name, &candidates, span)
+            }
             Lookup::Partial(lacking) => {
                 let name_span = self.span(name_ref.syntax());
                 let diagnostic = Diagnostic::error(
@@ -1724,9 +1738,9 @@ impl Checker<'_> {
         self.report(diagnostic);
     }
 
-    /// `ty.name`, where `ty` is a type: its `static fn` of that name, if it
-    /// has one.
-    fn static_member(&mut self, ty: &Ty, name: &str, span: Span) -> Option<Typed> {
+    /// `ty.name`, where `ty` is a type, read at `span`, with `name` at
+    /// `name_span`: its `static fn` of that name, if it has one.
+    fn static_member(&mut self, ty: &Ty, name: &str, span: Span, name_span: Span) -> Option<Typed> {
         let found = self.statics.get(name)?.iter().find_map(|&position| {
             let info = &self.impls[position];
             if info.broken || !self.visible(info) {
@@ -1743,6 +1757,7 @@ impl Checker<'_> {
             info.ty.substitute(&map).same_as(ty).then_some((def, map))
         });
         let (def, map) = found?;
+        self.note_def_use(name_span, def);
         let Some((node, function)) = self.method_ref(def, None, span) else {
             return Some(Typed::ERROR);
         };

@@ -1222,6 +1222,7 @@ impl Checker<'_> {
             ty_binding: None,
             attached: None,
         });
+        self.note_binding(id, true);
         self.declare_name(name.clone(), id, local);
         let scope = self.scopes.current();
         scope.declared.push(id);
@@ -1548,6 +1549,7 @@ impl Checker<'_> {
             ty_binding: None,
             attached: None,
         });
+        self.note_binding(id, true);
         self.declare_name(name, id, true);
         self.scopes.current().declared.push(id);
     }
@@ -1577,6 +1579,7 @@ impl Checker<'_> {
             self.unknown_name(&target, &name);
             return;
         };
+        self.note_occurrence(target_span, id, crate::facts::Access::Write);
         // A built-in type is the language's, declared nowhere that could
         // say `mut`, wherever it is changed from.
         let built_in = self.place_of(id).is_none();
@@ -2264,7 +2267,9 @@ impl Checker<'_> {
         };
         if let Some(imported) = self.imported.get(&id).cloned() {
             self.scopes.bindings[id.0].read = true;
-            return self.imported_value(imported, span);
+            let typed = self.imported_value(imported, span);
+            self.note_imported_use(span, id);
+            return typed;
         }
         self.read_binding(id, Some(found), &name, span)
     }
@@ -2278,6 +2283,7 @@ impl Checker<'_> {
         name: &str,
         span: Span,
     ) -> Typed {
+        self.note_occurrence(span, id, crate::facts::Access::Read);
         if let Some(found) = found {
             self.warn_if_spread_differs(name, id, found, span);
         }

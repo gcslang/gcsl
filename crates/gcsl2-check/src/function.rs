@@ -613,6 +613,7 @@ impl Checker<'_> {
                 ty_binding: None,
                 attached: None,
             });
+            self.note_binding(binding, false);
             let at = self.span(def.syntax());
             self.def_at.insert(at, DefId(self.defs.len()));
             self.defs.push(Def {
@@ -660,6 +661,7 @@ impl Checker<'_> {
             ty_binding: None,
             attached: None,
         });
+        self.note_binding(binding, false);
         let at = self.span(def.syntax());
         self.def_at.insert(at, DefId(self.defs.len()));
         self.defs.push(Def {
@@ -949,6 +951,12 @@ impl Checker<'_> {
             binding.current.read |= current_read;
         }
         self.excused.extend(answer.excused.iter().copied());
+        // What it learned, as what it reports, is the program's too.
+        if let Some(recorder) = &mut self.recorder
+            && let Some(facts) = answer.facts()
+        {
+            recorder.taken.insert(id.0, facts.clone());
+        }
         self.propagate_throws();
         true
     }
@@ -1242,6 +1250,7 @@ impl Checker<'_> {
             ty_binding: None,
             attached: None,
         });
+        self.note_binding(binding, false);
         self.defs.push(Def {
             syntax: crate::Place::new(self.file, syntax.syntax()),
             throws_written: syntax.throws().is_some(),
@@ -1823,7 +1832,14 @@ impl Checker<'_> {
                 };
                 if let Some(pattern) = param.pattern() {
                     let binding = BindingId(this.scopes.bindings.len());
+                    if let Some(recorder) = &mut this.recorder {
+                        recorder.declaring =
+                            Some((crate::facts::Role::Parameter, param.ty().is_none()));
+                    }
                     this.declare_pattern(&pattern, Some(slot), value_ty);
+                    if let Some(recorder) = &mut this.recorder {
+                        recorder.declaring = None;
+                    }
                     this.callables
                         .last_mut()
                         .expect("this callable")
@@ -1874,6 +1890,20 @@ impl Checker<'_> {
                 .last_mut()
                 .expect("the callable's own context")
                 .carried = carried;
+            if this.recorder.is_some()
+                && let Some(def) = spec.def
+            {
+                let defaults = params
+                    .iter()
+                    .map(|param| {
+                        param
+                            .default()
+                            .map(|default| default.syntax().text().to_string().into())
+                    })
+                    .collect();
+                let binding = this.defs[def.0].binding();
+                this.note_defaults(binding, defaults);
+            }
 
             // Its type is known now if its result's is written, so that it
             // can call itself.
@@ -1996,6 +2026,14 @@ impl Checker<'_> {
             None => {
                 let result = Ty::union(exits.iter().map(|exit| exit.ty.clone()));
                 self.report_implicit_conflicts(&result, spec.span);
+                // A tool can show it after the parameters.
+                if self.recorder.is_some()
+                    && let Some(params) = &spec.params
+                {
+                    let end = params.syntax().text_range().end();
+                    let at = Span::new(self.file, gcsl2_diagnostics::TextRange::empty(end));
+                    self.note_result(at, &result);
+                }
                 result
             }
         };
@@ -2585,6 +2623,16 @@ impl Checker<'_> {
         let outer_method_callee = std::mem::replace(&mut self.method_callee, method_callee);
         let callee = self.expr(&callee_expr);
         self.method_callee = outer_method_callee;
+        if self.recorder.is_some() {
+            let named = match &callee_expr {
+                Expr::Name(name) => Some(name.syntax().text_range()),
+                Expr::Field(field) => field.field().map(|name| name.syntax().text_range()),
+                _ => None,
+            };
+            if let Some(range) = named {
+                self.note_call(Span::new(self.file, range));
+            }
+        }
         self.callee_binding = match &callee_expr {
             Expr::Name(name) => name
                 .text()
