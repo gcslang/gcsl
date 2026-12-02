@@ -12,6 +12,7 @@ mod eval;
 mod float;
 mod graph;
 mod host;
+mod identity;
 mod int;
 pub mod ir;
 mod key;
@@ -27,6 +28,7 @@ pub use eval::{MAX_CALL_DEPTH, evaluate};
 pub use float::Float;
 pub use graph::Graph;
 pub use host::{ExternValue, HostData, Identity};
+pub use identity::CodeIdentities;
 pub use int::{Int, MAX_INT_BITS};
 pub use key::{Key, KeyFilter, written_name};
 #[cfg(feature = "count-cells")]

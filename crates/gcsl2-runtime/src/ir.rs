@@ -98,6 +98,11 @@ impl BodyId {
     /// in a builder, the first fragment's.
     pub const ROOT: BodyId = BodyId(0);
 
+    /// The body at `index` among a fragment's bodies.
+    pub(crate) fn new(index: usize) -> Self {
+        Self(u32::try_from(index).expect("fewer than 2 ** 32 bodies"))
+    }
+
     /// Its position among the bodies, which are numbered in the order they
     /// are begun.
     pub fn index(self) -> usize {
@@ -110,6 +115,11 @@ impl BodyId {
 pub struct FragmentId(u32);
 
 impl FragmentId {
+    /// The fragment at `index` among a program's.
+    pub(crate) fn new(index: usize) -> Self {
+        Self(u32::try_from(index).expect("fewer than 2 ** 32 fragments"))
+    }
+
     /// Its position among the program's fragments.
     pub fn index(self) -> usize {
         self.0 as usize
@@ -337,6 +347,12 @@ impl Body {
     /// For a function's body, how the function is called.
     pub fn shape(&self) -> Option<&CallShape> {
         self.shape.as_deref()
+    }
+
+    /// For an instance of a lambda checked at each call, the body that
+    /// stands for the lambda.
+    pub(crate) fn instance_of(&self) -> Option<BodyId> {
+        self.instance_of
     }
 }
 
@@ -1368,6 +1384,11 @@ impl Fragment {
         &self.bodies[id.index()]
     }
 
+    /// How many bodies it has.
+    pub(crate) fn body_count(&self) -> usize {
+        self.bodies.len()
+    }
+
     /// Whether node `id`'s value, computed in full, can fail.
     pub fn node_fails(&self, id: NodeId) -> bool {
         self.fails[id.0 as usize]
@@ -1594,6 +1615,11 @@ impl Program {
     /// as a value refers to.
     pub fn type_def(&self, index: u32) -> &crate::types::TypeDef {
         &self.types[index as usize]
+    }
+
+    /// The type declarations of the table, each at its index.
+    pub(crate) fn type_defs(&self) -> &[crate::types::TypeDef] {
+        &self.types
     }
 
     /// The operation `id` identifies in the table.
