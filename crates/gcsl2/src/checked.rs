@@ -82,6 +82,23 @@ impl Question<Env> for Program {
     fn recover(&self, _: &Cycle) -> Self::Answer {
         unreachable!("the program a request loaded asks for nothing")
     }
+
+    /// The same program, loaded again by a request after no edit, or
+    /// after an edit to a file it does not load: the same units, with the
+    /// same trees, the same prelude and the same flag. Then what it
+    /// declares, and each definition's answer, is known still.
+    fn same(old: &Self::Answer, new: &Self::Answer) -> bool {
+        match (old, new) {
+            (None, None) => true,
+            (Some(old), Some(new)) => {
+                old.analyze == new.analyze
+                    && old.prelude.0 == new.prelude.0
+                    && Arc::ptr_eq(&old.prelude.1, &new.prelude.1)
+                    && old.modules.same(&new.modules)
+            }
+            _ => false,
+        }
+    }
 }
 
 impl Input<Env> for Program {}

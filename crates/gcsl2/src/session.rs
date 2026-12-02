@@ -650,4 +650,6 @@ const _: () = {
 };
 
 #[cfg(test)]
+mod reuse;
+#[cfg(test)]
 mod tests;

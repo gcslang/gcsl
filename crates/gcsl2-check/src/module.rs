@@ -271,6 +271,37 @@ impl Modules {
         self.targets.insert(path, target);
     }
 
+    /// Whether `other` is the same program as this: the same units, with
+    /// the same files, whose syntax trees are the same trees, not equal
+    /// ones, the same declarations and shares, imports that lead to the
+    /// same units, and files found in the same order. Comparing trees by
+    /// identity costs one comparison of addresses a file.
+    pub fn same(&self, other: &Self) -> bool {
+        fn same_arc<T: PartialEq>(a: Option<&Arc<T>>, b: Option<&Arc<T>>) -> bool {
+            match (a, b) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+                _ => false,
+            }
+        }
+        self.units.len() == other.units.len()
+            && self.units.iter().zip(&other.units).all(|(a, b)| {
+                a.name == b.name
+                    && a.parent == b.parent
+                    && a.directory == b.directory
+                    && same_arc(a.declarations.as_ref(), b.declarations.as_ref())
+                    && same_arc(a.shared.as_ref(), b.shared.as_ref())
+                    && a.files.len() == b.files.len()
+                    && a.files.iter().zip(&b.files).all(|(a, b)| {
+                        a.file == b.file
+                            && a.prelude == b.prelude
+                            && std::ptr::eq(&**a.parse.green(), &**b.parse.green())
+                    })
+            })
+            && self.targets == other.targets
+            && (Arc::ptr_eq(&self.order, &other.order) || self.order.0 == other.order.0)
+    }
+
     /// The unit the import path written at `path` leads to, if it leads to
     /// one.
     pub fn target(&self, path: Span) -> Option<UnitId> {
