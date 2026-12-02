@@ -13,7 +13,9 @@
 //! top-level definitions alone, on the host's threads. For a tool,
 //! [`classify`] says whether a file is a member of a module's directory or
 //! stands alone, and [`check_file`] checks a file that stands alone, as
-//! running it would, without running it.
+//! running it would, without running it. [`analyze_module`] and
+//! [`analyze_file`] check as [`check_module`] and [`check_file`] do and
+//! keep what checking learned, for a language server: see [`Analysis`].
 //!
 //! Files are read and parsed as questions with remembered answers, which
 //! the front end is being rebuilt around: see [`gcsl2_engine`] and
