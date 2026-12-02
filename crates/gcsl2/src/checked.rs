@@ -10,25 +10,28 @@
 //!   program's code, on any thread.
 //! - [`CheckDefinition`]: a top-level definition, checked alone from what
 //!   the program declares by a computation of its own: see
-//!   [`gcsl2_check::Declared::check_definition`]. Its answer is its type
-//!   and what is reported in it, or nothing if it cannot be checked alone
-//!   yet. Definitions checked at once on several threads give the same
-//!   answers as on one.
+//!   [`gcsl2_check::Declared::check_definition`]. Its answer is its type,
+//!   what is reported in it, and its body, in a fragment of its own, or
+//!   nothing if it cannot be checked alone yet. Definitions checked at once
+//!   on several threads give the same answers as on one.
 //!
-//! [`check_definitions`](crate::check_definitions) asks them, for each
-//! top-level definition of a module at once, as jobs. Checking a program
-//! is still one computation, [`gcsl2_check::check_program`], on the
-//! calling thread, which does not read these answers: its definitions
-//! read from them is the next part of step 8.
+//! A run, and [`check_module`](crate::check_module), ask them for every
+//! top-level definition of the program at once, as jobs
+//! ([`declare_and_answer`]), and then check the rest of the program on the
+//! calling thread, from what the program declares, taking each
+//! definition's answer rather than checking it again, and linking its
+//! fragment into the program: see [`gcsl2_check::Answers`].
+//! [`check_definitions`](crate::check_definitions) asks them alone.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use gcsl2_check::{CheckedDefinition, Declared, Definition, Modules};
+use gcsl2_check::{Answers, CheckedDefinition, Declared, Definition, Modules};
 use gcsl2_diagnostics::FileId;
-use gcsl2_engine::{CutShort, Cx, Cycle, Input, Question};
+use gcsl2_engine::{CutShort, Cx, Cycle, Input, Jobs, Question};
 use gcsl2_syntax::Parse;
 
-use crate::files::Env;
+use crate::files::{Env, Front};
 
 /// The program a request loaded: an input, which the request gives once
 /// it has loaded the program, before anything asks what it declares.
@@ -107,6 +110,32 @@ impl Question<Env> for CheckDefinition {
     fn recover(&self, _: &Cycle) -> Self::Answer {
         unreachable!("checking a definition alone asks only for what the program declares")
     }
+}
+
+/// Gives the engine the program a request loaded, and asks it what the
+/// program declares, and for every top-level definition's answer, as jobs
+/// that `jobs` runs: so that a request checks the program from them,
+/// taking each definition's answer rather than checking it again. Each is
+/// remembered, for any other request to the program.
+pub(crate) fn declare_and_answer(
+    front: &mut Front,
+    jobs: &dyn Jobs,
+    loaded: Loaded,
+) -> (Arc<Declared>, Arc<dyn Answers>) {
+    front.set(&Program, Some(Arc::new(loaded)));
+    let declared = front.ask(&ProgramDeclared);
+    let questions: Vec<CheckDefinition> = declared
+        .definitions()
+        .into_iter()
+        .map(CheckDefinition)
+        .collect();
+    let answers = front.ask_all(jobs, &questions);
+    let answers: HashMap<Definition, Arc<CheckedDefinition>> = questions
+        .into_iter()
+        .zip(answers)
+        .filter_map(|(question, answer)| Some((question.0, answer?)))
+        .collect();
+    (declared, Arc::new(answers))
 }
 
 #[cfg(test)]

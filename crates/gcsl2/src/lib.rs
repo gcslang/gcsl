@@ -93,7 +93,12 @@ pub fn run_file(
 }
 
 /// Runs the file at `path` as [`run_file`] does, parsing the files of each
-/// directory it loads as jobs that `jobs` runs.
+/// directory it loads, and checking each top-level definition of the
+/// program alone, as jobs that `jobs` runs. The rest of the program, its
+/// top-level statements, is then checked on the calling thread, taking
+/// each definition's answer rather than checking it again, and the
+/// definitions' bodies are linked into the program: see
+/// `docs/design/checker-on-the-engine.md`.
 ///
 /// # Errors
 ///
@@ -105,7 +110,7 @@ pub fn run_file_with(
     jobs: &dyn Jobs,
     path: &Path,
 ) -> std::io::Result<Outcome> {
-    let front = files::Front::new(files::Env::new(host, options.clone(), sources));
+    let mut front = files::Front::new(files::Env::new(host, options.clone(), sources));
     let loaded = match load::load(&front, jobs, path) {
         Ok(loaded) => loaded,
         Err(error) => {
@@ -121,15 +126,18 @@ pub fn run_file_with(
             diagnostics.extend(file.parse.diagnostics().iter().cloned());
         }
     }
-    let checked = gcsl2_check::check_program(
-        loaded.modules,
-        loaded.entry,
-        loaded.file,
-        (prelude_file, &prelude),
+    let (declared, answers) = checked::declare_and_answer(
+        &mut front,
+        jobs,
+        checked::Loaded {
+            modules: loaded.modules,
+            prelude: (prelude_file, prelude),
+        },
     );
-    diagnostics.extend(checked.diagnostics);
+    let checked = declared.check_program(loaded.entry, loaded.file, Some(answers));
     let mut order = loaded.order;
     order.push(prelude_file);
+    diagnostics.extend(checked.diagnostics);
     Ok(finish(diagnostics, &order, checked.program))
 }
 
@@ -303,12 +311,13 @@ pub struct CheckedModule {
 /// Nothing is run.
 ///
 /// This is what checking a module in continuous integration, or in an
-/// editor, needs. The module's directories are listed, and its files read
-/// and parsed, as jobs that `jobs` runs. Its directories are then checked
-/// as one program, as if one file read every directory, on the calling
-/// thread: checking them as jobs needs the checker to answer questions of
-/// its own, which is the next step of the plan for moving it onto the
-/// engine.
+/// editor, needs. The module's directories are listed, its files read and
+/// parsed, and each top-level definition checked alone, as jobs that
+/// `jobs` runs. Its directories are then checked as one program, as if one
+/// file read every directory, on the calling thread, taking each
+/// definition's answer rather than checking it again. Checking the
+/// directories' top-level statements as jobs too is step 9 of the plan for
+/// moving the checker onto the engine.
 ///
 /// # Errors
 ///
@@ -320,7 +329,7 @@ pub fn check_module(
     jobs: &dyn Jobs,
     path: &Path,
 ) -> std::io::Result<CheckedModule> {
-    let front = files::Front::new(files::Env::new(host, options.clone(), sources));
+    let mut front = files::Front::new(files::Env::new(host, options.clone(), sources));
     let top = module_top(&front, path)?;
     let loaded = load::load_module(&front, jobs, &top);
     let (prelude_file, prelude) = files::language_prelude(&front);
@@ -331,13 +340,23 @@ pub fn check_module(
             diagnostics.extend(file.parse.diagnostics().iter().cloned());
         }
     }
-    diagnostics.extend(gcsl2_check::check_units(
-        loaded.modules,
-        &loaded.units,
-        (prelude_file, &prelude),
-    ));
     let mut order = loaded.order;
     order.push(prelude_file);
+    let any_file = loaded
+        .units
+        .iter()
+        .any(|unit| !loaded.modules.unit(*unit).files.is_empty());
+    if any_file {
+        let (declared, answers) = checked::declare_and_answer(
+            &mut front,
+            jobs,
+            checked::Loaded {
+                modules: loaded.modules,
+                prelude: (prelude_file, prelude),
+            },
+        );
+        diagnostics.extend(declared.check_units(&loaded.units, Some(answers)));
+    }
     sort_diagnostics(&mut diagnostics, &order);
     Ok(CheckedModule { top, diagnostics })
 }
