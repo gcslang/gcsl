@@ -27,6 +27,8 @@ mod declared;
 mod files;
 mod host;
 mod load;
+#[cfg(test)]
+mod memory;
 mod units;
 
 use std::path::{Path, PathBuf};
@@ -66,6 +68,16 @@ impl Outcome {
 /// top-level definition alone, as an answer of a request's engine, and
 /// the rest of the program from those answers. See [`run_file_with`].
 pub fn run(sources: &mut SourceMap, name: &str, text: &str) -> Outcome {
+    let checked = check_text(sources, name, text);
+    finish(checked.diagnostics, checked.program)
+}
+
+/// Checks `text`, a file's contents, as [`run`] does, adding it to
+/// `sources` as `name`: the program, its type, and every problem found,
+/// parsing's included, in the order they are shown. Nothing else of the
+/// check is kept: the request's engine, what it declared and its answers
+/// are dropped.
+fn check_text(sources: &mut SourceMap, name: &str, text: &str) -> gcsl2_check::Checked {
     let file = sources.add(name, text);
     let parse = gcsl2_syntax::parse(file, text);
     let mut front = files::Front::new(files::Env::new(
@@ -96,11 +108,12 @@ pub fn run(sources: &mut SourceMap, name: &str, text: &str) -> Outcome {
             prelude: (prelude_file, prelude),
         },
     );
-    let checked = declared.check_program(unit, file, Some(&answers));
+    let mut checked = declared.check_program(unit, file, Some(&answers));
     let mut diagnostics = parse.diagnostics().to_vec();
-    diagnostics.extend(checked.diagnostics);
+    diagnostics.append(&mut checked.diagnostics);
     sort_diagnostics(&mut diagnostics, &[prelude_file, file]);
-    finish(diagnostics, checked.program)
+    checked.diagnostics = diagnostics;
+    checked
 }
 
 /// Runs the file at `path`, which `host` supplies with the module it is

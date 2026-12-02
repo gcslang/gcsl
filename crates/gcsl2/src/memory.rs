@@ -1,13 +1,20 @@
 //! What checking leaves alive once its result is dropped.
 //!
 //! A host keeps one process running for many requests, so whatever a check
-//! declares must be freed with its result. A type that refers to itself
-//! makes a cycle of references, which must be broken: see `ty::Meanings`.
+//! declares must be freed with its result, and with the request's engine,
+//! what it declared and the answers it holds. A type that refers to itself
+//! makes a cycle of references, which must be broken: see
+//! `gcsl2_check::ty::Meanings`.
+//!
+//! Moved from `gcsl2-check`, whose `check` it used, so that it checks as
+//! every request does: see [`check_text`].
 
 use std::sync::{Arc, Weak};
 
-use gcsl2_check::{PRELUDE, Ty, TypeDef, check};
-use gcsl2_diagnostics::FileId;
+use gcsl2_check::{Ty, TypeDef};
+use gcsl2_diagnostics::SourceMap;
+
+use crate::check_text;
 
 /// Every declaration named in `ty`, its type arguments and its meaning,
 /// each once.
@@ -42,11 +49,7 @@ fn declarations(ty: &Ty, found: &mut Vec<Arc<TypeDef>>) {
 /// how many of the declarations its type names are still alive once the
 /// result of checking is dropped.
 fn left_alive(text: &str) -> usize {
-    let prelude_file = FileId::from_index(0);
-    let prelude = gcsl2_syntax::parse(prelude_file, PRELUDE);
-    let file = FileId::from_index(1);
-    let parse = gcsl2_syntax::parse(file, text);
-    let checked = check(file, &parse, (prelude_file, &prelude));
+    let checked = check_text(&mut SourceMap::new(), "input", text);
     assert!(
         checked.diagnostics.is_empty(),
         "`{text}` gave {:?}",
@@ -128,6 +131,19 @@ fn a_distinct_type_that_refers_to_itself_is_freed_with_the_check() {
     assert_eq!(
         left_alive(
             "type Chain = distinct { next: List<Chain> }\nlet c = Chain{ next = [Chain{ next = [] }] }\nc"
+        ),
+        0
+    );
+}
+
+/// A type that refers to itself, declared in a top-level definition's
+/// body, so by its answer, which the request's engine kept, and named by
+/// its inferred result, is freed with the check.
+#[test]
+fn a_type_an_answer_declared_is_freed_with_the_check() {
+    assert_eq!(
+        left_alive(
+            "fn make() { type Node = { next: List<Node> }\nlet n: Node = { next = [] }\nn }\nmake()"
         ),
         0
     );

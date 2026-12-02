@@ -1,10 +1,17 @@
 //! GCSL 2's type checker.
 //!
-//! [`check`] gives every expression of a syntax tree a type, resolves every
+//! Checking gives every expression of a program a type, resolves every
 //! name to the binding it refers to, reports what does not fit, and lowers
-//! the tree to an [`ir::Program`] in which every operation is resolved to
-//! the types it works on. A program is only produced when there are no
+//! the program to an [`ir::Program`] in which every operation is resolved
+//! to the types it works on. A program is only produced when there are no
 //! errors, so the runtime can rely on it.
+//!
+//! A program is checked from answers: what it declares ([`Declared`]),
+//! each top-level definition checked alone
+//! ([`Declared::check_definition`]), and the rest checked from those
+//! ([`Declared::check_program`], [`Declared::check_units`]). The `gcsl2`
+//! crate asks for these as questions of its engine, which answers each
+//! once, on any thread; this crate does not depend on the engine.
 //!
 //! An expression that is already wrong, because of a syntax error or an
 //! error in its operands, has the type [`Ty::Error`]. Operators accept it
@@ -105,51 +112,6 @@ pub struct Checked {
     pub diagnostics: Vec<Diagnostic>,
 }
 
-/// Checks `parse`, the tree parsed from `file`, and lowers it to a
-/// program. `prelude` is the file [`PRELUDE`] is in, and the tree parsed
-/// from it, which every file sees: the language needs it, for `Error` and
-/// its members, `ToString` and the rest.
-///
-/// A file is a block: its value is an object of the fields it declares,
-/// unless it declares none and ends in an expression, whose value it is.
-///
-/// The tree may hold syntax errors. They are not reported again: they only
-/// produce [`Ty::Error`] here. A block with a syntax error in it may have
-/// lost the code that uses or changes its bindings, so its bindings are
-/// not reported as unused or unchanged.
-///
-/// It is checked as every program is, from answers, here without an
-/// engine: the file is declared ([`Declared`]), each top-level definition
-/// is checked alone, in the order declared, taking those answered before
-/// it ([`Declared::check_definition`]), and the file is checked from
-/// those answers ([`Declared::check_program`]). The `gcsl2` crate does the
-/// same with an engine, which answers each definition once, on any
-/// thread.
-pub fn check(file: FileId, parse: &Parse, prelude: (FileId, &Parse)) -> Checked {
-    let mut modules = Modules::new();
-    let unit = modules.add(Unit {
-        name: String::new(),
-        files: vec![UnitFile {
-            file,
-            parse: parse.clone(),
-            prelude: None,
-        }],
-        parent: None,
-        directory: false,
-        declarations: None,
-        shared: None,
-    });
-    let declared = Arc::new(Declared::new(modules, prelude));
-    let mut answers: HashMap<Definition, Arc<CheckedDefinition>> = HashMap::new();
-    for definition in declared.definitions() {
-        // A map of answers never stops giving them.
-        if let Ok(Some(answer)) = declared.check_definition(definition, Some(&answers)) {
-            answers.insert(definition, Arc::new(answer));
-        }
-    }
-    declared.check_program(unit, file, Some(&answers))
-}
-
 /// What a program declares: the language's prelude, and every unit's
 /// types, definitions, `impl`s and top-level imports, with what each trait
 /// means and the `impl`s indexed by what they give. It is made once, and
@@ -206,19 +168,28 @@ pub struct Declared {
 }
 
 impl Declared {
-    /// Declares `modules`, which every file of sees the language's
-    /// `prelude`, as for [`check`]. What it declares depends on the
-    /// program alone, not on which file a request starts in.
+    /// Declares `modules`, every file of which sees the language's
+    /// prelude: `prelude` is the file [`PRELUDE`] is in, and the tree parsed
+    /// from it, which the language needs, for `Error` and its members,
+    /// `ToString` and the rest. What it declares depends on the program
+    /// alone, not on which file a request starts in.
     pub fn new(modules: Modules, prelude: (FileId, &Parse)) -> Self {
         Checker::start(modules, prelude).into_declared()
     }
 
     /// Checks the program, whose value is that of `file`, a file of unit
-    /// `entry`, and lowers it, as [`check`] does one file: see
-    /// [`module`](crate::module). Each top-level definition that `answers`
-    /// has an answer for is taken from it, not checked again, and its body
-    /// is linked into the program; one it has none for is checked here:
-    /// see [`Answers`].
+    /// `entry`, and lowers it: see [`module`](crate::module). Each
+    /// top-level definition that `answers` has an answer for is taken from
+    /// it, not checked again, and its body is linked into the program; one
+    /// it has none for is checked here: see [`Answers`].
+    ///
+    /// A file is a block: its value is an object of the fields it declares,
+    /// unless it declares none and ends in an expression, whose value it is.
+    ///
+    /// The trees may hold syntax errors. They are not reported again: they
+    /// only produce [`Ty::Error`] here. A block with a syntax error in it
+    /// may have lost the code that uses or changes its bindings, so its
+    /// bindings are not reported as unused or unchanged.
     pub fn check_program(
         self: &Arc<Self>,
         entry: UnitId,
