@@ -116,6 +116,7 @@ pub(crate) fn parse(
         closer: None,
         unclosed_indent: None,
         indent_read: Cell::new(None),
+        break_read: Cell::new(None),
         lines_matter: true,
         no_block: false,
         in_index: false,
@@ -154,6 +155,10 @@ struct Parser<'t> {
     /// The indentation [`Parser::line_indent`] last read, and the offset of
     /// the token it read it for.
     indent_read: Cell<Option<(u32, u32)>>,
+    /// What [`Parser::line_break_before`] last read, and the index of the
+    /// token it read it for: the trivia before a token can be long, and
+    /// many brackets left open can each ask of the same token.
+    break_read: Cell<Option<(usize, bool)>>,
     /// Whether a line break can end what is being parsed: true at the top
     /// level and inside `{`, false inside `(`.
     lines_matter: bool,
@@ -601,9 +606,15 @@ impl Parser<'_> {
     /// whether or not it has been added to the tree.
     fn line_break_before(&self) -> bool {
         let (end, _) = self.next_significant();
+        if let Some((at, broken)) = self.break_read.get()
+            && at == end
+        {
+            return broken;
+        }
         let (start, offset) = self.trivia_before();
         let mut continued = false;
         let mut offset = offset as usize;
+        let mut broken = false;
         for token in &self.tokens[start..end] {
             let text = &self.text[offset..offset + token.len as usize];
             offset += token.len as usize;
@@ -612,7 +623,8 @@ impl Parser<'_> {
                 SyntaxKind::Whitespace => {
                     let breaks = line_breaks(text);
                     if breaks > usize::from(continued) {
-                        return true;
+                        broken = true;
+                        break;
                     }
                     if breaks > 0 {
                         continued = false;
@@ -621,7 +633,8 @@ impl Parser<'_> {
                 _ => {}
             }
         }
-        false
+        self.break_read.set(Some((end, broken)));
+        broken
     }
 
     /// Whether the bracket `closer` closes is unfinished: its closer is not
@@ -2308,10 +2321,9 @@ impl Parser<'_> {
         if self.current() == K::LBrace {
             depth = depth.max(self.member_list(false) + 1);
         } else {
-            let span = self.current_span();
-            let found = self.current().describe();
             self.report_with(|p| {
-                Diagnostic::error(format!("expected `{{`, found {found}"), span)
+                let (span, found) = p.expected_place();
+                Diagnostic::error(format!("expected `{{`{found}"), span)
                     .with_label(p.span(keyword), "`impl` needs its methods in braces")
             });
         }
@@ -3807,10 +3819,9 @@ impl Parser<'_> {
                     self.close(open, K::RBrace);
                 }
             } else {
-                let span = self.current_span();
-                let found = self.current().describe();
                 self.report_with(|p| {
-                    Diagnostic::error(format!("expected `{{`, found {found}"), span)
+                    let (span, found) = p.expected_place();
+                    Diagnostic::error(format!("expected `{{`{found}"), span)
                         .with_label(p.span(keyword), "`match` needs arms in braces after it")
                 });
             }
