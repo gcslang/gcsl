@@ -1615,8 +1615,10 @@ fn in_type(anchor: &SyntaxNode, offset: TextSize) -> bool {
             SyntaxKind::IsExpr => return after(&node, SyntaxKind::IsKw),
             SyntaxKind::AscribeExpr => return after(&node, SyntaxKind::Colon),
             SyntaxKind::MatchArm => return before(&node, SyntaxKind::FatArrow),
+            // Its result's type, after `:`, or `->` for an ordered one.
             SyntaxKind::FnDef => {
-                return after(&node, SyntaxKind::Colon) && before(&node, SyntaxKind::LBrace);
+                return (after(&node, SyntaxKind::Colon) || after(&node, SyntaxKind::Arrow))
+                    && before(&node, SyntaxKind::LBrace);
             }
             _ => return false,
         }

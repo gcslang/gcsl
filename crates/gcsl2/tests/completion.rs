@@ -732,10 +732,13 @@ fn later(): Int { 1 }",
             );
         }
     }
-    let asked = one("let n: In‸ = 1");
-    let found = asked.completions();
-    assert_eq!(found.place, Place::TypeName);
-    assert!(offers(&found, "Int"));
+    // A binding's type, and the result's of a definition and of an
+    // ordered one.
+    for text in ["let n: In‸ = 1", "fn f(): In‸ { 1 }", "fn f() -> In‸ { 1 }"] {
+        let found = one(text).completions();
+        assert_eq!(found.place, Place::TypeName, "{text}");
+        assert!(offers(&found, "Int"), "{text}");
+    }
 }
 
 // Arms of a `match` and a `catch`.
@@ -782,6 +785,25 @@ fn f(s: Shape): Int {
     assert!(matches!(found.place, Place::MatchArm { .. }));
     assert_eq!(names(&found.candidates), ["Shape::Rect", "else"]);
     assert_eq!(named(&found, "Shape::Rect").role, Some(Role::EnumMember));
+}
+
+#[test]
+fn a_catch_whose_errors_are_not_known_offers_else() {
+    // A callable in a field whose written type gives no errors throws
+    // `Error`: any.
+    let asked = one("fn f(o: { run: (): Int }): Int {
+    try o.run() catch err {
+        ‸
+    }
+}");
+    let found = asked.completions();
+    assert!(
+        matches!(found.place, Place::CatchArm { .. }),
+        "{:?}",
+        found.place
+    );
+    assert!(offers(&found, "else"), "{:?}", names(&found.candidates));
+    assert!(offers(&found, "Error::Message"));
 }
 
 #[test]
@@ -860,7 +882,10 @@ fn sized(main: &str) -> [(&'static str, String); 4] {
         (
             MOD,
             "type Size = { width: Int; height: Int }
-type Named = trait { fn label(): String }
+type Named = trait {
+    fn label(): String
+    fn shout(): String { \"{this.label()}!\" }
+}
 impl Size {
     fn area(): Int { this.width * this.height }
     static fn unit(): Size { { width = 1; height = 1 } }
@@ -912,6 +937,7 @@ fn members_listed_are_exactly_those_a_lookup_finds() {
         "area",
         "unit",
         "label",
+        "shout",
         "doubled",
         "secret",
         "toString",
@@ -937,7 +963,15 @@ fn members_listed_are_exactly_those_a_lookup_finds() {
         }
         let expected: &[&str] = match receiver {
             // An object has no `toString`.
-            "v" => &["width", "height", "area", "label", "doubled", "debugString"],
+            "v" => &[
+                "width",
+                "height",
+                "area",
+                "label",
+                "shout",
+                "doubled",
+                "debugString",
+            ],
             _ => &["unit"],
         };
         for name in expected {
