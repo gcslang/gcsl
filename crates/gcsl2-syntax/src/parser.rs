@@ -2406,6 +2406,7 @@ impl Parser<'_> {
     fn lambda(&mut self) -> u32 {
         use SyntaxKind as K;
         self.start(K::LambdaExpr);
+        let reported = self.diagnostics.len();
         let mut depth = if self.current() == K::LParen {
             self.param_list()
         } else {
@@ -2420,8 +2421,10 @@ impl Parser<'_> {
             1
         };
         let arrow = self.current_range();
-        self.check_spacing(arrow);
-        self.bump();
+        if !self.lambda_arrow(reported) {
+            self.finish();
+            return depth + 1;
+        }
         self.depth += 1;
         // An assignment to a name can be a body too: `x => total += x`.
         let body = if self.current().is_name() && is_assignment_operator(self.nth(1)) {
@@ -2436,6 +2439,32 @@ impl Parser<'_> {
         depth = depth.max(body.unwrap_or(0));
         self.finish();
         depth + 1
+    }
+
+    /// Takes the `=>` after a lambda's parameters, if it is next. Returns
+    /// whether it was.
+    ///
+    /// The lookahead that found the parameters found a `=>` after them, but
+    /// parsing them can take more than it did: a `(` closed by a bracket of
+    /// another kind is taken to the `)` that closes it, past the `=>`, and
+    /// a block in a default value to its `}`. Either reports an error,
+    /// which explains the missing `=>`, so it is reported only if none was
+    /// since `reported` diagnostics had been.
+    fn lambda_arrow(&mut self, reported: usize) -> bool {
+        if self.current() != SyntaxKind::FatArrow {
+            if self.diagnostics.len() == reported {
+                let span = self.current_span();
+                let found = self.current().describe();
+                self.report_with(|_| {
+                    Diagnostic::error(format!("expected `=>`, found {found}"), span)
+                });
+            }
+            return false;
+        }
+        let arrow = self.current_range();
+        self.check_spacing(arrow);
+        self.bump();
+        true
     }
 
     /// `return` and the value it gives, if one follows on its line.
@@ -2696,6 +2725,7 @@ impl Parser<'_> {
                 let params = (parser.current().is_name() && parser.nth(1) == K::FatArrow)
                     || (parser.current() == K::LParen && parser.parenthesized_params());
                 if params {
+                    let reported = parser.diagnostics.len();
                     depth = if parser.current() == K::LParen {
                         parser.param_list()
                     } else {
@@ -2708,9 +2738,7 @@ impl Parser<'_> {
                         parser.finish();
                         1
                     };
-                    let arrow = parser.current_range();
-                    parser.check_spacing(arrow);
-                    parser.bump();
+                    parser.lambda_arrow(reported);
                 }
                 Some(depth.max(parser.statements()))
             })
