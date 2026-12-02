@@ -209,8 +209,46 @@ parameter of an ordered type must be declared with `->`. A lambda is
 ordered if its body is, and its type says so. A file's top level can be
 ordered without a marker.
 
-The checker checks this, but ordered code isn't yet run in order: an
-ordered function still runs when its result is first needed.
+### How ordered code runs
+
+Each ordered call runs where it is written, in the order written, whether
+or not anything uses its result. In this function, `step("a")` runs, and
+fails, before `step("b")` is reached, though nothing uses either result:
+
+```gcsl
+fn step(name: String) -> Int { throw "{name} failed" }
+
+fn both() -> Int {
+    let _first = step("a")
+    let _second = step("b")
+    1
+}
+```
+
+- **Statements, `let`s, and fields** that are ordered run in the order
+  written. An ordered statement isn't reported as unused, since it runs.
+- **An ordered call inside a larger expression** runs before the
+  expression it is in: the arguments of `f(step("a"), step("b"))` run in
+  order, before the call, whether or not `f` uses them. So do ordered
+  operands, list items, fields of an object, and parts of a string.
+- **An `if`, `match`, loop, or `try` with ordered code in it** runs where
+  it is written. Only the branch or arm chosen runs its ordered code, and a
+  loop runs it once for each iteration, in turn.
+- **The right of `and`, `or`, and `??`** runs its ordered code only if it
+  is needed, and so does a default, only when no argument is given.
+- **A function given to a call-only parameter** runs where the function
+  it is given to calls it. A parameter whose type is ordered, such as
+  `f: (Int) -> {}`, can be given an ordered function, so each call of it
+  runs where it is written too.
+- **Guards and ordered statements** run in one sequence, in the order
+  written. A failed [guard](~gcsl2/language/assertions-and-guards#guards)
+  stops the ordered code after it.
+- **A file's top-level effects** run at most once, before those of any
+  file that mentions it. See
+  [Modules](~gcsl2/language/modules#when-a-file-runs).
+
+The code inside a lambda isn't run where the lambda is written, but where
+it is called. `typeof` never runs its operand.
 
 ## Functions as values
 

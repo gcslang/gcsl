@@ -183,6 +183,11 @@ error: this value is never used
   ╰ note: it has no effect, so it would never be computed
 ```
 
+An ordered statement, such as a call of a function declared with `->`,
+isn't reported: it runs where it is written, whether or not anything uses
+its value. See
+[Unordered and ordered functions](~gcsl2/language/functions#how-ordered-code-runs).
+
 The last expression of a block that declares no fields is its value, and
 isn't reported. In a block that declares fields, the object of its fields is
 its value, so even its last expression is reported.

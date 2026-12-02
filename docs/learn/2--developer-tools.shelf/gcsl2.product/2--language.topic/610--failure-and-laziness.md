@@ -57,6 +57,13 @@ fn fallback(): Int { 0 }
 value = try expensive(2) catch fallback()
 ```
 
+A `try` with ordered code in it, in its body or its `catch`, runs where it
+is written instead, as other ordered code does, and catches the failures
+of the ordered calls in its body. See
+[Unordered and ordered functions](~gcsl2/language/functions#how-ordered-code-runs).
+A `try` around ordered code that can't fail is warned about as any `try`
+around code that can't fail is: its `catch` never runs.
+
 ## A try settles its result before choosing a side
 
 Laziness could let part of a `try`'s result fail after the `try` has chosen
