@@ -490,6 +490,92 @@ mod tests {
         assert_eq!(stops, 3);
     }
 
+    /// `{ for text in texts { write(text) }; write("d"); 0 }`: a loop whose
+    /// body writes each item as a step of its own block, written at 10, a
+    /// step of the program's block before `write("d")`, written at 20.
+    fn loop_of_writes(texts: &[&str]) -> Program {
+        let mut builder = ProgramBuilder::new();
+        let write_fn = declare_write(&mut builder);
+        let texts: Vec<NodeId> = texts
+            .iter()
+            .map(|text| string(&mut builder, text))
+            .collect();
+        let texts = crate::operation::tests::list(&mut builder, &texts);
+        let body = builder.begin_body(1);
+        let text = builder.input(0);
+        let text = builder.add(NodeKind::Load(SlotRef::local(text)), place(0));
+        let written = call(
+            &mut builder,
+            SlotRef {
+                up: 1,
+                slot: write_fn,
+            },
+            &[text],
+            10,
+        );
+        let next = int(&mut builder, 0);
+        let control = ordered(&mut builder, &[written], next);
+        builder.set_entry(body, control);
+        builder.end_body();
+        let each = builder.add(
+            NodeKind::Loop(Box::new(crate::ir::LoopNode {
+                iterate: crate::ir::Iterate::List { positions: false },
+                iterable: Some(texts),
+                body,
+                initial: Vec::new(),
+                control,
+                exits: vec![crate::ir::Exit {
+                    kind: crate::ir::ExitKind::Next,
+                    carried: Vec::new(),
+                    value: None,
+                }],
+                collect: false,
+                returns: false,
+                keys: None,
+            })),
+            place(30),
+        );
+        let d = write(&mut builder, write_fn, 0, "d", 20);
+        let zero = int(&mut builder, 0);
+        let root = ordered(&mut builder, &[each, d], zero);
+        builder.finish(root)
+    }
+
+    #[test]
+    fn a_loop_of_ordered_calls_answered_later_keeps_the_order_written() {
+        // The loop's step is not run ahead of, since the loop has more to
+        // do after each iteration's call; but each iteration's call is a
+        // step of the iteration's own block, which is, so every call is
+        // issued, in the order written, before the run first stops.
+        let (host, _) = writing(1, |_| unreachable!("only `write`"));
+        let value = outcome(loop_of_writes(&["a", "b", "c"]), host.clone()).unwrap();
+        assert_eq!(value.to_string(), "0");
+        let calls = [
+            r#"write("a") #0"#,
+            r#"write("b") #1"#,
+            r#"write("c") #2"#,
+            r#"write("d") #3"#,
+        ];
+        assert_eq!(host.calls(), calls);
+        let (later, stops, overtaken) = answered_later(loop_of_writes(&["a", "b", "c"]), &host);
+        assert_eq!(later.unwrap().to_string(), "0");
+        assert_eq!(stops, 1);
+        assert!(overtaken.is_empty());
+        // An iteration whose call fails later fails the run, with that
+        // call's failure, and overtook the calls of the iterations after it
+        // and of the block.
+        let (host, ids) = writing(1, |_| unreachable!("only `write`"));
+        let at_once = outcome_at_once(loop_of_writes(&["a", "bad", "c"]), &host);
+        assert_eq!(host.calls(), [r#"write("a") #0"#, r#"write("bad") #1"#]);
+        ids.lock().unwrap().clear();
+        let (later, _, overtaken) = answered_later(loop_of_writes(&["a", "bad", "c"]), &host);
+        assert_eq!(compared(&later), compared(&at_once));
+        let ids = ids.lock().unwrap();
+        let texts: Vec<&str> = ids.iter().map(|(text, _)| text.as_str()).collect();
+        assert_eq!(texts, ["a", "bad", "c", "d"]);
+        assert_eq!(overtaken, [ids[2].1, ids[3].1]);
+    }
+
     /// `try { write(first); write("b"); 5 } catch 0`, the calls written at
     /// 10 and 20.
     fn try_of_two_writes(first: &str) -> Program {
