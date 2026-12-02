@@ -156,6 +156,37 @@ fn a_definition_changes_its_identity_with_what_it_does() {
     assert_eq!(identity(&renamed, "f", 0), first, "a parameter renamed");
 }
 
+const NESTED: &str = "\
+fn h(xs: List<Int>): Int {
+    let doubled = for x in xs { x * 2 }
+    let first = try doubled[0] catch 0
+    let picked = match first {
+        0 => 1
+        else => first
+    }
+    let add = (a: Int) => a + picked
+    add(1)
+}
+h([1, 2])
+";
+
+#[test]
+fn a_definition_changes_its_identity_with_what_its_nested_code_does() {
+    // A loop's body, a `try`'s `catch`, an arm of a `match`, and a lambda's
+    // body are bodies or nodes of their own inside the definition.
+    let first = identity(NESTED, "h", 0);
+    assert_eq!(identity(NESTED, "h", 4), first);
+    for (from, to) in [
+        ("x * 2", "x * 3"),
+        ("catch 0", "catch 5"),
+        ("0 => 1", "0 => 2"),
+        ("a + picked", "a - picked"),
+    ] {
+        let changed = NESTED.replace(from, to);
+        assert_ne!(identity(&changed, "h", 0), first, "{from} to {to}");
+    }
+}
+
 #[test]
 fn definitions_that_call_each_other_have_the_same_identities_whichever_is_found_first() {
     // Declared in one order and in the other, so that each is found first

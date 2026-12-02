@@ -20,7 +20,12 @@
 //!   read through a global and one read from a slot around it agree. So a
 //!   change to what code calls, or to a value it captures, changes its
 //!   identity, and moving or adding unrelated declarations, which only
-//!   renumbers the slots and globals around it, does not.
+//!   renumbers the slots and globals around it, does not. A slot that only
+//!   makes a function is encoded as that function, its name and its body's
+//!   identity, and so is every function made, wherever its body was
+//!   made: so a definition checked apart, which reads another through a
+//!   global holding its function, and one checked in place, which makes
+//!   the other's function where it refers to it, agree.
 //! - **A body made inside code**, a function's, a loop's or a `try`'s, is
 //!   encoded by its identity too, which encodes each of its slots, by its
 //!   number, and its entry. A slot of a body is numbered by where it is
@@ -97,14 +102,25 @@ fn fnv1a_128(bytes: &[u8]) -> [u8; 16] {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Item {
     Body(FragmentId, BodyId),
+    /// A loop's body, all of its code, whose entry is the loop's control,
+    /// which the body does not record.
+    Loop(FragmentId, BodyId, NodeId),
     Slot(FragmentId, BodyId, Slot),
 }
 
 impl Item {
     fn body(self) -> (FragmentId, BodyId) {
         match self {
-            Item::Body(fragment, body) | Item::Slot(fragment, body, _) => (fragment, body),
+            Item::Body(fragment, body)
+            | Item::Loop(fragment, body, _)
+            | Item::Slot(fragment, body, _) => (fragment, body),
         }
+    }
+
+    /// Whether all of its body's code is encoded with it, so that a slot
+    /// of the body is encoded by its number.
+    fn is_body(self) -> bool {
+        matches!(self, Item::Body(..) | Item::Loop(..))
     }
 }
 
@@ -182,23 +198,24 @@ impl CodeIdentities {
             let fragment = FragmentId::new(index);
             let code = program.fragment(fragment);
             let mut seen = std::collections::HashSet::from([BodyId::ROOT]);
-            let mut bodies = vec![BodyId::ROOT];
+            // Each body to look in, with a node its body does not record as
+            // its entry: the program's value, a node of its entry's root
+            // body, or a loop's control.
+            let root = (fragment == program.entry()).then(|| program.root());
+            let mut bodies = vec![(BodyId::ROOT, root)];
             let mut next = 0;
-            while let Some(&body) = bodies.get(next) {
+            while let Some(&(body, more)) = bodies.get(next) {
                 next += 1;
                 let of = code.body(body);
-                // The program's value is a node of its entry's root body.
-                let root =
-                    (body == BodyId::ROOT && fragment == program.entry()).then(|| program.root());
                 let mut work: Vec<NodeId> = (of.input_count()..of.slot_count())
                     .filter_map(|slot| of.initializer(Slot::new(slot)))
                     .chain(of.entry_node())
-                    .chain(root)
+                    .chain(more)
                     .collect();
                 work.reverse();
                 while let Some(id) = work.pop() {
                     let kind = &code.node(id).kind;
-                    let made: Vec<BodyId> = match kind {
+                    let made: Vec<(BodyId, Option<NodeId>)> = match kind {
                         NodeKind::Closure {
                             body: function,
                             name,
@@ -207,18 +224,19 @@ impl CodeIdentities {
                             if !seen.contains(function) {
                                 found.push((name.clone(), fragment, *function));
                             }
-                            vec![*function]
+                            vec![(*function, None)]
                         }
-                        NodeKind::Loop(looping) => vec![looping.body],
-                        NodeKind::Try(trying) => {
-                            std::iter::once(trying.body).chain(trying.catch).collect()
-                        }
-                        NodeKind::Specialize { body: instance, .. } => vec![*instance],
+                        NodeKind::Loop(looping) => vec![(looping.body, Some(looping.control))],
+                        NodeKind::Try(trying) => std::iter::once(trying.body)
+                            .chain(trying.catch)
+                            .map(|body| (body, None))
+                            .collect(),
+                        NodeKind::Specialize { body: instance, .. } => vec![(*instance, None)],
                         _ => Vec::new(),
                     };
-                    for made in made {
+                    for (made, more) in made {
                         if seen.insert(made) {
-                            bodies.push(made);
+                            bodies.push((made, more));
                         }
                     }
                     work.extend(kind.operands().rev());
@@ -304,8 +322,12 @@ impl CodeIdentities {
         let mut out = vec![VERSION];
         let mut work = Vec::new();
         match item {
-            Item::Body(fragment, body) => {
+            Item::Body(fragment, body) | Item::Loop(fragment, body, _) => {
                 let code = program.fragment(fragment).body(body);
+                let entry = match item {
+                    Item::Loop(.., control) => Some(control),
+                    _ => code.entry_node(),
+                };
                 out.push(b'B');
                 number(&mut out, code.input_count());
                 flag(&mut out, code.is_method());
@@ -327,10 +349,10 @@ impl CodeIdentities {
                     }
                 }
                 number(&mut out, code.slot_count() - code.input_count());
-                number(&mut out, usize::from(code.entry_node().is_some()));
+                number(&mut out, usize::from(entry.is_some()));
                 // Each slot's initializer, in order, then the entry: pushed
                 // in reverse.
-                work.extend(code.entry_node().map(Work::Node));
+                work.extend(entry.map(Work::Node));
                 for slot in (code.input_count()..code.slot_count()).rev() {
                     let initializer = code
                         .initializer(Slot::new(slot))
@@ -373,14 +395,14 @@ impl CodeIdentities {
     fn slot_ref(&mut self, frame: &mut Frame, slot: SlotRef) {
         let (fragment, body) = frame.item.body();
         // A slot of the body whose code is all encoded here: by its number.
-        if slot.up == 0 && matches!(frame.item, Item::Body(..)) {
-            frame.out.push(b'l');
+        if slot.up == 0 && frame.item.is_body() {
+            frame.out.extend_from_slice(&[11, b'l']);
             number(&mut frame.out, slot.slot.index());
             return;
         }
         let Some(owner) = self.ancestor(fragment, body, slot.up) else {
             // Not made in a body that is known: as it is written.
-            frame.out.push(b'u');
+            frame.out.extend_from_slice(&[11, b'u']);
             number(&mut frame.out, slot.up as usize);
             number(&mut frame.out, slot.slot.index());
             return;
@@ -389,14 +411,42 @@ impl CodeIdentities {
         if code.initializer(slot.slot).is_none() {
             // An input, which whatever runs the body gives: by how far out
             // it is, and its number.
-            frame.out.push(b'p');
+            frame.out.extend_from_slice(&[11, b'p']);
             number(&mut frame.out, slot.up as usize);
             number(&mut frame.out, slot.slot.index());
             return;
         }
+        self.read(frame, fragment, owner, slot.slot);
+    }
+
+    /// Encodes a read of `slot` of `body` of `fragment`, a slot around the
+    /// code of `frame` or a global, by the identity of its initializer. A
+    /// slot that only makes a function, as a definition checked apart is
+    /// read through, is encoded as the function made where it is read,
+    /// which is how a definition checked in place refers to another: so
+    /// the two agree.
+    fn read(&mut self, frame: &mut Frame, fragment: FragmentId, body: BodyId, slot: Slot) {
+        let program = self.program.clone();
+        let code = program.fragment(fragment);
+        let initializer = code
+            .body(body)
+            .initializer(slot)
+            .expect("an input is not read by its identity");
+        if let NodeKind::Closure {
+            body: function,
+            up: 0,
+            name,
+            this: None,
+        } = &code.node(initializer).kind
+        {
+            closure(&mut frame.out, name, false);
+            frame.work.push(Work::Item(Item::Body(fragment, *function)));
+            return;
+        }
+        frame.out.push(11);
         frame
             .work
-            .push(Work::Item(Item::Slot(fragment, owner, slot.slot)));
+            .push(Work::Item(Item::Slot(fragment, body, slot)));
     }
 
     /// The names of the types marks are of, and of the enums, by the
@@ -509,20 +559,13 @@ impl CodeIdentities {
                 out.push(10);
                 nodes(&mut next, &[*left, *right]);
             }
-            NodeKind::Load(slot) => {
-                out.push(11);
-                next.push(Work::Slot(*slot));
-            }
+            // A slot's encoding says how it is read: see `slot_ref`.
+            NodeKind::Load(slot) => next.push(Work::Slot(*slot)),
+            // As a slot around the code is: by the identity of its
+            // initializer.
             NodeKind::Global(global) => {
-                // As a slot around the code is: by the identity of its
-                // initializer.
-                out.push(11);
                 let global = program.global(program.linked(fragment, *global));
-                next.push(Work::Item(Item::Slot(
-                    global.fragment,
-                    BodyId::ROOT,
-                    global.slot,
-                )));
+                self.read(frame, global.fragment, BodyId::ROOT, global.slot);
             }
             NodeKind::Bind(function, this) => {
                 out.push(13);
@@ -603,11 +646,6 @@ impl CodeIdentities {
                     Iterate::String => 4,
                     Iterate::Object => 5,
                 });
-                debug_assert_eq!(
-                    program.fragment(fragment).body(looping.body).entry_node(),
-                    Some(looping.control),
-                    "a loop's control is its body's entry"
-                );
                 number(out, looping.exits.len());
                 for exit in &looping.exits {
                     out.push(match exit.kind {
@@ -640,7 +678,11 @@ impl CodeIdentities {
                 let out = &mut frame.out;
                 flag(out, looping.iterable.is_some());
                 next.extend(looping.iterable.map(Work::Node));
-                next.push(Work::Item(Item::Body(fragment, looping.body)));
+                next.push(Work::Item(Item::Loop(
+                    fragment,
+                    looping.body,
+                    looping.control,
+                )));
                 number(out, looping.initial.len());
                 next.extend(looping.initial.iter().copied().map(Work::Slot));
             }
@@ -791,16 +833,16 @@ impl CodeIdentities {
                 next.push(Work::Node(*function));
                 next.push(Work::Item(Item::Body(fragment, *instance)));
             }
+            // Not by how many bodies out its body was made, which only says
+            // where the values it reads come from: its body's identity
+            // encodes those by their identities.
             NodeKind::Closure {
                 body: function,
-                up,
                 name,
                 this,
+                ..
             } => {
-                out.push(35);
-                text(out, name);
-                number(out, *up as usize);
-                flag(out, this.is_some());
+                closure(out, name, this.is_some());
                 next.push(Work::Item(Item::Body(fragment, *function)));
                 next.extend(this.map(Work::Slot));
             }
@@ -1340,6 +1382,10 @@ fn parents(program: &Program, fragment: FragmentId) -> Vec<Option<BodyId>> {
     // that it is made.
     let mut made: Vec<(BodyId, BodyId, u32)> = Vec::new();
     let mut instances: Vec<(BodyId, BodyId)> = Vec::new();
+    // Each loop's body's control, which the body does not record as its
+    // entry. A loop's body is begun after the body its loop is a node of,
+    // so it is found before its body is looked in.
+    let mut controls: Vec<Option<NodeId>> = vec![None; count];
     for index in 0..count {
         let body = BodyId::new(index);
         let of = code.body(body);
@@ -1352,6 +1398,7 @@ fn parents(program: &Program, fragment: FragmentId) -> Vec<Option<BodyId>> {
             .filter_map(|slot| of.initializer(Slot::new(slot)))
             .chain(of.entry_node())
             .chain(root)
+            .chain(controls[index])
             .collect();
         let mut seen = std::collections::HashSet::new();
         while let Some(id) = work.pop() {
@@ -1360,7 +1407,10 @@ fn parents(program: &Program, fragment: FragmentId) -> Vec<Option<BodyId>> {
             }
             let kind = &code.node(id).kind;
             match kind {
-                NodeKind::Loop(looping) => made.push((looping.body, body, 0)),
+                NodeKind::Loop(looping) => {
+                    made.push((looping.body, body, 0));
+                    controls[looping.body.index()] = Some(looping.control);
+                }
                 NodeKind::Try(trying) => {
                     made.push((trying.body, body, 0));
                     made.extend(trying.catch.map(|catch| (catch, body, 0)));
@@ -1371,9 +1421,6 @@ fn parents(program: &Program, fragment: FragmentId) -> Vec<Option<BodyId>> {
                 _ => {}
             }
             work.extend(kind.operands());
-            if let NodeKind::Loop(looping) = kind {
-                work.push(looping.control);
-            }
         }
     }
     let mut parents: Vec<Option<BodyId>> = vec![None; count];
@@ -1423,6 +1470,15 @@ fn flag(out: &mut Vec<u8>, value: bool) {
 fn text(out: &mut Vec<u8>, value: &str) {
     number(out, value.len());
     out.extend_from_slice(value.as_bytes());
+}
+
+/// Writes the parts of a function made from a body, before the body's
+/// identity: its name, which its debug form shows, and whether it is bound
+/// to an object.
+fn closure(out: &mut Vec<u8>, name: &str, bound: bool) {
+    out.push(35);
+    text(out, name);
+    flag(out, bound);
 }
 
 fn call_shape(out: &mut Vec<u8>, shape: &CallShape) {
