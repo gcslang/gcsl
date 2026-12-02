@@ -377,7 +377,7 @@ pub(crate) struct DefLogged {
     reads: Vec<OuterRead>,
 }
 
-impl Checker {
+impl Checker<'_> {
     /// Where checking definitions has got to. Going back costs only as
     /// much as what changed since, not as much as every definition.
     pub(crate) fn defs_checkpoint(&self) -> DefsCheckpoint {
@@ -866,7 +866,7 @@ impl Checker {
         if self.answering || id.0 >= self.declared_defs || !self.defs[id.0].is_top_level() {
             return false;
         }
-        let Some(answers) = self.answers.clone() else {
+        let Some(answers) = self.answers else {
             return false;
         };
         let Some(answer) = answers.answer(crate::Definition(id.0)) else {

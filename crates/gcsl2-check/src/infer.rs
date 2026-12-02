@@ -37,7 +37,7 @@ use crate::{Checker, Ty, Typed};
 /// and where.
 pub(crate) type Found = HashMap<DeclId, Vec<(Ty, Span)>>;
 
-impl Checker {
+impl Checker<'_> {
     /// The argument at `range`, if it was checked already to work out a
     /// generic call's type arguments.
     pub(crate) fn take_prechecked(&mut self, range: TextRange) -> Option<Typed> {

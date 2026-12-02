@@ -128,7 +128,7 @@ fn is_value_name(name: &SyntaxNode) -> bool {
     }
 }
 
-impl Checker {
+impl Checker<'_> {
     /// `assert condition`, perhaps with a message, or an error to throw in
     /// place of `Error::Assertion`, after a comma.
     pub(crate) fn assert_expr(&mut self, expr: &AssertExpr) -> Typed {

@@ -311,7 +311,7 @@ pub(crate) struct Prelude {
     pub(crate) members: std::collections::HashMap<&'static str, Arc<TypeDef>>,
 }
 
-impl Checker {
+impl Checker<'_> {
     // Traits.
 
     /// Declares the trait `def` declares, whose members `list` holds: its

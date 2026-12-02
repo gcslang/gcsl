@@ -142,7 +142,7 @@ enum Checked {
     Reported,
 }
 
-impl Checker {
+impl Checker<'_> {
     /// Whether a lambda with these parameters, whose types are written in
     /// `params`, `inferred` from their first uses, or given by `expected`,
     /// is checked at each call: whether one of them has no type yet. A

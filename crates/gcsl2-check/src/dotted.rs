@@ -96,7 +96,7 @@ pub(crate) fn dotted_names(statement: &Stmt) -> Option<DottedNames> {
     })
 }
 
-impl Checker {
+impl Checker<'_> {
     /// The dotted bindings among `statements`, each in the file `files`
     /// pairs with it, if they are a unit's, by their first names. A part
     /// whose first name another declaration in the block declares whole is

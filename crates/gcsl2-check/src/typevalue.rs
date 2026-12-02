@@ -30,7 +30,7 @@ use crate::{Checker, Ty, Typed};
 /// place among the declaration's parameters.
 type Params = HashMap<DeclId, u32>;
 
-impl Checker {
+impl Checker<'_> {
     /// `ty` as a value, at `span`: a constant, whose type is the one type
     /// `ty`. An error, having reported it, if `ty` cannot be kept while the
     /// program runs.

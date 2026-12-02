@@ -134,7 +134,7 @@ pub fn run_file_with(
             prelude: (prelude_file, prelude),
         },
     );
-    let checked = declared.check_program(loaded.entry, loaded.file, Some(answers));
+    let checked = declared.check_program(loaded.entry, loaded.file, Some(&answers));
     let mut order = loaded.order;
     order.push(prelude_file);
     diagnostics.extend(checked.diagnostics);
@@ -355,7 +355,7 @@ pub fn check_module(
                 prelude: (prelude_file, prelude),
             },
         );
-        diagnostics.extend(declared.check_units(&loaded.units, Some(answers)));
+        diagnostics.extend(declared.check_units(&loaded.units, Some(&answers)));
     }
     sort_diagnostics(&mut diagnostics, &order);
     Ok(CheckedModule { top, diagnostics })

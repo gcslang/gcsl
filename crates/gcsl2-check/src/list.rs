@@ -11,7 +11,7 @@ use crate::expr::{Operand, Operands};
 use crate::ty::Literal as LiteralTy;
 use crate::{Checker, Ty, Typed};
 
-impl Checker {
+impl Checker<'_> {
     /// `[a, b, ...rest]`. Each item gets a slot of its own, so that it is
     /// computed only if it is needed.
     ///

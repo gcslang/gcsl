@@ -40,7 +40,7 @@ use crate::test::Test;
 use crate::ty::Literal;
 use crate::{Checker, SlotAt, Ty, Typed};
 
-impl Checker {
+impl Checker<'_> {
     /// `match x { T => … }`. Each arm takes the values of its type that no
     /// arm above it took, and the matched value, if it is a name, is
     /// narrowed to them inside the arm. Every value must be taken by some
@@ -432,7 +432,7 @@ enum LoopSpec {
     While { condition: Option<Expr> },
 }
 
-impl Checker {
+impl Checker<'_> {
     /// How many exits the innermost loop has recorded.
     pub(crate) fn exit_count(&self) -> usize {
         self.loops.last().map_or(0, |context| context.exits.len())

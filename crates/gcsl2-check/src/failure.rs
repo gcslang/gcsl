@@ -115,7 +115,7 @@ pub(crate) struct BodyFails {
     pub(crate) outer: bool,
 }
 
-impl Checker {
+impl Checker<'_> {
     /// `Error`, if the prelude has it: any member of it.
     pub(crate) fn error_ty(&self) -> Option<Ty> {
         let error = self.prelude.error.clone()?;

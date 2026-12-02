@@ -62,7 +62,7 @@ pub(crate) fn loses_mark(source: &Ty, target: &Ty) -> bool {
     false
 }
 
-impl Checker {
+impl Checker<'_> {
     /// How to convert a value of type `source`, which fits `target` once
     /// integers are converted to floats, to exactly `target`; `None` if it
     /// needs no converting. If `strip` is not set, objects keep their

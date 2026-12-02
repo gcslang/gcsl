@@ -26,7 +26,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use gcsl2_check::{Answers, CheckedDefinition, Declared, Definition, Modules};
+use gcsl2_check::{CheckedDefinition, Declared, Definition, Modules};
 use gcsl2_diagnostics::FileId;
 use gcsl2_engine::{CutShort, Cx, Cycle, Input, Jobs, Question};
 use gcsl2_syntax::Parse;
@@ -121,7 +121,7 @@ pub(crate) fn declare_and_answer(
     front: &mut Front,
     jobs: &dyn Jobs,
     loaded: Loaded,
-) -> (Arc<Declared>, Arc<dyn Answers>) {
+) -> (Arc<Declared>, HashMap<Definition, Arc<CheckedDefinition>>) {
     front.set(&Program, Some(Arc::new(loaded)));
     let declared = front.ask(&ProgramDeclared);
     let questions: Vec<CheckDefinition> = declared
@@ -135,7 +135,7 @@ pub(crate) fn declare_and_answer(
         .zip(answers)
         .filter_map(|(question, answer)| Some((question.0, answer?)))
         .collect();
-    (declared, Arc::new(answers))
+    (declared, answers)
 }
 
 #[cfg(test)]

@@ -59,7 +59,7 @@ pub(crate) enum Declared {
     Var(Arc<TypeVar>),
 }
 
-impl Checker {
+impl Checker<'_> {
     /// The type declared at `span` as `role`, which `make` makes, given its
     /// identity, the first time it is declared; and whether it was made
     /// now. See the [module documentation](self).
@@ -126,7 +126,7 @@ const BUILTINS: [&str; 10] = [
     "Int", "Float", "Bool", "String", "None", "Any", "Never", "List", "Type", "Range",
 ];
 
-impl Checker {
+impl Checker<'_> {
     /// Declares the built-in types, in the scope that is open, which is the
     /// one around the file's. They are written nowhere: each is given a
     /// place of no length at the start of the prelude's file, `prelude`,

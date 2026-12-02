@@ -328,7 +328,7 @@ impl Scopes {
     }
 }
 
-impl Checker {
+impl Checker<'_> {
     /// Makes `name` refer to binding `id` in the current scope: privately
     /// to the current file if `private` is set and the scope is a unit's.
     /// A name declared in one file of a unit, and publicly in another, is
@@ -376,7 +376,7 @@ impl Checker {
     }
 }
 
-impl Checker {
+impl Checker<'_> {
     /// Checks a block's statements, in a scope already pushed for it. If
     /// `control` is set, the block is where `break` and `continue` can be
     /// used: a loop's body, or a block in one.

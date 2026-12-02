@@ -587,7 +587,7 @@ pub(crate) fn declares_fields(statements: &[Stmt]) -> bool {
     })
 }
 
-impl Checker {
+impl Checker<'_> {
     /// The unit whose scope is at position `index` of the stack, if one is.
     pub(crate) fn unit_at(&self, index: usize) -> Option<UnitId> {
         self.unit_stack

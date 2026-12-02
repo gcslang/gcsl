@@ -239,7 +239,7 @@ impl Declared {
         self: &Arc<Self>,
         entry: UnitId,
         file: FileId,
-        answers: Option<Arc<dyn Answers>>,
+        answers: Option<&dyn Answers>,
     ) -> Checked {
         let mut checker = Checker::over(self, Some(file), false);
         checker.answers = answers;
@@ -251,7 +251,7 @@ impl Declared {
     pub fn check_units(
         self: &Arc<Self>,
         units: &[UnitId],
-        answers: Option<Arc<dyn Answers>>,
+        answers: Option<&dyn Answers>,
     ) -> Vec<Diagnostic> {
         let mut checker = Checker::over(self, None, false);
         checker.answers = answers;
@@ -392,7 +392,7 @@ impl Declared {
 /// Where a computation that checks a program finds the answers for its
 /// top-level definitions, each checked alone: so that it takes them rather
 /// than checking them again. See [`Declared::check_program`].
-pub trait Answers: Send + Sync {
+pub trait Answers {
     /// The answer for `definition`, if it has one: `None` if it cannot be
     /// checked alone, which the program then checks itself.
     fn answer(&self, definition: Definition) -> Option<Arc<CheckedDefinition>>;
@@ -477,7 +477,7 @@ impl CheckedDefinition {
     }
 }
 
-impl Checker {
+impl Checker<'_> {
     /// Checks the program, whose value is that of `file`, a file of unit
     /// `entry`, and lowers it: see [`check_program`].
     fn check_program(mut self, entry: UnitId, file: FileId) -> Checked {
@@ -526,7 +526,7 @@ impl Checker {
     }
 }
 
-impl Checker {
+impl Checker<'_> {
     /// A checker of `modules`, with the prelude and every unit declared,
     /// which starts in the prelude's file and ends there: what it declares
     /// depends on the program alone.
@@ -1062,7 +1062,7 @@ impl Place {
     }
 }
 
-impl Checker {
+impl Checker<'_> {
     /// The statement at `place`, found again in its file's tree.
     ///
     /// # Panics
@@ -1101,7 +1101,7 @@ impl Checker {
 /// A computation that checks code: what the program declares, which it
 /// changes only for itself, and the state of the code it is checking. See
 /// [`Declared`].
-pub(crate) struct Checker {
+pub(crate) struct Checker<'a> {
     /// The program's declarations it started from, if it did not make them
     /// itself: kept while it lasts, since what their types mean is
     /// forgotten when they are dropped.
@@ -1356,7 +1356,7 @@ pub(crate) struct Checker {
     /// Where it finds answers for the program's top-level definitions,
     /// checked alone, to take rather than check them: see
     /// [`Checker::take_answer`].
-    answers: Option<Arc<dyn Answers>>,
+    answers: Option<&'a dyn Answers>,
     /// The answers taken, by the globals that read their definitions,
     /// whose fragments the program is linked with.
     linked: HashMap<gcsl2_runtime::ir::GlobalId, Arc<CheckedDefinition>>,
@@ -1382,7 +1382,7 @@ pub(crate) struct PendingBound {
     span: Span,
 }
 
-impl Checker {
+impl Checker<'_> {
     /// Declares the prelude, which `parse` holds, in a scope of its own,
     /// inside the one that is open: its types, and its `impl`s.
     fn load_prelude(&mut self, file: FileId, parse: &Parse) {

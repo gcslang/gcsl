@@ -11,7 +11,7 @@ use gcsl2_syntax::string::{Cooked, Piece, cook};
 use crate::ty::Literal;
 use crate::{Checker, Ty, Typed};
 
-impl Checker {
+impl Checker<'_> {
     /// A string literal, with its interpolations.
     pub(crate) fn string(&mut self, string: &StringExpr) -> Typed {
         let span = self.span(string.syntax());

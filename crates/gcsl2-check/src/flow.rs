@@ -139,7 +139,7 @@ pub(crate) struct Branch<T> {
     pub(crate) diverges: bool,
 }
 
-impl Checker {
+impl Checker<'_> {
     /// A new version of a binding, of type `ty`, held in `slot`, given at
     /// `span`.
     pub(crate) fn version(&mut self, slot: Option<SlotAt>, ty: Ty, span: Span) -> Version {

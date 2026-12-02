@@ -48,7 +48,7 @@ enum Path {
     Field(Box<Path>, gcsl2_runtime::Key),
 }
 
-impl Checker {
+impl Checker<'_> {
     /// The test of whether the value in `slot` is of type `ty`.
     pub(crate) fn type_test(&mut self, slot: SlotAt, ty: &Ty, span: Span) -> Test {
         // A type that refers to itself through what a test looks at, or that

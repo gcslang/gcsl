@@ -30,7 +30,7 @@ pub(crate) struct Operands {
     pub(crate) right: Operand,
 }
 
-impl Checker {
+impl Checker<'_> {
     /// Checks `expr`. Checking recurses on the thread's stack, as deeply as
     /// the expression nests: see [`Checker::nest`], which bounds it.
     pub(crate) fn expr(&mut self, expr: &Expr) -> Typed {

@@ -101,7 +101,7 @@ pub(crate) fn literal_key(ty: &Ty) -> Option<Ty> {
     }
 }
 
-impl Checker {
+impl Checker<'_> {
     /// `object.name`, read at `span`, if a type for other fields of the
     /// object takes `name`: an optional value, since the object may not
     /// have the field. `None` if none does.
