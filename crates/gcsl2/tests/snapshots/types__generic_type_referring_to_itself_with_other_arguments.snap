@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"type T<X> = { next: T<List<X>>? }\\nlet t: T<Int> = { next = none }\\nt\")"
+---
+error: `T` refers to itself as `T<List<X>>`, but a type that refers to itself must use the same arguments
+  ╭▸ input:1:6
+  │
+1 │ type T<X> = { next: T<List<X>>? }
+  │      ━
+  │
+  ╰ note: each step into it would be a new type, with other arguments, without end

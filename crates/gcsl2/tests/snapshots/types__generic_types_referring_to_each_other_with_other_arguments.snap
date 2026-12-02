@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(\"type A<X> = { b: B<List<X>> }\\ntype B<X> = { a: A<X>? }\\nlet a: A<Int>? = none\\na\")"
+---
+error: `A` refers to itself through `B<List<X>>`, but a type that refers to itself must use the same arguments
+  ╭▸ input:1:6
+  │
+1 │ type A<X> = { b: B<List<X>> }
+  │      ━
+  │
+  ╰ note: each step into it would be a new type, with other arguments, without end

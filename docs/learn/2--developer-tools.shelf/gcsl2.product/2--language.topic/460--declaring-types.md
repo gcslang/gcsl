@@ -95,6 +95,13 @@ A field that can be `none` ends a chain, as in `type Node = { name: String;
 next: Node? }`. A declaration that is only itself, such as
 `type A = A | Int`, has no meaning, and is an error.
 
+A type that takes types must refer to itself with the same arguments, as
+`type Tree<X> = { value: X; children: List<Tree<X>> }` does. In
+`type T<X> = { next: T<List<X>>? }`, each step into `next` would be a new
+type, `T<List<X>>`, then `T<List<List<X>>>`, without end, so the declaration
+is an error. This holds through other declarations too. An argument can
+also be a type that holds none of the parameters, such as `Int`.
+
 A value tested against a type that refers to itself is tested as deep as it
 goes, and a value given one loses the fields it doesn't list at every
 depth.
