@@ -936,7 +936,14 @@ impl Checker<'_> {
             }
             return None;
         };
+        let named = id;
         let id = self.imported_type_binding(id, &text, name_span, report)?;
+        if self.recorder.is_some() {
+            self.note_occurrence(name_span, id, crate::facts::Access::Read);
+            if named != id {
+                self.note_imported_use(name_span, named);
+            }
+        }
         self.scopes.bindings[id.0].read = true;
         let binding = self.scopes.bindings[id.0].ty_binding.clone();
         let wanted = match &binding {

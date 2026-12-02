@@ -159,9 +159,8 @@ fn analyze(dir: &Path, threads: usize) {
     let jobs = Threads(threads);
     let mut sources = SourceMap::new();
     let start = Instant::now();
-    let analysis =
-        gcsl2::analyze_module(&mut sources, Arc::new(Disk), &Options::new(), &jobs, dir)
-            .expect("a module");
+    let analysis = gcsl2::analyze_module(&mut sources, Arc::new(Disk), &Options::new(), &jobs, dir)
+        .expect("a module");
     let took = start.elapsed();
     assert!(
         analysis.diagnostics.is_empty(),

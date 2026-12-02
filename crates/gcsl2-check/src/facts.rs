@@ -259,6 +259,10 @@ pub struct SymbolFact {
     /// What it stands for, if it is another name for something declared
     /// elsewhere: for a name an `import` made, what it imports.
     pub definition: Option<SymbolKey>,
+    /// Whether the computation that gave it declared the symbol, or checked
+    /// it, as one answering for a definition checks that definition: what
+    /// it knows of it, its signature's defaults included, is the most.
+    pub owned: bool,
 }
 
 /// A place where a tool can show a type the code does not write.
@@ -334,6 +338,10 @@ pub struct ProgramFacts {
 /// was.
 type Within = Option<DefId>;
 
+/// The defaults written for each definition's parameters, as written, by
+/// the binding of the definition's name, with where each was found.
+type Defaults = HashMap<BindingId, (Vec<Option<Arc<str>>>, Within)>;
+
 /// What a fact names.
 #[derive(Clone, Debug)]
 enum Target {
@@ -366,7 +374,7 @@ pub(crate) struct Recorder {
     results: HashMap<Span, (Ty, Within)>,
     /// The defaults written for each definition's parameters, by the
     /// binding of the definition's name.
-    defaults: HashMap<BindingId, Vec<Option<Arc<str>>>>,
+    defaults: Defaults,
     /// What the bindings declared now are, if where they are declared says
     /// more than the binding does: a parameter, which may be inferred.
     pub(crate) declaring: Option<(Role, bool)>,
@@ -382,7 +390,9 @@ impl Checker<'_> {
             return None;
         }
         let within = self.checking_definition();
-        self.recorder.as_deref_mut().map(|recorder| (recorder, within))
+        self.recorder
+            .as_deref_mut()
+            .map(|recorder| (recorder, within))
     }
 
     /// Notes that binding `id` was just made. A tool may show its type
@@ -467,8 +477,8 @@ impl Checker<'_> {
     /// Notes the defaults written for the parameters of the definition
     /// whose name's binding is `binding`.
     pub(crate) fn note_defaults(&mut self, binding: BindingId, defaults: Vec<Option<Arc<str>>>) {
-        if let Some((recorder, _)) = self.recording() {
-            recorder.defaults.insert(binding, defaults);
+        if let Some((recorder, within)) = self.recording() {
+            recorder.defaults.insert(binding, (defaults, within));
         }
     }
 
@@ -526,6 +536,7 @@ impl Checker<'_> {
             ty: ty.as_ref().map(|ty| texts.text(ty)),
             type_definition: None,
             definition: None,
+            owned: true,
         }
     }
 
@@ -552,6 +563,7 @@ impl Checker<'_> {
             signature: None,
             type_definition: None,
             definition: None,
+            owned: false,
         };
         self.note_keyed(span, fact);
     }
@@ -583,6 +595,7 @@ impl Checker<'_> {
                 _ => None,
             },
             definition: None,
+            owned: false,
         };
         self.note_keyed(span, fact);
     }
@@ -591,7 +604,13 @@ impl Checker<'_> {
     /// or alias of one, writes its field `name`, if it does: only a type
     /// whose declaration is an object type written out.
     fn declared_field(&self, ty: &Ty, name: &str) -> Option<Span> {
-        let Ty::Named(named) = ty else {
+        // A type parameter's value, as `this` in an `impl`, has its bound's
+        // fields.
+        let mut ty = ty.clone();
+        while let Ty::Var(var) = &ty {
+            ty = var.bound();
+        }
+        let Ty::Named(named) = &ty else {
             return None;
         };
         self.written_fields(&named.def)?
@@ -638,13 +657,15 @@ impl Checker<'_> {
         let Some(TypeBinding::Decl(def)) = &self.scopes.bindings[id.0].ty_binding else {
             return Vec::new();
         };
-        if matches!(def.kind, DefKind::Trait | DefKind::Enum { .. }) || !def.params.is_empty() {
+        if matches!(def.kind, DefKind::Trait | DefKind::Enum { .. }) {
             return Vec::new();
         }
         let Some(fields) = self.written_fields(def) else {
             return Vec::new();
         };
-        let ty = Ty::Named(Arc::new(crate::NamedTy::new(def.clone(), Vec::new())));
+        // A generic type's fields, with its parameters as they are.
+        let params = def.params.iter().map(|var| Ty::Var(var.clone())).collect();
+        let ty = Ty::Named(Arc::new(crate::NamedTy::new(def.clone(), params)));
         fields
             .into_iter()
             .map(|(name, span)| {
@@ -664,6 +685,7 @@ impl Checker<'_> {
                     },
                     ty: field_ty.as_ref().map(|ty| texts.text(ty)),
                     definition: None,
+                    owned: true,
                 }
             })
             .collect()
@@ -679,15 +701,34 @@ impl Checker<'_> {
         let mut occurrences: BTreeMap<SpanKey, OccurrenceFact> = BTreeMap::new();
         let mut hints: BTreeMap<SpanKey, HintFact> = BTreeMap::new();
         let mut definitions: HashMap<BindingId, Target> = recorder.definitions;
+        // What a name an import made stands for, if no read found it: what
+        // the directory it names declares, without checking anything.
+        for (id, ..) in &recorder.bindings {
+            if definitions.contains_key(id) {
+                continue;
+            }
+            if let Some(crate::module::Imported::Name(unit, name)) = self.imported.get(id).cloned()
+                && let Some(target) = self.unit_binding(unit, &name, false)
+            {
+                definitions.insert(*id, Target::Binding(target));
+            }
+        }
         // A binding made again, as one in a body checked again is, has the
         // same key: the last made is what checking settled on.
         for (id, role, hint, owner) in &recorder.bindings {
             if !keep(owner) {
                 continue;
             }
-            let fact = self.binding_fact(*id, *role, &recorder.defaults, &mut definitions, &mut texts);
+            let fact = self.binding_fact(
+                *id,
+                *role,
+                true,
+                &recorder.defaults,
+                &mut definitions,
+                &mut texts,
+            );
             let binding = &self.scopes.bindings[id.0];
-            if declares_name(binding.name_span, &binding.name) {
+            if self.declares_name(binding.name_span, &binding.name) {
                 occurrences.insert(
                     SpanKey::of(binding.name_span),
                     OccurrenceFact {
@@ -733,7 +774,14 @@ impl Checker<'_> {
             }
             let key = match target {
                 Target::Binding(id) => {
-                    let fact = self.binding_fact(*id, None, &recorder.defaults, &mut definitions, &mut texts);
+                    let fact = self.binding_fact(
+                        *id,
+                        None,
+                        false,
+                        &recorder.defaults,
+                        &mut definitions,
+                        &mut texts,
+                    );
                     let key = fact.key.clone();
                     symbols.entry(key.clone()).or_insert(fact);
                     key
@@ -748,6 +796,27 @@ impl Checker<'_> {
                     access: *access,
                 },
             );
+        }
+        // Each definition this computation checked, which it knows best: one
+        // checked again is a binding made again, and the last made wins.
+        let mut checked: Vec<(&BindingId, &Within)> = recorder
+            .defaults
+            .iter()
+            .map(|(id, (_, owner))| (id, owner))
+            .collect();
+        checked.sort_by_key(|(id, _)| id.0);
+        for (id, owner) in checked {
+            if keep(owner) {
+                let fact = self.binding_fact(
+                    *id,
+                    None,
+                    true,
+                    &recorder.defaults,
+                    &mut definitions,
+                    &mut texts,
+                );
+                symbols.insert(fact.key.clone(), fact);
+            }
         }
         for (key, (fact, owner)) in recorder.keyed {
             if keep(&owner) {
@@ -785,7 +854,7 @@ impl Checker<'_> {
             .filter(|(_, (_, owner))| keep(owner))
             .map(|(span, (ty, _))| (SpanKey::of(*span), texts.text(ty)))
             .collect();
-        types.sort_by(|a, b| a.0.cmp(&b.0));
+        types.sort_by_key(|(span, _)| *span);
         Some(Facts {
             occurrences: occurrences.into_values().collect(),
             symbols: symbols.into_values().collect(),
@@ -812,12 +881,14 @@ impl Checker<'_> {
     }
 
     /// What is known about binding `id`, which `role` says what it is if
-    /// where it was made said more than it does.
+    /// where it was made said more than it does, and which this
+    /// computation declared or checked if `owned` is set.
     fn binding_fact(
         &self,
         id: BindingId,
         role: Option<Role>,
-        defaults: &HashMap<BindingId, Vec<Option<Arc<str>>>>,
+        owned: bool,
+        defaults: &Defaults,
         definitions: &mut HashMap<BindingId, Target>,
         texts: &mut Texts,
     ) -> SymbolFact {
@@ -825,9 +896,10 @@ impl Checker<'_> {
         let key = self.binding_key(id);
         let role = role.unwrap_or_else(|| self.binding_role(id));
         let ty = match &binding.ty_binding {
-            Some(TypeBinding::Decl(def)) => {
-                Some(Ty::Named(Arc::new(crate::NamedTy::new(def.clone(), Vec::new()))))
-            }
+            Some(TypeBinding::Decl(def)) => Some(Ty::Named(Arc::new(crate::NamedTy::new(
+                def.clone(),
+                Vec::new(),
+            )))),
             Some(TypeBinding::Plain(ty)) => Some(ty.clone()),
             Some(TypeBinding::List | TypeBinding::Type) => None,
             None => match &binding.written {
@@ -838,7 +910,7 @@ impl Checker<'_> {
         };
         let signature = match &ty {
             Some(Ty::Function(function)) if binding.ty_binding.is_none() => {
-                Some(texts.signature(function, defaults.get(&id)))
+                Some(texts.signature(function, defaults.get(&id).map(|(defaults, _)| defaults)))
             }
             _ => None,
         };
@@ -862,6 +934,7 @@ impl Checker<'_> {
             ty: ty.as_ref().map(|ty| texts.text(ty)),
             signature,
             definition,
+            owned,
             key,
         }
     }
@@ -910,11 +983,15 @@ impl Checker<'_> {
     /// The facts of what the program declares besides its bindings: its
     /// `impl`s, and its traits' members without bodies.
     pub(crate) fn declared_facts(&self, facts: &mut Facts) {
-        let mut texts = Texts::default();
         let mut symbols: BTreeMap<SymbolKey, SymbolFact> = std::mem::take(&mut facts.symbols)
             .into_iter()
             .map(|fact| (fact.key.clone(), fact))
             .collect();
+        let mut occurrences: BTreeMap<SpanKey, OccurrenceFact> =
+            std::mem::take(&mut facts.occurrences)
+                .into_iter()
+                .map(|occurrence| (SpanKey::of(occurrence.span), occurrence))
+                .collect();
         for id in &self.trait_order {
             let Some(info) = self.traits.get(id) else {
                 continue;
@@ -922,12 +999,20 @@ impl Checker<'_> {
             for member in &info.members {
                 if member.default.is_none() {
                     let fact = self.trait_member_fact(member);
+                    occurrences.insert(
+                        SpanKey::of(member.span),
+                        OccurrenceFact {
+                            span: member.span,
+                            symbol: fact.key.clone(),
+                            access: Access::Declaration,
+                        },
+                    );
                     symbols.entry(fact.key.clone()).or_insert(fact);
                 }
             }
         }
         facts.symbols = symbols.into_values().collect();
-        let _ = &mut texts;
+        facts.occurrences = occurrences.into_values().collect();
         for info in self.impls.iter() {
             let implements = info.trait_def.as_ref().and_then(|def| decl_key(def));
             let members = info
@@ -943,7 +1028,10 @@ impl Checker<'_> {
                     };
                     let key = self.binding_key(self.defs[def.0].binding());
                     let member = members.and_then(|info| {
-                        let member = info.members.iter().find(|member| member.name == method.name)?;
+                        let member = info
+                            .members
+                            .iter()
+                            .find(|member| member.name == method.name)?;
                         Some(SymbolKey::At {
                             span: SpanKey::of(member.span),
                             name: member.name.clone(),
@@ -962,12 +1050,28 @@ impl Checker<'_> {
     }
 }
 
-/// Whether `span`, where binding `name` is declared, is its name as
-/// written, and so where a tool shows it declared: a type parameter of an
-/// `impl`, and `This`, are declared at the whole `impl`.
-fn declares_name(span: Span, name: &str) -> bool {
-    let length = usize::from(span.range.len());
-    !span.range.is_empty() && length >= name.len() && length <= name.len() + 2
+impl Checker<'_> {
+    /// Whether `span`, where binding `name` is declared, is its name as
+    /// written, or the last name of a dotted one, and so where a tool
+    /// shows it declared: a type parameter of an `impl`, and `This`, are
+    /// declared at the whole `impl` or at their trait's name.
+    fn declares_name(&self, span: Span, name: &str) -> bool {
+        if span.range.is_empty() {
+            return false;
+        }
+        let Some(root) = self.try_root(span.file) else {
+            return false;
+        };
+        if span.range.end() > root.text_range().end() {
+            return false;
+        }
+        let written = root.text().slice(span.range).to_string();
+        let written = written.trim_matches('`');
+        name == written
+            || name
+                .strip_suffix(written)
+                .is_some_and(|head| head.ends_with('.') || head.ends_with("::"))
+    }
 }
 
 /// The key of the declaration of `def`, if it is written.
@@ -987,8 +1091,14 @@ fn decl_key(def: &crate::TypeDef) -> Option<SymbolKey> {
 /// The declaration of `ty`, if it is a declared type, or one such type or
 /// `none`.
 fn type_definition(ty: &Ty) -> Option<SymbolKey> {
+    // A declared type is its own declaration's, whatever it names: its
+    // members are not unfolded.
+    let members = match ty {
+        Ty::Union(members) => &members[..],
+        _ => std::slice::from_ref(ty),
+    };
     let mut found = None;
-    for member in ty.members().iter() {
+    for member in members {
         match member {
             Ty::None => {}
             Ty::Named(named) if found.is_none() => found = decl_key(&named.def),
@@ -1029,7 +1139,11 @@ impl Texts {
 
     /// The signature of `function`, whose parameters' defaults, as
     /// written, are `defaults`, if they are known.
-    fn signature(&mut self, function: &FnTy, defaults: Option<&Vec<Option<Arc<str>>>>) -> Signature {
+    fn signature(
+        &mut self,
+        function: &FnTy,
+        defaults: Option<&Vec<Option<Arc<str>>>>,
+    ) -> Signature {
         let params: Vec<Param> = function
             .params
             .iter()
@@ -1038,8 +1152,7 @@ impl Texts {
                 name: param.name.clone(),
                 ty: self.text(&param.ty),
                 has_default: param.default,
-                default: defaults
-                    .and_then(|defaults| defaults.get(index).cloned().flatten()),
+                default: defaults.and_then(|defaults| defaults.get(index).cloned().flatten()),
                 rest: param.rest,
                 escaping: param.escaping,
             })
@@ -1070,7 +1183,10 @@ impl Texts {
                     if bound == Ty::Any {
                         var.name.clone()
                     } else {
-                        self.intern(format!("{}: {bound}", gcsl2_syntax::name::display(&var.name)))
+                        self.intern(format!(
+                            "{}: {bound}",
+                            gcsl2_syntax::name::display(&var.name)
+                        ))
                     }
                 })
                 .collect(),
