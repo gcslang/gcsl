@@ -1406,10 +1406,7 @@ impl Checker<'_> {
 
     /// The top unit of the module the file `file` is in, if it is in one.
     fn module_of(&self, file: gcsl2_diagnostics::FileId) -> Option<crate::module::UnitId> {
-        let (mut unit, _) = self
-            .modules
-            .units()
-            .find(|(_, unit)| unit.files.iter().any(|found| found.file == file))?;
+        let mut unit = self.modules.unit_of(file)?;
         while let Some(parent) = self.modules.unit(unit).parent {
             unit = parent;
         }

@@ -177,6 +177,9 @@ pub struct Modules {
     /// The unit each import's path leads to, by where the path is written.
     /// A path that leads nowhere has been reported, and is not here.
     targets: HashMap<Span, UnitId>,
+    /// The unit each file is in, worked out the first time it is asked for
+    /// after the units last changed: see [`Modules::unit_of`].
+    files: std::sync::OnceLock<HashMap<FileId, UnitId>>,
 }
 
 impl Modules {
@@ -193,6 +196,7 @@ impl Modules {
     pub fn add(&mut self, unit: Unit) -> UnitId {
         let id = UnitId(u32::try_from(self.units.len()).expect("fewer than 2 ** 32 units"));
         self.units.push(unit);
+        self.files = std::sync::OnceLock::new();
         id
     }
 
@@ -203,7 +207,20 @@ impl Modules {
 
     /// The unit `id` identifies, to change.
     pub fn unit_mut(&mut self, id: UnitId) -> &mut Unit {
+        self.files = std::sync::OnceLock::new();
         &mut self.units[id.index()]
+    }
+
+    /// The unit `file` is a file of, if it is one's.
+    pub fn unit_of(&self, file: FileId) -> Option<UnitId> {
+        self.files
+            .get_or_init(|| {
+                self.units()
+                    .flat_map(|(id, unit)| unit.files.iter().map(move |found| (found.file, id)))
+                    .collect()
+            })
+            .get(&file)
+            .copied()
     }
 
     /// Every unit, with its identifier.
