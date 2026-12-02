@@ -15,8 +15,14 @@ gcsl2-runtime = { path = "../gcsl2-runtime" }
 gcsl2-syntax = { path = "../gcsl2-syntax" }
 
 [dev-dependencies]
-gcsl2-runtime = { path = "../gcsl2-runtime", features = ["count-cells"] }
 insta = "1.49"
+
+# The memory tests count the lazy values an evaluation keeps. Examples are
+# built with dev-dependencies too, so a build that measures the `scale`
+# example sets `--cfg gcsl2_uncounted` in `RUSTFLAGS`, to run it without
+# counting.
+[target.'cfg(not(gcsl2_uncounted))'.dev-dependencies]
+gcsl2-runtime = { path = "../gcsl2-runtime", features = ["count-cells"] }
 
 [lints]
 workspace = true
