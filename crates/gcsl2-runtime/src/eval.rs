@@ -55,6 +55,41 @@
 //! This relies on one rule: forcing a value is the last thing any task
 //! does, so that a task stopped there is the task that forces it again.
 //! Every caller of [`Machine::force_at`] keeps to it.
+//!
+//! A strand that stops says what it will certainly need when it goes on:
+//! the parts of a value it is computing in full, and the arguments a host
+//! needs before it issues a call ([`Needed`]). Its run computes those on
+//! strands of their own: see [`crate::run`].
+//!
+//! # Ordered calls
+//!
+//! Ordered code is lowered to steps of a block, [`NodeKind::Guarded`], each
+//! a slot the block computes, in the order written, before it gives its
+//! value, which does not use theirs. A program may run ahead of an ordered
+//! call that is still pending (Jack's decision 1 on the plan). So when an
+//! ordered call is answered with a pending result not given yet, and the
+//! strand is computing a step of a block with nothing left to do in that
+//! step but to give the call's result as the step's, the strand does not
+//! stop: the step's work is set aside in its value, as a strand that waits
+//! is cut, the block is given a placeholder for the step's value, and the
+//! block goes on, issuing the ordered calls written after it.
+//!
+//! "Nothing left to do" keeps the main line's numbers in the order the
+//! calls are written: a step that would issue another ordered call once the
+//! result is given, such as one that adds the results of two calls, or a
+//! loop that calls once in each iteration, is not run ahead of, and the
+//! strand waits there as for any result. Whether a step is one is known
+//! only from the tasks between it and the call, so a step not run ahead of
+//! costs only waiting sooner than the program might.
+//!
+//! The step set aside is added to those of the `try` that catches its
+//! failures, or, if none does, to those of the run's main line. A `try`
+//! waits for its steps before it finishes, and so does a run before it
+//! gives its value, so that a call's failure is caught by the `try` it is
+//! written in, however late it arrives. A failure that reaches a `try`
+//! with steps set aside, or the end of a run, waits for them first too,
+//! and if one of them fails, that failure is the one caught, or the run's:
+//! the step was written first. An abort waits for nothing.
 
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -73,7 +108,8 @@ use crate::ir::{
 use crate::key::{Key, KeyFilter};
 use crate::lazy::{Activation, Code, Context, Env, Lazy, RunId, State, capture, catcher, within};
 use crate::operation::{
-    CallId, CallKey, Given, LazyValue, Line, Need, Pending, RawAnswer, RawCall, RawDemand, Settle,
+    CallId, CallKey, Given, LazyValue, Line, Need, Order, Pending, RawAnswer, RawCall, RawDemand,
+    Settle,
 };
 use crate::types::{RtType, TypeDefKind};
 use crate::value::{FieldName, Function, List, Marked, Object, Range, Shape, Value};
@@ -170,12 +206,13 @@ enum Task {
     /// Take the result a host gave later for call `call` of `op`, written
     /// at `place`, and test it as an answer. The top task of the work of a
     /// call's answer that waits for the result: the work is taken up only
-    /// once the result is given.
+    /// once the result is given. `order` is the call's, if it is ordered.
     Receive {
         op: OpId,
         place: Span,
         call: CallId,
         pending: Pending,
+        order: Option<Order>,
     },
     /// Compute every field or item of a value, if it is an object or a
     /// list.
@@ -183,8 +220,15 @@ enum Task {
     /// Compute a lazy value in full.
     CompleteLazy(Lazy),
     /// Compute a lazy value one level, for what computing it does, and
-    /// take it off again: an argument its host needs looked at.
-    Look(Lazy),
+    /// take it off again: an argument its host needs looked at, or a step
+    /// of ordered code set aside, which a `try` or a run waits for. The
+    /// code at the span, if one is given, needed it.
+    Look(Lazy, Option<Span>),
+    /// Compute a node that is a step of a block, not its value: the block
+    /// does not use what it gives. A step that reads a slot is a step of
+    /// ordered code the strand can run ahead of: see "Ordered calls" in
+    /// the module's documentation.
+    Step(NodeId),
     /// Compute in full the value on the top of the value stack, taking it
     /// off.
     CompletePopped,
@@ -202,14 +246,21 @@ enum Task {
         values: u32,
         /// How many environments there were when it was pushed.
         envs: u32,
+        /// Whether the value is a step of a block, forced by [`Task::Step`].
+        step: bool,
     },
     /// Go back to running in this context, after computing a value made
     /// in another.
     Restore(Context),
     /// Finish a `try` whose result is on the top of the value stack, and
-    /// which has settled it. A failure that unwinds to this is caught here
-    /// if it is this `try`'s.
+    /// which has settled it, once the steps it waits for have finished. A
+    /// failure that unwinds to this is caught here if it is this `try`'s.
     TryEnd(Box<TryFrame>),
+    /// Go on unwinding a failure that reached a `try` which waited, first,
+    /// for its steps set aside: they have finished. If one fails instead,
+    /// its failure unwinds to this, which is then the `try`'s end, as
+    /// [`Task::TryEnd`] is.
+    Unwinding(Box<Unwinding>),
     /// Compute the parts of the value on the top of the value stack that
     /// the `try` running in the activation made and that can fail, leaving
     /// the value there.
@@ -229,8 +280,8 @@ enum Task {
     /// Push a lazy value whose work was set aside, after taking the work
     /// up: the top task of a piece of work cut from a strand, which needs
     /// the value above it. The code at the span, if one is given, needed
-    /// it, as for [`Task::Fill`].
-    Resume(Lazy, Option<Span>),
+    /// it, and the flag says whether as a step, as for [`Task::Fill`].
+    Resume(Lazy, Option<Span>, bool),
     /// Return to the code that ran before the current code.
     Leave,
     /// Take the object on the top of the value stack and push the value of
@@ -333,6 +384,19 @@ struct TryFrame {
     /// The values of the slots around it that its `catch` reads, as the
     /// `catch`'s body's outer captures list them.
     catch_outer: Box<[Lazy]>,
+}
+
+/// A value whose work was cut from a strand, with the code that needed it
+/// and whether as a step, as its [`Task::Fill`] recorded them.
+type Cut = (Lazy, Option<Span>, bool);
+
+/// A failure that reached a `try` while it had steps set aside, which it
+/// waits for first: see [`Task::Unwinding`].
+struct Unwinding {
+    frame: TryFrame,
+    error: EvalError,
+    /// Where the code that failed runs.
+    context: Context,
 }
 
 /// A test of whether a value is of a type, made a step at a time, so that
@@ -541,7 +605,7 @@ impl Strand {
     pub(crate) fn take_next(&mut self) -> Vec<Lazy> {
         let mut taken = Vec::new();
         if let Some(Task::Resume(..)) = self.tasks.last() {
-            let Some(Task::Resume(lazy, _)) = self.tasks.pop() else {
+            let Some(Task::Resume(lazy, ..)) = self.tasks.pop() else {
                 unreachable!("looked at above");
             };
             taken.push(lazy);
@@ -560,8 +624,10 @@ impl Strand {
     /// more, as a `try` that has finished.
     pub(crate) fn abandon(&self) {
         for task in &self.tasks {
-            if let Task::TryEnd(frame) = task {
-                frame.activation.finish();
+            match task {
+                Task::TryEnd(frame) => frame.activation.finish(),
+                Task::Unwinding(unwinding) => unwinding.frame.activation.finish(),
+                _ => {}
             }
         }
     }
@@ -604,10 +670,11 @@ impl Strand {
     /// A strand that computes a value another strand certainly needs, as
     /// far as that strand needs it: see [`Needed`].
     pub(crate) fn needing(needed: Needed) -> Self {
+        let force = Task::Resume(needed.lazy, needed.need, false);
         let tasks = if needed.complete {
-            vec![Task::Complete, Task::Force(needed.lazy)]
+            vec![Task::Complete, force]
         } else {
-            vec![Task::Force(needed.lazy)]
+            vec![force]
         };
         Strand {
             tasks,
@@ -636,6 +703,8 @@ pub(crate) struct Needed {
     pub(crate) lazy: Lazy,
     /// Whether it is needed in full, or only its own value.
     pub(crate) complete: bool,
+    /// The code that needs it, if a trace would say.
+    pub(crate) need: Option<Span>,
     /// What needed it, as the steps of a trace would say.
     pub(crate) below: Below,
 }
@@ -662,8 +731,9 @@ impl Below {
 enum Mark {
     /// A step of a trace.
     Step(TraceStep),
-    /// A value it will certainly need, in full or only its own value.
-    Needed(Lazy, bool),
+    /// A value it will certainly need, in full or only its own value, and
+    /// the code that needs it.
+    Needed(Lazy, bool, Option<Span>),
 }
 
 impl Mark {
@@ -684,10 +754,10 @@ fn marks(tasks: &[Task]) -> impl Iterator<Item = Mark> + '_ {
         Task::Fill {
             need: Some(span), ..
         }
-        | Task::Resume(_, Some(span)) => Some(Mark::Step(TraceStep::Value(*span))),
+        | Task::Resume(_, Some(span), _) => Some(Mark::Step(TraceStep::Value(*span))),
         Task::Return(span) => Some(Mark::Step(TraceStep::Call(*span))),
-        Task::CompleteLazy(lazy) => Some(Mark::Needed(lazy.clone(), true)),
-        Task::Look(lazy) => Some(Mark::Needed(lazy.clone(), false)),
+        Task::CompleteLazy(lazy) => Some(Mark::Needed(lazy.clone(), true, None)),
+        Task::Look(lazy, need) => Some(Mark::Needed(lazy.clone(), false, *need)),
         _ => None,
     })
 }
@@ -701,7 +771,7 @@ fn needed(marks: impl IntoIterator<Item = Mark>, below: &Below) -> Vec<Needed> {
     for mark in marks {
         match mark {
             Mark::Step(step) => steps.push(step),
-            Mark::Needed(lazy, complete) => found.push((lazy, complete, steps.len())),
+            Mark::Needed(lazy, complete, need) => found.push((lazy, complete, need, steps.len())),
         }
     }
     if found.is_empty() {
@@ -711,9 +781,10 @@ fn needed(marks: impl IntoIterator<Item = Mark>, below: &Below) -> Vec<Needed> {
     let steps: Arc<[TraceStep]> = steps.into();
     found
         .into_iter()
-        .map(|(lazy, complete, start)| Needed {
+        .map(|(lazy, complete, need, start)| Needed {
             lazy,
             complete,
+            need,
             below: Below {
                 steps: Some(steps.clone()),
                 start,
@@ -744,6 +815,15 @@ pub(crate) struct Machine<'p> {
     /// What the strand must stop and wait for, once the task that found
     /// it has pushed the task that goes on when it is settled.
     stopping: Option<RawDemand>,
+    /// Whether what it must wait for is the pending result of an ordered
+    /// call just issued, which it can run ahead of.
+    ahead: bool,
+    /// Whether the value whose computation begins next is forced as a step
+    /// of a block: see [`Task::Step`].
+    step: bool,
+    /// Whether it waits for its line's steps set aside before it finishes:
+    /// whether it runs the run's own strand.
+    awaits_line: bool,
     /// Suspended values whose wait was found settled, the next to be taken
     /// up last: see [`Machine::follow`].
     ready: Vec<Lazy>,
@@ -805,6 +885,9 @@ impl<'p> Machine<'p> {
             context,
             line,
             stopping: None,
+            ahead: false,
+            step: false,
+            awaits_line: true,
             ready: Vec::new(),
             found: Vec::new(),
             below: Below::default(),
@@ -828,6 +911,8 @@ impl<'p> Machine<'p> {
         let below = needed.below.clone();
         let mut machine = Self::resume(graph, Strand::needing(needed), line, false);
         machine.below = below;
+        // The line's steps are the run's own strand's to wait for.
+        machine.awaits_line = false;
         machine
     }
 
@@ -865,6 +950,12 @@ impl<'p> Machine<'p> {
     pub(crate) fn run_until_stopped(mut self) -> Stopped {
         loop {
             if let Some(demand) = self.stopping.take() {
+                if std::mem::take(&mut self.ahead)
+                    && let Some(at) = self.step_waiting()
+                {
+                    self.run_ahead(at);
+                    continue;
+                }
                 // Found before cutting, which puts the tasks of each value's
                 // work in the value.
                 let marks = std::mem::take(&mut self.found)
@@ -886,6 +977,15 @@ impl<'p> Machine<'p> {
                 self.cut_and_rejoin();
             }
             let Some(task) = self.tasks.pop() else {
+                // The run's value is given once its line's steps set aside
+                // have finished.
+                if self.awaits_line {
+                    let steps = self.line.steps().take();
+                    if !steps.is_empty() {
+                        self.await_steps(steps);
+                        continue;
+                    }
+                }
                 break;
             };
             let failed = match task {
@@ -940,20 +1040,79 @@ impl<'p> Machine<'p> {
                     record(&mut error, TraceStep::Call(span));
                 }
                 Task::Restore(context) => self.context = context,
-                Task::TryEnd(frame) => {
+                // A step set aside that a `try` waited for failed: the
+                // failure the `try` was reached by first is let go, since
+                // the step's came before it.
+                Task::TryEnd(_) | Task::Unwinding(_) => {
+                    let frame = match task {
+                        Task::TryEnd(frame) => *frame,
+                        Task::Unwinding(unwinding) => unwinding.frame,
+                        _ => unreachable!("matched above"),
+                    };
+                    // Its steps set aside came before the failure, so one
+                    // of them failing is the failure it catches: it waits
+                    // for them first. An abort waits for nothing.
+                    if !error.is_abort() {
+                        let steps = frame.activation.steps().take();
+                        if !steps.is_empty() {
+                            let context = context.clone();
+                            let unwinding = Unwinding {
+                                frame,
+                                error,
+                                context,
+                            };
+                            self.tasks.push(Task::Unwinding(Box::new(unwinding)));
+                            self.await_steps(steps);
+                            return Ok(());
+                        }
+                    }
                     frame.activation.finish();
                     if target
                         .as_ref()
                         .is_some_and(|target| Arc::ptr_eq(target, &frame.activation))
                     {
-                        self.catch(*frame, error);
+                        self.catch(frame, error);
                         return Ok(());
                     }
                 }
                 _ => {}
             }
         }
+        // So does a run's failure, its line's steps set aside.
+        if self.awaits_line && !error.is_abort() {
+            let steps = self.line.steps().take();
+            if !steps.is_empty() {
+                let context = context.clone();
+                self.tasks.push(Task::Rethrow(Arc::new(error), context));
+                self.await_steps(steps);
+                return Ok(());
+            }
+        }
         Err(error)
+    }
+
+    /// Arranges for each of `steps`, steps of ordered code set aside, to be
+    /// computed, the first first, before the tasks below.
+    fn await_steps(&mut self, steps: Vec<(Lazy, Option<Span>)>) {
+        self.tasks.extend(
+            steps
+                .into_iter()
+                .rev()
+                .map(|(step, need)| Task::Look(step, need)),
+        );
+    }
+
+    /// Finishes the `try` of `frame`, whose task has been taken, once it has
+    /// no steps set aside to wait for; otherwise waits for those first.
+    fn end_try(&mut self, frame: Box<TryFrame>) {
+        let steps = frame.activation.steps().take();
+        if steps.is_empty() {
+            frame.activation.finish();
+            self.context = frame.activation.parent().clone();
+        } else {
+            self.tasks.push(Task::TryEnd(frame));
+            self.await_steps(steps);
+        }
     }
 
     /// Catches `error` in the `try` of `frame`, whose task has been taken:
@@ -1221,10 +1380,23 @@ impl<'p> Machine<'p> {
                 place,
                 call,
                 pending,
+                order,
             } => match pending.answer() {
-                Some(Given::Value(value)) => self.test_answer(op, place, Ok(value)),
-                Some(Given::Error(error)) => self.test_answer(op, place, Err(error)),
-                Some(Given::Failure(failure)) => return Err(self.failed(place, failure)),
+                Some(given) => {
+                    // An ordered call of this run's line found to have
+                    // failed overtook the calls issued after it.
+                    if let Some(order) = order
+                        && order.line == self.line.id()
+                    {
+                        let failed = !matches!(given, Given::Value(_));
+                        self.line.received(order.number, failed);
+                    }
+                    match given {
+                        Given::Value(value) => self.test_answer(op, place, Ok(value)),
+                        Given::Error(error) => self.test_answer(op, place, Err(error)),
+                        Given::Failure(failure) => return Err(self.failed(place, failure)),
+                    }
+                }
                 // Work is taken up once what it waits for is given, so this
                 // is only when another run took it up and set it aside
                 // again since that was seen: wait again.
@@ -1239,11 +1411,32 @@ impl<'p> Machine<'p> {
                         place,
                         call,
                         pending,
+                        order,
                     });
                     self.stopping = Some(demand);
                 }
             },
-            Task::Resume(lazy, need) => self.force_at(&lazy, need),
+            Task::Resume(lazy, need, step) => self.force_as(&lazy, need, step),
+            Task::Step(id) => {
+                let node = self.code().node(id);
+                match node.kind {
+                    NodeKind::Load(slot) => {
+                        let lazy = self.env().slot(self.program, slot).clone();
+                        self.force_as(&lazy, Some(node.span), true);
+                    }
+                    _ => self.eval(id),
+                }
+            }
+            Task::Unwinding(unwinding) => {
+                // Its steps finished: the failure goes on from the `try`.
+                let Unwinding {
+                    frame,
+                    error,
+                    context,
+                } = *unwinding;
+                self.tasks.push(Task::TryEnd(Box::new(frame)));
+                self.tasks.push(Task::Rethrow(Arc::new(error), context));
+            }
             Task::Fill {
                 lazy, values, envs, ..
             } => {
@@ -1281,19 +1474,16 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::CompletePopped);
                 self.force(&lazy);
             }
-            Task::Look(lazy) => {
+            Task::Look(lazy, need) => {
                 self.tasks.push(Task::Discard);
-                self.force(&lazy);
+                self.force_at(&lazy, need);
             }
             Task::CompletePopped => {
                 let value = self.pop();
                 self.tasks.push(Task::CompleteValue(value));
             }
             Task::Restore(context) => self.context = context,
-            Task::TryEnd(frame) => {
-                frame.activation.finish();
-                self.context = frame.activation.parent().clone();
-            }
+            Task::TryEnd(frame) => self.end_try(frame),
             Task::Settle(activation) => {
                 let value = self.values.last().expect("a value was computed");
                 self.tasks
@@ -1560,8 +1750,8 @@ impl<'p> Machine<'p> {
             self.tasks.push(Task::Fail(EvalError::new(kind, place)));
             return;
         };
-        let order = operation.ordered.then(|| self.line.next());
         let call = CallId::new();
+        let order = operation.ordered.then(|| self.line.next(call));
         // While the callback answers, a run that needs what this one is
         // computing reports the call rather than waiting for the host.
         let returned = Arc::new(Settle::new());
@@ -1588,20 +1778,26 @@ impl<'p> Machine<'p> {
             RawAnswer::Error(error) => Err(error),
             // Received as the next task. If it is not given yet, the
             // answer's work waits for it: the strand stops, and is cut, so
-            // that the work is kept in the answer.
+            // that the work is kept in the answer; or, if the call is
+            // ordered, it can run ahead of it.
             RawAnswer::Pending(pending) => {
+                if let Some(order) = order {
+                    self.line.pending(order.number);
+                }
                 if !pending.is_settled() {
                     self.stopping = Some(RawDemand {
                         call,
                         chain: chain(&self.tasks, &self.below, place),
                         settle: pending.settle().clone(),
                     });
+                    self.ahead = order.is_some();
                 }
                 self.tasks.push(Task::Receive {
                     op,
                     place,
                     call,
                     pending,
+                    order,
                 });
                 return;
             }
@@ -2082,6 +2278,7 @@ impl<'p> Machine<'p> {
             need,
             values: height(self.values.len()),
             envs: height(self.envs.len()),
+            step: std::mem::take(&mut self.step),
         });
         #[cfg(feature = "cut-check")]
         {
@@ -2092,6 +2289,14 @@ impl<'p> Machine<'p> {
     /// Pushes a lazy value, after computing it if it has not been.
     fn force(&mut self, lazy: &Lazy) {
         self.force_at(lazy, None);
+    }
+
+    /// Pushes a lazy value, after computing it if it has not been, as
+    /// [`Machine::force_at`] does, as a step of a block if `step`.
+    fn force_as(&mut self, lazy: &Lazy, need: Option<Span>, step: bool) {
+        self.step = step;
+        self.force_at(lazy, need);
+        self.step = false;
     }
 
     /// Pushes a lazy value, after computing it if it has not been. The code
@@ -2239,7 +2444,7 @@ impl<'p> Machine<'p> {
                             .tasks
                             .push(Task::Fail(EvalError::new(ErrorKind::DependsOnItself, span))),
                         Err(Followed::Result((call, settle, place, pieces))) => {
-                            self.tasks.push(Task::Resume(lazy.clone(), need));
+                            self.tasks.push(Task::Resume(lazy.clone(), need, self.step));
                             // The piece followed last is the top of the work.
                             self.found = pieces.into_iter().rev().flatten().collect();
                             let steps = self.found.iter().filter_map(Mark::step);
@@ -2279,7 +2484,7 @@ impl<'p> Machine<'p> {
                     // It waits for a host's callback on another thread: wait
                     // for the call, as for a result not given.
                     Waited::Call(calling) => {
-                        self.tasks.push(Task::Resume(lazy.clone(), need));
+                        self.tasks.push(Task::Resume(lazy.clone(), need, self.step));
                         self.stopping = Some(RawDemand {
                             call: calling.call,
                             chain: chain(&self.tasks, &self.below, calling.place),
@@ -2407,6 +2612,14 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::Eval(*first));
             }
             NodeKind::Unreachable => unreachable!("the checker guarantees nothing needs this"),
+            // Its steps in order, then its value: pushed in reverse.
+            NodeKind::Guarded(nodes) => {
+                let (value, steps) = nodes.split_last().expect("a guarded node has its value");
+                self.tasks.push(Task::Apply(id));
+                self.tasks.push(Task::Eval(*value));
+                self.tasks
+                    .extend(steps.iter().rev().copied().map(Task::Step));
+            }
             // The entry of an `extern fn`'s body, which a call has just
             // started: its place is the call's, whose return is on top.
             NodeKind::Operation { op, inputs } => {
@@ -2423,7 +2636,7 @@ impl<'p> Machine<'p> {
                     let lazy = env.slot(self.program, *slot).clone();
                     match need {
                         Need::Lazy => {}
-                        Need::Look => computing.push(Task::Look(lazy)),
+                        Need::Look => computing.push(Task::Look(lazy, None)),
                         Need::Complete => computing.push(Task::CompleteLazy(lazy)),
                     }
                 }
@@ -3203,9 +3416,9 @@ impl Machine<'_> {
         // pieces below, finds the middle value computed, or failed. The
         // other strand needs it for what this one did, so that a failure it
         // records has the trace this one's would.
-        let (middle, need) = cut[cut.len() / 2].clone();
+        let (middle, need, step) = cut[cut.len() / 2].clone();
         let strand = Strand {
-            tasks: vec![Task::Resume(middle, need)],
+            tasks: vec![Task::Resume(middle, need, step)],
             ..Strand::empty()
         };
         let graph = self.graph;
@@ -3257,13 +3470,25 @@ impl Machine<'_> {
     /// top task takes up the next, and so on, so the pieces join again in
     /// the order they were cut. The topmost piece keeps the task on its top
     /// as it was.
-    fn cut(&mut self) -> Vec<(Lazy, Option<Span>)> {
-        let fills: Vec<usize> = self
-            .tasks
+    fn cut(&mut self) -> Vec<Cut> {
+        let cut = self.set_aside(0);
+        if let Some((lazy, need, step)) = cut.first() {
+            self.tasks.push(Task::Resume(lazy.clone(), *need, *step));
+        }
+        cut
+    }
+
+    /// Cuts the strand at every value it is computing whose [`Task::Fill`]
+    /// is at `from` or above, as [`Machine::cut`] does, and returns those
+    /// values, the lowest first, each with the place that needed it and
+    /// whether as a step; but leaves the strand with no task that needs the
+    /// lowest.
+    fn set_aside(&mut self, from: usize) -> Vec<Cut> {
+        let fills: Vec<usize> = self.tasks[from..]
             .iter()
             .enumerate()
             .filter(|(_, task)| matches!(task, Task::Fill { .. }))
-            .map(|(at, _)| at)
+            .map(|(at, _)| from + at)
             .collect();
         if fills.is_empty() {
             return Vec::new();
@@ -3271,7 +3496,7 @@ impl Machine<'_> {
         let mut cut = Vec::with_capacity(fills.len());
         // The value above the piece being cut, which the piece needs next,
         // and where the piece above it runs.
-        let mut above: Option<(Lazy, Option<Span>)> = None;
+        let mut above: Option<Cut> = None;
         let mut context = self.context.clone();
         for at in fills.into_iter().rev() {
             let mut tasks = self.tasks.split_off(at + 1);
@@ -3280,6 +3505,7 @@ impl Machine<'_> {
                 need,
                 values,
                 envs,
+                step,
             }) = self.tasks.pop()
             else {
                 unreachable!("found above");
@@ -3294,8 +3520,8 @@ impl Machine<'_> {
             self.calls -= calls;
             let base = (self.values.len(), self.envs.len(), self.calls);
             rebase(&mut tasks, base, false);
-            if let Some((next, need)) = above.take() {
-                tasks.push(Task::Resume(next, need));
+            if let Some((next, need, step)) = above.take() {
+                tasks.push(Task::Resume(next, need, step));
             }
             let waited = lazy.suspend(Strand {
                 tasks,
@@ -3318,14 +3544,57 @@ impl Machine<'_> {
                 }
                 _ => lazy.context().clone(),
             };
-            cut.push((lazy.clone(), need));
-            above = Some((lazy, need));
+            cut.push((lazy.clone(), need, step));
+            above = Some((lazy, need, step));
         }
-        let (lazy, need) = above.expect("a value was cut");
         self.context = context;
-        self.tasks.push(Task::Resume(lazy, need));
         cut.reverse();
         cut
+    }
+
+    /// Where the strand, which must wait for the pending result of an
+    /// ordered call it has just issued, can run ahead of it: the
+    /// [`Task::Fill`] of the step of a block it is in, if nothing is left
+    /// to do between that step and the call but to give the call's result
+    /// as the step's: so that no ordered call can be issued in that step
+    /// after the ones the block issues after it, and the main line's
+    /// numbers stay in the order the calls are written.
+    fn step_waiting(&self) -> Option<usize> {
+        // The environments of the code each task runs in.
+        let mut envs = self.envs.len();
+        for (at, task) in self.tasks.iter().enumerate().rev() {
+            match task {
+                Task::Fill { step: true, .. } => return Some(at),
+                Task::Receive { .. } | Task::Restore(_) | Task::Fill { .. } => {}
+                Task::Leave | Task::Return(_) => envs = envs.checked_sub(1)?,
+                // A block whose steps have run, giving its value.
+                Task::Apply(id) => {
+                    let fragment = self.envs.get(envs.checked_sub(1)?)?.fragment;
+                    let node = self.program.fragment(fragment).node(*id);
+                    if !matches!(node.kind, NodeKind::Guarded(_)) {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Runs ahead of the pending result of an ordered call just issued, in
+    /// the step whose [`Task::Fill`] is at `at`: sets the step's work
+    /// aside, in its value and those it is computing, gives the block a
+    /// placeholder for the step's value, which it does not use, and adds
+    /// the step to those the `try` that catches its failures waits for, or
+    /// the run, if none does.
+    fn run_ahead(&mut self, at: usize) {
+        let cut = self.set_aside(at);
+        let (step, need, _) = cut.into_iter().next().expect("the step was cut");
+        self.values.push(Value::None);
+        match catcher(step.context()).cloned() {
+            Some(activation) => activation.steps().push(step, need),
+            None => self.line.steps().push(step, need),
+        }
     }
 
     /// Takes up `work`, the work of the value whose computation has just
@@ -3369,6 +3638,12 @@ fn rebase(tasks: &mut [Task], (values, envs, calls): (usize, usize, usize), up: 
                 *at_envs = height(shift(*at_envs as usize, envs));
             }
             Task::TryEnd(frame) => {
+                frame.values = shift(frame.values, values);
+                frame.envs = shift(frame.envs, envs);
+                frame.calls = shift(frame.calls, calls);
+            }
+            Task::Unwinding(unwinding) => {
+                let frame = &mut unwinding.frame;
                 frame.values = shift(frame.values, values);
                 frame.envs = shift(frame.envs, envs);
                 frame.calls = shift(frame.calls, calls);
@@ -3726,7 +4001,7 @@ fn steps(tasks: &[Task]) -> impl Iterator<Item = TraceStep> + '_ {
         Task::Fill {
             need: Some(span), ..
         }
-        | Task::Resume(_, Some(span)) => Some(TraceStep::Value(*span)),
+        | Task::Resume(_, Some(span), _) => Some(TraceStep::Value(*span)),
         Task::Return(span) => Some(TraceStep::Call(*span)),
         _ => None,
     })
@@ -3737,7 +4012,7 @@ fn steps(tasks: &[Task]) -> impl Iterator<Item = TraceStep> + '_ {
 /// `None` if it waits for nothing.
 fn waits_for(work: &Strand) -> Option<Wait> {
     match work.tasks.last()? {
-        Task::Resume(lazy, _) => Some(Wait::Value(lazy.clone())),
+        Task::Resume(lazy, ..) => Some(Wait::Value(lazy.clone())),
         Task::Receive {
             call,
             pending,

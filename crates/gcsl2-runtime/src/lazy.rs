@@ -88,6 +88,44 @@ pub(crate) struct Activation {
     parent: Context,
     /// Whether the `try` is still running, so that it can catch.
     active: AtomicBool,
+    /// The steps of ordered code it catches the failures of that were set
+    /// aside, which it waits for before it finishes.
+    steps: Steps,
+}
+
+/// Steps of ordered code set aside while an ordered call in each was
+/// pending, so that the code after them went on: what a `try`, or a run,
+/// waits for before it finishes, in the order they were set aside, each
+/// with the code that needed it. See [`crate::eval`], "Ordered calls".
+#[derive(Debug, Default)]
+pub(crate) struct Steps {
+    /// Whether there are any, read without the lock.
+    any: AtomicBool,
+    list: Mutex<Vec<(Lazy, Option<Span>)>>,
+}
+
+impl Steps {
+    /// Adds `step`, which the code at `need` needed.
+    pub(crate) fn push(&self, step: Lazy, need: Option<Span>) {
+        let mut list = self.lock();
+        list.push((step, need));
+        self.any.store(true, Ordering::Release);
+    }
+
+    /// Takes every step, the first set aside first.
+    pub(crate) fn take(&self) -> Vec<(Lazy, Option<Span>)> {
+        if !self.any.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut list = self.lock();
+        self.any.store(false, Ordering::Release);
+        std::mem::take(&mut *list)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<(Lazy, Option<Span>)>> {
+        // Held only to add or take, which cannot panic, so never poisoned.
+        self.list.lock().expect("a list of steps is never poisoned")
+    }
 }
 
 /// Where code runs: in a run of a `try`'s body, or, if `None`, at the top
@@ -100,12 +138,18 @@ impl Activation {
         Arc::new(Self {
             parent,
             active: AtomicBool::new(true),
+            steps: Steps::default(),
         })
     }
 
     /// The context the `try` ran in.
     pub(crate) fn parent(&self) -> &Context {
         &self.parent
+    }
+
+    /// The steps it waits for before it finishes.
+    pub(crate) fn steps(&self) -> &Steps {
+        &self.steps
     }
 
     /// Records that the `try` has finished, so that it catches nothing

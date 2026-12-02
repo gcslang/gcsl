@@ -55,7 +55,7 @@ use gcsl2_diagnostics::Span;
 use crate::error::{EvalError, TraceStep};
 use crate::ir::{OpId, Operation};
 use crate::key::Key;
-use crate::lazy::Lazy;
+use crate::lazy::{Lazy, Steps};
 use crate::value::{MarkId, Value};
 
 /// What answers a program's operations: the host, as the runtime sees it.
@@ -369,10 +369,32 @@ pub struct Order {
 pub struct LineId(u64);
 
 /// A main line, which numbers the ordered calls issued on it.
+///
+/// A program may run ahead of an ordered call that is still pending
+/// (Jack's decision 1 on the plan). So the line keeps the steps of ordered
+/// code set aside while a call in them was pending, which no `try` catches
+/// the failures of, for the run to wait for before it finishes; and, while
+/// any call on it is pending, the calls issued after it, so that when one
+/// is found to have failed, the calls issued after it, which a host that
+/// keeps the order does not perform, are known: those it overtook.
 #[derive(Debug)]
 pub(crate) struct Line {
     id: LineId,
     next: AtomicU64,
+    steps: Steps,
+    record: Mutex<Record>,
+}
+
+/// What a line knows of the calls issued on it.
+#[derive(Debug, Default)]
+struct Record {
+    /// The numbers of the calls answered with a pending result that was
+    /// not yet received.
+    pending: Vec<u64>,
+    /// The calls issued while one was pending, by number.
+    issued: Vec<(u64, CallId)>,
+    /// The calls found overtaken and not yet told.
+    overtaken: Vec<CallId>,
 }
 
 impl Line {
@@ -382,15 +404,76 @@ impl Line {
         Arc::new(Self {
             id: LineId(NEXT.fetch_add(1, Ordering::Relaxed)),
             next: AtomicU64::new(0),
+            steps: Steps::default(),
+            record: Mutex::new(Record::default()),
         })
     }
 
-    /// The place of the next call issued on it.
-    pub(crate) fn next(&self) -> Order {
+    /// Which line it is.
+    pub(crate) fn id(&self) -> LineId {
+        self.id
+    }
+
+    /// The place of the next call issued on it, which is `call`.
+    pub(crate) fn next(&self, call: CallId) -> Order {
+        let number = self.next.fetch_add(1, Ordering::Relaxed);
+        let mut record = self.record();
+        if !record.pending.is_empty() {
+            record.issued.push((number, call));
+        }
         Order {
             line: self.id,
-            number: self.next.fetch_add(1, Ordering::Relaxed),
+            number,
         }
+    }
+
+    /// Records that the call `number` was answered with a pending result.
+    pub(crate) fn pending(&self, number: u64) {
+        self.record().pending.push(number);
+    }
+
+    /// Records that the pending result of the call `number` was received,
+    /// and whether it failed: if it did, every call issued after it until
+    /// now was overtaken.
+    pub(crate) fn received(&self, number: u64, failed: bool) {
+        let mut record = self.record();
+        let Some(at) = record.pending.iter().position(|pending| *pending == number) else {
+            return;
+        };
+        record.pending.remove(at);
+        if failed {
+            let Record {
+                issued, overtaken, ..
+            } = &mut *record;
+            overtaken.extend(
+                issued
+                    .iter()
+                    .filter(|(after, _)| *after > number)
+                    .map(|(_, call)| *call),
+            );
+            issued.retain(|(after, _)| *after <= number);
+        }
+        if record.pending.is_empty() {
+            record.issued.clear();
+        }
+    }
+
+    /// The calls found overtaken since this was last asked.
+    pub(crate) fn overtaken(&self) -> Vec<CallId> {
+        std::mem::take(&mut self.record().overtaken)
+    }
+
+    /// The steps it waits for before its run finishes.
+    pub(crate) fn steps(&self) -> &Steps {
+        &self.steps
+    }
+
+    fn record(&self) -> std::sync::MutexGuard<'_, Record> {
+        // Held only to read and change the record, which cannot panic, so
+        // never poisoned.
+        self.record
+            .lock()
+            .expect("a line's record is never poisoned")
     }
 }
 

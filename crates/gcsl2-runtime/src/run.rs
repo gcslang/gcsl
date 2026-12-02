@@ -34,6 +34,16 @@
 //! next step finds again what the run's strand will need, from what it then
 //! waits for, so nothing is kept between steps but the run's own strand.
 //! See `docs/design/effects-and-requests.md`, "What a strand is".
+//!
+//! # The main line
+//!
+//! The ordered calls a run issues are numbered on its main line, which its
+//! strands share. A run can go on ahead of an ordered call whose result is
+//! pending, issuing the calls written after it (see [`crate::eval`],
+//! "Ordered calls"), and finishes only once each such call's step has. If
+//! one of those calls is then found to have failed, the calls issued after
+//! it were overtaken: a host that keeps the order does not perform them,
+//! and [`Run::overtaken`] says which they were.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -41,7 +51,7 @@ use std::sync::Arc;
 use crate::error::EvalError;
 use crate::eval::{Machine, Needed, Stopped, Strand};
 use crate::graph::Graph;
-use crate::operation::{Line, RawDemand};
+use crate::operation::{CallId, Line, RawDemand};
 use crate::value::Value;
 
 /// A request into a program's graph: what it computes, and the main line
@@ -107,6 +117,15 @@ impl Run {
         }
     }
 
+    /// The ordered calls issued on its main line that a call before them
+    /// overtook, found since this was last asked: calls issued while the
+    /// run went on ahead of an earlier call's pending result, which was
+    /// then found to have failed. A host that keeps the order performs none
+    /// of them. Ask after each stop.
+    pub fn overtaken(&mut self) -> Vec<CallId> {
+        self.line.overtaken()
+    }
+
     /// Computes each value of `needed`, the values the run's strand will
     /// need, on a strand of its own, and each value those strands will need
     /// when they stop, adding to `demands` each call one waits for that is
@@ -136,13 +155,14 @@ impl Run {
 mod tests {
     use super::*;
     use crate::int::Int;
+    use crate::ir::NodeId;
     use crate::ir::{ArithOp, CmpKind, CmpOp, NodeKind, NumKind, Program, ProgramBuilder, SlotRef};
     use crate::operation::tests::{
-        Deferred, ERROR, Host, call, declare, drive, failed, failed_type, int, outcome, place,
-        string, try_catch,
+        Deferred, ERROR, Host, call, compared, declare, drive, failed, failed_type, int, outcome,
+        place, string, try_catch,
     };
     use crate::types::RtType;
-    use crate::{Need, RawAnswer};
+    use crate::{Need, RawAnswer, RawCall};
 
     /// A host whose one operation answers `1`.
     fn answering_one() -> Arc<Host> {
@@ -313,6 +333,405 @@ mod tests {
         };
         assert_eq!(outcome.unwrap().to_string(), "2");
         assert_eq!(host.calls(), ["read()"]);
+    }
+
+    /// A block of ordered code: each of `steps` a slot of the body being
+    /// built, run in order, read at 0, before `value`.
+    fn ordered(builder: &mut ProgramBuilder, steps: &[NodeId], value: NodeId) -> NodeId {
+        let mut nodes: Vec<NodeId> = steps
+            .iter()
+            .map(|step| {
+                let slot = builder.slot(*step);
+                builder.add(NodeKind::Load(SlotRef::local(slot)), place(0))
+            })
+            .collect();
+        nodes.push(value);
+        builder.add(NodeKind::Guarded(nodes), place(0))
+    }
+
+    /// Declares the ordered `write(text: String) -> Int`, which throws
+    /// `Error::Failed`, in the body being built.
+    fn declare_write(builder: &mut ProgramBuilder) -> crate::ir::Slot {
+        builder.set_error_family(ERROR);
+        declare(
+            builder,
+            "write",
+            true,
+            vec![RtType::String],
+            RtType::Int,
+            vec![failed_type()],
+        )
+    }
+
+    /// A call of `write(text)`, written at `at`, whose function is the
+    /// slot `write` of the body `up` bodies out.
+    fn write(
+        builder: &mut ProgramBuilder,
+        write: crate::ir::Slot,
+        up: u32,
+        text: &str,
+        at: u32,
+    ) -> NodeId {
+        let text = string(builder, text);
+        call(builder, SlotRef { up, slot: write }, &[text], at)
+    }
+
+    /// The calls of `write` a host was given, by their text, with their ids.
+    type Written = std::sync::Mutex<Vec<(String, crate::CallId)>>;
+
+    /// A host whose `write`, the first operation, answers `1`, or fails if
+    /// its text starts with `bad`, and whose other operations, which take
+    /// no arguments, answer as `other` does; and the calls of `write` it
+    /// was given, by their text, with their ids.
+    fn writing(
+        ops: usize,
+        other: impl Fn(&RawCall<'_>) -> RawAnswer + Send + Sync + 'static,
+    ) -> (Arc<Host>, Arc<Written>) {
+        let ids = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = ids.clone();
+        let mut needs = vec![Vec::new(); ops];
+        needs[0] = vec![Need::Complete];
+        let host = Host::new(needs, move |call| {
+            if call.operation().name.as_ref() != "test:write" {
+                return other(call);
+            }
+            let Some(Value::String(text)) = call.args()[0].value() else {
+                unreachable!("`write` is given a string");
+            };
+            seen.lock().unwrap().push((text.to_string(), call.id()));
+            if text.starts_with("bad") {
+                RawAnswer::Error(failed(&text))
+            } else {
+                RawAnswer::Value(Value::Int(Int::from(1)))
+            }
+        });
+        (host, ids)
+    }
+
+    /// The outcome of a run of `program` with `host`'s answers given later,
+    /// each time it stops; how often it stopped; and the calls it found
+    /// overtaken, once it finished.
+    fn answered_later(
+        program: Program,
+        host: &Host,
+    ) -> (Result<Value, EvalError>, usize, Vec<crate::CallId>) {
+        let later = Deferred::new(host.again());
+        let mut run = Run::new(Arc::new(Graph::with_operations(program, later.clone())));
+        let (outcome, stops) = drive(&mut run, |_| {
+            later.give();
+        });
+        (outcome, stops, run.overtaken())
+    }
+
+    #[test]
+    fn ordered_calls_answered_later_keep_the_numbers_of_the_order_written() {
+        // fn f() -> { write("a"); write("b") }, and the program's value
+        // { f(); write("c"); 0 }: the line runs ahead of each, past the
+        // step `f()` once `write("b")`, its value, is pending.
+        let mut builder = ProgramBuilder::new();
+        let write_fn = declare_write(&mut builder);
+        let body = builder.begin_body(0);
+        let a = write(&mut builder, write_fn, 1, "a", 10);
+        let b = write(&mut builder, write_fn, 1, "b", 20);
+        let entry = ordered(&mut builder, &[a], b);
+        builder.set_entry(body, entry);
+        builder.end_body();
+        let closure = builder.add(
+            NodeKind::Closure {
+                body,
+                up: 0,
+                name: "f".into(),
+                this: None,
+            },
+            place(0),
+        );
+        let f = builder.slot(closure);
+        let called = call(&mut builder, SlotRef::local(f), &[], 50);
+        let c = write(&mut builder, write_fn, 0, "c", 60);
+        let zero = int(&mut builder, 0);
+        let root = ordered(&mut builder, &[called, c], zero);
+        let program = Arc::new(builder.finish(root));
+        let (host, _) = writing(1, |_| unreachable!("only `write`"));
+        let value = outcome((*program).clone(), host.clone()).unwrap();
+        assert_eq!(value.to_string(), "0");
+        assert_eq!(
+            host.calls(),
+            [r#"write("a") #0"#, r#"write("b") #1"#, r#"write("c") #2"#]
+        );
+        // Answered later, every call is issued before the run first stops.
+        let (later, stops, overtaken) = answered_later((*program).clone(), &host);
+        assert_eq!(later.unwrap().to_string(), "0");
+        assert_eq!(stops, 1);
+        assert!(overtaken.is_empty());
+    }
+
+    #[test]
+    fn a_step_that_has_more_to_do_after_its_ordered_call_is_not_run_ahead_of() {
+        // { write("a") + write("b"); write("c") }: `write("b")` is issued in
+        // the first step after `write("a")` gives its result, so the line
+        // waits for it there, and `write("c")` is issued last.
+        let mut builder = ProgramBuilder::new();
+        let write_fn = declare_write(&mut builder);
+        let a = write(&mut builder, write_fn, 0, "a", 10);
+        let b = write(&mut builder, write_fn, 0, "b", 20);
+        let sum = builder.add(NodeKind::Arith(ArithOp::Add, NumKind::Int, a, b), place(30));
+        let c = write(&mut builder, write_fn, 0, "c", 40);
+        let root = ordered(&mut builder, &[sum], c);
+        let program = builder.finish(root);
+        let (host, _) = writing(1, |_| unreachable!("only `write`"));
+        // `outcome` checks the calls answered later have the same numbers.
+        let value = outcome(program.clone(), host.clone()).unwrap();
+        assert_eq!(value.to_string(), "1");
+        assert_eq!(
+            host.calls(),
+            [r#"write("a") #0"#, r#"write("b") #1"#, r#"write("c") #2"#]
+        );
+        let (_, stops, _) = answered_later(program, &host);
+        assert_eq!(stops, 3);
+    }
+
+    /// `try { write(first); write("b"); 5 } catch 0`, the calls written at
+    /// 10 and 20.
+    fn try_of_two_writes(first: &str) -> Program {
+        let mut builder = ProgramBuilder::new();
+        let write_fn = declare_write(&mut builder);
+        let root = try_catch(
+            &mut builder,
+            |builder| {
+                let a = write(builder, write_fn, 1, first, 10);
+                let b = write(builder, write_fn, 1, "b", 20);
+                let five = int(builder, 5);
+                ordered(builder, &[a, b], five)
+            },
+            0,
+        );
+        builder.finish(root)
+    }
+
+    #[test]
+    fn a_try_waits_for_its_ordered_calls_and_catches_one_that_fails_later() {
+        let (host, ids) = writing(1, |_| unreachable!("only `write`"));
+        // Answered at once, the first fails, and the second is never issued.
+        let at_once = outcome_at_once(try_of_two_writes("bad"), &host);
+        assert_eq!(at_once.unwrap().to_string(), "0");
+        assert_eq!(host.calls(), [r#"write("bad") #0"#]);
+        // Answered later, the line runs ahead of the first, and the second
+        // is issued; the `try` waits for both, and catches the first's
+        // failure. The second was overtaken.
+        ids.lock().unwrap().clear();
+        let (later, stops, overtaken) = answered_later(try_of_two_writes("bad"), &host);
+        assert_eq!(later.unwrap().to_string(), "0");
+        assert_eq!(stops, 1);
+        let ids = ids.lock().unwrap().clone();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(overtaken, [ids[1].1]);
+        // If neither fails, the `try` gives its body's value.
+        let (later, _, overtaken) = answered_later(try_of_two_writes("good"), &host);
+        assert_eq!(later.unwrap().to_string(), "5");
+        assert!(overtaken.is_empty());
+    }
+
+    /// The outcome of a run of `program` with `host`, answered at once.
+    fn outcome_at_once(program: Program, host: &Arc<Host>) -> Result<Value, EvalError> {
+        let host = host.clone();
+        let mut run = Run::new(Arc::new(Graph::with_operations(program, host)));
+        drive(&mut run, |_| panic!("answered at once")).0
+    }
+
+    #[test]
+    fn a_run_fails_when_its_ordered_call_fails_after_its_value_is_given() {
+        // { write("bad"); 5 }
+        let build = || {
+            let mut builder = ProgramBuilder::new();
+            let write_fn = declare_write(&mut builder);
+            let a = write(&mut builder, write_fn, 0, "bad", 10);
+            let five = int(&mut builder, 5);
+            let root = ordered(&mut builder, &[a], five);
+            builder.finish(root)
+        };
+        let (host, _) = writing(1, |_| unreachable!("only `write`"));
+        let at_once = outcome_at_once(build(), &host);
+        let (later, stops, _) = answered_later(build(), &host);
+        // It ran ahead to its value, and waited for its line's call.
+        assert_eq!(stops, 1);
+        assert_eq!(compared(&later), compared(&at_once));
+        let error = later.unwrap_err();
+        assert_eq!(error.span, place(10));
+        assert_eq!(
+            error.error.unwrap().to_string(),
+            r#"Error::Failed{ why = "bad" }"#
+        );
+    }
+
+    #[test]
+    fn a_try_reached_by_a_failure_catches_its_earlier_ordered_call_failing_first() {
+        // try { write("bad"); check() }, with no `catch`, so that its value
+        // is the error it caught; `check` is unordered and fails too. Its
+        // failure is found first when answered later, but `write("bad")` is
+        // written first, so its failure is the one caught.
+        let mut builder = ProgramBuilder::new();
+        let write_fn = declare_write(&mut builder);
+        let check = declare(
+            &mut builder,
+            "check",
+            false,
+            vec![],
+            RtType::Int,
+            vec![failed_type()],
+        );
+        let tried = builder.begin_body(0);
+        let a = write(&mut builder, write_fn, 1, "bad", 10);
+        let checked = call(&mut builder, SlotRef { up: 1, slot: check }, &[], 30);
+        let value = ordered(&mut builder, &[a], checked);
+        builder.set_entry(tried, value);
+        builder.end_body();
+        let root = builder.add(
+            NodeKind::Try(Box::new(crate::ir::TryNode {
+                body: tried,
+                catch: None,
+            })),
+            place(0),
+        );
+        let program = builder.finish(root);
+        let (host, _) = writing(2, |_| RawAnswer::Error(failed("later")));
+        let caught = r#"Error::Failed{ why = "bad" }"#;
+        let at_once = outcome_at_once(program.clone(), &host).unwrap();
+        assert_eq!(at_once.to_string(), caught);
+        let (later, _, _) = answered_later(program, &host);
+        assert_eq!(later.unwrap().to_string(), caught);
+    }
+
+    #[test]
+    fn work_cut_in_a_try_that_finishes_before_it_is_taken_up_fails_to_the_try_around_it() {
+        // try {
+        //     let r = try {
+        //         let v = read() + 1
+        //         link([early(), v, keep(v)])
+        //     } catch 0
+        //     r + back()[0]
+        // } catch 7
+        //
+        // `early` and `read` are answered later, and `keep` and `back`
+        // at once: `keep` keeps its argument, not computed, and `back`
+        // gives it back in a list. The run waits for `early`, and begins
+        // `v` on a strand of its own, which waits for `read`: `v`'s work is
+        // set aside while the inner `try` runs. `early` fails, so the inner
+        // `try` catches it and finishes. `back` then gives `v`, whose work
+        // is taken up, and `read` fails: in the context of the inner `try`,
+        // which has finished, so the outer one catches it.
+        let mut builder = ProgramBuilder::new();
+        builder.set_error_family(ERROR);
+        let unordered = |builder: &mut ProgramBuilder, name, params, result, throws| {
+            declare(builder, name, false, params, result, throws)
+        };
+        let fails = || vec![failed_type()];
+        let early = unordered(&mut builder, "early", vec![], RtType::Int, fails());
+        let read = unordered(&mut builder, "read", vec![], RtType::Int, fails());
+        let link = unordered(&mut builder, "link", vec![RtType::Any], RtType::Int, vec![]);
+        let keep = unordered(&mut builder, "keep", vec![RtType::Any], RtType::Int, vec![]);
+        let back = unordered(&mut builder, "back", vec![], RtType::Any, vec![]);
+        let root = try_catch(
+            &mut builder,
+            |builder| {
+                let inner = try_catch(
+                    builder,
+                    |builder| {
+                        let read = call(builder, SlotRef { up: 2, slot: read }, &[], 10);
+                        let one = int(builder, 1);
+                        let sum = builder.add(
+                            NodeKind::Arith(ArithOp::Add, NumKind::Int, read, one),
+                            place(20),
+                        );
+                        let v = builder.slot(sum);
+                        let early = call(builder, SlotRef { up: 2, slot: early }, &[], 30);
+                        let early = builder.slot(early);
+                        let v_again = builder.add(NodeKind::Load(SlotRef::local(v)), place(40));
+                        let kept = call(builder, SlotRef { up: 2, slot: keep }, &[v_again], 50);
+                        let kept = builder.slot(kept);
+                        let items = [early, v, kept]
+                            .map(|slot| crate::ir::ListSource::Slot(SlotRef::local(slot)))
+                            .into();
+                        let list = builder.add(
+                            NodeKind::List(crate::ir::ListNode {
+                                spreads: Vec::new(),
+                                items,
+                            }),
+                            place(0),
+                        );
+                        call(builder, SlotRef { up: 2, slot: link }, &[list], 60)
+                    },
+                    0,
+                );
+                let r = builder.slot(inner);
+                let r = builder.add(NodeKind::Load(SlotRef::local(r)), place(70));
+                let given = call(builder, SlotRef { up: 1, slot: back }, &[], 80);
+                let zero = int(builder, 0);
+                let item = builder.add(
+                    NodeKind::Index(crate::error::Sequence::List, given, zero),
+                    place(90),
+                );
+                builder.add(
+                    NodeKind::Arith(ArithOp::Add, NumKind::Int, r, item),
+                    place(100),
+                )
+            },
+            7,
+        );
+        let program = builder.finish(root);
+        type Later = std::sync::Mutex<Vec<(String, crate::Fulfil)>>;
+        let later: Arc<Later> = Arc::default();
+        let kept: Arc<std::sync::Mutex<Option<crate::LazyValue>>> = Arc::default();
+        let host = {
+            let (later, kept) = (later.clone(), kept.clone());
+            let (none, complete, lazy) = (vec![], vec![Need::Complete], vec![Need::Lazy]);
+            let needs = vec![none.clone(), none.clone(), complete, lazy, none];
+            Host::new(needs, move |call| {
+                let name = call.operation().name.strip_prefix("test:").unwrap();
+                match name {
+                    "early" | "read" => {
+                        let (pending, fulfil) = crate::Pending::new();
+                        later.lock().unwrap().push((name.to_owned(), fulfil));
+                        RawAnswer::Pending(pending)
+                    }
+                    "keep" => {
+                        *kept.lock().unwrap() = Some(call.args()[0].clone());
+                        RawAnswer::Value(Value::Int(Int::from(0)))
+                    }
+                    "back" => {
+                        let kept = kept.lock().unwrap().clone().expect("kept first");
+                        RawAnswer::Value(Value::List(crate::List::new(vec![kept.0])))
+                    }
+                    _ => RawAnswer::Value(Value::Int(Int::from(1))),
+                }
+            })
+        };
+        let fail = |name: &str| {
+            let mut later = later.lock().unwrap();
+            let at = later.iter().position(|(called, _)| called == name).unwrap();
+            let (_, fulfil) = later.remove(at);
+            fulfil.error(failed(name));
+        };
+        let graph = Arc::new(Graph::with_operations(program, host.clone()));
+        let mut run = Run::new(graph);
+        // It waits for `early`, and, on a strand of its own, `read`.
+        let RunStop::Waiting(demands) = run.step() else {
+            panic!("the run waits for `early` and `read`");
+        };
+        assert_eq!(demands.len(), 2);
+        assert_eq!(host.calls(), ["early()", "read()", "keep(_)"]);
+        fail("early");
+        // The inner `try` catches `early`'s failure, and finishes; `back`
+        // gives `v`, whose work waits for `read`.
+        let RunStop::Waiting(demands) = run.step() else {
+            panic!("the run waits for `read`");
+        };
+        assert_eq!(demands.len(), 1);
+        assert_eq!(host.calls(), ["early()", "read()", "keep(_)", "back()"]);
+        fail("read");
+        let RunStop::Finished(outcome) = run.step() else {
+            panic!("the run finishes");
+        };
+        assert_eq!(outcome.unwrap().to_string(), "7");
     }
 
     #[test]
