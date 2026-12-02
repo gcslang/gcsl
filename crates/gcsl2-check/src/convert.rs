@@ -45,7 +45,7 @@ pub(crate) fn loses_mark(source: &Ty, target: &Ty) -> bool {
             match member {
                 Ty::Var(var) if !vars.contains(var.id()) => {
                     vars.push(var.id().clone());
-                    pending.push(var.bound().clone());
+                    pending.push(var.bound());
                 }
                 Ty::Named(named)
                     if matches!(

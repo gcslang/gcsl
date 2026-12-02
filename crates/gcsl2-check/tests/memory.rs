@@ -113,6 +113,17 @@ fn a_trait_that_refers_to_itself_is_freed_with_the_check() {
 }
 
 #[test]
+fn a_type_whose_parameter_is_bounded_by_itself_is_freed_with_the_check() {
+    // The bound is kept by the parameter, which the declaration keeps.
+    assert_eq!(
+        left_alive(
+            "type Box<T: Box<Int> | Int> = { value: T }\nlet b: Box<Int> = { value = 1 }\nb"
+        ),
+        0
+    );
+}
+
+#[test]
 fn a_distinct_type_that_refers_to_itself_is_freed_with_the_check() {
     assert_eq!(
         left_alive(

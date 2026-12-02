@@ -310,13 +310,16 @@ impl TypeDef {
             .expect("a type's meaning is never poisoned") = Some(ty);
     }
 
-    /// Forgets its meaning, which breaks the cycle a type that refers to
-    /// itself makes.
+    /// Forgets its meaning, and its parameters' bounds, which breaks the
+    /// cycle a type that refers to itself makes.
     pub(crate) fn clear(&self) {
         *self
             .target
             .lock()
             .expect("a type's meaning is never poisoned") = None;
+        for param in &self.params {
+            param.clear_bound();
+        }
     }
 
     /// Whether its meaning refers to itself.
@@ -528,7 +531,11 @@ pub struct TypeVar {
     id: DeclId,
     /// Its name.
     pub name: Arc<str>,
-    bound: OnceLock<Ty>,
+    /// The type it fits inside, once it is known. It is kept as a type's
+    /// meaning is, and forgotten with the meaning of the declaration it is
+    /// a parameter of: a bound can name that declaration, as in `type
+    /// Box<T: Box<Int> | Int>`, a cycle of references. See [`Meanings`].
+    bound: Mutex<Option<Ty>>,
     /// Whether an object type spreads it, so that only objects can be
     /// given for it.
     spread: AtomicBool,
@@ -540,7 +547,7 @@ impl TypeVar {
         Self {
             id,
             name,
-            bound: OnceLock::new(),
+            bound: Mutex::new(None),
             spread: AtomicBool::new(false),
         }
     }
@@ -561,12 +568,29 @@ impl TypeVar {
     }
 
     /// The type it fits inside: `Any` unless one is written.
-    pub fn bound(&self) -> &Ty {
-        self.bound.get().unwrap_or(&Ty::Any)
+    pub fn bound(&self) -> Ty {
+        self.bound
+            .lock()
+            .expect("a parameter's bound is never poisoned")
+            .clone()
+            .unwrap_or(Ty::Any)
     }
 
+    /// Sets the type it fits inside, unless it is set already.
     pub(crate) fn set_bound(&self, bound: Ty) {
-        let _ = self.bound.set(bound);
+        self.bound
+            .lock()
+            .expect("a parameter's bound is never poisoned")
+            .get_or_insert(bound);
+    }
+
+    /// Forgets the type it fits inside, as [`TypeDef::clear`] forgets a
+    /// meaning.
+    fn clear_bound(&self) {
+        *self
+            .bound
+            .lock()
+            .expect("a parameter's bound is never poisoned") = None;
     }
 }
 
@@ -1705,7 +1729,7 @@ impl Fitting {
         if let (Ty::Var(var), Ty::Named(named)) = (a, b)
             && named.def.is_alias()
         {
-            let bound = var.bound().clone();
+            let bound = var.bound();
             if self.fits(&bound, b) {
                 return true;
             }
@@ -1765,7 +1789,7 @@ impl Fitting {
                 self.fits(a, &spread)
             }
             (Ty::Var(var), _) => {
-                let bound = var.bound().clone();
+                let bound = var.bound();
                 self.fits(&bound, b)
             }
             (_, Ty::Var(_)) => false,
@@ -1895,7 +1919,7 @@ fn members_may_equal(a: &Ty, b: &Ty) -> bool {
     let nominal = |ty: &Ty| matches!(ty, Ty::Named(named) if !named.def.is_alias());
     match (a, b) {
         (Ty::Var(var), _) => var.bound().may_equal(b),
-        (_, Ty::Var(var)) => a.may_equal(var.bound()),
+        (_, Ty::Var(var)) => a.may_equal(&var.bound()),
         // Any two types can be equal.
         (Ty::Type(_) | Ty::Exact(_), Ty::Type(_) | Ty::Exact(_)) => true,
         // Two objects can be equal unless a field both have cannot.
@@ -2027,7 +2051,7 @@ fn intersect_member(member: &Ty, part: &Ty) -> Ty {
         // A type parameter's values that are also `part`'s are among its
         // bound's.
         (Ty::Var(var), _) => return var.bound().intersect(part),
-        (_, Ty::Var(var)) => return member.intersect(var.bound()),
+        (_, Ty::Var(var)) => return member.intersect(&var.bound()),
         // A named type's values are told apart by their mark, so the
         // values of one that are also `part`'s are taken to be all of it,
         // if its payload has any in common.
@@ -2268,7 +2292,7 @@ impl fmt::Display for FnTy {
                     f.write_str(", ")?;
                 }
                 f.write_str(&name::display(&param.name))?;
-                if *param.bound() != Ty::Any {
+                if param.bound() != Ty::Any {
                     write!(f, ": {}", param.bound())?;
                 }
             }

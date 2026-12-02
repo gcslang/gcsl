@@ -1647,7 +1647,7 @@ fn holds_trait(ty: &Ty) -> bool {
             function.params.iter().any(|param| holds_trait(&param.ty))
                 || holds_trait(&function.result)
         }
-        Ty::Var(var) => holds_trait(var.bound()),
+        Ty::Var(var) => holds_trait(&var.bound()),
         _ => false,
     }
 }

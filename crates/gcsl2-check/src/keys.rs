@@ -82,7 +82,7 @@ fn not_a_key_in(ty: &Ty, seen: &mut Vec<DeclId>) -> Option<Ty> {
                     not_a_key_in(named.payload(), seen)
                 }
             }
-            Ty::Var(var) => not_a_key_in(var.bound(), seen),
+            Ty::Var(var) => not_a_key_in(&var.bound(), seen),
             other => Some(other.clone()),
         };
         if found.is_some() {

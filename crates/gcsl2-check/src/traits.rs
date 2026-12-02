@@ -643,7 +643,7 @@ impl Checker {
         }
         let bounds: HashMap<DeclId, Ty> = vars
             .iter()
-            .map(|var| (var.id().clone(), var.bound().clone()))
+            .map(|var| (var.id().clone(), var.bound()))
             .collect();
         let bounded = ty.substitute(&bounds);
         let this = self.type_var_at(span, Role::ImplThis, "This");
@@ -1644,9 +1644,9 @@ impl Checker {
     /// `ty` is the trait, or a type parameter or an enum bounded by it, and
     /// that member's type, called on such a value.
     pub(crate) fn trait_member(&self, ty: &Ty, name: &str) -> Option<(Arc<TypeDef>, Arc<FnTy>)> {
-        let mut bound = ty;
+        let mut bound = ty.clone();
         let trait_def = loop {
-            match bound {
+            match &bound {
                 Ty::Var(var) => bound = var.bound(),
                 Ty::Named(named) if named.def.is_trait() => break named.def.clone(),
                 Ty::Named(named) => break self.enum_traits.get(named.def.id())?.clone(),
@@ -2293,7 +2293,7 @@ fn type_args(info: &ImplInfo, receiver: &Ty, span: Span) -> HashMap<DeclId, Ty> 
         .iter()
         .map(|var| {
             let ty = found.get(var.id()).map_or_else(
-                || var.bound().clone(),
+                || var.bound(),
                 |candidates| Ty::union(candidates.iter().map(|(ty, _)| ty.clone())),
             );
             (var.id().clone(), ty)
@@ -2336,7 +2336,7 @@ fn receiver_members(ty: &Ty) -> Vec<Ty> {
                 Ty::Var(var) => {
                     if !vars.contains(var.id()) {
                         vars.push(var.id().clone());
-                        pending.push(var.bound().clone());
+                        pending.push(var.bound());
                     }
                 }
                 Ty::Never | Ty::Error => {}
@@ -2376,7 +2376,7 @@ fn members_overlap(a: &Ty, b: &Ty) -> bool {
         return true;
     }
     match (a, b) {
-        (Ty::Var(var), other) | (other, Ty::Var(var)) => may_overlap(var.bound(), other),
+        (Ty::Var(var), other) | (other, Ty::Var(var)) => may_overlap(&var.bound(), other),
         // A marked value shares values only with a type it fits, or that
         // fits it.
         (Ty::Named(named), _) | (_, Ty::Named(named)) if !named.def.is_alias() => false,
