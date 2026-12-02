@@ -284,6 +284,9 @@ pub(crate) struct UnitState {
     /// The names its files declare themselves, without those its exports
     /// share: they hide names an `import *` brings.
     pub(crate) declared: HashSet<Arc<str>>,
+    /// The names its top-level bindings bind, publicly or privately:
+    /// those that only checking its statements declares.
+    pub(crate) bound: Arc<HashSet<Arc<str>>>,
     /// Its statements, in the order they are checked, each as the file it
     /// is in and its place among that file's statements: see
     /// [`Checker::unit_statements`].
@@ -533,6 +536,19 @@ pub(crate) fn names_declared(statement: &Stmt) -> Option<(Arc<str>, TextRange)> 
     Some((name.text()?.into(), name.syntax().text_range()))
 }
 
+/// The name a top-level binding, `x = 1` or `let x = 1`, binds, if
+/// `statement` is one: of a dotted one, its first.
+fn name_bound(statement: &Stmt) -> Option<Arc<str>> {
+    let Stmt::Binding(binding) = statement else {
+        return None;
+    };
+    let name = match binding.prefix() {
+        Some(prefix) => prefix.names().first()?.clone(),
+        None => binding.name()?,
+    };
+    Some(name.text()?.into())
+}
+
 /// Every name `node` reads, as far as its syntax tells: each name used in
 /// an expression or a type, wherever it is.
 fn names_read(node: &SyntaxNode) -> HashSet<Arc<str>> {
@@ -706,7 +722,7 @@ impl Checker {
         if self.answering {
             // Answering for one definition, which needs a unit's
             // statements: see `Declared::check_definition`.
-            self.needs_statements = true;
+            self.unanswerable = true;
             return;
         }
         self.units[id.index()].progress = Progress::Checking;
@@ -822,17 +838,23 @@ impl Checker {
                 let unit = self.unit_stack[at];
                 let state = &self.units[unit.index()];
                 let declared = self.scopes.scopes[position].names.contains_key(name);
+                if self.answering && state.progress == Progress::Unchecked {
+                    // A name the unit's scope declares already, a
+                    // definition's, a type's or an import's, means what it
+                    // is declared as, whatever its statements do. One its
+                    // bindings bind, publicly or privately, only they make.
+                    if declared {
+                        break;
+                    }
+                    if state.public.contains_key(name) || state.bound.contains(name) {
+                        self.unanswerable = true;
+                        break;
+                    }
+                    continue;
+                }
                 if state.progress == Progress::Unchecked
                     && (state.public.contains_key(name) || declared)
                 {
-                    if self.answering {
-                        // A name the unit's scope declares already, a
-                        // definition's, a type's or an import's, means
-                        // what it is declared as, whatever its statements
-                        // do. Any other is a field, which only they make.
-                        self.needs_statements |= !declared;
-                        break;
-                    }
                     self.check_unit(unit);
                     continue 'search;
                 }
@@ -899,11 +921,19 @@ impl Checker {
                 object: None,
                 public,
                 declared,
+                bound: Arc::default(),
                 statements,
                 guards: Vec::new(),
                 exports: Vec::new(),
             });
             all_found.push(found);
+            let id = UnitId(u32::try_from(self.units.len() - 1).expect("fewer than 2 ** 32 units"));
+            let bound = self
+                .unit_statements(id)
+                .iter()
+                .filter_map(|(_, statement)| name_bound(statement))
+                .collect();
+            self.units[id.index()].bound = Arc::new(bound);
         }
         self.add_exported_names(&all_found);
         // Parents first, so that a unit's types can be declared in terms of
@@ -1176,7 +1206,7 @@ impl Checker {
                 if self.units[unit.index()].progress == Progress::Unchecked
                     && !self.unit_scope(unit).names.contains_key(&name)
                 {
-                    self.needs_statements = true;
+                    self.unanswerable = true;
                     return None;
                 }
             } else if check {

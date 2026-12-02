@@ -779,6 +779,15 @@ impl Checker {
             DefState::Checking { body, signature } => match signature {
                 Some(ty) => Some((body, ty)),
                 None => {
+                    // Reported in whichever top-level definition of the
+                    // cycle is checked second, which depends on where
+                    // checking started: one checked alone cannot say.
+                    if self.answering
+                        && self.defs[id.0].is_top_level()
+                        && self.checking_definition() != Some(id)
+                    {
+                        self.unanswerable = true;
+                    }
                     let name = quoted(&self.defs[id.0].name);
                     let span = used.unwrap_or_else(|| {
                         Span::new(self.file, self.defs[id.0].syntax.span().range)

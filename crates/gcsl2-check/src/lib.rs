@@ -273,18 +273,26 @@ impl Declared {
     /// inside it, as checking the program would check it. A computation
     /// that does this can run on any thread, at the same time as others.
     ///
-    /// `None` if it cannot be checked alone yet: if it reads a field of a
-    /// unit, whose value only checking the unit's statements gives. That
-    /// waits for top-level statements to be checked alone too: see step 9
-    /// of `docs/design/checker-on-the-engine.md`. A definition it uses is
-    /// checked in this computation as well, but what is reported in that
-    /// one is that one's, not this answer's.
+    /// A definition it uses is checked in this computation as well, but
+    /// what is reported in that one is that one's, not this answer's.
+    ///
+    /// `None` if it cannot be checked alone yet:
+    ///
+    /// - if it reads a field of a unit, whose value only checking the
+    ///   unit's statements gives, which waits for top-level statements to
+    ///   be checked alone too: step 9 of
+    ///   `docs/design/checker-on-the-engine.md`;
+    /// - if it needs the inferred result of a definition that needs its,
+    ///   which is reported in whichever of them is checked second, so in
+    ///   another one depending on where checking starts. That waits for
+    ///   definitions to ask each other for their answers, so that the
+    ///   engine finds the cycle wherever it is entered.
     pub fn check_definition(self: &Arc<Self>, definition: Definition) -> Option<CheckedDefinition> {
         let mut checker = Checker::over(self, None);
         checker.answering = true;
         let id = function::DefId(definition.0);
         checker.ensure_checked(id, None);
-        if checker.needs_statements {
+        if checker.unanswerable {
             return None;
         }
         let ty = checker.defs[id.0].checked_type();
@@ -484,7 +492,7 @@ impl Checker {
             body_fails: Vec::new(),
             reported_in: Vec::new(),
             answering: false,
-            needs_statements: false,
+            unanswerable: false,
         };
         checker.scopes.file = Some(file);
         checker.root_depth = checker.builder.depth();
@@ -669,7 +677,7 @@ impl Checker {
             body_fails: declared.body_fails.clone(),
             reported_in: vec![None; declared.diagnostics.len()],
             answering: false,
-            needs_statements: false,
+            unanswerable: false,
         }
     }
 
@@ -1076,9 +1084,10 @@ pub(crate) struct Checker {
     /// and so never checks a unit's statements: see
     /// [`Declared::check_definition`].
     answering: bool,
-    /// Whether, answering, it needed a unit's statements checked, so that
-    /// it cannot answer.
-    needs_statements: bool,
+    /// Whether, answering, it met what one definition cannot be checked
+    /// alone with yet, so that it gives no answer: a unit's statements, or
+    /// definitions that need each other's inferred results.
+    unanswerable: bool,
 }
 
 /// A type given to a type parameter whose bound holds a trait, before the
