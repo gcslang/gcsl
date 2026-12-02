@@ -2479,28 +2479,52 @@ impl ProgramBuilder {
                 .map(|node| self.fails[node.0 as usize])
                 .collect();
         }
-        // Each node's and body's number in its fragment.
+        // Each node's and body's number in its fragment. A builder of one
+        // fragment, as a definition checked alone has, numbers them so
+        // already.
+        let one = self.roots.len() == 1;
         let mut counts = vec![(0_u32, 0_u32); self.roots.len()];
-        let local_bodies: Vec<u32> = self
-            .fragments
-            .iter()
-            .map(|fragment| {
-                let count = &mut counts[*fragment as usize].1;
-                *count += 1;
-                *count - 1
-            })
-            .collect();
-        let local_nodes: Vec<u32> = self
-            .node_bodies
-            .iter()
-            .map(|body| {
-                let count = &mut counts[self.fragments[body.index()] as usize].0;
-                *count += 1;
-                *count - 1
-            })
-            .collect();
-        let node = |id: NodeId| NodeId(local_nodes[id.0 as usize]);
-        let body = |id: BodyId| BodyId(local_bodies[id.index()]);
+        let (local_bodies, local_nodes): (Vec<u32>, Vec<u32>) = if one {
+            counts[0] = (
+                u32::try_from(self.node_bodies.len()).expect("fewer than 2 ** 32 nodes"),
+                u32::try_from(self.bodies.len()).expect("fewer than 2 ** 32 bodies"),
+            );
+            (Vec::new(), Vec::new())
+        } else {
+            let bodies = self
+                .fragments
+                .iter()
+                .map(|fragment| {
+                    let count = &mut counts[*fragment as usize].1;
+                    *count += 1;
+                    *count - 1
+                })
+                .collect();
+            let nodes = self
+                .node_bodies
+                .iter()
+                .map(|body| {
+                    let count = &mut counts[self.fragments[body.index()] as usize].0;
+                    *count += 1;
+                    *count - 1
+                })
+                .collect();
+            (bodies, nodes)
+        };
+        let node = |id: NodeId| {
+            if one {
+                id
+            } else {
+                NodeId(local_nodes[id.0 as usize])
+            }
+        };
+        let body = |id: BodyId| {
+            if one {
+                id
+            } else {
+                BodyId(local_bodies[id.index()])
+            }
+        };
         let fragment_of = |id: BodyId| FragmentId(self.fragments[id.index()]);
         let mut fragments: Vec<Fragment> = counts
             .iter()
@@ -2515,7 +2539,9 @@ impl ProgramBuilder {
         // that the room can be what chunks before it let go.
         let owners = self.node_bodies.iter().zip(self.fails);
         for (mut made, (owner, fails)) in self.nodes.into_iter().flatten().zip(owners) {
-            made.kind.renumber(&node, &body);
+            if !one {
+                made.kind.renumber(&node, &body);
+            }
             let fragment = fragment_of(*owner).index();
             let into = &mut fragments[fragment];
             if into.nodes.capacity() == 0 {
@@ -2526,7 +2552,7 @@ impl ProgramBuilder {
             into.nodes.push(made);
             into.fails.push(fails);
         }
-        for made in &mut self.bodies {
+        for made in self.bodies.iter_mut().filter(|_| !one) {
             for initializer in &mut made.initializers {
                 *initializer = node(*initializer);
             }
