@@ -772,6 +772,8 @@ impl Checker<'_> {
                 let mut fields: Vec<(Arc<str>, Ty)> = Vec::new();
                 let mut keyed: Vec<(Ty, Ty)> = Vec::new();
                 let mut rests: Vec<(Ty, Ty)> = Vec::new();
+                // Where each field listed is written, if facts are kept.
+                let mut written: Vec<(Arc<str>, Arc<[crate::facts::SymbolKey]>)> = Vec::new();
                 let mut ok = true;
                 // What spreads give, which the fields listed after replace.
                 let mut spread = Ty::empty_object();
@@ -921,10 +923,18 @@ impl Checker<'_> {
                         ok = false;
                         continue;
                     }
-                    fields.push((text.into(), ty));
+                    let text: Arc<str> = text.into();
+                    if self.recorder.is_some() {
+                        let span = self.span(name.syntax());
+                        let key = self.note_written_field(span, &text, &ty);
+                        written.push((text.clone(), Arc::from([key])));
+                    }
+                    fields.push((text, ty));
                 }
-                let listed =
-                    Ty::Object(Arc::new(ObjectTy::keyed(Vec::new(), fields, keyed, rests)));
+                let origins = self.recorder.is_some().then(|| written.into());
+                let listed = Ty::Object(Arc::new(
+                    ObjectTy::keyed(Vec::new(), fields, keyed, rests).with_origins(origins),
+                ));
                 ok.then(|| crate::ty::spread_into(&spread, &listed))
             }
             TypeExpr::Callable(callable) => {

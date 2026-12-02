@@ -384,11 +384,54 @@ pub enum ArgumentKind {
     Block,
 }
 
+/// How a field is reached in a way a rename could not follow: see
+/// [`ColdFact`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub enum Cold {
+    /// Read or written by a key computed while the program runs, as in
+    /// `obj[key]` or `obj.$key`, on an object that can have the field.
+    ComputedKey,
+    /// Written in an object that also has a field whose name is computed,
+    /// as `$name = …` is, which can have the same name.
+    ComputedName,
+    /// In a value that leaves the module: a field of its top directory's
+    /// object, which a host reads, or in one.
+    LeavesModule,
+    /// In a value that comes from outside the module: from a quoted
+    /// import, which names another module.
+    FromOutside,
+    /// In a value given the type `Any`, which forgets its fields.
+    Any,
+}
+
+/// A place where a field is reached in a way a rename could not follow.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ColdFact {
+    /// The field, by where it was written.
+    pub field: SymbolKey,
+    /// Where it is reached.
+    pub span: Span,
+    /// How.
+    pub kind: Cold,
+}
+
 /// What one computation learned: see the [module](self).
 #[derive(Clone, Default, Debug)]
 pub struct Facts {
     /// Each place a symbol is named, in order.
     pub occurrences: Vec<OccurrenceFact>,
+    /// Each further symbol named at a place `occurrences` names one at, in
+    /// order of their places and then of their symbols: the other places
+    /// a field read could have been written, and the field a name of a
+    /// destructuring pattern reads.
+    pub more: Vec<OccurrenceFact>,
+    /// Each pair of fields that are one field as far as a rename is
+    /// concerned, because a value with one was given a type with the other,
+    /// in order.
+    pub links: Vec<(SymbolKey, SymbolKey)>,
+    /// Each place a field is reached in a way a rename could not follow,
+    /// in order of the fields and then of the places.
+    pub cold: Vec<ColdFact>,
     /// What is known about each symbol named, or declared, in order of
     /// their keys.
     pub symbols: Vec<SymbolFact>,
@@ -495,6 +538,13 @@ type Fast<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FastHasher>>;
 pub(crate) struct Recorder {
     /// Each place a symbol is named, by the place.
     occurrences: Fast<Span, (Target, Access, Within)>,
+    /// Each place a field is named, by the place, with where the field
+    /// could have been written: see [`Checker::note_field`].
+    fields: Fast<Span, (Arc<[SymbolKey]>, Access, Within)>,
+    /// Each pair of fields found to be one field.
+    links: Vec<(SymbolKey, SymbolKey, Within)>,
+    /// Each place a field is reached in a way a rename could not follow.
+    cold: Vec<(ColdFact, Within)>,
     /// Each binding made, in order, with what it is, if where it is made
     /// says more than the binding does, and whether a tool may show its
     /// type where it is declared.
@@ -1156,14 +1206,74 @@ impl Checker<'_> {
         self.note_keyed(span, fact);
     }
 
-    /// Notes that `span` names the field `name` of a value of the declared
-    /// type `ty`, if the declaration writes the field, as `type Rect = {
-    /// width: Int }` does.
+    /// Notes that `span` names the field `name` of a value of type `ty`,
+    /// as `access`: it names each place the field could have been
+    /// written, as the type's origins say, and, for a value of a declared
+    /// type whose declaration writes the field, as `type Rect = { width:
+    /// Int }` does, that field.
     #[inline]
-    pub(crate) fn note_declared_field(&mut self, span: Span, ty: &Ty, name: &str) {
+    pub(crate) fn note_field(&mut self, span: Span, ty: &Ty, name: &str, access: Access) {
         if self.recorder.is_some() {
-            self.record_declared_field(span, ty, name);
+            self.record_field(span, ty, name, access);
         }
+    }
+
+    #[inline(never)]
+    fn record_field(&mut self, span: Span, ty: &Ty, name: &str, access: Access) {
+        self.record_declared_field(span, ty, name);
+        let origins = ty.field_origins(name);
+        self.note_field_origins(span, origins, access);
+    }
+
+    /// Notes that `span` names a field that could have been written at
+    /// each of `origins`, as `access`.
+    pub(crate) fn note_field_origins(
+        &mut self,
+        span: Span,
+        origins: Vec<SymbolKey>,
+        access: Access,
+    ) {
+        if origins.is_empty() {
+            return;
+        }
+        if let Some((recorder, owner)) = self.recording() {
+            recorder
+                .fields
+                .insert(span, (origins.into(), access, owner));
+        }
+    }
+
+    /// Notes that the field `name` of a written object type is written at
+    /// `span`, with type `ty`, and gives the key of its symbol.
+    pub(crate) fn note_written_field(&mut self, span: Span, name: &Arc<str>, ty: &Ty) -> SymbolKey {
+        let key = SymbolKey::At {
+            span: SpanKey::of(span),
+            name: name.clone(),
+        };
+        if let Some((recorder, owner)) = self.recording()
+            && !recorder.keyed.contains_key(&key)
+        {
+            let mut texts = Texts::default();
+            let fact = SymbolFact {
+                key: key.clone(),
+                name: name.clone(),
+                role: Role::Field,
+                declared: vec![span],
+                type_definition: type_definition(ty),
+                signature: match ty {
+                    Ty::Function(function) => Some(Box::new(texts.signature(function, None))),
+                    _ => None,
+                },
+                ty: Some(texts.text(ty)),
+                definition: None,
+                owned: true,
+            };
+            recorder
+                .occurrences
+                .insert(span, (Target::Key(key.clone()), Access::Declaration, owner));
+            recorder.keyed.insert(key.clone(), (fact, owner));
+        }
+        key
     }
 
     #[inline(never)]
@@ -1458,6 +1568,62 @@ impl Checker<'_> {
                 },
             );
         }
+        // A field named where it could have been written in several places
+        // names the first where nothing else is named, and the others
+        // besides.
+        let mut more: Vec<OccurrenceFact> = Vec::new();
+        for (span, (origins, access, owner)) in &recorder.fields {
+            if !keep(owner) {
+                continue;
+            }
+            let at = SpanKey::of(*span);
+            let primary = match occurrences.get(&at) {
+                Some(occurrence) => occurrence.symbol.clone(),
+                None => {
+                    let first = origins[0].clone();
+                    occurrences.insert(
+                        at,
+                        OccurrenceFact {
+                            span: *span,
+                            symbol: first.clone(),
+                            access: *access,
+                        },
+                    );
+                    first
+                }
+            };
+            more.extend(
+                origins
+                    .iter()
+                    .filter(|origin| **origin != primary)
+                    .map(|origin| OccurrenceFact {
+                        span: *span,
+                        symbol: origin.clone(),
+                        access: *access,
+                    }),
+            );
+        }
+        more.sort_by(|a, b| {
+            (SpanKey::of(a.span), &a.symbol).cmp(&(SpanKey::of(b.span), &b.symbol))
+        });
+        let mut links: Vec<(SymbolKey, SymbolKey)> = recorder
+            .links
+            .iter()
+            .filter(|(.., owner)| keep(owner))
+            .map(|(a, b, _)| (a.clone(), b.clone()))
+            .collect();
+        links.sort();
+        links.dedup();
+        let mut cold: Vec<ColdFact> = recorder
+            .cold
+            .iter()
+            .filter(|(_, owner)| keep(owner))
+            .map(|(fact, _)| fact.clone())
+            .collect();
+        cold.sort_by(|a, b| {
+            (&a.field, SpanKey::of(a.span), a.kind).cmp(&(&b.field, SpanKey::of(b.span), b.kind))
+        });
+        cold.dedup();
         // Each definition this computation checked, which it knows best: one
         // checked again is a binding made again, and the last made wins.
         let mut checked: Vec<(&BindingId, &Within)> = recorder
@@ -1514,6 +1680,9 @@ impl Checker<'_> {
         }
         Some(Facts {
             occurrences: occurrences.into_values().collect(),
+            more,
+            links,
+            cold,
             symbols: symbols.into_values().collect(),
             types: types
                 .into_iter()
@@ -1550,7 +1719,7 @@ impl Checker<'_> {
     }
 
     /// The key of binding `id`.
-    fn binding_key(&self, id: BindingId) -> SymbolKey {
+    pub(crate) fn binding_key(&self, id: BindingId) -> SymbolKey {
         let binding = &self.scopes.bindings[id.0];
         if binding.name_span.range.is_empty() {
             SymbolKey::BuiltIn(binding.name.clone())

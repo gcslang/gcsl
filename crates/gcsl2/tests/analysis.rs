@@ -129,6 +129,25 @@ impl Analyzed {
         self.at(path, context, name).0
     }
 
+    /// Where each symbol named exactly at `name` in the first `context`
+    /// in `path` is first declared, as `shown` shows places, in the order
+    /// `occurrences_at` gives them: where go to definition goes.
+    fn goes_to(&self, path: &str, context: &str, name: &str) -> Vec<String> {
+        let span = self.find(path, context, name);
+        self.analysis
+            .occurrences_at(span.file, span.range.start())
+            .into_iter()
+            .filter(|occurrence| occurrence.span == span)
+            .map(|occurrence| {
+                let symbol = self.analysis.definition(occurrence.symbol);
+                self.declared(symbol)
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "nowhere".into())
+            })
+            .collect()
+    }
+
     /// Whether anything is named where `name` is in `context`.
     fn named(&self, path: &str, context: &str, name: &str) -> bool {
         let span = self.find(path, context, name);
@@ -361,9 +380,10 @@ box = { inner = 1; outer = inner + 1 }
     // A field of a block's own object is a binding of the block.
     let inner = a.symbol(MOD, "{ inner = 1", "inner");
     assert_eq!(a.at(MOD, "outer = inner", "inner"), (inner, Access::Read));
-    // A field read from a value of a structural type is declared in no
-    // one place: the checker does not say which declaration it is.
-    assert!(!a.named(MOD, "loose.width", "width"), "{}", a.dump());
+    // A field read from a value of a structural type is the field where
+    // the value's was written.
+    let written = a.symbol(MOD, "{ width = 2 }", "width");
+    assert_eq!(a.at(MOD, "loose.width", "width"), (written, Access::Read));
     assert_eq!(a.ty(MOD, "loose.width", "loose.width"), "2");
 }
 
@@ -1265,5 +1285,58 @@ fn hints_say_what_they_are_the_types_of() {
             HintKind::Result,
             HintKind::Binding,
         ]
+    );
+}
+
+#[test]
+fn a_field_read_goes_to_where_the_field_was_written() {
+    let a = one("let pkg = {
+    # The package's name.
+    name = \"zlib\"
+    jobs = 4
+}
+shown = pkg.name
+fn show(p: { name: String }) { p.name }
+let typed: { jobs: Int } = pkg
+j = typed.jobs
+both = if pkg.jobs > 2 { { name = \"a\" } } else { { name = \"b\" } }
+picked = both.name
+other = { ...pkg; jobs = 8 }
+o = \"{other.jobs}\" + other.name.toString()
+s = show(pkg)
+");
+    assert_eq!(a.goes_to(MOD, "pkg.name", "name"), [format!("{MOD}:3:5")]);
+    let (name, access) = a.at(MOD, "pkg.name", "name");
+    assert_eq!(access, Access::Read);
+    let symbol = a.analysis.symbol(name);
+    assert_eq!(symbol.role, Role::Field);
+    assert_eq!(symbol.documentation.as_deref(), Some("The package's name."));
+    assert_eq!(symbol.ty.as_ref().map(|ty| &*ty.full), Some("\"zlib\""));
+    // A value given a written type: the read goes to the type's field.
+    assert_eq!(a.goes_to(MOD, "p.name", "name"), [format!("{MOD}:7:14")]);
+    assert_eq!(a.at(MOD, "{ name: String }", "name").1, Access::Declaration);
+    assert_eq!(
+        a.goes_to(MOD, "typed.jobs", "jobs"),
+        [format!("{MOD}:8:14")]
+    );
+    // Several places: one occurrence, and the others further.
+    assert!(a.named(MOD, "both.name", "name"));
+    assert_eq!(
+        a.goes_to(MOD, "both.name", "name"),
+        [format!("{MOD}:10:28"), format!("{MOD}:10:52")]
+    );
+    // Spreads.
+    assert_eq!(
+        a.goes_to(MOD, "other.jobs", "jobs"),
+        [format!("{MOD}:12:19")]
+    );
+    assert_eq!(a.goes_to(MOD, "other.name", "name"), [format!("{MOD}:3:5")]);
+    // A method is not a field.
+    let len = a.find(MOD, "name.toString()", "toString");
+    let method = a.analysis.occurrence_at(len.file, len.range.start());
+    assert!(
+        method.is_none_or(|method| a.analysis.symbol(method.symbol).role != Role::Field),
+        "{}",
+        a.dump()
     );
 }

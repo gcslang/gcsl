@@ -664,6 +664,16 @@ impl fmt::Debug for ObjectTy {
     }
 }
 
+/// Where the field `name` was written, as `origins` says.
+pub(crate) fn origins_of<'a>(
+    origins: &'a Origins,
+    name: &str,
+) -> Option<&'a Arc<[crate::facts::SymbolKey]>> {
+    origins
+        .iter()
+        .find_map(|(field, places)| (**field == *name).then_some(places))
+}
+
 /// The origins of `a` and `b` together: for each field, the places
 /// either says, in order.
 pub(crate) fn merge_origins(a: Option<&Origins>, b: Option<&Origins>) -> Option<Origins> {
@@ -750,10 +760,7 @@ impl ObjectTy {
 
     /// Where its field `name` was written, if that is known.
     pub fn field_origins(&self, name: &str) -> Option<&Arc<[crate::facts::SymbolKey]>> {
-        self.origins
-            .as_ref()?
-            .iter()
-            .find_map(|(field, places)| (**field == *name).then_some(places))
+        origins_of(self.origins.as_ref()?, name)
     }
 
     /// This type, with `origins` for where its fields were written.
@@ -1673,6 +1680,45 @@ impl Ty {
             })
             .collect();
         Some(Ty::union(types?))
+    }
+
+    /// Where the field `name` of a value of this type could have been
+    /// written, as far as its object types say, in order: for a union,
+    /// where each member that has it could have; for a named type, where
+    /// its payload's could have; for a type parameter, where its bound's.
+    /// A field an object type lists without saying where is nowhere.
+    pub fn field_origins(&self, name: &str) -> Vec<crate::facts::SymbolKey> {
+        fn add(ty: &Ty, name: &str, found: &mut Vec<crate::facts::SymbolKey>, depth: usize) {
+            // Aliases that name each other without end are reported where
+            // they are declared.
+            if depth > 32 {
+                return;
+            }
+            match ty {
+                Ty::Object(object) => match object.field_origins(name) {
+                    Some(places) => found.extend(places.iter().cloned()),
+                    None if object.field(name).is_none() => {
+                        for spread in object.spreads.iter().rev() {
+                            add(spread, name, found, depth + 1);
+                        }
+                    }
+                    None => {}
+                },
+                Ty::Union(members) => {
+                    for member in members.iter() {
+                        add(member, name, found, depth + 1);
+                    }
+                }
+                Ty::Named(named) => add(named.payload(), name, found, depth + 1),
+                Ty::Var(var) => add(&var.bound(), name, found, depth + 1),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        add(self, name, &mut found, 0);
+        found.sort();
+        found.dedup();
+        found
     }
 
     /// The values of this type that are also values of `pattern`.
