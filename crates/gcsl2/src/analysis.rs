@@ -21,8 +21,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-pub use gcsl2_check::facts::{Access, HintKind, Param, Role, Signature, Throws, TypeText};
-use gcsl2_check::facts::{Facts, OccurrenceFact, ProgramFacts, SpanKey, SymbolFact, SymbolKey};
+pub use gcsl2_check::facts::{
+    Access, Argument, ArgumentKind, HintKind, Param, Role, Signature, Throws, TypeText,
+};
+use gcsl2_check::facts::{
+    CallFact, Facts, OccurrenceFact, ProgramFacts, SpanKey, SymbolFact, SymbolKey,
+};
 use gcsl2_diagnostics::{Diagnostic, FileId, SourceMap, Span, TextSize};
 
 /// What checking a program learned: its diagnostics, and the facts tools
@@ -49,6 +53,60 @@ pub struct Analysis {
     hints: BTreeMap<FileId, Vec<InlayHint>>,
     /// The program's `impl`s.
     impls: Vec<Impl>,
+    /// Each file's calls, in order of where they are.
+    calls: BTreeMap<FileId, Vec<Call>>,
+}
+
+/// A call of something callable, as signature help shows it: see
+/// [`Analysis::call_at`]. Only a call of what the checker found to be
+/// callable has one, however wrong its arguments, or however unfinished.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Call {
+    /// The whole call.
+    pub span: Span,
+    /// What it calls, as written: a name, the name of the field read, as
+    /// `f` is in `a.f(…)`, or else the whole expression.
+    pub callee: Span,
+    /// The symbol the callee names, if it names one: the occurrence at
+    /// `callee`'s.
+    pub symbol: Option<SymbolId>,
+    /// Where its arguments are written: from just after `(` to just before
+    /// `)`, or, if it has no `)` yet, to the next token after its last
+    /// argument, or the end of the file. `None` if it has no parentheses.
+    pub inside: Option<Span>,
+    /// The signature of what it calls, as the call sees it before working
+    /// out its own type arguments: a generic callable's with its type
+    /// parameters, and a method's of a generic type with the type's
+    /// arguments in place. A parameter's default, as written, is there if
+    /// the symbol called says it. Of a lambda checked at each call, the
+    /// parameters whose types each call decides, and the result, have
+    /// empty types. Calls of one callable share one.
+    pub signature: Arc<Signature>,
+    /// The signature with this call's types in place, if it has any: a
+    /// generic callable's with the type arguments the checker worked out
+    /// for the call, and a lambda's checked at each call with the types its
+    /// arguments give. `None` if the checker worked none out, as for a call
+    /// whose arguments it found wrong, or missing, before it could.
+    pub instantiated: Option<Arc<Signature>>,
+    /// Each argument written, in order, with the parameters it fills, and
+    /// the block after them, if there is one, last.
+    pub arguments: Vec<Argument>,
+}
+
+/// Where an offset is in a call: what [`Analysis::call_at`] gives.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CallAt<'a> {
+    /// The call.
+    pub call: &'a Call,
+    /// The argument the offset is in, or at either end of, by its place in
+    /// the call's arguments, if it is in one.
+    pub argument: Option<usize>,
+    /// The parameter, by its place in the signature, that the argument at
+    /// the offset fills, or, between arguments, that an argument written
+    /// there would fill by position. `None` if it fills none, or if one
+    /// written there could only be given by name, as after an argument
+    /// given by name. A spread list that fills several gives the first.
+    pub parameter: Option<usize>,
 }
 
 /// A symbol's identity, which is the same for every occurrence of one
@@ -301,6 +359,98 @@ impl Analysis {
         }
         found
     }
+
+    /// Every call of something callable in `file`, in order of where it
+    /// is.
+    pub fn calls(&self, file: FileId) -> &[Call] {
+        self.calls.get(&file).map_or(&[], Vec::as_slice)
+    }
+
+    /// The call whose parentheses, or block after them, hold `offset` in
+    /// `file`, the innermost if several do, with the argument there and
+    /// the parameter it fills: for signature help. Either end of the
+    /// space between the parentheses is in them, as is anywhere inside
+    /// the block, but not its braces. `None` if no call of something the
+    /// checker found callable holds it.
+    pub fn call_at(&self, file: FileId, offset: TextSize) -> Option<CallAt<'_>> {
+        let (call, block) = self
+            .calls(file)
+            .iter()
+            .filter_map(|call| {
+                if let Some(inside) = call.inside
+                    && inside.range.contains_inclusive(offset)
+                {
+                    return Some((call, None, inside.range.len()));
+                }
+                let (index, block) = call
+                    .arguments
+                    .iter()
+                    .enumerate()
+                    .rfind(|(_, argument)| argument.kind == ArgumentKind::Block)?;
+                let range = block.span.range;
+                (range.start() < offset && offset < range.end()).then_some((
+                    call,
+                    Some(index),
+                    range.len(),
+                ))
+            })
+            .min_by_key(|(_, _, len)| *len)
+            .map(|(call, block, _)| (call, block))?;
+        let argument = block.or_else(|| {
+            call.arguments.iter().position(|argument| {
+                argument.kind != ArgumentKind::Block
+                    && argument.span.range.contains_inclusive(offset)
+            })
+        });
+        let parameter = match argument {
+            Some(index) => call.arguments[index].parameters.first().copied(),
+            None => next_parameter(call, offset),
+        };
+        Some(CallAt {
+            call,
+            argument,
+            parameter,
+        })
+    }
+}
+
+/// The parameter of `call` that an argument written at `offset`, between
+/// its arguments, would fill by position: the next of those that
+/// positional arguments fill, after those the arguments before it fill,
+/// or else its rest parameter. `None` after an argument given by name,
+/// since one given by position cannot follow it.
+fn next_parameter(call: &Call, offset: TextSize) -> Option<usize> {
+    let params = &call.signature.params;
+    let positional: Vec<usize> = (0..params.len())
+        .filter(|index| !params[*index].has_default && !params[*index].rest)
+        .collect();
+    // The block after the arguments, if there is one, fills the last.
+    let block = positional.last().copied().filter(|_| {
+        call.arguments
+            .iter()
+            .any(|argument| argument.kind == ArgumentKind::Block)
+    });
+    let fill: Vec<usize> = positional
+        .into_iter()
+        .filter(|index| Some(*index) != block)
+        .collect();
+    let mut next = 0;
+    for argument in &call.arguments {
+        if argument.kind == ArgumentKind::Block || argument.span.range.end() > offset {
+            continue;
+        }
+        if argument.kind == ArgumentKind::Named {
+            return None;
+        }
+        next += argument
+            .parameters
+            .iter()
+            .filter(|index| fill.contains(index))
+            .count();
+    }
+    fill.get(next)
+        .copied()
+        .or_else(|| params.iter().position(|param| param.rest))
 }
 
 // An analysis is plain data, which tools share between threads.
@@ -333,6 +483,7 @@ struct Merged {
     occurrences: Vec<(SpanKey, OccurrenceFact)>,
     types: Vec<(SpanKey, (Span, TypeText))>,
     hints: Vec<(SpanKey, gcsl2_check::facts::HintFact)>,
+    calls: Vec<(SpanKey, CallFact)>,
 }
 
 impl Merged {
@@ -400,6 +551,12 @@ impl Merged {
                 .hints
                 .into_iter()
                 .map(|hint| (SpanKey::of(hint.at), hint)),
+        );
+        self.calls.extend(
+            facts
+                .calls
+                .into_iter()
+                .map(|call| (SpanKey::of(call.span), call)),
         );
     }
 
@@ -483,15 +640,80 @@ impl Merged {
                     .collect(),
             })
             .collect();
-        Analysis {
+        let mut analysis = Analysis {
             diagnostics,
             symbols,
             occurrences,
             types,
             hints,
             impls,
+            calls: BTreeMap::new(),
+        };
+        let mut defaulted: HashMap<(*const Signature, SymbolId), Arc<Signature>> = HashMap::new();
+        for call in last_of_each(self.calls) {
+            let symbol = analysis
+                .occurrences(call.callee.file)
+                .binary_search_by_key(&SpanKey::of(call.callee), |occurrence| {
+                    SpanKey::of(occurrence.span)
+                })
+                .ok()
+                .map(|index| analysis.occurrences(call.callee.file)[index].symbol);
+            // The defaults a call's type does not hold, from the signature
+            // of the symbol it calls.
+            let signature = match symbol {
+                Some(symbol) => defaulted
+                    .entry((Arc::as_ptr(&call.signature), symbol))
+                    .or_insert_with(|| with_defaults(&call.signature, &analysis, symbol))
+                    .clone(),
+                None => call.signature,
+            };
+            analysis
+                .calls
+                .entry(call.span.file)
+                .or_default()
+                .push(Call {
+                    span: call.span,
+                    callee: call.callee,
+                    symbol,
+                    inside: call.inside,
+                    signature,
+                    instantiated: call.instantiated,
+                    arguments: call.arguments,
+                });
+        }
+        analysis
+    }
+}
+
+/// `signature`, a call's of `symbol`, with the defaults, as written, of
+/// the parameters that the signature of what `symbol` stands for gives,
+/// parameter for parameter, by name.
+fn with_defaults(
+    signature: &Arc<Signature>,
+    analysis: &Analysis,
+    symbol: SymbolId,
+) -> Arc<Signature> {
+    let declared = analysis
+        .symbol(analysis.definition(symbol))
+        .signature
+        .as_ref();
+    let Some(declared) =
+        declared.filter(|declared| declared.params.len() == signature.params.len())
+    else {
+        return signature.clone();
+    };
+    let mut filled = None;
+    for (index, (param, written)) in signature.params.iter().zip(&declared.params).enumerate() {
+        if param.has_default
+            && param.default.is_none()
+            && param.name == written.name
+            && let Some(default) = &written.default
+        {
+            let filled = filled.get_or_insert_with(|| Signature::clone(signature));
+            filled.params[index].default = Some(default.clone());
         }
     }
+    filled.map_or_else(|| signature.clone(), Arc::new)
 }
 
 /// Of facts about places, each with its place's key, in the order they

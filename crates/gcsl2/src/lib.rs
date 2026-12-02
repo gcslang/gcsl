@@ -38,8 +38,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub use analysis::{
-    Access, Analysis, HintKind, Implementation, InlayHint, Occurrence, Param, Role, Signature,
-    Symbol, SymbolId, Throws, TypeText,
+    Access, Analysis, Argument, ArgumentKind, Call, CallAt, HintKind, Implementation, InlayHint,
+    Occurrence, Param, Role, Signature, Symbol, SymbolId, Throws, TypeText,
 };
 pub use gcsl2_check::{MAX_CHECK_DEPTH, ObjectTy, Ty};
 pub use gcsl2_diagnostics::{
