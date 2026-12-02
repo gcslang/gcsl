@@ -114,6 +114,7 @@ pub(crate) fn parse(
         no_block: false,
         in_index: false,
         too_deep: false,
+        type_args: TypeArgs::default(),
     };
     parser.check_backslashes();
     parser.root();
@@ -147,6 +148,33 @@ struct Parser<'t> {
     /// Whether a range can leave out its end, because it is directly inside
     /// an index's brackets.
     in_index: bool,
+    /// What `type_args_follow` last read.
+    type_args: TypeArgs,
+}
+
+/// What [`Parser::read_type_args`] found: for each `<` it passed, whether
+/// a `>` closes it. Which bracket closes a `<`, if any, depends on the
+/// tokens alone, so what it found holds wherever the parser is.
+#[derive(Default)]
+struct TypeArgs {
+    /// Each `<` passed, by its token's index, in order, and whether a `>`
+    /// closes it.
+    opens: Vec<(usize, bool)>,
+    /// The brackets open where the reading is, innermost last, each with
+    /// its place in `opens` if it is a `<`.
+    open: Vec<Option<usize>>,
+}
+
+/// A significant token ahead of the parser, as [`Parser::ahead`] reads
+/// them.
+#[derive(Clone, Copy)]
+struct Ahead {
+    kind: SyntaxKind,
+    /// Whether it directly follows the token before it, with nothing
+    /// between them.
+    glued: bool,
+    /// Whether it is on the line of the significant token before it.
+    same_line: bool,
 }
 
 /// An infix operator's binding power on each side.
@@ -797,16 +825,25 @@ impl Parser<'_> {
     /// with nothing between them, then one of `after`.
     fn dotted_name_follows(&self, at: usize, after: &[SyntaxKind]) -> bool {
         use SyntaxKind as K;
-        let mut at = at;
+        let mut ahead = self.ahead().skip(at);
+        if !ahead.next().is_some_and(|first| first.kind.is_name()) {
+            return false;
+        }
         let mut dots = 0;
-        while self.nth(at).is_name() && self.nth(at + 1) == K::Dot && self.glued(at + 1) {
-            if !self.nth(at + 2).is_name() || !self.glued(at + 2) {
+        loop {
+            let next = ahead.next();
+            match next {
+                Some(dot) if dot.kind == K::Dot && dot.glued => {}
+                _ => return dots > 0 && after.contains(&next.map_or(K::Eof, |next| next.kind)),
+            }
+            if !ahead
+                .next()
+                .is_some_and(|name| name.kind.is_name() && name.glued)
+            {
                 return false;
             }
             dots += 1;
-            at += 2;
         }
-        dots > 0 && self.nth(at).is_name() && after.contains(&self.nth(at + 1))
     }
 
     /// Whether a binding's dotted name starts at significant token `at`, as
@@ -821,44 +858,62 @@ impl Parser<'_> {
     /// `util.Version{ … }`. Without them, `a.b` reads a field.
     fn qualified_path_follows(&self) -> bool {
         use SyntaxKind as K;
-        let mut at = 0;
-        while self.nth(at + 1) == K::Dot
-            && self.glued(at + 1)
-            && self.nth(at + 2).is_name()
-            && self.glued(at + 2)
-        {
-            at += 2;
-        }
-        at > 0
-            && match self.nth(at + 1) {
-                K::ColonColon => self.glued(at + 1),
-                K::LBrace => !self.no_block && self.same_line(at + 1),
-                _ => false,
+        let mut ahead = self.ahead().skip(1);
+        let mut dots = 0;
+        loop {
+            let next = ahead.next();
+            match next {
+                Some(dot) if dot.kind == K::Dot && dot.glued => {}
+                _ => {
+                    return dots > 0
+                        && next.is_some_and(|next| match next.kind {
+                            K::ColonColon => next.glued,
+                            K::LBrace => !self.no_block && next.same_line,
+                            _ => false,
+                        });
+                }
             }
+            if !ahead
+                .next()
+                .is_some_and(|name| name.kind.is_name() && name.glued)
+            {
+                return false;
+            }
+            dots += 1;
+        }
     }
 
-    /// Whether significant token `n` after the next one is on the line of
-    /// the one before it.
-    fn same_line(&self, n: usize) -> bool {
+    /// The significant tokens from the next one on, read in one pass, each
+    /// with whether it touches the token before it, as [`Parser::glued`]
+    /// says, and whether it is on the line of the significant one before.
+    ///
+    /// A lookahead that reads token after token reads them through this:
+    /// `nth` and `glued` each count again from the next token, so reading
+    /// along a chain through them, as along the dots of `a.b.c`, takes
+    /// time in the square of its length.
+    fn ahead(&self) -> impl Iterator<Item = Ahead> + '_ {
         let (mut index, mut offset) = self.next_significant();
-        let mut left = n;
         let mut broken = false;
-        while index < self.tokens.len() {
-            let token = self.tokens[index];
-            if token.kind.is_trivia() {
-                let text = &self.text[offset as usize..(offset + token.len) as usize];
-                broken |= token.kind == SyntaxKind::Whitespace && line_breaks(text) > 0;
-            } else {
-                if left == 0 {
-                    return !broken;
+        std::iter::from_fn(move || {
+            while let Some(&token) = self.tokens.get(index) {
+                let start = offset as usize;
+                offset += token.len;
+                index += 1;
+                if token.kind.is_trivia() {
+                    let text = &self.text[start..offset as usize];
+                    broken |= token.kind == SyntaxKind::Whitespace && line_breaks(text) > 0;
+                    continue;
                 }
-                left -= 1;
+                let ahead = Ahead {
+                    kind: token.kind,
+                    glued: index > 1 && !self.tokens[index - 2].kind.is_trivia(),
+                    same_line: !broken,
+                };
                 broken = false;
+                return Some(ahead);
             }
-            offset += token.len;
-            index += 1;
-        }
-        false
+            None
+        })
     }
 
     /// Whether significant token `n` after the next one directly follows
@@ -1274,34 +1329,62 @@ impl Parser<'_> {
     /// as in `List<Int>` or `f<Int>(x)`: it touches the name, and a `>`
     /// closes it on the same line with only what a type holds between. A
     /// binary operator needs spaces, so `a<b` is never a comparison.
-    fn type_args_follow(&self) -> bool {
-        use SyntaxKind as K;
-        let (index, mut offset) = self.next_significant();
+    ///
+    /// Looking for the `>` reads on, perhaps to the end of the line, and a
+    /// line such as `a<b<c<d…` has a `<` after each name. So one reading
+    /// finds the answer for every `<` it passes, and keeps them, in
+    /// [`TypeArgs`].
+    fn type_args_follow(&mut self) -> bool {
+        let (index, offset) = self.next_significant();
         if index != self.index
             || index == 0
             || self
                 .tokens
                 .get(index)
-                .is_none_or(|token| token.kind != K::Lt)
+                .is_none_or(|token| token.kind != SyntaxKind::Lt)
         {
             return false;
         }
-        let mut nesting = 0u32;
-        for token in &self.tokens[index..] {
-            let text = &self.text[offset as usize..(offset + token.len) as usize];
+        let opens = &self.type_args.opens;
+        if let Ok(at) = opens.binary_search_by_key(&index, |&(open, _)| open) {
+            return opens[at].1;
+        }
+        self.read_type_args(index, offset);
+        self.type_args.opens[0].1
+    }
+
+    /// Reads on from the `<` that is token `index`, at `offset`, until a
+    /// bracket closes it or it is found not to be closed, noting for it
+    /// and for each `<` passed whether a `>` closes it, with only what a
+    /// type holds between.
+    ///
+    /// The brackets nest, so a `<` passed is closed before the first is,
+    /// and one not closed when the reading stops is not closed at all: it
+    /// stops at the first's bracket, or where none can be.
+    fn read_type_args(&mut self, index: usize, mut offset: u32) {
+        use SyntaxKind as K;
+        let (tokens, text) = (self.tokens, self.text);
+        let TypeArgs { opens, open } = &mut self.type_args;
+        opens.clear();
+        open.clear();
+        for (at, token) in tokens.iter().enumerate().skip(index) {
+            let text = &text[offset as usize..(offset + token.len) as usize];
             offset += token.len;
             match token.kind {
-                K::Lt | K::LParen | K::LBracket | K::LBrace => nesting += 1,
+                K::Lt => {
+                    open.push(Some(opens.len()));
+                    opens.push((at, false));
+                }
+                K::LParen | K::LBracket | K::LBrace => open.push(None),
                 K::Gt | K::RParen | K::RBracket | K::RBrace => {
-                    nesting = match nesting.checked_sub(1) {
-                        Some(nesting) => nesting,
-                        None => return false,
-                    };
-                    if nesting == 0 {
-                        return token.kind == K::Gt;
+                    if let Some(Some(lt)) = open.pop() {
+                        opens[lt].1 = token.kind == K::Gt;
+                    }
+                    if open.is_empty() {
+                        return;
                     }
                 }
-                K::Whitespace if line_breaks(text) > 0 => return false,
+                K::Whitespace if line_breaks(text) > 0 => return,
                 kind if kind.is_trivia() => {}
                 kind if kind.is_name() => {}
                 K::Comma
@@ -1323,10 +1406,9 @@ impl Parser<'_> {
                 | K::ColonColon
                 | K::Dot3
                 | K::TypeofKw => {}
-                _ => return false,
+                _ => return,
             }
         }
-        false
     }
 
     /// `x := 1` and compound assignments such as `x += 1`.
@@ -1492,19 +1574,22 @@ impl Parser<'_> {
                         )
                         .with_label(p.span(before), "this range comes first")
                     });
-                    // The whole is an error, reported once.
+                    // The whole is an error, reported once. It holds what
+                    // came before, so a chain of ranges nests as it goes.
                     self.start_at(checkpoint, SyntaxKind::Error);
                     self.bump();
+                    let mut end = None;
                     if starts_expression(self.current()) {
                         self.depth += 1;
-                        self.nested(|parser| parser.expression(right_power));
+                        end = self.nested(|parser| parser.expression(right_power));
                         self.depth -= 1;
                     }
                     self.finish();
-                    continue;
+                    depth.max(end.unwrap_or(0)) + 1
+                } else {
+                    range_before = Some(self.current_range());
+                    depth.max(self.range_end(checkpoint, right_power)) + 1
                 }
-                range_before = Some(self.current_range());
-                depth.max(self.range_end(checkpoint, right_power)) + 1
             } else if not_in {
                 self.start_at(checkpoint, SyntaxKind::BinaryExpr);
                 self.bump();
@@ -2184,9 +2269,12 @@ impl Parser<'_> {
     /// Whether the `{` that is next starts an object type: whether the
     /// token after its matching `}` is another `{` on the same line.
     fn brace_is_type(&self) -> bool {
-        let (mut index, _) = self.next_significant();
+        let (mut index, offset) = self.next_significant();
+        // Where the token at `index` ends.
+        let mut offset = offset as usize;
         let mut nesting = 0u32;
         while let Some(token) = self.tokens.get(index) {
+            offset += token.len as usize;
             match token.kind {
                 SyntaxKind::LBrace => nesting += 1,
                 SyntaxKind::RBrace => {
@@ -2199,10 +2287,6 @@ impl Parser<'_> {
             }
             index += 1;
         }
-        let mut offset: usize = self.tokens[..=index.min(self.tokens.len() - 1)]
-            .iter()
-            .map(|token| token.len as usize)
-            .sum();
         for token in self.tokens.iter().skip(index + 1) {
             let text = &self.text[offset..offset + token.len as usize];
             offset += token.len as usize;
@@ -3611,11 +3695,15 @@ impl Parser<'_> {
         self.skip_trivia();
         let checkpoint = self.builder.checkpoint();
         let mut depth = self.type_atom(after)?;
-        while self.current() == SyntaxKind::Question && !self.line_break_before() {
+        while self.current() == SyntaxKind::Question && !self.line_break_before() && !self.too_deep
+        {
             self.start_at(checkpoint, SyntaxKind::OptionalType);
             self.bump();
             self.finish();
             depth += 1;
+            if self.depth + depth > MAX_NESTING {
+                self.refuse_depth();
+            }
         }
         Some(depth)
     }
