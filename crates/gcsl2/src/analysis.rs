@@ -18,7 +18,7 @@
 //! it can be sent and shared between threads, and outlives the request
 //! that made it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 pub use gcsl2_check::facts::{
@@ -46,9 +46,10 @@ pub struct Analysis {
     symbols: Vec<Symbol>,
     /// Each file's occurrences, in order of where they start.
     occurrences: BTreeMap<FileId, Vec<Occurrence>>,
-    /// Each file's expressions' types, in order of where they start, the
-    /// outermost first.
-    types: BTreeMap<FileId, Vec<(Span, TypeText)>>,
+    /// The types of every file's expressions, in order of their files, and
+    /// of where they start and then end: one list, so that merging makes
+    /// it in place.
+    types: Vec<(Span, TypeText)>,
     /// Each file's inlay hints, in order.
     hints: BTreeMap<FileId, Vec<InlayHint>>,
     /// The program's `impl`s.
@@ -207,11 +208,13 @@ impl Analysis {
         };
         let mut declared = owned(facts.declared);
         let impls = std::mem::take(&mut declared.impls);
-        let mut merged = Merged::default();
-        merged.add(declared);
-        merged.add(facts.program);
-        for answer in facts.answers {
-            merged.add(owned(answer));
+        let mut all = Vec::with_capacity(facts.answers.len() + 2);
+        all.push(declared);
+        all.push(facts.program);
+        all.extend(facts.answers.into_iter().map(owned));
+        let mut merged = Merged::with_room(&all);
+        for facts in all {
+            merged.add(facts);
         }
         merged.finish(diagnostics, &impls, sources)
     }
@@ -273,7 +276,13 @@ impl Analysis {
     /// knows it to have there, which narrowing can make other than its
     /// declared type.
     pub fn type_at(&self, span: Span) -> Option<&TypeText> {
-        let types = self.types.get(&span.file)?;
+        let types = self.types_in(span.file);
+        // A file with no expression's type, as the prelude has none, has
+        // none for its declarations either, as it always has: whether it
+        // should is for a later change to say.
+        if types.is_empty() {
+            return None;
+        }
         let start = types.partition_point(|(at, _)| at.range.start() < span.range.start());
         types[start..]
             .iter()
@@ -294,12 +303,18 @@ impl Analysis {
     /// The innermost expression whose type is known at `offset` in
     /// `file`, with its type.
     pub fn type_at_offset(&self, file: FileId, offset: TextSize) -> Option<(Span, &TypeText)> {
-        let types = self.types.get(&file)?;
-        types
+        self.types_in(file)
             .iter()
             .filter(|(span, _)| span.range.contains_inclusive(offset))
             .min_by_key(|(span, _)| span.range.len())
             .map(|(span, ty)| (*span, ty))
+    }
+
+    /// The types of `file`'s expressions, in order.
+    fn types_in(&self, file: FileId) -> &[(Span, TypeText)] {
+        let start = self.types.partition_point(|(span, _)| span.file < file);
+        let end = self.types.partition_point(|(span, _)| span.file <= file);
+        &self.types[start..end]
     }
 
     /// Each binding, parameter and result in `file` whose type was inferred
@@ -480,13 +495,26 @@ struct Merged {
     known: Vec<Option<(SymbolFact, bool)>>,
     /// Each fact about a place, in the order added, which a later one
     /// about the same place replaces: see [`last_of_each`].
-    occurrences: Vec<(SpanKey, OccurrenceFact)>,
-    types: Vec<(SpanKey, (Span, TypeText))>,
-    hints: Vec<(SpanKey, gcsl2_check::facts::HintFact)>,
-    calls: Vec<(SpanKey, CallFact)>,
+    occurrences: Vec<OccurrenceFact>,
+    types: Vec<(Span, TypeText)>,
+    hints: Vec<gcsl2_check::facts::HintFact>,
+    calls: Vec<CallFact>,
 }
 
 impl Merged {
+    /// Facts being merged, with room for every fact about a place in
+    /// `all`, which are merged into lists made once, not grown.
+    fn with_room(all: &[Facts]) -> Self {
+        let room = |count: fn(&Facts) -> usize| all.iter().map(count).sum();
+        Self {
+            occurrences: Vec::with_capacity(room(|facts| facts.occurrences.len())),
+            types: Vec::with_capacity(room(|facts| facts.types.len())),
+            hints: Vec::with_capacity(room(|facts| facts.hints.len())),
+            calls: Vec::with_capacity(room(|facts| facts.calls.len())),
+            ..Self::default()
+        }
+    }
+
     /// Adds `facts`, which replace what is known of each place they are
     /// about, and add to what is known of each symbol.
     fn add(&mut self, facts: Facts) {
@@ -534,30 +562,10 @@ impl Merged {
                 }
             }
         }
-        self.occurrences.extend(
-            facts
-                .occurrences
-                .into_iter()
-                .map(|occurrence| (SpanKey::of(occurrence.span), occurrence)),
-        );
-        self.types.extend(
-            facts
-                .types
-                .into_iter()
-                .map(|(span, ty)| (SpanKey::of(span), (span, ty))),
-        );
-        self.hints.extend(
-            facts
-                .hints
-                .into_iter()
-                .map(|hint| (SpanKey::of(hint.at), hint)),
-        );
-        self.calls.extend(
-            facts
-                .calls
-                .into_iter()
-                .map(|call| (SpanKey::of(call.span), call)),
-        );
+        self.occurrences.extend(facts.occurrences);
+        self.types.extend(facts.types);
+        self.hints.extend(facts.hints);
+        self.calls.extend(facts.calls);
     }
 
     /// The analysis these facts make, with `diagnostics`, and `impls`,
@@ -582,6 +590,35 @@ impl Merged {
             })
             .collect();
         let id = |key: &SymbolKey| ids.get(key).copied();
+        // Each kind of fact about places in turn, the facts merged let go
+        // as the analysis's are made, so that few are held twice at once.
+        let mut types = self.types;
+        last_of_each(&mut types, |(span, _)| *span);
+        let mut found = self.occurrences;
+        last_of_each(&mut found, |occurrence| occurrence.span);
+        let mut occurrences: BTreeMap<FileId, Vec<Occurrence>> = BTreeMap::new();
+        for occurrence in found {
+            // A part of a dotted declaration whose binding was never made,
+            // because it is wrong, names nothing.
+            if let Some(symbol) = id(&occurrence.symbol) {
+                let span = occurrence.span;
+                occurrences.entry(span.file).or_default().push(Occurrence {
+                    span,
+                    symbol,
+                    access: occurrence.access,
+                });
+            }
+        }
+        let mut found = self.hints;
+        last_of_each(&mut found, |hint| hint.at);
+        let mut hints: BTreeMap<FileId, Vec<InlayHint>> = BTreeMap::new();
+        for hint in found {
+            hints.entry(hint.at.file).or_default().push(InlayHint {
+                at: hint.at,
+                kind: hint.kind,
+                ty: hint.ty,
+            });
+        }
         let symbols = self
             .symbols
             .values()
@@ -600,31 +637,7 @@ impl Merged {
                 signature: fact.signature.map(|signature| *signature),
             })
             .collect();
-        let mut occurrences: BTreeMap<FileId, Vec<Occurrence>> = BTreeMap::new();
-        for occurrence in last_of_each(self.occurrences) {
-            // A part of a dotted declaration whose binding was never made,
-            // because it is wrong, names nothing.
-            if let Some(symbol) = id(&occurrence.symbol) {
-                let span = occurrence.span;
-                occurrences.entry(span.file).or_default().push(Occurrence {
-                    span,
-                    symbol,
-                    access: occurrence.access,
-                });
-            }
-        }
-        let mut types: BTreeMap<FileId, Vec<(Span, TypeText)>> = BTreeMap::new();
-        for (span, ty) in last_of_each(self.types) {
-            types.entry(span.file).or_default().push((span, ty));
-        }
-        let mut hints: BTreeMap<FileId, Vec<InlayHint>> = BTreeMap::new();
-        for hint in last_of_each(self.hints) {
-            hints.entry(hint.at.file).or_default().push(InlayHint {
-                at: hint.at,
-                kind: hint.kind,
-                ty: hint.ty,
-            });
-        }
+        drop(known);
         let impls = impls
             .iter()
             .map(|info| Impl {
@@ -650,7 +663,19 @@ impl Merged {
             calls: BTreeMap::new(),
         };
         let mut defaulted: HashMap<(*const Signature, SymbolId), Arc<Signature>> = HashMap::new();
-        for call in last_of_each(self.calls) {
+        // Calls of one callable, which the checker gives signatures of
+        // their own, share one.
+        let mut shared: HashSet<Arc<Signature>> = HashSet::new();
+        let mut share = |signature: Arc<Signature>| match shared.get(&*signature) {
+            Some(known) => known.clone(),
+            None => {
+                shared.insert(signature.clone());
+                signature
+            }
+        };
+        let mut found = self.calls;
+        last_of_each(&mut found, |call| call.span);
+        for call in found {
             let symbol = analysis
                 .occurrences(call.callee.file)
                 .binary_search_by_key(&SpanKey::of(call.callee), |occurrence| {
@@ -676,8 +701,8 @@ impl Merged {
                     callee: call.callee,
                     symbol,
                     inside: call.inside,
-                    signature,
-                    instantiated: call.instantiated,
+                    signature: share(signature),
+                    instantiated: call.instantiated.map(&mut share),
                     arguments: call.arguments,
                 });
         }
@@ -716,20 +741,20 @@ fn with_defaults(
     filled.map_or_else(|| signature.clone(), Arc::new)
 }
 
-/// Of facts about places, each with its place's key, in the order they
-/// were added, the last about each place, in the order of the places.
-fn last_of_each<T>(mut facts: Vec<(SpanKey, T)>) -> impl Iterator<Item = T> {
+/// Keeps, of `facts`, in the order they were added, each about the place
+/// `place` gives, the last about each place, in the order of the places.
+fn last_of_each<T>(facts: &mut Vec<T>, place: impl Fn(&T) -> Span) {
     // Stable, so that facts about one place stay in the order added.
-    facts.sort_by_key(|(key, _)| *key);
-    let mut facts = facts.into_iter().peekable();
-    std::iter::from_fn(move || {
-        loop {
-            let (key, fact) = facts.next()?;
-            if facts.peek().is_none_or(|(next, _)| *next != key) {
-                return Some(fact);
-            }
+    facts.sort_by_key(|fact| SpanKey::of(place(fact)));
+    // Of two about one place, the later is given, and is dropped: it
+    // takes the earlier's place first.
+    facts.dedup_by(|later, kept| {
+        let same = place(later) == place(kept);
+        if same {
+            std::mem::swap(later, kept);
         }
-    })
+        same
+    });
 }
 
 /// The comment lines written directly above the line where `span`

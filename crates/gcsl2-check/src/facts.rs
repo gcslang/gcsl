@@ -177,7 +177,7 @@ pub struct TypeText {
 }
 
 /// The whole signature of a callable.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Signature {
     /// Its type parameters, each with its bound if it has one, as written
     /// in a signature: `T: { jobs: Int }`.
@@ -196,7 +196,7 @@ pub struct Signature {
 }
 
 /// What a call of a callable throws: see [`Signature::throws`].
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Throws {
     /// The members of `Error` it throws, as a type: `Error` if any.
     pub errors: Arc<str>,
@@ -206,7 +206,7 @@ pub struct Throws {
 }
 
 /// A parameter of a callable.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Param {
     /// Its name, if it has one: a definition's and a lambda's parameters
     /// have names, and a written callable type's do not.
@@ -1010,11 +1010,15 @@ impl Checker<'_> {
                 .or_insert_with(|| Arc::new(texts.signature(function, None)))
                 .clone()
         };
-        let mut calls: Vec<(SpanKey, CallFact)> = recorder
+        let mut records: Vec<(Span, CallRecord)> = recorder
             .calls
-            .iter()
+            .into_iter()
             .filter(|(_, (_, owner))| keep(owner))
-            .map(|(span, (record, _))| {
+            .map(|(span, (record, _))| (span, record))
+            .collect();
+        let mut calls: Vec<(SpanKey, CallFact)> = records
+            .iter_mut()
+            .map(|(span, record)| {
                 let signature = if record.undecided.is_empty() {
                     shown(&record.function, &mut texts)
                 } else {
@@ -1029,12 +1033,13 @@ impl Checker<'_> {
                         .instantiated
                         .as_ref()
                         .map(|function| shown(function, &mut texts)),
-                    arguments: record.arguments.clone(),
+                    arguments: std::mem::take(&mut record.arguments),
                 };
                 (SpanKey::of(*span), call)
             })
             .collect();
         calls.sort_unstable_by_key(|(span, _)| *span);
+        drop(records);
         let mut symbols: BTreeMap<SymbolKey, SymbolFact> = BTreeMap::new();
         let mut occurrences: BTreeMap<SpanKey, OccurrenceFact> = BTreeMap::new();
         let mut hints: BTreeMap<SpanKey, HintFact> = BTreeMap::new();
