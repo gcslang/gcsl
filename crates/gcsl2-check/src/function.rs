@@ -97,9 +97,9 @@ pub(crate) struct Def {
     /// How many narrowings were known when its block began: those that
     /// hold where it is declared, if it is checked before.
     narrowings: usize,
-    state: DefState,
+    pub(crate) state: DefState,
     /// The bindings from outside it that its body read.
-    reads: Vec<OuterRead>,
+    pub(crate) reads: Vec<OuterRead>,
     /// Whether it is attached to a type of its name, declared beside it,
     /// which its name names.
     attached: bool,
@@ -163,7 +163,7 @@ pub(crate) enum DefState {
         signature: Option<Arc<FnTy>>,
     },
     Checked {
-        body: BodyId,
+        body: DefBody,
         ty: Arc<FnTy>,
     },
     /// Checked, and wrong. Its type, if it is known, lets uses of it be
@@ -171,6 +171,17 @@ pub(crate) enum DefState {
     Failed {
         ty: Option<Arc<FnTy>>,
     },
+}
+
+/// Where a checked definition's body is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DefBody {
+    /// A body this computation built.
+    Built(BodyId),
+    /// A body checked alone, in a fragment of its own, which the program
+    /// is linked with: the global that holds a function of it. See
+    /// [`Checker::take_answer`].
+    Answered(gcsl2_runtime::ir::GlobalId),
 }
 
 /// A read, by a callable's body, of a binding from outside it.
@@ -705,15 +716,16 @@ impl Checker {
             let name_span = self.scopes.bindings[binding.0].name_span;
             let (slot, ty) = match checked {
                 Some((body, ty)) => {
-                    let node = self.add(
-                        NodeKind::Closure {
+                    let kind = match body {
+                        DefBody::Built(body) => NodeKind::Closure {
                             body,
                             up: 0,
                             name: name.clone(),
                             this: None,
                         },
-                        name_span,
-                    );
+                        DefBody::Answered(global) => NodeKind::Global(global),
+                    };
+                    let node = self.add(kind, name_span);
                     (Some(self.slot(node)), Ty::Function(ty))
                 }
                 None => (None, Ty::Error),
@@ -774,12 +786,12 @@ impl Checker {
         &mut self,
         id: DefId,
         used: Option<Span>,
-    ) -> Option<(BodyId, Arc<FnTy>)> {
+    ) -> Option<(DefBody, Arc<FnTy>)> {
         match self.defs[id.0].state.clone() {
             DefState::Checked { body, ty } => Some((body, ty)),
             DefState::Failed { .. } => None,
             DefState::Checking { body, signature } => match signature {
-                Some(ty) => Some((body, ty)),
+                Some(ty) => Some((DefBody::Built(body), ty)),
                 None => {
                     // Reported in whichever top-level definition of the
                     // cycle is checked second, which depends on where
@@ -828,14 +840,93 @@ impl Checker {
                     self.defs[id.0].state = DefState::Failed { ty: None };
                     return None;
                 }
+                if self.take_answer(id) {
+                    return match &self.defs[id.0].state {
+                        DefState::Checked { body, ty } => Some((*body, ty.clone())),
+                        _ => None,
+                    };
+                }
                 self.check_definition(id)
             }
         }
     }
 
+    /// Takes top-level definition `id` from its answer, checked alone, if
+    /// this computation checks a program, was given answers, and has one it
+    /// can take, rather than checking it: whether it took one. It ends as
+    /// checking it here would have left it: what is reported in it is
+    /// reported, with what is reported in the other top-level definitions
+    /// its computation checked, which are taken first, as checking it would
+    /// check them; its type is its binding's; the bindings it read, and
+    /// what it found of how they are used, are noted; and its body, a
+    /// fragment of its own, is read through a global, which the program is
+    /// linked with. Taken on trial, it is undone as a definition checked
+    /// on trial is.
+    pub(crate) fn take_answer(&mut self, id: DefId) -> bool {
+        if self.answering || id.0 >= self.declared_defs || !self.defs[id.0].is_top_level() {
+            return false;
+        }
+        let Some(answers) = self.answers.clone() else {
+            return false;
+        };
+        let Some(answer) = answers.answer(crate::Definition(id.0)) else {
+            return false;
+        };
+        if !answer.takeable(self.entry_file.is_some()) {
+            return false;
+        }
+        let state = match &answer.result {
+            Ok(ty) => {
+                let global = self.builder.external_global();
+                self.linked.insert(global, answer.clone());
+                DefState::Checked {
+                    body: DefBody::Answered(global),
+                    ty: ty.clone(),
+                }
+            }
+            Err(ty) => DefState::Failed { ty: ty.clone() },
+        };
+        let ty = match &answer.result {
+            Ok(ty) | Err(Some(ty)) => Ty::Function(ty.clone()),
+            Err(None) => Ty::Error,
+        };
+        self.log_def(id);
+        let def = &mut self.defs[id.0];
+        def.state = state;
+        def.reads = answer.reads.clone();
+        let binding = def.binding;
+        self.scopes.bindings[binding.0].declared = ty.clone();
+        self.scopes.bindings[binding.0].current.ty = ty;
+        // Once it is taken, so that one that calls it back finds it so.
+        for &other in &answer.checked {
+            if matches!(self.defs[other.0].state, DefState::Unchecked) {
+                self.ensure_checked(other, None);
+            }
+        }
+        // An expression nested too deeply to check is reported once in a
+        // program.
+        let reported_too_deep = self.too_deep;
+        self.too_deep |= answer.too_deep.is_some();
+        for (index, diagnostic) in answer.diagnostics.iter().enumerate() {
+            if reported_too_deep && answer.too_deep == Some(index) {
+                continue;
+            }
+            self.report(diagnostic.clone());
+        }
+        for &(id, read, assigned, current_read) in &answer.flags {
+            let binding = &mut self.scopes.bindings[id.0];
+            binding.read |= read;
+            binding.assigned |= assigned;
+            binding.current.read |= current_read;
+        }
+        self.excused.extend(answer.excused.iter().copied());
+        self.propagate_throws();
+        true
+    }
+
     /// Checks definition `id` as if where it is declared: in its block's
     /// scope and body, with what is known where its block begins.
-    fn check_definition(&mut self, id: DefId) -> Option<(BodyId, Arc<FnTy>)> {
+    fn check_definition(&mut self, id: DefId) -> Option<(DefBody, Arc<FnTy>)> {
         let syntax = self.def_syntax(id);
         let def = &self.defs[id.0];
         // A definition without a body has been reported by the parser.
@@ -844,7 +935,8 @@ impl Checker {
             self.defs[id.0].state = DefState::Failed { ty: None };
             return None;
         };
-        let (parent, scope, narrowings) = (def.parent, def.scope, def.narrowings);
+        let (scope, narrowings) = (def.scope, def.narrowings);
+        let parent = self.def_parent(id);
         let owner = def.owner.clone();
         let def_file = def.file;
         // One declared at a unit's top level, used from another unit, is
@@ -933,7 +1025,7 @@ impl Checker {
         def.reads = reads;
         def.state = match &checked {
             Ok((body, ty)) => DefState::Checked {
-                body: *body,
+                body: DefBody::Built(*body),
                 ty: ty.clone(),
             },
             Err(ty) => DefState::Failed { ty: ty.clone() },
@@ -946,12 +1038,35 @@ impl Checker {
         let binding = def.binding;
         self.scopes.bindings[binding.0].declared = ty.clone();
         self.scopes.bindings[binding.0].current.ty = ty;
+        if self.answering && self.defs[id.0].is_top_level() {
+            self.checked_top_level.push(id);
+        }
         self.propagate_throws();
-        let checked = match &self.defs[id.0].state {
-            DefState::Checked { body, ty } => Ok((*body, ty.clone())),
-            _ => checked,
-        };
-        checked.ok()
+        match &self.defs[id.0].state {
+            DefState::Checked { body, ty } => Some((*body, ty.clone())),
+            _ => None,
+        }
+    }
+
+    /// The body definition `id`'s body is built in: where it is declared,
+    /// or, for one the program declares checked by a computation that
+    /// answers for one definition, the root of that answer's own fragment.
+    fn def_parent(&self, id: DefId) -> BodyId {
+        if self.answering && id.0 < self.declared_defs {
+            BodyId::ROOT
+        } else {
+            self.defs[id.0].parent
+        }
+    }
+
+    /// How many bodies are open when definition `id`'s parent is the
+    /// innermost: see [`def_parent`](Self::def_parent).
+    fn def_depth(&self, id: DefId) -> usize {
+        if self.answering && id.0 < self.declared_defs {
+            1
+        } else {
+            self.defs[id.0].depth
+        }
     }
 
     /// Records that the definition being checked, if any, calls `callee`,
@@ -1167,13 +1282,19 @@ impl Checker {
     fn def_function(
         &mut self,
         id: DefId,
-        body: BodyId,
+        body: DefBody,
         this: Option<SlotAt>,
         span: Span,
     ) -> gcsl2_runtime::ir::NodeId {
         let name = self.defs[id.0].name.clone();
-        if self.builder.root_of(body) != self.builder.current_root() {
-            let function = self.foreign_function(body, name, span);
+        let foreign = match body {
+            DefBody::Answered(global) => Some(self.add(NodeKind::Global(global), span)),
+            DefBody::Built(body) if self.builder.root_of(body) != self.builder.current_root() => {
+                Some(self.foreign_function(body, name.clone(), span))
+            }
+            DefBody::Built(_) => None,
+        };
+        if let Some(function) = foreign {
             return match this {
                 Some(this) => {
                     let this = self.slot_ref(this);
@@ -1182,10 +1303,13 @@ impl Checker {
                 None => function,
             };
         }
+        let DefBody::Built(body) = body else {
+            unreachable!("a definition checked alone is read through a global")
+        };
         let up = self
             .builder
             .depth()
-            .checked_sub(self.defs[id.0].depth)
+            .checked_sub(self.def_depth(id))
             .expect("a definition is used inside its block");
         let this = this.map(|slot| self.slot_ref(slot));
         self.add(

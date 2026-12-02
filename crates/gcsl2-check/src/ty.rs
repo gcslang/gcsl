@@ -1264,6 +1264,38 @@ impl Ty {
         }
     }
 
+    /// Whether this type names a lambda checked at each call, anywhere in
+    /// it but a declared type's meaning.
+    pub(crate) fn mentions_lambda(&self) -> bool {
+        match self {
+            Ty::Lambda(_) => true,
+            Ty::Named(named) => named.args.iter().any(Ty::mentions_lambda),
+            Ty::List(inner) | Ty::Type(inner) | Ty::Exact(inner) => inner.mentions_lambda(),
+            Ty::Tuple(items) | Ty::Union(items) => items.iter().any(Ty::mentions_lambda),
+            Ty::Object(object) => {
+                object.fields.iter().any(|(_, ty)| ty.mentions_lambda())
+                    || object.spreads.iter().any(Ty::mentions_lambda)
+                    || object
+                        .keyed
+                        .iter()
+                        .chain(&object.rests)
+                        .any(|(key, ty)| key.mentions_lambda() || ty.mentions_lambda())
+            }
+            Ty::Function(function) => {
+                function
+                    .params
+                    .iter()
+                    .any(|param| param.ty.mentions_lambda())
+                    || function.result.mentions_lambda()
+                    || function
+                        .throws
+                        .as_ref()
+                        .is_some_and(|throws| throws.errors.mentions_lambda())
+            }
+            _ => false,
+        }
+    }
+
     /// Whether this type holds a use of a declared type that
     /// [`with_fresh_uses`](Self::with_fresh_uses) makes anew.
     fn holds_uses(&self) -> bool {

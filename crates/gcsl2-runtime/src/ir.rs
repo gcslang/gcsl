@@ -1330,6 +1330,18 @@ impl Program {
     pub fn message_body(&self) -> Option<(FragmentId, BodyId)> {
         self.message
     }
+
+    /// Its one fragment, if it refers to nothing outside it: no global,
+    /// no type declaration and no conversion of its tables. Such a fragment
+    /// can be linked into another program, as a definition checked alone
+    /// is: see [`ProgramBuilder::finish_linked`].
+    pub fn alone(&self) -> Option<&Fragment> {
+        let alone = self.fragments.len() == 1
+            && self.globals.is_empty()
+            && self.types.is_empty()
+            && self.coercions.is_empty();
+        alone.then(|| &self.fragments[0])
+    }
 }
 
 /// A point in building a program, which a [`ProgramBuilder`] can go back
@@ -1355,6 +1367,10 @@ struct BuiltGlobal {
     root: BodyId,
     slot: Slot,
     function: Option<BodyId>,
+    /// Whether it is a slot of a fragment built apart, which
+    /// [`finish_linked`](ProgramBuilder::finish_linked) is given, rather
+    /// than of this builder's: `root` and `slot` then mean nothing.
+    external: bool,
 }
 
 /// Builds a [`Program`] node by node. A node can only refer to nodes and
@@ -1473,9 +1489,10 @@ impl ProgramBuilder {
             NodeKind::Load(slot) | NodeKind::Bind(_, slot) => self.check_slot(*slot),
             NodeKind::Global(global) => {
                 let made = self.globals[global.index()];
-                assert_ne!(
-                    self.fragments[made.root.index()],
-                    self.fragments[self.open[0].index()],
+                assert!(
+                    made.external
+                        || self.fragments[made.root.index()]
+                            != self.fragments[self.open[0].index()],
                     "a global is read from another fragment"
                 );
             }
@@ -1749,6 +1766,9 @@ impl ProgramBuilder {
                 .truncate(initializers);
         }
         for global in self.globals.drain(checkpoint.globals..) {
+            if global.external {
+                continue;
+            }
             self.global_at.remove(&(global.root, global.slot));
             if let Some(function) = global.function {
                 self.function_globals.remove(&function);
@@ -1856,14 +1876,56 @@ impl ProgramBuilder {
             root,
             slot,
             function,
+            external: false,
         });
         self.global_at.insert((root, slot), global);
         global
     }
 
+    /// A new global that is a slot of a fragment built apart from this
+    /// builder, as a definition checked alone is: which fragment, and
+    /// which slot, is given to [`finish_linked`](Self::finish_linked),
+    /// in the order such globals were made.
+    ///
+    /// # Panics
+    ///
+    /// If the program has `u32::MAX` globals.
+    pub fn external_global(&mut self) -> GlobalId {
+        let global =
+            GlobalId(u32::try_from(self.globals.len()).expect("fewer than 2 ** 32 globals"));
+        self.globals.push(BuiltGlobal {
+            root: BodyId::ROOT,
+            slot: Slot(0),
+            function: None,
+            external: true,
+        });
+        global
+    }
+
+    /// Whether `global` is a slot of a fragment built apart: see
+    /// [`external_global`](Self::external_global).
+    pub fn is_external(&self, global: GlobalId) -> bool {
+        self.globals[global.index()].external
+    }
+
+    /// Every global that is a slot of a fragment built apart, in the order
+    /// they were made: those [`finish_linked`](Self::finish_linked) is to
+    /// be given a fragment for.
+    pub fn external_globals(&self) -> Vec<GlobalId> {
+        (0..self.globals.len())
+            .filter(|index| self.globals[*index].external)
+            .map(|index| GlobalId(u32::try_from(index).expect("fewer than 2 ** 32 globals")))
+            .collect()
+    }
+
     /// The root body, and the slot of it, that `global` is.
+    ///
+    /// # Panics
+    ///
+    /// If `global` is a slot of a fragment built apart.
     pub fn global_slot(&self, global: GlobalId) -> (BodyId, Slot) {
         let made = self.globals[global.index()];
+        assert!(!made.external, "a global built apart has no slot here");
         (made.root, made.slot)
     }
 
@@ -2086,8 +2148,24 @@ impl ProgramBuilder {
     /// # Panics
     ///
     /// If `root` is not a node of a fragment's root body, or a body is
-    /// still open.
-    pub fn finish(mut self, root: NodeId) -> Program {
+    /// still open, or a global is a slot of a fragment built apart.
+    pub fn finish(self, root: NodeId) -> Program {
+        self.finish_linked(root, Vec::new())
+    }
+
+    /// The finished program, as [`finish`](Self::finish) gives it, linked
+    /// with `linked`: for each global made by
+    /// [`external_global`](Self::external_global), in order, the fragment
+    /// it is a slot of, built apart and finished, and the slot. Each is a
+    /// fragment of the program, after this builder's. A fragment built
+    /// apart refers to nothing outside itself: no global, no type
+    /// declaration and no conversion of the program's tables.
+    ///
+    /// # Panics
+    ///
+    /// As [`finish`](Self::finish) does, and if `linked` does not give a
+    /// fragment for each such global.
+    pub fn finish_linked(mut self, root: NodeId, linked: Vec<(Fragment, Slot)>) -> Program {
         assert_eq!(self.open.len(), 1, "every body must be ended");
         debug_assert_eq!(self.trials, 0, "every checkpoint is gone back to or kept");
         let root_body = self.node_bodies[root.0 as usize];
@@ -2176,22 +2254,34 @@ impl ProgramBuilder {
             fragments[self.fragments[index] as usize].bodies.push(made);
         }
         let fragment_of = |id: BodyId| FragmentId(self.fragments[id.index()]);
+        let mut linked = linked.into_iter();
         let globals: Vec<Global> = self
             .globals
             .iter()
             .enumerate()
             .map(|(index, made)| {
-                let fragment = fragment_of(made.root);
+                let (fragment, slot) = if made.external {
+                    let (fragment, slot) = linked
+                        .next()
+                        .expect("a fragment is given for each global built apart");
+                    fragments.push(fragment);
+                    let id =
+                        u32::try_from(fragments.len() - 1).expect("fewer than 2 ** 32 fragments");
+                    (FragmentId(id), slot)
+                } else {
+                    (fragment_of(made.root), made.slot)
+                };
                 fragments[fragment.index()].globals.push((
                     GlobalId(u32::try_from(index).expect("fewer than 2 ** 32 globals")),
-                    made.slot,
+                    slot,
                 ));
-                Global {
-                    fragment,
-                    slot: made.slot,
-                }
+                Global { fragment, slot }
             })
             .collect();
+        assert!(
+            linked.next().is_none(),
+            "a fragment is given only for each global built apart"
+        );
         Program {
             fragments,
             entry: fragment_of(root_body),

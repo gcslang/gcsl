@@ -412,7 +412,11 @@ impl Checker {
         for slot in read {
             fails |= self.slot_fails(slot);
         }
-        if let NodeKind::Global(global) = kind {
+        // A definition checked alone is read through a global that holds a
+        // function of it, which cannot fail.
+        if let NodeKind::Global(global) = kind
+            && !self.builder.is_external(*global)
+        {
             fails |= self.global_fails(*global);
         }
         match kind {

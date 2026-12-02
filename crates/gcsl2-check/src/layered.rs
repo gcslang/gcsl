@@ -158,6 +158,12 @@ impl<T: Clone> Table<T> {
         (index < self.len()).then(|| &mut self[index])
     }
 
+    /// The program's entries this computation changed, with their numbers,
+    /// as it changed them.
+    pub(crate) fn changed(&self) -> impl Iterator<Item = (usize, &T)> {
+        self.changed.iter().map(|(index, entry)| (*index, entry))
+    }
+
     /// Makes every entry this computation's own, once no other shares the
     /// program's: so that a computation that has the program to itself
     /// pays for no second layer, and changes each entry where it is.
