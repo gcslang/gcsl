@@ -625,6 +625,17 @@ pub(crate) struct Machine<'p> {
     /// cut.
     #[cfg(feature = "cut-check")]
     cut_due: bool,
+    /// How many values' computations have begun since the strand was last
+    /// cut.
+    #[cfg(feature = "cut-check")]
+    begun_since_cut: usize,
+    /// How many cuts of more than one piece it has made, for choosing
+    /// which to hand to another strand.
+    #[cfg(feature = "cut-check")]
+    handed: usize,
+    /// Whether it hands pieces to another strand: not if it is that strand.
+    #[cfg(feature = "cut-check")]
+    hands: bool,
 }
 
 impl<'p> Machine<'p> {
@@ -663,6 +674,12 @@ impl<'p> Machine<'p> {
             cutting,
             #[cfg(feature = "cut-check")]
             cut_due: false,
+            #[cfg(feature = "cut-check")]
+            begun_since_cut: 0,
+            #[cfg(feature = "cut-check")]
+            handed: 0,
+            #[cfg(feature = "cut-check")]
+            hands: true,
         }
     }
 
@@ -2009,11 +2026,12 @@ impl<'p> Machine<'p> {
             // waits for is settled. Otherwise this strand waits too, for the
             // call at the end of the chain of values each waiting for the
             // next.
-            State::Suspended { work, .. } => {
+            State::Suspended { work, span } => {
                 let known = self.ready.last().is_some_and(|ready| ready.same(lazy));
                 if known {
                     self.ready.pop();
                 } else if let Some(wait) = waits_for(work) {
+                    let span = *span;
                     drop(state);
                     self.ready.clear();
                     match self.follow(wait) {
@@ -2025,7 +2043,10 @@ impl<'p> Machine<'p> {
                             self.ready.reverse();
                             self.take_up_value(lazy, need);
                         }
-                        Err((call, settle, place, pieces)) => {
+                        Err(Followed::Itself) => self
+                            .tasks
+                            .push(Task::Fail(EvalError::new(ErrorKind::DependsOnItself, span))),
+                        Err(Followed::Result((call, settle, place, pieces))) => {
                             self.tasks.push(Task::Resume(lazy.clone(), need));
                             let steps = pieces.into_iter().rev().flatten();
                             let chain = chain_of(place, steps.chain(self::steps(&self.tasks)));
@@ -2082,7 +2103,7 @@ impl<'p> Machine<'p> {
     /// Otherwise the call whose result is not given, what settles it, where
     /// the call is written, and the steps of each piece followed, the first
     /// followed first.
-    fn follow(&self, mut wait: Wait) -> Result<Vec<Lazy>, FollowedTo> {
+    fn follow(&self, mut wait: Wait) -> Result<Vec<Lazy>, Followed> {
         let mut pieces = Vec::new();
         let mut passed = Vec::new();
         loop {
@@ -2095,7 +2116,8 @@ impl<'p> Machine<'p> {
                     if pending.is_settled() {
                         return Ok(passed);
                     }
-                    return Err((call, pending.settle().clone(), place, pieces));
+                    let to = (call, pending.settle().clone(), place, pieces);
+                    return Err(Followed::Result(to));
                 }
                 Wait::Value(lazy) => lazy,
             };
@@ -2103,8 +2125,15 @@ impl<'p> Machine<'p> {
                 return Ok(passed);
             }
             let state = lazy.lock();
-            let State::Suspended { work, .. } = &*state else {
-                return Ok(passed);
+            let work = match &*state {
+                State::Suspended { work, .. } => work,
+                // The work set aside needs a value this run is computing,
+                // which needs it: it needs itself, as if it had never been
+                // set aside.
+                State::Running { by, .. } if *by == self.run => {
+                    return Err(Followed::Itself);
+                }
+                _ => return Ok(passed),
             };
             pieces.push(steps(&work.tasks).collect::<Vec<_>>());
             let next = waits_for(work);
@@ -2867,26 +2896,48 @@ impl Drop for Machine<'_> {
 pub(crate) mod cut {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// How tall a strand's task stack may be for it to be cut: cutting
-    /// moves every task, so cutting at every value of a strand as tall as
-    /// the deepest tests' would take too long.
+    /// How tall a strand's task stack may be for it to be cut each time a
+    /// value's computation begins: cutting moves every task, so cutting so
+    /// often a strand as tall as the deepest tests' would take too long.
     pub(super) const MAX_TASKS: usize = 2_000;
+
+    /// How many tasks a cut of a taller strand may move, over the values
+    /// begun since the last cut: such a strand is cut once that many values
+    /// have begun since the last cut as its height is this many times.
+    pub(super) const TALL_MOVES: usize = 200;
 
     /// Counts, over every evaluation in this process.
     pub(super) static EVALUATIONS: AtomicUsize = AtomicUsize::new(0);
     pub(super) static CUTS: AtomicUsize = AtomicUsize::new(0);
     pub(super) static PIECES: AtomicUsize = AtomicUsize::new(0);
     pub(super) static TOO_TALL: AtomicUsize = AtomicUsize::new(0);
+    pub(super) static TALL_CUTS: AtomicUsize = AtomicUsize::new(0);
+    pub(super) static TALLEST: AtomicUsize = AtomicUsize::new(0);
+    pub(super) static HANDED: AtomicUsize = AtomicUsize::new(0);
+    pub(super) static HANDED_TO_THREADS: AtomicUsize = AtomicUsize::new(0);
 
     pub(super) fn count(counter: &AtomicUsize, by: usize) {
         counter.fetch_add(by, Ordering::Relaxed);
     }
 
-    /// How many evaluations were compared, how many times a strand was
-    /// cut, how many pieces of work were set aside and taken up, and how
-    /// many times a strand was too tall to cut.
-    pub fn counts() -> [usize; 4] {
-        [&EVALUATIONS, &CUTS, &PIECES, &TOO_TALL].map(|counter| counter.load(Ordering::Relaxed))
+    /// How many evaluations were compared; how many times a strand was
+    /// cut, and how many pieces of work were set aside and taken up; how
+    /// many times a strand taller than [`MAX_TASKS`] was not cut, how many
+    /// times one was, and how tall the tallest cut was; and how many times
+    /// a piece was taken up by another strand, and of those how many on
+    /// another thread.
+    pub fn counts() -> [usize; 8] {
+        [
+            &EVALUATIONS,
+            &CUTS,
+            &PIECES,
+            &TOO_TALL,
+            &TALL_CUTS,
+            &TALLEST,
+            &HANDED,
+            &HANDED_TO_THREADS,
+        ]
+        .map(|counter| counter.load(Ordering::Relaxed))
     }
 
     /// Runs `evaluate` twice, without cutting and with, and panics unless
@@ -2919,22 +2970,88 @@ impl Machine<'_> {
     /// takes the work up again: as a strand that waits is cut, and its work
     /// taken up by whatever needs it next, but with nothing to wait for, so
     /// that the work is taken up at once. See [`Machine::cut`].
+    ///
+    /// A strand taller than [`cut::MAX_TASKS`] is cut less often, so that
+    /// the tasks moved for each value begun stay at most
+    /// [`cut::TALL_MOVES`]. Every third cut of more than one piece, while
+    /// fewer than half the calls allowed are under way, a piece in the
+    /// middle is taken up by another strand, a run of its own, before this
+    /// one takes up the rest: every sixteenth such, on another thread.
     fn cut_and_rejoin(&mut self) {
-        if self.tasks.len() > cut::MAX_TASKS {
-            cut::count(&cut::TOO_TALL, 1);
+        let height = self.tasks.len();
+        self.begun_since_cut += 1;
+        if height > cut::MAX_TASKS {
+            if self.begun_since_cut * cut::TALL_MOVES < height {
+                cut::count(&cut::TOO_TALL, 1);
+                return;
+            }
+            cut::count(&cut::TALL_CUTS, 1);
+            cut::TALLEST.fetch_max(height, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.begun_since_cut = 0;
+        let calls = self.calls;
+        let cut = self.cut();
+        if cut.is_empty() {
             return;
         }
-        let pieces = self.cut();
-        if pieces > 0 {
-            cut::count(&cut::CUTS, 1);
-            cut::count(&cut::PIECES, pieces);
+        cut::count(&cut::CUTS, 1);
+        cut::count(&cut::PIECES, cut.len());
+        if !self.hands || cut.len() < 2 || calls >= MAX_CALL_DEPTH / 2 {
+            return;
         }
+        self.handed += 1;
+        if !self.handed.is_multiple_of(3) {
+            return;
+        }
+        // The middle piece, and those above it, which its top task takes
+        // up, are finished by another strand; this one, taking up the
+        // pieces below, finds the middle value computed, or failed. The
+        // other strand needs it for what this one did, so that a failure it
+        // records has the trace this one's would.
+        let (middle, need) = cut[cut.len() / 2].clone();
+        let strand = Strand {
+            tasks: vec![Task::Resume(middle, need)],
+            ..Strand::empty()
+        };
+        let graph = self.graph;
+        let other = move || {
+            // It cuts as this one does, but hands nothing on, which would
+            // nest the strands on this thread's stack.
+            let mut machine = Machine::resume(graph, strand, Line::new(), true);
+            machine.hands = false;
+            let stopped = machine.run_until_stopped();
+            assert!(
+                matches!(stopped, Stopped::Finished(_)),
+                "the cut check's programs answer every call at once"
+            );
+        };
+        if self.handed.is_multiple_of(48) {
+            // Lazy values made and freed on the other thread are counted
+            // as this thread's, as the memory tests count them.
+            #[cfg(any(test, feature = "count-cells"))]
+            {
+                let counted = move || {
+                    let before = crate::lazy::count::live();
+                    other();
+                    crate::lazy::count::take_since(before)
+                };
+                let taken = std::thread::scope(|scope| scope.spawn(counted).join().unwrap());
+                crate::lazy::count::give(taken);
+            }
+            #[cfg(not(any(test, feature = "count-cells")))]
+            std::thread::scope(|scope| scope.spawn(other).join().unwrap());
+            cut::count(&cut::HANDED_TO_THREADS, 1);
+        } else {
+            other();
+        }
+        cut::count(&cut::HANDED, 1);
     }
 }
 
 impl Machine<'_> {
     /// Cuts the strand at every value it is computing, from the top, and
-    /// returns how many pieces it cut.
+    /// returns those values, the lowest first, each with the place that
+    /// needed it.
     ///
     /// The work above each [`Task::Fill`], up to the next, is that value's
     /// piece. Each is set aside in its value, with its values and
@@ -2945,7 +3062,7 @@ impl Machine<'_> {
     /// top task takes up the next, and so on, so the pieces join again in
     /// the order they were cut. The topmost piece keeps the task on its top
     /// as it was.
-    fn cut(&mut self) -> usize {
+    fn cut(&mut self) -> Vec<(Lazy, Option<Span>)> {
         let fills: Vec<usize> = self
             .tasks
             .iter()
@@ -2954,9 +3071,9 @@ impl Machine<'_> {
             .map(|(at, _)| at)
             .collect();
         if fills.is_empty() {
-            return 0;
+            return Vec::new();
         }
-        let pieces = fills.len();
+        let mut cut = Vec::with_capacity(fills.len());
         // The value above the piece being cut, which the piece needs next,
         // and where the piece above it runs.
         let mut above: Option<(Lazy, Option<Span>)> = None;
@@ -3006,12 +3123,14 @@ impl Machine<'_> {
                 }
                 _ => lazy.context().clone(),
             };
+            cut.push((lazy.clone(), need));
             above = Some((lazy, need));
         }
         let (lazy, need) = above.expect("a value was cut");
         self.context = context;
         self.tasks.push(Task::Resume(lazy, need));
-        pieces
+        cut.reverse();
+        cut
     }
 
     /// Takes up `work`, the work of the value whose computation has just
@@ -3442,6 +3561,14 @@ fn waits_for(work: &Strand) -> Option<Wait> {
 /// Where a chain of work waiting ends, when it ends at a result not
 /// given: see [`Machine::follow`].
 type FollowedTo = (CallId, Arc<Settle>, Span, Vec<Vec<TraceStep>>);
+
+/// Why work set aside cannot be taken up: see [`Machine::follow`].
+enum Followed {
+    /// It waits, in the end, for a result not given.
+    Result(FollowedTo),
+    /// It needs, in the end, a value the run that needs it is computing.
+    Itself,
+}
 
 /// What a piece of work cut from a strand waits for.
 enum Wait {

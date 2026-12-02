@@ -694,4 +694,27 @@ pub mod count {
     pub fn reset_peak() {
         PEAK.with(|peak| peak.set(live()));
     }
+
+    /// Takes this thread's count since it was `before` back to `before`,
+    /// and returns what it took, for a thread that did work for another
+    /// to give the other, with [`give`].
+    #[cfg(feature = "cut-check")]
+    pub(crate) fn take_since(before: usize) -> usize {
+        let taken = live().wrapping_sub(before);
+        LIVE.with(|live| live.set(before));
+        taken
+    }
+
+    /// Adds `taken`, what [`take_since`] took on a thread that did work for
+    /// this one, to this thread's count. The peak counts it as alive at
+    /// once, after the work: what was alive at once during the work, on the
+    /// other thread, is not seen.
+    #[cfg(feature = "cut-check")]
+    pub(crate) fn give(taken: usize) {
+        LIVE.with(|live| {
+            let now = live.get().wrapping_add(taken);
+            live.set(now);
+            PEAK.with(|peak| peak.set(peak.get().max(now)));
+        });
+    }
 }
