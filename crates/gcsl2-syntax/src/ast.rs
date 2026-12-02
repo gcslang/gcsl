@@ -1213,6 +1213,12 @@ impl FnDef {
         tokens(&self.0).find(|token| token.kind() == SyntaxKind::Ident && token.text() == "static")
     }
 
+    /// The word `extern`, if it is written: an operation, whose host
+    /// provides what it does, which has no body.
+    pub fn extern_token(&self) -> Option<SyntaxToken> {
+        tokens(&self.0).find(|token| token.kind() == SyntaxKind::Ident && token.text() == "extern")
+    }
+
     /// The `fn` that starts it.
     pub fn fn_token(&self) -> Option<SyntaxToken> {
         token(&self.0, SyntaxKind::FnKw)
@@ -1896,6 +1902,16 @@ impl TypeDecl {
     /// The `let` that makes it private to its file, if there is one.
     pub fn let_token(&self) -> Option<SyntaxToken> {
         token(&self.0, SyntaxKind::LetKw)
+    }
+
+    /// The word `extern`, if it is written: `extern type Handle`, a type
+    /// whose values only its host makes, with no meaning written.
+    pub fn extern_token(&self) -> Option<SyntaxToken> {
+        // Before the name: `extern` after `=` is a type's name.
+        let name = self.names().first()?.syntax().text_range().start();
+        tokens(&self.0)
+            .take_while(|token| token.text_range().start() < name)
+            .find(|token| token.kind() == SyntaxKind::Ident && token.text() == "extern")
     }
 
     /// The name declared: one name, or an enum's and a member's, as in

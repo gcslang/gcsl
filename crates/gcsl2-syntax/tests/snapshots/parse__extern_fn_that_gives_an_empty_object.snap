@@ -1,0 +1,39 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+assertion_line: 39
+expression: "describe(\"extern fn write(text: String) -> {}\\nx = 1\")"
+---
+Root@0..41
+  FnDef@0..35
+    Ident@0..6 "extern"
+    Whitespace@6..7 " "
+    FnKw@7..9 "fn"
+    Whitespace@9..10 " "
+    Name@10..15
+      Ident@10..15 "write"
+    ParamList@15..29
+      LParen@15..16 "("
+      Param@16..28
+        Name@16..20
+          Ident@16..20 "text"
+        TypeAnnotation@20..28
+          Colon@20..21 ":"
+          Whitespace@21..22 " "
+          NameRef@22..28
+            Ident@22..28 "String"
+      RParen@28..29 ")"
+    Whitespace@29..30 " "
+    Arrow@30..32 "->"
+    Whitespace@32..33 " "
+    ObjectType@33..35
+      LBrace@33..34 "{"
+      RBrace@34..35 "}"
+  Whitespace@35..36 "\n"
+  Binding@36..41
+    Name@36..37
+      Ident@36..37 "x"
+    Whitespace@37..38 " "
+    Eq@38..39 "="
+    Whitespace@39..40 " "
+    Literal@40..41
+      IntNumber@40..41 "1"

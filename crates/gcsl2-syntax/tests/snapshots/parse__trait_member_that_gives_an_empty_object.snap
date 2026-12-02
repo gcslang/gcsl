@@ -1,0 +1,111 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+assertion_line: 39
+expression: "describe(\"type Writer = trait {\\n    fn write(text: String) -> {}\\n    fn log(x: Any) -> {} { this.write(\\\"x\\\") }\\n    fn read() -> { a: Int }\\n}\")"
+---
+Root@0..129
+  TypeDecl@0..129
+    Ident@0..4 "type"
+    Whitespace@4..5 " "
+    Name@5..11
+      Ident@5..11 "Writer"
+    Whitespace@11..12 " "
+    Eq@12..13 "="
+    Whitespace@13..14 " "
+    Ident@14..19 "trait"
+    Whitespace@19..20 " "
+    MemberList@20..129
+      LBrace@20..21 "{"
+      Whitespace@21..26 "\n    "
+      FnDef@26..54
+        FnKw@26..28 "fn"
+        Whitespace@28..29 " "
+        Name@29..34
+          Ident@29..34 "write"
+        ParamList@34..48
+          LParen@34..35 "("
+          Param@35..47
+            Name@35..39
+              Ident@35..39 "text"
+            TypeAnnotation@39..47
+              Colon@39..40 ":"
+              Whitespace@40..41 " "
+              NameRef@41..47
+                Ident@41..47 "String"
+          RParen@47..48 ")"
+        Whitespace@48..49 " "
+        Arrow@49..51 "->"
+        Whitespace@51..52 " "
+        ObjectType@52..54
+          LBrace@52..53 "{"
+          RBrace@53..54 "}"
+      Whitespace@54..59 "\n    "
+      FnDef@59..99
+        FnKw@59..61 "fn"
+        Whitespace@61..62 " "
+        Name@62..65
+          Ident@62..65 "log"
+        ParamList@65..73
+          LParen@65..66 "("
+          Param@66..72
+            Name@66..67
+              Ident@66..67 "x"
+            TypeAnnotation@67..72
+              Colon@67..68 ":"
+              Whitespace@68..69 " "
+              NameRef@69..72
+                Ident@69..72 "Any"
+          RParen@72..73 ")"
+        Whitespace@73..74 " "
+        Arrow@74..76 "->"
+        Whitespace@76..77 " "
+        ObjectType@77..79
+          LBrace@77..78 "{"
+          RBrace@78..79 "}"
+        Whitespace@79..80 " "
+        BlockExpr@80..99
+          LBrace@80..81 "{"
+          Whitespace@81..82 " "
+          ExprStmt@82..97
+            CallExpr@82..97
+              FieldExpr@82..92
+                ThisExpr@82..86
+                  ThisKw@82..86 "this"
+                Dot@86..87 "."
+                NameRef@87..92
+                  Ident@87..92 "write"
+              ArgList@92..97
+                LParen@92..93 "("
+                StringExpr@93..96
+                  StringOpen@93..94 "\""
+                  StringContent@94..95 "x"
+                  StringClose@95..96 "\""
+                RParen@96..97 ")"
+          Whitespace@97..98 " "
+          RBrace@98..99 "}"
+      Whitespace@99..104 "\n    "
+      FnDef@104..127
+        FnKw@104..106 "fn"
+        Whitespace@106..107 " "
+        Name@107..111
+          Ident@107..111 "read"
+        ParamList@111..113
+          LParen@111..112 "("
+          RParen@112..113 ")"
+        Whitespace@113..114 " "
+        Arrow@114..116 "->"
+        Whitespace@116..117 " "
+        ObjectType@117..127
+          LBrace@117..118 "{"
+          Whitespace@118..119 " "
+          ObjectTypeField@119..125
+            Name@119..120
+              Ident@119..120 "a"
+            Colon@120..121 ":"
+            Whitespace@121..122 " "
+            NameRef@122..125
+              Ident@122..125 "Int"
+          Whitespace@125..126 " "
+          RBrace@126..127 "}"
+      Whitespace@127..128 "\n"
+      RBrace@128..129 "}"

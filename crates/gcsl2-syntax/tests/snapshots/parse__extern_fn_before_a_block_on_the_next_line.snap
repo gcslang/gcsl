@@ -1,0 +1,35 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+assertion_line: 39
+expression: "describe(\"extern fn f(): Int\\n{ x = 1 }\")"
+---
+Root@0..28
+  FnDef@0..18
+    Ident@0..6 "extern"
+    Whitespace@6..7 " "
+    FnKw@7..9 "fn"
+    Whitespace@9..10 " "
+    Name@10..11
+      Ident@10..11 "f"
+    ParamList@11..13
+      LParen@11..12 "("
+      RParen@12..13 ")"
+    Colon@13..14 ":"
+    Whitespace@14..15 " "
+    NameRef@15..18
+      Ident@15..18 "Int"
+  Whitespace@18..19 "\n"
+  ExprStmt@19..28
+    BlockExpr@19..28
+      LBrace@19..20 "{"
+      Whitespace@20..21 " "
+      Binding@21..26
+        Name@21..22
+          Ident@21..22 "x"
+        Whitespace@22..23 " "
+        Eq@23..24 "="
+        Whitespace@24..25 " "
+        Literal@25..26
+          IntNumber@25..26 "1"
+      Whitespace@26..27 " "
+      RBrace@27..28 "}"

@@ -276,6 +276,19 @@ cases! {
     statement_in_an_impl: "impl Version {\n    x = 1\n    fn a() { 1 }\n}",
     static_fn_outside_an_impl: "static fn parse() { 1 }",
 
+    // `extern` declarations, and the result's type after `->` in a trait.
+    extern_fns: "extern fn compile(source: String): String\nextern fn boot(image: String) -> Vm throws Error::BootFailed\nlet extern fn handle(n: Int): Handle",
+    extern_fn_that_gives_an_empty_object: "extern fn write(text: String) -> {}\nx = 1",
+    extern_fn_with_a_body: "extern fn f(): Int { 1 }\nx = 1",
+    extern_fn_before_a_block_on_the_next_line: "extern fn f(): Int\n{ x = 1 }",
+    extern_fn_in_an_impl: "impl Writer for Handle {\n    extern fn write(text: String) -> {} throws Error::Io\n    fn twice(text: String) -> {} { this.write(text) }\n}",
+    extern_types: "extern type Vm\nlet extern type Handle\nx = 1",
+    extern_type_with_a_meaning: "extern type Vm = Int\nx = 1",
+    extern_as_an_ordinary_name: "extern = 1\ny = extern(x)\nz = extern.type",
+    extern_alone_on_its_line: "extern\nfn f() { 1 }\nextern\ntype T = Int",
+    extern_before_a_declaration_ends_an_unclosed_call: "let x = f(1,\nextern fn g(): Int\nlet y = 2",
+    trait_member_that_gives_an_empty_object: "type Writer = trait {\n    fn write(text: String) -> {}\n    fn log(x: Any) -> {} { this.write(\"x\") }\n    fn read() -> { a: Int }\n}",
+
     // Failure.
     throw_in_a_default: "let port = config.port ?? throw \"no port set\"",
     throw_with_a_cause: "throw \"building {name}\" from err",

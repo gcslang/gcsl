@@ -100,11 +100,11 @@
 //!   not close.
 //! - **A line that starts a declaration** ends a `(`, `[`, `<` or
 //!   interpolation it is in: `fn`, `let`, `mut`, `static fn`, and `type`,
-//!   `impl`, `import` and `export` where they start one. None can be part
-//!   of an expression, so such a line is an error there. Where an operand
-//!   or a field's name is expected, such a line is left for the
-//!   declaration, so `let y = 1 +`, `obj.` or `x =` at the end of a line
-//!   loses only itself.
+//!   `extern`, `impl`, `import` and `export` where they start one. None
+//!   can be part of an expression, so such a line is an error there.
+//!   Where an operand or a field's name is expected, such a line is left
+//!   for the declaration, so `let y = 1 +`, `obj.` or `x =` at the end of
+//!   a line loses only itself.
 //! - **Indentation**, which means nothing in correct code, is evidence of
 //!   where a bracket that nothing closes should have ended: a line indented
 //!   no deeper than the line the bracket opened on ends it. Only a bracket
@@ -196,6 +196,26 @@ pub(crate) fn parse(
     parser.check_backslashes();
     parser.root();
     (parser.builder.finish(), parser.diagnostics, parser.too_deep)
+}
+
+/// Where a definition is written, which decides how its head is read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FnMode {
+    /// A definition, which needs a body.
+    Definition,
+    /// A trait's member, whose body, if it has one, is a default method.
+    TraitMember,
+    /// An `extern fn`, which has no body.
+    Extern,
+}
+
+/// What the word `extern` starts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Extern {
+    /// `extern fn`.
+    Fn,
+    /// `extern type`.
+    Type,
 }
 
 struct Parser<'t> {
@@ -1016,13 +1036,17 @@ impl Parser<'_> {
         match self.current() {
             K::LetKw if self.type_decl_follows(1) => self.type_decl(),
             K::Ident if self.type_decl_follows(0) => self.type_decl(),
-            K::LetKw if self.nth(1) == K::FnKw => self.fn_def(true),
+            K::LetKw if self.nth(1) == K::FnKw => self.fn_def(FnMode::Definition),
+            K::LetKw if self.extern_at(1) == Some(Extern::Fn) => self.fn_def(FnMode::Extern),
+            K::LetKw if self.extern_at(1) == Some(Extern::Type) => self.extern_type(),
             K::LetKw | K::MutKw => self.binding(),
             K::Ident if self.impl_follows() => self.impl_decl(),
             K::Ident if self.import_follows() => self.import(),
-            K::FnKw => self.fn_def(true),
+            K::Ident if self.extern_at(0) == Some(Extern::Fn) => self.fn_def(FnMode::Extern),
+            K::Ident if self.extern_at(0) == Some(Extern::Type) => self.extern_type(),
+            K::FnKw => self.fn_def(FnMode::Definition),
             K::Ident if self.current_text() == "static" && self.nth(1) == K::FnKw => {
-                self.fn_def(true)
+                self.fn_def(FnMode::Definition)
             }
             K::Dot3 => self.spread(),
             K::LBracket if self.bracket_then_eq() => self.binding(),
@@ -2178,6 +2202,63 @@ impl Parser<'_> {
         }
     }
 
+    /// What significant token `at` starts, if it is the word `extern`
+    /// starting a declaration: followed on its line by `fn`, or by the
+    /// word `type` and a name. Anywhere else, `extern` is an ordinary name,
+    /// as in `extern = 1`, or `extern` alone on a line above a definition.
+    /// Neither form is anything but an error without the word, so reading
+    /// it changes no input that parsed without one.
+    fn extern_at(&self, at: usize) -> Option<Extern> {
+        use SyntaxKind as K;
+        if self.nth(at) != K::Ident || self.nth_text(at) != "extern" {
+            return None;
+        }
+        // A line break after it ends it, as a name. After `let`, the word
+        // cannot be one, since a binding needs its `=` on its line.
+        if at == 0 && self.gap_after_next().1 {
+            return None;
+        }
+        match self.nth(at + 1) {
+            K::FnKw => Some(Extern::Fn),
+            K::Ident if self.nth_text(at + 1) == "type" && self.nth(at + 2).is_name() => {
+                Some(Extern::Type)
+            }
+            _ => None,
+        }
+    }
+
+    /// `extern type Handle`, perhaps after `let`: a type whose values only
+    /// its host makes, which has no meaning written. Returns its depth.
+    fn extern_type(&mut self) -> u32 {
+        use SyntaxKind as K;
+        self.start(K::TypeDecl);
+        if self.current() == K::LetKw {
+            self.bump();
+        }
+        // The words `extern` and `type`.
+        self.bump();
+        self.bump();
+        self.start(K::Name);
+        self.name_token();
+        self.finish();
+        let mut depth = 1;
+        if self.current() == K::Lt {
+            depth = depth.max(self.type_param_list());
+        }
+        if self.current() == K::Eq && !self.too_deep {
+            let eq = self.current_range();
+            self.report_with(|p| {
+                Diagnostic::error("an `extern type` has no meaning written", p.span(eq))
+                    .with_note("its host makes its values, and nothing else can, so it is a type of its own")
+                    .with_help("to name another type, write `type Name = …` without `extern`")
+            });
+            self.bump();
+            depth = depth.max(self.nested_type(eq) + 1);
+        }
+        self.finish();
+        depth
+    }
+
     /// Whether the next token is the word `import` or `export` starting an
     /// import: followed, after a space on its line, by a name, `*` or a
     /// string. Anywhere else, each is an ordinary name, as in `import =
@@ -2408,7 +2489,8 @@ impl Parser<'_> {
 
     /// `{ fn … }`: the members of a trait, if `in_trait` is set, or of an
     /// `impl` block, separated as statements are. Each is a definition,
-    /// perhaps `static`; a trait's need no bodies. Returns its depth.
+    /// perhaps `static` or `extern`; a trait's need no bodies. Returns its
+    /// depth.
     fn member_list(&mut self, in_trait: bool) -> u32 {
         use SyntaxKind as K;
         let open = self.current_range();
@@ -2436,8 +2518,18 @@ impl Parser<'_> {
                     let is_static = parser.current() == K::Ident
                         && parser.current_text() == "static"
                         && parser.nth(1) == K::FnKw;
-                    if parser.current() == K::FnKw || is_static {
-                        deepest = deepest.max(parser.fn_def(!in_trait));
+                    let is_extern = parser.current() == K::Ident
+                        && parser.current_text() == "extern"
+                        && parser.nth(1) == K::FnKw;
+                    if is_extern {
+                        deepest = deepest.max(parser.fn_def(FnMode::Extern));
+                    } else if parser.current() == K::FnKw || is_static {
+                        let mode = if in_trait {
+                            FnMode::TraitMember
+                        } else {
+                            FnMode::Definition
+                        };
+                        deepest = deepest.max(parser.fn_def(mode));
                     } else {
                         let span = parser.current_span();
                         let holder = if in_trait {
@@ -2474,10 +2566,12 @@ impl Parser<'_> {
 
     /// `fn name(params): Type { … }`, with `-> Type` or `->` for a callable
     /// that may have effects, and the result's type left out if it is
-    /// inferred, perhaps after `static`. A trait's members can leave out
-    /// their bodies, so a body is reported missing only if `needs_body` is
-    /// set. Returns its depth.
-    fn fn_def(&mut self, needs_body: bool) -> u32 {
+    /// inferred, perhaps after `static`, or `extern`, with no body. A
+    /// trait's members can leave out their bodies, so a body is reported
+    /// missing only for a definition. In a trait, and in an `extern fn`,
+    /// what follows `->` is always the result's type: `fn write(text:
+    /// String) -> {}` gives `{}`, and has no body. Returns its depth.
+    fn fn_def(&mut self, mode: FnMode) -> u32 {
         use SyntaxKind as K;
         self.start(K::FnDef);
         let reported = self.diagnostics.len();
@@ -2485,7 +2579,7 @@ impl Parser<'_> {
             self.bump();
         }
         if self.current() == K::Ident {
-            // The word `static`.
+            // The word `static` or `extern`.
             self.bump();
         }
         let keyword = self.current_range();
@@ -2531,9 +2625,11 @@ impl Parser<'_> {
                 let arrow = self.current_range();
                 self.check_spacing(arrow);
                 self.bump();
-                // `-> {` starts the body, unless another `{` follows the
-                // matching `}`: then the first is an object type.
-                if self.current() != K::LBrace || self.brace_is_type() {
+                // In a definition, `-> {` starts the body, unless another
+                // `{` follows the matching `}`: then the first is an object
+                // type. Elsewhere it is always the result's type.
+                if mode != FnMode::Definition || self.current() != K::LBrace || self.brace_is_type()
+                {
                     depth = depth.max(self.nested_type(arrow));
                 }
             }
@@ -2544,9 +2640,21 @@ impl Parser<'_> {
             self.finish();
             return depth + 1;
         }
-        if self.current() == K::LBrace {
+        // An `extern fn` has no body, so a block on the next line is a
+        // statement of its own.
+        if self.current() == K::LBrace && !(mode == FnMode::Extern && self.line_break_before()) {
+            if mode == FnMode::Extern {
+                let span = self.current_span();
+                self.report_with(|p| {
+                    Diagnostic::error("an `extern fn` has no body", span)
+                        .with_label(p.span(keyword), "its host provides what it does")
+                        .with_help("to write its body, declare it with `fn`, without `extern`")
+                });
+            }
             depth = depth.max(self.block().unwrap_or(0));
-        } else if needs_body && !(self.diagnostics.len() > reported && self.line_break_before()) {
+        } else if mode == FnMode::Definition
+            && !(self.diagnostics.len() > reported && self.line_break_before())
+        {
             // A head reported unfinished, with the line ending after it,
             // is not reported again for the body it has yet to have.
             self.report_with(|p| {
@@ -4555,13 +4663,15 @@ impl Parser<'_> {
 
     /// Whether the next token starts a declaration, or a statement that
     /// cannot be part of an expression: `fn`, `let`, `mut`, `static fn`,
-    /// `type`, `impl`, `import` or `export` starting one.
+    /// `extern fn`, and `type`, `extern type`, `impl`, `import` or `export`
+    /// starting one.
     fn declaration_follows(&self) -> bool {
         use SyntaxKind as K;
         match self.current() {
             K::FnKw | K::LetKw | K::MutKw => true,
             K::Ident => match self.current_text() {
                 "static" => self.nth(1) == K::FnKw,
+                "extern" => self.extern_at(0).is_some(),
                 "import" | "export" => self.import_follows(),
                 "impl" => self.impl_follows(),
                 "type" => self.type_decl_follows(0),

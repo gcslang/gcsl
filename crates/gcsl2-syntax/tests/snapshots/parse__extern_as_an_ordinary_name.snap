@@ -1,0 +1,42 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+assertion_line: 39
+expression: "describe(\"extern = 1\\ny = extern(x)\\nz = extern.type\")"
+---
+Root@0..40
+  Binding@0..10
+    Name@0..6
+      Ident@0..6 "extern"
+    Whitespace@6..7 " "
+    Eq@7..8 "="
+    Whitespace@8..9 " "
+    Literal@9..10
+      IntNumber@9..10 "1"
+  Whitespace@10..11 "\n"
+  Binding@11..24
+    Name@11..12
+      Ident@11..12 "y"
+    Whitespace@12..13 " "
+    Eq@13..14 "="
+    Whitespace@14..15 " "
+    CallExpr@15..24
+      NameRef@15..21
+        Ident@15..21 "extern"
+      ArgList@21..24
+        LParen@21..22 "("
+        NameRef@22..23
+          Ident@22..23 "x"
+        RParen@23..24 ")"
+  Whitespace@24..25 "\n"
+  Binding@25..40
+    Name@25..26
+      Ident@25..26 "z"
+    Whitespace@26..27 " "
+    Eq@27..28 "="
+    Whitespace@28..29 " "
+    FieldExpr@29..40
+      NameRef@29..35
+        Ident@29..35 "extern"
+      Dot@35..36 "."
+      NameRef@36..40
+        Ident@36..40 "type"

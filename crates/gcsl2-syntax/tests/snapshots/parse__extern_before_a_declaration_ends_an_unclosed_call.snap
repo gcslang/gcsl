@@ -1,0 +1,56 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+assertion_line: 39
+expression: "describe(\"let x = f(1,\\nextern fn g(): Int\\nlet y = 2\")"
+---
+Root@0..41
+  Binding@0..12
+    LetKw@0..3 "let"
+    Whitespace@3..4 " "
+    Name@4..5
+      Ident@4..5 "x"
+    Whitespace@5..6 " "
+    Eq@6..7 "="
+    Whitespace@7..8 " "
+    CallExpr@8..12
+      NameRef@8..9
+        Ident@8..9 "f"
+      ArgList@9..12
+        LParen@9..10 "("
+        Literal@10..11
+          IntNumber@10..11 "1"
+        Comma@11..12 ","
+  Whitespace@12..13 "\n"
+  FnDef@13..31
+    Ident@13..19 "extern"
+    Whitespace@19..20 " "
+    FnKw@20..22 "fn"
+    Whitespace@22..23 " "
+    Name@23..24
+      Ident@23..24 "g"
+    ParamList@24..26
+      LParen@24..25 "("
+      RParen@25..26 ")"
+    Colon@26..27 ":"
+    Whitespace@27..28 " "
+    NameRef@28..31
+      Ident@28..31 "Int"
+  Whitespace@31..32 "\n"
+  Binding@32..41
+    LetKw@32..35 "let"
+    Whitespace@35..36 " "
+    Name@36..37
+      Ident@36..37 "y"
+    Whitespace@37..38 " "
+    Eq@38..39 "="
+    Whitespace@39..40 " "
+    Literal@40..41
+      IntNumber@40..41 "2"
+
+error: expected `)`
+  ╭▸ input:1:13
+  │
+1 │ let x = f(1,
+  │          ┬  ━
+  │          │
+  ╰╴         to close this

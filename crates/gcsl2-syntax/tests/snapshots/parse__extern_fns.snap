@@ -1,0 +1,87 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+assertion_line: 39
+expression: "describe(\"extern fn compile(source: String): String\\nextern fn boot(image: String) -> Vm throws Error::BootFailed\\nlet extern fn handle(n: Int): Handle\")"
+---
+Root@0..139
+  FnDef@0..41
+    Ident@0..6 "extern"
+    Whitespace@6..7 " "
+    FnKw@7..9 "fn"
+    Whitespace@9..10 " "
+    Name@10..17
+      Ident@10..17 "compile"
+    ParamList@17..33
+      LParen@17..18 "("
+      Param@18..32
+        Name@18..24
+          Ident@18..24 "source"
+        TypeAnnotation@24..32
+          Colon@24..25 ":"
+          Whitespace@25..26 " "
+          NameRef@26..32
+            Ident@26..32 "String"
+      RParen@32..33 ")"
+    Colon@33..34 ":"
+    Whitespace@34..35 " "
+    NameRef@35..41
+      Ident@35..41 "String"
+  Whitespace@41..42 "\n"
+  FnDef@42..102
+    Ident@42..48 "extern"
+    Whitespace@48..49 " "
+    FnKw@49..51 "fn"
+    Whitespace@51..52 " "
+    Name@52..56
+      Ident@52..56 "boot"
+    ParamList@56..71
+      LParen@56..57 "("
+      Param@57..70
+        Name@57..62
+          Ident@57..62 "image"
+        TypeAnnotation@62..70
+          Colon@62..63 ":"
+          Whitespace@63..64 " "
+          NameRef@64..70
+            Ident@64..70 "String"
+      RParen@70..71 ")"
+    Whitespace@71..72 " "
+    Arrow@72..74 "->"
+    Whitespace@74..75 " "
+    NameRef@75..77
+      Ident@75..77 "Vm"
+    Whitespace@77..78 " "
+    ThrowsClause@78..102
+      Ident@78..84 "throws"
+      Whitespace@84..85 " "
+      Path@85..102
+        NameRef@85..90
+          Ident@85..90 "Error"
+        ColonColon@90..92 "::"
+        NameRef@92..102
+          Ident@92..102 "BootFailed"
+  Whitespace@102..103 "\n"
+  FnDef@103..139
+    LetKw@103..106 "let"
+    Whitespace@106..107 " "
+    Ident@107..113 "extern"
+    Whitespace@113..114 " "
+    FnKw@114..116 "fn"
+    Whitespace@116..117 " "
+    Name@117..123
+      Ident@117..123 "handle"
+    ParamList@123..131
+      LParen@123..124 "("
+      Param@124..130
+        Name@124..125
+          Ident@124..125 "n"
+        TypeAnnotation@125..130
+          Colon@125..126 ":"
+          Whitespace@126..127 " "
+          NameRef@127..130
+            Ident@127..130 "Int"
+      RParen@130..131 ")"
+    Colon@131..132 ":"
+    Whitespace@132..133 " "
+    NameRef@133..139
+      Ident@133..139 "Handle"

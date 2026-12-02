@@ -1,0 +1,32 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+assertion_line: 39
+expression: "describe(\"extern type Vm\\nlet extern type Handle\\nx = 1\")"
+---
+Root@0..43
+  TypeDecl@0..14
+    Ident@0..6 "extern"
+    Whitespace@6..7 " "
+    Ident@7..11 "type"
+    Whitespace@11..12 " "
+    Name@12..14
+      Ident@12..14 "Vm"
+  Whitespace@14..15 "\n"
+  TypeDecl@15..37
+    LetKw@15..18 "let"
+    Whitespace@18..19 " "
+    Ident@19..25 "extern"
+    Whitespace@25..26 " "
+    Ident@26..30 "type"
+    Whitespace@30..31 " "
+    Name@31..37
+      Ident@31..37 "Handle"
+  Whitespace@37..38 "\n"
+  Binding@38..43
+    Name@38..39
+      Ident@38..39 "x"
+    Whitespace@39..40 " "
+    Eq@40..41 "="
+    Whitespace@41..42 " "
+    Literal@42..43
+      IntNumber@42..43 "1"
