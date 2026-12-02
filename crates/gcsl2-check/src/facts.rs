@@ -1165,9 +1165,13 @@ impl Checker<'_> {
         if element.text_range() != span.range {
             return false;
         }
+        let node_text;
         let written = match (element.as_token(), element.as_node()) {
-            (Some(token), _) => token.text().to_owned(),
-            (_, Some(node)) => node.text().to_string(),
+            (Some(token), _) => token.text(),
+            (_, Some(node)) => {
+                node_text = node.text().to_string();
+                &node_text
+            }
             _ => return false,
         };
         let written = written.trim_matches('`');
@@ -1216,9 +1220,52 @@ fn type_definition(ty: &Ty) -> Option<SymbolKey> {
 #[derive(Default)]
 struct Texts {
     shown: HashMap<String, Arc<str>>,
+    /// The texts of the types that hold no other type, which most
+    /// expressions have, each worked out once: by the types' order in
+    /// [`Texts::plain`], and by literal.
+    plain: [Option<TypeText>; 9],
+    literals: HashMap<crate::ty::Literal, TypeText>,
 }
 
 impl Texts {
+    /// Where the text of `ty` is kept in `plain`, if it is kept there.
+    fn plain(ty: &Ty) -> Option<usize> {
+        Some(match ty {
+            Ty::Int => 0,
+            Ty::Float => 1,
+            Ty::Bool => 2,
+            Ty::String => 3,
+            Ty::None => 4,
+            Ty::Range => 5,
+            Ty::Any => 6,
+            Ty::Never => 7,
+            Ty::Error => 8,
+            _ => return None,
+        })
+    }
+
+    /// `ty`, shown in full and widened, as [`Texts::shown`] shows it, and
+    /// worked out only once if it holds no other type.
+    fn text(&mut self, ty: &Ty) -> TypeText {
+        if let Some(index) = Self::plain(ty) {
+            if let Some(text) = &self.plain[index] {
+                return text.clone();
+            }
+            let text = self.shown(ty);
+            self.plain[index] = Some(text.clone());
+            return text;
+        }
+        if let Ty::Literal(literal) = ty {
+            if let Some(text) = self.literals.get(literal) {
+                return text.clone();
+            }
+            let text = self.shown(ty);
+            self.literals.insert(literal.clone(), text.clone());
+            return text;
+        }
+        self.shown(ty)
+    }
+
     /// `text`, shared with any other the same.
     fn intern(&mut self, text: String) -> Arc<str> {
         if let Some(shared) = self.shown.get(&text) {
@@ -1230,7 +1277,7 @@ impl Texts {
     }
 
     /// `ty`, shown in full and widened.
-    fn text(&mut self, ty: &Ty) -> TypeText {
+    fn shown(&mut self, ty: &Ty) -> TypeText {
         let full = self.intern(ty.to_string());
         let widened = ty.widen().to_string();
         let widened = if *widened == *full {

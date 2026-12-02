@@ -321,9 +321,13 @@ fn owned(facts: Arc<Facts>) -> Facts {
 /// Facts being merged: see [`Analysis::new`].
 #[derive(Default)]
 struct Merged {
-    /// What is known of each symbol, and whether a computation that
-    /// declared or checked it gave its type, which no later fact replaces.
-    symbols: BTreeMap<SymbolKey, (SymbolFact, bool)>,
+    /// Where in `known` each symbol is, by its key, in their order.
+    symbols: BTreeMap<SymbolKey, usize>,
+    /// What is known of each symbol, in the order found, and whether a
+    /// computation that declared or checked it gave its type, which no
+    /// later fact replaces: apart from `symbols`, so that the map moves
+    /// only places.
+    known: Vec<Option<(SymbolFact, bool)>>,
     /// Each fact about a place, in the order added, which a later one
     /// about the same place replaces: see [`last_of_each`].
     occurrences: Vec<(SpanKey, OccurrenceFact)>,
@@ -336,10 +340,12 @@ impl Merged {
     /// about, and add to what is known of each symbol.
     fn add(&mut self, facts: Facts) {
         for fact in facts.symbols {
-            match self.symbols.get_mut(&fact.key) {
+            let found = self.symbols.get(&fact.key).copied();
+            match found.and_then(|index| self.known[index].as_mut()) {
                 None => {
                     let settled = fact.owned && fact.ty.is_some();
-                    self.symbols.insert(fact.key.clone(), (fact, settled));
+                    self.symbols.insert(fact.key.clone(), self.known.len());
+                    self.known.push(Some((fact, settled)));
                 }
                 Some((known, settled)) => {
                     // What the computation that declared or checked it
@@ -406,10 +412,10 @@ impl Merged {
         impls: &[gcsl2_check::facts::ImplFact],
         sources: &SourceMap,
     ) -> Analysis {
-        let (keys, facts): (Vec<SymbolKey>, Vec<(SymbolFact, bool)>) =
-            self.symbols.into_iter().unzip();
-        let ids: HashMap<&SymbolKey, SymbolId> = keys
-            .iter()
+        let mut known = self.known;
+        let ids: HashMap<&SymbolKey, SymbolId> = self
+            .symbols
+            .keys()
             .enumerate()
             .map(|(index, key)| {
                 (
@@ -419,9 +425,11 @@ impl Merged {
             })
             .collect();
         let id = |key: &SymbolKey| ids.get(key).copied();
-        let symbols = facts
-            .into_iter()
-            .map(|(fact, _)| Symbol {
+        let symbols = self
+            .symbols
+            .values()
+            .map(|index| known[*index].take().expect("each symbol once").0)
+            .map(|fact| Symbol {
                 documentation: fact
                     .declared
                     .first()
