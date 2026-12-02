@@ -1,0 +1,477 @@
+//! What checking learned about a program, for tools: the symbol each name
+//! refers to, where each symbol is declared, and the types of what the
+//! code names and computes. See [`Analysis`].
+//!
+//! An analysis is made by [`analyze_module`](crate::analyze_module) and
+//! [`analyze_file`](crate::analyze_file), which check exactly as
+//! [`check_module`](crate::check_module) and
+//! [`check_file`](crate::check_file) do, with a recorder: every
+//! computation that checks part of the program records what it learns as
+//! it checks, and gives it with its answer, as plain data (see
+//! [`gcsl2_check::facts`]). The analysis is those facts merged: what the
+//! program declares, then what the program's own computation found, then
+//! what each top-level definition's answer found, a later fact about a
+//! place replacing an earlier one.
+//!
+//! It holds no types and no syntax: types are shown as text when they are
+//! recorded, and places are a file and a range, as diagnostics' are. So
+//! it can be sent and shared between threads, and outlives the request
+//! that made it.
+
+use std::collections::{BTreeMap, HashMap};
+
+use gcsl2_check::facts::{Facts, ProgramFacts, SpanKey, SymbolFact, SymbolKey};
+pub use gcsl2_check::facts::{Access, HintKind, Param, Role, Signature, Throws, TypeText};
+use gcsl2_diagnostics::{Diagnostic, FileId, SourceMap, Span, TextSize};
+
+/// What checking a program learned: its diagnostics, and the facts tools
+/// need about what its code names and computes. See the
+/// [module](self).
+#[derive(Debug, Default)]
+pub struct Analysis {
+    /// The problems found, exactly as the matching check gives them.
+    pub diagnostics: Vec<Diagnostic>,
+    /// Each symbol, by its identity.
+    symbols: Vec<Symbol>,
+    /// Each file's occurrences, in order of where they start.
+    occurrences: HashMap<FileId, Vec<Occurrence>>,
+    /// Each file's expressions' types, in order of where they start, the
+    /// outermost first.
+    types: HashMap<FileId, Vec<(Span, TypeText)>>,
+    /// Each file's inlay hints, in order.
+    hints: HashMap<FileId, Vec<InlayHint>>,
+    /// The program's `impl`s.
+    impls: Vec<Impl>,
+}
+
+/// A symbol's identity, which is the same for every occurrence of one
+/// declaration across an analysis, in any file. Identities are numbered
+/// by where symbols are declared, so two analyses of one program give
+/// them the same.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub struct SymbolId(u32);
+
+/// A place in a file where a symbol is named.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Occurrence {
+    /// Where the name is.
+    pub span: Span,
+    /// The symbol it names.
+    pub symbol: SymbolId,
+    /// Whether it declares the symbol, or reads, assigns or calls it.
+    pub access: Access,
+}
+
+/// What is known about a symbol.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Symbol {
+    /// Its name, as the checker knows it: a member of an enum is
+    /// `Shape::Square`, and a dotted definition `dev.peios.build`.
+    pub name: std::sync::Arc<str>,
+    /// What it is.
+    pub role: Role,
+    /// Where it is declared: nowhere for a built-in type or a member of an
+    /// implicit enum, and in several places for a dotted declaration whose
+    /// parts are merged, each part's first name, in order.
+    pub declared: Vec<Span>,
+    /// The comment lines written directly above where it is first
+    /// declared, without their `#`s, if there are any.
+    pub documentation: Option<String>,
+    /// Its type, in full and widened, if it is known: for a binding, its
+    /// written type, or else the type of the value it was declared with;
+    /// for a type, the type it names.
+    pub ty: Option<TypeText>,
+    /// For a callable, its whole signature.
+    pub signature: Option<Signature>,
+    /// The declaration of its type, where its type is a declared one, or
+    /// one and `none`.
+    type_definition: Option<SymbolId>,
+    /// What it stands for, if it is another name for a symbol declared
+    /// elsewhere: what an `import` imports.
+    definition: Option<SymbolId>,
+}
+
+/// A type a tool can show where the code does not write it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct InlayHint {
+    /// Where it belongs: a place of no length, after the name of a binding
+    /// or a parameter, or after the parameters of a definition or lambda.
+    pub at: Span,
+    /// What has the type.
+    pub kind: HintKind,
+    /// The type, inferred.
+    pub ty: TypeText,
+}
+
+/// Something that implements a trait, a trait's method, or gives a type
+/// methods: what [`Analysis::implementations`] gives.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Implementation {
+    /// Where it is: an `impl` block, from `impl` to its type, or the name
+    /// of a method.
+    pub span: Span,
+    /// The method, if it is one.
+    pub method: Option<SymbolId>,
+}
+
+/// An `impl` block.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct Impl {
+    span: Span,
+    ty: Option<SymbolId>,
+    implements: Option<SymbolId>,
+    methods: Vec<(SymbolId, Option<SymbolId>)>,
+}
+
+impl Analysis {
+    /// The analysis of a check that found `diagnostics`, from `facts`,
+    /// what it learned, with each symbol's documentation read from the
+    /// text of `sources`.
+    pub(crate) fn new(
+        diagnostics: Vec<Diagnostic>,
+        facts: Option<ProgramFacts>,
+        sources: &SourceMap,
+    ) -> Self {
+        let Some(facts) = facts else {
+            return Self {
+                diagnostics,
+                ..Self::default()
+            };
+        };
+        let mut merged = Merged::default();
+        merged.add(&facts.declared);
+        merged.add(&facts.program);
+        for answer in &facts.answers {
+            merged.add(answer);
+        }
+        merged.finish(diagnostics, &facts.declared, sources)
+    }
+
+    /// The symbol `id` names.
+    ///
+    /// # Panics
+    ///
+    /// If `id` is not of this analysis.
+    pub fn symbol(&self, id: SymbolId) -> &Symbol {
+        &self.symbols[id.0 as usize]
+    }
+
+    /// Every symbol, with its identity, in order of identity.
+    pub fn symbols(&self) -> impl Iterator<Item = (SymbolId, &Symbol)> {
+        (0..).map(SymbolId).zip(&self.symbols)
+    }
+
+    /// Every occurrence of a symbol in `file`, in order of where it
+    /// starts: for highlighting and semantic colouring.
+    pub fn occurrences(&self, file: FileId) -> &[Occurrence] {
+        self.occurrences.get(&file).map_or(&[], Vec::as_slice)
+    }
+
+    /// The occurrence at `offset` in `file`: the one whose name holds it,
+    /// or ends at it, as a cursor just after a name is on it. An occurrence
+    /// that holds it is taken before one that ends at it.
+    pub fn occurrence_at(&self, file: FileId, offset: TextSize) -> Option<&Occurrence> {
+        let occurrences = self.occurrences(file);
+        let after = occurrences.partition_point(|occurrence| occurrence.span.range.start() <= offset);
+        let before = &occurrences[..after];
+        before
+            .iter()
+            .rev()
+            .find(|occurrence| occurrence.span.range.contains(offset))
+            .or_else(|| {
+                before
+                    .iter()
+                    .rev()
+                    .find(|occurrence| occurrence.span.range.end() == offset)
+            })
+    }
+
+    /// Every occurrence of `symbol` in `file`, in order: what highlighting
+    /// a symbol shows.
+    pub fn occurrences_of(
+        &self,
+        file: FileId,
+        symbol: SymbolId,
+    ) -> impl Iterator<Item = &Occurrence> {
+        self.occurrences(file)
+            .iter()
+            .filter(move |occurrence| occurrence.symbol == symbol)
+    }
+
+    /// The type of the expression at exactly `span`, or of the binding or
+    /// parameter whose name is there: at a name read, the type the code
+    /// knows it to have there, which narrowing can make other than its
+    /// declared type.
+    pub fn type_at(&self, span: Span) -> Option<&TypeText> {
+        let types = self.types.get(&span.file)?;
+        let start = types.partition_point(|(at, _)| at.range.start() < span.range.start());
+        types[start..]
+            .iter()
+            .take_while(|(at, _)| at.range.start() == span.range.start())
+            .find(|(at, _)| at.range == span.range)
+            .map(|(_, ty)| ty)
+            .or_else(|| {
+                let occurrence = self
+                    .occurrences(span.file)
+                    .iter()
+                    .find(|occurrence| occurrence.span == span)?;
+                (occurrence.access == Access::Declaration)
+                    .then(|| self.symbol(occurrence.symbol).ty.as_ref())
+                    .flatten()
+            })
+    }
+
+    /// The innermost expression whose type is known at `offset` in
+    /// `file`, with its type.
+    pub fn type_at_offset(&self, file: FileId, offset: TextSize) -> Option<(Span, &TypeText)> {
+        let types = self.types.get(&file)?;
+        types
+            .iter()
+            .filter(|(span, _)| span.range.contains_inclusive(offset))
+            .min_by_key(|(span, _)| span.range.len())
+            .map(|(span, ty)| (*span, ty))
+    }
+
+    /// Each binding, parameter and result in `file` whose type was inferred
+    /// and not written, with the place its hint belongs, in order.
+    pub fn inlay_hints(&self, file: FileId) -> &[InlayHint] {
+        self.hints.get(&file).map_or(&[], Vec::as_slice)
+    }
+
+    /// The declaration of the type of `symbol`, where its type is a
+    /// declared one: for go to type definition.
+    pub fn type_definition(&self, symbol: SymbolId) -> Option<SymbolId> {
+        self.symbol(symbol).type_definition
+    }
+
+    /// The symbol `symbol` stands for: what an `import` imports, followed
+    /// through every import, or `symbol` itself. For go to definition,
+    /// where go to declaration is `symbol`'s own.
+    pub fn definition(&self, symbol: SymbolId) -> SymbolId {
+        let mut at = symbol;
+        // An import of an import: a chain, never a cycle, but bounded all
+        // the same.
+        for _ in 0..self.symbols.len() {
+            match self.symbol(at).definition {
+                Some(next) if next != at => at = next,
+                _ => break,
+            }
+        }
+        at
+    }
+
+    /// What implements `symbol`: for a trait, its `impl`s; for a trait's
+    /// method, the methods of those `impl`s that implement it; for a type,
+    /// its `impl` blocks, its trait's included. Empty for anything else.
+    pub fn implementations(&self, symbol: SymbolId) -> Vec<Implementation> {
+        let symbol = self.definition(symbol);
+        let mut found = Vec::new();
+        for info in &self.impls {
+            if info.implements == Some(symbol) || info.ty == Some(symbol) {
+                found.push(Implementation {
+                    span: info.span,
+                    method: None,
+                });
+            }
+            for (method, member) in &info.methods {
+                if *member == Some(symbol) {
+                    found.push(Implementation {
+                        span: self.symbol(*method).declared.first().copied().unwrap_or(info.span),
+                        method: Some(*method),
+                    });
+                }
+            }
+        }
+        found
+    }
+}
+
+// An analysis is plain data, which tools share between threads.
+const _: fn() = {
+    fn shared<T: Send + Sync>() {}
+    fn analysis() {
+        shared::<Analysis>();
+    }
+    analysis
+};
+
+/// Facts being merged: see [`Analysis::new`].
+#[derive(Default)]
+struct Merged {
+    symbols: BTreeMap<SymbolKey, SymbolFact>,
+    occurrences: BTreeMap<SpanKey, (Span, SymbolKey, Access)>,
+    types: BTreeMap<SpanKey, (Span, TypeText)>,
+    hints: BTreeMap<SpanKey, gcsl2_check::facts::HintFact>,
+}
+
+impl Merged {
+    /// Adds `facts`, which replace what is known of each place they are
+    /// about, and add to what is known of each symbol.
+    fn add(&mut self, facts: &Facts) {
+        for fact in &facts.symbols {
+            match self.symbols.get_mut(&fact.key) {
+                None => {
+                    self.symbols.insert(fact.key.clone(), fact.clone());
+                }
+                Some(known) => {
+                    // A computation that checked a definition knows its
+                    // type, where one that only declared it does not.
+                    if known.ty.is_none() && fact.ty.is_some() {
+                        known.ty.clone_from(&fact.ty);
+                        known.signature.clone_from(&fact.signature);
+                        known.type_definition.clone_from(&fact.type_definition);
+                    }
+                    if known.signature.is_none() {
+                        known.signature.clone_from(&fact.signature);
+                    }
+                    if known.definition.is_none() {
+                        known.definition.clone_from(&fact.definition);
+                    }
+                    for span in &fact.declared {
+                        if !known.declared.contains(span) {
+                            known.declared.push(*span);
+                        }
+                    }
+                    known.declared.sort_by_key(|span| SpanKey::of(*span));
+                }
+            }
+        }
+        for occurrence in &facts.occurrences {
+            self.occurrences.insert(
+                SpanKey::of(occurrence.span),
+                (occurrence.span, occurrence.symbol.clone(), occurrence.access),
+            );
+        }
+        for (span, ty) in &facts.types {
+            self.types.insert(SpanKey::of(*span), (*span, ty.clone()));
+        }
+        for hint in &facts.hints {
+            self.hints.insert(SpanKey::of(hint.at), hint.clone());
+        }
+    }
+
+    /// The analysis these facts make, with `diagnostics`, and the `impl`s
+    /// `declared`, what declaring the program learned, gives. Each
+    /// symbol's documentation is read from `sources`.
+    fn finish(self, diagnostics: Vec<Diagnostic>, declared: &Facts, sources: &SourceMap) -> Analysis {
+        let ids: HashMap<&SymbolKey, SymbolId> = self
+            .symbols
+            .keys()
+            .enumerate()
+            .map(|(index, key)| {
+                (
+                    key,
+                    SymbolId(u32::try_from(index).expect("fewer than 2 ** 32 symbols")),
+                )
+            })
+            .collect();
+        let id = |key: &SymbolKey| ids.get(key).copied();
+        let symbols = self
+            .symbols
+            .values()
+            .map(|fact| Symbol {
+                name: fact.name.clone(),
+                role: fact.role,
+                documentation: fact
+                    .declared
+                    .first()
+                    .and_then(|span| documentation(sources, *span, &fact.name)),
+                declared: fact.declared.clone(),
+                ty: fact.ty.clone(),
+                signature: fact.signature.clone(),
+                type_definition: fact.type_definition.as_ref().and_then(id),
+                definition: fact.definition.as_ref().and_then(id),
+            })
+            .collect();
+        let mut occurrences: HashMap<FileId, Vec<Occurrence>> = HashMap::new();
+        for (span, key, access) in self.occurrences.into_values() {
+            // A part of a dotted declaration whose binding was never made,
+            // because it is wrong, names nothing.
+            if let Some(symbol) = id(&key) {
+                occurrences.entry(span.file).or_default().push(Occurrence {
+                    span,
+                    symbol,
+                    access,
+                });
+            }
+        }
+        let mut types: HashMap<FileId, Vec<(Span, TypeText)>> = HashMap::new();
+        for (span, ty) in self.types.into_values() {
+            types.entry(span.file).or_default().push((span, ty));
+        }
+        let mut hints: HashMap<FileId, Vec<InlayHint>> = HashMap::new();
+        for hint in self.hints.into_values() {
+            hints.entry(hint.at.file).or_default().push(InlayHint {
+                at: hint.at,
+                kind: hint.kind,
+                ty: hint.ty,
+            });
+        }
+        let impls = declared
+            .impls
+            .iter()
+            .map(|info| Impl {
+                span: info.span,
+                ty: info.ty.as_ref().and_then(id),
+                implements: info.implements.as_ref().and_then(id),
+                methods: info
+                    .methods
+                    .iter()
+                    .filter_map(|(method, member)| Some((id(method)?, member.as_ref().and_then(id))))
+                    .collect(),
+            })
+            .collect();
+        Analysis {
+            diagnostics,
+            symbols,
+            occurrences,
+            types,
+            hints,
+            impls,
+        }
+    }
+}
+
+/// The comment lines written directly above the line where `span`
+/// starts, in its file of `sources`, without their `#`s: a symbol's
+/// documentation. Only a name that its line starts with, after words such
+/// as `fn`, `let mut` or `export type`, has any: a parameter, or a field
+/// of an object type written on one line, is not what the comment above
+/// its line is about.
+/// `This`, declared at its trait's name, is not what the trait's comment
+/// is about either.
+fn documentation(sources: &SourceMap, span: Span, name: &str) -> Option<String> {
+    if span.file.index() as usize >= sources.len() {
+        return None;
+    }
+    let text = sources.file(span.file).text();
+    if !text
+        .get(usize::from(span.range.start())..usize::from(span.range.end()))
+        .is_some_and(|written| name.ends_with(written))
+    {
+        return None;
+    }
+    let start = usize::from(span.range.start()).min(text.len());
+    let line_start = text[..start].rfind('\n').map_or(0, |at| at + 1);
+    if !text[line_start..start]
+        .chars()
+        .all(|c| c.is_alphabetic() || c.is_whitespace())
+    {
+        return None;
+    }
+    let mut lines = Vec::new();
+    for line in text[..line_start].lines().rev() {
+        let line = line.trim();
+        match line.strip_prefix('#') {
+            Some(comment) if !comment.starts_with('[') => {
+                lines.push(comment.strip_prefix(' ').unwrap_or(comment));
+            }
+            _ => break,
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    lines.reverse();
+    Some(lines.join("\n"))
+}

@@ -57,6 +57,9 @@ pub(crate) enum Source {
 pub(crate) struct Env {
     pub(crate) host: Arc<dyn Host>,
     pub(crate) options: Options,
+    /// Whether the request records what checking learns, for tools: see
+    /// [`gcsl2_check::facts`]. A request that does not pays nothing for it.
+    pub(crate) analyze: bool,
     files: Mutex<Files>,
     /// How often definitions have been checked alone, to test that each is
     /// checked once however many threads need it.
@@ -99,6 +102,7 @@ impl Env {
         Self {
             host,
             options,
+            analyze: false,
             files: Mutex::new(Files {
                 first: u32::try_from(sources.len()).expect("fewer than 2 ** 32 files"),
                 found: Vec::new(),
