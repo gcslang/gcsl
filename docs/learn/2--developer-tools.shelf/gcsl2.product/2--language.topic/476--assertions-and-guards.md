@@ -75,8 +75,8 @@ strings or objects, the report also shows where they first differ, with a
 mark under the first character that does.
 
 The parts are computed again for the report, where the condition is false,
-so a report costs nothing while assertions hold. Pure code gives the same
-value each time it is computed.
+so a report costs nothing while assertions hold. Unordered code gives the
+same value each time it is computed.
 
 ### Narrowing
 

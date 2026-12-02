@@ -31,9 +31,9 @@ number to a boolean are found without running anything.
 | A range | Ranges of integers, such as `0..10` |
 | `{ a: Int; b: Bool }` | Objects with at least those fields. See [Object types](#object-types). |
 | `{ [String]: Int }` | Objects whose fields have string keys and `Int` values. See [Object types](#object-types). |
-| `(Int): Int` | Pure functions of an `Int` giving an `Int`. See [Functions](~gcsl2/language/functions). |
-| `(Int) -> Int` | Functions of an `Int` giving an `Int` that can have effects |
-| `(Int): Int throws Error::Parse` | Pure functions of an `Int` giving an `Int` that can throw `Error::Parse` and nothing else. See [Errors](~gcsl2/language/errors#callable-types). |
+| `(Int): Int` | Unordered functions of an `Int` giving an `Int`. See [Functions](~gcsl2/language/functions). |
+| `(Int) -> Int` | Functions of an `Int` giving an `Int` that can be ordered |
+| `(Int): Int throws Error::Parse` | Unordered functions of an `Int` giving an `Int` that can throw `Error::Parse` and nothing else. See [Errors](~gcsl2/language/errors#callable-types). |
 | `A \| B` | The values of `A` and those of `B`. See [Unions](#unions). |
 | `T?` | `T` or `none`. See [Optional values](#optional-values). |
 | `Any` | Every value |
@@ -334,8 +334,8 @@ computed in full. A test that only they could decide, such as telling a
 
 A test against a callable type looks at how the callable is called: how
 many parameters it has, which have defaults, which one collects the rest,
-which take a callable it can store, and whether it is pure. It can't look
-at the types of the parameters or of the result. So a test can tell
+which take a callable it can store, and whether it is ordered. It can't
+look at the types of the parameters or of the result. So a test can tell
 `(Int): Int` from `(Int, Int): Int`, but not from `(String): Int`, which
 is an error:
 
@@ -348,8 +348,9 @@ if f is (Int): Int { f(5) } else { f(1, 2) }    # 5
 A value of type `Any` can be any callable, so a test against a callable
 type is decided only if every callable called that way is in the type:
 each parameter takes `Never`, and the result is `Any`. So
-`x is (Never): Any` tells whether `x` is a pure function of one parameter,
-and `x is (Never) -> Any` whether it is any function of one parameter. A
+`x is (Never): Any` tells whether `x` is an unordered function of one
+parameter, and `x is (Never) -> Any` whether it is any function of one
+parameter. A
 value that passes can be held and passed on, but not called, since no
 argument fits `Never`. A test such as `x is (Int): Int` on `Any` is an
 error: give the value its callable type where it is made instead.

@@ -135,12 +135,12 @@ does nothing, and is reported as an unused value.
 
 ## Loops are lazy
 
-A loop is pure, however it changes bindings, so it is computed only when
-something needs what it gives: one of the bindings it changes, or the list
-it collects. Even then, running it computes only what decides how far it
-goes: the filter, the condition, and the conditions that lead to `break`
-and `continue`. Each item, and each value the body gives, is computed only
-if it is needed:
+A loop is unordered, however it changes bindings, so it is computed only
+when something needs what it gives: one of the bindings it changes, or the
+list it collects. Even then, running it computes only what decides how far
+it goes: the filter, the condition, and the conditions that lead to
+`break` and `continue`. Each item, and each value the body gives, is
+computed only if it is needed:
 
 ```gcsl
 let mut last = 0
