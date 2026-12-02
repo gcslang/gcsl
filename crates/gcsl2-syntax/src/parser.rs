@@ -2247,9 +2247,12 @@ impl Parser<'_> {
     /// Whether the `{` that is next starts an object type: whether the
     /// token after its matching `}` is another `{` on the same line.
     fn brace_is_type(&self) -> bool {
-        let (mut index, _) = self.next_significant();
+        let (mut index, offset) = self.next_significant();
+        // Where the token at `index` ends.
+        let mut offset = offset as usize;
         let mut nesting = 0u32;
         while let Some(token) = self.tokens.get(index) {
+            offset += token.len as usize;
             match token.kind {
                 SyntaxKind::LBrace => nesting += 1,
                 SyntaxKind::RBrace => {
@@ -2262,10 +2265,6 @@ impl Parser<'_> {
             }
             index += 1;
         }
-        let mut offset: usize = self.tokens[..=index.min(self.tokens.len() - 1)]
-            .iter()
-            .map(|token| token.len as usize)
-            .sum();
         for token in self.tokens.iter().skip(index + 1) {
             let text = &self.text[offset..offset + token.len as usize];
             offset += token.len as usize;
