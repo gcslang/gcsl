@@ -969,7 +969,7 @@ impl Checker<'_> {
                     type_params: Vec::new(),
                     params: params?,
                     result: result?,
-                    pure: callable.is_pure(),
+                    pure: !callable.is_ordered(),
                     throws: throws?,
                 })))
             }

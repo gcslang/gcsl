@@ -1806,9 +1806,9 @@ impl CallableType {
             .find_map(TypeExpr::cast)
     }
 
-    /// Whether the callable is pure: written with `:`, not `->`.
-    pub fn is_pure(&self) -> bool {
-        token(&self.0, SyntaxKind::Arrow).is_none()
+    /// Whether the callable is ordered: written with `->`, not `:`.
+    pub fn is_ordered(&self) -> bool {
+        token(&self.0, SyntaxKind::Arrow).is_some()
     }
 
     /// The errors it is written to throw, if they are.
