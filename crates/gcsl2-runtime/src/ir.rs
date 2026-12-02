@@ -134,6 +134,11 @@ impl GlobalId {
 pub struct OpId(u32);
 
 impl OpId {
+    /// The operation at `index` in a program's table of operations.
+    pub(crate) fn new(index: usize) -> Self {
+        Self(u32::try_from(index).expect("fewer than 2 ** 32 operations"))
+    }
+
     /// Its position in the program's table of operations.
     pub fn index(self) -> usize {
         self.0 as usize
@@ -1598,6 +1603,11 @@ impl Program {
     /// How many operations the table holds.
     pub fn operation_count(&self) -> usize {
         self.operations.len()
+    }
+
+    /// The operations of the table, each at its [`OpId`]'s index.
+    pub fn operations(&self) -> &[Operation] {
+        &self.operations
     }
 
     /// The number of the prelude's `Error`, if the program has one.

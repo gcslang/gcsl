@@ -16,7 +16,9 @@ mod int;
 pub mod ir;
 mod key;
 mod lazy;
+mod operation;
 mod report;
+mod run;
 pub mod types;
 mod value;
 
@@ -29,6 +31,8 @@ pub use int::{Int, MAX_INT_BITS};
 pub use key::{Key, KeyFilter, written_name};
 #[cfg(feature = "count-cells")]
 pub use lazy::count;
+pub use operation::{Issue, LazyValue, LineId, Need, Order, RawAnswer, RawCall};
+pub use run::{Run, RunStop};
 pub use value::{FieldName, Function, List, Mark, MarkId, Marked, Object, Range, Shape, Value};
 
 #[cfg(test)]
@@ -832,6 +836,26 @@ mod tests {
             .collect();
         assert_eq!(ops, [block.write, block.read, block.write]);
         assert_eq!(block.program.operation_count(), 2);
+    }
+
+    #[test]
+    fn ordered_calls_are_numbered_on_their_main_line_in_the_order_written() {
+        use crate::operation::tests::{Host, outcome};
+        use crate::{Need, RawAnswer};
+
+        let block = ordered_block();
+        let host = Host::new(vec![vec![Need::Complete], vec![]], |call| {
+            RawAnswer::Value(match call.operation().name.as_ref() {
+                "test:read" => Value::Int(Int::from(41)),
+                _ => Value::Object(Object::new(shape(&[]), Box::new([]))),
+            })
+        });
+        let value = outcome(block.program, host.clone()).unwrap();
+        assert_eq!(value.to_string(), "42");
+        assert_eq!(
+            host.calls(),
+            [r#"write("a") #0"#, "read() #1", r#"write("b") #2"#]
+        );
     }
 
     #[test]

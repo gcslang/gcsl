@@ -50,8 +50,9 @@ use std::thread::ThreadId;
 
 use crate::error::EvalError;
 use crate::eval::{self, Machine};
-use crate::ir::{BodyId, FragmentId, GlobalId, Program};
+use crate::ir::{BodyId, FragmentId, GlobalId, OpId, Program};
 use crate::lazy::{Code, Env, Lazy, RunId};
+use crate::operation::{CallKey, Issue, LazyValue, Need};
 use crate::value::Value;
 
 /// A program's shared graph of values, which every evaluation of it reads,
@@ -61,6 +62,13 @@ use crate::value::Value;
 /// depends on itself.
 pub struct Graph {
     program: Arc<Program>,
+    /// What answers the program's operations, if anything does.
+    issue: Option<Arc<dyn Issue>>,
+    /// For each operation, how far each of its arguments is computed
+    /// before a call of it is issued.
+    needs: Box<[Box<[Need]>]>,
+    /// Each unordered call issued.
+    calls: Mutex<HashMap<CallKey, Issued>>,
     /// For each fragment, once its root body has run, the lazy values of
     /// the slots its entry node reads, if it has one.
     roots: Box<[OnceLock<Box<[Lazy]>>]>,
@@ -68,7 +76,7 @@ pub struct Graph {
     /// run.
     globals: Box<[OnceLock<Lazy>]>,
     /// The runs under way.
-    runs: Mutex<HashMap<RunId, Run>>,
+    runs: Mutex<HashMap<RunId, Running>>,
     /// Signalled when a value a run waits for is computed, or fails.
     finished: Condvar,
     /// How many times a run blocked, and how many times one found a cycle
@@ -83,8 +91,17 @@ pub struct Graph {
     began: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
+/// An unordered call issued.
+struct Issued {
+    /// Its answer.
+    answer: Lazy,
+    /// The arguments it was issued with, kept so that the addresses its
+    /// key holds stay theirs.
+    _args: Box<[LazyValue]>,
+}
+
 /// A run of the evaluator under way, as the graph knows it.
-struct Run {
+struct Running {
     /// The thread running it.
     thread: ThreadId,
     /// The value it waits for, if it waits.
@@ -102,10 +119,53 @@ pub(crate) enum Waited {
 }
 
 impl Graph {
-    /// A graph of `program`'s values, none of them made yet.
+    /// A graph of `program`'s values, none of them made yet. Nothing
+    /// answers its operations: a call of one aborts.
     pub fn new(program: impl Into<Arc<Program>>) -> Self {
         let program = program.into();
+        let needs = program
+            .operations()
+            .iter()
+            .map(|operation| vec![Need::Lazy; operation.params.len()].into())
+            .collect();
+        Self::made(program, None, needs)
+    }
+
+    /// A graph of `program`'s values, none of them made yet, whose
+    /// operations `issue` answers.
+    ///
+    /// # Panics
+    ///
+    /// If `issue` does not give a need for each parameter of an operation.
+    pub fn with_operations(program: impl Into<Arc<Program>>, issue: Arc<dyn Issue>) -> Self {
+        let program = program.into();
+        let needs = program
+            .operations()
+            .iter()
+            .enumerate()
+            .map(|(index, operation)| {
+                let needs = issue.needs(OpId::new(index));
+                assert_eq!(
+                    needs.len(),
+                    operation.params.len(),
+                    "a need for each parameter of `{}`",
+                    operation.name
+                );
+                needs.into()
+            })
+            .collect();
+        Self::made(program, Some(issue), needs)
+    }
+
+    fn made(
+        program: Arc<Program>,
+        issue: Option<Arc<dyn Issue>>,
+        needs: Box<[Box<[Need]>]>,
+    ) -> Self {
         Self {
+            issue,
+            needs,
+            calls: Mutex::new(HashMap::new()),
             roots: (0..program.fragment_count())
                 .map(|_| OnceLock::new())
                 .collect(),
@@ -134,6 +194,41 @@ impl Graph {
     /// The program.
     pub fn program(&self) -> &Arc<Program> {
         &self.program
+    }
+
+    /// What answers the program's operations, if anything does.
+    pub(crate) fn issuer(&self) -> Option<&dyn Issue> {
+        self.issue.as_deref()
+    }
+
+    /// How far each argument of a call of `op` is computed before it is
+    /// issued.
+    pub(crate) fn needs(&self, op: OpId) -> &[Need] {
+        &self.needs[op.index()]
+    }
+
+    /// The answer of the unordered call `key`, made by `make` from the
+    /// call's arguments if no identical call has been made.
+    pub(crate) fn unordered(
+        &self,
+        key: CallKey,
+        args: Box<[LazyValue]>,
+        make: impl FnOnce(Box<[LazyValue]>) -> Lazy,
+    ) -> Lazy {
+        // Held only to look up and insert, which cannot panic, so never
+        // poisoned.
+        let mut calls = self
+            .calls
+            .lock()
+            .expect("the table of calls is never poisoned");
+        calls
+            .entry(key)
+            .or_insert_with(|| Issued {
+                answer: make(args.clone()),
+                _args: args,
+            })
+            .answer
+            .clone()
     }
 
     /// The program's value, computed in full: every field of an object it
@@ -210,7 +305,7 @@ impl Graph {
     }
 
     /// The runs under way, locked.
-    fn runs(&self) -> MutexGuard<'_, HashMap<RunId, Run>> {
+    fn runs(&self) -> MutexGuard<'_, HashMap<RunId, Running>> {
         // Held only to read and change the table, and to wait, which
         // cannot panic, so never poisoned.
         self.runs
@@ -223,7 +318,7 @@ impl Graph {
         let run = RunId::new();
         self.runs().insert(
             run,
-            Run {
+            Running {
                 thread: std::thread::current().id(),
                 waits_for: None,
             },

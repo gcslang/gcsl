@@ -76,7 +76,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use gcsl2_diagnostics::Span;
 
 use crate::error::EvalError;
-use crate::ir::{BodyId, Coercion, FragmentId, Program, Slot, SlotRef};
+use crate::ir::{BodyId, Coercion, FragmentId, OpId, Program, Slot, SlotRef};
+use crate::operation::LazyValue;
 use crate::value::{Function, Value};
 
 /// A run of a `try`'s body: where failures in the code it runs go while
@@ -196,6 +197,13 @@ pub(crate) enum State {
         object: Lazy,
         span: Span,
     },
+    /// Not issued: the answer of a call of operation `op` with `args`,
+    /// written at `place`. See [`crate::operation`].
+    Operation {
+        op: OpId,
+        args: Box<[LazyValue]>,
+        place: Span,
+    },
     /// Being computed, by the code at `span`, on the stacks of the run of
     /// the evaluator `by`, which a thread is running now. A run that needs
     /// it while it is running here waits, unless that would never end: see
@@ -215,6 +223,10 @@ pub(crate) enum State {
     Done,
     /// Computing it failed, with this error, which needing it again gives.
     Failed(Arc<EvalError>),
+    /// The answer of a call that the host answered with this error, which
+    /// each call that needs it throws where it is written, in its own
+    /// context: see [`crate::operation`].
+    Refused(Arc<EvalError>),
 }
 
 impl Drop for State {
@@ -226,7 +238,10 @@ impl Drop for State {
                 dismantle(std::mem::take(inputs).into_iter().flatten().collect());
             }
             State::Bind { source, .. } => dismantle(source.take().into_iter().collect()),
-            State::Running { .. } | State::Done | State::Failed(_) => {}
+            State::Operation { args, .. } => {
+                dismantle(std::mem::take(args).into_iter().map(|arg| arg.0).collect());
+            }
+            State::Running { .. } | State::Done | State::Failed(_) | State::Refused(_) => {}
             #[cfg(feature = "cut-check")]
             State::Suspended { .. } => {}
         }
@@ -363,9 +378,23 @@ impl Lazy {
         )
     }
 
+    /// The answer of a call of operation `op` with `args`, written at
+    /// `place`, issued when it is first needed. `fails` says whether the
+    /// operation can throw. Its context is the top level: the code that
+    /// computes it only tests the host's answer, and an error answered
+    /// fails each call that needs it in that call's own context.
+    pub(crate) fn operation(op: OpId, args: Box<[LazyValue]>, place: Span, fails: bool) -> Self {
+        Self::new(State::Operation { op, args, place }, None, fails)
+    }
+
     /// Where it was made, which its code runs in.
     pub(crate) fn context(&self) -> &Context {
         &self.0.context
+    }
+
+    /// Where it is: which no other lazy value can be while it lives.
+    pub(crate) fn address(&self) -> usize {
+        Arc::as_ptr(&self.0).addr()
     }
 
     /// Whether computing it can fail, as far as the checker knows: a value
@@ -376,7 +405,7 @@ impl Lazy {
         }
         match &*self.lock() {
             State::Done => false,
-            State::Failed(_) => true,
+            State::Failed(_) | State::Refused(_) => true,
             _ => self.0.fails,
         }
     }
@@ -459,6 +488,13 @@ impl Lazy {
         self.finish(State::Failed(error))
     }
 
+    /// Records that the call whose answer it is was answered with `error`,
+    /// which each call that needs it throws. Returns whether a run waits
+    /// for it.
+    pub(crate) fn refuse(&self, error: Arc<EvalError>) -> bool {
+        self.finish(State::Refused(error))
+    }
+
     /// Replaces the state of a value being computed with `state`, and
     /// returns whether a run waits for it.
     fn finish(&self, state: State) -> bool {
@@ -489,10 +525,12 @@ impl fmt::Debug for Lazy {
             Ok(State::Coerce { .. }) => f.write_str("Lazy(converting)"),
             Ok(State::Call { .. }) => f.write_str("Lazy(call)"),
             Ok(State::Bind { .. }) => f.write_str("Lazy(binding)"),
+            Ok(State::Operation { .. }) => f.write_str("Lazy(not issued)"),
             Ok(State::Running { .. }) => f.write_str("Lazy(running)"),
             #[cfg(feature = "cut-check")]
             Ok(State::Suspended { .. }) => f.write_str("Lazy(suspended)"),
             Ok(State::Failed(_)) => f.write_str("Lazy(failed)"),
+            Ok(State::Refused(_)) => f.write_str("Lazy(refused)"),
             Err(_) => f.write_str("Lazy(locked)"),
         }
     }
@@ -523,7 +561,10 @@ pub(crate) fn dismantle(mut values: Vec<Lazy>) {
                 values.extend(std::mem::take(inputs).into_iter().flatten())
             }
             State::Bind { source, .. } => values.extend(source.take()),
-            State::Done | State::Running { .. } | State::Failed(_) => {}
+            State::Operation { args, .. } => {
+                values.extend(std::mem::take(args).into_iter().map(|arg| arg.0));
+            }
+            State::Done | State::Running { .. } | State::Failed(_) | State::Refused(_) => {}
             #[cfg(feature = "cut-check")]
             State::Suspended { .. } => {}
         }

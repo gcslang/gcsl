@@ -51,10 +51,11 @@ use crate::int::Int;
 use crate::ir::{
     ArithOp, ArmTest, BodyId, CmpKind, CmpOp, Coercion, ContainsKind, Dynamic, ExitKind,
     FieldSource, Fragment, FragmentId, Iterate, JoinKind, ListSource, NodeId, NodeKind, NumKind,
-    Program, Slot, SlotRef, TypeTest,
+    OpId, Program, Slot, SlotRef, TypeTest,
 };
 use crate::key::{Key, KeyFilter};
 use crate::lazy::{Activation, Code, Context, Env, Lazy, RunId, State, capture, catcher, within};
+use crate::operation::{CallKey, LazyValue, Line, Need, RawAnswer, RawCall};
 use crate::types::{RtType, TypeDefKind};
 use crate::value::{FieldName, Function, List, Marked, Object, Range, Shape, Value};
 
@@ -103,7 +104,7 @@ pub(crate) fn message(graph: &Graph, error: &EvalError) -> Option<String> {
             calls: 0,
             context: None,
         };
-        match Machine::resume(graph, strand, cutting).run() {
+        match Machine::resume(graph, strand, Line::new(), cutting).run() {
             Ok(Value::String(text)) => Some(text.to_string()),
             _ => None,
         }
@@ -129,10 +130,24 @@ pub(crate) fn message(graph: &Graph, error: &EvalError) -> Option<String> {
 /// be too long to read, and recording more would only cost.
 const MAX_TRACE: usize = 32;
 
+/// How many characters of a host's answer an abort for a broken
+/// declaration shows.
+const MAX_ANSWER_SHOWN: usize = 200;
+
 enum Task {
     /// Compute the value on the top of the value stack in full, leaving it
     /// there.
     Complete,
+    /// Take the value on the top of the value stack off, unused.
+    Discard,
+    /// Issue the call of the operation node `NodeId`, written at the span,
+    /// whose arguments are computed as far as its host needs them.
+    Issue(NodeId, Span),
+    /// Take whether the host's answer to a call of `op`, written at
+    /// `place`, fits its declaration off the value stack, and the answer
+    /// under it: give a value, throw an error, or abort if it does not
+    /// fit. `error` says whether the answer is an error.
+    Answered { op: OpId, place: Span, error: bool },
     /// Compute every field or item of a value, if it is an object or a
     /// list.
     CompleteValue(Value),
@@ -484,6 +499,32 @@ pub(crate) struct Strand {
     context: Context,
 }
 
+impl Strand {
+    /// A strand that computes the value of `graph`'s program in full.
+    pub(crate) fn root(graph: &Graph) -> Self {
+        let program = &**graph.program();
+        Strand {
+            tasks: vec![Task::Complete, Task::Eval(program.root())],
+            values: Vec::new(),
+            envs: vec![graph.root(program.entry())],
+            calls: 0,
+            context: None,
+        }
+    }
+
+    /// A strand that computes `graph`'s `global` in full.
+    #[cfg(test)]
+    pub(crate) fn global(graph: &Graph, global: crate::ir::GlobalId) -> Self {
+        Strand {
+            tasks: vec![Task::Complete, Task::Force(graph.global(global))],
+            values: Vec::new(),
+            envs: Vec::new(),
+            calls: 0,
+            context: None,
+        }
+    }
+}
+
 /// Runs a [`Strand`] of a graph's program, which it borrows while it runs.
 pub(crate) struct Machine<'p> {
     graph: &'p Graph,
@@ -500,6 +541,9 @@ pub(crate) struct Machine<'p> {
     /// Where the code being run runs: the `try` whose body made it, if
     /// any.
     context: Context,
+    /// The main line the ordered calls it issues are numbered on: the
+    /// request's that runs it.
+    line: Arc<Line>,
     /// Whether to cut the strand at every value being computed, and take
     /// the work up again, each time a value's computation begins: see
     /// [`cut`].
@@ -516,19 +560,12 @@ impl<'p> Machine<'p> {
     /// cutting its strand as [`cut`] says if `cutting` is set and the
     /// check is built.
     pub(crate) fn new(graph: &'p Graph, cutting: bool) -> Self {
-        let program = &**graph.program();
-        let strand = Strand {
-            tasks: vec![Task::Complete, Task::Eval(program.root())],
-            values: Vec::new(),
-            envs: vec![graph.root(program.entry())],
-            calls: 0,
-            context: None,
-        };
-        Self::resume(graph, strand, cutting)
+        Self::resume(graph, Strand::root(graph), Line::new(), cutting)
     }
 
-    /// A machine that runs `strand`, reading `graph`'s values.
-    fn resume(graph: &'p Graph, strand: Strand, cutting: bool) -> Self {
+    /// A machine that runs `strand`, reading `graph`'s values, and numbers
+    /// the ordered calls it issues on `line`.
+    pub(crate) fn resume(graph: &'p Graph, strand: Strand, line: Arc<Line>, cutting: bool) -> Self {
         let Strand {
             tasks,
             values,
@@ -547,6 +584,7 @@ impl<'p> Machine<'p> {
             envs,
             calls,
             context,
+            line,
             #[cfg(feature = "cut-check")]
             cutting,
             #[cfg(feature = "cut-check")]
@@ -557,14 +595,7 @@ impl<'p> Machine<'p> {
     /// Computes `graph`'s `global` in full.
     #[cfg(test)]
     pub(crate) fn global(graph: &'p Graph, global: crate::ir::GlobalId) -> Self {
-        let strand = Strand {
-            tasks: vec![Task::Complete, Task::Force(graph.global(global))],
-            values: Vec::new(),
-            envs: Vec::new(),
-            calls: 0,
-            context: None,
-        };
-        Self::resume(graph, strand, false)
+        Self::resume(graph, Strand::global(graph, global), Line::new(), false)
     }
 
     /// Records that a value this run computed is filled or failed, and
@@ -905,6 +936,11 @@ impl<'p> Machine<'p> {
                 }
             }
             Task::Force(lazy) => self.force(&lazy),
+            Task::Discard => {
+                self.pop();
+            }
+            Task::Issue(id, place) => self.issue(id, place),
+            Task::Answered { op, place, error } => self.answered(op, place, error)?,
             #[cfg(feature = "cut-check")]
             Task::Resume(lazy, need) => self.force_at(&lazy, need),
             Task::Fill {
@@ -1179,6 +1215,115 @@ impl<'p> Machine<'p> {
         ));
         self.envs.push(env);
         Ok(())
+    }
+
+    /// Issues the call of operation node `id`, written at `place`, whose
+    /// arguments are computed as far as its host needs them, and pushes
+    /// its answer: the answer of an identical unordered call if one was
+    /// made, which is not issued again. See [`crate::operation`].
+    fn issue(&mut self, id: NodeId, place: Span) {
+        let program = self.program;
+        let NodeKind::Operation { op, inputs } = &self.code().node(id).kind else {
+            unreachable!("only an operation is issued");
+        };
+        let env = self.env();
+        let args: Box<[LazyValue]> = inputs
+            .iter()
+            .map(|slot| LazyValue(env.slot(program, *slot).clone()))
+            .collect();
+        let operation = program.operation(*op);
+        let fails = !operation.throws.is_empty();
+        let answer = if operation.ordered {
+            Lazy::operation(*op, args, place, fails)
+        } else {
+            let key = CallKey::new(*op, &args, self.graph.needs(*op));
+            self.graph
+                .unordered(key, args, |args| Lazy::operation(*op, args, place, fails))
+        };
+        self.force_at(&answer, Some(place));
+    }
+
+    /// Issues a call of `op` with `args`, written at `place`, whose answer
+    /// is being computed, and tests what the host answers against the
+    /// operation's declaration.
+    fn perform(&mut self, op: OpId, args: &[LazyValue], place: Span) {
+        let operation = self.program.operation(op);
+        let Some(issue) = self.graph.issuer() else {
+            let kind = ErrorKind::NoHost {
+                operation: operation.name.clone(),
+            };
+            self.tasks.push(Task::Fail(EvalError::new(kind, place)));
+            return;
+        };
+        let order = operation.ordered.then(|| self.line.next());
+        let tasks = &self.tasks;
+        let answer = issue.issue(&RawCall {
+            op,
+            operation,
+            args,
+            order,
+            place,
+            chain: &|| chain(tasks, place),
+        });
+        let (value, ty, error) = match answer {
+            RawAnswer::Value(value) => (value, operation.result.clone(), false),
+            RawAnswer::Error(error) => (error, RtType::union(operation.throws.clone()), true),
+        };
+        self.tasks.push(Task::Answered { op, place, error });
+        self.values.push(value.clone());
+        let testing = TypeTesting {
+            frames: vec![TestFrame::Test(Lazy::done(value), ty)],
+            answer: None,
+        };
+        self.test_type(Box::new(testing));
+    }
+
+    /// Goes on after the host answered a call of `op`, written at `place`:
+    /// takes whether the answer fits the declaration off the value stack,
+    /// and gives the answer, which is under it, or throws it if it is an
+    /// error. A host that broke the declaration aborts.
+    fn answered(&mut self, op: OpId, place: Span, error: bool) -> Result<(), EvalError> {
+        let fits = boolean(self.pop());
+        let operation = self.program.operation(op);
+        if !fits {
+            let answer = self.pop().to_string();
+            let answer = match answer.char_indices().nth(MAX_ANSWER_SHOWN) {
+                Some((at, _)) => format!("{}…", &answer[..at]),
+                None => answer,
+            };
+            let allowed = if error {
+                (!operation.throws.is_empty())
+                    .then(|| RtType::union(operation.throws.clone()).to_string().into())
+            } else {
+                Some(operation.result.to_string().into())
+            };
+            let kind = ErrorKind::BrokeDeclaration {
+                operation: operation.name.clone(),
+                answer: answer.into(),
+                allowed,
+                error,
+            };
+            return Err(EvalError::new(kind, place));
+        }
+        if !error {
+            return Ok(());
+        }
+        // The answer records the error, without failing in its own
+        // context: the call throws it in the context it is written in, as
+        // does each identical call that needs the answer later.
+        let Some(Task::Fill { lazy, .. }) = self.tasks.pop() else {
+            unreachable!("an answer is tested while it is being computed");
+        };
+        if let Some(Task::Restore(_)) = self.tasks.last() {
+            let Some(Task::Restore(context)) = self.tasks.pop() else {
+                unreachable!("looked at above");
+            };
+            self.context = context;
+        }
+        let error = thrown(self.pop(), place);
+        let waited = lazy.refuse(Arc::new(error.clone()));
+        self.finished(waited);
+        Err(error)
     }
 
     /// Goes on with a test of a value's type until it needs a value that
@@ -1594,6 +1739,23 @@ impl<'p> Machine<'p> {
                 self.tasks
                     .push(Task::Rethrow(error, lazy.context().clone()));
             }
+            // A call answered with an error throws it here, where this call
+            // is written, as the first call that needed the answer did.
+            State::Refused(error) => {
+                let error = match &error.error {
+                    Some(value) => thrown((**value).clone(), need.unwrap_or(error.span)),
+                    None => (**error).clone(),
+                };
+                drop(state);
+                self.tasks.push(Task::Fail(error));
+            }
+            State::Operation { op, args, place } => {
+                let (op, args, place) = (*op, std::mem::take(args), *place);
+                *state = State::running(place, self.run);
+                drop(state);
+                self.begin_computing(lazy, need);
+                self.perform(op, &args, place);
+            }
             State::Pending {
                 fragment,
                 body,
@@ -1756,8 +1918,27 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::Eval(*first));
             }
             NodeKind::Unreachable => unreachable!("the checker guarantees nothing needs this"),
-            NodeKind::Operation { .. } => {
-                unreachable!("nothing makes an operation's call until operations are answered")
+            // The entry of an `extern fn`'s body, which a call has just
+            // started: its place is the call's, whose return is on top.
+            NodeKind::Operation { op, inputs } => {
+                let place = match self.tasks.last() {
+                    Some(Task::Return(span)) => *span,
+                    _ => code.node(id).span,
+                };
+                self.tasks.push(Task::Issue(id, place));
+                // The inputs the host needs, in order, so pushed in
+                // reverse; each is left in its lazy value.
+                let env = self.env();
+                let mut computing = Vec::new();
+                for (slot, need) in inputs.iter().zip(self.graph.needs(*op)).rev() {
+                    let lazy = env.slot(self.program, *slot).clone();
+                    match need {
+                        Need::Lazy => {}
+                        Need::Look => computing.extend([Task::Discard, Task::Force(lazy)]),
+                        Need::Complete => computing.push(Task::CompleteLazy(lazy)),
+                    }
+                }
+                self.tasks.extend(computing);
             }
             NodeKind::Fail(kind) => self
                 .tasks
@@ -2925,6 +3106,26 @@ fn thrown(error: Value, span: Span) -> EvalError {
         trace: Vec::new(),
         cause: None,
     }
+}
+
+/// What needed the code at `place`, on a strand whose tasks are `tasks`:
+/// the steps a failure there would have in its trace, as unwinding records
+/// them, innermost first.
+fn chain(tasks: &[Task], place: Span) -> Vec<TraceStep> {
+    let mut error = EvalError::new(ErrorKind::Thrown, place);
+    for task in tasks.iter().rev() {
+        if error.trace.len() >= MAX_TRACE {
+            break;
+        }
+        match task {
+            Task::Fill {
+                need: Some(span), ..
+            } => record(&mut error, TraceStep::Value(*span)),
+            Task::Return(span) => record(&mut error, TraceStep::Call(*span)),
+            _ => {}
+        }
+    }
+    error.trace
 }
 
 /// Records `step` in `error`'s trace, unless the trace is full, or the
