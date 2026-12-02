@@ -129,6 +129,25 @@ impl Analyzed {
         self.at(path, context, name).0
     }
 
+    /// Where each symbol named exactly at `name` in the first `context`
+    /// in `path` is first declared, as `shown` shows places, in the order
+    /// `occurrences_at` gives them: where go to definition goes.
+    fn goes_to(&self, path: &str, context: &str, name: &str) -> Vec<String> {
+        let span = self.find(path, context, name);
+        self.analysis
+            .occurrences_at(span.file, span.range.start())
+            .into_iter()
+            .filter(|occurrence| occurrence.span == span)
+            .map(|occurrence| {
+                let symbol = self.analysis.definition(occurrence.symbol);
+                self.declared(symbol)
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "nowhere".into())
+            })
+            .collect()
+    }
+
     /// Whether anything is named where `name` is in `context`.
     fn named(&self, path: &str, context: &str, name: &str) -> bool {
         let span = self.find(path, context, name);
@@ -361,9 +380,10 @@ box = { inner = 1; outer = inner + 1 }
     // A field of a block's own object is a binding of the block.
     let inner = a.symbol(MOD, "{ inner = 1", "inner");
     assert_eq!(a.at(MOD, "outer = inner", "inner"), (inner, Access::Read));
-    // A field read from a value of a structural type is declared in no
-    // one place: the checker does not say which declaration it is.
-    assert!(!a.named(MOD, "loose.width", "width"), "{}", a.dump());
+    // A field read from a value of a structural type is the field where
+    // the value's was written.
+    let written = a.symbol(MOD, "{ width = 2 }", "width");
+    assert_eq!(a.at(MOD, "loose.width", "width"), (written, Access::Read));
     assert_eq!(a.ty(MOD, "loose.width", "loose.width"), "2");
 }
 
@@ -1265,5 +1285,297 @@ fn hints_say_what_they_are_the_types_of() {
             HintKind::Result,
             HintKind::Binding,
         ]
+    );
+}
+
+#[test]
+fn a_field_read_goes_to_where_the_field_was_written() {
+    let a = one("let pkg = {
+    # The package's name.
+    name = \"zlib\"
+    jobs = 4
+}
+shown = pkg.name
+fn show(p: { name: String }) { p.name }
+let typed: { jobs: Int } = pkg
+j = typed.jobs
+both = if pkg.jobs > 2 { { name = \"a\" } } else { { name = \"b\" } }
+picked = both.name
+other = { ...pkg; jobs = 8 }
+o = \"{other.jobs}\" + other.name.toString()
+s = show(pkg)
+");
+    assert_eq!(a.goes_to(MOD, "pkg.name", "name"), [format!("{MOD}:3:5")]);
+    let (name, access) = a.at(MOD, "pkg.name", "name");
+    assert_eq!(access, Access::Read);
+    let symbol = a.analysis.symbol(name);
+    assert_eq!(symbol.role, Role::Field);
+    assert_eq!(symbol.documentation.as_deref(), Some("The package's name."));
+    assert_eq!(symbol.ty.as_ref().map(|ty| &*ty.full), Some("\"zlib\""));
+    // A value given a written type: the read goes to the type's field.
+    assert_eq!(a.goes_to(MOD, "p.name", "name"), [format!("{MOD}:7:14")]);
+    assert_eq!(a.at(MOD, "{ name: String }", "name").1, Access::Declaration);
+    assert_eq!(
+        a.goes_to(MOD, "typed.jobs", "jobs"),
+        [format!("{MOD}:8:14")]
+    );
+    // Several places: one occurrence, and the others further.
+    assert!(a.named(MOD, "both.name", "name"));
+    assert_eq!(
+        a.goes_to(MOD, "both.name", "name"),
+        [format!("{MOD}:10:28"), format!("{MOD}:10:52")]
+    );
+    // Spreads.
+    assert_eq!(
+        a.goes_to(MOD, "other.jobs", "jobs"),
+        [format!("{MOD}:12:19")]
+    );
+    assert_eq!(a.goes_to(MOD, "other.name", "name"), [format!("{MOD}:3:5")]);
+    // A method is not a field.
+    let len = a.find(MOD, "name.toString()", "toString");
+    let method = a.analysis.occurrence_at(len.file, len.range.start());
+    assert!(
+        method.is_none_or(|method| a.analysis.symbol(method.symbol).role != Role::Field),
+        "{}",
+        a.dump()
+    );
+}
+
+#[test]
+fn fields_are_followed_through_types_generics_and_narrowing() {
+    let a = one("type Package = { name: String; jobs: Int }
+type Git = { kind: \"git\"; url: String }
+type Tar = { kind: \"tar\"; url: String }
+fn named(p: Package): String { p.name }
+made = Package{ name = \"zlib\"; jobs = 1 }
+fn either(s: Git | Tar): String { s.url }
+fn ensure<T: { jobs: Int }>(pkg: T): T { if pkg.jobs > 0 { pkg } else { pkg } }
+kept = ensure({ jobs = 2; extra = true })
+e = kept.extra
+fn narrowed(s: Git | Tar): String { if s.kind == \"git\" { s.url } else { \"\" } }
+let maybe = if made.jobs > 0 { { size = 1 } } else { none }
+m = if maybe != none { maybe.size } else { 0 }
+box = { mut count = 1; count += 1; fn area() { 2 } }
+c = box.count + box.area()
+shape = { width = 2; fn double() { this.width * 2 } }
+");
+    // A named type: its declaration's field, as before.
+    assert_eq!(a.goes_to(MOD, "p.name", "name"), [format!("{MOD}:1:18")]);
+    // `Type{ … }`: each field is the type's field too.
+    assert_eq!(
+        a.goes_to(MOD, "Package{ name", "name"),
+        [format!("{MOD}:5:17"), format!("{MOD}:1:18")]
+    );
+    // A union of written types, read where both have the field.
+    assert_eq!(
+        a.goes_to(MOD, "s.url }", "url"),
+        [format!("{MOD}:2:27"), format!("{MOD}:3:27")]
+    );
+    // A type parameter's bound.
+    assert_eq!(a.goes_to(MOD, "pkg.jobs", "jobs"), [format!("{MOD}:7:16")]);
+    // What a generic function returns keeps what it was given.
+    assert_eq!(
+        a.goes_to(MOD, "kept.extra", "extra"),
+        [format!("{MOD}:8:27")]
+    );
+    // Narrowing.
+    assert_eq!(
+        a.goes_to(MOD, "s.url } else", "url"),
+        [format!("{MOD}:2:27")]
+    );
+    assert_eq!(
+        a.goes_to(MOD, "maybe.size", "size"),
+        [format!("{MOD}:11:34")]
+    );
+    // A `mut` field, and a definition in an object.
+    assert_eq!(
+        a.goes_to(MOD, "box.count", "count"),
+        [format!("{MOD}:13:13")]
+    );
+    assert_eq!(a.goes_to(MOD, "box.area", "area"), [format!("{MOD}:13:39")]);
+    // `this` in a definition in an object.
+    assert_eq!(
+        a.goes_to(MOD, "this.width", "width"),
+        [format!("{MOD}:15:11")]
+    );
+}
+
+#[test]
+fn fields_are_followed_across_definitions_and_directories() {
+    let files: &[(&str, &str)] = &[
+        (
+            MOD,
+            "fn make() { { name = \"zlib\"; jobs = 4 } }\nfn use(): String { make().name }\nlet { name; jobs } = make()\nshown = \"{name} {jobs}\"",
+        ),
+        (
+            "/proj/lib/lib.gcsl",
+            "fn config() { { level = 3 } }\ndev.peios.kernel = \"there\"",
+        ),
+        (
+            "/proj/app/app.gcsl",
+            "import lib\nlevel = lib.config().level\nk = lib.dev.peios.kernel",
+        ),
+    ];
+    let a = clean(files);
+    assert_eq!(
+        a.goes_to(MOD, "make().name", "name"),
+        [format!("{MOD}:1:15")]
+    );
+    // Destructuring declares a local, and reads the field.
+    let (local, access) = a.at(MOD, "let { name", "name");
+    assert_eq!(access, Access::Declaration);
+    assert_eq!(a.analysis.symbol(local).role, Role::Local);
+    assert_eq!(
+        a.goes_to(MOD, "let { name", "name"),
+        [format!("{MOD}:3:7"), format!("{MOD}:1:15")]
+    );
+    assert_eq!(
+        a.goes_to(MOD, "name; jobs }", "jobs"),
+        [format!("{MOD}:3:13"), format!("{MOD}:1:30")]
+    );
+    // Across directories.
+    let app = "/proj/app/app.gcsl";
+    assert_eq!(
+        a.goes_to(app, "config().level", "level"),
+        ["/proj/lib/lib.gcsl:1:17"]
+    );
+    // Each name of a dotted declaration.
+    assert_eq!(
+        a.goes_to(app, "lib.dev.peios.kernel", "kernel"),
+        ["/proj/lib/lib.gcsl:2:11"]
+    );
+    assert_eq!(
+        a.goes_to(app, "lib.dev.peios.kernel", "peios"),
+        ["/proj/lib/lib.gcsl:2:5"]
+    );
+    // The same on many threads.
+    let threads = Threads(AtomicUsize::new(0));
+    assert_eq!(
+        format!("{:?}", module_with(files, &threads).analysis),
+        format!("{:?}", a.analysis)
+    );
+}
+
+#[test]
+fn a_field_from_another_module_is_where_a_trail_goes_cold() {
+    let a = clean(&[
+        (MOD, "import \"../tools\"\nlevel = tools.config.level"),
+        ("/tools/mod.gcsl", "config = { level = 3 }"),
+    ]);
+    let tools = "/tools/mod.gcsl";
+    assert_eq!(
+        a.goes_to(MOD, "config.level", "level"),
+        [format!("{tools}:1:12")]
+    );
+    let level = a.symbol(tools, "{ level", "level");
+    let places: Vec<(String, gcsl2::Cold)> = a
+        .analysis
+        .cold_places(level)
+        .iter()
+        .map(|place| (a.shown(place.span), place.kind))
+        .collect();
+    assert_eq!(
+        places,
+        [
+            (format!("{MOD}:2:22"), gcsl2::Cold::FromOutside),
+            (format!("{tools}:1:12"), gcsl2::Cold::LeavesModule),
+        ]
+    );
+}
+
+#[test]
+fn a_declaration_in_a_file_with_no_expression_types_has_its_type() {
+    let a = one("shown = 1.toString()\n");
+    let method = a.symbol(MOD, "1.toString()", "toString");
+    let declared = a.analysis.symbol(method).declared[0];
+    assert!(a.sources.file(declared.file).name().starts_with('<'));
+    // The file has no expression's type there.
+    assert!(
+        a.analysis
+            .type_at_offset(declared.file, declared.range.start())
+            .is_none()
+    );
+    assert_eq!(
+        a.analysis.type_at(declared).map(|ty| &*ty.full),
+        Some("(): String")
+    );
+}
+
+#[test]
+fn fields_given_a_type_are_linked_to_its_fields() {
+    let a = one("fn show(p: { name: String }): String { p.name }
+type Package = { name: String }
+fn run(k: String) {
+    let pkg = { name = \"y\"; jobs = 1 }
+    let other = { name = \"x\" }
+    let made = Package{ name = \"z\" }
+    let shown = show(pkg) + show(other) + show(made)
+    let j = pkg[\"jobs\"]
+    let any: Any = { size = 2 }
+    let computed = { label = \"l\"; $k = 1 }
+    let read = other[k]
+    let nested: { inner: { deep: Int } } = { inner = { deep = 1 } }
+    [shown, j, any, computed, read, nested, outcome(), kept({ jobs = 2 })]
+}
+top = { exported = 1 }
+fn outcome(): { result: Int } { { result = 1 } }
+fn kept<T: { jobs: Int }>(pkg: T): T { pkg }
+");
+    let written = a.symbol(MOD, "p: { name", "name");
+    let pkg = a.symbol(MOD, "{ name = \"y\"", "name");
+    let other = a.symbol(MOD, "{ name = \"x\"", "name");
+    let made = a.symbol(MOD, "Package{ name", "name");
+    let declared = a.symbol(MOD, "Package = { name", "name");
+    let mut linked = vec![pkg, other, made, declared];
+    linked.sort();
+    assert_eq!(a.analysis.linked_fields(written), linked, "{}", a.dump());
+    // Linked through others.
+    let mut from_pkg = vec![written, other, made, declared];
+    from_pkg.sort();
+    assert_eq!(a.analysis.linked_fields(pkg), from_pkg);
+    let jobs = a.symbol(MOD, "jobs = 1", "jobs");
+    assert!(a.analysis.linked_fields(jobs).is_empty());
+    // In objects inside others, a declared result, and a bound.
+    let linked = |written: (&str, &str), value: (&str, &str)| {
+        let shown = written.0;
+        let written = a.symbol(MOD, written.0, written.1);
+        let value = a.symbol(MOD, value.0, value.1);
+        assert_eq!(a.analysis.linked_fields(written), [value], "`{shown}`");
+    };
+    linked(("{ deep: Int }", "deep"), ("{ deep = 1 }", "deep"));
+    linked(("{ inner: {", "inner"), ("{ inner = {", "inner"));
+    linked(("{ result: Int }", "result"), ("{ result = 1 }", "result"));
+    linked(("T: { jobs", "jobs"), ("{ jobs = 2 }", "jobs"));
+    // A key known while checking is the field of that name.
+    assert_eq!(a.at(MOD, "pkg[\"jobs\"]", "\"jobs\""), (jobs, Access::Read));
+    assert!(a.analysis.cold_places(jobs).is_empty());
+    // Where a rename could not follow.
+    let kinds = |field: SymbolId| -> Vec<(String, gcsl2::Cold)> {
+        a.analysis
+            .cold_places(field)
+            .iter()
+            .map(|place| (a.shown(place.span), place.kind))
+            .collect()
+    };
+    let size = a.symbol(MOD, "{ size = 2 }", "size");
+    assert_eq!(kinds(size), [(format!("{MOD}:9:20"), gcsl2::Cold::Any)]);
+    let label = a.symbol(MOD, "{ label", "label");
+    assert_eq!(
+        kinds(label),
+        [(format!("{MOD}:10:36"), gcsl2::Cold::ComputedName)]
+    );
+    assert_eq!(
+        kinds(other),
+        [(format!("{MOD}:11:22"), gcsl2::Cold::ComputedKey)]
+    );
+    // Through the links, the field `other`'s is linked to.
+    assert_eq!(
+        kinds(written),
+        [(format!("{MOD}:11:22"), gcsl2::Cold::ComputedKey)]
+    );
+    let exported = a.symbol(MOD, "{ exported", "exported");
+    assert_eq!(
+        kinds(exported),
+        [(format!("{MOD}:15:9"), gcsl2::Cold::LeavesModule)]
     );
 }

@@ -190,7 +190,7 @@ impl Checker<'_> {
             params: params.clone(),
             expected: None,
             result: None,
-            pure: true,
+            ordered: false,
             body: body.clone(),
             def: None,
             inferred,
@@ -220,7 +220,7 @@ impl Checker<'_> {
                     call_only: false,
                 })
                 .collect(),
-            pure: true,
+            ordered: false,
         };
         let lambda = self.builder.begin_body(0);
         self.builder.end_body();
@@ -349,7 +349,7 @@ impl Checker<'_> {
                 })
                 .collect(),
             result: Ty::Any,
-            pure: true,
+            ordered: false,
             throws: None,
         };
         let mut spreads: HashMap<TextRange, Spreading> = self.spreads(args);
@@ -727,11 +727,11 @@ impl Checker<'_> {
                 } else {
                     Ty::Any
                 },
-                pure: true,
+                ordered: false,
                 throws: None,
             })),
             result: None,
-            pure: true,
+            ordered: false,
             body: generic.body.clone(),
             def: None,
             inferred: Vec::new(),

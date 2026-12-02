@@ -308,7 +308,7 @@ pub(crate) struct FunctionSpec {
     pub(crate) expected: Option<Arc<FnTy>>,
     /// The result's type, if it is written.
     pub(crate) result: Option<gcsl2_syntax::ast::TypeExpr>,
-    pub(crate) pure: bool,
+    pub(crate) ordered: bool,
     pub(crate) body: BodySyntax,
     /// The definition it is, if it is one.
     pub(crate) def: Option<DefId>,
@@ -1018,7 +1018,7 @@ impl Checker<'_> {
             params: syntax.params(),
             expected: None,
             result: syntax.result(),
-            pure: syntax.arrow().is_none(),
+            ordered: syntax.arrow().is_some(),
             body: BodySyntax::Block(body),
             def: Some(id),
             inferred: Vec::new(),
@@ -1928,7 +1928,7 @@ impl Checker<'_> {
                         type_params: type_vars.clone(),
                         params: param_tys.clone(),
                         result: result.clone(),
-                        pure: spec.pure,
+                        ordered: spec.ordered,
                         // A call of it inside its own body throws nothing
                         // more than its body: the least fixed point.
                         throws: written_throws
@@ -2019,6 +2019,8 @@ impl Checker<'_> {
                         }
                         self.report(diagnostic);
                         ok = false;
+                    } else if exit.ty != Ty::Never {
+                        self.note_fitted(&exit.ty, written, exit.span);
                     }
                 }
                 written.clone()
@@ -2041,7 +2043,7 @@ impl Checker<'_> {
             type_params: type_vars,
             params: params_ty,
             result: result.clone(),
-            pure: spec.pure,
+            ordered: spec.ordered,
             throws: Some(throws),
         });
 
@@ -2164,12 +2166,12 @@ impl Checker<'_> {
             };
             sources.push(gcsl2_runtime::ir::FieldSource::Slot(self.slot_ref(slot)));
         }
-        let ty = ObjectTy::new(
-            fields
-                .iter()
-                .map(|(name, ty, _)| (name.clone(), ty.clone()))
-                .collect(),
-        );
+        let listed: Vec<(Arc<str>, Ty)> = fields
+            .iter()
+            .map(|(name, ty, _)| (name.clone(), ty.clone()))
+            .collect();
+        let origins = self.block_origins(scope, &listed);
+        let ty = ObjectTy::new(listed).with_origins(origins);
         let node = self.add(
             NodeKind::Object(gcsl2_runtime::ir::ObjectNode {
                 keys: Vec::new(),
@@ -2432,7 +2434,7 @@ impl Checker<'_> {
                 params: params.clone(),
                 expected: expected.clone(),
                 result: None,
-                pure: true,
+                ordered: false,
                 body: body.clone(),
                 def: None,
                 inferred: Vec::new(),
@@ -2473,7 +2475,7 @@ impl Checker<'_> {
             params,
             expected,
             result: None,
-            pure: true,
+            ordered: false,
             body,
             def: None,
             inferred,

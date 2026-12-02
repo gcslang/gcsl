@@ -79,7 +79,7 @@ fn config(): Int {
 }
 ```
 
-Throwing is not an effect. Pure code can throw and catch.
+Throwing is not an effect. Unordered code can throw and catch.
 
 ## `try` and `catch`
 

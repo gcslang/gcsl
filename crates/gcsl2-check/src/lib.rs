@@ -24,8 +24,8 @@
 //! own in the program, whose value is computed when first needed. A
 //! mutable binding is a sequence of slots: assigning to it gives its name a
 //! new slot from there on, and changes nothing that already refers to the
-//! old one. So changing a binding is not an effect, and pure code stays
-//! lazy however its bindings change.
+//! old one. So changing a binding is not an effect, and unordered code
+//! stays lazy however its bindings change.
 //!
 //! # Types
 //!
@@ -1724,6 +1724,7 @@ impl Checker<'_> {
         if !typed.ty.fits_converting(expected) {
             return None;
         }
+        self.note_fitted(&typed.ty, expected, span);
         let Some(coercion) = self.coercion(&typed.ty, expected, strip) else {
             return Some(typed);
         };
@@ -1752,19 +1753,22 @@ impl Checker<'_> {
 pub(crate) fn promoted(ty: &Ty, expected: &Ty) -> Ty {
     match (ty, expected) {
         (Ty::Int | Ty::Literal(ty::Literal::Int(_)), _) if !Ty::Int.fits(expected) => Ty::Float,
-        (Ty::Object(object), Ty::Object(target)) => Ty::Object(std::sync::Arc::new(ObjectTy::new(
-            object
-                .fields()
-                .iter()
-                .map(|(name, field)| {
-                    let field = match target.field(name) {
-                        Some((_, target)) => promoted(field, target),
-                        None => field.clone(),
-                    };
-                    (name.clone(), field)
-                })
-                .collect(),
-        ))),
+        (Ty::Object(object), Ty::Object(target)) => Ty::Object(std::sync::Arc::new(
+            ObjectTy::new(
+                object
+                    .fields()
+                    .iter()
+                    .map(|(name, field)| {
+                        let field = match target.field(name) {
+                            Some((_, target)) => promoted(field, target),
+                            None => field.clone(),
+                        };
+                        (name.clone(), field)
+                    })
+                    .collect(),
+            )
+            .carrying(object),
+        )),
         _ => ty.clone(),
     }
 }

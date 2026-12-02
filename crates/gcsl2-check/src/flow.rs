@@ -11,7 +11,7 @@
 //! binding a branch changed gets a new version whose slot chooses among the
 //! branches' versions the way the branches were chosen: `if c { x := 1 }`
 //! gives `x` a slot that is `if c { 1 } else { x as it was }`. So a branch
-//! that assigns is as pure and lazy as one that does not. A binding whose
+//! that assigns is as unordered and lazy as one that does not. A binding whose
 //! type is inferred has the union of the branches' types after them.
 //!
 //! A branch that never finishes, because it always leaves a loop, has the
@@ -772,6 +772,8 @@ impl Checker<'_> {
                 let mut fields: Vec<(Arc<str>, Ty)> = Vec::new();
                 let mut keyed: Vec<(Ty, Ty)> = Vec::new();
                 let mut rests: Vec<(Ty, Ty)> = Vec::new();
+                // Where each field listed is written, if facts are kept.
+                let mut written: Vec<(Arc<str>, Arc<[crate::facts::SymbolKey]>)> = Vec::new();
                 let mut ok = true;
                 // What spreads give, which the fields listed after replace.
                 let mut spread = Ty::empty_object();
@@ -921,10 +923,18 @@ impl Checker<'_> {
                         ok = false;
                         continue;
                     }
-                    fields.push((text.into(), ty));
+                    let text: Arc<str> = text.into();
+                    if self.recorder.is_some() {
+                        let span = self.span(name.syntax());
+                        let key = self.note_written_field(span, &text, &ty);
+                        written.push((text.clone(), Arc::from([key])));
+                    }
+                    fields.push((text, ty));
                 }
-                let listed =
-                    Ty::Object(Arc::new(ObjectTy::keyed(Vec::new(), fields, keyed, rests)));
+                let origins = self.recorder.is_some().then(|| written.into());
+                let listed = Ty::Object(Arc::new(
+                    ObjectTy::keyed(Vec::new(), fields, keyed, rests).with_origins(origins),
+                ));
                 ok.then(|| crate::ty::spread_into(&spread, &listed))
             }
             TypeExpr::Callable(callable) => {
@@ -959,7 +969,7 @@ impl Checker<'_> {
                     type_params: Vec::new(),
                     params: params?,
                     result: result?,
-                    pure: callable.is_pure(),
+                    ordered: callable.is_ordered(),
                     throws: throws?,
                 })))
             }
@@ -1062,7 +1072,7 @@ fn narrow_path(ty: &Ty, path: &[String], narrow: &dyn Fn(&Ty) -> Ty) -> Ty {
             }
             let mut fields = object.fields().to_vec();
             fields[index].1 = narrowed;
-            Some(Ty::Object(Arc::new(ObjectTy::new(fields))))
+            Some(Ty::Object(Arc::new(object.with_fields(fields))))
         }
         other => Some(other.clone()),
     });

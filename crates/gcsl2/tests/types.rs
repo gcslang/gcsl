@@ -793,6 +793,36 @@ failures! {
     value_of_a_type_given_a_type_it_does_not_fit: "fn f(t: Type<Int>) { t }\nf(String)",
 }
 
+/// A generic type that refers to itself must do so with the same
+/// arguments, so that unfolding it ends: its own parameters as they are,
+/// or types that hold none of them, as `Int` or another's.
+#[test]
+fn a_generic_type_refers_to_itself_with_the_same_arguments() {
+    values(&[
+        (
+            "type Tree<X> = { value: X; children: List<Tree<X>> }\nlet t: Tree<Int> = { value = 1; children = [{ value = 2; children = [] }] }\nt.children[0].value",
+            "2",
+        ),
+        (
+            "type Pair<A, B> = { first: A; swapped: Pair<B, A>? }\nlet p: Pair<Int, String> = { first = 1; swapped = { first = \"a\"; swapped = none } }\np.swapped?.first",
+            "\"a\"",
+        ),
+        (
+            "type Node = { box: Box<Int> }\ntype Box<X> = { value: X; inner: Node? }\nlet n: Node = { box = { value = 3; inner = none } }\nn.box.value",
+            "3",
+        ),
+        (
+            "type A<X> = { b: B<X>? }\ntype B<Y> = { a: A<Y>?; y: Y }\nlet a: A<Int> = { b = { a = none; y = 4 } }\na.b?.y",
+            "4",
+        ),
+    ]);
+}
+
+failures! {
+    generic_type_referring_to_itself_with_other_arguments: "type T<X> = { next: T<List<X>>? }\nlet t: T<Int> = { next = none }\nt",
+    generic_types_referring_to_each_other_with_other_arguments: "type A<X> = { b: B<List<X>> }\ntype B<X> = { a: A<X>? }\nlet a: A<Int>? = none\na",
+}
+
 failures! {
     implicit_members_of_one_name_with_different_fields: "type Problem = enum implicit\nfn f(c: Bool) { if c { Problem::A{ x = 1 } } else { Problem::A{ y = 2 } } }\nf(true)",
     implicit_member_named_outside_a_match: "type Problem = enum implicit\nlet p: Problem::NoPort = Problem::NoPort{ reason = \"x\" }\np",

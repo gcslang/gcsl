@@ -482,7 +482,7 @@ impl Checker<'_> {
             },
             span,
         );
-        self.note_declared_field(name_span, &object.ty, name);
+        self.note_field(name_span, &object.ty, name, crate::facts::Access::Read);
         Some(Typed::new(node, ty))
     }
 

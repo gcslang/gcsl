@@ -531,6 +531,35 @@ impl Checker<'_> {
                 def.set_target(Ty::Never);
             }
         }
+        // A generic type that refers to itself does so with the same
+        // arguments, before anything unfolds it.
+        for (def, decl, file) in &declared {
+            self.switch_file(*file);
+            let Some(growing) = growing_reference(&def.target(), def) else {
+                continue;
+            };
+            let span = decl
+                .names()
+                .first()
+                .map_or_else(|| self.span(decl.syntax()), |name| self.span(name.syntax()));
+            let how = match &growing {
+                Ty::Named(named) if named.def.id() == def.id() => "as",
+                _ => "through",
+            };
+            self.report(
+                Diagnostic::error(
+                    format!(
+                        "{} refers to itself {how} `{growing}`, but a type that refers to itself must use the same arguments",
+                        quoted(&def.name)
+                    ),
+                    span,
+                )
+                .with_note(
+                    "each step into it would be a new type, with other arguments, without end",
+                ),
+            );
+            def.set_target(Ty::Error);
+        }
         // A member must fit its enum's bound.
         for (def, decl, file) in &declared {
             self.switch_file(*file);
@@ -1356,6 +1385,7 @@ impl Checker<'_> {
         if self.report_typo_in_block(&block, &typed.ty, &target, &shown) {
             return Typed { node: None, ty };
         }
+        self.note_constructed(block_span, &typed.ty, &target);
         let Some(converted) = self.convert(typed.clone(), &target, block_span) else {
             let mut diagnostic = Diagnostic::error(
                 format!(
@@ -1725,6 +1755,89 @@ pub(crate) fn unguarded(ty: &Ty, path: &mut Vec<DeclId>) -> bool {
             let found = unguarded(named.payload(), path);
             path.pop();
             found
+        }
+        _ => false,
+    }
+}
+
+/// A use, in `ty`, the meaning of the generic declaration `def`, of a type
+/// that refers back to `def`, whose arguments would make each step into
+/// it a new type: one of its arguments holds a parameter of `def` without
+/// being that parameter as it is, as `T<List<X>>` in `type T<X> = { next:
+/// T<List<X>>? }` does. Each type the steps reach then has arguments made
+/// only of `def`'s own and of types that hold none of them, of which
+/// there are few: so without such a use, unfolding the type ends.
+fn growing_reference(ty: &Ty, def: &TypeDef) -> Option<Ty> {
+    if def.params.is_empty() {
+        return None;
+    }
+    let own = |arg: &Ty| matches!(arg, Ty::Var(var) if def.params.contains(var));
+    let mut found = None;
+    each_named(ty, &mut |named| {
+        let back = named.def.id() == def.id()
+            || (named.def.is_resolved()
+                && refers_to(
+                    &named.def.target(),
+                    def.id(),
+                    &mut vec![named.def.id().clone()],
+                ));
+        if back
+            && named
+                .args
+                .iter()
+                .any(|arg| !own(arg) && holds_param(arg, &def.params))
+        {
+            found = Some(Ty::Named(named.clone()));
+            return true;
+        }
+        false
+    });
+    found
+}
+
+/// Whether `ty` holds one of `params`.
+fn holds_param(ty: &Ty, params: &[Arc<crate::ty::TypeVar>]) -> bool {
+    let each = |ty: &Ty| holds_param(ty, params);
+    match ty {
+        Ty::Var(var) => params.contains(var),
+        Ty::Named(named) => named.args.iter().any(each),
+        Ty::List(element) | Ty::Type(element) | Ty::Exact(element) => each(element),
+        Ty::Tuple(items) | Ty::Union(items) => items.iter().any(each),
+        Ty::Object(object) => {
+            object.fields().iter().any(|(_, ty)| each(ty))
+                || object.spreads().iter().any(each)
+                || object.keyed_fields().iter().any(|(_, ty)| each(ty))
+                || object.rests().iter().any(|(key, ty)| each(key) || each(ty))
+        }
+        Ty::Function(function) => {
+            function.params.iter().any(|param| each(&param.ty)) || each(&function.result)
+        }
+        _ => false,
+    }
+}
+
+/// Calls `found` with each use of a declared type in `ty`, as written,
+/// without looking into what any means, until it gives `true`; then
+/// gives `true`.
+fn each_named(ty: &Ty, found: &mut dyn FnMut(&Arc<crate::NamedTy>) -> bool) -> bool {
+    if let Ty::Named(named) = ty
+        && found(named)
+    {
+        return true;
+    }
+    let mut each = |ty: &Ty| each_named(ty, found);
+    match ty {
+        Ty::Named(named) => named.args.iter().any(each),
+        Ty::List(element) | Ty::Type(element) | Ty::Exact(element) => each(element),
+        Ty::Tuple(items) | Ty::Union(items) => items.iter().any(each),
+        Ty::Object(object) => {
+            object.fields().iter().any(|(_, ty)| each(ty))
+                || object.spreads().iter().any(&mut each)
+                || object.keyed_fields().iter().any(|(_, ty)| each(ty))
+                || object.rests().iter().any(|(key, ty)| each(key) || each(ty))
+        }
+        Ty::Function(function) => {
+            function.params.iter().any(|param| each(&param.ty)) || each(&function.result)
         }
         _ => false,
     }
