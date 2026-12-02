@@ -992,9 +992,15 @@ impl Checker<'_> {
         });
         // What the code that first used it sees is hidden from it.
         let suspended = self.builder.suspend_to(parent);
-        let hidden_scopes = self.scopes.scopes.split_off(scope + 1);
+        let mut hidden_scopes = self.scopes.scopes.split_off(scope + 1);
         let below = (scope + 1).saturating_sub(crate::module::CHAIN_START);
         let hidden_units = self.unit_stack.split_off(below.min(self.unit_stack.len()));
+        // A unit hidden keeps its scope, as any unit off the stack does,
+        // where a name read through an import of it is found.
+        let hidden_blocks = hidden_scopes.split_off(hidden_units.len());
+        for (unit, scope) in hidden_units.iter().zip(hidden_scopes) {
+            self.units[unit.index()].scope = Some(scope);
+        }
         let hidden_narrowings = self
             .narrowings
             .split_off(narrowings.min(self.narrowings.len()));
@@ -1059,7 +1065,14 @@ impl Checker<'_> {
         self.callables = callables;
         self.loops = loops;
         self.narrowings.extend(hidden_narrowings);
-        self.scopes.scopes.extend(hidden_scopes);
+        for unit in &hidden_units {
+            let scope = self.units[unit.index()]
+                .scope
+                .take()
+                .expect("a unit's scope is kept while it is not on the stack");
+            self.scopes.scopes.push(scope);
+        }
+        self.scopes.scopes.extend(hidden_blocks);
         self.unit_stack.extend(hidden_units);
         self.builder.reopen(suspended);
         if let Some(open) = fragment {

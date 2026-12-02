@@ -680,6 +680,37 @@ fn a_wrong_export_is_reported_once_however_often_it_is_read() {
     insta::assert_snapshot!(failure(&files, "/proj/lib/a.gcsl"));
 }
 
+/// A definition of a directory above, checked in place from one below,
+/// can read a name the directory above imports from the one below, whose
+/// scope is put aside meanwhile.
+#[test]
+fn a_definition_checked_from_below_reads_through_an_import_of_below() {
+    let files = [
+        (
+            "/proj/mod.gcsl",
+            "export * from lib/deep\nfn up(): Int { other.down() }",
+        ),
+        (
+            "/proj/lib/deep/a.gcsl",
+            "export lib/other\nfn here(): Int { up() }\nx = here()",
+        ),
+        ("/proj/lib/other/a.gcsl", "fn down(): Int { 1 }"),
+    ];
+    let checked = gcsl2::check_module(
+        &mut SourceMap::new(),
+        Arc::new(host(&files)),
+        &Options::new(),
+        &Sequential,
+        "/proj".as_ref(),
+    )
+    .unwrap();
+    assert_eq!(checked.diagnostics, []);
+    assert_eq!(
+        value(&files, "/proj/lib/deep/a.gcsl"),
+        "{ other = { down = <fn down> }; here = <fn here>; x = 1 }"
+    );
+}
+
 /// A directory that exports everything it shares, or its own name under
 /// another, adds nothing that holds itself. Exporting everything it
 /// shares adds nothing at all, and is warned about.

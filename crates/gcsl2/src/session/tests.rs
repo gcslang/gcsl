@@ -530,6 +530,29 @@ impl World {
     /// Asks the session, and a one-shot function of the same files, and
     /// checks that they give the same.
     fn compare(&mut self, round: usize) {
+        // A panic in a request is reported with what led to it.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.compare_requests(round);
+        }));
+        if let Err(panic) = result {
+            let message = panic
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+                .unwrap_or_default();
+            // A difference found is reported already.
+            if message.contains(" differs after:\n") {
+                std::panic::resume_unwind(panic);
+            }
+            self.same(
+                "a request",
+                "no panic".to_owned(),
+                format!("a panic: {message}"),
+            );
+        }
+    }
+
+    fn compare_requests(&mut self, round: usize) {
         let jobs: &dyn Jobs = if round.is_multiple_of(5) {
             &Threads
         } else {
