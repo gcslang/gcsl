@@ -1464,7 +1464,17 @@ pub(crate) mod tests {
         let root = if caught {
             try_catch(
                 &mut builder,
-                |builder| call(builder, SlotRef { up: 1, slot: sealed }, &[], 30),
+                |builder| {
+                    call(
+                        builder,
+                        SlotRef {
+                            up: 1,
+                            slot: sealed,
+                        },
+                        &[],
+                        30,
+                    )
+                },
                 0,
             )
         } else {
