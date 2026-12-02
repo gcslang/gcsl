@@ -4,7 +4,9 @@
 use gcsl2::diagnostics::{Color, render};
 use std::sync::Arc;
 
-use gcsl2::{MemoryHost, Options, SourceMap, run_file};
+use gcsl2::{
+    MemoryHost, Options, Outcome, Sequential, SourceMap, Target, check_file, classify, run_file,
+};
 
 /// A host holding `files`, each a path and its text.
 fn host(files: &[(&str, &str)]) -> MemoryHost {
@@ -13,17 +15,43 @@ fn host(files: &[(&str, &str)]) -> MemoryHost {
     })
 }
 
-/// The value of running the file at `path` of `files`, as it is shown. It
-/// must run without any diagnostic, not even a warning.
-fn value(files: &[(&str, &str)], path: &str) -> String {
-    let mut sources = SourceMap::new();
+/// Runs the file at `path` of `files`, and checks that checking it gives
+/// the same diagnostics, in the same order, as the run did before it ran
+/// anything.
+fn run(sources: &mut SourceMap, files: &[(&str, &str)], path: &str) -> Outcome {
     let outcome = run_file(
-        &mut sources,
+        sources,
         Arc::new(host(files)),
         &Options::new(),
         path.as_ref(),
     )
     .expect("the file can be read");
+    let checked = check_file(
+        &mut SourceMap::new(),
+        Arc::new(host(files)),
+        &Options::new(),
+        &Sequential,
+        path.as_ref(),
+    )
+    .expect("the file can be read");
+    // A run that failed adds what it failed with, after what checking
+    // found, which then has no error.
+    let ran_and_failed =
+        outcome.value.is_none() && !checked.diagnostics.iter().any(gcsl2::Diagnostic::is_error);
+    let before_running = outcome.diagnostics.len() - usize::from(ran_and_failed);
+    assert_eq!(
+        checked.diagnostics,
+        outcome.diagnostics[..before_running],
+        "checking `{path}` differs from running it"
+    );
+    outcome
+}
+
+/// The value of running the file at `path` of `files`, as it is shown. It
+/// must run without any diagnostic, not even a warning.
+fn value(files: &[(&str, &str)], path: &str) -> String {
+    let mut sources = SourceMap::new();
+    let outcome = run(&mut sources, files, path);
     match outcome.value {
         Some(value) if outcome.diagnostics.is_empty() => value.to_string(),
         _ => panic!(
@@ -37,17 +65,110 @@ fn value(files: &[(&str, &str)], path: &str) -> String {
 /// which must fail.
 fn failure(files: &[(&str, &str)], path: &str) -> String {
     let mut sources = SourceMap::new();
-    let outcome = run_file(
-        &mut sources,
-        Arc::new(host(files)),
-        &Options::new(),
-        path.as_ref(),
-    )
-    .expect("the file can be read");
+    let outcome = run(&mut sources, files, path);
     match outcome.value {
         Some(value) => panic!("running `{path}` should fail, but gave {value}"),
         None => render(&outcome.diagnostics, &sources, Color::Never),
     }
+}
+
+/// What [`classify`] gives for the file at `path` of `files`.
+fn target(files: &[(&str, &str)], path: &str) -> Target {
+    classify(Arc::new(host(files)), &Options::new(), path.as_ref()).expect("the file can be read")
+}
+
+#[test]
+fn a_tool_is_told_what_a_path_is_as_a_run_treats_it() {
+    let files = [
+        ("/proj/mod.gcsl", "x = 1"),
+        ("/proj/lib/util.gcsl", "y = 2"),
+        ("/proj/lib/tool.gcsls", "import lib\nlib.y"),
+        ("/proj/lib/notes.txt", "1"),
+        ("/loose/alone.gcsl", "3"),
+        ("/loose/script.gcsls", "4"),
+    ];
+    let member = |directory: &str| Target::Member {
+        top: "/proj".into(),
+        directory: directory.into(),
+    };
+    assert_eq!(target(&files, "/proj/mod.gcsl"), member("/proj"));
+    assert_eq!(target(&files, "/proj/lib/util.gcsl"), member("/proj/lib"));
+    // The path is normalized, as a run normalizes it.
+    assert_eq!(
+        target(&files, "/proj/lib/../lib/util.gcsl"),
+        member("/proj/lib")
+    );
+    // A file the language has no extension for runs as a `.gcsl` file.
+    assert_eq!(target(&files, "/proj/lib/notes.txt"), member("/proj/lib"));
+    // A script in a module stands alone, its unquoted imports starting at
+    // the module's top.
+    assert_eq!(
+        target(&files, "/proj/lib/tool.gcsls"),
+        Target::Alone {
+            module: Some("/proj".into())
+        }
+    );
+    for path in ["/loose/alone.gcsl", "/loose/script.gcsls"] {
+        assert_eq!(target(&files, path), Target::Alone { module: None });
+    }
+    // A file that cannot be read cannot be run either.
+    assert!(
+        classify(
+            Arc::new(host(&files)),
+            &Options::new(),
+            "/proj/none.gcsl".as_ref()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn checking_a_file_that_stands_alone_finds_what_running_it_does() {
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        (
+            "/proj/lib/util.gcsl",
+            "fn half(x: Int): Int { x / 2 }\nfn bad(): Int { \"no\" }",
+        ),
+        (
+            "/proj/tool.gcsls",
+            "import lib\nlet unused = 1\nlib.half(\"four\")",
+        ),
+    ];
+    let mut sources = SourceMap::new();
+    let checked = check_file(
+        &mut sources,
+        Arc::new(host(&files)),
+        &Options::new(),
+        &Sequential,
+        "/proj/./tool.gcsls".as_ref(),
+    )
+    .expect("the file can be read");
+    assert_eq!(checked.path, std::path::Path::new("/proj/tool.gcsls"));
+    // What the script reaches, the directory it imports included, in the
+    // order of the source: the same as running it reports.
+    assert_eq!(
+        render(&checked.diagnostics, &sources, Color::Never),
+        failure(&files, "/proj/tool.gcsls")
+    );
+    assert!(checked.diagnostics.len() >= 3, "{checked:#?}");
+}
+
+#[test]
+fn checking_a_file_runs_nothing() {
+    // It would fail if it ran, which checking does not find: the list's
+    // length is not known before it runs.
+    let files = [("/loose/fails.gcsls", "let xs: List<Int> = [1, 2]\nxs[5]")];
+    let checked = check_file(
+        &mut SourceMap::new(),
+        Arc::new(host(&files)),
+        &Options::new(),
+        &Sequential,
+        "/loose/fails.gcsls".as_ref(),
+    )
+    .expect("the file can be read");
+    assert!(checked.diagnostics.is_empty(), "{checked:#?}");
+    failure(&files, "/loose/fails.gcsls");
 }
 
 #[test]

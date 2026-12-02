@@ -53,6 +53,7 @@ use gcsl2_diagnostics::{Diagnostic, FileId, Span, TextRange};
 use gcsl2_engine::Jobs;
 use gcsl2_syntax::ast::{Import, ImportPath};
 
+use crate::Target;
 use crate::declared::{Declared, Shared};
 use crate::files::{Front, Parsed, Source, Text, io_error};
 use crate::host::{FileKind, Host, Options, normalize};
@@ -64,6 +65,8 @@ pub(crate) struct Loaded {
     pub(crate) modules: Modules,
     pub(crate) entry: UnitId,
     pub(crate) file: FileId,
+    /// The file run's path, normalized.
+    pub(crate) path: PathBuf,
     pub(crate) diagnostics: Vec<Diagnostic>,
     /// Every file loaded, in the order the loader found them, which is the
     /// order of the source as a reader of the program meets it.
@@ -109,23 +112,11 @@ struct Loader<'a> {
 ///
 /// If the file at `path` cannot be read.
 pub(crate) fn load(front: &Front, jobs: &dyn Jobs, path: &Path) -> std::io::Result<Loaded> {
-    let path = normalize(path);
-    // Read first, so that a file that cannot be read is reported as such.
-    if let Err(error) = front.ask(&Text(Source::Path(path.clone()))) {
-        return Err(io_error(&error));
-    }
+    let (path, target) = classify(front, path)?;
     let mut loader = Loader::new(front, jobs);
-    let name = file_name(&path);
-    // A file the language has no extension for runs as a `.gcsl` file.
-    let kind = loader.options.kind_of(&name).unwrap_or(FileKind {
-        extension: None,
-        member: true,
-    });
-    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-    let top = loader.find_top(&dir);
-    let entry = match &top {
-        Some(_) if kind.member => loader.load_dir(&dir),
-        _ => loader.load_alone(&path, top),
+    let entry = match target {
+        Target::Member { directory, .. } => loader.load_dir(&directory),
+        Target::Alone { module } => loader.load_alone(&path, module),
     };
     let file = loader.info[entry.index()]
         .paths
@@ -141,9 +132,38 @@ pub(crate) fn load(front: &Front, jobs: &dyn Jobs, path: &Path) -> std::io::Resu
         modules: loader.modules,
         entry,
         file,
+        path,
         diagnostics: loader.diagnostics,
         order: loader.order,
     })
+}
+
+/// The file at `path`, normalized, and what it is to a run of it, which
+/// [`load`] loads it as: a member of its directory's unit, or a unit of
+/// its own.
+///
+/// # Errors
+///
+/// If the file at `path` cannot be read.
+pub(crate) fn classify(front: &Front, path: &Path) -> std::io::Result<(PathBuf, Target)> {
+    let path = normalize(path);
+    // Read first, so that a file that cannot be read is reported as such.
+    if let Err(error) = front.ask(&Text(Source::Path(path.clone()))) {
+        return Err(io_error(&error));
+    }
+    let name = file_name(&path);
+    // A file the language has no extension for runs as a `.gcsl` file.
+    let kind = front.env().options.kind_of(&name).unwrap_or(FileKind {
+        extension: None,
+        member: true,
+    });
+    let directory = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let Ok(top) = crate::units::find_top(front, &directory);
+    let target = match top {
+        Some(top) if kind.member => Target::Member { top, directory },
+        module => Target::Alone { module },
+    };
+    Ok((path, target))
 }
 
 /// A whole module, loaded: its units, those of what it imports, and the

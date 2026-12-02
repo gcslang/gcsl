@@ -10,7 +10,10 @@
 //! [`host`] for that interface, which is provisional, and [`load`] for
 //! what is read. [`parse_module`] parses every file of a module, and
 //! [`check_module`] checks it. [`check_definitions`] checks each of its
-//! top-level definitions alone, on the host's threads.
+//! top-level definitions alone, on the host's threads. For a tool,
+//! [`classify`] says whether a file is a member of a module's directory or
+//! stands alone, and [`check_file`] checks a file that stands alone, as
+//! running it would, without running it.
 //!
 //! Files are read and parsed as questions with remembered answers, which
 //! the front end is being rebuilt around: see [`gcsl2_engine`] and
@@ -96,7 +99,8 @@ pub fn run(sources: &mut SourceMap, name: &str, text: &str) -> Outcome {
     let checked = declared.check_program(unit, file, Some(&answers));
     let mut diagnostics = parse.diagnostics().to_vec();
     diagnostics.extend(checked.diagnostics);
-    finish(diagnostics, &[prelude_file, file], checked.program)
+    sort_diagnostics(&mut diagnostics, &[prelude_file, file]);
+    finish(diagnostics, checked.program)
 }
 
 /// Runs the file at `path`, which `host` supplies with the module it is
@@ -140,6 +144,93 @@ pub fn run_file_with(
     jobs: &dyn Jobs,
     path: &Path,
 ) -> std::io::Result<Outcome> {
+    let (_, diagnostics, program) = load_and_check(sources, host, options, jobs, path)?;
+    Ok(finish(diagnostics, program))
+}
+
+/// What a path is, for a tool deciding how to check it: what
+/// [`classify`] gives.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Target {
+    /// A file that is a member of a directory of a module.
+    Member {
+        /// The top of its module.
+        top: PathBuf,
+        /// Its directory.
+        directory: PathBuf,
+    },
+    /// A file that stands alone: a `.gcsls` script anywhere, or a `.gcsl`
+    /// file under no marker. `module` is the top of the module it is
+    /// inside, if any, since a script's unquoted imports start there.
+    Alone {
+        /// The top of the module it is inside, if any.
+        module: Option<PathBuf>,
+    },
+}
+
+/// What the file at `path` is to a run of it, as [`run_file_with`] treats
+/// it: a member of a directory of a module, which a tool checks with
+/// [`check_module`], or a file that stands alone, which it checks with
+/// [`check_file`]. A file the language has no extension for, as with
+/// [`run_file`], is treated as a `.gcsl` file. The paths given are
+/// normalized, as a run sees them.
+///
+/// # Errors
+///
+/// If the file at `path` cannot be read, as [`run_file_with`] fails then.
+pub fn classify(host: Arc<dyn Host>, options: &Options, path: &Path) -> std::io::Result<Target> {
+    let front = files::Front::new(files::Env::new(host, options.clone(), &SourceMap::new()));
+    let (_, target) = load::classify(&front, path)?;
+    Ok(target)
+}
+
+/// Every problem found checking a file: what [`check_file`] gives.
+#[derive(Debug)]
+pub struct CheckedFile {
+    /// The file checked, its path normalized.
+    pub path: PathBuf,
+    /// The problems found, in the order of the source.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Checks the program that running `path` would load, adding each file
+/// read to `sources`. Runs nothing.
+///
+/// Its diagnostics are exactly those [`run_file_with`] gives for `path`
+/// before it runs anything, in the same order, found the same way: the
+/// files are loaded and parsed, and each top-level definition checked
+/// alone, as jobs that `jobs` runs, and the rest on the calling thread.
+///
+/// This is meant for a file that stands alone, a [`Target::Alone`] of
+/// [`classify`]. On a [`Target::Member`] it checks only what that file
+/// reaches, as a run of it would: tools use [`check_module`] there, which
+/// checks every directory of the module.
+///
+/// # Errors
+///
+/// If the file at `path` cannot be read.
+pub fn check_file(
+    sources: &mut SourceMap,
+    host: Arc<dyn Host>,
+    options: &Options,
+    jobs: &dyn Jobs,
+    path: &Path,
+) -> std::io::Result<CheckedFile> {
+    let (path, diagnostics, _) = load_and_check(sources, host, options, jobs, path)?;
+    Ok(CheckedFile { path, diagnostics })
+}
+
+/// Loads and checks the program that running the file at `path` would
+/// run, as [`run_file_with`] and [`check_file`] do: the file's path,
+/// normalized, the problems found, in the order they are shown, and the
+/// program, if it could be built.
+fn load_and_check(
+    sources: &mut SourceMap,
+    host: Arc<dyn Host>,
+    options: &Options,
+    jobs: &dyn Jobs,
+    path: &Path,
+) -> std::io::Result<(PathBuf, Vec<Diagnostic>, Option<gcsl2_runtime::ir::Program>)> {
     let mut front = files::Front::new(files::Env::new(host, options.clone(), sources));
     let loaded = match load::load(&front, jobs, path) {
         Ok(loaded) => loaded,
@@ -168,18 +259,16 @@ pub fn run_file_with(
     let mut order = loaded.order;
     order.push(prelude_file);
     diagnostics.extend(checked.diagnostics);
-    Ok(finish(diagnostics, &order, checked.program))
+    sort_diagnostics(&mut diagnostics, &order);
+    Ok((loaded.path, diagnostics, checked.program))
 }
 
 /// Runs `program`, unless `diagnostics`, the problems found before it
-/// runs, include an error. `order` is the order of the files the program
-/// is in, as the request found them, which diagnostics are shown in.
+/// runs, in the order they are shown, include an error.
 fn finish(
     mut diagnostics: Vec<Diagnostic>,
-    order: &[FileId],
     program: Option<gcsl2_runtime::ir::Program>,
 ) -> Outcome {
-    sort_diagnostics(&mut diagnostics, order);
     let program = match program {
         Some(program) if !diagnostics.iter().any(Diagnostic::is_error) => program,
         _ => {
