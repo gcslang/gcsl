@@ -1037,13 +1037,13 @@ impl Parser<'_> {
             K::LetKw if self.type_decl_follows(1) => self.type_decl(),
             K::Ident if self.type_decl_follows(0) => self.type_decl(),
             K::LetKw if self.nth(1) == K::FnKw => self.fn_def(FnMode::Definition),
-            K::LetKw if self.extern_at(1) == Some(Extern::Fn) => self.fn_def(FnMode::Extern),
-            K::LetKw if self.extern_at(1) == Some(Extern::Type) => self.extern_type(),
+            K::LetKw if self.extern_at(1).is_some() => self.extern_declaration(1),
             K::LetKw | K::MutKw => self.binding(),
             K::Ident if self.impl_follows() => self.impl_decl(),
             K::Ident if self.import_follows() => self.import(),
-            K::Ident if self.extern_at(0) == Some(Extern::Fn) => self.fn_def(FnMode::Extern),
-            K::Ident if self.extern_at(0) == Some(Extern::Type) => self.extern_type(),
+            K::Ident if self.current_text() == "extern" && self.extern_at(0).is_some() => {
+                self.extern_declaration(0)
+            }
             K::FnKw => self.fn_def(FnMode::Definition),
             K::Ident if self.current_text() == "static" && self.nth(1) == K::FnKw => {
                 self.fn_def(FnMode::Definition)
@@ -2224,6 +2224,16 @@ impl Parser<'_> {
                 Some(Extern::Type)
             }
             _ => None,
+        }
+    }
+
+    /// The `extern` declaration whose word `extern` is significant token
+    /// `at`. Returns its depth.
+    fn extern_declaration(&mut self, at: usize) -> u32 {
+        match self.extern_at(at) {
+            Some(Extern::Fn) => self.fn_def(FnMode::Extern),
+            Some(Extern::Type) => self.extern_type(),
+            None => unreachable!("an `extern` declaration follows"),
         }
     }
 
