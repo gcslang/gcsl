@@ -211,7 +211,19 @@ z = writes
 fn an_extern_fn_is_lowered_to_a_body_whose_entry_is_its_operation() {
     for apart in [false, true] {
         let checked = checked(PROGRAM, apart);
+        // Each operation's declaration, by its name's place.
+        let declared: Vec<&str> = checked
+            .operations
+            .iter()
+            .map(|place| &PROGRAM[place.range])
+            .collect();
         let program = checked.program.expect("no errors");
+        let names: Vec<&str> = program
+            .operations()
+            .iter()
+            .map(|operation| operation.name.rsplit('.').next().unwrap_or_default())
+            .collect();
+        assert_eq!(declared, names, "apart: {apart}");
         let mut table: Vec<String> = program
             .operations()
             .iter()

@@ -117,6 +117,11 @@ pub struct Checked {
     /// in the order of where they are, each once: what a host's bindings
     /// are compared with. See [`ExternUse`].
     pub externs: Vec<ExternUse>,
+    /// Where the `extern fn` of each operation of the program's table is
+    /// declared, its name's place, in the table's order: what a host's
+    /// binding of each is found by, since an operation's name does not say
+    /// which module declares it. Empty if there is no program.
+    pub operations: Vec<Span>,
     /// What checking learned, if what the program declares was made
     /// [`recording`](Declared::recording).
     pub facts: Option<facts::ProgramFacts>,
@@ -611,6 +616,7 @@ impl Checker<'_> {
         }
         let facts = self.program_facts();
         let externs = self.extern_uses_of(None);
+        let mut operations = Vec::new();
         let has_errors = self.diagnostics.iter().any(Diagnostic::is_error);
         let program = match typed.node {
             Some(node) if !has_errors => {
@@ -643,6 +649,7 @@ impl Checker<'_> {
                         links,
                     });
                 }
+                operations = self.operation_places();
                 Some(self.builder.finish_linked(node, linked))
             }
             _ => None,
@@ -652,6 +659,7 @@ impl Checker<'_> {
             ty: typed.ty,
             diagnostics: std::mem::take(&mut self.diagnostics),
             externs,
+            operations,
             facts,
         }
     }
