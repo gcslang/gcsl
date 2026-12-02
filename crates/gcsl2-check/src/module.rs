@@ -657,6 +657,7 @@ impl Checker {
     /// Puts aside the state about the code being checked, so that unit
     /// `id` can be checked from its top level, in its fragment's root body.
     pub(crate) fn suspend(&mut self, id: UnitId) -> Suspended {
+        self.units_begun_at.push(self.on_demand.len());
         let bodies = self.enter_fragment(id);
         let branch_start = std::mem::replace(&mut self.branch_start, self.next_seq);
         Suspended {
@@ -688,6 +689,7 @@ impl Checker {
 
     /// Goes back to the state [`suspend`](Self::suspend) put aside.
     pub(crate) fn resume(&mut self, suspended: Suspended) {
+        self.units_begun_at.pop();
         self.builder.reopen_only(suspended.bodies);
         self.switch_file(suspended.file);
         self.declaring = suspended.declaring;
@@ -1202,8 +1204,11 @@ impl Checker {
         let mut name: Arc<str> = name.into();
         for _ in 0..MAX_HOPS {
             if check && self.answering {
-                // As for a name read in a unit's chain: see `lookup`.
-                if self.units[unit.index()].progress == Progress::Unchecked
+                // As for a name read in a unit's chain: see `lookup`. A
+                // name the unit does not share is not there either way.
+                let state = &self.units[unit.index()];
+                if state.progress == Progress::Unchecked
+                    && state.public.contains_key(&name)
                     && !self.unit_scope(unit).names.contains_key(&name)
                 {
                     self.unanswerable = true;

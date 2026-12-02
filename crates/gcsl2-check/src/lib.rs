@@ -491,6 +491,7 @@ impl Checker {
             body_kinds: Vec::new(),
             body_fails: Vec::new(),
             reported_in: Vec::new(),
+            units_begun_at: Vec::new(),
             answering: false,
             unanswerable: false,
         };
@@ -676,6 +677,7 @@ impl Checker {
             body_kinds: declared.body_kinds.clone(),
             body_fails: declared.body_fails.clone(),
             reported_in: vec![None; declared.diagnostics.len()],
+            units_begun_at: Vec::new(),
             answering: false,
             unanswerable: false,
         }
@@ -1080,6 +1082,9 @@ pub(crate) struct Checker {
     /// in a definition it uses is that one's. See
     /// [`Declared::check_definition`].
     reported_in: Vec<Option<function::DefId>>,
+    /// How many definitions were being checked when each unit being
+    /// checked, or given its object, was begun, innermost last.
+    units_begun_at: Vec<usize>,
     /// Whether this computation answers for one top-level definition,
     /// and so never checks a unit's statements: see
     /// [`Declared::check_definition`].
@@ -1215,9 +1220,12 @@ impl Checker {
         self.reported_in.push(self.checking_definition());
     }
 
-    /// The innermost top-level definition being checked, if one is.
+    /// The innermost top-level definition being checked, if one is, and
+    /// no unit's statements are being checked inside it: what they report
+    /// is theirs.
     fn checking_definition(&self) -> Option<function::DefId> {
-        self.on_demand
+        let floor = self.units_begun_at.last().copied().unwrap_or(0);
+        self.on_demand[floor..]
             .iter()
             .rev()
             .copied()

@@ -58,6 +58,10 @@ pub(crate) struct Env {
     pub(crate) host: Arc<dyn Host>,
     pub(crate) options: Options,
     files: Mutex<Files>,
+    /// How many definitions have been checked alone, to test that each is
+    /// checked once however many threads need it.
+    #[cfg(test)]
+    pub(crate) definitions_checked: std::sync::atomic::AtomicUsize,
 }
 
 /// The files found, each with its identifier.
@@ -86,6 +90,8 @@ impl Env {
                 found: Vec::new(),
                 ids: HashMap::new(),
             }),
+            #[cfg(test)]
+            definitions_checked: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
