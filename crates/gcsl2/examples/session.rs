@@ -43,7 +43,10 @@ fn main() {
         let start = Instant::now();
         let analysis = session.analyze_module(&jobs, dir).expect("a module");
         let took = start.elapsed();
-        assert!(analysis.diagnostics.is_empty(), "the module is checked clean");
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "the module is checked clean"
+        );
         println!("{what}: {:.3} s", took.as_secs_f64());
         computations(session);
         took
