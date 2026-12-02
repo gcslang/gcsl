@@ -9,5 +9,5 @@ error: whether a value is `(Int): Int` cannot be decided while the program runs
   │         ━━━━━━━━━━
   │
   ├ note: the value can be any callable
-  ├ note: a test can tell how a callable is called: how many parameters it has, how each is given, and whether it is pure; it cannot tell the types of its parameters or its result
+  ├ note: a test can tell how a callable is called: how many parameters it has, how each is given, and whether it is ordered; it cannot tell the types of its parameters or its result
   ╰ help: give the value its callable type where it is made, rather than `Any`

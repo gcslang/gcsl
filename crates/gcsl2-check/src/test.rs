@@ -296,7 +296,7 @@ impl Checker<'_> {
                 Ty::Any => diagnostic
                     .with_note("the value can be any callable")
                     .with_note(
-                        "a test can tell how a callable is called: how many parameters it has, how each is given, and whether it is pure; it cannot tell the types of its parameters or its result",
+                        "a test can tell how a callable is called: how many parameters it has, how each is given, and whether it is ordered; it cannot tell the types of its parameters or its result",
                     )
                     .with_help(
                         "give the value its callable type where it is made, rather than `Any`",
