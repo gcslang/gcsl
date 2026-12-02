@@ -52,7 +52,7 @@ use std::sync::{Arc, Mutex};
 
 use gcsl2_diagnostics::Span;
 
-use crate::error::TraceStep;
+use crate::error::{EvalError, TraceStep};
 use crate::ir::{OpId, Operation};
 use crate::key::Key;
 use crate::lazy::Lazy;
@@ -126,8 +126,8 @@ impl Pending {
         self.0.is_settled()
     }
 
-    /// What it was given, if it has been: a value, or an error.
-    pub(crate) fn answer(&self) -> Option<Result<Value, Value>> {
+    /// What it was given, if it has been.
+    pub(crate) fn answer(&self) -> Option<Given> {
         self.0.answer()
     }
 
@@ -150,13 +150,34 @@ impl fmt::Debug for Pending {
 impl Fulfil {
     /// Gives the result: the call's value.
     pub fn value(self, value: Value) {
-        self.0.settle(Some(Ok(value)));
+        self.0.settle(Some(Given::Value(value)));
     }
 
     /// Gives the result: a member of `Error`, which the call throws.
     pub fn error(self, error: Value) {
-        self.0.settle(Some(Err(error)));
+        self.0.settle(Some(Given::Error(error)));
     }
+
+    /// Gives the result: a failure of this program, as a run of the host's
+    /// own gives it, such as one that ran a body the call was given. The
+    /// call fails with it, keeping its place and trace, with the call's
+    /// place added as a step. It is not tested against what the operation
+    /// throws: what a body throws is the body's, which the runtime does not
+    /// know.
+    pub fn failure(self, failure: EvalError) {
+        self.0.settle(Some(Given::Failure(failure)));
+    }
+}
+
+/// What a host gave for a pending result.
+#[derive(Clone, Debug)]
+pub(crate) enum Given {
+    /// The call's value.
+    Value(Value),
+    /// A member of `Error`, which the call throws.
+    Error(Value),
+    /// A failure, which the call fails with.
+    Failure(EvalError),
 }
 
 /// Something a run can wait for, which settles once: a pending result,
@@ -169,7 +190,7 @@ enum Settling {
     /// Not settled: what to call when it is.
     Waiting(Vec<Box<dyn FnOnce() + Send>>),
     /// Settled, with the result given, if it is a result.
-    Settled(Option<Result<Value, Value>>),
+    Settled(Option<Given>),
 }
 
 impl Settle {
@@ -191,7 +212,7 @@ impl Settle {
         matches!(*self.lock(), Settling::Settled(_))
     }
 
-    fn answer(&self) -> Option<Result<Value, Value>> {
+    fn answer(&self) -> Option<Given> {
         match &*self.lock() {
             Settling::Settled(answer) => answer.clone(),
             Settling::Waiting(_) => None,
@@ -200,7 +221,7 @@ impl Settle {
 
     /// Settles it, with `answer`, and calls what waits for it, outside the
     /// lock. Settling it again does nothing.
-    pub(crate) fn settle(&self, answer: Option<Result<Value, Value>>) {
+    pub(crate) fn settle(&self, answer: Option<Given>) {
         let waiting = {
             let mut state = self.lock();
             match &mut *state {
@@ -1406,6 +1427,88 @@ pub(crate) mod tests {
             shown(outcome_of(link_of_three(in_slot))),
             r#""a.o b.o c.o""#
         );
+    }
+
+    /// The failure of a run of a program of its own: `let x = fail()`,
+    /// written at 10, read at 20, which the host answers with an
+    /// `Error::Failed`.
+    fn failure_of_another_run() -> EvalError {
+        let mut builder = ProgramBuilder::new();
+        builder.set_error_family(ERROR);
+        let fail = declare(
+            &mut builder,
+            "fail",
+            false,
+            vec![],
+            RtType::Int,
+            vec![failed_type()],
+        );
+        let made = call(&mut builder, SlotRef::local(fail), &[], 10);
+        let x = builder.slot(made);
+        let root = builder.add(NodeKind::Load(SlotRef::local(x)), place(20));
+        let host = Host::new(vec![vec![]], |_| RawAnswer::Error(failed("inside")));
+        let failure = outcome(builder.finish(root), host).unwrap_err();
+        assert_eq!(failure.span, place(10));
+        assert_eq!(failure.trace, [crate::TraceStep::Value(place(20))]);
+        failure
+    }
+
+    /// `let y = sealed()`, written at 30, and the program's value `y`, read
+    /// at 40, or, if `caught`, `try sealed() catch 0`; and its outcome when
+    /// `sealed` is answered with a pending result, given as the failure of
+    /// another run.
+    fn given_a_failure(caught: bool) -> Result<Value, EvalError> {
+        let mut builder = ProgramBuilder::new();
+        builder.set_error_family(ERROR);
+        let sealed = declare(&mut builder, "sealed", false, vec![], RtType::Int, vec![]);
+        let root = if caught {
+            try_catch(
+                &mut builder,
+                |builder| call(builder, SlotRef { up: 1, slot: sealed }, &[], 30),
+                0,
+            )
+        } else {
+            let made = call(&mut builder, SlotRef::local(sealed), &[], 30);
+            let y = builder.slot(made);
+            builder.add(NodeKind::Load(SlotRef::local(y)), place(40))
+        };
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let keep = kept.clone();
+        let host = Host::new(vec![vec![]], move |_| {
+            let (pending, fulfil) = Pending::new();
+            keep.lock().unwrap().push(fulfil);
+            RawAnswer::Pending(pending)
+        });
+        let graph = Arc::new(Graph::with_operations(builder.finish(root), host));
+        let (outcome, stops) = drive(&mut Run::new(graph), |_| {
+            let failure = failure_of_another_run();
+            for fulfil in kept.lock().unwrap().drain(..) {
+                fulfil.failure(failure.clone());
+            }
+        });
+        assert_eq!(stops, 1);
+        outcome
+    }
+
+    #[test]
+    fn a_failure_given_as_a_result_keeps_its_trace_and_is_caught() {
+        let error = given_a_failure(false).unwrap_err();
+        // Where the other run failed, what needed it there, then the call
+        // given it, and what needed that here.
+        assert_eq!(error.span, place(10));
+        assert_eq!(
+            error.trace,
+            [
+                crate::TraceStep::Value(place(20)),
+                crate::TraceStep::Call(place(30)),
+                crate::TraceStep::Value(place(40)),
+            ]
+        );
+        assert_eq!(
+            error.error.unwrap().to_string(),
+            r#"Error::Failed{ why = "inside" }"#
+        );
+        assert_eq!(shown(given_a_failure(true)), "0");
     }
 
     /// [`outcome`] of a program and its host.

@@ -73,7 +73,7 @@ use crate::ir::{
 use crate::key::{Key, KeyFilter};
 use crate::lazy::{Activation, Code, Context, Env, Lazy, RunId, State, capture, catcher, within};
 use crate::operation::{
-    CallId, CallKey, LazyValue, Line, Need, Pending, RawAnswer, RawCall, RawDemand, Settle,
+    CallId, CallKey, Given, LazyValue, Line, Need, Pending, RawAnswer, RawCall, RawDemand, Settle,
 };
 use crate::types::{RtType, TypeDefKind};
 use crate::value::{FieldName, Function, List, Marked, Object, Range, Shape, Value};
@@ -1222,7 +1222,9 @@ impl<'p> Machine<'p> {
                 call,
                 pending,
             } => match pending.answer() {
-                Some(answer) => self.test_answer(op, place, answer),
+                Some(Given::Value(value)) => self.test_answer(op, place, Ok(value)),
+                Some(Given::Error(error)) => self.test_answer(op, place, Err(error)),
+                Some(Given::Failure(failure)) => return Err(self.failed(place, failure)),
                 // Work is taken up once what it waits for is given, so this
                 // is only when another run took it up and set it aside
                 // again since that was seen: wait again.
@@ -1584,28 +1586,49 @@ impl<'p> Machine<'p> {
         let answer = match answer {
             RawAnswer::Value(value) => Ok(value),
             RawAnswer::Error(error) => Err(error),
-            RawAnswer::Pending(pending) => match pending.answer() {
-                Some(answer) => answer,
-                // The answer's work waits for the result: the strand stops,
-                // and is cut, so that the work is kept in the answer.
-                None => {
-                    let demand = RawDemand {
+            // Received as the next task. If it is not given yet, the
+            // answer's work waits for it: the strand stops, and is cut, so
+            // that the work is kept in the answer.
+            RawAnswer::Pending(pending) => {
+                if !pending.is_settled() {
+                    self.stopping = Some(RawDemand {
                         call,
                         chain: chain(&self.tasks, &self.below, place),
                         settle: pending.settle().clone(),
-                    };
-                    self.tasks.push(Task::Receive {
-                        op,
-                        place,
-                        call,
-                        pending,
                     });
-                    self.stopping = Some(demand);
-                    return;
                 }
-            },
+                self.tasks.push(Task::Receive {
+                    op,
+                    place,
+                    call,
+                    pending,
+                });
+                return;
+            }
         };
         self.test_answer(op, place, answer);
+    }
+
+    /// The failure of a call written at `place` whose result a host gave
+    /// as `failure`, a failure of this program: the call's answer records
+    /// it, and the call fails with it, keeping its trace, with the call's
+    /// place added. See [`crate::Fulfil::failure`].
+    fn failed(&mut self, place: Span, mut failure: EvalError) -> EvalError {
+        record(&mut failure, TraceStep::Call(place));
+        // The error remembers the failure, as one caught does, so that each
+        // call that needs the answer throws it with its trace.
+        let remembered = match failure.error.as_deref() {
+            Some(Value::Marked(marked)) => Some(Value::Marked(Arc::new(Marked {
+                mark: marked.mark.clone(),
+                value: marked.value.clone(),
+                thrown: Some(Arc::new(failure.clone())),
+            }))),
+            _ => None,
+        };
+        if let Some(remembered) = remembered {
+            failure.error = Some(Box::new(remembered));
+        }
+        self.refuse(failure)
     }
 
     /// Tests `answer`, the host's answer to a call of `op` written at
@@ -1656,11 +1679,18 @@ impl<'p> Machine<'p> {
         if !error {
             return Ok(());
         }
-        // The answer records the error, without failing in its own
-        // context: the call throws it in the context it is written in, as
-        // does each identical call that needs the answer later.
+        let error = thrown(self.pop(), place);
+        Err(self.refuse(error))
+    }
+
+    /// Records `error` as the answer of the call whose answer is being
+    /// computed, on the top of the task stack, and gives it, to be thrown
+    /// by the call. The answer records it without failing in its own
+    /// context: the call throws it in the context it is written in, as
+    /// does each identical call that needs the answer later.
+    fn refuse(&mut self, error: EvalError) -> EvalError {
         let Some(Task::Fill { lazy, .. }) = self.tasks.pop() else {
-            unreachable!("an answer is tested while it is being computed");
+            unreachable!("an answer is given while it is being computed");
         };
         if let Some(Task::Restore(_)) = self.tasks.last() {
             let Some(Task::Restore(context)) = self.tasks.pop() else {
@@ -1668,10 +1698,9 @@ impl<'p> Machine<'p> {
             };
             self.context = context;
         }
-        let error = thrown(self.pop(), place);
         let waited = lazy.refuse(Arc::new(error.clone()));
         self.finished(waited);
-        Err(error)
+        error
     }
 
     /// Goes on with a test of a value's type until it needs a value that
