@@ -410,6 +410,13 @@ impl Checker<'_> {
             let Some(family) = self.enum_named(&family_name, family_span) else {
                 continue;
             };
+            // `Shape` in `type Shape::Square` names the enum, as it does
+            // where the member is read.
+            if self.recorder.is_some()
+                && let Some(id) = self.scopes.lookup(&family_name).map(|(id, _)| id)
+            {
+                self.note_occurrence(family_span, id, crate::facts::Access::Read);
+            }
             if let Some(params) = decl.type_params() {
                 self.report(Diagnostic::error(
                     "a member cannot take type parameters",
@@ -855,6 +862,12 @@ impl Checker<'_> {
                 && self.scopes.bindings[id.0].ty_binding.is_some()
             {
                 let span = self.span(path.syntax());
+                if self.recorder.is_some()
+                    && let Some(last) = path.segments().last()
+                {
+                    let last = self.span(last.syntax());
+                    self.note_dotted_type(prefix, last, id);
+                }
                 return self.binding_type(id, &full, span, report);
             }
         }

@@ -53,6 +53,8 @@ struct Part {
     slot: Option<SlotAt>,
     ty: Ty,
     span: Span,
+    /// Where each of `names` is, if it is a declaration's.
+    names_at: Vec<Span>,
 }
 
 /// A part of a dotted binding, as written: its names, whether it is
@@ -62,6 +64,9 @@ pub(crate) struct DottedNames {
     pub(crate) private: bool,
     pub(crate) first: gcsl2_diagnostics::TextRange,
     pub(crate) last: gcsl2_diagnostics::TextRange,
+    /// Where each name is, for a declaration; empty for an import, whose
+    /// names are one path.
+    pub(crate) ranges: Vec<gcsl2_diagnostics::TextRange>,
 }
 
 /// The dotted names `statement` declares, if it is a part of a dotted
@@ -88,11 +93,18 @@ pub(crate) fn dotted_names(statement: &Stmt) -> Option<DottedNames> {
         .collect::<Option<_>>()?;
     let first = prefix.names().first()?.syntax().text_range();
     names.push(name.text()?.into());
+    let ranges = prefix
+        .names()
+        .iter()
+        .map(|name| name.syntax().text_range())
+        .chain([name.syntax().text_range()])
+        .collect();
     Some(DottedNames {
         names,
         private,
         first,
         last: name.syntax().text_range(),
+        ranges,
     })
 }
 
@@ -209,6 +221,7 @@ impl Checker<'_> {
                 private: !import.is_export(),
                 first: range,
                 last: range,
+                ranges: Vec::new(),
             });
         }
         dotted_names(statement)
@@ -242,6 +255,12 @@ impl Checker<'_> {
             slot,
             ty: typed.ty,
             span,
+            names_at: dotted
+                .ranges
+                .iter()
+                .skip(1)
+                .map(|range| Span::new(self.file, *range))
+                .collect(),
         });
         if group.last != index {
             return;
@@ -256,6 +275,14 @@ impl Checker<'_> {
         };
         let slot = object.node.map(|node| self.slot(node));
         let id = BindingId(self.scopes.bindings.len());
+        if self.recorder.is_some() {
+            let parts: Vec<(&[Arc<str>], &[Span])> = group
+                .parts
+                .iter()
+                .map(|part| (&part.names[..], &part.names_at[..]))
+                .collect();
+            self.note_dotted(id, &head, &parts, &object.ty);
+        }
         let current = self.version(slot, object.ty.clone(), group.span);
         self.scopes.bindings.push(BindingInfo {
             name: head.clone(),
@@ -429,6 +456,7 @@ impl Checker<'_> {
                             slot: part.slot,
                             ty: part.ty.clone(),
                             span: part.span,
+                            names_at: part.names_at.get(1..).unwrap_or_default().to_vec(),
                         })
                         .collect();
                     let inner: Vec<&Part> = inner.iter().collect();

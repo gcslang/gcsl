@@ -2219,6 +2219,16 @@ impl Checker<'_> {
             self.report(diagnostic);
             return Typed::ERROR;
         };
+        if self.recorder.is_some()
+            && let Some(def) = self
+                .callables
+                .iter()
+                .rev()
+                .find(|callable| callable.def)
+                .and_then(|callable| callable.def_id)
+        {
+            self.note_this(span, def, &this.ty);
+        }
         Typed::new(self.load(this.slot, span), this.ty)
     }
 

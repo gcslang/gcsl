@@ -592,6 +592,80 @@ fn dotted_declarations_merge_into_one_symbol() {
 }
 
 #[test]
+fn each_name_of_a_dotted_declaration_is_a_symbol() {
+    let a = clean(&[
+        ("/proj/mod.gcsl", "dev.peios.installerd = \"hello\""),
+        (
+            "/proj/b.gcsl",
+            "dev.peios.kernel = \"there\"
+fn dev.peios.greet(name: String): String { \"hi {name}\" }
+type dev.peios.Version = { major: Int }",
+        ),
+        (
+            "/proj/c.gcsl",
+            "x = [dev.peios.installerd, dev.peios.greet(\"x\")]
+v: dev.peios.Version = { major = 1 }
+fn major(w: dev.peios.Version): Int { w.major }",
+        ),
+    ]);
+    const B: &str = "/proj/b.gcsl";
+    const C: &str = "/proj/c.gcsl";
+    // A middle name is one field wherever it is written, declared where
+    // the first part writes it.
+    let (peios, access) = a.at(MOD, "dev.peios", "peios");
+    assert_eq!(access, Access::Declaration);
+    let symbol = a.analysis.symbol(peios);
+    assert_eq!((&*symbol.name, symbol.role), ("dev.peios", Role::Field));
+    assert_eq!(
+        a.declared(peios),
+        [
+            "/proj/mod.gcsl:1:5",
+            "/proj/b.gcsl:1:5",
+            "/proj/b.gcsl:2:8",
+            "/proj/b.gcsl:3:10"
+        ]
+    );
+    assert_eq!(
+        a.at(B, "fn dev.peios", "peios"),
+        (peios, Access::Declaration)
+    );
+    // A last name: a field, or the definition or type the part declares.
+    let (installerd, access) = a.at(MOD, "peios.installerd", "installerd");
+    assert_eq!(access, Access::Declaration);
+    let symbol = a.analysis.symbol(installerd);
+    assert_eq!(
+        (&*symbol.name, symbol.role),
+        ("dev.peios.installerd", Role::Field)
+    );
+    assert_eq!(symbol.ty.as_ref().map(|ty| &*ty.full), Some("\"hello\""));
+    let greet = a.symbol(B, "peios.greet(name", "greet");
+    assert_eq!(a.analysis.symbol(greet).role, Role::Function);
+    let version = a.symbol(B, "type dev.peios.Version", "Version");
+    assert_eq!(a.analysis.symbol(version).role, Role::Type);
+    // Read through the object, by each name.
+    assert_eq!(a.at(C, "[dev.peios", "peios"), (peios, Access::Read));
+    assert_eq!(
+        a.at(C, "peios.installerd,", "installerd"),
+        (installerd, Access::Read)
+    );
+    assert_eq!(a.at(C, "dev.peios.greet(", "greet"), (greet, Access::Call));
+    // A dotted type path.
+    let dev = a.symbol(MOD, "dev.peios", "dev");
+    assert_eq!(a.at(C, "v: dev", "dev"), (dev, Access::Read));
+    assert_eq!(a.at(C, "v: dev.peios", "peios"), (peios, Access::Read));
+    assert_eq!(
+        a.at(C, "v: dev.peios.Version", "Version"),
+        (version, Access::Read)
+    );
+    // In a definition checked alone, which does not make the object, only
+    // the type's own name is known.
+    assert_eq!(
+        a.at(C, "w: dev.peios.Version", "Version"),
+        (version, Access::Read)
+    );
+}
+
+#[test]
 fn lambdas_patterns_and_catch_arms() {
     let a = one("fn f(xs: List<Int>): Int {
     let [head, ...rest] = xs
@@ -697,6 +771,78 @@ fn a_file_is_analyzed_as_it_is_checked() {
     let k = a.symbol("/proj/lib/a.gcsl", "k = 2", "k");
     assert_eq!(a.at("/proj/run/go.gcsls", "lib.k", "k"), (k, Access::Read));
     assert_eq!(a.hints("/proj/run/go.gcsls"), ["2:6 Binding Int"]);
+}
+
+#[test]
+fn a_method_called_through_a_value_that_may_be_none_is_called() {
+    let a = one("type Square = { side: Int }
+impl Square { fn grow(by: Int): Square { { side = this.side + by } } }
+let s: Square? = { side = 1 }
+x = s?.grow(1)
+");
+    let grow = a.symbol(MOD, "fn grow", "grow");
+    assert_eq!(a.at(MOD, "s?.grow", "grow"), (grow, Access::Call));
+    assert!(a.analysis.calls(a.file(MOD))[0].symbol == Some(grow));
+}
+
+#[test]
+fn a_member_declared_names_its_enum() {
+    let a = one("type Shape = enum\ntype Shape::Square = { side: Int }\n");
+    let shape = a.symbol(MOD, "type Shape =", "Shape");
+    assert_eq!(
+        a.at(MOD, "type Shape::Square", "Shape"),
+        (shape, Access::Read)
+    );
+}
+
+#[test]
+fn this_is_a_parameter_of_its_definition() {
+    let a = one("type Square = { side: Int }
+impl Square {
+    fn area(): Int { this.side * this.side }
+    fn grow(): Square { { side = this.side + 1 } }
+}
+");
+    let this = a.symbol(MOD, "{ this.side * this", "this");
+    let symbol = a.analysis.symbol(this);
+    assert_eq!((&*symbol.name, symbol.role), ("this", Role::Parameter));
+    assert_eq!(symbol.ty.as_ref().map(|ty| &*ty.full), Some("This"));
+    // Declared at its definition's name, with the type it is called on.
+    assert_eq!(a.declared(this), ["/proj/mod.gcsl:3:8"]);
+    let square = a.symbol(MOD, "type Square", "Square");
+    assert_eq!(a.analysis.type_definition(this), Some(square));
+    assert_eq!(a.at(MOD, "* this.side", "this"), (this, Access::Read));
+    // Each definition's is its own.
+    assert_ne!(a.symbol(MOD, "{ side = this", "this"), this);
+}
+
+#[test]
+fn an_imported_directory_is_a_symbol() {
+    let a = clean(&[
+        ("/proj/mod.gcsl", "base = 1"),
+        ("/proj/lib/b.gcsl", "fn two(): Int { 2 }"),
+        ("/proj/lib/a.gcsl", "fn one(): Int { 1 }"),
+        ("/proj/pk/a.gcsl", "fn three(): Int { 3 }"),
+        ("/proj/pk/mod.gcsl", "fn four(): Int { 4 }"),
+        (
+            "/proj/app/main.gcsl",
+            "import lib\nimport pk\nx = lib.one() + pk.four()",
+        ),
+    ]);
+    const MAIN: &str = "/proj/app/main.gcsl";
+    let lib = a.symbol(MAIN, "import lib", "lib");
+    assert_eq!(a.analysis.symbol(lib).role, Role::ImportedModule);
+    // Go to definition: the directory, declared at its first file's start.
+    let directory = a.analysis.definition(lib);
+    assert_ne!(directory, lib);
+    let symbol = a.analysis.symbol(directory);
+    assert_eq!((&*symbol.name, symbol.role), ("lib", Role::Directory));
+    assert_eq!(a.declared(directory), ["/proj/lib/a.gcsl:1:1"]);
+    // A module's top, as a module inside another's is, is declared at its
+    // marker file.
+    let top = a.analysis.definition(a.symbol(MAIN, "import pk", "pk"));
+    assert_eq!(a.analysis.symbol(top).role, Role::Directory);
+    assert_eq!(a.declared(top), ["/proj/pk/mod.gcsl:1:1"]);
 }
 
 /// The cursor in a test's text, which [`help_in`] takes out.

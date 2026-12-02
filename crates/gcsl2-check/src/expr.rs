@@ -316,6 +316,9 @@ impl Checker<'_> {
         if self.method_callee != Some(span) {
             self.report_uncalled_dispatch(span);
         }
+        if self.recorder.is_some() && field.question_dot().is_none() {
+            self.note_dotted_read(field);
+        }
         typed
     }
 

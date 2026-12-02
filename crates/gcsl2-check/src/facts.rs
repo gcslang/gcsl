@@ -91,6 +91,10 @@ pub enum Role {
     ImportedName,
     /// A built-in type, such as `Int`, which is written nowhere.
     BuiltIn,
+    /// A directory of a module, which an `import` of it stands for. It is
+    /// declared at the start of its first file: its marker file, if it has
+    /// one, as a module's top has.
+    Directory,
 }
 
 /// How an occurrence of a symbol uses it.
@@ -450,6 +454,9 @@ pub(crate) struct Recorder {
     defaults: Defaults,
     /// Each call of something callable, by the call's place.
     calls: HashMap<Span, (CallRecord, Within)>,
+    /// What each path through a dotted binding names, as `dev.peios` and
+    /// `dev.peios.installerd` through `dev`: see [`Checker::note_dotted`].
+    dotted: HashMap<(BindingId, Arc<str>), Target>,
     /// The call whose callee was just checked, which is what it calls is
     /// found next: see [`Checker::calling`].
     calling: Option<gcsl2_syntax::ast::CallExpr>,
@@ -785,6 +792,238 @@ impl Checker<'_> {
         }
     }
 
+    /// Notes that `this`, read at `span`, is the object definition `def`
+    /// is called on, of type `ty`. Each definition's `this` is a symbol of
+    /// its own, a parameter declared at the definition's name.
+    pub(crate) fn note_this(&mut self, span: Span, def: DefId, ty: &Ty) {
+        let at = self.scopes.bindings[self.defs[def.0].binding().0].name_span;
+        let key = SymbolKey::At {
+            span: SpanKey::of(at),
+            name: "this".into(),
+        };
+        let Some((recorder, owner)) = self.recording() else {
+            return;
+        };
+        if recorder.keyed.contains_key(&key) {
+            recorder
+                .occurrences
+                .insert(span, (Target::Key(key), Access::Read, owner));
+            return;
+        }
+        // An `impl`'s `This` is its type.
+        let mut bound = ty.clone();
+        while let Ty::Var(var) = &bound {
+            bound = var.bound();
+        }
+        let fact = SymbolFact {
+            key,
+            name: "this".into(),
+            role: Role::Parameter,
+            declared: vec![at],
+            ty: Some(Texts::default().text(ty)),
+            signature: None,
+            type_definition: type_definition(&bound),
+            definition: None,
+            owned: true,
+        };
+        self.note_keyed(span, fact);
+    }
+
+    /// Notes the names of `parts`, the parts of dotted binding `id`, named
+    /// `head`, of type `ty`, each with where its names after the first
+    /// are. Each path through the binding, as `dev.peios` and
+    /// `dev.peios.installerd` are through `dev`, is a field of its object,
+    /// one symbol wherever it is written, declared where the first part
+    /// that writes it does: unless a part declares a definition or a type
+    /// by it, which is that binding. Reads through the binding by the
+    /// path's names name the same symbols: see
+    /// [`Checker::note_dotted_read`].
+    pub(crate) fn note_dotted(
+        &mut self,
+        id: BindingId,
+        head: &str,
+        parts: &[(&[Arc<str>], &[Span])],
+        ty: &Ty,
+    ) {
+        if self.recording().is_none() {
+            return;
+        }
+        let mut texts = Texts::default();
+        let mut found: HashMap<Arc<str>, Target> = HashMap::new();
+        let mut noted: Vec<(Span, Target, Option<SymbolFact>)> = Vec::new();
+        for (names, spans) in parts {
+            // An import's names are one path.
+            if names.len() != spans.len() {
+                continue;
+            }
+            let mut full = head.to_owned();
+            let mut field_ty = Some(ty.clone());
+            for (index, (name, span)) in names.iter().zip(spans.iter()).enumerate() {
+                full.push('.');
+                full.push_str(name);
+                field_ty = field_ty.and_then(|ty| ty.field(name));
+                let path: Arc<str> = full.as_str().into();
+                if let Some(target) = found.get(&path) {
+                    noted.push((*span, target.clone(), None));
+                    continue;
+                }
+                // A type is in scope by its whole dotted name; a definition
+                // is found by where its name is.
+                let declared = (index + 1 == names.len())
+                    .then(|| {
+                        let at = |binding: &BindingId| {
+                            self.scopes.bindings[binding.0].name_span == *span
+                        };
+                        self.scopes
+                            .lookup(&path)
+                            .map(|(binding, _)| binding)
+                            .filter(at)
+                            .or_else(|| {
+                                (0..self.defs.len())
+                                    .map(|def| self.defs[def].binding())
+                                    .find(at)
+                            })
+                    })
+                    .flatten();
+                let (target, fact) = match declared {
+                    Some(binding) => (Target::Binding(binding), None),
+                    None => {
+                        let key = SymbolKey::At {
+                            span: SpanKey::of(*span),
+                            name: path.clone(),
+                        };
+                        let fact = SymbolFact {
+                            key: key.clone(),
+                            name: path.clone(),
+                            role: Role::Field,
+                            declared: vec![*span],
+                            type_definition: field_ty.as_ref().and_then(type_definition),
+                            ty: field_ty.as_ref().map(|ty| texts.text(ty)),
+                            signature: None,
+                            definition: None,
+                            owned: true,
+                        };
+                        (Target::Key(key), Some(fact))
+                    }
+                };
+                found.insert(path, target.clone());
+                noted.push((*span, target, fact));
+            }
+        }
+        let Some((recorder, owner)) = self.recording() else {
+            return;
+        };
+        for (span, target, fact) in noted {
+            match (&target, fact) {
+                (Target::Key(key), Some(fact)) => {
+                    recorder.keyed.insert(key.clone(), (fact, owner));
+                }
+                (Target::Key(key), None) => recorder.places.push((key.clone(), span, owner)),
+                (Target::Binding(_), _) => {}
+            }
+            recorder
+                .occurrences
+                .insert(span, (target, Access::Declaration, owner));
+        }
+        for (path, target) in found {
+            recorder.dotted.insert((id, path), target);
+        }
+    }
+
+    /// Notes that `field`, just read, names what a path through a dotted
+    /// binding names, if its object is such a binding or a field of one
+    /// read by name: `installerd` in `dev.peios.installerd`.
+    #[inline(never)]
+    pub(crate) fn note_dotted_read(&mut self, field: &gcsl2_syntax::ast::FieldExpr) {
+        let Some((recorder, _)) = self.recording() else {
+            return;
+        };
+        if recorder.dotted.is_empty() {
+            return;
+        }
+        let Some(name) = field.field() else {
+            return;
+        };
+        let span = self.span(name.syntax());
+        let Some(path) = self.dotted_path(field) else {
+            return;
+        };
+        self.note_dotted_name(span, &path);
+    }
+
+    /// Notes that `span` names what `path`, a dotted path whose first name
+    /// is a dotted binding in scope, names, if it names anything.
+    fn note_dotted_name(&mut self, span: Span, path: &[String]) {
+        let Some((head, _)) = path.first().and_then(|head| self.scopes.lookup(head)) else {
+            return;
+        };
+        let path: Arc<str> = path.join(".").into();
+        if let Some((recorder, owner)) = self.recording()
+            && let Some(target) = recorder.dotted.get(&(head, path)).cloned()
+        {
+            recorder
+                .occurrences
+                .insert(span, (target, Access::Read, owner));
+        }
+    }
+
+    /// The names `field` reads by, from the first: `dev`, `peios` and
+    /// `installerd` in `dev.peios.installerd`. `None` unless each is read
+    /// by name, from a name.
+    fn dotted_path(&self, field: &gcsl2_syntax::ast::FieldExpr) -> Option<Vec<String>> {
+        let mut names = vec![field.field()?.text()?];
+        let mut object = field.object()?;
+        loop {
+            match object {
+                Expr::Field(inner)
+                    if inner.question_dot().is_none() && inner.computed().is_none() =>
+                {
+                    names.push(inner.field()?.text()?);
+                    object = inner.object()?;
+                }
+                Expr::Name(name) => {
+                    names.push(name.text()?);
+                    break;
+                }
+                _ => return None,
+            }
+        }
+        names.reverse();
+        Some(names)
+    }
+
+    /// Notes that the names of `prefix`, before `last`, of a type path
+    /// that names the type a dotted declaration declares, as `dev` and
+    /// `peios` in `dev.peios.Version`, name the dotted binding and its
+    /// fields, as far as this computation knows them; and that `last`
+    /// names the type's binding, `id`.
+    pub(crate) fn note_dotted_type(
+        &mut self,
+        prefix: &[gcsl2_syntax::ast::NameRef],
+        last: Span,
+        id: BindingId,
+    ) {
+        if self.recording().is_none() {
+            return;
+        }
+        self.note_occurrence(last, id, Access::Read);
+        let mut path = Vec::new();
+        for (index, name) in prefix.iter().enumerate() {
+            let Some(text) = name.text() else {
+                return;
+            };
+            path.push(text);
+            let span = self.span(name.syntax());
+            if index == 0 {
+                if let Some((head, _)) = self.scopes.lookup(&path[0]) {
+                    self.note_occurrence(span, head, Access::Read);
+                }
+            } else {
+                self.note_dotted_name(span, &path);
+            }
+        }
+    }
+
     /// Notes that `span` names the member `name` of trait `trait_def`.
     pub(crate) fn note_trait_member(&mut self, span: Span, trait_def: &crate::TypeDef, name: &str) {
         if self.recorder.is_none() {
@@ -1045,15 +1284,26 @@ impl Checker<'_> {
         let mut hints: BTreeMap<SpanKey, HintFact> = BTreeMap::new();
         let mut definitions: HashMap<BindingId, Target> = recorder.definitions;
         // What a name an import made stands for, if no read found it: what
-        // the directory it names declares, without checking anything.
+        // the directory it names declares, without checking anything; and
+        // a directory an import made a name of.
+        let mut directories = Vec::new();
         for (id, ..) in &recorder.bindings {
             if definitions.contains_key(id) {
                 continue;
             }
-            if let Some(crate::module::Imported::Name(unit, name)) = self.imported.get(id).cloned()
-                && let Some(target) = self.unit_binding(unit, &name, false)
-            {
-                definitions.insert(*id, Target::Binding(target));
+            match self.imported.get(id).cloned() {
+                Some(crate::module::Imported::Name(unit, name)) => {
+                    if let Some(target) = self.unit_binding(unit, &name, false) {
+                        definitions.insert(*id, Target::Binding(target));
+                    }
+                }
+                Some(crate::module::Imported::Unit(unit)) => {
+                    if let Some(fact) = self.directory_fact(unit) {
+                        definitions.insert(*id, Target::Key(fact.key.clone()));
+                        directories.push(fact);
+                    }
+                }
+                _ => {}
             }
         }
         // A binding made again, as one in a body checked again is, has the
@@ -1170,6 +1420,9 @@ impl Checker<'_> {
                 symbols.entry(key).or_insert(fact);
             }
         }
+        for fact in directories {
+            symbols.entry(fact.key.clone()).or_insert(fact);
+        }
         for (key, span, owner) in &recorder.places {
             if !keep(owner) {
                 continue;
@@ -1205,6 +1458,30 @@ impl Checker<'_> {
             hints: hints.into_values().collect(),
             impls: Vec::new(),
             calls: calls.into_iter().map(|(_, call)| call).collect(),
+        })
+    }
+
+    /// What is known about directory `unit`, if it is one with a file: it
+    /// is declared at the start of its first file, which is its marker
+    /// file if it has one, and is named as diagnostics name it.
+    fn directory_fact(&self, unit: crate::module::UnitId) -> Option<SymbolFact> {
+        let unit = self.modules.unit(unit);
+        let file = unit.files.first().filter(|_| unit.directory)?.file;
+        let at = Span::new(file, gcsl2_diagnostics::TextRange::default());
+        let name: Arc<str> = unit.name.as_str().into();
+        Some(SymbolFact {
+            key: SymbolKey::At {
+                span: SpanKey::of(at),
+                name: name.clone(),
+            },
+            name,
+            role: Role::Directory,
+            declared: vec![at],
+            ty: None,
+            signature: None,
+            type_definition: None,
+            definition: None,
+            owned: true,
         })
     }
 
