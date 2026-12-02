@@ -15,15 +15,11 @@
 //!   yet. Definitions checked at once on several threads give the same
 //!   answers as on one.
 //!
-//! Nothing a request gives the host reads these answers yet, only this
-//! module's tests: checking a program is still one computation,
-//! [`gcsl2_check::check_program`], on the calling thread. Its definitions
-//! read from these is the next part of step 8.
-
-#![cfg_attr(
-    not(test),
-    allow(dead_code, reason = "no request asks these yet, only the tests")
-)]
+//! [`check_definitions`](crate::check_definitions) asks them, for each
+//! top-level definition of a module at once, as jobs. Checking a program
+//! is still one computation, [`gcsl2_check::check_program`], on the
+//! calling thread, which does not read these answers: its definitions
+//! read from them is the next part of step 8.
 
 use std::sync::Arc;
 

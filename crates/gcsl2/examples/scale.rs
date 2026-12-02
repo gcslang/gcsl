@@ -5,6 +5,9 @@
 //! scale gen DIR COUNT        writes a module of COUNT directories at DIR
 //! scale parse DIR THREADS    parses every file of the module at DIR
 //! scale check DIR THREADS    checks every file of the module at DIR
+//! scale definitions DIR THREADS
+//!                            checks each top-level definition of the
+//!                            module at DIR alone, as jobs
 //! scale run FILE             runs FILE, on one thread
 //! ```
 //!
@@ -71,10 +74,13 @@ fn main() {
         ["gen", dir, count] => generate(Path::new(dir), count.parse().expect("a count")),
         ["parse", dir, threads] => parse(Path::new(dir), threads.parse().expect("a count")),
         ["check", dir, threads] => check(Path::new(dir), threads.parse().expect("a count")),
+        ["definitions", dir, threads] => {
+            definitions(Path::new(dir), threads.parse().expect("a count"));
+        }
         ["run", file] => run(Path::new(file)),
         _ => {
             eprintln!(
-                "usage: scale gen DIR COUNT | parse DIR THREADS | check DIR THREADS | run FILE"
+                "usage: scale gen DIR COUNT | parse DIR THREADS | check DIR THREADS | definitions DIR THREADS | run FILE"
             );
             std::process::exit(2);
         }
@@ -142,6 +148,27 @@ fn check(dir: &Path, threads: usize) {
     let took = start.elapsed();
     assert!(module.diagnostics.is_empty(), "the module is checked clean");
     report("check", threads, sources.len() - 1, took);
+}
+
+/// Checks each top-level definition of the module at `dir` alone, as jobs
+/// on `threads` threads.
+fn definitions(dir: &Path, threads: usize) {
+    let jobs = Threads(threads);
+    let mut sources = SourceMap::new();
+    let start = Instant::now();
+    let checked =
+        gcsl2::check_definitions(&mut sources, Arc::new(Disk), &Options::new(), &jobs, dir)
+            .expect("a module");
+    let took = start.elapsed();
+    assert!(
+        checked.diagnostics.is_empty(),
+        "the module is checked clean"
+    );
+    println!(
+        "{} definitions checked alone, {} not",
+        checked.checked, checked.not_alone
+    );
+    report("definitions", threads, sources.len() - 1, took);
 }
 
 /// Runs `file` on one thread.

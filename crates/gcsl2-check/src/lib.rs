@@ -194,7 +194,7 @@ pub struct Declared {
     scopes: Vec<block::Scope>,
     bindings: Arc<Vec<block::BindingInfo>>,
     next_seq: u64,
-    reads: HashMap<Span, Read>,
+    reads: Arc<HashMap<Span, Read>>,
     defs: Arc<Vec<function::Def>>,
     def_at: Arc<HashMap<Span, function::DefId>>,
     /// The meanings of the types declared, forgotten when this is dropped.
@@ -433,7 +433,7 @@ impl Checker {
             diverging: false,
             loops: Vec::new(),
             control: false,
-            reads: std::collections::HashMap::new(),
+            reads: layered::Layered::default(),
             defs: layered::Table::default(),
             def_at: layered::Layered::default(),
             def_log: Vec::new(),
@@ -554,7 +554,7 @@ impl Checker {
             scopes: self.scopes.scopes,
             bindings: self.scopes.bindings.into_shared(),
             next_seq: self.next_seq,
-            reads: self.reads,
+            reads: self.reads.into_shared(),
             defs: self.defs.into_shared(),
             def_at: self.def_at.into_shared(),
             type_defs: self.type_defs,
@@ -621,7 +621,7 @@ impl Checker {
             diverging: false,
             loops: Vec::new(),
             control: false,
-            reads: declared.reads.clone(),
+            reads: layered::Layered::over(declared.reads.clone()),
             defs: layered::Table::over(declared.defs.clone()),
             def_at: layered::Layered::over(declared.def_at.clone()),
             def_log: Vec::new(),
@@ -924,7 +924,7 @@ pub(crate) struct Checker {
     /// takes this when it is checked, so it applies to one expression.
     control: bool,
     /// What each name checked read, by the name's place in the source.
-    reads: std::collections::HashMap<Span, Read>,
+    reads: layered::Layered<Span, Read>,
     /// Every definition declared so far.
     defs: layered::Table<function::Def>,
     /// The definition declared by each `fn`, by its place in the source.

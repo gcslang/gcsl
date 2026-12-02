@@ -9,7 +9,8 @@
 //! module it is in and what it imports, which a [`Host`] supplies: see
 //! [`host`] for that interface, which is provisional, and [`load`] for
 //! what is read. [`parse_module`] parses every file of a module, and
-//! [`check_module`] checks it.
+//! [`check_module`] checks it. [`check_definitions`] checks each of its
+//! top-level definitions alone, on the host's threads.
 //!
 //! Files are read and parsed as questions with remembered answers, which
 //! the front end is being rebuilt around: see [`gcsl2_engine`] and
@@ -339,6 +340,94 @@ pub fn check_module(
     order.push(prelude_file);
     sort_diagnostics(&mut diagnostics, &order);
     Ok(CheckedModule { top, diagnostics })
+}
+
+/// What [`check_definitions`] gives.
+#[derive(Debug)]
+pub struct CheckedDefinitions {
+    /// The module's top directory.
+    pub top: PathBuf,
+    /// How many top-level definitions were checked alone.
+    pub checked: usize,
+    /// How many cannot be checked alone yet: those that read a field of a
+    /// directory, or need the inferred result of a definition that needs
+    /// theirs.
+    pub not_alone: usize,
+    /// The problems found in the definitions checked, in the order of the
+    /// source.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Checks each top-level definition of the module that the directory or
+/// file at `path` is in, and of what it loads, alone, as jobs that `jobs`
+/// runs: each from what the program declares, which is worked out once,
+/// with state of its own, so that many are checked at once on the host's
+/// threads. A definition that cannot be checked alone yet is counted, and
+/// not checked; nor is any other statement. Nothing is run.
+///
+/// This is a step towards [`check_module`] checking on the caller's
+/// threads, which checking top-level statements alone needs too: see
+/// step 8 of `docs/design/checker-on-the-engine.md`. Each definition's
+/// problems are those checking its module finds in it.
+///
+/// # Errors
+///
+/// If `path` is in no module.
+pub fn check_definitions(
+    sources: &mut SourceMap,
+    host: Arc<dyn Host>,
+    options: &Options,
+    jobs: &dyn Jobs,
+    path: &Path,
+) -> std::io::Result<CheckedDefinitions> {
+    let mut front = files::Front::new(files::Env::new(host, options.clone(), sources));
+    let top = module_top(&front, path)?;
+    let loaded = load::load_module(&front, jobs, &top);
+    let prelude = files::language_prelude(&front);
+    files::add_files(&front, sources);
+    let mut order = loaded.order;
+    order.push(prelude.0);
+    let Some(file) = loaded
+        .units
+        .iter()
+        .find_map(|unit| loaded.modules.unit(*unit).files.first())
+        .map(|file| file.file)
+    else {
+        return Ok(CheckedDefinitions {
+            top,
+            checked: 0,
+            not_alone: 0,
+            diagnostics: Vec::new(),
+        });
+    };
+    front.set(
+        &checked::Program,
+        Some(Arc::new(checked::Loaded {
+            modules: loaded.modules,
+            file,
+            prelude,
+        })),
+    );
+    let questions: Vec<checked::CheckDefinition> = front
+        .ask(&checked::ProgramDeclared)
+        .definitions()
+        .into_iter()
+        .map(checked::CheckDefinition)
+        .collect();
+    let answers = front.ask_all(jobs, &questions);
+    let checked = answers.iter().flatten().count();
+    let mut diagnostics: Vec<Diagnostic> = answers
+        .iter()
+        .flatten()
+        .flat_map(|answer| answer.diagnostics.iter().cloned())
+        .collect();
+    sort_diagnostics(&mut diagnostics, &order);
+    Ok(CheckedDefinitions {
+        top,
+        checked,
+        not_alone: answers.len() - checked,
+        diagnostics,
+    })
 }
 
 /// Puts `diagnostics` in the order of the source, so that they read from

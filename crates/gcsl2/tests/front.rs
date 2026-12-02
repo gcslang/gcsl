@@ -11,8 +11,8 @@ use std::thread;
 
 use gcsl2::diagnostics::{Color, render};
 use gcsl2::{
-    DirEntry, Host, Jobs, MemoryHost, Options, Sequential, SourceMap, check_module, parse_module,
-    run_file, run_file_with,
+    DirEntry, Host, Jobs, MemoryHost, Options, Sequential, SourceMap, check_definitions,
+    check_module, parse_module, run_file, run_file_with,
 };
 
 /// A host holding `files`, which counts how often each file is read.
@@ -272,5 +272,63 @@ fn checking_a_module_on_many_threads_gives_the_same_diagnostics_each_time() {
         .unwrap();
         assert!(threads.jobs.load(Ordering::Relaxed) > 0);
         assert_eq!(expected, render(&parallel.diagnostics, &many, Color::Never));
+    }
+}
+
+/// A module whose definitions are checked alone: `join` has a mistake,
+/// `both` calls one of another directory, and `reads` reads a field,
+/// which only checking the statements gives.
+const DEFINITIONS: &[(&str, &str)] = &[
+    ("/proj/mod.gcsl", "base = 1"),
+    (
+        "/proj/libs/helpers/h.gcsl",
+        "fn join(a: String, b: String): String { a + 1 }\nfn twice(a: String) { a + a }",
+    ),
+    (
+        "/proj/app/main.gcsl",
+        "import libs/helpers\nfn both(): String { helpers.twice(\"x\") }\nfn reads() { base + 1 }\nfn wrong(): Int { both() }",
+    ),
+];
+
+#[test]
+fn definitions_checked_alone_on_many_threads_are_as_on_one() {
+    let check = |jobs: &dyn Jobs| {
+        let mut sources = SourceMap::new();
+        let checked = check_definitions(
+            &mut sources,
+            Arc::new(Counting::new(DEFINITIONS)),
+            &Options::new(),
+            jobs,
+            "/proj".as_ref(),
+        )
+        .unwrap();
+        (
+            checked.checked,
+            checked.not_alone,
+            render(&checked.diagnostics, &sources, Color::Never),
+        )
+    };
+    let (checked, not_alone, expected) = check(&Sequential);
+    assert_eq!((checked, not_alone), (4, 1));
+    // What each definition reports is what checking its module reports in
+    // it.
+    let mut sources = SourceMap::new();
+    let module = check_module(
+        &mut sources,
+        Arc::new(Counting::new(DEFINITIONS)),
+        &Options::new(),
+        &Sequential,
+        "/proj".as_ref(),
+    )
+    .unwrap();
+    assert_eq!(
+        expected,
+        render(&module.diagnostics, &sources, Color::Never)
+    );
+    for _ in 0..20 {
+        assert_eq!(
+            check(&Threads::new()),
+            (checked, not_alone, expected.clone())
+        );
     }
 }
