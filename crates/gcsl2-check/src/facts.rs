@@ -15,12 +15,12 @@
 //!   symbol it is. A binding is numbered by the computation that made it,
 //!   so a fact names its symbol by where it is declared, a
 //!   [`SymbolKey`], which is the same in every computation.
-//! - **Uses:** each name read, assigned or called, each field read from a
-//!   directory or from a value of a declared object type, each method and
-//!   `static fn` found, each type named and each enum member; `this`, as a
-//!   parameter of each definition it is read in; each name of a dotted
-//!   declaration, where it is declared and where it is read through its
-//!   object; and the directory an `import` of one names.
+//! - **Uses:** each name read, assigned or called, each field read, each
+//!   method and `static fn` found, each type named and each enum member;
+//!   `this`, as a parameter of each definition it is read in; each name of
+//!   a dotted declaration, where it is declared and where it is read
+//!   through its object; and the directory an `import` of one names.
+//! - **Fields:** see below.
 //! - **Calls:** each call of something found callable, as soon as what it
 //!   calls is known, before its arguments are matched, so that a call that
 //!   is wrong or not finished is recorded too: where its arguments are
@@ -33,6 +33,40 @@
 //!   type was not written.
 //! - **`impl`s:** what each is for and gives, from what the program
 //!   declares.
+//!
+//! # Fields
+//!
+//! Object types are structural, so a field is declared in no one place. A
+//! checker that records facts makes each object type say where each of its
+//! fields was written, its [origins](crate::ObjectTy::origins): an object
+//! block's field is its binding; a written object type's field, in a
+//! `type` declaration, an annotation, a parameter's or result's type or a
+//! bound, is a symbol of its own, declared at its name; each name of a
+//! dotted declaration is the symbol the declaration gives it. The origins
+//! are carried with the type wherever it goes: through spreads, which give
+//! each field the origins of the object it came from; through
+//! substitution, so that what a generic function returns keeps the origins
+//! of what it was given; through narrowing and widening; and through a
+//! definition's answer, which holds its result's type. A union gives the
+//! origins of every member, and where a union drops a member another holds,
+//! the other takes its origins. They are not part of the type: equality,
+//! fitting and showing ignore them, and a checker without a recorder makes
+//! none.
+//!
+//! A field read, `expr.name`, names each origin the type of `expr` has for
+//! `name` there: a type parameter's are its bound's, and a named type's
+//! its payload's. A key known while checking, `obj["name"]`, reads that
+//! field. A name of a destructuring pattern reads its field, and each field
+//! a `Type{ … }` block writes is the type's field too: those are further
+//! occurrences, at a place another occurrence is at already.
+//!
+//! - **Links:** where a value is given a type it fits, as an argument, in
+//!   a binding or field with a written type, as a declared result, in
+//!   `Type{ … }` or as a type parameter's argument, each field of it is
+//!   linked to the type's field of the same name, in objects inside them
+//!   too: a rename of one is a rename of the other.
+//! - **Where trails go cold:** each place a field is reached in a way a
+//!   rename could not follow; see [`Cold`].
 //!
 //! # Which computation a fact is
 //!

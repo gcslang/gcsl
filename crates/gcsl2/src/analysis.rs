@@ -1,6 +1,8 @@
 //! What checking learned about a program, for tools: the symbol each name
 //! refers to, where each symbol is declared, the types of what the code
-//! names and computes, and what each call calls, for signature help. See
+//! names and computes, and what each call calls, for signature help. A
+//! field read names each place the field could have been written, and the
+//! fields a value was given a type by are linked to the type's. See
 //! [`Analysis`].
 //!
 //! An analysis is made by [`analyze_module`](crate::analyze_module) and

@@ -1451,6 +1451,33 @@ fn fields_are_followed_across_definitions_and_directories() {
 }
 
 #[test]
+fn a_field_from_another_module_is_where_a_trail_goes_cold() {
+    let a = clean(&[
+        (MOD, "import \"../tools\"\nlevel = tools.config.level"),
+        ("/tools/mod.gcsl", "config = { level = 3 }"),
+    ]);
+    let tools = "/tools/mod.gcsl";
+    assert_eq!(
+        a.goes_to(MOD, "config.level", "level"),
+        [format!("{tools}:1:12")]
+    );
+    let level = a.symbol(tools, "{ level", "level");
+    let places: Vec<(String, gcsl2::Cold)> = a
+        .analysis
+        .cold_places(level)
+        .iter()
+        .map(|place| (a.shown(place.span), place.kind))
+        .collect();
+    assert_eq!(
+        places,
+        [
+            (format!("{MOD}:2:22"), gcsl2::Cold::FromOutside),
+            (format!("{tools}:1:12"), gcsl2::Cold::LeavesModule),
+        ]
+    );
+}
+
+#[test]
 fn a_declaration_in_a_file_with_no_expression_types_has_its_type() {
     let a = one("shown = 1.toString()\n");
     let method = a.symbol(MOD, "1.toString()", "toString");
