@@ -37,7 +37,9 @@ const FORMS: [Form; 25] = [
     ("calls", |n| format!("f{}", "()".repeat(n))),
     ("indexes", |n| format!("a{}", "[0]".repeat(n))),
     ("fields in a call", |n| format!("f(a{})", ".b".repeat(n))),
-    ("dotted declarations", |n| format!("a{} = 1", ".b".repeat(n))),
+    ("dotted declarations", |n| {
+        format!("a{} = 1", ".b".repeat(n))
+    }),
     ("types read through fields", |n| {
         format!("x = a{}::C", ".b".repeat(n))
     }),
@@ -48,9 +50,13 @@ const FORMS: [Form; 25] = [
         format!("fn a{}() {{ 1 }}", ".b".repeat(n))
     }),
     ("`<` after names", |n| format!("x = a{}", "<a".repeat(n))),
-    ("types given to names", |n| format!("x = a{}", "<a>".repeat(n))),
+    ("types given to names", |n| {
+        format!("x = a{}", "<a>".repeat(n))
+    }),
     ("ranges of ranges", |n| vec!["x"; n].join("..")),
-    ("optional types", |n| format!("let x: Int{} = 1", " ?".repeat(n))),
+    ("optional types", |n| {
+        format!("let x: Int{} = 1", " ?".repeat(n))
+    }),
     ("functions with effects", |n| "fn f() -> { 1 }\n".repeat(n)),
     ("operators", |n| vec!["x"; n].join(" + ")),
     ("comparisons", |n| vec!["x"; n].join(" < ")),
@@ -59,7 +65,9 @@ const FORMS: [Form; 25] = [
     ("objects", |n| format!("{{ {}}}", "a = 1; ".repeat(n))),
     ("statements", |n| "x = 1\n".repeat(n)),
     ("interpolations", |n| format!("\"{}\"", "{a}".repeat(n))),
-    ("parentheses", |n| format!("{}1{}", "(".repeat(n), ")".repeat(n))),
+    ("parentheses", |n| {
+        format!("{}1{}", "(".repeat(n), ")".repeat(n))
+    }),
     ("blocks", |n| format!("{}1{}", "{".repeat(n), "}".repeat(n))),
     ("type parameters", |n| {
         format!("fn f<{}>() {{ 1 }}", "T, ".repeat(n))
