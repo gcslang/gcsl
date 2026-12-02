@@ -1,0 +1,44 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"f(\\\"a{x)\\\")\")"
+---
+Root@0..9
+  ExprStmt@0..7
+    CallExpr@0..7
+      NameRef@0..1
+        Ident@0..1 "f"
+      ArgList@1..7
+        LParen@1..2 "("
+        StringExpr@2..6
+          StringOpen@2..3 "\""
+          StringContent@3..4 "a"
+          Interpolation@4..6
+            InterpOpen@4..5 "{"
+            NameRef@5..6
+              Ident@5..6 "x"
+        RParen@6..7 ")"
+  Error@7..9
+    StringOpen@7..8 "\""
+    StringContent@8..9 ")"
+
+error: expected `}`, found `)`
+  ╭▸ input:1:7
+  │
+1 │ f("a{x)")
+  │     ┬ ━
+  │     │
+  ╰╴    to close this
+
+error: this string is never closed
+  ╭▸ input:1:3
+  │
+1 │ f("a{x)")
+  │   ━
+  │
+  ╰ note: a string can span lines, but one never closed is taken to end with its line
+
+error: expected `;` or a line break after the statement, found a string
+  ╭▸ input:1:8
+  │
+1 │ f("a{x)")
+  ╰╴       ━

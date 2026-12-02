@@ -2,11 +2,13 @@
 //! its stack, and gives a tree that holds the text exactly, with
 //! diagnostics that point into it.
 //!
-//! The inputs come from four generators, each driven by a seed: tokens
+//! The inputs come from six generators, each driven by a seed: tokens
 //! strung together at random; random text; programs with tokens deleted,
-//! swapped, repeated and replaced; and runs of brackets and quotes that
-//! open and close at random. The seed is fixed, so a run is repeatable,
-//! and an input that fails is named by its generator and number.
+//! swapped, repeated and replaced; runs of brackets and quotes that open
+//! and close at random; programs left unfinished as an author leaves them
+//! while typing, with the rest of the program after; and programs
+//! indented at random. The seed is fixed, so a run is repeatable, and an
+//! input that fails is named by its generator and number.
 //!
 //! The ordinary run parses a few thousand inputs. `GCSL2_GENERATED` sets
 //! how many each generator makes, and `GCSL2_GENERATED_SEED` the seed, for
@@ -124,11 +126,13 @@ fn env_number(name: &str) -> Option<u64> {
 type Generator = fn(&mut Rng) -> String;
 
 /// Each generator, by name.
-const GENERATORS: [(&str, Generator); 4] = [
+const GENERATORS: [(&str, Generator); 6] = [
     ("tokens", tokens),
     ("text", text),
     ("programs", programs),
     ("brackets", brackets),
+    ("unfinished", unfinished),
+    ("layout", layout),
 ];
 
 /// Pieces of the language: every keyword and operator, and names,
@@ -216,15 +220,7 @@ fn text(rng: &mut Rng) -> String {
 /// repeated or replaced, or the program cut short.
 fn programs(rng: &mut Rng) -> String {
     let program = rng.pick(PROGRAMS);
-    let mut offset = 0;
-    let mut pieces: Vec<&str> = lex(program)
-        .into_iter()
-        .map(|token| {
-            let piece = &program[offset..offset + token.len as usize];
-            offset += token.len as usize;
-            piece
-        })
-        .collect();
+    let mut pieces = split(program);
     for _ in 0..rng.up_to(4) {
         if pieces.is_empty() {
             break;
@@ -254,6 +250,125 @@ fn programs(rng: &mut Rng) -> String {
 /// Brackets and quotes, opened and closed at random, with a little between.
 fn brackets(rng: &mut Rng) -> String {
     (0..rng.up_to(24)).map(|_| *rng.pick(BRACKETS)).collect()
+}
+
+/// Programs laid out over lines as an author writes them, with brackets
+/// that span lines and declarations after them.
+const LAID_OUT: &[&str] = &[
+    "fn first(a: Int, b: Int): Int {\n    let x = compute(a,\n        b, [1, 2,\n            3])\n    if x > 0 {\n        match x {\n            1 => \"one\"\n            else => \"{x + 1}\"\n        }\n    } else { 0 }\n}\n\nfn second() { 2 }\n",
+    "type Point = {\n    x: Int\n    y: List<Int>\n}\nlet p = Point{\n    x = 1\n    y = f(2, g(3))\n}\nimport a from libs/b\nlet total = items\n    .map { x => x.cost }\n    .sum()\n",
+    "impl Point {\n    fn norm(): Float {\n        let xs = [\n            this.x,\n            this.y,\n        ]\n        xs.sum() ** 0.5\n    }\n}\nlet f = (a, b) => a + b\nexport { f }\nfor x in xs {\n    print(\"{x.name}: {x.value}\")\n}\n",
+    "let config = {\n    name = \"kernel\"\n    deps = [\n        \"zlib\",\n        \"musl\",\n    ]\n    build = (dir: Path) => {\n        run(\"make\", dir = dir)\n    }\n}\nlet y = try load(path) catch err {\n    else => none\n}\nwhile i < n { i += 1 }\n",
+];
+
+/// A program as an author leaves it while typing: a line cut short, a
+/// closing bracket missing, something added, often at the end of a line,
+/// or lines removed, with the rest of the program after.
+fn unfinished(rng: &mut Rng) -> String {
+    const ADDED: &[&str] = &[
+        "(",
+        "[",
+        "{",
+        "\"",
+        "\"\"\"",
+        ".",
+        "?.",
+        "+",
+        " + ",
+        "=",
+        " = ",
+        "=>",
+        "->",
+        ":",
+        ",",
+        "f(",
+        "x.",
+        "[1, ",
+        "fn ",
+        "let ",
+        "if x",
+        "match x {",
+        "x =>",
+        "\"a{",
+        "List<",
+    ];
+    let program = if rng.below(2) == 0 {
+        rng.pick(LAID_OUT)
+    } else {
+        rng.pick(PROGRAMS)
+    };
+    let mut pieces = split(program);
+    for _ in 0..rng.up_to(2) {
+        if pieces.is_empty() {
+            break;
+        }
+        let at = rng.below(pieces.len() as u64) as usize;
+        let line_end = (at..pieces.len())
+            .find(|&i| pieces[i].contains('\n'))
+            .unwrap_or(pieces.len());
+        match rng.below(4) {
+            0 => {
+                pieces.drain(at..line_end);
+            }
+            1 => {
+                let closers: Vec<usize> = (0..pieces.len())
+                    .filter(|&i| matches!(pieces[i], ")" | "]" | "}" | ">"))
+                    .collect();
+                if !closers.is_empty() {
+                    pieces.remove(*rng.pick(&closers));
+                }
+            }
+            2 => {
+                let at = if rng.below(2) == 0 { line_end } else { at };
+                pieces.insert(at, rng.pick(ADDED));
+            }
+            _ => {
+                let cut = rng.below(pieces.len() as u64) as usize;
+                if cut < line_end {
+                    pieces.drain(cut..line_end);
+                }
+            }
+        }
+    }
+    pieces.concat()
+}
+
+/// Programs one after another, each line indented at random: whatever
+/// the indentation, a program parses the same.
+fn layout(rng: &mut Rng) -> String {
+    let mut text = String::new();
+    for _ in 0..rng.up_to(3) {
+        let program = if rng.below(2) == 0 {
+            rng.pick(LAID_OUT)
+        } else {
+            rng.pick(PROGRAMS)
+        };
+        text.push_str(program);
+        text.push('\n');
+    }
+    text.lines()
+        .map(|line| {
+            let indent = match rng.below(4) {
+                0 => String::new(),
+                1 => "\t".repeat(rng.below(3) as usize),
+                _ => " ".repeat(rng.below(13) as usize),
+            };
+            format!("{indent}{}\n", line.trim_start())
+        })
+        .collect()
+}
+
+/// The text of each of `program`'s tokens.
+fn split(program: &str) -> Vec<&str> {
+    let mut offset = 0;
+    lex(program)
+        .into_iter()
+        .map(|token| {
+            let piece = &program[offset..offset + token.len as usize];
+            offset += token.len as usize;
+            piece
+        })
+        .collect()
 }
 
 /// A small, fast generator of pseudo-random numbers: SplitMix64.
