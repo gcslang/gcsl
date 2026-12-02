@@ -212,9 +212,9 @@ pub(crate) enum State {
     Running { span: Span, by: RunId, waited: bool },
     /// Being computed, by the code at the span, whose work was set aside:
     /// the strand computing it was cut here, and its work is kept, to be
-    /// taken up by the next strand that needs the value. So far only the
-    /// check that cutting and taking up give the same values cuts.
-    #[cfg(feature = "cut-check")]
+    /// taken up by the next strand that needs the value. The work's top
+    /// task says what it waits for, if anything: see
+    /// [`crate::eval::Strand`].
     Suspended {
         span: Span,
         work: Box<crate::eval::Strand>,
@@ -241,9 +241,11 @@ impl Drop for State {
             State::Operation { args, .. } => {
                 dismantle(std::mem::take(args).into_iter().map(|arg| arg.0).collect());
             }
-            State::Running { .. } | State::Done | State::Failed(_) | State::Refused(_) => {}
-            #[cfg(feature = "cut-check")]
-            State::Suspended { .. } => {}
+            State::Running { .. }
+            | State::Suspended { .. }
+            | State::Done
+            | State::Failed(_)
+            | State::Refused(_) => {}
         }
     }
 }
@@ -462,7 +464,6 @@ impl Lazy {
     /// Sets aside `work`, the work of computing it, cut from the strand
     /// that was computing it, for the next strand that needs it to take up.
     /// Returns whether a run waits for it.
-    #[cfg(feature = "cut-check")]
     pub(crate) fn suspend(&self, work: crate::eval::Strand) -> bool {
         let mut state = self.lock();
         let State::Running { span, waited, .. } = *state else {
@@ -527,7 +528,6 @@ impl fmt::Debug for Lazy {
             Ok(State::Bind { .. }) => f.write_str("Lazy(binding)"),
             Ok(State::Operation { .. }) => f.write_str("Lazy(not issued)"),
             Ok(State::Running { .. }) => f.write_str("Lazy(running)"),
-            #[cfg(feature = "cut-check")]
             Ok(State::Suspended { .. }) => f.write_str("Lazy(suspended)"),
             Ok(State::Failed(_)) => f.write_str("Lazy(failed)"),
             Ok(State::Refused(_)) => f.write_str("Lazy(refused)"),
@@ -564,9 +564,11 @@ pub(crate) fn dismantle(mut values: Vec<Lazy>) {
             State::Operation { args, .. } => {
                 values.extend(std::mem::take(args).into_iter().map(|arg| arg.0));
             }
-            State::Done | State::Running { .. } | State::Failed(_) | State::Refused(_) => {}
-            #[cfg(feature = "cut-check")]
-            State::Suspended { .. } => {}
+            State::Done
+            | State::Running { .. }
+            | State::Suspended { .. }
+            | State::Failed(_)
+            | State::Refused(_) => {}
         }
     }
 }

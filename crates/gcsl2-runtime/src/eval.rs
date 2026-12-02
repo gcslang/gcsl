@@ -198,7 +198,6 @@ enum Task {
     /// up: the top task of a piece of work cut from a strand, which needs
     /// the value above it. The code at the span, if one is given, needed
     /// it, as for [`Task::Fill`].
-    #[cfg(feature = "cut-check")]
     Resume(Lazy, Option<Span>),
     /// Return to the code that ran before the current code.
     Leave,
@@ -941,7 +940,6 @@ impl<'p> Machine<'p> {
             }
             Task::Issue(id, place) => self.issue(id, place),
             Task::Answered { op, place, error } => self.answered(op, place, error)?,
-            #[cfg(feature = "cut-check")]
             Task::Resume(lazy, need) => self.force_at(&lazy, need),
             Task::Fill {
                 lazy, values, envs, ..
@@ -1833,7 +1831,6 @@ impl<'p> Machine<'p> {
             }
             // Work set aside, taken up here: on top of this strand's own,
             // in the place of the value's computation.
-            #[cfg(feature = "cut-check")]
             State::Suspended { span, work } => {
                 let work = std::mem::replace(
                     work,
@@ -1849,7 +1846,10 @@ impl<'p> Machine<'p> {
                 drop(state);
                 self.begin_computing(lazy, need);
                 // Taking work up is not a computation beginning.
-                self.cut_due = false;
+                #[cfg(feature = "cut-check")]
+                {
+                    self.cut_due = false;
+                }
                 self.take_up(*work);
             }
             // A value computed from itself, as a function can do through a
@@ -2651,9 +2651,25 @@ pub(crate) mod cut {
 #[cfg(feature = "cut-check")]
 impl Machine<'_> {
     /// Cuts the strand at every value it is computing, from the top, and
-    /// takes the work up again: as a strand that waits is to be cut, and
-    /// its work taken up by whatever needs it next, but with nothing to
-    /// wait for, so that the work is taken up at once.
+    /// takes the work up again: as a strand that waits is cut, and its work
+    /// taken up by whatever needs it next, but with nothing to wait for, so
+    /// that the work is taken up at once. See [`Machine::cut`].
+    fn cut_and_rejoin(&mut self) {
+        if self.tasks.len() > cut::MAX_TASKS {
+            cut::count(&cut::TOO_TALL, 1);
+            return;
+        }
+        let pieces = self.cut();
+        if pieces > 0 {
+            cut::count(&cut::CUTS, 1);
+            cut::count(&cut::PIECES, pieces);
+        }
+    }
+}
+
+impl Machine<'_> {
+    /// Cuts the strand at every value it is computing, from the top, and
+    /// returns how many pieces it cut.
     ///
     /// The work above each [`Task::Fill`], up to the next, is that value's
     /// piece. Each is set aside in its value, with its values and
@@ -2662,12 +2678,9 @@ impl Machine<'_> {
     /// strand is left with what is below the lowest, and a task that needs
     /// the lowest value. That task takes the lowest value's piece up, whose
     /// top task takes up the next, and so on, so the pieces join again in
-    /// the order they were cut.
-    fn cut_and_rejoin(&mut self) {
-        if self.tasks.len() > cut::MAX_TASKS {
-            cut::count(&cut::TOO_TALL, 1);
-            return;
-        }
+    /// the order they were cut. The topmost piece keeps the task on its top
+    /// as it was.
+    fn cut(&mut self) -> usize {
         let fills: Vec<usize> = self
             .tasks
             .iter()
@@ -2676,10 +2689,9 @@ impl Machine<'_> {
             .map(|(at, _)| at)
             .collect();
         if fills.is_empty() {
-            return;
+            return 0;
         }
-        cut::count(&cut::CUTS, 1);
-        cut::count(&cut::PIECES, fills.len());
+        let pieces = fills.len();
         // The value above the piece being cut, which the piece needs next,
         // and where the piece above it runs.
         let mut above: Option<(Lazy, Option<Span>)> = None;
@@ -2734,6 +2746,7 @@ impl Machine<'_> {
         let (lazy, need) = above.expect("a value was cut");
         self.context = context;
         self.tasks.push(Task::Resume(lazy, need));
+        pieces
     }
 
     /// Takes up `work`, the work of the value whose computation has just
@@ -2764,7 +2777,6 @@ impl Machine<'_> {
 /// `try` record them, by `(values, envs, calls)`: up if `up`, otherwise
 /// down. Work cut from a strand records its heights from where it was
 /// cut, and work taken up from where it is put.
-#[cfg(feature = "cut-check")]
 fn rebase(tasks: &mut [Task], (values, envs, calls): (usize, usize, usize), up: bool) {
     let shift = |height: usize, by: usize| if up { height + by } else { height - by };
     for task in tasks {
