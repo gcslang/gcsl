@@ -47,8 +47,8 @@
 //! [`NodeKind::Operation`]: crate::ir::NodeKind::Operation
 
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use gcsl2_diagnostics::Span;
 
@@ -88,10 +88,186 @@ pub enum RawAnswer {
     Value(Value),
     /// A member of `Error`, which the call throws.
     Error(Value),
+    /// A result the host gives later: the strand that needs it stops, and
+    /// its run reports that it waits for the call.
+    Pending(Pending),
+}
+
+/// Identifies a call issued to the host.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct CallId(u64);
+
+impl CallId {
+    /// A call no other has been or will be.
+    pub(crate) fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// A result a host gives later, which it answers a call with. Cheap to
+/// clone, and shared between threads.
+#[derive(Clone)]
+pub struct Pending(Arc<Settle>);
+
+/// The one way to give a [`Pending`] result, from any thread, once.
+/// Dropping it without giving one leaves the result pending for ever.
+pub struct Fulfil(Arc<Settle>);
+
+impl Pending {
+    /// A result to be given later, and the way to give it.
+    pub fn new() -> (Pending, Fulfil) {
+        let settle = Arc::new(Settle::new());
+        (Pending(settle.clone()), Fulfil(settle))
+    }
+
+    /// Whether it has been given.
+    pub fn is_settled(&self) -> bool {
+        self.0.is_settled()
+    }
+
+    /// What it was given, if it has been: a value, or an error.
+    pub(crate) fn answer(&self) -> Option<Result<Value, Value>> {
+        self.0.answer()
+    }
+
+    pub(crate) fn settle(&self) -> &Arc<Settle> {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Pending {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let given = if self.is_settled() {
+            "given"
+        } else {
+            "not given"
+        };
+        write!(f, "Pending({given})")
+    }
+}
+
+impl Fulfil {
+    /// Gives the result: the call's value.
+    pub fn value(self, value: Value) {
+        self.0.settle(Some(Ok(value)));
+    }
+
+    /// Gives the result: a member of `Error`, which the call throws.
+    pub fn error(self, error: Value) {
+        self.0.settle(Some(Err(error)));
+    }
+}
+
+/// Something a run can wait for, which settles once: a pending result,
+/// given, or a call a host's callback is answering, answered.
+pub(crate) struct Settle {
+    state: Mutex<Settling>,
+}
+
+enum Settling {
+    /// Not settled: what to call when it is.
+    Waiting(Vec<Box<dyn FnOnce() + Send>>),
+    /// Settled, with the result given, if it is a result.
+    Settled(Option<Result<Value, Value>>),
+}
+
+impl Settle {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new(Settling::Waiting(Vec::new())),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Settling> {
+        // Held only to read or replace the state, which cannot panic, so
+        // never poisoned.
+        self.state
+            .lock()
+            .expect("a settling's lock is never poisoned")
+    }
+
+    pub(crate) fn is_settled(&self) -> bool {
+        matches!(*self.lock(), Settling::Settled(_))
+    }
+
+    fn answer(&self) -> Option<Result<Value, Value>> {
+        match &*self.lock() {
+            Settling::Settled(answer) => answer.clone(),
+            Settling::Waiting(_) => None,
+        }
+    }
+
+    /// Settles it, with `answer`, and calls what waits for it, outside the
+    /// lock. Settling it again does nothing.
+    pub(crate) fn settle(&self, answer: Option<Result<Value, Value>>) {
+        let waiting = {
+            let mut state = self.lock();
+            match &mut *state {
+                Settling::Settled(_) => return,
+                Settling::Waiting(waiting) => {
+                    let waiting = std::mem::take(waiting);
+                    *state = Settling::Settled(answer);
+                    waiting
+                }
+            }
+        };
+        for wake in waiting {
+            wake();
+        }
+    }
+
+    /// Calls `wake` once it is settled: at once, if it is.
+    pub(crate) fn on_settled(&self, wake: Box<dyn FnOnce() + Send>) {
+        {
+            let mut state = self.lock();
+            if let Settling::Waiting(waiting) = &mut *state {
+                waiting.push(wake);
+                return;
+            }
+        }
+        wake();
+    }
+}
+
+/// What a run that stopped waits for: a call whose result is not given, or
+/// whose callback is still answering it, and what needed it.
+pub struct RawDemand {
+    /// The call.
+    pub call: CallId,
+    /// What needed its result, innermost first: the steps a failure there
+    /// would have in its trace.
+    pub chain: Vec<TraceStep>,
+    pub(crate) settle: Arc<Settle>,
+}
+
+impl RawDemand {
+    /// Whether the call is settled, so that stepping the run again can go
+    /// on past it.
+    pub fn is_settled(&self) -> bool {
+        self.settle.is_settled()
+    }
+
+    /// Calls `wake` once the call is settled: at once, if it is. On the
+    /// thread that settles it.
+    pub fn on_settled(&self, wake: impl FnOnce() + Send + 'static) {
+        self.settle.on_settled(Box::new(wake));
+    }
+}
+
+impl fmt::Debug for RawDemand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RawDemand")
+            .field("call", &self.call)
+            .field("chain", &self.chain)
+            .field("settled", &self.is_settled())
+            .finish()
+    }
 }
 
 /// A call of an operation, as it is issued to the host.
 pub struct RawCall<'c> {
+    pub(crate) id: CallId,
     pub(crate) op: OpId,
     pub(crate) operation: &'c Operation,
     pub(crate) args: &'c [LazyValue],
@@ -102,6 +278,11 @@ pub struct RawCall<'c> {
 }
 
 impl RawCall<'_> {
+    /// Which call it is, as a demand for its result names it.
+    pub fn id(&self) -> CallId {
+        self.id
+    }
+
     /// The operation, in its program's table.
     pub fn op(&self) -> OpId {
         self.op
@@ -473,7 +654,7 @@ pub(crate) mod tests {
     /// A host that answers with `answer`, and records each call.
     pub(crate) struct Host {
         needs: Vec<Vec<Need>>,
-        answer: Box<Answer>,
+        answer: Arc<Answer>,
         calls: Mutex<Vec<String>>,
     }
 
@@ -486,7 +667,16 @@ pub(crate) mod tests {
         ) -> Arc<Self> {
             Arc::new(Self {
                 needs,
-                answer: Box::new(answer),
+                answer: Arc::new(answer),
+                calls: Mutex::new(Vec::new()),
+            })
+        }
+
+        /// A host that answers as this one does, with no calls recorded.
+        pub(crate) fn again(&self) -> Arc<Self> {
+            Arc::new(Self {
+                needs: self.needs.clone(),
+                answer: self.answer.clone(),
                 calls: Mutex::new(Vec::new()),
             })
         }
@@ -524,12 +714,106 @@ pub(crate) mod tests {
         }
     }
 
-    /// The outcome of a run of `program` with `host`: its value, or its
-    /// failure's kind.
+    /// A host that answers each call as `inner` does, but later: with a
+    /// pending result, given only when [`Deferred::give`] is called.
+    pub(crate) struct Deferred {
+        inner: Arc<Host>,
+        kept: Mutex<Vec<(Fulfil, RawAnswer)>>,
+    }
+
+    impl Deferred {
+        pub(crate) fn new(inner: Arc<Host>) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                kept: Mutex::new(Vec::new()),
+            })
+        }
+
+        /// Gives every result not yet given, and returns how many.
+        pub(crate) fn give(&self) -> usize {
+            let kept = std::mem::take(&mut *self.kept.lock().unwrap());
+            let given = kept.len();
+            for (fulfil, answer) in kept {
+                match answer {
+                    RawAnswer::Value(value) => fulfil.value(value),
+                    RawAnswer::Error(error) => fulfil.error(error),
+                    RawAnswer::Pending(_) => unreachable!("the tests' hosts answer at once"),
+                }
+            }
+            given
+        }
+    }
+
+    impl Issue for Deferred {
+        fn needs(&self, op: OpId) -> Vec<Need> {
+            self.inner.needs(op)
+        }
+
+        fn issue(&self, call: &RawCall<'_>) -> RawAnswer {
+            let answer = self.inner.issue(call);
+            let (pending, fulfil) = Pending::new();
+            self.kept.lock().unwrap().push((fulfil, answer));
+            RawAnswer::Pending(pending)
+        }
+    }
+
+    /// Steps `run` until it finishes, calling `waiting` with what it waits
+    /// for each time it stops. Returns its outcome and how often it
+    /// stopped.
+    pub(crate) fn drive(
+        run: &mut Run,
+        mut waiting: impl FnMut(&[RawDemand]),
+    ) -> (Result<Value, EvalError>, usize) {
+        let mut stops = 0;
+        loop {
+            match run.step() {
+                RunStop::Finished(outcome) => return (outcome, stops),
+                RunStop::Waiting(demands) => {
+                    assert!(!demands.is_empty(), "a run that waits waits for something");
+                    stops += 1;
+                    waiting(&demands);
+                }
+            }
+        }
+    }
+
+    /// An outcome as the ways of running a program are compared: a value
+    /// by its debug form, a failure with its place, its trace and its
+    /// error.
+    pub(crate) fn compared(outcome: &Result<Value, EvalError>) -> String {
+        match outcome {
+            Ok(value) => format!("value {value}"),
+            Err(error) => format!("failure {error:?}"),
+        }
+    }
+
+    /// The outcome of a run of `program` with `host`, answered at once,
+    /// after checking that a run answered with pending results, given only
+    /// once it stops, has the same outcome and issues the same calls.
     pub(crate) fn outcome(program: Program, host: Arc<Host>) -> Result<Value, EvalError> {
-        let graph = Arc::new(Graph::with_operations(program, host));
-        let RunStop::Finished(outcome) = Run::new(graph).step();
-        outcome
+        let program = Arc::new(program);
+        let graph = Arc::new(Graph::with_operations(program.clone(), host.clone()));
+        let (at_once, stops) = drive(&mut Run::new(graph), |_| {
+            panic!("a run whose calls are answered at once never waits")
+        });
+        assert_eq!(stops, 0);
+        let later = Deferred::new(host.again());
+        let graph = Arc::new(Graph::with_operations(program, later.clone()));
+        let (pending, stops) = drive(&mut Run::new(graph), |demands| {
+            assert!(demands.iter().all(|demand| !demand.is_settled()));
+            assert!(later.give() > 0, "a run waits for a call issued");
+            assert!(demands.iter().all(RawDemand::is_settled));
+        });
+        assert_eq!(compared(&pending), compared(&at_once), "answered later");
+        assert_eq!(
+            later.inner.calls(),
+            host.calls(),
+            "the calls answered later"
+        );
+        // One strand, so it stops once for each call it needs, and it
+        // needs each call it issues.
+        assert_eq!(stops, host.calls().len(), "a stop for each call");
+        at_once
     }
 
     fn shown(outcome: Result<Value, EvalError>) -> String {
@@ -848,6 +1132,98 @@ pub(crate) mod tests {
         let host = Host::new(vec![vec![]], |_| RawAnswer::Value(Value::Int(Int::from(7))));
         assert_eq!(shown(outcome(builder.finish(root), host.clone())), "1");
         assert!(host.calls().is_empty());
+    }
+
+    #[test]
+    fn a_run_that_waits_names_the_call_and_what_needed_it() {
+        // `let x = read()`, written at 10, and the program's value `x + 1`,
+        // reading `x` at 20.
+        let mut builder = ProgramBuilder::new();
+        let read = declare(&mut builder, "read", false, vec![], RtType::Int, vec![]);
+        let made = call(&mut builder, SlotRef::local(read), &[], 10);
+        let x = builder.slot(made);
+        let load = builder.add(NodeKind::Load(SlotRef::local(x)), place(20));
+        let one = int(&mut builder, 1);
+        let root = builder.add(
+            NodeKind::Arith(crate::ir::ArithOp::Add, crate::ir::NumKind::Int, load, one),
+            place(30),
+        );
+        let issued = Arc::new(Mutex::new(Vec::new()));
+        let seen = issued.clone();
+        let host = Host::new(vec![vec![]], move |call| {
+            seen.lock().unwrap().push(call.id());
+            RawAnswer::Value(Value::Int(Int::from(1)))
+        });
+        let later = Deferred::new(host);
+        let graph = Arc::new(Graph::with_operations(builder.finish(root), later.clone()));
+        let mut run = Run::new(graph);
+        let RunStop::Waiting(demands) = run.step() else {
+            panic!("the run waits for `read`");
+        };
+        assert_eq!(demands.len(), 1);
+        assert_eq!(demands[0].call, issued.lock().unwrap()[0]);
+        assert_eq!(demands[0].chain, [crate::TraceStep::Value(place(20))]);
+        // Stepping again before the result is given stops again, for the
+        // same call, which is issued once.
+        let RunStop::Waiting(again) = run.step() else {
+            panic!("the run still waits");
+        };
+        assert_eq!(again[0].call, demands[0].call);
+        assert_eq!(again[0].chain, demands[0].chain);
+        let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wake = woken.clone();
+        demands[0].on_settled(move || wake.store(true, std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(later.give(), 1);
+        assert!(woken.load(std::sync::atomic::Ordering::Relaxed));
+        let RunStop::Finished(outcome) = run.step() else {
+            panic!("the run finishes once the result is given");
+        };
+        assert_eq!(shown(outcome), "2");
+        assert_eq!(issued.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_try_waits_for_a_part_of_its_value_that_waits() {
+        // `try { { a = fail("x") } } catch 0`: the `try` settles `a`, which
+        // can fail, before it chooses a side, and so waits for `fail`'s
+        // result, and catches its error, however it is answered.
+        let mut builder = ProgramBuilder::new();
+        builder.set_error_family(ERROR);
+        let fail = declare(
+            &mut builder,
+            "fail",
+            false,
+            vec![RtType::String],
+            RtType::Int,
+            vec![failed_type()],
+        );
+        let root = try_catch(
+            &mut builder,
+            |builder| {
+                let x = string(builder, "x");
+                let made = call(builder, SlotRef { up: 1, slot: fail }, &[x], 10);
+                builder.set_fails(made, true);
+                let a = builder.slot(made);
+                let name: Arc<str> = "a".into();
+                builder.add(
+                    NodeKind::Object(crate::ir::ObjectNode {
+                        shape: Arc::new(crate::value::Shape::new(vec![
+                            crate::value::FieldName::named(name.clone(), name),
+                        ])),
+                        spreads: Vec::new(),
+                        fields: vec![crate::ir::FieldSource::Slot(SlotRef::local(a))],
+                        keys: Vec::new(),
+                        dynamic: Vec::new(),
+                    }),
+                    place(0),
+                )
+            },
+            0,
+        );
+        let host = Host::new(vec![vec![Need::Complete]], |_| {
+            RawAnswer::Error(failed("it failed"))
+        });
+        assert_eq!(shown(outcome(builder.finish(root), host)), "0");
     }
 
     #[test]

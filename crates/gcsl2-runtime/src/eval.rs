@@ -55,7 +55,9 @@ use crate::ir::{
 };
 use crate::key::{Key, KeyFilter};
 use crate::lazy::{Activation, Code, Context, Env, Lazy, RunId, State, capture, catcher, within};
-use crate::operation::{CallKey, LazyValue, Line, Need, RawAnswer, RawCall};
+use crate::operation::{
+    CallId, CallKey, LazyValue, Line, Need, Pending, RawAnswer, RawCall, RawDemand, Settle,
+};
 use crate::types::{RtType, TypeDefKind};
 use crate::value::{FieldName, Function, List, Marked, Object, Range, Shape, Value};
 
@@ -148,6 +150,16 @@ enum Task {
     /// under it: give a value, throw an error, or abort if it does not
     /// fit. `error` says whether the answer is an error.
     Answered { op: OpId, place: Span, error: bool },
+    /// Take the result a host gave later for call `call` of `op`, written
+    /// at `place`, and test it as an answer. The top task of the work of a
+    /// call's answer that waits for the result: the work is taken up only
+    /// once the result is given.
+    Receive {
+        op: OpId,
+        place: Span,
+        call: CallId,
+        pending: Pending,
+    },
     /// Compute every field or item of a value, if it is an object or a
     /// list.
     CompleteValue(Value),
@@ -499,6 +511,17 @@ pub(crate) struct Strand {
 }
 
 impl Strand {
+    /// A strand with nothing to do.
+    fn empty() -> Self {
+        Strand {
+            tasks: Vec::new(),
+            values: Vec::new(),
+            envs: Vec::new(),
+            calls: 0,
+            context: None,
+        }
+    }
+
     /// A strand that computes the value of `graph`'s program in full.
     pub(crate) fn root(graph: &Graph) -> Self {
         let program = &**graph.program();
@@ -524,6 +547,15 @@ impl Strand {
     }
 }
 
+/// Why a run of the evaluator stopped.
+pub(crate) enum Stopped {
+    /// The strand finished, with its value or its failure.
+    Finished(Result<Value, EvalError>),
+    /// The strand must wait for what the demand names: what is left of it,
+    /// below the values it was computing, which hold their own work.
+    Waiting(Strand, RawDemand),
+}
+
 /// Runs a [`Strand`] of a graph's program, which it borrows while it runs.
 pub(crate) struct Machine<'p> {
     graph: &'p Graph,
@@ -543,6 +575,12 @@ pub(crate) struct Machine<'p> {
     /// The main line the ordered calls it issues are numbered on: the
     /// request's that runs it.
     line: Arc<Line>,
+    /// What the strand must stop and wait for, once the task that found
+    /// it has pushed the task that goes on when it is settled.
+    stopping: Option<RawDemand>,
+    /// Suspended values whose wait was found settled, the next to be taken
+    /// up last: see [`Machine::follow`].
+    ready: Vec<Lazy>,
     /// Whether to cut the strand at every value being computed, and take
     /// the work up again, each time a value's computation begins: see
     /// [`cut`].
@@ -584,6 +622,8 @@ impl<'p> Machine<'p> {
             calls,
             context,
             line,
+            stopping: None,
+            ready: Vec::new(),
             #[cfg(feature = "cut-check")]
             cutting,
             #[cfg(feature = "cut-check")]
@@ -605,8 +645,36 @@ impl<'p> Machine<'p> {
         }
     }
 
-    pub(crate) fn run(mut self) -> Result<Value, EvalError> {
+    /// Runs the strand until it finishes.
+    ///
+    /// # Panics
+    ///
+    /// If it waits for a host's result, which only a [`crate::Run`] can.
+    pub(crate) fn run(self) -> Result<Value, EvalError> {
+        match self.run_until_stopped() {
+            Stopped::Finished(outcome) => outcome,
+            Stopped::Waiting(..) => {
+                panic!("an evaluation waited for a host's result: only a `Run` can wait")
+            }
+        }
+    }
+
+    /// Runs the strand until it finishes or must wait. A strand that waits
+    /// is cut at every value it is computing, and what is left of it is
+    /// given back, to be run again once what it waits for is settled.
+    pub(crate) fn run_until_stopped(mut self) -> Stopped {
         loop {
+            if let Some(demand) = self.stopping.take() {
+                self.cut();
+                let strand = Strand {
+                    tasks: std::mem::take(&mut self.tasks),
+                    values: std::mem::take(&mut self.values),
+                    envs: std::mem::take(&mut self.envs),
+                    calls: self.calls,
+                    context: self.context.take(),
+                };
+                return Stopped::Waiting(strand, demand);
+            }
             #[cfg(feature = "cut-check")]
             if std::mem::take(&mut self.cut_due) && self.cutting {
                 self.cut_and_rejoin();
@@ -621,12 +689,14 @@ impl<'p> Machine<'p> {
                     (error, context)
                 }),
             };
-            if let Err((error, context)) = failed {
-                self.unwind(error, &context)?;
+            if let Err((error, context)) = failed
+                && let Err(error) = self.unwind(error, &context)
+            {
+                return Stopped::Finished(Err(error));
             }
         }
         debug_assert_eq!(self.values.len(), 1, "a program computes one value");
-        Ok(self.values.pop().expect("a program computes a value"))
+        Stopped::Finished(Ok(self.values.pop().expect("a program computes a value")))
     }
 
     /// Unwinds the task stack after `error`, raised by code running in
@@ -940,6 +1010,31 @@ impl<'p> Machine<'p> {
             }
             Task::Issue(id, place) => self.issue(id, place),
             Task::Answered { op, place, error } => self.answered(op, place, error)?,
+            Task::Receive {
+                op,
+                place,
+                call,
+                pending,
+            } => match pending.answer() {
+                Some(answer) => self.test_answer(op, place, answer),
+                // Work is taken up once what it waits for is given, so this
+                // is only when another run took it up and set it aside
+                // again since that was seen: wait again.
+                None => {
+                    let demand = RawDemand {
+                        call,
+                        chain: chain(&self.tasks, place),
+                        settle: pending.settle().clone(),
+                    };
+                    self.tasks.push(Task::Receive {
+                        op,
+                        place,
+                        call,
+                        pending,
+                    });
+                    self.stopping = Some(demand);
+                }
+            },
             Task::Resume(lazy, need) => self.force_at(&lazy, need),
             Task::Fill {
                 lazy, values, envs, ..
@@ -1254,8 +1349,10 @@ impl<'p> Machine<'p> {
             return;
         };
         let order = operation.ordered.then(|| self.line.next());
+        let call = CallId::new();
         let tasks = &self.tasks;
         let answer = issue.issue(&RawCall {
+            id: call,
             op,
             operation,
             args,
@@ -1263,9 +1360,41 @@ impl<'p> Machine<'p> {
             place,
             chain: &|| chain(tasks, place),
         });
+        let answer = match answer {
+            RawAnswer::Value(value) => Ok(value),
+            RawAnswer::Error(error) => Err(error),
+            RawAnswer::Pending(pending) => match pending.answer() {
+                Some(answer) => answer,
+                // The answer's work waits for the result: the strand stops,
+                // and is cut, so that the work is kept in the answer.
+                None => {
+                    let demand = RawDemand {
+                        call,
+                        chain: chain(&self.tasks, place),
+                        settle: pending.settle().clone(),
+                    };
+                    self.tasks.push(Task::Receive {
+                        op,
+                        place,
+                        call,
+                        pending,
+                    });
+                    self.stopping = Some(demand);
+                    return;
+                }
+            },
+        };
+        self.test_answer(op, place, answer);
+    }
+
+    /// Tests `answer`, the host's answer to a call of `op` written at
+    /// `place`, against the operation's declaration, and goes on as
+    /// [`Task::Answered`] says.
+    fn test_answer(&mut self, op: OpId, place: Span, answer: Result<Value, Value>) {
+        let operation = self.program.operation(op);
         let (value, ty, error) = match answer {
-            RawAnswer::Value(value) => (value, operation.result.clone(), false),
-            RawAnswer::Error(error) => (error, RtType::union(operation.throws.clone()), true),
+            Ok(value) => (value, operation.result.clone(), false),
+            Err(error) => (error, RtType::union(operation.throws.clone()), true),
         };
         self.tasks.push(Task::Answered { op, place, error });
         self.values.push(value.clone());
@@ -1829,28 +1958,42 @@ impl<'p> Machine<'p> {
                     self.tasks.push(Task::Fail(error));
                 }
             }
-            // Work set aside, taken up here: on top of this strand's own,
-            // in the place of the value's computation.
-            State::Suspended { span, work } => {
-                let work = std::mem::replace(
-                    work,
-                    Box::new(Strand {
-                        tasks: Vec::new(),
-                        values: Vec::new(),
-                        envs: Vec::new(),
-                        calls: 0,
-                        context: None,
-                    }),
-                );
-                *state = State::running(*span, self.run);
-                drop(state);
-                self.begin_computing(lazy, need);
-                // Taking work up is not a computation beginning.
-                #[cfg(feature = "cut-check")]
-                {
-                    self.cut_due = false;
+            // Work set aside, taken up here, on top of this strand's own, in
+            // the place of the value's computation: but only once what it
+            // waits for is settled. Otherwise this strand waits too, for the
+            // call at the end of the chain of values each waiting for the
+            // next.
+            State::Suspended { work, .. } => {
+                let known = self.ready.last().is_some_and(|ready| ready.same(lazy));
+                if known {
+                    self.ready.pop();
+                } else if let Some(wait) = waits_for(work) {
+                    drop(state);
+                    self.ready.clear();
+                    match self.follow(wait) {
+                        Ok(passed) => {
+                            // Each value passed is taken up next, in turn,
+                            // by the top task of the work before: it need
+                            // not be followed again.
+                            self.ready = passed;
+                            self.ready.reverse();
+                            self.take_up_value(lazy, need);
+                        }
+                        Err((call, settle, place, pieces)) => {
+                            self.tasks.push(Task::Resume(lazy.clone(), need));
+                            let steps = pieces.into_iter().rev().flatten();
+                            let chain = chain_of(place, steps.chain(self::steps(&self.tasks)));
+                            self.stopping = Some(RawDemand {
+                                call,
+                                chain,
+                                settle,
+                            });
+                        }
+                    }
+                    return;
                 }
-                self.take_up(*work);
+                drop(state);
+                self.take_up_value(lazy, need);
             }
             // A value computed from itself, as a function can do through a
             // binding that calls it, fails, once the tasks run. A value
@@ -1871,6 +2014,69 @@ impl<'p> Machine<'p> {
                 }
             }
         }
+    }
+
+    /// Follows what a piece of work waits for, `wait`, through each value
+    /// suspended in turn, to its end: a value that is not suspended, or
+    /// a result. `Ok` if the work can go on: the value is not suspended, or
+    /// the result is given, with the suspended values it passed, in turn.
+    /// Otherwise the call whose result is not given, what settles it, where
+    /// the call is written, and the steps of each piece followed, the first
+    /// followed first.
+    fn follow(&self, mut wait: Wait) -> Result<Vec<Lazy>, FollowedTo> {
+        let mut pieces = Vec::new();
+        let mut passed = Vec::new();
+        loop {
+            let lazy = match wait {
+                Wait::Result {
+                    call,
+                    pending,
+                    place,
+                } => {
+                    if pending.is_settled() {
+                        return Ok(passed);
+                    }
+                    return Err((call, pending.settle().clone(), place, pieces));
+                }
+                Wait::Value(lazy) => lazy,
+            };
+            if lazy.computed().is_some() {
+                return Ok(passed);
+            }
+            let state = lazy.lock();
+            let State::Suspended { work, .. } = &*state else {
+                return Ok(passed);
+            };
+            pieces.push(steps(&work.tasks).collect::<Vec<_>>());
+            let next = waits_for(work);
+            drop(state);
+            passed.push(lazy);
+            match next {
+                Some(next) => wait = next,
+                None => return Ok(passed),
+            }
+        }
+    }
+
+    /// Takes up the work of `lazy`, which was suspended and whose wait is
+    /// settled, unless another strand has since: then needs it as anything
+    /// else does. The code at `need`, if given, needs it.
+    fn take_up_value(&mut self, lazy: &Lazy, need: Option<Span>) {
+        let mut state = lazy.lock();
+        let State::Suspended { span, work } = &mut *state else {
+            drop(state);
+            return self.force_at(lazy, need);
+        };
+        let work = std::mem::replace(work, Box::new(Strand::empty()));
+        *state = State::running(*span, self.run);
+        drop(state);
+        self.begin_computing(lazy, need);
+        // Taking work up is not a computation beginning.
+        #[cfg(feature = "cut-check")]
+        {
+            self.cut_due = false;
+        }
+        self.take_up(*work);
     }
 
     fn eval(&mut self, id: NodeId) {
@@ -3124,20 +3330,70 @@ fn thrown(error: Value, span: Span) -> EvalError {
 /// the steps a failure there would have in its trace, as unwinding records
 /// them, innermost first.
 fn chain(tasks: &[Task], place: Span) -> Vec<TraceStep> {
+    chain_of(place, steps(tasks))
+}
+
+/// The steps a failure at `place` would have in its trace, as unwinding
+/// records them from `steps`, innermost first.
+fn chain_of(place: Span, steps: impl IntoIterator<Item = TraceStep>) -> Vec<TraceStep> {
     let mut error = EvalError::new(ErrorKind::Thrown, place);
-    for task in tasks.iter().rev() {
+    for step in steps {
         if error.trace.len() >= MAX_TRACE {
             break;
         }
-        match task {
-            Task::Fill {
-                need: Some(span), ..
-            } => record(&mut error, TraceStep::Value(*span)),
-            Task::Return(span) => record(&mut error, TraceStep::Call(*span)),
-            _ => {}
-        }
+        record(&mut error, step);
     }
     error.trace
+}
+
+/// The steps of a trace that `tasks` hold, from the top: what needed each
+/// value being computed, the value a piece of work cut from a strand needs
+/// next, and each call under way.
+fn steps(tasks: &[Task]) -> impl Iterator<Item = TraceStep> + '_ {
+    tasks.iter().rev().filter_map(|task| match task {
+        Task::Fill {
+            need: Some(span), ..
+        }
+        | Task::Resume(_, Some(span)) => Some(TraceStep::Value(*span)),
+        Task::Return(span) => Some(TraceStep::Call(*span)),
+        _ => None,
+    })
+}
+
+/// What a piece of work cut from a strand waits for before it can go on:
+/// the value its top task needs, or the result its top task receives.
+/// `None` if it waits for nothing.
+fn waits_for(work: &Strand) -> Option<Wait> {
+    match work.tasks.last()? {
+        Task::Resume(lazy, _) => Some(Wait::Value(lazy.clone())),
+        Task::Receive {
+            call,
+            pending,
+            place,
+            ..
+        } => Some(Wait::Result {
+            call: *call,
+            pending: pending.clone(),
+            place: *place,
+        }),
+        _ => None,
+    }
+}
+
+/// Where a chain of work waiting ends, when it ends at a result not
+/// given: see [`Machine::follow`].
+type FollowedTo = (CallId, Arc<Settle>, Span, Vec<Vec<TraceStep>>);
+
+/// What a piece of work cut from a strand waits for.
+enum Wait {
+    /// A value, which may itself wait.
+    Value(Lazy),
+    /// The result a host gives later for a call, written at `place`.
+    Result {
+        call: CallId,
+        pending: Pending,
+        place: Span,
+    },
 }
 
 /// Records `step` in `error`'s trace, unless the trace is full, or the

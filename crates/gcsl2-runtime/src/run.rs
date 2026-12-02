@@ -3,15 +3,22 @@
 //! A [`Run`] owns its work and its main line, so that it can be kept
 //! between steps and moved between threads: see
 //! `docs/design/effects-and-requests.md`, section 3. A step runs the work
-//! on the calling thread until it finishes. Every operation is answered at
-//! once, by the graph's [`Issue`](crate::Issue), on that thread.
+//! on the calling thread until it finishes, or until it needs a result a
+//! host has not given yet. Every call is issued to the graph's
+//! [`Issue`](crate::Issue) on that thread, which answers at once, perhaps
+//! with a [`Pending`](crate::Pending) result.
+//!
+//! A run that waits has been cut at every value it was computing, so that
+//! each value holds its own work, which any run that needs the value takes
+//! up once what it waits for is settled. The run keeps only what is below
+//! them. Stepping it again takes the lowest value up, if it can.
 
 use std::sync::Arc;
 
 use crate::error::EvalError;
-use crate::eval::{Machine, Strand};
+use crate::eval::{Machine, Stopped, Strand};
 use crate::graph::Graph;
-use crate::operation::Line;
+use crate::operation::{Line, RawDemand};
 use crate::value::Value;
 
 /// A request into a program's graph: what it computes, and the main line
@@ -26,6 +33,9 @@ pub struct Run {
 /// Why a step of a [`Run`] stopped.
 #[derive(Debug)]
 pub enum RunStop {
+    /// The run must wait for these calls: step it again once one is
+    /// settled. Stepping it before only stops it again.
+    Waiting(Vec<RawDemand>),
     /// The run finished, with its value computed in full, or failed.
     Finished(Result<Value, EvalError>),
 }
@@ -51,6 +61,12 @@ impl Run {
             .take()
             .expect("a run that has finished is not stepped again");
         let machine = Machine::resume(&self.graph, strand, self.line.clone(), false);
-        RunStop::Finished(machine.run())
+        match machine.run_until_stopped() {
+            Stopped::Finished(outcome) => RunStop::Finished(outcome),
+            Stopped::Waiting(strand, demand) => {
+                self.strand = Some(strand);
+                RunStop::Waiting(vec![demand])
+            }
+        }
     }
 }

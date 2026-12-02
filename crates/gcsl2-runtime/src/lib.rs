@@ -31,7 +31,9 @@ pub use int::{Int, MAX_INT_BITS};
 pub use key::{Key, KeyFilter, written_name};
 #[cfg(feature = "count-cells")]
 pub use lazy::count;
-pub use operation::{Issue, LazyValue, LineId, Need, Order, RawAnswer, RawCall};
+pub use operation::{
+    CallId, Fulfil, Issue, LazyValue, LineId, Need, Order, Pending, RawAnswer, RawCall, RawDemand,
+};
 pub use run::{Run, RunStop};
 pub use value::{FieldName, Function, List, Mark, MarkId, Marked, Object, Range, Shape, Value};
 
@@ -53,7 +55,15 @@ mod tests {
         assert_send_sync::<Program>();
         assert_send_sync::<EvalError>();
         assert_send_sync::<Graph>();
+        assert_send_sync::<Pending>();
+        assert_send_sync::<RawDemand>();
+        assert_send::<Fulfil>();
+        // A run is stepped by one thread at a time, and can move between
+        // them between steps.
+        assert_send::<Run>();
     }
+
+    fn assert_send<T: Send>() {}
 
     fn file() -> FileId {
         SourceMap::new().add("test", "")
