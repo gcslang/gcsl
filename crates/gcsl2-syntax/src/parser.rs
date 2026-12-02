@@ -109,6 +109,8 @@ pub(crate) fn parse(
         builder: GreenNodeBuilder::new(),
         diagnostics: Vec::new(),
         depth: 0,
+        brackets: Brackets::match_up(tokens),
+        open: [0; CLOSERS.len()],
         closer: None,
         lines_matter: true,
         no_block: false,
@@ -135,6 +137,11 @@ struct Parser<'t> {
     diagnostics: Vec<Diagnostic>,
     /// How many expressions enclose the one being parsed.
     depth: u32,
+    /// Which bracket closes which, as a first pass over the tokens found.
+    brackets: Brackets,
+    /// How many brackets are open, by the kind that closes them, as
+    /// [`CLOSERS`] lists them.
+    open: [u32; CLOSERS.len()],
     /// The bracket that closes the innermost one open, if any.
     closer: Option<SyntaxKind>,
     /// Whether a line break can end what is being parsed: true at the top
@@ -169,6 +176,100 @@ struct TypeArgs {
     /// The brackets open where the reading is, innermost last, each with
     /// its place in `opens` if it is a `<`.
     open: Vec<Option<usize>>,
+}
+
+/// The tokens that close a bracket the parser opens, each at its place in
+/// [`Parser::open`]. `>` closes the types given to a name, as in
+/// `List<Int>`.
+const CLOSERS: [SyntaxKind; 5] = [
+    SyntaxKind::RParen,
+    SyntaxKind::RBracket,
+    SyntaxKind::RBrace,
+    SyntaxKind::InterpClose,
+    SyntaxKind::Gt,
+];
+
+/// Where `closer` is in [`CLOSERS`].
+fn closer_slot(closer: SyntaxKind) -> Option<usize> {
+    CLOSERS.iter().position(|&kind| kind == closer)
+}
+
+/// The token that closes the bracket `opening` opens.
+fn closer_of(opening: SyntaxKind) -> SyntaxKind {
+    match opening {
+        SyntaxKind::LParen => SyntaxKind::RParen,
+        SyntaxKind::LBracket => SyntaxKind::RBracket,
+        SyntaxKind::LBrace => SyntaxKind::RBrace,
+        _ => SyntaxKind::InterpClose,
+    }
+}
+
+/// What a first pass over the tokens finds of their brackets: which token
+/// closes each.
+///
+/// A closing bracket closes the innermost open one if it is of its kind,
+/// and otherwise the innermost open one that is, which leaves those inside
+/// that one unclosed. A closing bracket of a kind that none open closes
+/// nothing. The lexer has matched each interpolation already, so a bracket
+/// inside one closes nothing outside it. `<` is not matched here: what
+/// closes it depends on where it is, and [`Parser::read_type_args`] finds
+/// it.
+struct Brackets {
+    /// For each token that opens a bracket, the index of the token that
+    /// closes it, if one does; for every other token, `u32::MAX`.
+    closes: Vec<u32>,
+}
+
+impl Brackets {
+    fn match_up(tokens: &[Token]) -> Self {
+        let mut closes = vec![u32::MAX; tokens.len()];
+        // The brackets open, innermost last: each one's token's index, and
+        // what closes it.
+        let mut open: Vec<(usize, SyntaxKind)> = Vec::new();
+        // How many of each are open, since the innermost interpolation;
+        // and how many were, outside each interpolation open.
+        let mut counts = [0u32; CLOSERS.len()];
+        let mut outside = Vec::new();
+        for (index, token) in tokens.iter().enumerate() {
+            match token.kind {
+                kind if is_opening(kind) => {
+                    let closer = closer_of(kind);
+                    if kind == SyntaxKind::InterpOpen {
+                        outside.push(std::mem::take(&mut counts));
+                    }
+                    open.push((index, closer));
+                    counts[closer_slot(closer).expect("a closer")] += 1;
+                }
+                kind if is_closing(kind) => {
+                    let slot = closer_slot(kind).expect("a closer");
+                    if counts[slot] == 0 {
+                        continue;
+                    }
+                    while let Some((at, closer)) = open.pop() {
+                        counts[closer_slot(closer).expect("a closer")] -= 1;
+                        if closer == kind {
+                            closes[at] = u32::try_from(index).expect("fewer tokens than bytes");
+                            break;
+                        }
+                    }
+                    if kind == SyntaxKind::InterpClose {
+                        counts = outside.pop().expect("an interpolation is open");
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self { closes }
+    }
+
+    /// The index of the token that closes the bracket token `index` opens,
+    /// if one does.
+    fn closer_of(&self, index: usize) -> Option<usize> {
+        self.closes
+            .get(index)
+            .filter(|&&at| at != u32::MAX)
+            .map(|&at| at as usize)
+    }
 }
 
 /// A significant token ahead of the parser, as [`Parser::ahead`] reads
@@ -625,6 +726,7 @@ impl Parser<'_> {
             match self.current() {
                 SyntaxKind::Eof => break,
                 kind if Some(kind) == self.closer => break,
+                _ if self.bracket_ends() => break,
                 SyntaxKind::Semicolon => {
                     self.bump();
                     continue;
@@ -708,31 +810,17 @@ impl Parser<'_> {
     }
 
     /// Wraps the rest of the statement in an error node: up to a separator
-    /// or the end of the block, passing over anything in brackets.
+    /// or the end of the block, passing over anything in brackets that are
+    /// closed. A bracket that is not ends at the end of its line.
     fn skip_rest_of_statement(&mut self) {
         self.start(SyntaxKind::Error);
-        let mut nesting = 0u32;
         loop {
-            let kind = self.current();
-            if kind == SyntaxKind::Eof {
-                break;
+            match self.current() {
+                SyntaxKind::Eof | SyntaxKind::Semicolon => break,
+                kind if is_closing(kind) || Some(kind) == self.closer => break,
+                _ if self.line_break_before() => break,
+                _ => self.bump_bracketed(),
             }
-            if nesting == 0
-                && (kind == SyntaxKind::Semicolon
-                    || Some(kind) == self.closer
-                    || self.line_break_before())
-            {
-                break;
-            }
-            if is_opening(kind) {
-                nesting += 1;
-            } else if is_closing(kind) {
-                if nesting == 0 {
-                    break;
-                }
-                nesting -= 1;
-            }
-            self.bump();
         }
         self.finish();
     }
@@ -2870,6 +2958,7 @@ impl Parser<'_> {
             }
             K::Eof => None,
             kind if Some(kind) == self.closer => None,
+            _ if self.bracket_ends() => None,
             _ => self.skip_to_operand(),
         }
     }
@@ -3020,7 +3109,8 @@ impl Parser<'_> {
             let stops = next == SyntaxKind::Eof
                 || Some(next) == self.closer
                 || starts_expression(next)
-                || (self.lines_matter && self.line_break_before());
+                || (self.lines_matter && self.line_break_before())
+                || self.bracket_ends();
             if stops {
                 break;
             }
@@ -3146,10 +3236,20 @@ impl Parser<'_> {
         let open = self.current_range();
         self.start(SyntaxKind::Interpolation);
         self.bump();
+        // An interpolation the lexer closes is followed by the string's
+        // text, so nothing but its own closer can end it: the brackets
+        // outside it do not count inside it.
+        let sealed = self.brackets.closer_of(self.index - 1).is_some();
+        let outer = if sealed {
+            std::mem::take(&mut self.open)
+        } else {
+            self.open
+        };
         let inner = self.bracketed(SyntaxKind::InterpClose, false, |parser| {
             parser.nested(|parser| parser.expression(0))
         });
         if self.too_deep {
+            self.open = outer;
             self.finish();
             return inner.unwrap_or(0) + 1;
         }
@@ -3163,6 +3263,7 @@ impl Parser<'_> {
             });
         }
         self.close(open, SyntaxKind::InterpClose);
+        self.open = outer;
         self.finish();
         inner.unwrap_or(0) + 1
     }
@@ -3428,6 +3529,7 @@ impl Parser<'_> {
             while !parser.too_deep {
                 match parser.current() {
                     K::Eof | K::RBrace => break,
+                    _ if parser.bracket_ends() => break,
                     K::Semicolon => parser.bump(),
                     K::Comma => {
                         let span = parser.current_span();
@@ -3605,6 +3707,7 @@ impl Parser<'_> {
             match self.current() {
                 K::Eof => break,
                 kind if Some(kind) == self.closer => break,
+                _ if self.bracket_ends() => break,
                 K::Semicolon => {
                     self.bump();
                     continue;
@@ -3932,6 +4035,7 @@ impl Parser<'_> {
                 while !parser.too_deep {
                     match parser.current() {
                         K::Eof | K::RBrace => break,
+                        _ if parser.bracket_ends() => break,
                         K::Semicolon => parser.bump(),
                         K::LBracket => {
                             deepest = deepest.max(parser.object_type_rest());
@@ -4089,15 +4193,53 @@ impl Parser<'_> {
         parse: impl FnOnce(&mut Self) -> T,
     ) -> T {
         let outer = (self.closer, self.lines_matter, self.no_block, self.in_index);
+        let slot = closer_slot(closer).expect("a bracket's closer");
         self.closer = Some(closer);
         self.lines_matter = lines_matter;
         self.no_block = false;
         self.in_index = false;
         self.depth += 1;
+        self.open[slot] += 1;
         let result = parse(self);
+        self.open[slot] -= 1;
         self.depth -= 1;
         (self.closer, self.lines_matter, self.no_block, self.in_index) = outer;
         result
+    }
+
+    /// Whether the next token closes a bracket that encloses the innermost
+    /// one, which `closer` closes, if any: then the innermost is left
+    /// unclosed, and the token is left for the bracket it closes. `>` is
+    /// an operator too, so it ends nothing it does not close.
+    fn closes_enclosing(&self, closer: Option<SyntaxKind>) -> bool {
+        let kind = self.current();
+        is_closing(kind)
+            && Some(kind) != closer
+            && closer_slot(kind).is_some_and(|slot| self.open[slot] > 0)
+    }
+
+    /// Whether the next token ends the innermost open bracket, though it
+    /// does not close it.
+    fn bracket_ends(&self) -> bool {
+        self.closes_enclosing(self.closer)
+    }
+
+    /// Adds tokens to the open node up to and including the one at
+    /// `index`.
+    fn bump_through(&mut self, index: usize) {
+        while self.index <= index {
+            self.bump_any();
+        }
+    }
+
+    /// Adds the next token, after trivia, to the open node, and if it
+    /// opens a bracket that is closed, everything to its closer.
+    fn bump_bracketed(&mut self) {
+        self.skip_trivia();
+        match self.brackets.closer_of(self.index) {
+            Some(close) => self.bump_through(close),
+            None => self.bump_any(),
+        }
     }
 
     /// `(expression)`, or `(expression: Type)`, which gives the expression
@@ -4176,22 +4318,20 @@ impl Parser<'_> {
         self.report_with(|p| {
             Diagnostic::error(message, span).with_label(p.span(open), "to close this")
         });
-        if kind == SyntaxKind::Eof {
+        if kind == SyntaxKind::Eof || self.closes_enclosing(Some(closer)) {
             return;
         }
 
-        // Skip to the bracket that closes this one, passing over others.
+        // Skip to the bracket that closes this one, passing over others,
+        // unless what this one is in ends first.
         self.start(SyntaxKind::Error);
-        let mut nesting = 0u32;
         loop {
             match self.current() {
                 SyntaxKind::Eof => break,
-                kind if kind == closer && nesting == 0 => break,
-                kind if is_opening(kind) => nesting += 1,
-                kind if is_closing(kind) => nesting = nesting.saturating_sub(1),
-                _ => {}
+                kind if kind == closer => break,
+                _ if self.closes_enclosing(Some(closer)) => break,
+                _ => self.bump_bracketed(),
             }
-            self.bump();
         }
         self.finish();
         if self.current() == closer {
