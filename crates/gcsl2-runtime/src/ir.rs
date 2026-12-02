@@ -2664,16 +2664,20 @@ impl ProgramBuilder {
         let mut walk = 0;
         loop {
             let mut changed = false;
+            // Whether anything read what a body not done yet in this pass
+            // reads. If nothing did, each body was done after every body
+            // whose reads it read, so this pass found them all.
+            let mut early = false;
             for index in (0..self.bodies.len()).rev() {
                 let mut captures = Vec::with_capacity(self.bodies[index].initializers.len());
                 for initializer in self.bodies[index].initializers.clone() {
                     walk += 1;
-                    captures.push(self.reads(initializer, walk, &mut visited));
+                    captures.push(self.reads(initializer, index, (walk, &mut visited), &mut early));
                 }
                 let entry = match entries[index] {
                     Some(entry) => {
                         walk += 1;
-                        self.reads(entry, walk, &mut visited)
+                        self.reads(entry, index, (walk, &mut visited), &mut early)
                     }
                     // A body whose loop was not kept, which never runs, or
                     // the root of a fragment other than the entry, whose
@@ -2698,6 +2702,8 @@ impl ProgramBuilder {
                 // and the search repeats until nothing changes.
                 let body = &self.bodies[index];
                 if let Some(lambda) = body.instance_of {
+                    // Its lambda is begun before it, so is not done yet.
+                    early = true;
                     outer.extend(self.bodies[lambda.index()].outer.iter());
                 }
                 for instance in &body.instances {
@@ -2711,16 +2717,24 @@ impl ProgramBuilder {
                 body.entry = entry;
                 body.outer = outer.into();
             }
-            if !functions || !changed {
+            if !functions || !changed || !early {
                 break;
             }
         }
     }
 
-    /// The slots the code from `node` can read, sorted. Every body inside
-    /// `node`'s has had its captures found. `walk` numbers this walk, and
-    /// `visited` records the walk each node was last visited in.
-    fn reads(&self, node: NodeId, walk: u32, visited: &mut [u32]) -> Box<[SlotRef]> {
+    /// The slots the code from `node`, of body `current`, can read, sorted.
+    /// Every body inside `node`'s has had its captures found. `walk`
+    /// numbers this walk, and `visited` records the walk each node was
+    /// last visited in. Sets `early` if it read what a function of a body
+    /// not after `current` reads, which may not be found yet.
+    fn reads(
+        &self,
+        node: NodeId,
+        current: usize,
+        (walk, visited): (u32, &mut [u32]),
+        early: &mut bool,
+    ) -> Box<[SlotRef]> {
         let mut slots = Vec::new();
         let mut stack = vec![node];
         while let Some(node) = stack.pop() {
@@ -2753,6 +2767,9 @@ impl ProgramBuilder {
                     slots.extend(&self.bodies[node.body.index()].outer);
                 }
                 NodeKind::Closure { body, up, this, .. } => {
+                    // A body not after the one being done is not done yet
+                    // in this pass.
+                    *early |= body.index() <= current;
                     slots.extend(self.bodies[body.index()].outer.iter().map(|slot| SlotRef {
                         up: slot.up + up,
                         slot: slot.slot,
