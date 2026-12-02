@@ -12,11 +12,34 @@
 //! each value holds its own work, which any run that needs the value takes
 //! up once what it waits for is settled. The run keeps only what is below
 //! them. Stepping it again takes the lowest value up, if it can.
+//!
+//! # Strands
+//!
+//! A run reports every result it has found that it needs, all at once, so
+//! that a host can work on them together. When its strand stops, the run
+//! computes each value that strand will certainly need when it goes on, on
+//! a strand of its own, in turn on the same thread: the parts of a value it
+//! is computing in full, and the arguments a host needs before it issues a
+//! call. Each may stop too, for another result, and find more such values.
+//! So `link([compile(a), compile(b), compile(c)])` stops once, needing all
+//! three.
+//!
+//! A strand of its own is only begun once the run's strand has stopped, and
+//! been cut, so that no value is being computed on this thread when it
+//! runs. What it computes stays in the values, as a value's work does,
+//! however it ends: its outcome is not kept, and the strand is let go
+//! when it stops. A value computed in full on it fails, or is computed,
+//! there, and the run's strand gives that failure where it needs the value,
+//! in the value's own context, as it would a value it found failed. The
+//! next step finds again what the run's strand will need, from what it then
+//! waits for, so nothing is kept between steps but the run's own strand.
+//! See `docs/design/effects-and-requests.md`, "What a strand is".
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::error::EvalError;
-use crate::eval::{Machine, Stopped, Strand};
+use crate::eval::{Machine, Needed, Stopped, Strand};
 use crate::graph::Graph;
 use crate::operation::{Line, RawDemand};
 use crate::value::Value;
@@ -44,8 +67,9 @@ impl Drop for Run {
 /// Why a step of a [`Run`] stopped.
 #[derive(Debug)]
 pub enum RunStop {
-    /// The run must wait for these calls: step it again once one is
-    /// settled. Stepping it before only stops it again.
+    /// The run must wait for these calls: every one it has found that it
+    /// needs, what its own strand waits for first. Step it again once one
+    /// is settled. Stepping it before only stops it again.
     Waiting(Vec<RawDemand>),
     /// The run finished, with its value computed in full, or failed.
     Finished(Result<Value, EvalError>),
@@ -74,9 +98,35 @@ impl Run {
         let machine = Machine::resume(&self.graph, strand, self.line.clone(), false);
         match machine.run_until_stopped() {
             Stopped::Finished(outcome) => RunStop::Finished(outcome),
-            Stopped::Waiting(strand, demand) => {
+            Stopped::Waiting(strand, demand, needed) => {
                 self.strand = Some(strand);
-                RunStop::Waiting(vec![demand])
+                let mut demands = vec![demand];
+                self.help(needed, &mut demands);
+                RunStop::Waiting(demands)
+            }
+        }
+    }
+
+    /// Computes each value of `needed`, the values the run's strand will
+    /// need, on a strand of its own, and each value those strands will need
+    /// when they stop, adding to `demands` each call one waits for that is
+    /// not there already.
+    fn help(&self, mut needed: Vec<Needed>, demands: &mut Vec<RawDemand>) {
+        let mut begun = HashSet::new();
+        let mut next = 0;
+        while let Some(wanted) = needed.get(next) {
+            next += 1;
+            if wanted.lazy.computed().is_some() || !begun.insert(wanted.lazy.address()) {
+                continue;
+            }
+            let machine = Machine::needing(&self.graph, wanted.clone(), self.line.clone());
+            // A strand that finishes, or fails, leaves what it computed in
+            // the values; one that stops leaves its work in them.
+            if let Stopped::Waiting(_, demand, more) = machine.run_until_stopped() {
+                if demands.iter().all(|known| known.call != demand.call) {
+                    demands.push(demand);
+                }
+                needed.extend(more);
             }
         }
     }

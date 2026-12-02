@@ -810,9 +810,9 @@ pub(crate) mod tests {
             host.calls(),
             "the calls answered later"
         );
-        // One strand, so it stops once for each call it needs, and it
-        // needs each call it issues.
-        assert_eq!(stops, host.calls().len(), "a stop for each call");
+        // It stops at most once for each call it issues: more than one when
+        // strands of its own find several it needs.
+        assert!(stops <= host.calls().len(), "at most a stop for each call");
         let ways = ["the first", "the second"];
         for (way, outcome) in ways.iter().zip(on_threads(&program, &host)) {
             assert_eq!(
@@ -1283,6 +1283,134 @@ pub(crate) mod tests {
             RawAnswer::Error(failed("it failed"))
         });
         assert_eq!(shown(outcome(builder.finish(root), host)), "0");
+    }
+
+    /// `link([compile("a"), compile("b"), compile("c")])`, with `compile`
+    /// and `link` unordered and needing their arguments in full, and a host
+    /// that answers `compile(x)` with `"x.o"` and `link` with its list's
+    /// items joined. If `in_slot`, the call is `let x`, read at 30.
+    fn link_of_three(in_slot: bool) -> (Program, Arc<Host>) {
+        let mut builder = ProgramBuilder::new();
+        let compile = declare(
+            &mut builder,
+            "compile",
+            false,
+            vec![RtType::String],
+            RtType::String,
+            vec![],
+        );
+        let link = declare(
+            &mut builder,
+            "link",
+            false,
+            vec![RtType::List(Arc::new(RtType::String))],
+            RtType::String,
+            vec![],
+        );
+        let objects: Vec<NodeId> = ["a", "b", "c"]
+            .iter()
+            .enumerate()
+            .map(|(at, source)| {
+                let source = string(&mut builder, source);
+                call(
+                    &mut builder,
+                    SlotRef::local(compile),
+                    &[source],
+                    10 + at as u32,
+                )
+            })
+            .collect();
+        let objects = list(&mut builder, &objects);
+        let mut root = call(&mut builder, SlotRef::local(link), &[objects], 20);
+        if in_slot {
+            let x = builder.slot(root);
+            root = builder.add(NodeKind::Load(SlotRef::local(x)), place(30));
+        }
+        let host = Host::new(vec![vec![Need::Complete]; 2], |call| {
+            let text = |value: &Value| match value {
+                Value::String(text) => text.to_string(),
+                _ => unreachable!("the program gives strings"),
+            };
+            let made = match &call.args()[0].value().unwrap() {
+                Value::List(objects) => objects
+                    .items()
+                    .iter()
+                    .map(|object| text(object.computed().unwrap()))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                source => format!("{}.o", text(source)),
+            };
+            RawAnswer::Value(Value::String(made.into()))
+        });
+        (builder.finish(root), host)
+    }
+
+    #[test]
+    fn a_run_reports_every_call_its_arguments_wait_for_at_once() {
+        // Found on the run's own strand, and the second time, in the work
+        // of `x`, set aside.
+        for in_slot in [false, true] {
+            reports_every_call_its_arguments_wait_for(in_slot);
+        }
+    }
+
+    fn reports_every_call_its_arguments_wait_for(in_slot: bool) {
+        let (program, host) = link_of_three(in_slot);
+        let later = Deferred::new(host.again());
+        let graph = Arc::new(Graph::with_operations(program, later.clone()));
+        let mut run = Run::new(graph);
+        let RunStop::Waiting(demands) = run.step() else {
+            panic!("the run waits for the three calls of `compile`");
+        };
+        assert_eq!(demands.len(), 3);
+        assert_eq!(
+            later.inner.calls(),
+            [r#"compile("a")"#, r#"compile("b")"#, r#"compile("c")"#]
+        );
+        // Each demand is for another of them, and says what needed it: the
+        // call of `link`, as a failure of it would, though two were found
+        // on strands of their own.
+        let mut calls: Vec<CallId> = demands.iter().map(|demand| demand.call).collect();
+        calls.dedup();
+        assert_eq!(calls.len(), 3);
+        let mut chain = vec![crate::TraceStep::Call(place(20))];
+        if in_slot {
+            chain.push(crate::TraceStep::Value(place(30)));
+        }
+        for demand in &demands {
+            assert_eq!(demand.chain, chain);
+        }
+        // Stepped again before any is given, it stops again for all three.
+        let RunStop::Waiting(again) = run.step() else {
+            panic!("the run still waits");
+        };
+        let calls = |demands: &[RawDemand]| -> Vec<CallId> {
+            demands.iter().map(|demand| demand.call).collect()
+        };
+        assert_eq!(calls(&again), calls(&demands));
+        for demand in &again {
+            assert_eq!(demand.chain, chain, "the chain found the second time");
+        }
+        assert_eq!(later.give(), 3);
+        let RunStop::Waiting(last) = run.step() else {
+            panic!("the run waits for `link`");
+        };
+        assert_eq!(last.len(), 1);
+        assert_eq!(later.give(), 1);
+        let RunStop::Finished(outcome) = run.step() else {
+            panic!("the run finishes");
+        };
+        assert_eq!(shown(outcome), r#""a.o b.o c.o""#);
+        // The same as when every call is answered at once, and on threads.
+        assert_eq!(
+            shown(outcome_of(link_of_three(in_slot))),
+            r#""a.o b.o c.o""#
+        );
+    }
+
+    /// [`outcome`] of a program and its host.
+    fn outcome_of((program, host): (Program, Arc<Host>)) -> Result<Value, EvalError> {
+        outcome(program, host)
     }
 
     #[test]

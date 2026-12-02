@@ -182,6 +182,9 @@ enum Task {
     CompleteValue(Value),
     /// Compute a lazy value in full.
     CompleteLazy(Lazy),
+    /// Compute a lazy value one level, for what computing it does, and
+    /// take it off again: an argument its host needs looked at.
+    Look(Lazy),
     /// Compute in full the value on the top of the value stack, taking it
     /// off.
     CompletePopped,
@@ -597,6 +600,20 @@ impl Strand {
             context: None,
         }
     }
+
+    /// A strand that computes a value another strand certainly needs, as
+    /// far as that strand needs it: see [`Needed`].
+    pub(crate) fn needing(needed: Needed) -> Self {
+        let tasks = if needed.complete {
+            vec![Task::Complete, Task::Force(needed.lazy)]
+        } else {
+            vec![Task::Force(needed.lazy)]
+        };
+        Strand {
+            tasks,
+            ..Strand::empty()
+        }
+    }
 }
 
 /// Why a run of the evaluator stopped.
@@ -604,8 +621,105 @@ pub(crate) enum Stopped {
     /// The strand finished, with its value or its failure.
     Finished(Result<Value, EvalError>),
     /// The strand must wait for what the demand names: what is left of it,
-    /// below the values it was computing, which hold their own work.
-    Waiting(Strand, RawDemand),
+    /// below the values it was computing, which hold their own work; and
+    /// the values it will certainly need once it goes on, which other
+    /// strands can compute meanwhile.
+    Waiting(Strand, RawDemand, Vec<Needed>),
+}
+
+/// A value a strand that stopped will certainly need when it goes on,
+/// unless something before it fails: a part of a value it is computing in
+/// full, or an argument a host needs computed before a call is issued. See
+/// `docs/design/effects-and-requests.md`, "What a strand is".
+#[derive(Clone)]
+pub(crate) struct Needed {
+    pub(crate) lazy: Lazy,
+    /// Whether it is needed in full, or only its own value.
+    pub(crate) complete: bool,
+    /// What needed it, as the steps of a trace would say.
+    pub(crate) below: Below,
+}
+
+/// What needed the work of a strand, beyond its own tasks: for a strand
+/// that computes a value another needs, the steps of a trace below the
+/// value on that strand, innermost first, from `start` of `steps`.
+#[derive(Clone, Default)]
+pub(crate) struct Below {
+    steps: Option<Arc<[TraceStep]>>,
+    start: usize,
+}
+
+impl Below {
+    fn steps(&self) -> impl Iterator<Item = TraceStep> + '_ {
+        self.steps
+            .iter()
+            .flat_map(|steps| steps[self.start..].iter().copied())
+    }
+}
+
+/// What a task says of where a strand is, as the strand's demands and the
+/// values it will need are found: see [`marks`].
+enum Mark {
+    /// A step of a trace.
+    Step(TraceStep),
+    /// A value it will certainly need, in full or only its own value.
+    Needed(Lazy, bool),
+}
+
+impl Mark {
+    fn step(&self) -> Option<TraceStep> {
+        match self {
+            Mark::Step(step) => Some(*step),
+            Mark::Needed(..) => None,
+        }
+    }
+}
+
+/// What `tasks` say of where the strand running them is, from the top:
+/// what needed each value being computed, the value a piece of work cut
+/// from a strand needs next, and each call under way, as steps of a trace;
+/// and the values it will certainly need.
+fn marks(tasks: &[Task]) -> impl Iterator<Item = Mark> + '_ {
+    tasks.iter().rev().filter_map(|task| match task {
+        Task::Fill {
+            need: Some(span), ..
+        }
+        | Task::Resume(_, Some(span)) => Some(Mark::Step(TraceStep::Value(*span))),
+        Task::Return(span) => Some(Mark::Step(TraceStep::Call(*span))),
+        Task::CompleteLazy(lazy) => Some(Mark::Needed(lazy.clone(), true)),
+        Task::Look(lazy) => Some(Mark::Needed(lazy.clone(), false)),
+        _ => None,
+    })
+}
+
+/// The values `marks`, a stopped strand's from the top, say it will need,
+/// the next first, each with what needed it: the steps of `marks` below it,
+/// then those `below` the strand.
+fn needed(marks: impl IntoIterator<Item = Mark>, below: &Below) -> Vec<Needed> {
+    let mut steps = Vec::new();
+    let mut found = Vec::new();
+    for mark in marks {
+        match mark {
+            Mark::Step(step) => steps.push(step),
+            Mark::Needed(lazy, complete) => found.push((lazy, complete, steps.len())),
+        }
+    }
+    if found.is_empty() {
+        return Vec::new();
+    }
+    steps.extend(below.steps());
+    let steps: Arc<[TraceStep]> = steps.into();
+    found
+        .into_iter()
+        .map(|(lazy, complete, start)| Needed {
+            lazy,
+            complete,
+            below: Below {
+                steps: Some(steps.clone()),
+                start,
+            },
+        })
+        .collect()
 }
 
 /// Runs a [`Strand`] of a graph's program, which it borrows while it runs.
@@ -633,6 +747,11 @@ pub(crate) struct Machine<'p> {
     /// Suspended values whose wait was found settled, the next to be taken
     /// up last: see [`Machine::follow`].
     ready: Vec<Lazy>,
+    /// What the work set aside that the strand must wait for says of where
+    /// it is, found while following it, from the top: see [`marks`].
+    found: Vec<Mark>,
+    /// What needed the strand's work, beyond its tasks.
+    below: Below,
     /// Whether to cut the strand at every value being computed, and take
     /// the work up again, each time a value's computation begins: see
     /// [`cut`].
@@ -687,6 +806,8 @@ impl<'p> Machine<'p> {
             line,
             stopping: None,
             ready: Vec::new(),
+            found: Vec::new(),
+            below: Below::default(),
             #[cfg(feature = "cut-check")]
             cutting,
             #[cfg(feature = "cut-check")]
@@ -698,6 +819,16 @@ impl<'p> Machine<'p> {
             #[cfg(feature = "cut-check")]
             hands: true,
         }
+    }
+
+    /// A machine that computes `needed`, a value a strand of a run that
+    /// stopped will need, as far as it needs it, on a strand of its own,
+    /// numbering the ordered calls it issues on `line`, the run's.
+    pub(crate) fn needing(graph: &'p Graph, needed: Needed, line: Arc<Line>) -> Self {
+        let below = needed.below.clone();
+        let mut machine = Self::resume(graph, Strand::needing(needed), line, false);
+        machine.below = below;
+        machine
     }
 
     /// Computes `graph`'s `global` in full.
@@ -734,6 +865,12 @@ impl<'p> Machine<'p> {
     pub(crate) fn run_until_stopped(mut self) -> Stopped {
         loop {
             if let Some(demand) = self.stopping.take() {
+                // Found before cutting, which puts the tasks of each value's
+                // work in the value.
+                let marks = std::mem::take(&mut self.found)
+                    .into_iter()
+                    .chain(marks(&self.tasks));
+                let found = needed(marks, &self.below);
                 self.cut();
                 let strand = Strand {
                     tasks: std::mem::take(&mut self.tasks),
@@ -742,7 +879,7 @@ impl<'p> Machine<'p> {
                     calls: self.calls,
                     context: self.context.take(),
                 };
-                return Stopped::Waiting(strand, demand);
+                return Stopped::Waiting(strand, demand, found);
             }
             #[cfg(feature = "cut-check")]
             if std::mem::take(&mut self.cut_due) && self.cutting {
@@ -1092,7 +1229,7 @@ impl<'p> Machine<'p> {
                 None => {
                     let demand = RawDemand {
                         call,
-                        chain: chain(&self.tasks, place),
+                        chain: chain(&self.tasks, &self.below, place),
                         settle: pending.settle().clone(),
                     };
                     self.tasks.push(Task::Receive {
@@ -1140,6 +1277,10 @@ impl<'p> Machine<'p> {
             }
             Task::CompleteLazy(lazy) => {
                 self.tasks.push(Task::CompletePopped);
+                self.force(&lazy);
+            }
+            Task::Look(lazy) => {
+                self.tasks.push(Task::Discard);
                 self.force(&lazy);
             }
             Task::CompletePopped => {
@@ -1428,7 +1569,7 @@ impl<'p> Machine<'p> {
             settle: returned.clone(),
         };
         self.graph.calling(self.run, Some(calling));
-        let tasks = &self.tasks;
+        let (tasks, below) = (&self.tasks, &self.below);
         let answer = issue.issue(&RawCall {
             id: call,
             op,
@@ -1436,7 +1577,7 @@ impl<'p> Machine<'p> {
             args,
             order,
             place,
-            chain: &|| chain(tasks, place),
+            chain: &|| chain(tasks, below, place),
         });
         self.graph.calling(self.run, None);
         returned.settle(None);
@@ -1450,7 +1591,7 @@ impl<'p> Machine<'p> {
                 None => {
                     let demand = RawDemand {
                         call,
-                        chain: chain(&self.tasks, place),
+                        chain: chain(&self.tasks, &self.below, place),
                         settle: pending.settle().clone(),
                     };
                     self.tasks.push(Task::Receive {
@@ -2047,17 +2188,22 @@ impl<'p> Machine<'p> {
                 let known = self.ready.last().is_some_and(|ready| ready.same(lazy));
                 if known {
                     self.ready.pop();
-                } else if let Some(wait) = waits_for(work) {
+                } else if waits_for(work).is_some() {
                     let span = *span;
                     drop(state);
                     self.ready.clear();
-                    match self.follow(wait) {
+                    // From the value itself, so that its own work is followed
+                    // with the rest.
+                    match self.follow(Wait::Value(lazy.clone())) {
                         Ok(passed) => {
                             // Each value passed is taken up next, in turn,
                             // by the top task of the work before: it need
-                            // not be followed again.
+                            // not be followed again. The first is this one.
                             self.ready = passed;
                             self.ready.reverse();
+                            if self.ready.last().is_some_and(|first| first.same(lazy)) {
+                                self.ready.pop();
+                            }
                             self.take_up_value(lazy, need);
                         }
                         Err(Followed::Itself) => self
@@ -2065,8 +2211,11 @@ impl<'p> Machine<'p> {
                             .push(Task::Fail(EvalError::new(ErrorKind::DependsOnItself, span))),
                         Err(Followed::Result((call, settle, place, pieces))) => {
                             self.tasks.push(Task::Resume(lazy.clone(), need));
-                            let steps = pieces.into_iter().rev().flatten();
-                            let chain = chain_of(place, steps.chain(self::steps(&self.tasks)));
+                            // The piece followed last is the top of the work.
+                            self.found = pieces.into_iter().rev().flatten().collect();
+                            let steps = self.found.iter().filter_map(Mark::step);
+                            let steps = steps.chain(self::steps(&self.tasks));
+                            let chain = chain_of(place, steps.chain(self.below.steps()));
                             self.stopping = Some(RawDemand {
                                 call,
                                 chain,
@@ -2104,7 +2253,7 @@ impl<'p> Machine<'p> {
                         self.tasks.push(Task::Resume(lazy.clone(), need));
                         self.stopping = Some(RawDemand {
                             call: calling.call,
-                            chain: chain(&self.tasks, calling.place),
+                            chain: chain(&self.tasks, &self.below, calling.place),
                             settle: calling.settle,
                         });
                     }
@@ -2118,8 +2267,8 @@ impl<'p> Machine<'p> {
     /// a result. `Ok` if the work can go on: the value is not suspended, or
     /// the result is given, with the suspended values it passed, in turn.
     /// Otherwise the call whose result is not given, what settles it, where
-    /// the call is written, and the steps of each piece followed, the first
-    /// followed first.
+    /// the call is written, and what each piece followed says of where it
+    /// is ([`marks`]), the first followed first.
     fn follow(&self, mut wait: Wait) -> Result<Vec<Lazy>, Followed> {
         let mut pieces = Vec::new();
         let mut passed = Vec::new();
@@ -2152,7 +2301,7 @@ impl<'p> Machine<'p> {
                 }
                 _ => return Ok(passed),
             };
-            pieces.push(steps(&work.tasks).collect::<Vec<_>>());
+            pieces.push(marks(&work.tasks).collect::<Vec<_>>());
             let next = waits_for(work);
             drop(state);
             passed.push(lazy);
@@ -2245,7 +2394,7 @@ impl<'p> Machine<'p> {
                     let lazy = env.slot(self.program, *slot).clone();
                     match need {
                         Need::Lazy => {}
-                        Need::Look => computing.extend([Task::Discard, Task::Force(lazy)]),
+                        Need::Look => computing.push(Task::Look(lazy)),
                         Need::Complete => computing.push(Task::CompleteLazy(lazy)),
                     }
                 }
@@ -3521,11 +3670,11 @@ fn thrown(error: Value, span: Span) -> EvalError {
     }
 }
 
-/// What needed the code at `place`, on a strand whose tasks are `tasks`:
-/// the steps a failure there would have in its trace, as unwinding records
-/// them, innermost first.
-fn chain(tasks: &[Task], place: Span) -> Vec<TraceStep> {
-    chain_of(place, steps(tasks))
+/// What needed the code at `place`, on a strand whose tasks are `tasks`
+/// and whose work `below` says what needed: the steps a failure there
+/// would have in its trace, as unwinding records them, innermost first.
+fn chain(tasks: &[Task], below: &Below, place: Span) -> Vec<TraceStep> {
+    chain_of(place, steps(tasks).chain(below.steps()))
 }
 
 /// The steps a failure at `place` would have in its trace, as unwinding
@@ -3541,9 +3690,8 @@ fn chain_of(place: Span, steps: impl IntoIterator<Item = TraceStep>) -> Vec<Trac
     error.trace
 }
 
-/// The steps of a trace that `tasks` hold, from the top: what needed each
-/// value being computed, the value a piece of work cut from a strand needs
-/// next, and each call under way.
+/// The steps of a trace that `tasks` hold, from the top, as [`marks`]
+/// gives them.
 fn steps(tasks: &[Task]) -> impl Iterator<Item = TraceStep> + '_ {
     tasks.iter().rev().filter_map(|task| match task {
         Task::Fill {
@@ -3577,7 +3725,7 @@ fn waits_for(work: &Strand) -> Option<Wait> {
 
 /// Where a chain of work waiting ends, when it ends at a result not
 /// given: see [`Machine::follow`].
-type FollowedTo = (CallId, Arc<Settle>, Span, Vec<Vec<TraceStep>>);
+type FollowedTo = (CallId, Arc<Settle>, Span, Vec<Vec<Mark>>);
 
 /// Why work set aside cannot be taken up: see [`Machine::follow`].
 enum Followed {
