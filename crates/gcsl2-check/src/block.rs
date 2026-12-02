@@ -1577,13 +1577,18 @@ impl Checker<'_> {
             self.unknown_name(&target, &name);
             return;
         };
+        // A built-in type is the language's, declared nowhere that could
+        // say `mut`, wherever it is changed from.
+        let built_in = self.place_of(id).is_none();
         if !self.may_change(id, found) {
             let shown = quoted(&name);
             let declared = |diagnostic: Diagnostic| match self.place_of(id) {
                 Some(place) => diagnostic.with_label(place, "declared here"),
                 None => diagnostic,
             };
-            let diagnostic = if self.changed_across_try(found) {
+            let diagnostic = if built_in {
+                built_in_changed(&shown, target_span)
+            } else if self.changed_across_try(found) {
                 declared(Diagnostic::error(
                     format!("a `try` cannot change {shown}, which is declared outside it"),
                     target_span,
@@ -1637,21 +1642,20 @@ impl Checker<'_> {
         let binding = &self.scopes.bindings[id.0];
         if binding.mut_range.is_none() {
             let shown = quoted(&name);
-            let mut diagnostic = Diagnostic::error(
-                format!("{shown} cannot be changed"),
-                Span::new(self.file, op_token.text_range()),
-            )
-            .with_label(target_span, format!("{shown} is not declared `mut`"));
-            // A built-in type is declared nowhere that could say `mut`.
-            if let Some(declared) = self.place_of(id) {
-                diagnostic = diagnostic
-                    .with_label(declared, "declared here")
-                    .with_suggestion(
-                        format!("to let {shown} change, declare it `mut`"),
-                        Span::new(declared.file, TextRange::empty(declared.range.start())),
-                        "mut ",
-                    );
-            }
+            let diagnostic = match self.place_of(id) {
+                Some(declared) => Diagnostic::error(
+                    format!("{shown} cannot be changed"),
+                    Span::new(self.file, op_token.text_range()),
+                )
+                .with_label(target_span, format!("{shown} is not declared `mut`"))
+                .with_label(declared, "declared here")
+                .with_suggestion(
+                    format!("to let {shown} change, declare it `mut`"),
+                    Span::new(declared.file, TextRange::empty(declared.range.start())),
+                    "mut ",
+                ),
+                None => built_in_changed(&shown, target_span),
+            };
             self.report(diagnostic);
             let value_span = self.span(value_expr.syntax());
             self.failed_assignment(id, value_span);
@@ -2599,4 +2603,14 @@ fn spread_items(ty: &Ty) -> Option<Items> {
         }
     }
     Some(items)
+}
+
+/// What changing `shown`, a built-in type, at `span` reports: it is the
+/// language's, declared nowhere, so nothing can let it change.
+fn built_in_changed(shown: &str, span: Span) -> Diagnostic {
+    Diagnostic::error(
+        format!("{shown} is a built-in type, and cannot be changed"),
+        span,
+    )
+    .with_help("declare a binding of another name")
 }

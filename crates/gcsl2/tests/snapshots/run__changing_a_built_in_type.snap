@@ -2,10 +2,10 @@
 source: crates/gcsl2/tests/run.rs
 expression: "failure(\"let n = 1\\nInt := n\\nn\")"
 ---
-error: `Int` cannot be changed
-  ╭▸ input:2:5
+error: `Int` is a built-in type, and cannot be changed
+  ╭▸ input:2:1
   │
 2 │ Int := n
-  │ ┬── ━━
-  │ │
-  ╰╴`Int` is not declared `mut`
+  │ ━━━
+  │
+  ╰ help: declare a binding of another name
