@@ -217,23 +217,49 @@ impl<K: Eq + Hash, V> Layered<K, V> {
         }
     }
 
+    /// The program's entries, to change where they are, if no other
+    /// computation shares them and this one has added none of its own: as
+    /// for a [`Table`], a computation that has the program to itself pays
+    /// for no second layer.
+    fn sole(&mut self) -> Option<&mut HashMap<K, V>> {
+        if self.own.is_empty() {
+            Arc::get_mut(&mut self.base)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn get(&self, key: &K) -> Option<&V> {
+        if self.own.is_empty() {
+            return self.base.get(key);
+        }
         self.own.get(key).or_else(|| self.base.get(key))
     }
 
     /// Adds `value` as `key`'s, for this computation, and gives the value
     /// it had in this computation's own layer.
     pub(crate) fn insert(&mut self, key: K, value: V) -> Option<V> {
+        if let Some(entries) = self.sole() {
+            return entries.insert(key, value);
+        }
         self.own.insert(key, value)
     }
 
-    /// Keeps only the entries this computation added that `keep` takes.
+    /// Keeps only the entries this computation added that `keep` takes,
+    /// which must take every one of the program's.
     pub(crate) fn retain_own(&mut self, keep: impl FnMut(&K, &mut V) -> bool) {
+        if let Some(entries) = self.sole() {
+            return entries.retain(keep);
+        }
         self.own.retain(keep);
     }
 
     /// Forgets `key`'s entry, which this computation added.
     pub(crate) fn forget(&mut self, key: &K) {
+        if let Some(entries) = self.sole() {
+            entries.remove(key);
+            return;
+        }
         debug_assert!(
             !self.base.contains_key(key),
             "a computation forgets only what it added"
@@ -246,6 +272,9 @@ impl<K: Eq + Hash + Clone, V: Clone> Layered<K, V> {
     /// `key`'s value, to change, if it has one: the program's is copied
     /// into this computation's own layer first.
     pub(crate) fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        if self.sole().is_some() {
+            return self.sole().expect("no other shares it").get_mut(key);
+        }
         if !self.own.contains_key(key) {
             let value = self.base.get(key)?.clone();
             self.own.insert(key.clone(), value);
@@ -297,7 +326,20 @@ impl<K: Ord + Clone, V: Clone> LayeredOrdered<K, V> {
         }
     }
 
+    /// The program's entries, to change where they are, as for a
+    /// [`Layered`] map.
+    fn sole(&mut self) -> Option<&mut BTreeMap<K, V>> {
+        if self.own.is_empty() {
+            Arc::get_mut(&mut self.base)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn get(&self, key: &K) -> Option<&V> {
+        if self.own.is_empty() {
+            return self.base.get(key);
+        }
         self.own.get(key).or_else(|| self.base.get(key))
     }
 
@@ -308,6 +350,10 @@ impl<K: Ord + Clone, V: Clone> LayeredOrdered<K, V> {
     /// Adds `value` as `key`'s, which must come after every key of the
     /// program's.
     pub(crate) fn insert(&mut self, key: K, value: V) {
+        if let Some(entries) = self.sole() {
+            entries.insert(key, value);
+            return;
+        }
         debug_assert!(
             self.base
                 .last_key_value()
@@ -319,6 +365,10 @@ impl<K: Ord + Clone, V: Clone> LayeredOrdered<K, V> {
 
     /// Forgets the entries this computation added from `key` on.
     pub(crate) fn forget_from(&mut self, key: &K) {
+        if let Some(entries) = self.sole() {
+            entries.split_off(key);
+            return;
+        }
         self.own.split_off(key);
     }
 
