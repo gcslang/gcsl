@@ -429,7 +429,7 @@ impl Checker<'_> {
             .filter(|field| !field.hidden && field.key.is_none())
             .map(|field| (field.name.clone(), self.field_ty(field)))
             .collect();
-        let origins = self.block_origins(&fields);
+        let origins = self.block_origins(self.scopes.scopes.len() - 1, &fields);
         Ty::Object(Arc::new(ObjectTy::new(fields).with_origins(origins)))
     }
 
@@ -445,7 +445,7 @@ impl Checker<'_> {
             .filter_map(|item| match item {
                 DynamicItem::Entry {
                     key_ty, key_span, ..
-                } if key_ty.is_string() || *key_ty == Ty::Any => Some(*key_span),
+                } if key_ty.intersect(&Ty::String) != Ty::Never => Some(*key_span),
                 _ => None,
             })
             .collect();
@@ -458,13 +458,17 @@ impl Checker<'_> {
         }
     }
 
-    /// Where the fields `listed` of the current block's object were
-    /// written, if this checker records facts: each where the block
-    /// declares it, or where the field of the last spread that gave it
-    /// was.
-    fn block_origins(&self, listed: &[(Arc<str>, Ty)]) -> Option<crate::ty::Origins> {
+    /// Where the fields `listed` of the object of the block whose scope is
+    /// `scope` were written, if this checker records facts: each where the
+    /// block declares it, or where the field of the last spread that gave
+    /// it was.
+    pub(crate) fn block_origins(
+        &self,
+        scope: usize,
+        listed: &[(Arc<str>, Ty)],
+    ) -> Option<crate::ty::Origins> {
         self.recorder.as_ref()?;
-        let scope = self.scopes.scopes.last()?;
+        let scope = self.scopes.scopes.get(scope)?;
         let spread_origins = |spread: &SpreadEntry, name: &str| {
             crate::ty::origins_of(spread.origins.as_ref()?, name).cloned()
         };
@@ -920,7 +924,7 @@ impl Checker<'_> {
             .cloned()
             .collect();
         listed.extend(visible);
-        let origins = self.block_origins(&listed);
+        let origins = self.block_origins(self.scopes.scopes.len() - 1, &listed);
         if let Some(origins) = &origins {
             self.note_computed_names(origins);
         }

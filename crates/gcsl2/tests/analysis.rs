@@ -1357,6 +1357,7 @@ let maybe = if made.jobs > 0 { { size = 1 } } else { none }
 m = if maybe != none { maybe.size } else { 0 }
 box = { mut count = 1; count += 1; fn area() { 2 } }
 c = box.count + box.area()
+shape = { width = 2; fn double() { this.width * 2 } }
 ");
     // A named type: its declaration's field, as before.
     assert_eq!(a.goes_to(MOD, "p.name", "name"), [format!("{MOD}:1:18")]);
@@ -1392,6 +1393,11 @@ c = box.count + box.area()
         [format!("{MOD}:13:13")]
     );
     assert_eq!(a.goes_to(MOD, "box.area", "area"), [format!("{MOD}:13:39")]);
+    // `this` in a definition in an object.
+    assert_eq!(
+        a.goes_to(MOD, "this.width", "width"),
+        [format!("{MOD}:15:11")]
+    );
 }
 
 #[test]
@@ -1483,6 +1489,12 @@ fn a_declaration_in_a_file_with_no_expression_types_has_its_type() {
     let method = a.symbol(MOD, "1.toString()", "toString");
     let declared = a.analysis.symbol(method).declared[0];
     assert!(a.sources.file(declared.file).name().starts_with('<'));
+    // The file has no expression's type there.
+    assert!(
+        a.analysis
+            .type_at_offset(declared.file, declared.range.start())
+            .is_none()
+    );
     assert_eq!(
         a.analysis.type_at(declared).map(|ty| &*ty.full),
         Some("(): String")
@@ -1502,9 +1514,12 @@ fn run(k: String) {
     let any: Any = { size = 2 }
     let computed = { label = \"l\"; $k = 1 }
     let read = other[k]
-    [shown, j, any, computed, read]
+    let nested: { inner: { deep: Int } } = { inner = { deep = 1 } }
+    [shown, j, any, computed, read, nested, outcome(), kept({ jobs = 2 })]
 }
 top = { exported = 1 }
+fn outcome(): { result: Int } { { result = 1 } }
+fn kept<T: { jobs: Int }>(pkg: T): T { pkg }
 ");
     let written = a.symbol(MOD, "p: { name", "name");
     let pkg = a.symbol(MOD, "{ name = \"y\"", "name");
@@ -1520,6 +1535,17 @@ top = { exported = 1 }
     assert_eq!(a.analysis.linked_fields(pkg), from_pkg);
     let jobs = a.symbol(MOD, "jobs = 1", "jobs");
     assert!(a.analysis.linked_fields(jobs).is_empty());
+    // In objects inside others, a declared result, and a bound.
+    let linked = |written: (&str, &str), value: (&str, &str)| {
+        let shown = written.0;
+        let written = a.symbol(MOD, written.0, written.1);
+        let value = a.symbol(MOD, value.0, value.1);
+        assert_eq!(a.analysis.linked_fields(written), [value], "`{shown}`");
+    };
+    linked(("{ deep: Int }", "deep"), ("{ deep = 1 }", "deep"));
+    linked(("{ inner: {", "inner"), ("{ inner = {", "inner"));
+    linked(("{ result: Int }", "result"), ("{ result = 1 }", "result"));
+    linked(("T: { jobs", "jobs"), ("{ jobs = 2 }", "jobs"));
     // A key known while checking is the field of that name.
     assert_eq!(a.at(MOD, "pkg[\"jobs\"]", "\"jobs\""), (jobs, Access::Read));
     assert!(a.analysis.cold_places(jobs).is_empty());
@@ -1550,6 +1576,6 @@ top = { exported = 1 }
     let exported = a.symbol(MOD, "{ exported", "exported");
     assert_eq!(
         kinds(exported),
-        [(format!("{MOD}:14:9"), gcsl2::Cold::LeavesModule)]
+        [(format!("{MOD}:15:9"), gcsl2::Cold::LeavesModule)]
     );
 }
