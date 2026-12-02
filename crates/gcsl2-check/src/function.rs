@@ -79,6 +79,7 @@ pub(crate) const MAX_NESTED_DEFINITIONS: usize = 64;
 pub(crate) struct DefId(usize);
 
 /// A definition, `fn name(…) { … }`.
+#[derive(Clone)]
 pub(crate) struct Def {
     /// Where its `fn` is written.
     syntax: crate::Place,
@@ -355,11 +356,11 @@ impl Checker {
     /// Goes back to `checkpoint`.
     pub(crate) fn restore_defs(&mut self, checkpoint: DefsCheckpoint) {
         let count = checkpoint.count;
-        for (index, def) in self.defs.iter().enumerate().skip(count) {
+        for (index, def) in self.defs.added_from(count) {
             if let Some(at) = &def.at
                 && self.def_at.get(at) == Some(&DefId(index))
             {
-                self.def_at.remove(at);
+                self.def_at.forget(at);
             }
         }
         self.defs.truncate(count);

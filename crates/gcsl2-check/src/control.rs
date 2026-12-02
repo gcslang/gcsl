@@ -1187,7 +1187,7 @@ impl Checker {
         self.diagnostics.truncate(checkpoint.diagnostics);
         self.scopes.bindings.truncate(checkpoint.bindings);
         self.imported
-            .split_off(&crate::block::BindingId(checkpoint.bindings));
+            .forget_from(&crate::block::BindingId(checkpoint.bindings));
         self.scopes.restore_warned(checkpoint.warned);
         self.restore_defs(checkpoint.defs);
         self.restore_generics(checkpoint.bodies);
@@ -1195,7 +1195,7 @@ impl Checker {
         // forgotten, and so is any method found while the program runs
         // whose call was not reached.
         self.native_bodies
-            .retain(|_, body| body.index() < checkpoint.bodies);
+            .retain_own(|_, body| body.index() < checkpoint.bodies);
         self.forget_bodies(checkpoint.bodies);
         self.dispatches.clear();
         self.reported_clashes.truncate(checkpoint.clashes);

@@ -56,6 +56,7 @@ mod function;
 mod generic;
 mod infer;
 mod keys;
+mod layered;
 mod list;
 mod module;
 mod named;
@@ -66,6 +67,9 @@ mod test;
 mod traits;
 mod ty;
 mod typevalue;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use gcsl2_diagnostics::{Diagnostic, FileId, Span};
 use gcsl2_runtime::ir::{NodeId, NodeKind, Program, ProgramBuilder, Slot, SlotRef};
@@ -139,27 +143,7 @@ pub fn check_program(
     file: FileId,
     prelude: (FileId, &Parse),
 ) -> Checked {
-    let mut checker = Checker::start(modules, file, Some(file), prelude);
-    checker.check_unit(entry);
-    let typed = checker
-        .file_values
-        .get(&file)
-        .cloned()
-        .unwrap_or(Typed::ERROR);
-    checker.finish_units();
-    if !checker.diagnostics.iter().any(Diagnostic::is_error) {
-        checker.message_body();
-    }
-    let has_errors = checker.diagnostics.iter().any(Diagnostic::is_error);
-    let program = match typed.node {
-        Some(node) if !has_errors => Some(checker.builder.finish(node)),
-        _ => None,
-    };
-    Checked {
-        program,
-        ty: typed.ty,
-        diagnostics: checker.diagnostics,
-    }
+    Checker::owning(Declared::new(modules, file, prelude), Some(file)).check_program(entry, file)
 }
 
 /// Checks every unit of `units`, of a program of many files, `modules`,
@@ -175,38 +159,141 @@ pub fn check_units(
     units: &[UnitId],
     prelude: (FileId, &Parse),
 ) -> Vec<Diagnostic> {
-    let Some(file) = units
-        .iter()
-        .find_map(|unit| modules.unit(*unit).files.first())
-        .map(|file| file.file)
-    else {
+    let Some(file) = Declared::first_file(&modules, units) else {
         return Vec::new();
     };
-    let mut checker = Checker::start(modules, file, None, prelude);
-    for unit in units {
-        checker.check_unit(*unit);
+    Checker::owning(Declared::new(modules, file, prelude), None).check_units(units)
+}
+
+/// What a program declares: the language's prelude, and every unit's
+/// types, definitions, `impl`s and top-level imports, with what each trait
+/// means and the `impl`s indexed by what they give. It is made once, and
+/// then shared, read-only, by the computations that check the program's
+/// code, on any thread: each starts from it with state of its own, and
+/// changes what it reads of it only for itself. See
+/// [`layered`](crate::layered).
+///
+/// What it holds is worked out in the order checking always has: the
+/// built-in types, the prelude, then the units, in the order given.
+pub struct Declared {
+    /// The file checking starts in, which the built-in types are shown
+    /// in: see [`Declared::new`].
+    file: FileId,
+    files: Arc<HashMap<FileId, Parse>>,
+    syntax_errors: layered::Fixed<HashMap<FileId, Vec<gcsl2_diagnostics::TextRange>>>,
+    modules: Arc<Modules>,
+    units: Arc<Vec<module::UnitState>>,
+    imported: Arc<std::collections::BTreeMap<BindingId, module::Imported>>,
+    unit_imports: layered::Fixed<HashMap<Span, Vec<BindingId>>>,
+    type_units: layered::Fixed<HashMap<ty::DeclId, UnitId>>,
+    file_imports: layered::Fixed<HashMap<FileId, HashSet<UnitId>>>,
+    sealed: layered::Fixed<HashMap<ty::DeclId, Option<UnitId>>>,
+    file_preludes: layered::Fixed<HashMap<FileId, UnitId>>,
+    builder: ProgramBuilder,
+    diagnostics: Vec<Diagnostic>,
+    scopes: Vec<block::Scope>,
+    bindings: Arc<Vec<block::BindingInfo>>,
+    next_seq: u64,
+    reads: HashMap<Span, Read>,
+    defs: Arc<Vec<function::Def>>,
+    def_at: Arc<HashMap<Span, function::DefId>>,
+    /// The meanings of the types declared, forgotten when this is dropped.
+    type_defs: ty::Meanings,
+    declared_at: Arc<HashMap<ty::DeclId, named::Declared>>,
+    implicit_members: Arc<HashMap<ty::DeclId, Arc<ty::TypeDef>>>,
+    rt_defs: Arc<HashMap<ty::DeclId, u32>>,
+    too_deep: bool,
+    traits: Arc<HashMap<ty::DeclId, traits::TraitInfo>>,
+    trait_order: Vec<ty::DeclId>,
+    impls: layered::Fixed<Vec<traits::ImplInfo>>,
+    methods: layered::Fixed<HashMap<Arc<str>, Vec<traits::Candidate>>>,
+    method_index: layered::Fixed<HashMap<Arc<str>, traits::MethodIndex>>,
+    statics: layered::Fixed<HashMap<Arc<str>, Vec<usize>>>,
+    enum_traits: layered::Fixed<HashMap<ty::DeclId, Arc<ty::TypeDef>>>,
+    prelude: layered::Fixed<traits::Prelude>,
+    file_scope: usize,
+    root_depth: usize,
+    native_bodies:
+        Arc<HashMap<(gcsl2_runtime::ir::BodyId, traits::Native), gcsl2_runtime::ir::BodyId>>,
+    prelude_span: Span,
+    body_kinds: Vec<Option<failure::BodyKind>>,
+    body_fails: Vec<failure::BodyFails>,
+}
+
+impl Declared {
+    /// Declares `modules`, which every file of sees the language's
+    /// `prelude`, as for [`check`]. `file` is the file checking starts in:
+    /// the built-in types are given places in it, of no length.
+    pub fn new(modules: Modules, file: FileId, prelude: (FileId, &Parse)) -> Self {
+        Checker::start(modules, file, prelude).into_declared()
     }
-    checker.finish_units();
-    checker.diagnostics
+
+    /// The first file of the first of `units` that has one: where
+    /// checking them starts.
+    fn first_file(modules: &Modules, units: &[UnitId]) -> Option<FileId> {
+        units
+            .iter()
+            .find_map(|unit| modules.unit(*unit).files.first())
+            .map(|file| file.file)
+    }
+
+    /// Checks the program as [`check_program`] does: its value is that of
+    /// `file`, a file of unit `entry`.
+    pub fn check_program(self: &Arc<Self>, entry: UnitId, file: FileId) -> Checked {
+        Checker::over(self, Some(file)).check_program(entry, file)
+    }
+
+    /// Checks `units` of the program as [`check_units`] does.
+    pub fn check_units(self: &Arc<Self>, units: &[UnitId]) -> Vec<Diagnostic> {
+        Checker::over(self, None).check_units(units)
+    }
+}
+
+impl Checker {
+    /// Checks the program, whose value is that of `file`, a file of unit
+    /// `entry`, and lowers it: see [`check_program`].
+    fn check_program(mut self, entry: UnitId, file: FileId) -> Checked {
+        self.check_unit(entry);
+        let typed = self.file_values.get(&file).cloned().unwrap_or(Typed::ERROR);
+        self.finish_units();
+        if !self.diagnostics.iter().any(Diagnostic::is_error) {
+            self.message_body();
+        }
+        let has_errors = self.diagnostics.iter().any(Diagnostic::is_error);
+        let program = match typed.node {
+            Some(node) if !has_errors => Some(self.builder.finish(node)),
+            _ => None,
+        };
+        Checked {
+            program,
+            ty: typed.ty,
+            diagnostics: std::mem::take(&mut self.diagnostics),
+        }
+    }
+
+    /// Checks `units`, as [`check_units`] does.
+    fn check_units(mut self, units: &[UnitId]) -> Vec<Diagnostic> {
+        for unit in units {
+            self.check_unit(*unit);
+        }
+        self.finish_units();
+        std::mem::take(&mut self.diagnostics)
+    }
 }
 
 impl Checker {
     /// A checker of `modules`, with the prelude and every unit declared,
-    /// which starts in `file`. `entry`, the file run, if there is one, is
-    /// the one file whose own value is made.
-    fn start(
-        modules: Modules,
-        file: FileId,
-        entry: Option<FileId>,
-        (prelude_file, prelude): (FileId, &Parse),
-    ) -> Self {
+    /// which starts in `file`.
+    fn start(modules: Modules, file: FileId, (prelude_file, prelude): (FileId, &Parse)) -> Self {
         let modules = std::sync::Arc::new(modules);
+        let mut files = HashMap::new();
         let mut sources = std::collections::HashMap::new();
         let mut syntax_errors: std::collections::HashMap<FileId, Vec<_>> =
             std::collections::HashMap::new();
         let mut too_deep = false;
         for (_, unit) in modules.units() {
             for unit_file in &unit.files {
+                files.insert(unit_file.file, unit_file.parse.clone());
                 sources.insert(unit_file.file, unit_file.parse.syntax());
                 for diagnostic in unit_file.parse.diagnostics() {
                     if diagnostic.is_error() {
@@ -239,24 +326,27 @@ impl Checker {
                 }
             }
         }
+        files.insert(prelude_file, prelude.clone());
         let source = sources[&file].clone();
         let mut checker = Checker {
+            declared: None,
             file,
             source,
-            syntax_errors,
+            syntax_errors: layered::Fixed::new(syntax_errors),
             modules: modules.clone(),
-            units: Vec::new(),
+            units: layered::Table::default(),
             unit_stack: Vec::new(),
-            sources,
+            files: Arc::new(files),
+            sources: std::cell::RefCell::new(sources),
             file_values: std::collections::HashMap::new(),
             unit_log: Vec::new(),
-            entry_file: entry,
-            imported: std::collections::BTreeMap::new(),
-            unit_imports: std::collections::HashMap::new(),
-            type_units: std::collections::HashMap::new(),
-            file_imports,
-            sealed: std::collections::HashMap::new(),
-            file_preludes,
+            entry_file: None,
+            imported: layered::LayeredOrdered::default(),
+            unit_imports: layered::Fixed::default(),
+            type_units: layered::Fixed::default(),
+            file_imports: layered::Fixed::new(file_imports),
+            sealed: layered::Fixed::default(),
+            file_preludes: layered::Fixed::new(file_preludes),
             builder: ProgramBuilder::new(),
             diagnostics: Vec::new(),
             scopes: Scopes::default(),
@@ -269,8 +359,8 @@ impl Checker {
             loops: Vec::new(),
             control: false,
             reads: std::collections::HashMap::new(),
-            defs: Vec::new(),
-            def_at: std::collections::HashMap::new(),
+            defs: layered::Table::default(),
+            def_at: layered::Layered::default(),
             def_log: Vec::new(),
             trials: 0,
             on_demand: Vec::new(),
@@ -282,33 +372,33 @@ impl Checker {
             generic_log: Vec::new(),
             instances_checking: 0,
             type_defs: ty::Meanings::default(),
-            declared_at: std::collections::HashMap::new(),
-            implicit_members: std::collections::HashMap::new(),
+            declared_at: layered::Layered::default(),
+            implicit_members: layered::Layered::default(),
             recursive_coercions: Vec::new(),
             prechecked: Vec::new(),
             generic_ok: None,
             implicit_scope: None,
             reported_clashes: Vec::new(),
-            rt_defs: std::collections::HashMap::new(),
+            rt_defs: layered::Layered::default(),
             coercing: Vec::new(),
             depth: 0,
             // Input the parser found nested too deeply was reported once, by
             // it.
             too_deep,
-            traits: std::collections::HashMap::new(),
+            traits: layered::Layered::default(),
             trait_order: Vec::new(),
-            impls: Vec::new(),
-            methods: std::collections::HashMap::new(),
-            statics: std::collections::HashMap::new(),
-            method_index: std::collections::HashMap::new(),
-            enum_traits: std::collections::HashMap::new(),
+            impls: layered::Fixed::default(),
+            methods: layered::Fixed::default(),
+            statics: layered::Fixed::default(),
+            method_index: layered::Fixed::default(),
+            enum_traits: layered::Fixed::default(),
             traits_ready: false,
             members_to_check: Vec::new(),
-            prelude: traits::Prelude::default(),
+            prelude: layered::Fixed::default(),
             in_prelude: false,
             file_scope: 0,
             root_depth: 0,
-            native_bodies: std::collections::HashMap::new(),
+            native_bodies: layered::Layered::default(),
             dispatches: std::collections::HashMap::new(),
             prelude_span: Span::new(file, gcsl2_diagnostics::TextRange::default()),
             method_callee: None,
@@ -336,6 +426,213 @@ impl Checker {
         checker.declare_units();
         checker
     }
+
+    /// What this checker, which has declared a program and checked none of
+    /// its code, declared: to share with the computations that check it.
+    fn into_declared(self) -> Declared {
+        debug_assert!(
+            self.unit_stack.is_empty()
+                && self.file_values.is_empty()
+                && self.unit_log.is_empty()
+                && self.changes.is_empty()
+                && self.narrowings.is_empty()
+                && self.loops.is_empty()
+                && self.callables.is_empty()
+                && self.on_demand.is_empty()
+                && self.def_log.is_empty()
+                && self.generics.is_empty()
+                && self.generic_log.is_empty()
+                && self.members_to_check.is_empty()
+                && self.pending_bounds.is_empty()
+                && self.def_calls.is_empty()
+                && self.changed_defs.is_empty()
+                && self.dispatches.is_empty()
+                && self.recursive_coercions.is_empty()
+                && self.excused.is_empty()
+                && self.reported_clashes.is_empty()
+                && self.throwing.len() == 1
+                && self.traits_ready
+                && self.declaring.is_none()
+                && self.trials == 0
+                && self.depth == 0
+                && self.scopes.file == Some(self.file),
+            "declaring a program checks none of its code"
+        );
+        Declared {
+            file: self.file,
+            files: self.files,
+            syntax_errors: self.syntax_errors,
+            modules: self.modules,
+            units: self.units.into_shared(),
+            imported: self.imported.into_shared(),
+            unit_imports: self.unit_imports,
+            type_units: self.type_units,
+            file_imports: self.file_imports,
+            sealed: self.sealed,
+            file_preludes: self.file_preludes,
+            builder: self.builder,
+            diagnostics: self.diagnostics,
+            scopes: self.scopes.scopes,
+            bindings: self.scopes.bindings.into_shared(),
+            next_seq: self.next_seq,
+            reads: self.reads,
+            defs: self.defs.into_shared(),
+            def_at: self.def_at.into_shared(),
+            type_defs: self.type_defs,
+            declared_at: self.declared_at.into_shared(),
+            implicit_members: self.implicit_members.into_shared(),
+            rt_defs: self.rt_defs.into_shared(),
+            too_deep: self.too_deep,
+            traits: self.traits.into_shared(),
+            trait_order: self.trait_order,
+            impls: self.impls,
+            methods: self.methods,
+            method_index: self.method_index,
+            statics: self.statics,
+            enum_traits: self.enum_traits,
+            prelude: self.prelude,
+            file_scope: self.file_scope,
+            root_depth: self.root_depth,
+            native_bodies: self.native_bodies.into_shared(),
+            prelude_span: self.prelude_span,
+            body_kinds: self.body_kinds,
+            body_fails: self.body_fails,
+        }
+    }
+
+    /// A checker of the program `declared` declares, from where declaring
+    /// it left off, with state of its own: what it changes of what is
+    /// declared, it changes only for itself. `entry`, the file run, if
+    /// there is one, is the one file whose own value is made.
+    fn over(declared: &Arc<Declared>, entry: Option<FileId>) -> Self {
+        let mut scopes = Scopes {
+            scopes: declared.scopes.clone(),
+            bindings: layered::Table::over(declared.bindings.clone()),
+            file: None,
+        };
+        scopes.file = Some(declared.file);
+        let source = declared.files[&declared.file].syntax();
+        Checker {
+            declared: Some(declared.clone()),
+            file: declared.file,
+            source: source.clone(),
+            syntax_errors: declared.syntax_errors.share(),
+            modules: declared.modules.clone(),
+            units: layered::Table::over(declared.units.clone()),
+            unit_stack: Vec::new(),
+            files: declared.files.clone(),
+            sources: std::cell::RefCell::new(HashMap::from([(declared.file, source)])),
+            file_values: HashMap::new(),
+            unit_log: Vec::new(),
+            entry_file: entry,
+            imported: layered::LayeredOrdered::over(declared.imported.clone()),
+            unit_imports: declared.unit_imports.share(),
+            type_units: declared.type_units.share(),
+            file_imports: declared.file_imports.share(),
+            sealed: declared.sealed.share(),
+            file_preludes: declared.file_preludes.share(),
+            builder: declared.builder.clone(),
+            diagnostics: declared.diagnostics.clone(),
+            scopes,
+            declaring: None,
+            changes: Vec::new(),
+            next_seq: declared.next_seq,
+            branch_start: 0,
+            narrowings: Vec::new(),
+            diverging: false,
+            loops: Vec::new(),
+            control: false,
+            reads: declared.reads.clone(),
+            defs: layered::Table::over(declared.defs.clone()),
+            def_at: layered::Layered::over(declared.def_at.clone()),
+            def_log: Vec::new(),
+            trials: 0,
+            on_demand: Vec::new(),
+            callables: Vec::new(),
+            excused: HashSet::new(),
+            probe: None,
+            call_only_ok: None,
+            generics: HashMap::new(),
+            generic_log: Vec::new(),
+            instances_checking: 0,
+            type_defs: ty::Meanings::default(),
+            declared_at: layered::Layered::over(declared.declared_at.clone()),
+            implicit_members: layered::Layered::over(declared.implicit_members.clone()),
+            recursive_coercions: Vec::new(),
+            prechecked: Vec::new(),
+            generic_ok: None,
+            implicit_scope: None,
+            reported_clashes: Vec::new(),
+            rt_defs: layered::Layered::over(declared.rt_defs.clone()),
+            coercing: Vec::new(),
+            depth: 0,
+            too_deep: declared.too_deep,
+            traits: layered::Layered::over(declared.traits.clone()),
+            trait_order: declared.trait_order.clone(),
+            impls: declared.impls.share(),
+            methods: declared.methods.share(),
+            statics: declared.statics.share(),
+            method_index: declared.method_index.share(),
+            enum_traits: declared.enum_traits.share(),
+            traits_ready: true,
+            members_to_check: Vec::new(),
+            prelude: declared.prelude.share(),
+            in_prelude: false,
+            file_scope: declared.file_scope,
+            root_depth: declared.root_depth,
+            native_bodies: layered::Layered::over(declared.native_bodies.clone()),
+            dispatches: HashMap::new(),
+            prelude_span: declared.prelude_span,
+            method_callee: None,
+            pending_bounds: Vec::new(),
+            throwing: vec![failure::Errors::none()],
+            trying: false,
+            last_given: None,
+            def_calls: Vec::new(),
+            def_call_set: HashSet::new(),
+            calls_of: HashMap::new(),
+            next_call: 0,
+            changed_defs: Vec::new(),
+            guard_facts: None,
+            callee_binding: None,
+            body_kinds: declared.body_kinds.clone(),
+            body_fails: declared.body_fails.clone(),
+        }
+    }
+
+    /// A checker of the program `declared` declares, as
+    /// [`over`](Self::over) gives, that no other computation shares it
+    /// with: what it changes of what is declared, it changes where it is.
+    fn owning(declared: Declared, entry: Option<FileId>) -> Self {
+        let declared = Arc::new(declared);
+        let mut checker = Checker::over(&declared, entry);
+        checker.declared = None;
+        let Ok(mut declared) = Arc::try_unwrap(declared) else {
+            unreachable!("only the checker made from them has the declarations")
+        };
+        // The checker keeps what the types declared mean while it lasts.
+        checker.type_defs = std::mem::take(&mut declared.type_defs);
+        drop(declared);
+        checker
+    }
+
+    /// The root of `file`'s tree, as this checker finds the nodes in it:
+    /// made the first time it is needed.
+    pub(crate) fn root(&self, file: FileId) -> SyntaxNode {
+        self.try_root(file).expect("every file checked is known")
+    }
+
+    /// The root of `file`'s tree, as [`root`](Self::root) gives it, if
+    /// `file` is one of the program's.
+    pub(crate) fn try_root(&self, file: FileId) -> Option<SyntaxNode> {
+        let mut sources = self.sources.borrow_mut();
+        if let Some(root) = sources.get(&file) {
+            return Some(root.clone());
+        }
+        let root = self.files.get(&file)?.syntax();
+        sources.insert(file, root.clone());
+        Some(root)
+    }
 }
 
 // What a program declares can be sent and shared between threads, so that
@@ -358,6 +655,7 @@ const _: fn() = {
         shared::<named::Declared>();
         shared::<PendingBound>();
         shared::<Modules>();
+        shared::<Declared>();
     }
     declared
 };
@@ -437,11 +735,7 @@ impl Checker {
     ///
     /// If `place` is not where a statement, a definition or an `impl` is.
     pub(crate) fn statement(&self, place: &Place) -> gcsl2_syntax::ast::Stmt {
-        let root = self
-            .sources
-            .get(&place.file)
-            .expect("every file declared is known");
-        gcsl2_syntax::ast::Stmt::cast(place.ptr.to_node(root))
+        gcsl2_syntax::ast::Stmt::cast(place.ptr.to_node(&self.root(place.file)))
             .expect("a place of a statement is where one is")
     }
 
@@ -470,22 +764,32 @@ impl Checker {
     }
 }
 
+/// A computation that checks code: what the program declares, which it
+/// changes only for itself, and the state of the code it is checking. See
+/// [`Declared`].
 pub(crate) struct Checker {
+    /// The program's declarations it started from, if it did not make them
+    /// itself: kept while it lasts, since what their types mean is
+    /// forgotten when they are dropped.
+    declared: Option<Arc<Declared>>,
     file: FileId,
     /// The file's syntax tree, for reading the source around a node.
     source: SyntaxNode,
     /// Where the syntax errors are, by file, each file's in order of where
     /// they start.
-    syntax_errors: std::collections::HashMap<FileId, Vec<gcsl2_diagnostics::TextRange>>,
+    syntax_errors: layered::Fixed<HashMap<FileId, Vec<gcsl2_diagnostics::TextRange>>>,
     /// The program's units: see [`module`](crate::module).
     modules: std::sync::Arc<Modules>,
     /// What is known about each unit, by its identifier.
-    units: Vec<module::UnitState>,
+    units: layered::Table<module::UnitState>,
     /// The units whose scopes are on the stack, from
     /// [`module::CHAIN_START`]: the chain of the unit being checked.
     unit_stack: Vec<UnitId>,
-    /// The syntax tree of each file, by its identifier.
-    sources: std::collections::HashMap<FileId, SyntaxNode>,
+    /// Each file's syntax tree, by its identifier, as parsed.
+    files: Arc<HashMap<FileId, Parse>>,
+    /// The root of each file's tree this checker has made, by the file's
+    /// identifier: see [`Checker::root`].
+    sources: std::cell::RefCell<HashMap<FileId, SyntaxNode>>,
     /// The value of each file of each unit checked.
     file_values: std::collections::HashMap<FileId, Typed>,
     /// The units begun, with their scopes before, and the units' objects
@@ -495,21 +799,21 @@ pub(crate) struct Checker {
     entry_file: Option<FileId>,
     /// What each binding an import made refers to, in the order of the
     /// bindings, so that those made on trial can be forgotten at once.
-    imported: std::collections::BTreeMap<block::BindingId, module::Imported>,
+    imported: layered::LayeredOrdered<block::BindingId, module::Imported>,
     /// The bindings each import at a unit's top level made, by where the
     /// import is, which are made before the unit is checked.
-    unit_imports: std::collections::HashMap<Span, Vec<block::BindingId>>,
+    unit_imports: layered::Fixed<HashMap<Span, Vec<block::BindingId>>>,
     /// The unit each type declared at a unit's top level is declared in,
     /// by its declaration's identity.
-    type_units: std::collections::HashMap<ty::DeclId, UnitId>,
+    type_units: layered::Fixed<HashMap<ty::DeclId, UnitId>>,
     /// The units each file imports, anywhere in it: their extensions'
     /// `impl`s, and their enums' members, are in scope there.
-    file_imports: std::collections::HashMap<FileId, std::collections::HashSet<UnitId>>,
+    file_imports: layered::Fixed<HashMap<FileId, HashSet<UnitId>>>,
     /// The sealed types, by their declarations' identities, with the unit
     /// that can make their values.
-    sealed: std::collections::HashMap<ty::DeclId, Option<UnitId>>,
+    sealed: layered::Fixed<HashMap<ty::DeclId, Option<UnitId>>>,
     /// The unit of each file's host prelude, if its host gives it one.
-    file_preludes: std::collections::HashMap<FileId, UnitId>,
+    file_preludes: layered::Fixed<HashMap<FileId, UnitId>>,
     builder: ProgramBuilder,
     diagnostics: Vec<Diagnostic>,
     scopes: Scopes,
@@ -539,9 +843,9 @@ pub(crate) struct Checker {
     /// What each name checked read, by the name's place in the source.
     reads: std::collections::HashMap<Span, Read>,
     /// Every definition declared so far.
-    defs: Vec<function::Def>,
+    defs: layered::Table<function::Def>,
     /// The definition declared by each `fn`, by its place in the source.
-    def_at: std::collections::HashMap<Span, function::DefId>,
+    def_at: layered::Layered<Span, function::DefId>,
     /// The states of definitions as they were before each change made
     /// while code is checked on trial, so that the changes can be undone:
     /// see [`Checker::checkpoint`].
@@ -579,10 +883,10 @@ pub(crate) struct Checker {
     /// written, so that one written once is one type however many times
     /// it is checked, as the body of a loop is: see
     /// [`Checker::type_def_at`].
-    declared_at: std::collections::HashMap<ty::DeclId, named::Declared>,
+    declared_at: layered::Layered<ty::DeclId, named::Declared>,
     /// The members of implicit enums, by their identities, which are their
     /// enums' and their names: see [`Checker::implicit_member`].
-    implicit_members: std::collections::HashMap<ty::DeclId, std::sync::Arc<ty::TypeDef>>,
+    implicit_members: layered::Layered<ty::DeclId, std::sync::Arc<ty::TypeDef>>,
     /// The conversions made for types that refer to themselves, and where
     /// each is in the program's table.
     recursive_coercions: Vec<(Ty, u32)>,
@@ -602,7 +906,7 @@ pub(crate) struct Checker {
     reported_clashes: Vec<(Option<Span>, Option<Span>)>,
     /// Where each type declaration is in the program's table, by its
     /// identity.
-    rt_defs: std::collections::HashMap<ty::DeclId, u32>,
+    rt_defs: layered::Layered<ty::DeclId, u32>,
     /// The pairs of types whose conversion is being worked out, for types
     /// that refer to themselves.
     coercing: Vec<(Ty, Ty)>,
@@ -612,31 +916,31 @@ pub(crate) struct Checker {
     /// Whether checking has nested too deeply, which is reported once.
     too_deep: bool,
     /// The traits declared, by their declarations' identities.
-    traits: std::collections::HashMap<ty::DeclId, traits::TraitInfo>,
+    traits: layered::Layered<ty::DeclId, traits::TraitInfo>,
     /// The traits declared, in the order they were first declared, which
     /// is the program's order of declarations, not of checking: see
     /// [`Checker::finish_traits`].
     trait_order: Vec<ty::DeclId>,
     /// Every `impl`: the prelude's, then the file's.
-    impls: Vec<traits::ImplInfo>,
+    impls: layered::Fixed<Vec<traits::ImplInfo>>,
     /// The `impl`s that give a method of each name, once every `impl` is
     /// known.
-    methods: std::collections::HashMap<std::sync::Arc<str>, Vec<traits::Candidate>>,
+    methods: layered::Fixed<HashMap<std::sync::Arc<str>, Vec<traits::Candidate>>>,
     /// The candidates in `methods` for each name, by what their `impl`s'
     /// types can fit.
-    method_index: std::collections::HashMap<std::sync::Arc<str>, traits::MethodIndex>,
+    method_index: layered::Fixed<HashMap<std::sync::Arc<str>, traits::MethodIndex>>,
     /// The `impl`s that give a `static fn` of each name, by their places
     /// in `impls`, in order, once every `impl` is known.
-    statics: std::collections::HashMap<std::sync::Arc<str>, Vec<usize>>,
+    statics: layered::Fixed<HashMap<std::sync::Arc<str>, Vec<usize>>>,
     /// The trait each enum bounded by one is bounded by, by the enum's
     /// identity.
-    enum_traits: std::collections::HashMap<ty::DeclId, std::sync::Arc<ty::TypeDef>>,
+    enum_traits: layered::Fixed<HashMap<ty::DeclId, std::sync::Arc<ty::TypeDef>>>,
     /// Whether every `impl` is known, and so what each trait means.
     traits_ready: bool,
     /// The members of enums declared before that, to check then.
     members_to_check: Vec<(std::sync::Arc<ty::TypeDef>, Span)>,
     /// The prelude's traits, which the language uses.
-    prelude: traits::Prelude,
+    prelude: layered::Fixed<traits::Prelude>,
     /// Whether the prelude's declarations are being made.
     in_prelude: bool,
     /// The index of the scope of the file's top level, where `impl`s are
@@ -646,10 +950,8 @@ pub(crate) struct Checker {
     root_depth: usize,
     /// The bodies of the methods the language provides, once made, by the
     /// root of the fragment each is made in.
-    native_bodies: std::collections::HashMap<
-        (gcsl2_runtime::ir::BodyId, traits::Native),
-        gcsl2_runtime::ir::BodyId,
-    >,
+    native_bodies:
+        layered::Layered<(gcsl2_runtime::ir::BodyId, traits::Native), gcsl2_runtime::ir::BodyId>,
     /// The methods found while the program runs whose calls must check
     /// their arguments, by where each is read.
     dispatches: std::collections::HashMap<Span, traits::Dispatch>,

@@ -72,6 +72,7 @@ use crate::ty::{DeclId, DefKind, FnTy, NamedTy, ParamTy, Role, TypeDef, TypeVar}
 use crate::{Checker, SlotAt, Ty, Typed};
 
 /// A trait.
+#[derive(Clone)]
 pub(crate) struct TraitInfo {
     pub(crate) def: Arc<TypeDef>,
     /// `This` inside the trait: a type parameter bounded by the trait.
@@ -82,6 +83,7 @@ pub(crate) struct TraitInfo {
 }
 
 /// A member of a trait.
+#[derive(Clone)]
 pub(crate) struct TraitMember {
     pub(crate) name: Arc<str>,
     /// Where its name is.
@@ -109,6 +111,7 @@ pub(crate) enum ImplKind {
 }
 
 /// An `impl` block.
+#[derive(Clone)]
 pub(crate) struct ImplInfo {
     /// The trait it implements, if it implements one.
     pub(crate) trait_def: Option<Arc<TypeDef>>,
@@ -143,6 +146,7 @@ pub(crate) struct ImplInfo {
 }
 
 /// A method of an `impl` block.
+#[derive(Clone)]
 pub(crate) struct ImplMethod {
     pub(crate) name: Arc<str>,
     pub(crate) source: MethodSource,
@@ -178,7 +182,7 @@ pub(crate) struct Candidate {
 /// can fit and be fit by, so that finding a method looks only at those
 /// whose `impl` a value's type could fit: see [`declarations_reached`].
 /// Each list holds places in the name's candidates, in order.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct MethodIndex {
     /// Those whose `impl`'s type is a distinct type, an enum or an
     /// explicit member, by its declaration's identity.
@@ -295,7 +299,7 @@ pub(crate) struct Dispatch {
 type MemberSummary = (Arc<str>, Option<Arc<FnTy>>, bool, String);
 
 /// The prelude's traits, which the language uses itself.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Prelude {
     pub(crate) to_string: Option<Arc<TypeDef>>,
     pub(crate) debug: Option<Arc<TypeDef>>,
@@ -829,7 +833,7 @@ impl Checker {
                     });
             }
         }
-        self.method_index = index
+        *self.method_index = index
             .iter()
             .map(|(name, candidates)| {
                 let mut found = MethodIndex::default();
@@ -858,8 +862,8 @@ impl Checker {
                 (name.clone(), found)
             })
             .collect();
-        self.methods = index;
-        self.statics = statics;
+        *self.methods = index;
+        *self.statics = statics;
     }
 
     /// Reports `impl`s of one trait that both apply to some value, and

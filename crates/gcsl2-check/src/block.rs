@@ -95,6 +95,7 @@ pub(crate) fn join_assigned<'a>(
 }
 
 /// A binding: what a declaration made a name refer to.
+#[derive(Clone)]
 pub(crate) struct BindingInfo {
     pub(crate) name: Arc<str>,
     /// Where the name is declared.
@@ -249,7 +250,9 @@ enum DynamicItem {
 #[derive(Default)]
 pub(crate) struct Scopes {
     pub(crate) scopes: Vec<Scope>,
-    pub(crate) bindings: Vec<BindingInfo>,
+    /// Every binding, by its identifier: the program's, then the
+    /// computation's own.
+    pub(crate) bindings: crate::layered::Table<BindingInfo>,
     /// The file the code being checked is in, whose private names a
     /// unit's scope offers.
     pub(crate) file: Option<gcsl2_diagnostics::FileId>,
@@ -399,7 +402,7 @@ impl Checker {
             // A file with no statements gives the empty object.
             for file in all {
                 if !file_values.iter().any(|(other, _)| other == file) {
-                    let range = self.sources[file].text_range();
+                    let range = self.root(*file).text_range();
                     let value = self.fields_object(Span::new(*file, range), Some(*file));
                     file_values.push((*file, value));
                 }
@@ -707,7 +710,7 @@ impl Checker {
         files.sort_by_key(|(_, (end, _))| *end);
         let mut values = Vec::new();
         for (file, (_, fields)) in files {
-            let range = self.sources[&file].text_range();
+            let range = self.root(file).text_range();
             let file_span = Span::new(file, range);
             let own = file_values
                 .iter()
@@ -1035,7 +1038,7 @@ impl Checker {
         let Some(errors) = self.syntax_errors.get(&span.file) else {
             return false;
         };
-        let Some(source) = self.sources.get(&span.file) else {
+        let Some(source) = self.try_root(span.file) else {
             return false;
         };
         let block = source

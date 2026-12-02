@@ -84,10 +84,13 @@ impl Checker {
     /// [`TypeDef::implicit_member`].
     pub(crate) fn implicit_member(&mut self, family: &Arc<TypeDef>, name: &str) -> Arc<TypeDef> {
         let made = TypeDef::implicit_member(family.clone(), name);
+        if let Some(member) = self.implicit_members.get(made.id()) {
+            return member.clone();
+        }
+        let member = Arc::new(made);
         self.implicit_members
-            .entry(made.id().clone())
-            .or_insert_with(|| Arc::new(made))
-            .clone()
+            .insert(member.id().clone(), member.clone());
+        member
     }
 
     /// The type parameter named `name` written at `span` as `role`: see

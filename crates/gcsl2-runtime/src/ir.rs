@@ -1372,7 +1372,7 @@ struct BuiltGlobal {
 /// [`begin_fragment`](Self::begin_fragment), whose root body is then built
 /// by opening it with [`open_only`](Self::open_only). The first fragment's
 /// root is [`BodyId::ROOT`], open at first.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ProgramBuilder {
     /// The nodes, in chunks of [`CHUNK`], so that
     /// [`finish`](Self::finish) can move them to their fragments a chunk

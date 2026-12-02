@@ -266,6 +266,7 @@ pub(crate) enum Progress {
 }
 
 /// What the checker keeps about a unit.
+#[derive(Clone)]
 pub(crate) struct UnitState {
     /// The root body of its fragment of the program, whose slots are its
     /// top-level bindings.
@@ -632,12 +633,7 @@ impl Checker {
         if file == self.file {
             return file;
         }
-        let source = self
-            .sources
-            .get(&file)
-            .expect("every file checked is known")
-            .clone();
-        self.source = source;
+        self.source = self.root(file);
         self.scopes.file = Some(file);
         std::mem::replace(&mut self.file, file)
     }
@@ -751,13 +747,9 @@ impl Checker {
             .statements
             .iter()
             .map(|&(file, index)| {
-                let statements = files.entry(file).or_insert_with(|| {
-                    let root = self
-                        .sources
-                        .get(&file)
-                        .expect("every file declared is known");
-                    root.children().filter_map(Stmt::cast).collect()
-                });
+                let statements = files
+                    .entry(file)
+                    .or_insert_with(|| self.root(file).children().filter_map(Stmt::cast).collect());
                 (file, statements[index as usize].clone())
             })
             .collect()
@@ -770,7 +762,7 @@ impl Checker {
             .files
             .first()
             .map_or(self.prelude_span, |file| {
-                Span::new(file.file, self.sources[&file.file].text_range())
+                Span::new(file.file, self.root(file.file).text_range())
             })
     }
 
@@ -926,7 +918,8 @@ impl Checker {
                 if let Stmt::Import(import) = statement {
                     self.switch_file(file);
                     let bound = self.bind_import(&import);
-                    self.unit_imports.insert(self.span(import.syntax()), bound);
+                    let span = self.span(import.syntax());
+                    self.unit_imports.insert(span, bound);
                 }
             }
             self.builder.reopen_only(open);
@@ -971,9 +964,9 @@ impl Checker {
             })
             .collect();
         if let Some(given) = given {
-            for (state, shared) in self.units.iter_mut().zip(given) {
+            for (index, shared) in given.into_iter().enumerate() {
                 if let Some(shared) = shared {
-                    state.public = shared.public.iter().cloned().collect();
+                    self.units[index].public = shared.public.iter().cloned().collect();
                 }
             }
             return;
@@ -1006,8 +999,8 @@ impl Checker {
             })
             .collect();
         let shared = crate::shared::share(&members, &std::collections::BTreeMap::new());
-        for (state, shared) in self.units.iter_mut().zip(shared) {
-            state.public = shared.public.iter().cloned().collect();
+        for (index, shared) in shared.into_iter().enumerate() {
+            self.units[index].public = shared.public.iter().cloned().collect();
         }
     }
 
