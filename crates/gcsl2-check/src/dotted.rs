@@ -422,8 +422,26 @@ impl Checker<'_> {
             by_name.entry(first).or_default().push(part);
         }
         let mut fields: Vec<(Arc<str>, Option<SlotAt>, Ty)> = Vec::new();
+        // Where each field is written, if facts are kept: as the first part
+        // that writes it writes it, which is its symbol.
+        let mut origins: Vec<(Arc<str>, Arc<[crate::facts::SymbolKey]>)> = Vec::new();
         for field in order {
             let group = &by_name[&field];
+            if self.recorder.is_some()
+                && let Some((part, at)) = group
+                    .iter()
+                    .find_map(|part| Some((part, *part.names_at.first()?)))
+            {
+                let path: Arc<str> = format!("{name}.{field}").into();
+                let declared = (part.names.len() == 1)
+                    .then(|| self.dotted_declared(&path, at))
+                    .flatten();
+                let key = match declared {
+                    Some(binding) => self.binding_key(binding),
+                    None => crate::facts::dotted_key(at, &path),
+                };
+                origins.push((field.clone(), Arc::from([key])));
+            }
             let whole: Vec<&&Part> = group.iter().filter(|part| part.names.len() == 1).collect();
             let shown = quoted(&format!("{name}.{field}"));
             if let [first, second, ..] = &whole[..] {
@@ -466,12 +484,16 @@ impl Checker<'_> {
                 }
             }
         }
-        let ty = Ty::Object(Arc::new(ObjectTy::new(
-            fields
-                .iter()
-                .map(|(name, _, ty)| (name.clone(), ty.clone()))
-                .collect(),
-        )));
+        let origins = self.recorder.is_some().then(|| origins.into());
+        let ty = Ty::Object(Arc::new(
+            ObjectTy::new(
+                fields
+                    .iter()
+                    .map(|(name, _, ty)| (name.clone(), ty.clone()))
+                    .collect(),
+            )
+            .with_origins(origins),
+        ));
         let sources: Option<Vec<FieldSource>> = fields
             .iter()
             .map(|(_, slot, _)| slot.map(|slot| FieldSource::Slot(self.slot_ref(slot))))

@@ -1356,6 +1356,7 @@ impl Checker<'_> {
         if self.report_typo_in_block(&block, &typed.ty, &target, &shown) {
             return Typed { node: None, ty };
         }
+        self.note_constructed(block_span, &typed.ty, &target);
         let Some(converted) = self.convert(typed.clone(), &target, block_span) else {
             let mut diagnostic = Diagnostic::error(
                 format!(

@@ -1330,6 +1330,12 @@ impl Checker<'_> {
                     let (field_slot, field_ty) = if !is_object {
                         (None, Ty::Error)
                     } else if let Some(field_ty) = ty.field(&text) {
+                        // The name reads the field, as well as declaring a
+                        // local.
+                        if self.recorder.is_some() {
+                            let origins = ty.field_origins(&text);
+                            self.note_field_origins(name_span, origins, crate::facts::Access::Read);
+                        }
                         let field_slot = slot.map(|slot| {
                             let object = self.load(slot, name_span);
                             let node = self.add(

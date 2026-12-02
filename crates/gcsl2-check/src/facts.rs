@@ -979,31 +979,13 @@ impl Checker<'_> {
                     noted.push((*span, target.clone(), None));
                     continue;
                 }
-                // A type is in scope by its whole dotted name; a definition
-                // is found by where its name is.
                 let declared = (index + 1 == names.len())
-                    .then(|| {
-                        let at = |binding: &BindingId| {
-                            self.scopes.bindings[binding.0].name_span == *span
-                        };
-                        self.scopes
-                            .lookup(&path)
-                            .map(|(binding, _)| binding)
-                            .filter(at)
-                            .or_else(|| {
-                                (0..self.defs.len())
-                                    .map(|def| self.defs[def].binding())
-                                    .find(at)
-                            })
-                    })
+                    .then(|| self.dotted_declared(&path, *span))
                     .flatten();
                 let (target, fact) = match declared {
                     Some(binding) => (Target::Binding(binding), None),
                     None => {
-                        let key = SymbolKey::At {
-                            span: SpanKey::of(*span),
-                            name: path.clone(),
-                        };
+                        let key = dotted_key(*span, &path);
                         let fact = SymbolFact {
                             key: key.clone(),
                             name: path.clone(),
@@ -1040,6 +1022,23 @@ impl Checker<'_> {
         for (path, target) in found {
             recorder.dotted.insert((id, path), target);
         }
+    }
+
+    /// The binding of the definition or type that the last name of a part
+    /// of a dotted declaration, at `span`, declares by the whole dotted
+    /// name `path`, if it declares one: a type is in scope by its whole
+    /// dotted name, and a definition is found by where its name is.
+    pub(crate) fn dotted_declared(&self, path: &str, span: Span) -> Option<BindingId> {
+        let at = |binding: &BindingId| self.scopes.bindings[binding.0].name_span == span;
+        self.scopes
+            .lookup(path)
+            .map(|(binding, _)| binding)
+            .filter(at)
+            .or_else(|| {
+                (0..self.defs.len())
+                    .map(|def| self.defs[def].binding())
+                    .find(at)
+            })
     }
 
     /// Notes that `field`, just read, names what a path through a dotted
@@ -1240,6 +1239,41 @@ impl Checker<'_> {
             recorder
                 .fields
                 .insert(span, (origins.into(), access, owner));
+        }
+    }
+
+    /// Notes that each field the block at `block`, of type `ty`, declares
+    /// is also the field of the same name of `target`, the type `Type{ …
+    /// }` makes of the block.
+    #[inline]
+    pub(crate) fn note_constructed(&mut self, block: Span, ty: &Ty, target: &Ty) {
+        if self.recorder.is_some() {
+            self.record_constructed(block, ty, target);
+        }
+    }
+
+    #[inline(never)]
+    fn record_constructed(&mut self, block: Span, ty: &Ty, target: &Ty) {
+        let Ty::Object(object) = ty else {
+            return;
+        };
+        let Some(origins) = object.origins() else {
+            return;
+        };
+        for (name, places) in origins.iter() {
+            for place in places.iter() {
+                // Only the fields the block writes itself, not those a
+                // spread in it gives.
+                let SymbolKey::At { span, .. } = place else {
+                    continue;
+                };
+                let span = span.span();
+                if span.file != block.file || !block.range.contains_range(span.range) {
+                    continue;
+                }
+                let found = target.field_origins(name);
+                self.note_field_origins(span, found, Access::Write);
+            }
         }
     }
 
@@ -2030,6 +2064,16 @@ pub(crate) fn fill_params<'a>(
         filled.push(fills);
     }
     (filled, block.filter(|index| !given[*index]))
+}
+
+/// The key of the field that the path `path` through a dotted binding
+/// names, which the first part that writes it writes at `span`: see
+/// [`Checker::note_dotted`].
+pub(crate) fn dotted_key(span: Span, path: &Arc<str>) -> SymbolKey {
+    SymbolKey::At {
+        span: SpanKey::of(span),
+        name: path.clone(),
+    }
 }
 
 /// The key of the declaration of `def`, if it is written.

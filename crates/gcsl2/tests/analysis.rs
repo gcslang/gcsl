@@ -1340,3 +1340,112 @@ s = show(pkg)
         a.dump()
     );
 }
+
+#[test]
+fn fields_are_followed_through_types_generics_and_narrowing() {
+    let a = one("type Package = { name: String; jobs: Int }
+type Git = { kind: \"git\"; url: String }
+type Tar = { kind: \"tar\"; url: String }
+fn named(p: Package): String { p.name }
+made = Package{ name = \"zlib\"; jobs = 1 }
+fn either(s: Git | Tar): String { s.url }
+fn ensure<T: { jobs: Int }>(pkg: T): T { if pkg.jobs > 0 { pkg } else { pkg } }
+kept = ensure({ jobs = 2; extra = true })
+e = kept.extra
+fn narrowed(s: Git | Tar): String { if s.kind == \"git\" { s.url } else { \"\" } }
+let maybe = if made.jobs > 0 { { size = 1 } } else { none }
+m = if maybe != none { maybe.size } else { 0 }
+box = { mut count = 1; count += 1; fn area() { 2 } }
+c = box.count + box.area()
+");
+    // A named type: its declaration's field, as before.
+    assert_eq!(a.goes_to(MOD, "p.name", "name"), [format!("{MOD}:1:18")]);
+    // `Type{ … }`: each field is the type's field too.
+    assert_eq!(
+        a.goes_to(MOD, "Package{ name", "name"),
+        [format!("{MOD}:5:17"), format!("{MOD}:1:18")]
+    );
+    // A union of written types, read where both have the field.
+    assert_eq!(
+        a.goes_to(MOD, "s.url }", "url"),
+        [format!("{MOD}:2:27"), format!("{MOD}:3:27")]
+    );
+    // A type parameter's bound.
+    assert_eq!(a.goes_to(MOD, "pkg.jobs", "jobs"), [format!("{MOD}:7:16")]);
+    // What a generic function returns keeps what it was given.
+    assert_eq!(
+        a.goes_to(MOD, "kept.extra", "extra"),
+        [format!("{MOD}:8:27")]
+    );
+    // Narrowing.
+    assert_eq!(
+        a.goes_to(MOD, "s.url } else", "url"),
+        [format!("{MOD}:2:27")]
+    );
+    assert_eq!(
+        a.goes_to(MOD, "maybe.size", "size"),
+        [format!("{MOD}:11:34")]
+    );
+    // A `mut` field, and a definition in an object.
+    assert_eq!(
+        a.goes_to(MOD, "box.count", "count"),
+        [format!("{MOD}:13:13")]
+    );
+    assert_eq!(a.goes_to(MOD, "box.area", "area"), [format!("{MOD}:13:39")]);
+}
+
+#[test]
+fn fields_are_followed_across_definitions_and_directories() {
+    let files: &[(&str, &str)] = &[
+        (
+            MOD,
+            "fn make() { { name = \"zlib\"; jobs = 4 } }\nfn use(): String { make().name }\nlet { name; jobs } = make()\nshown = \"{name} {jobs}\"",
+        ),
+        (
+            "/proj/lib/lib.gcsl",
+            "fn config() { { level = 3 } }\ndev.peios.kernel = \"there\"",
+        ),
+        (
+            "/proj/app/app.gcsl",
+            "import lib\nlevel = lib.config().level\nk = lib.dev.peios.kernel",
+        ),
+    ];
+    let a = clean(files);
+    assert_eq!(
+        a.goes_to(MOD, "make().name", "name"),
+        [format!("{MOD}:1:15")]
+    );
+    // Destructuring declares a local, and reads the field.
+    let (local, access) = a.at(MOD, "let { name", "name");
+    assert_eq!(access, Access::Declaration);
+    assert_eq!(a.analysis.symbol(local).role, Role::Local);
+    assert_eq!(
+        a.goes_to(MOD, "let { name", "name"),
+        [format!("{MOD}:3:7"), format!("{MOD}:1:15")]
+    );
+    assert_eq!(
+        a.goes_to(MOD, "name; jobs }", "jobs"),
+        [format!("{MOD}:3:13"), format!("{MOD}:1:30")]
+    );
+    // Across directories.
+    let app = "/proj/app/app.gcsl";
+    assert_eq!(
+        a.goes_to(app, "config().level", "level"),
+        ["/proj/lib/lib.gcsl:1:17"]
+    );
+    // Each name of a dotted declaration.
+    assert_eq!(
+        a.goes_to(app, "lib.dev.peios.kernel", "kernel"),
+        ["/proj/lib/lib.gcsl:2:11"]
+    );
+    assert_eq!(
+        a.goes_to(app, "lib.dev.peios.kernel", "peios"),
+        ["/proj/lib/lib.gcsl:2:5"]
+    );
+    // The same on many threads.
+    let threads = Threads(AtomicUsize::new(0));
+    assert_eq!(
+        format!("{:?}", module_with(files, &threads).analysis),
+        format!("{:?}", a.analysis)
+    );
+}
