@@ -397,7 +397,19 @@ impl Checker<'_> {
 
     /// Notes that binding `id` was just made. A tool may show its type
     /// where it is declared if `hint` is set and it has no written type.
+    ///
+    /// This and the other notes called where checking does not test for a
+    /// recorder itself test for one here, inline, and record out of line,
+    /// so that a checker without one pays only the test.
+    #[inline]
     pub(crate) fn note_binding(&mut self, id: BindingId, hint: bool) {
+        if self.recorder.is_some() {
+            self.record_binding(id, hint);
+        }
+    }
+
+    #[inline(never)]
+    fn record_binding(&mut self, id: BindingId, hint: bool) {
         if let Some((recorder, owner)) = self.recording() {
             let (role, hint) = match recorder.declaring {
                 Some((role, inferred)) => (Some(role), hint && inferred),
@@ -408,7 +420,15 @@ impl Checker<'_> {
     }
 
     /// Notes that `span` names binding `id`, as `access`.
+    #[inline]
     pub(crate) fn note_occurrence(&mut self, span: Span, id: BindingId, access: Access) {
+        if self.recorder.is_some() {
+            self.record_occurrence(span, id, access);
+        }
+    }
+
+    #[inline(never)]
+    fn record_occurrence(&mut self, span: Span, id: BindingId, access: Access) {
         if let Some((recorder, owner)) = self.recording() {
             recorder
                 .occurrences
@@ -427,6 +447,7 @@ impl Checker<'_> {
     }
 
     /// Notes that `span` names the method or function of definition `id`.
+    #[inline]
     pub(crate) fn note_def_use(&mut self, span: Span, id: DefId) {
         if self.recorder.is_some() {
             let binding = self.defs[id.0].binding();
@@ -448,7 +469,15 @@ impl Checker<'_> {
     /// Notes that binding `import`, which an import made, read at `span`,
     /// stands for what was recorded at `span` while it was read, which it
     /// then names there instead.
+    #[inline]
     pub(crate) fn note_imported_use(&mut self, span: Span, import: BindingId) {
+        if self.recorder.is_some() {
+            self.record_imported_use(span, import);
+        }
+    }
+
+    #[inline(never)]
+    fn record_imported_use(&mut self, span: Span, import: BindingId) {
         if let Some((recorder, owner)) = self.recording() {
             if let Some((target, _, _)) = recorder.occurrences.remove(&span) {
                 recorder.definitions.insert(import, target);
@@ -460,6 +489,7 @@ impl Checker<'_> {
     }
 
     /// Notes that the expression at `span` has type `ty`.
+    #[inline(never)]
     pub(crate) fn note_type(&mut self, span: Span, ty: &Ty) {
         if let Some((recorder, owner)) = self.recording() {
             recorder.types.insert(span, (ty.clone(), owner));
@@ -485,7 +515,15 @@ impl Checker<'_> {
     /// Notes that the first name of a part of a dotted declaration, at
     /// `span`, declares the binding named `head` whose first part's first
     /// name is at `first`.
+    #[inline]
     pub(crate) fn note_dotted_part(&mut self, span: Span, head: &Arc<str>, first: Span) {
+        if self.recorder.is_some() {
+            self.record_dotted_part(span, head, first);
+        }
+    }
+
+    #[inline(never)]
+    fn record_dotted_part(&mut self, span: Span, head: &Arc<str>, first: Span) {
         if let Some((recorder, owner)) = self.recording() {
             let key = SymbolKey::At {
                 span: SpanKey::of(first),
@@ -1065,7 +1103,16 @@ impl Checker<'_> {
         if span.range.end() > root.text_range().end() {
             return false;
         }
-        let written = root.text().slice(span.range).to_string();
+        // Only the element that covers it, not the whole file's text.
+        let element = root.covering_element(span.range);
+        if element.text_range() != span.range {
+            return false;
+        }
+        let written = match (element.as_token(), element.as_node()) {
+            (Some(token), _) => token.text().to_owned(),
+            (_, Some(node)) => node.text().to_string(),
+            _ => return false,
+        };
         let written = written.trim_matches('`');
         name == written
             || name
