@@ -115,6 +115,8 @@ pub(crate) fn parse(
         in_index: false,
         too_deep: false,
         type_args: TypeArgs::default(),
+        // Nothing read yet: no token is between the two.
+        names_read: (1, 0, false),
     };
     parser.check_backslashes();
     parser.root();
@@ -150,6 +152,10 @@ struct Parser<'t> {
     in_index: bool,
     /// What `type_args_follow` last read.
     type_args: TypeArgs,
+    /// What `names_listed` last read: from which token, to the token that
+    /// ended the reading, and whether that was a `from`. A reading that
+    /// starts between the two ends there too.
+    names_read: (usize, usize, bool),
 }
 
 /// What [`Parser::read_type_args`] found: for each `<` it passed, whether
@@ -1951,26 +1957,40 @@ impl Parser<'_> {
 
     /// Whether the word `from` is on the rest of the line, set apart by a
     /// space, so that an import lists names before it.
-    fn names_listed(&self) -> bool {
-        let (mut index, mut offset) = self.next_significant();
+    ///
+    /// Looking for it reads to the end of the line, and a line can hold
+    /// many imports, as in `import a, import b, …`, which would read the
+    /// line again for each. So the reading is kept, in
+    /// [`Parser::names_read`], and one that starts within it has its
+    /// answer.
+    fn names_listed(&mut self) -> bool {
+        let (start, mut offset) = self.next_significant();
+        let (from, to, listed) = self.names_read;
+        if (from..=to).contains(&start) {
+            return listed;
+        }
+        let mut index = start;
+        let mut listed = false;
         while let Some(token) = self.tokens.get(index) {
             let text = &self.text[offset as usize..(offset + token.len) as usize];
             match token.kind {
-                SyntaxKind::Whitespace if line_breaks(text) > 0 => return false,
-                SyntaxKind::Semicolon | SyntaxKind::LBrace | SyntaxKind::RBrace => return false,
+                SyntaxKind::Whitespace if line_breaks(text) > 0 => break,
+                SyntaxKind::Semicolon | SyntaxKind::LBrace | SyntaxKind::RBrace => break,
                 SyntaxKind::Ident
                     if text == "from"
                         && index > 0
                         && self.tokens[index - 1].kind == SyntaxKind::Whitespace =>
                 {
-                    return true;
+                    listed = true;
+                    break;
                 }
                 _ => {}
             }
             offset += token.len;
             index += 1;
         }
-        false
+        self.names_read = (start, index, listed);
+        listed
     }
 
     /// A name an import takes: `join`, `split as cut`, `build@zlib`, or
