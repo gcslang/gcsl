@@ -565,13 +565,16 @@ impl Checker<'_> {
         // they hold only in this block, which runs its guards.
         let mut taught: Vec<(usize, usize)> = Vec::new();
         // Its ordered code's steps, which join its guards in the order
-        // written: see `crate::steps`.
+        // written; for a unit, each file's main line: see `crate::steps`.
         self.begin_steps(control);
+        let mut lines: Vec<(gcsl2_diagnostics::FileId, crate::steps::FileLine)> = Vec::new();
         for (index, statement) in statements.iter().enumerate() {
             if let Some(files) = files {
                 self.switch_file(files[index]);
             }
             let gathered = self.steps_gathered();
+            let file = files.map(|files| files[index]);
+            let at = self.span(statement.syntax());
             if self.recorder.is_some() {
                 self.note_statement(Some(statement.syntax().text_range().end()));
             }
@@ -595,7 +598,8 @@ impl Checker<'_> {
             // A part of a dotted declaration.
             if !dotted_groups.is_empty() && self.dotted_part(statement).is_some() {
                 self.dotted_statement(statement, index, &mut dotted_groups);
-                guards.extend(self.take_steps(gathered));
+                let taken = self.take_steps(gathered);
+                crate::steps::place(&mut guards, &mut lines, file, taken, true, at);
                 continue;
             }
             match statement {
@@ -617,11 +621,19 @@ impl Checker<'_> {
                             .then(|| &self.scopes.bindings[last - 1])
                             .filter(|info| Some(info.name_span) == named)
                             .and_then(|info| info.current.slot);
-                        guards.extend(self.take_steps(gathered));
+                        let taken = self.take_steps(gathered);
+                        crate::steps::place(&mut guards, &mut lines, file, taken, true, at);
                         if let Some(slot) = slot
                             && !self.plan_guard(control, slot)
                         {
-                            guards.push(slot);
+                            crate::steps::place(
+                                &mut guards,
+                                &mut lines,
+                                file,
+                                vec![slot],
+                                true,
+                                at,
+                            );
                         }
                     }
                 }
@@ -637,6 +649,7 @@ impl Checker<'_> {
                 Stmt::Impl(decl) => self.impl_statement(decl),
                 // At a unit's top level, bound before the unit is checked.
                 Stmt::Import(import) => {
+                    self.note_import_mention(import);
                     let bound = match files {
                         Some(_) => self
                             .unit_imports
@@ -673,7 +686,8 @@ impl Checker<'_> {
                     let ordered = errors.steps > 0;
                     self.merge_errors(errors);
                     // The steps in it run before it.
-                    guards.extend(self.take_steps(gathered));
+                    let taken = self.take_steps(gathered);
+                    crate::steps::place(&mut guards, &mut lines, file, taken, true, at);
                     // A statement that changes a binding from outside it, or
                     // can leave a loop's iteration, is there for that,
                     // whatever its value.
@@ -709,7 +723,15 @@ impl Checker<'_> {
                         if !crate::steps::is_step(self, typed.node) {
                             let slot = self.slot(node);
                             if !self.plan_guard(control, slot) {
-                                guards.push(slot);
+                                let slots = vec![slot];
+                                crate::steps::place(
+                                    &mut guards,
+                                    &mut lines,
+                                    file,
+                                    slots,
+                                    ordered,
+                                    at,
+                                );
                             }
                         }
                         if let Some(facts) = guard_facts {
@@ -723,7 +745,8 @@ impl Checker<'_> {
                     exprs.push((index, stmt.clone(), typed, purposeful));
                 }
             }
-            guards.extend(self.take_steps(gathered));
+            let taken = self.take_steps(gathered);
+            crate::steps::place(&mut guards, &mut lines, file, taken, true, at);
         }
         let unplaced = self.end_steps();
         debug_assert!(unplaced.is_empty(), "a block's steps are placed");
@@ -766,6 +789,14 @@ impl Checker<'_> {
         }
 
         if files.is_some() {
+            // Each file whose top level does something ordered has a main
+            // line, which runs before the effects of the files that
+            // mention it: see `crate::steps`.
+            for (file, line) in lines {
+                if line.first.is_some() {
+                    self.file_lines.insert(file, line);
+                }
+            }
             // A field that shares a method's name is reported once, when its
             // unit is checked.
             let fields_ty = self.fields_ty();
@@ -2419,6 +2450,7 @@ impl Checker<'_> {
             self.unknown_name(name_ref, &name);
             return Typed::ERROR;
         };
+        self.note_mention(id, span);
         if let Some(imported) = self.imported.get(&id).cloned() {
             self.scopes.bindings[id.0].read = true;
             let typed = self.imported_value(imported, span);

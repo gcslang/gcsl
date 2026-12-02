@@ -441,6 +441,8 @@ impl Declared {
         let lambda = ty
             .as_ref()
             .is_some_and(|ty| Ty::Function(ty.clone()).mentions_lambda());
+        let mut mentions: Vec<((FileId, FileId), Span)> = checker.mentions.into_iter().collect();
+        mentions.sort_by_key(|((from, to), _)| (from.index(), to.index()));
         Ok(Some(CheckedDefinition {
             ty: ty.map(Ty::Function),
             diagnostics: reported,
@@ -451,6 +453,7 @@ impl Declared {
             coercions,
             operations,
             externs,
+            mentions,
             reads,
             flags,
             excused,
@@ -539,6 +542,9 @@ pub struct CheckedDefinition {
     /// Each use of an `extern` declaration written in it, in the order of
     /// where they are, each once. See [`ExternUse`].
     pub externs: Vec<ExternUse>,
+    /// Each file its computation's code mentions, by the file the code is
+    /// in, with where it first does: see [`steps`].
+    mentions: Vec<((FileId, FileId), Span)>,
     /// The bindings from outside it that its body read, as
     /// `verify_reads` checks them where it is declared.
     reads: Vec<function::OuterRead>,
@@ -613,6 +619,18 @@ impl Checker<'_> {
         self.check_unit(entry);
         let typed = self.file_values.get(&file).cloned().unwrap_or(Typed::ERROR);
         self.finish_units();
+        // The main lines of the files whose effects run, before the value,
+        // in the fragment of the file run's unit.
+        let lines = self.main_lines(Some(file));
+        let typed = if lines.is_empty() {
+            typed
+        } else {
+            let open = self.enter_fragment(entry);
+            let span = Span::new(file, self.root(file).text_range());
+            let typed = self.guarded(typed, &lines, span);
+            self.builder.reopen_only(open);
+            typed
+        };
         if !self.diagnostics.iter().any(Diagnostic::is_error) {
             self.message_body();
         }
@@ -727,6 +745,7 @@ impl Checker<'_> {
             self.check_unit(*unit);
         }
         self.finish_units();
+        self.main_lines(None);
         let facts = self.program_facts();
         (std::mem::take(&mut self.diagnostics), facts)
     }
@@ -873,6 +892,8 @@ impl Checker<'_> {
             callee_operation: false,
             steps: Vec::new(),
             last_step: None,
+            mentions: HashMap::new(),
+            file_lines: HashMap::new(),
             body_kinds: Vec::new(),
             body_fails: Vec::new(),
             reported_in: Vec::new(),
@@ -1106,6 +1127,8 @@ impl Checker<'_> {
             callee_operation: false,
             steps: Vec::new(),
             last_step: None,
+            mentions: HashMap::new(),
+            file_lines: HashMap::new(),
             body_kinds: if answering {
                 Vec::new()
             } else {
@@ -1525,6 +1548,12 @@ pub(crate) struct Checker<'a> {
     steps: Vec<steps::StepScope>,
     /// The read of the step made last: see [`Checker::step`].
     last_step: Option<NodeId>,
+    /// Each file that code checked here mentions, by the file it is in,
+    /// with where it first does: see [`steps`].
+    mentions: HashMap<(FileId, FileId), Span>,
+    /// The main line of each file whose top level does something ordered:
+    /// see [`steps`].
+    file_lines: HashMap<FileId, steps::FileLine>,
     /// What each body that is not a function's is, by the body's number.
     body_kinds: Vec<Option<failure::BodyKind>>,
     /// What is known about whether each body's nodes can fail, by the

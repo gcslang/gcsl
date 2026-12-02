@@ -130,6 +130,123 @@ fn an_ordered_statement_is_not_reported_unused() {
     assert!(shown.contains("1 + 1"), "{shown}");
 }
 
+// A file's main line.
+
+/// What running the file at `path` of `files`, a tree held in memory,
+/// reports, rendered, or its value; checking the file must report the
+/// same as the run did before it ran anything.
+fn run_tree(files: &[(&str, &str)], path: &str) -> String {
+    let host = || {
+        Arc::new(
+            files
+                .iter()
+                .fold(gcsl2::MemoryHost::new(), |host, (path, text)| {
+                    host.with_file(*path, *text)
+                }),
+        )
+    };
+    let mut sources = SourceMap::new();
+    let outcome = gcsl2::run_file(&mut sources, host(), &gcsl2::Options::new(), path.as_ref())
+        .expect("the file can be read");
+    let checked = gcsl2::check_file(
+        &mut SourceMap::new(),
+        host(),
+        &gcsl2::Options::new(),
+        &gcsl2::Sequential,
+        path.as_ref(),
+    )
+    .expect("the file can be read");
+    let failed = outcome.value.is_none() && !checked.diagnostics.iter().any(|d| d.is_error());
+    let before_running = outcome.diagnostics.len() - usize::from(failed);
+    assert_eq!(checked.diagnostics, outcome.diagnostics[..before_running]);
+    let shown = render(&outcome.diagnostics, &sources, Color::Never);
+    match outcome.value {
+        Some(value) => format!("{shown}value {value}"),
+        None => shown,
+    }
+}
+
+/// The definitions the trees here use, in a file of their own.
+const DEFS: (&str, &str) = (
+    "m/defs.gcsl",
+    "fn fail(m: String) -> Int { throw m }\nfn ok(n: Int) -> Int { n }\n",
+);
+
+/// A file's top-level effects run before those of the file that mentions
+/// it, here the file run's.
+#[test]
+fn a_mentioned_files_effects_run_before_the_mentioning_files() {
+    let shown = run_tree(
+        &[
+            ("m/mod.gcsl", ""),
+            DEFS,
+            (
+                "m/a.gcsl",
+                "let _e = ok(1)\nlet _g = fail(\"first, from a\")\ny = 1\n",
+            ),
+            (
+                "m/main.gcsl",
+                "let _f = fail(\"second, from main\")\nw = y + 1\n",
+            ),
+        ],
+        "m/main.gcsl",
+    );
+    let errors: Vec<&str> = shown
+        .lines()
+        .filter(|line| line.starts_with("error"))
+        .collect();
+    assert_eq!(errors, ["error: first, from a"], "{shown}");
+}
+
+/// A file nothing that runs mentions does not run, though it is in the
+/// directory of the file run.
+#[test]
+fn a_file_nothing_mentions_does_not_run() {
+    let shown = run_tree(
+        &[
+            ("m/mod.gcsl", ""),
+            DEFS,
+            ("m/b.gcsl", "let _f = fail(\"b ran\")\nz = 2\n"),
+            ("m/main.gcsl", "w = 1\n"),
+        ],
+        "m/main.gcsl",
+    );
+    assert_eq!(shown, "value { w = 1 }");
+}
+
+/// A directory read through an import runs its files' top-level effects
+/// first, and the effect is warned about.
+#[test]
+fn a_file_read_from_another_directory() {
+    insta::assert_snapshot!(run_tree(
+        &[
+            ("m/mod.gcsl", ""),
+            (
+                "m/lib/l.gcsl",
+                "fn boom(m: String) -> Int { throw m }\nlet _e = boom(\"lib top\")\nv = 3\n",
+            ),
+            ("m/main.gcsl", "import lib\nw = lib.v\n"),
+        ],
+        "m/main.gcsl",
+    ));
+}
+
+/// Two files with effects at their top level that mention each other are
+/// an error: neither can run first.
+#[test]
+fn two_files_with_effects_that_mention_each_other() {
+    insta::assert_snapshot!(run_tree(
+        &[
+            ("m/mod.gcsl", ""),
+            DEFS,
+            ("m/a.gcsl", "let _e = ok(1)\nx = y\n"),
+            ("m/b.gcsl", "let _e2 = ok(2)\ny = 2\nz = x\n"),
+            ("m/main.gcsl", "w = z\n"),
+        ],
+        "m/main.gcsl",
+    ));
+}
+
 // With operations.
 
 /// A `try` around an ordered call that cannot throw is warned about as code
@@ -234,22 +351,35 @@ impl Issue for Recorder {
 /// checked, with no errors: in place, or, if `apart`, with each top-level
 /// definition checked alone and linked, as the engine checks it.
 fn program(text: &str, apart: bool) -> gcsl2_runtime::ir::Program {
-    let text = format!("{OPS}{text}");
+    program_of(&[("main.gcsl", &format!("{OPS}{text}"))], false, apart)
+}
+
+/// A program of `files`, each a name and its text, the files of one
+/// unit, a directory if `directory` is set, whose first file is run:
+/// checked as [`program`] checks one.
+fn program_of(files: &[(&str, &str)], directory: bool, apart: bool) -> gcsl2_runtime::ir::Program {
     let mut sources = SourceMap::new();
-    let file = sources.add("main.gcsl", text.as_str());
-    let parse = gcsl2_syntax::parse(file, &text);
+    let unit_files: Vec<UnitFile> = files
+        .iter()
+        .map(|(name, text)| {
+            let file = sources.add(*name, *text);
+            UnitFile {
+                file,
+                parse: gcsl2_syntax::parse(file, text),
+                prelude: None,
+            }
+        })
+        .collect();
+    let file = unit_files[0].file;
+    let text: String = files.iter().map(|(_, text)| *text).collect();
     let prelude_file = sources.add("prelude.gcsl", gcsl2_check::PRELUDE);
     let prelude = gcsl2_syntax::parse(prelude_file, gcsl2_check::PRELUDE);
     let mut modules = Modules::new();
     let unit = modules.add(Unit {
         name: String::new(),
-        files: vec![UnitFile {
-            file,
-            parse,
-            prelude: None,
-        }],
+        files: unit_files,
         parent: None,
-        directory: false,
+        directory,
         declarations: None,
         shared: None,
     });
@@ -281,9 +411,18 @@ fn program(text: &str, apart: bool) -> gcsl2_runtime::ir::Program {
 /// order, answered at once or, if `later`, each with a pending result
 /// given at the next stop; and how often it stopped.
 fn calls(text: &str, apart: bool, later: bool) -> (Result<Value, EvalError>, Vec<String>, usize) {
+    calls_of(program(text, apart), later)
+}
+
+/// What a run of `program` gives, as [`calls`] says.
+fn calls_of(
+    program: gcsl2_runtime::ir::Program,
+    later: bool,
+) -> (Result<Value, EvalError>, Vec<String>, usize) {
+    let text = "the program";
     let host = Arc::new(Recorder::new(later));
     let graph = Arc::new(Graph::with_operations(
-        program(text, apart),
+        program,
         host.clone() as Arc<dyn Issue>,
     ));
     let mut run = Run::new(graph);
@@ -413,5 +552,30 @@ fn a_run_goes_on_ahead_of_ordered_calls_answered_later() {
             ["write(\"a\") #0", "write(\"b\") #1", "write(\"c\") #2"]
         );
         assert_eq!(stops, 1, "every call is issued before the first stop");
+    }
+}
+
+/// Each file's top-level effects run once, before those of every file
+/// that mentions it, the file run's last; a file nothing mentions does not
+/// run. Here the file run mentions `a` and `b`, and `b` mentions `a`.
+#[test]
+fn each_files_main_line_runs_once_before_the_files_that_mention_it() {
+    let files: &[(&str, &str)] = &[
+        ("main.gcsl", "write(\"main\")\nw = y + z\n"),
+        ("ops.gcsl", OPS),
+        ("a.gcsl", "write(\"a\")\ny = 1\n"),
+        ("b.gcsl", "write(\"b\")\nz = y + 1\n"),
+        ("c.gcsl", "write(\"c\")\nq = 3\n"),
+    ];
+    for apart in [false, true] {
+        for later in [false, true] {
+            let (outcome, calls, _) = calls_of(program_of(files, true, apart), later);
+            assert!(outcome.is_ok(), "{outcome:?}");
+            assert_eq!(
+                calls,
+                ["write(\"a\") #0", "write(\"b\") #1", "write(\"main\") #2"],
+                "apart: {apart}, later: {later}"
+            );
+        }
     }
 }

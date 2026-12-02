@@ -99,15 +99,16 @@
 //! needed. A name read through an import, as in `helpers.join`, is read
 //! from the unit's scope, which needs no object.
 //!
-//! # Where the rules for effects will go
+//! # Effects
 //!
-//! Effects are not built. The file is the unit for them: a file's
-//! top-level effects run at most once, before those of any file that
-//! mentions something it declares. A unit keeps its files apart, with the
-//! statements of each and the order they were checked in, so the rule
-//! belongs where a unit is checked, [`Checker::check_unit`]: each file's
-//! top-level effects become a sequence of their own, which a read of any
-//! of its names, from another file, runs first.
+//! The file is the unit for effects: a file's top-level effects run at most
+//! once, before those of any file that mentions something it declares, and
+//! a file that nothing mentions does not run. Where a unit is checked, each
+//! file's top-level steps and guards, in the order written, are its main
+//! line, apart from the unit's guards; the files each file mentions are
+//! recorded as its code is checked; and the main lines of the files that
+//! run come before the value of the file run, each after those of the
+//! files it mentions. See [`crate::steps`].
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

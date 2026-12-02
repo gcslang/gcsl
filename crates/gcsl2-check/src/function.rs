@@ -982,6 +982,9 @@ impl Checker<'_> {
                 .iter()
                 .map(|found| (definition, found.clone())),
         );
+        for (mention, at) in &answer.mentions {
+            self.mentions.entry(*mention).or_insert(*at);
+        }
         // What it learned, as what it reports, is the program's too.
         if let Some(recorder) = &mut self.recorder
             && let Some(facts) = answer.facts()

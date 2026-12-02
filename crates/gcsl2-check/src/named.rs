@@ -817,6 +817,7 @@ impl Checker<'_> {
     /// `None` if it names none, which is reported if `report` is set.
     fn binding_type(&mut self, id: BindingId, text: &str, span: Span, report: bool) -> Option<Ty> {
         self.scopes.bindings[id.0].read = true;
+        self.note_mention(id, span);
         match self.scopes.bindings[id.0].ty_binding.clone() {
             Some(TypeBinding::Plain(ty)) => Some(ty),
             Some(TypeBinding::List) => {
