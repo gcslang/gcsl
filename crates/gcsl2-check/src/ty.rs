@@ -869,7 +869,7 @@ pub(crate) fn field_name(name: &Arc<str>) -> FieldName {
 }
 
 /// The type of a callable: its parameters, its result, and whether it is
-/// pure, and, for a generic definition, its type parameters.
+/// ordered, and, for a generic definition, its type parameters.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct FnTy {
     /// The type parameters, which each call gives types.
@@ -878,8 +878,9 @@ pub struct FnTy {
     pub params: Vec<ParamTy>,
     /// The result's type.
     pub result: Ty,
-    /// Whether it is pure: it has no effects.
-    pub pure: bool,
+    /// Whether it is ordered: written with `->`, so that a call of it may
+    /// have to happen in sequence, where evaluation reaches it.
+    pub ordered: bool,
     /// What a call of it can throw, if that is known. A callable type
     /// written without `throws` does not say: a callable parameter of that
     /// type throws what its argument throws, and any other value of it can
@@ -985,7 +986,7 @@ impl FnTy {
                         && !param.rest,
                 })
                 .collect(),
-            pure: self.pure,
+            pure: !self.ordered,
         }
     }
 
@@ -1004,7 +1005,7 @@ impl FnTy {
 /// takes must fit this one's parameter. This one may have more
 /// parameters, if they have defaults.
 fn function_fits(mine: &FnTy, theirs: &FnTy, fits: &mut dyn FnMut(&Ty, &Ty) -> bool) -> bool {
-    if !mine.pure && theirs.pure {
+    if mine.ordered && !theirs.ordered {
         return false;
     }
     if mine.params.len() < theirs.params.len() {
@@ -1332,7 +1333,7 @@ impl Ty {
                     })
                     .collect(),
                 result: each(&function.result),
-                pure: function.pure,
+                ordered: function.ordered,
                 throws: function.throws.clone(),
             })),
             Ty::Union(members) => Ty::written_union(members.iter().map(each)),
@@ -1398,7 +1399,7 @@ impl Ty {
                     })
                     .collect(),
                 result: each(&function.result),
-                pure: function.pure,
+                ordered: function.ordered,
                 throws: function.throws.as_ref().map(|throws| {
                     Arc::new(Throws {
                         errors: each(&throws.errors),
@@ -2601,7 +2602,7 @@ impl fmt::Display for FnTy {
             }
         }
         f.write_str(")")?;
-        let marker = if self.pure { ":" } else { " ->" };
+        let marker = if self.ordered { " ->" } else { ":" };
         write!(f, "{marker} {}", self.result)?;
         if let Some(throws) = &self.throws
             && throws.errors != Ty::Never
@@ -2822,30 +2823,30 @@ mod tests {
         assert_eq!(pair.widen().to_string(), "List<String>");
     }
 
-    fn function(params: &[Ty], result: Ty, pure: bool) -> Ty {
+    fn function(params: &[Ty], result: Ty, ordered: bool) -> Ty {
         Ty::Function(Arc::new(FnTy {
             type_params: Vec::new(),
             params: params.iter().cloned().map(ParamTy::positional).collect(),
             result,
-            pure,
+            ordered,
             throws: None,
         }))
     }
 
     #[test]
     fn callables() {
-        let pure = function(&[Ty::Int], Ty::Int, true);
-        let effectful = function(&[Ty::Int], Ty::Int, false);
-        assert!(pure.fits(&effectful));
-        assert!(!effectful.fits(&pure));
+        let unordered = function(&[Ty::Int], Ty::Int, false);
+        let ordered = function(&[Ty::Int], Ty::Int, true);
+        assert!(unordered.fits(&ordered));
+        assert!(!ordered.fits(&unordered));
         // Parameters fit the other way round.
-        let takes_any_number = function(&[Ty::union([Ty::Int, Ty::Float])], int(1), true);
-        assert!(takes_any_number.fits(&pure));
-        assert!(!pure.fits(&takes_any_number));
-        assert_eq!(pure.to_string(), "(Int): Int");
-        assert_eq!(effectful.to_string(), "(Int) -> Int");
+        let takes_any_number = function(&[Ty::union([Ty::Int, Ty::Float])], int(1), false);
+        assert!(takes_any_number.fits(&unordered));
+        assert!(!unordered.fits(&takes_any_number));
+        assert_eq!(unordered.to_string(), "(Int): Int");
+        assert_eq!(ordered.to_string(), "(Int) -> Int");
         assert_eq!(
-            Ty::union([pure, Ty::None]).to_string(),
+            Ty::union([unordered, Ty::None]).to_string(),
             "((Int): Int) | None"
         );
     }

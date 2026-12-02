@@ -471,7 +471,7 @@ impl Checker<'_> {
             type_params: type_vars,
             params,
             result,
-            pure: syntax.arrow().is_none(),
+            ordered: syntax.arrow().is_some(),
             throws,
         })
     }
@@ -1788,7 +1788,7 @@ impl Checker<'_> {
                     type_params: Vec::new(),
                     params: Vec::new(),
                     result: Ty::String,
-                    pure: true,
+                    ordered: false,
                     throws: Some(crate::ty::Throws::nothing()),
                 }));
             }

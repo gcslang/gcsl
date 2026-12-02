@@ -1928,7 +1928,7 @@ impl Checker<'_> {
                         type_params: type_vars.clone(),
                         params: param_tys.clone(),
                         result: result.clone(),
-                        pure: !spec.ordered,
+                        ordered: spec.ordered,
                         // A call of it inside its own body throws nothing
                         // more than its body: the least fixed point.
                         throws: written_throws
@@ -2043,7 +2043,7 @@ impl Checker<'_> {
             type_params: type_vars,
             params: params_ty,
             result: result.clone(),
-            pure: !spec.ordered,
+            ordered: spec.ordered,
             throws: Some(throws),
         });
 

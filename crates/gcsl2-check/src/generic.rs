@@ -349,7 +349,7 @@ impl Checker<'_> {
                 })
                 .collect(),
             result: Ty::Any,
-            pure: true,
+            ordered: false,
             throws: None,
         };
         let mut spreads: HashMap<TextRange, Spreading> = self.spreads(args);
@@ -727,7 +727,7 @@ impl Checker<'_> {
                 } else {
                     Ty::Any
                 },
-                pure: true,
+                ordered: false,
                 throws: None,
             })),
             result: None,

@@ -247,7 +247,7 @@ pub struct Signature {
     /// Its result's type.
     pub result: TypeText,
     /// Whether it is ordered: written with `->`, so that its calls happen
-    /// in order. The checker still calls this "not pure".
+    /// in order.
     pub ordered: bool,
     /// What a call of it can throw, if anything, and if that is known: the
     /// members of `Error`, and the callable parameters whose arguments'
@@ -2602,7 +2602,7 @@ impl Texts {
                 .collect(),
             params,
             result: self.text(&function.result),
-            ordered: !function.pure,
+            ordered: function.ordered,
             throws,
         }
     }
