@@ -24,10 +24,13 @@
 //!
 //! A file's [`FileId`] is given by the request that first finds it, in
 //! the order it finds files, before the file is parsed: a parse's
-//! diagnostics point into its file, and the order of the identifiers is
-//! the order diagnostics are shown in. So parsing many files at once on
-//! the host's threads gives the same identifiers, and the same
-//! diagnostics, as parsing them one at a time.
+//! diagnostics point into its file. So parsing many files at once on the
+//! host's threads gives the same identifiers, and the same diagnostics,
+//! as parsing them one at a time. A file keeps its identifier for as long
+//! as the engine lives, so in a [`Session`](crate::Session) the
+//! identifiers are in the order the session's requests first found the
+//! files, not the order the latest request found them in. Diagnostics are
+//! shown in the latest request's order whatever the identifiers.
 
 use std::collections::HashMap;
 use std::io;
