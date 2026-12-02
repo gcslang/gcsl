@@ -16,13 +16,42 @@
 //! every request for the program's value reads the same slots. The root
 //! node itself is evaluated again for each request, from those slots, as a
 //! value made by code that runs is; the slots are computed once.
+//!
+//! # Waiting for another thread
+//!
+//! A value being computed records which run of the evaluator computes it:
+//! a machine running a strand, on one thread, from when it starts until it
+//! stops. A run that needs a value another is computing:
+//!
+//! - fails with "depends on itself" if the other run is on its own thread,
+//!   which is running it now and so cannot finish it first: as when a
+//!   value needs itself, or a request made inside a host's callback needs
+//!   a value the calling request is computing;
+//! - otherwise waits for it, blocking, as the engine's runners wait for
+//!   each other. Work on another thread is bounded by the program, not by
+//!   a host, while that thread runs it. Before blocking it follows what
+//!   each run waits for, from the run computing the value: if that comes
+//!   back to itself, the values need each other, and it fails with
+//!   "depends on itself" rather than deadlocking.
+//!
+//! The graph keeps, for each run under way, its thread and the value it
+//! waits for, behind one lock, which a run takes only to start, to stop,
+//! and to wait. A run that waits marks the value it waits for, under that
+//! lock, and whatever finishes computing a marked value wakes every run
+//! that waits, after letting go of the value's own lock; so the order of
+//! locks is always the graph's and then a value's, and computing a value
+//! that nothing waits for costs nothing more.
+//!
+//! A run that waits for a host is the plan's step 5, and does not block.
 
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::thread::ThreadId;
 
 use crate::error::EvalError;
 use crate::eval::{self, Machine};
 use crate::ir::{BodyId, FragmentId, GlobalId, Program};
-use crate::lazy::{Code, Env, Lazy};
+use crate::lazy::{Code, Env, Lazy, RunId};
 use crate::value::Value;
 
 /// A program's shared graph of values: see [the module
@@ -35,6 +64,33 @@ pub struct Graph {
     /// The lazy value of each global, once its fragment's root body has
     /// run.
     globals: Box<[OnceLock<Lazy>]>,
+    /// The runs under way.
+    runs: Mutex<HashMap<RunId, Run>>,
+    /// Signalled when a value a run waits for is computed, or fails.
+    finished: Condvar,
+    /// How many times a run blocked, and how many times one found a cycle
+    /// through a run on another thread, so that tests know they reach
+    /// both.
+    #[cfg(test)]
+    counts: [std::sync::atomic::AtomicUsize; 2],
+}
+
+/// A run of the evaluator under way, as the graph knows it.
+struct Run {
+    /// The thread running it.
+    thread: ThreadId,
+    /// The value it waits for, if it waits.
+    waits_for: Option<Lazy>,
+}
+
+/// What a run that needed a value another is computing found.
+pub(crate) enum Waited {
+    /// The value is no longer being computed by the run it was: it is
+    /// computed, or failed, or being computed by another.
+    Changed,
+    /// Waiting would never end: the value needs, through what each run
+    /// waits for, a value the run that needed it is computing.
+    DependsOnItself,
 }
 
 impl Graph {
@@ -49,6 +105,10 @@ impl Graph {
                 .map(|_| OnceLock::new())
                 .collect(),
             program,
+            runs: Mutex::new(HashMap::new()),
+            finished: Condvar::new(),
+            #[cfg(test)]
+            counts: Default::default(),
         }
     }
 
@@ -129,6 +189,104 @@ impl Graph {
             .expect("running a fragment's root body makes its globals")
             .clone()
     }
+
+    /// The runs under way, locked.
+    fn runs(&self) -> MutexGuard<'_, HashMap<RunId, Run>> {
+        // Held only to read and change the table, and to wait, which
+        // cannot panic, so never poisoned.
+        self.runs
+            .lock()
+            .expect("the table of runs is never poisoned")
+    }
+
+    /// Records that a run starts, on this thread, and returns it.
+    pub(crate) fn start_run(&self) -> RunId {
+        let run = RunId::new();
+        self.runs().insert(
+            run,
+            Run {
+                thread: std::thread::current().id(),
+                waits_for: None,
+            },
+        );
+        run
+    }
+
+    /// Records that `run` has stopped. A run that stops has finished or
+    /// failed every value it was computing, unless it panicked.
+    pub(crate) fn stop_run(&self, run: RunId) {
+        // Not while panicking with the lock held, which never happens.
+        if let Ok(mut runs) = self.runs.lock() {
+            runs.remove(&run);
+        }
+    }
+
+    /// Wakes every run that waits for a value, after one that a run waits
+    /// for was computed or failed.
+    pub(crate) fn wake(&self) {
+        let _runs = self.runs();
+        self.finished.notify_all();
+    }
+
+    /// Waits until `lazy`, which `me` needs, is no longer being computed by
+    /// another run, unless that would never end. `me` must be running on
+    /// this thread.
+    ///
+    /// # Panics
+    ///
+    /// If the run computing it stopped without finishing it, which only a
+    /// panic in that run does.
+    pub(crate) fn wait_for(&self, me: RunId, lazy: &Lazy) -> Waited {
+        let mut runs = self.runs();
+        let thread = runs[&me].thread;
+        loop {
+            let Some(by) = lazy.running_by().filter(|by| *by != me) else {
+                return Waited::Changed;
+            };
+            let Some(running) = runs.get(&by) else {
+                panic!("a value is being computed by a run that stopped without finishing it");
+            };
+            if running.thread == thread {
+                return Waited::DependsOnItself;
+            }
+            // Follow what each run waits for, from the one computing the
+            // value. Each run waits for at most one value, so the chain
+            // has no branches, and it is at most as long as there are
+            // runs.
+            let mut next = by;
+            for _ in 0..runs.len() {
+                let Some(waits_for) = runs.get(&next).and_then(|run| run.waits_for.as_ref()) else {
+                    break;
+                };
+                match waits_for.running_by() {
+                    Some(run) if run == me => {
+                        #[cfg(test)]
+                        self.counts[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return Waited::DependsOnItself;
+                    }
+                    Some(run) => next = run,
+                    None => break,
+                }
+            }
+            // Marked under the table's lock, so that whatever finishes it
+            // wakes this run only once it waits.
+            if !lazy.wait_on(by) {
+                continue;
+            }
+            runs.get_mut(&me)
+                .expect("a run waits while it runs")
+                .waits_for = Some(lazy.clone());
+            #[cfg(test)]
+            self.counts[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            runs = self
+                .finished
+                .wait(runs)
+                .expect("the table of runs is never poisoned");
+            runs.get_mut(&me)
+                .expect("a run waits while it runs")
+                .waits_for = None;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -193,5 +351,186 @@ mod tests {
         }
         drop(graph);
         assert!(count::live() < kept, "a dropped graph lets its values go");
+    }
+
+    /// `node` plus one, `steps` times, one node at a time: work that takes
+    /// long enough for other threads to need its value meanwhile.
+    fn slowly(builder: &mut ProgramBuilder, mut node: NodeId, steps: usize) -> NodeId {
+        for _ in 0..steps {
+            let one = int(builder, 1);
+            node = builder.add(
+                NodeKind::Arith(ArithOp::Add, NumKind::Int, node, one),
+                span(),
+            );
+        }
+        node
+    }
+
+    /// A program of `count` fragments, each with one global, which is the
+    /// global of the fragment before plus `steps`, and their globals.
+    fn slow_chain(count: usize, steps: usize) -> (Program, Vec<GlobalId>) {
+        let mut builder = ProgramBuilder::new();
+        let zero = int(&mut builder, 0);
+        let first = slowly(&mut builder, zero, steps);
+        let slot = builder.slot(first);
+        let mut globals = vec![builder.global(BodyId::ROOT, slot)];
+        for _ in 1..count {
+            let root = builder.begin_fragment();
+            let saved = builder.open_only(vec![root]);
+            let before = builder.add(NodeKind::Global(*globals.last().unwrap()), span());
+            let next = slowly(&mut builder, before, steps);
+            let slot = builder.slot(next);
+            globals.push(builder.global(root, slot));
+            builder.reopen_only(saved);
+        }
+        let entry = builder.begin_fragment();
+        builder.open_only(vec![entry]);
+        let root = builder.add(NodeKind::Global(*globals.last().unwrap()), span());
+        (builder.finish(root), globals)
+    }
+
+    /// Each global of `graph` computed in full, in the order of `globals`,
+    /// as their debug forms.
+    fn compute(graph: &Graph, globals: &[GlobalId]) -> Vec<String> {
+        globals
+            .iter()
+            .map(|global| match Machine::global(graph, *global).run() {
+                Ok(value) => value.to_string(),
+                Err(error) => format!("{:?}", error.kind),
+            })
+            .collect()
+    }
+
+    const THREADS: usize = 8;
+
+    #[test]
+    fn threads_that_share_a_graph_get_the_values_one_thread_gets() {
+        let (program, globals) = slow_chain(24, 2_000);
+        let program = Arc::new(program);
+        let alone = compute(&Graph::new(program.clone()), &globals);
+        assert_eq!(alone.last().unwrap(), "48000");
+        let mut waits = 0;
+        for _ in 0..50 {
+            let graph = Graph::new(program.clone());
+            std::thread::scope(|scope| {
+                let threads: Vec<_> = (0..THREADS)
+                    .map(|thread| {
+                        let (graph, globals, alone) = (&graph, &globals, &alone);
+                        scope.spawn(move || {
+                            // Each thread asks for them in its own order,
+                            // so that threads need values others compute.
+                            let mut order: Vec<usize> = (0..globals.len()).collect();
+                            order.rotate_left(thread * globals.len() / THREADS);
+                            if thread % 2 == 1 {
+                                order.reverse();
+                            }
+                            let asked: Vec<GlobalId> =
+                                order.iter().map(|at| globals[*at]).collect();
+                            let got = compute(graph, &asked);
+                            for (at, value) in order.iter().zip(got) {
+                                assert_eq!(value, alone[*at], "global {at} on thread {thread}");
+                            }
+                        })
+                    })
+                    .collect();
+                for thread in threads {
+                    thread.join().unwrap();
+                }
+            });
+            waits += graph.counts[0].load(std::sync::atomic::Ordering::Relaxed);
+        }
+        assert!(waits > 0, "threads waited for each other");
+    }
+
+    /// A program of two fragments, built apart, each with one global that
+    /// works a while and then needs the other's, and the two globals.
+    fn needing_each_other(steps: usize) -> (Program, [GlobalId; 2]) {
+        let apart = || {
+            let mut builder = ProgramBuilder::new();
+            let other = builder.external_global();
+            let zero = int(&mut builder, 0);
+            let work = slowly(&mut builder, zero, steps);
+            let read = builder.add(NodeKind::Global(other), span());
+            let value = builder.add(
+                NodeKind::Arith(ArithOp::Add, NumKind::Int, work, read),
+                span(),
+            );
+            let slot = builder.slot(value);
+            (builder.finish_apart(value).expect("one fragment"), slot)
+        };
+        let mut builder = ProgramBuilder::new();
+        let globals = [builder.external_global(), builder.external_global()];
+        let root = builder.add(NodeKind::Global(globals[0]), span());
+        let linked = [(apart(), globals[1]), (apart(), globals[0])]
+            .into_iter()
+            .map(|((part, slot), other)| crate::ir::Linked {
+                fragment: part.fragment().clone(),
+                slot,
+                links: Box::new([other]),
+            })
+            .collect();
+        (builder.finish_linked(root, linked), globals)
+    }
+
+    #[test]
+    fn values_that_need_each_other_from_two_threads_depend_on_themselves() {
+        // Either thread may find the cycle, by waiting for the other, or
+        // compute both values itself and find that a value needs itself;
+        // each run that does not find it fails with the failure of the
+        // value it waited for. Each value works for a while before it needs
+        // the other, so that most runs find it across the threads.
+        let (program, globals) = needing_each_other(5_000);
+        let program = Arc::new(program);
+        let mut across = 0;
+        for _ in 0..50 {
+            let graph = Graph::new(program.clone());
+            let got: Vec<Vec<String>> = std::thread::scope(|scope| {
+                let threads: Vec<_> = globals
+                    .iter()
+                    .map(|global| {
+                        let graph = &graph;
+                        scope.spawn(move || compute(graph, &[*global]))
+                    })
+                    .collect();
+                threads
+                    .into_iter()
+                    .map(|thread| thread.join().unwrap())
+                    .collect()
+            });
+            assert_eq!(got, [["DependsOnItself"], ["DependsOnItself"]]);
+            across += graph.counts[1].load(std::sync::atomic::Ordering::Relaxed);
+        }
+        assert!(across > 0, "a cycle was found across the threads");
+    }
+
+    #[test]
+    fn a_graph_shared_by_threads_lets_every_value_go_when_it_is_dropped() {
+        let (program, globals) = slow_chain(12, 200);
+        let before = count::live();
+        let graph = Graph::new(program);
+        // Each thread's count of values it made, less those it freed, which
+        // can be fewer than none: see `count`.
+        let counts: Vec<usize> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..THREADS)
+                .map(|thread| {
+                    let (graph, globals) = (&graph, &globals);
+                    scope.spawn(move || {
+                        let mut order = globals.clone();
+                        order.rotate_left(thread);
+                        compute(graph, &order);
+                        count::live()
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .collect()
+        });
+        drop(graph);
+        let alive = counts
+            .into_iter()
+            .fold(count::live().wrapping_sub(before), usize::wrapping_add);
+        assert_eq!(alive, 0);
     }
 }

@@ -59,7 +59,7 @@
 //! [`Body::captures`]: crate::ir::Body::captures
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use gcsl2_diagnostics::Span;
@@ -179,8 +179,12 @@ pub(crate) enum State {
         object: Lazy,
         span: Span,
     },
-    /// Being computed, by the code at the span.
-    Running(Span),
+    /// Being computed, by the code at `span`, on the stacks of the run of
+    /// the evaluator `by`, which a thread is running now. A run that needs
+    /// it while it is running here waits, unless that would never end: see
+    /// [`crate::graph`]. `waited` says whether one waits, so that it is
+    /// woken when the value is computed.
+    Running { span: Span, by: RunId, waited: bool },
     /// Being computed, by the code at the span, whose work was set aside:
     /// the strand computing it was cut here, and its work is kept, to be
     /// taken up by the next strand that needs the value. So far only the
@@ -205,10 +209,34 @@ impl Drop for State {
                 dismantle(std::mem::take(inputs).into_iter().flatten().collect());
             }
             State::Bind { source, .. } => dismantle(source.take().into_iter().collect()),
-            State::Running(_) | State::Done(_) | State::Failed(_) => {}
+            State::Running { .. } | State::Done(_) | State::Failed(_) => {}
             #[cfg(feature = "cut-check")]
             State::Suspended { .. } => {}
         }
+    }
+}
+
+impl State {
+    /// Being computed, by the code at `span`, on the stacks of `by`.
+    pub(crate) fn running(span: Span, by: RunId) -> Self {
+        State::Running {
+            span,
+            by,
+            waited: false,
+        }
+    }
+}
+
+/// Identifies a run of the evaluator: a machine running a strand of a
+/// graph, from when it starts until it stops, on one thread.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct RunId(u64);
+
+impl RunId {
+    /// A run no other has been or will be.
+    pub(crate) fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
     }
 }
 
@@ -351,45 +379,73 @@ impl Lazy {
             | State::Coerce { .. }
             | State::Call { .. }
             | State::Bind { .. }
-            | State::Running(_)
+            | State::Running { .. }
             | State::Failed(_) => None,
             #[cfg(feature = "cut-check")]
             State::Suspended { .. } => None,
         }
     }
 
+    /// The run computing it, if it is being computed.
+    pub(crate) fn running_by(&self) -> Option<RunId> {
+        match &*self.lock() {
+            State::Running { by, .. } => Some(*by),
+            _ => None,
+        }
+    }
+
+    /// Records that a run waits for it, if `by` is still computing it, so
+    /// that the run is woken when it is computed. Returns whether `by` was.
+    pub(crate) fn wait_on(&self, by: RunId) -> bool {
+        match &mut *self.lock() {
+            State::Running {
+                by: running,
+                waited,
+                ..
+            } if *running == by => {
+                *waited = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Sets aside `work`, the work of computing it, cut from the strand
     /// that was computing it, for the next strand that needs it to take up.
+    /// Returns whether a run waits for it.
     #[cfg(feature = "cut-check")]
-    pub(crate) fn suspend(&self, work: crate::eval::Strand) {
+    pub(crate) fn suspend(&self, work: crate::eval::Strand) -> bool {
         let mut state = self.lock();
-        let State::Running(span) = *state else {
+        let State::Running { span, waited, .. } = *state else {
             unreachable!("only a value being computed has work to set aside");
         };
         *state = State::Suspended {
             span,
             work: Box::new(work),
         };
+        waited
     }
 
-    /// Records the computed value.
-    pub(crate) fn fill(&self, value: Value) {
-        let mut state = self.lock();
-        debug_assert!(
-            matches!(*state, State::Running(_)),
-            "only a value being computed is filled"
-        );
-        *state = State::Done(value);
+    /// Records the computed value. Returns whether a run waits for it.
+    pub(crate) fn fill(&self, value: Value) -> bool {
+        self.finish(State::Done(value))
     }
 
-    /// Records that computing it failed with `error`.
-    pub(crate) fn fail(&self, error: Arc<EvalError>) {
-        let mut state = self.lock();
-        debug_assert!(
-            matches!(*state, State::Running(_)),
-            "only a value being computed fails"
-        );
-        *state = State::Failed(error);
+    /// Records that computing it failed with `error`. Returns whether a run
+    /// waits for it.
+    pub(crate) fn fail(&self, error: Arc<EvalError>) -> bool {
+        self.finish(State::Failed(error))
+    }
+
+    /// Replaces the state of a value being computed with `state`, and
+    /// returns whether a run waits for it.
+    fn finish(&self, state: State) -> bool {
+        let mut old = self.lock();
+        let State::Running { waited, .. } = *old else {
+            unreachable!("only a value being computed is finished");
+        };
+        *old = state;
+        waited
     }
 }
 
@@ -408,7 +464,7 @@ impl fmt::Debug for Lazy {
             Ok(State::Coerce { .. }) => f.write_str("Lazy(converting)"),
             Ok(State::Call { .. }) => f.write_str("Lazy(call)"),
             Ok(State::Bind { .. }) => f.write_str("Lazy(binding)"),
-            Ok(State::Running(_)) => f.write_str("Lazy(running)"),
+            Ok(State::Running { .. }) => f.write_str("Lazy(running)"),
             #[cfg(feature = "cut-check")]
             Ok(State::Suspended { .. }) => f.write_str("Lazy(suspended)"),
             Ok(State::Failed(_)) => f.write_str("Lazy(failed)"),
@@ -442,7 +498,7 @@ pub(crate) fn dismantle(mut values: Vec<Lazy>) {
             State::Done(value) => {
                 values.extend(std::mem::replace(value, Value::None).into_parts());
             }
-            State::Running(_) | State::Failed(_) => {}
+            State::Running { .. } | State::Failed(_) => {}
             #[cfg(feature = "cut-check")]
             State::Suspended { .. } => {}
         }
@@ -529,6 +585,13 @@ pub(crate) fn capture(
 
 /// Counts of lazy values on this thread, for measuring how much an
 /// evaluation keeps.
+///
+/// Each thread counts the values it makes and the values it frees, so that
+/// counting costs no more than on one thread. A value made on one thread
+/// can be freed on another, as when threads share a graph: the counts then
+/// tell how many are alive only summed over every thread that made or
+/// freed one, with wrapping arithmetic, since one thread's count can fall
+/// below zero. [`peak`] means nothing on a thread whose count has.
 #[cfg(any(test, feature = "count-cells"))]
 pub mod count {
     use std::cell::Cell;
@@ -540,17 +603,19 @@ pub mod count {
 
     pub(super) fn made() {
         LIVE.with(|live| {
-            let now = live.get() + 1;
+            let now = live.get().wrapping_add(1);
             live.set(now);
             PEAK.with(|peak| peak.set(peak.get().max(now)));
         });
     }
 
     pub(super) fn freed() {
-        LIVE.with(|live| live.set(live.get() - 1));
+        LIVE.with(|live| live.set(live.get().wrapping_sub(1)));
     }
 
-    /// How many lazy values made on this thread are alive.
+    /// How many lazy values made on this thread are alive, less those made
+    /// on other threads that this thread has freed: see [the module
+    /// documentation](self).
     pub fn live() -> usize {
         LIVE.with(Cell::get)
     }

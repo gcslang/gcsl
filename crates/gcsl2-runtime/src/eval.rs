@@ -46,7 +46,7 @@ use gcsl2_diagnostics::Span;
 
 use crate::error::{ArithError, ErrorKind, EvalError, Sequence, TraceStep};
 use crate::float::Float;
-use crate::graph::Graph;
+use crate::graph::{Graph, Waited};
 use crate::int::Int;
 use crate::ir::{
     ArithOp, ArmTest, BodyId, CmpKind, CmpOp, Coercion, ContainsKind, Dynamic, ExitKind,
@@ -54,7 +54,7 @@ use crate::ir::{
     Program, Slot, SlotRef, TypeTest,
 };
 use crate::key::{Key, KeyFilter};
-use crate::lazy::{Activation, Code, Context, Env, Lazy, State, capture, catcher, within};
+use crate::lazy::{Activation, Code, Context, Env, Lazy, RunId, State, capture, catcher, within};
 use crate::types::{RtType, TypeDefKind};
 use crate::value::{FieldName, Function, List, Marked, Object, Range, Shape, Value};
 
@@ -488,6 +488,9 @@ pub(crate) struct Strand {
 pub(crate) struct Machine<'p> {
     graph: &'p Graph,
     program: &'p Program,
+    /// Which run of the evaluator this is, as the values it computes
+    /// record: see [`crate::graph`].
+    run: RunId,
     tasks: Vec<Task>,
     values: Vec<Value>,
     /// The slots the code being run can read, the current code's last.
@@ -538,6 +541,7 @@ impl<'p> Machine<'p> {
         Self {
             graph,
             program: graph.program(),
+            run: graph.start_run(),
             tasks,
             values,
             envs,
@@ -547,6 +551,27 @@ impl<'p> Machine<'p> {
             cutting,
             #[cfg(feature = "cut-check")]
             cut_due: false,
+        }
+    }
+
+    /// Computes `graph`'s `global` in full.
+    #[cfg(test)]
+    pub(crate) fn global(graph: &'p Graph, global: crate::ir::GlobalId) -> Self {
+        let strand = Strand {
+            tasks: vec![Task::Complete, Task::Force(graph.global(global))],
+            values: Vec::new(),
+            envs: Vec::new(),
+            calls: 0,
+            context: None,
+        };
+        Self::resume(graph, strand, false)
+    }
+
+    /// Records that a value this run computed is filled or failed, and
+    /// wakes the runs that wait, if one waits for it.
+    fn finished(&self, waited: bool) {
+        if waited {
+            self.graph.wake();
         }
     }
 
@@ -597,7 +622,8 @@ impl<'p> Machine<'p> {
                     if let Some(span) = need {
                         record(&mut error, TraceStep::Value(span));
                     }
-                    lazy.fail(Arc::new(error.clone()));
+                    let waited = lazy.fail(Arc::new(error.clone()));
+                    self.finished(waited);
                 }
                 Task::Leave => {
                     self.envs.pop();
@@ -895,7 +921,8 @@ impl<'p> Machine<'p> {
                     "a value's work leaves the environments it found"
                 );
                 let value = self.values.last().expect("a value was computed");
-                lazy.fill(value.clone());
+                let waited = lazy.fill(value.clone());
+                self.finished(waited);
             }
             Task::Leave => {
                 self.envs.pop();
@@ -1577,7 +1604,7 @@ impl<'p> Machine<'p> {
                     .expect("an input is given its value, so it is never pending");
                 // The environment goes to the code that computes the value,
                 // and is let go of once it has.
-                *state = State::Running(code.node(initializer).span);
+                *state = State::running(code.node(initializer).span, self.run);
                 drop(state);
                 self.begin_computing(lazy, need);
                 self.tasks.push(Task::Leave);
@@ -1598,7 +1625,7 @@ impl<'p> Machine<'p> {
                     .take()
                     .expect("a value being converted has its source");
                 let (coercion, span) = (coercion.clone(), *span);
-                *state = State::Running(span);
+                *state = State::running(span, self.run);
                 drop(state);
                 self.begin_computing(lazy, need);
                 self.tasks.push(Task::Convert(coercion, span));
@@ -1614,7 +1641,7 @@ impl<'p> Machine<'p> {
             } => {
                 let source = source.take().expect("a value being bound has its source");
                 let (object, span) = (object.clone(), *span);
-                *state = State::Running(span);
+                *state = State::running(span, self.run);
                 drop(state);
                 self.begin_computing(lazy, need);
                 self.tasks.push(Task::Bind(object));
@@ -1628,7 +1655,7 @@ impl<'p> Machine<'p> {
                 let function = function.clone();
                 let inputs = std::mem::take(inputs);
                 let span = *span;
-                *state = State::Running(span);
+                *state = State::running(span, self.run);
                 drop(state);
                 self.begin_computing(lazy, need);
                 if let Err(error) = self.start_call(&function, inputs, span) {
@@ -1649,7 +1676,7 @@ impl<'p> Machine<'p> {
                         context: None,
                     }),
                 );
-                *state = State::Running(*span);
+                *state = State::running(*span, self.run);
                 drop(state);
                 self.begin_computing(lazy, need);
                 // Taking work up is not a computation beginning.
@@ -1657,12 +1684,22 @@ impl<'p> Machine<'p> {
                 self.take_up(*work);
             }
             // A value computed from itself, as a function can do through a
-            // binding that calls it. It fails, once the tasks run.
-            State::Running(span) => {
-                let span = *span;
+            // binding that calls it, fails, once the tasks run. A value
+            // another run is computing is waited for, unless that would
+            // never end: see [`crate::graph`].
+            State::Running { span, by, .. } => {
+                let (span, by) = (*span, *by);
                 drop(state);
-                self.tasks
-                    .push(Task::Fail(EvalError::new(ErrorKind::DependsOnItself, span)));
+                let depends_on_itself = by == self.run
+                    || matches!(self.graph.wait_for(self.run, lazy), Waited::DependsOnItself);
+                if depends_on_itself {
+                    self.tasks
+                        .push(Task::Fail(EvalError::new(ErrorKind::DependsOnItself, span)));
+                } else {
+                    // It is computed, or failed, or another run computes it
+                    // now: look again.
+                    self.force_at(lazy, need);
+                }
             }
         }
     }
@@ -2361,6 +2398,14 @@ impl<'p> Machine<'p> {
     }
 }
 
+/// A run stops when its machine is let go, however it ends, so that the
+/// graph never waits for a run that has stopped.
+impl Drop for Machine<'_> {
+    fn drop(&mut self) {
+        self.graph.stop_run(self.run);
+    }
+}
+
 /// Cutting a strand at the values it is computing, and taking the work up
 /// again, before anything waits: the check that a strand's work can be
 /// divided at each [`Task::Fill`] and joined again without changing what
@@ -2475,13 +2520,14 @@ impl Machine<'_> {
             if let Some((next, need)) = above.take() {
                 tasks.push(Task::Resume(next, need));
             }
-            lazy.suspend(Strand {
+            let waited = lazy.suspend(Strand {
                 tasks,
                 values,
                 envs,
                 calls,
                 context,
             });
+            self.finished(waited);
             // The context the work below runs in is the one a `Restore`
             // put just below the value's `Fill` goes back to, if the value
             // was made in another; taking the value up puts a `Restore`
