@@ -828,4 +828,72 @@ mod tests {
             assert_eq!(finishes_with(&mut second), "5");
         });
     }
+
+    #[test]
+    fn a_run_blocked_behind_another_that_stops_waits_for_the_same_call() {
+        use crate::operation::tests::{Deferred, Host, call, declare, place};
+        // `let y = read()` and `let x = y + 1`, slots of the program's top,
+        // and the program's value `x`; `read` is answered later.
+        let mut builder = ProgramBuilder::new();
+        let read = declare(
+            &mut builder,
+            "read",
+            false,
+            vec![],
+            crate::types::RtType::Int,
+            vec![],
+        );
+        let made = call(&mut builder, crate::ir::SlotRef::local(read), &[], 10);
+        let y = builder.slot(made);
+        let load = builder.add(NodeKind::Load(crate::ir::SlotRef::local(y)), place(20));
+        let one = int(&mut builder, 1);
+        let sum = builder.add(
+            NodeKind::Arith(ArithOp::Add, NumKind::Int, load, one),
+            place(30),
+        );
+        let x = builder.slot(sum);
+        let root = builder.add(NodeKind::Load(crate::ir::SlotRef::local(x)), place(40));
+        let later = Deferred::new(Host::new(vec![vec![]], |_| {
+            crate::RawAnswer::Value(Value::Int(Int::from(1)))
+        }));
+        let graph = Arc::new(Graph::with_operations(builder.finish(root), later.clone()));
+        // The first run, beginning `x`, holds until the second has blocked
+        // waiting for it; then it goes on, issues `read`, and stops, setting
+        // its work aside in `x` and `y`, which wakes the second.
+        let (began, has_begun) = std::sync::mpsc::channel();
+        let shared = Arc::downgrade(&graph);
+        let made = graph.began.set(Box::new(move || {
+            let _ = began.send(());
+            let graph = shared.upgrade().expect("the graph is in use");
+            while graph.counts[0].load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                std::thread::yield_now();
+            }
+        }));
+        assert!(made.is_ok());
+        std::thread::scope(|scope| {
+            let first = scope.spawn({
+                let graph = graph.clone();
+                move || {
+                    let mut first = crate::Run::new(graph);
+                    let demand = stops_for(&mut first);
+                    (first, demand)
+                }
+            });
+            has_begun.recv().unwrap();
+            let second = scope.spawn({
+                let graph = graph.clone();
+                move || {
+                    let mut second = crate::Run::new(graph);
+                    let demand = stops_for(&mut second);
+                    (second, demand)
+                }
+            });
+            let (mut first, waited) = first.join().unwrap();
+            let (mut second, demand) = second.join().unwrap();
+            assert_eq!(demand.call, waited.call);
+            assert_eq!(later.give(), 1);
+            assert_eq!(finishes_with(&mut first), "2");
+            assert_eq!(finishes_with(&mut second), "2");
+        });
+    }
 }
