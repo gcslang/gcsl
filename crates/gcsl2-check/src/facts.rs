@@ -33,6 +33,36 @@
 //!   type was not written.
 //! - **`impl`s:** what each is for and gives, from what the program
 //!   declares.
+//! - **For completion:** what each scope declares, and what a value read
+//!   with a dot, an object block given a known type and a `match` or
+//!   `catch` leave to be written; see below.
+//!
+//! # Scopes
+//!
+//! Each scope a block, a definition, a lambda, a loop, a `catch` or a type
+//! declaration opens is recorded by where its names can be used: inside a
+//! block's braces, a definition's or lambda's whole text, a loop's filter
+//! and body, a `catch`'s arms, an `impl`'s or a type declaration's text.
+//! Scopes inside a file nest, so a tool finds those around a place by
+//! where they are, and needs no other link between them. Each name a
+//! scope declares is recorded as it is declared, with the symbol it names
+//! and where it can be used from: in a block, the end of the statement
+//! that declares it, so that a binding is not in scope in its own value
+//! and a local below a place is not visible there; elsewhere, and for a
+//! definition or a type, which can be used before it is declared,
+//! anywhere. A spread declares no name, so a field that only a spread
+//! gives has none. Around a file's scopes are its unit's, whose names
+//! private to one file are recorded as such, the units above it, a host's
+//! prelude, the language's prelude and the built-in types', which the
+//! program's declaration records with each unit's files, the units each
+//! file imports and where each import path leads: see [`ScopeFact`] and
+//! [`UnitFact`]. A scope opened again, as a body checked again is, has the
+//! same place, and the last opened is what checking settled on.
+//!
+//! What a value read with a dot has, what an object block given a type
+//! can write, and what a `match` or a `catch` has not handled are recorded
+//! as checking finds them: see [`crate::complete`], [`ReceiverFact`],
+//! [`ExpectedFact`] and [`CasesFact`].
 //!
 //! # Fields
 //!
@@ -98,12 +128,15 @@
 //! what checking does in time and 1.5 times in memory; most of the rest is
 //! the type of every expression, its occurrences, and merging the facts.
 //! Where fields were written adds about 4% to its time and 3% to its
-//! memory.
+//! memory. What completion needs, the scopes and their names, and the
+//! members of each value read with a dot, adds about 10% to its time and
+//! 5% to its peak memory; checking without a recorder costs the same as
+//! before.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use gcsl2_diagnostics::{FileId, Span};
+use gcsl2_diagnostics::{FileId, Span, TextSize};
 use gcsl2_syntax::ast::{Arg, CallExpr, Expr};
 
 use crate::Checker;
@@ -451,6 +484,184 @@ pub struct ColdFact {
     pub kind: Cold,
 }
 
+/// Which scope a [`ScopeFact`] is about.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ScopeAt {
+    /// The built-in types', around everything.
+    BuiltIn,
+    /// The prelude's, inside the built-in types'.
+    Prelude,
+    /// A directory's, or a file's that stands alone, by its unit's number:
+    /// see [`UnitFact`].
+    Unit(u32),
+    /// A block's, a body's, or another scope inside a file, by where its
+    /// names can be used: inside a block's braces, a definition's or a
+    /// lambda's parameters and body, a loop's body, a `catch`'s arms, or
+    /// a type declaration.
+    Block(Span),
+}
+
+/// A name declared in a scope: see [`ScopeFact`].
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ScopeName {
+    /// The name, as code writes it to refer to the symbol.
+    pub name: Arc<str>,
+    /// The symbol it names.
+    pub symbol: SymbolKey,
+    /// Where in its file it can be used from: the end of the statement
+    /// that declares it, as a binding is not in scope in its own value.
+    /// `None` if it can be used anywhere in the scope, as a definition, a
+    /// type, a parameter or a unit's import can.
+    pub from: Option<TextSize>,
+    /// In a unit's scope, the file it is private to, if it is: one
+    /// declared with `let`, or by an `import`, at the top level of a file.
+    pub private: Option<FileId>,
+}
+
+/// The names a scope declares, in the order declared.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ScopeFact {
+    /// Which scope.
+    pub at: ScopeAt,
+    /// What it declares.
+    pub names: Vec<ScopeName>,
+}
+
+/// A unit of the program: a directory of a module, or a file that stands
+/// alone, whose files share one scope.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct UnitFact {
+    /// Its number, as [`ScopeAt::Unit`] gives it.
+    pub id: u32,
+    /// Its name, as diagnostics give it: a directory's path from its
+    /// module's top, as `libs/helpers`, which is empty for the top.
+    pub name: Arc<str>,
+    /// Whether it is a directory of a module, rather than a file that
+    /// stands alone.
+    pub is_directory: bool,
+    /// Where each import path written in its files leads, if it leads to
+    /// a unit, in order of where it is.
+    pub targets: Vec<(Span, u32)>,
+    /// Its files.
+    pub files: Vec<FileId>,
+    /// The directory above it in its module, whose names it sees, if it
+    /// has one.
+    pub parent: Option<u32>,
+    /// For each of its files that imports directories, those directories,
+    /// in order of their numbers: an `impl` in one is visible in the file,
+    /// and so is a member of an enum it declares.
+    pub imports: Vec<(FileId, Vec<u32>)>,
+    /// For each of its files that a host gives a prelude of its own, the
+    /// unit that is: its public names are around the file's directories,
+    /// inside the language's prelude.
+    pub preludes: Vec<(FileId, u32)>,
+    /// The symbol of the directory, if it is one with a file.
+    pub directory: Option<SymbolKey>,
+}
+
+/// A member of a value, as `value.name` finds it: see [`ReceiverFact`].
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct MemberFact {
+    /// Its name.
+    pub name: Arc<str>,
+    /// What it is: a field, a method or a `static fn`.
+    pub role: Role,
+    /// The symbols it is: for a field, each place it could have been
+    /// written, the first first; for a method, its definition, or its
+    /// trait's member; for a `static fn`, its definition. Empty for a
+    /// method the language provides, which is written nowhere.
+    pub symbols: Vec<SymbolKey>,
+    /// Its type on the value, if it is known here: a field's, and a trait
+    /// member's. A method's is its definition's, which the computation
+    /// that checks it gives.
+    pub ty: Option<TypeText>,
+    /// For a callable whose type is known here, its signature.
+    pub signature: Option<Box<Signature>>,
+    /// Where it comes from.
+    pub from: MemberFrom,
+}
+
+/// Where a member comes from: see [`MemberFact`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum MemberFrom {
+    /// A field of the value's type.
+    Field,
+    /// A method of the `impl` at `span`: the type's own, written in the
+    /// directory of the type or of the method's trait, or in the prelude,
+    /// unless `extension` is set.
+    Method {
+        /// The `impl`, from `impl` to its type.
+        span: Span,
+        /// Whether it is an extension's.
+        extension: bool,
+    },
+    /// A member of a trait the value's type is, or is bounded by.
+    TraitMember,
+}
+
+/// What a value read with a dot has: see [`ReceiverFact`].
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Receiver {
+    /// The members of its type there: fields, methods and, for a type,
+    /// its `static fn`s.
+    Members(Arc<[MemberFact]>),
+    /// It is an imported directory, by its unit's number, whose names it
+    /// shares are read through it.
+    Unit(u32),
+}
+
+/// A value read with a dot, `value.name` or `value?.name`, or with nothing
+/// after its dot yet: what could be read from it there.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ReceiverFact {
+    /// Where the value is: the expression before the dot.
+    pub span: Span,
+    /// Whether the value is a type, as in `Version.parse`.
+    pub of_type: bool,
+    /// What it has.
+    pub receiver: Receiver,
+}
+
+/// An object block given where a value of a known type is wanted: as an
+/// argument, in `Type{ … }`, as a binding's value with a written type, or
+/// as a field's value in such a block.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ExpectedFact {
+    /// The block, braces and all.
+    pub block: Span,
+    /// The fields of the type it has to fit, in the order the type lists
+    /// them, each with its type there.
+    pub fields: Arc<[MemberFact]>,
+}
+
+/// A case a `match`, or a `catch`, has not handled: see [`CasesFact`].
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct CaseFact {
+    /// How an arm writes it: a literal, a type's name, an enum's member,
+    /// or an object type, by its fields of literal types if it has any,
+    /// which tell it apart, as `{ kind: "git" }`.
+    pub written: Arc<str>,
+    /// The type it is, in full.
+    pub ty: TypeText,
+    /// The declaration of the type, if it is a declared one.
+    pub symbol: Option<SymbolKey>,
+    /// Whether it is an enum, which is open: its members are cases, and
+    /// so are those any code that sees it adds, which only `else` covers.
+    pub open: bool,
+}
+
+/// What a `match`, or a `catch`, has not handled, as its check of
+/// completeness finds it, however wrong its arms are.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct CasesFact {
+    /// The `match`, or the `try` whose `catch` it is.
+    pub at: Span,
+    /// The cases left, in order.
+    pub cases: Vec<CaseFact>,
+    /// Whether an `else` arm takes the rest.
+    pub has_else: bool,
+}
+
 /// What one computation learned: see the [module](self).
 #[derive(Clone, Default, Debug)]
 pub struct Facts {
@@ -481,6 +692,20 @@ pub struct Facts {
     pub impls: Vec<ImplFact>,
     /// Each call of something callable, in order of where it is.
     pub calls: Vec<CallFact>,
+    /// What each scope declared, in order of the scopes: see the
+    /// [module](self).
+    pub scopes: Vec<ScopeFact>,
+    /// The program's units, in order of their numbers: only what the
+    /// program declares has them.
+    pub units: Vec<UnitFact>,
+    /// Each value read with a dot, in order of where it is.
+    pub receivers: Vec<ReceiverFact>,
+    /// Each object block given where a value of a known type is wanted,
+    /// in order of where it is.
+    pub expected: Vec<ExpectedFact>,
+    /// What each `match` and `catch` has not handled, in order of where
+    /// it is.
+    pub cases: Vec<CasesFact>,
 }
 
 /// The facts of a whole check of a program, from which a tool's analysis
@@ -498,7 +723,7 @@ pub struct ProgramFacts {
 
 /// The top-level definition being checked when a fact was found, if one
 /// was.
-type Within = Option<DefId>;
+pub(crate) type Within = Option<DefId>;
 
 /// The defaults written for each definition's parameters, as written, by
 /// the binding of the definition's name, with where each was found.
@@ -531,7 +756,7 @@ struct CallRecord {
 /// which are a few small numbers: much faster than the default, whose
 /// resistance to keys chosen to collide no program's places need.
 #[derive(Default, Clone, Copy)]
-struct FastHasher(u64);
+pub(crate) struct FastHasher(u64);
 
 impl std::hash::Hasher for FastHasher {
     fn finish(&self) -> u64 {
@@ -567,7 +792,7 @@ impl FastHasher {
 }
 
 /// A map keyed by place or binding, with [`FastHasher`].
-type Fast<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FastHasher>>;
+pub(crate) type Fast<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FastHasher>>;
 
 /// What a checker records while it checks: see the [module](self).
 #[derive(Default)]
@@ -613,12 +838,48 @@ pub(crate) struct Recorder {
     pub(crate) declaring: Option<(Role, bool)>,
     /// The facts of the answers taken, by their definitions.
     pub(crate) taken: BTreeMap<usize, Arc<Facts>>,
+    /// Each scope inside a file opened, in order: where its names can be
+    /// used, whether each can be used only after the statement that
+    /// declares it, and the names declared in it, with the bindings they
+    /// name and where they can be used from.
+    scopes: Vec<(Span, bool, Vec<NamedHere>, Within)>,
+    /// The names declared in the scopes around a file's: units', the
+    /// prelude's and the built-in types'.
+    outer: Vec<(ScopeAt, NamedHere, Option<FileId>, Within)>,
+    /// The end of the statement of a block being checked, if one is: a
+    /// name declared now can be used from there. `None` while a block's
+    /// definitions and types are declared, before its statements.
+    statement: Option<TextSize>,
+    /// Each value read with a dot, by its place: what it has, and whether
+    /// it is a type.
+    pub(crate) receivers: Fast<Span, (Receiver, bool, Within)>,
+    /// The members of values of each type read with a dot in each file,
+    /// which the `impl`s visible there decide, worked out once: by the
+    /// file, and which type it is and where its parts are, with the type,
+    /// which keeps its parts there. See [`crate::complete`].
+    pub(crate) members: HashMap<(FileId, u8, usize), MembersOf>,
+    /// What lists of members are shown with.
+    pub(crate) texts: Texts,
+    /// The fields each object block given where a value of a known type is
+    /// wanted can write, by the block's place.
+    pub(crate) expected: Fast<Span, (Arc<[MemberFact]>, Within)>,
+    /// What each `match` and `catch` has not handled, by the place of the
+    /// `match`, or of the `try`.
+    pub(crate) cases: Fast<Span, (CasesFact, Within)>,
 }
+
+/// The members of values of a type, with the type, which keeps its parts
+/// where they are: see [`Recorder::members`].
+pub(crate) type MembersOf = (Ty, Arc<[MemberFact]>);
+
+/// A name declared in a scope, the binding it names, and where it can be
+/// used from: see [`ScopeName`].
+type NamedHere = (Arc<str>, BindingId, Option<TextSize>);
 
 impl Checker<'_> {
     /// Whether this computation records facts, and is recording now: not
     /// while a lambda checked at each call is checked for a call's types.
-    fn recording(&mut self) -> Option<(&mut Recorder, Within)> {
+    pub(crate) fn recording(&mut self) -> Option<(&mut Recorder, Within)> {
         if self.recorder.is_none() || self.instances_checking > 0 {
             return None;
         }
@@ -649,6 +910,79 @@ impl Checker<'_> {
                 None => (None, hint),
             };
             recorder.bindings.push((id, role, hint, owner));
+        }
+    }
+
+    /// Notes that the scope just opened, the current one, is one whose
+    /// names can be used inside `inside`: each only after the statement
+    /// that declares it if `positional` is set, as in a block, and
+    /// anywhere in it otherwise, as a definition's parameters can.
+    #[inline]
+    pub(crate) fn note_scope(&mut self, inside: Span, positional: bool) {
+        if self.recorder.is_some() {
+            self.record_scope(inside, positional);
+        }
+    }
+
+    #[inline(never)]
+    fn record_scope(&mut self, inside: Span, positional: bool) {
+        if let Some((recorder, owner)) = self.recording() {
+            let index = u32::try_from(recorder.scopes.len()).expect("fewer than 2 ** 32 scopes");
+            recorder
+                .scopes
+                .push((inside, positional, Vec::new(), owner));
+            self.scopes.current().record = Some(index);
+        }
+    }
+
+    /// Notes that a statement of a block ending at `end` is being checked,
+    /// so that a name it declares can be used from there, or, if `end` is
+    /// `None`, that none is, and gives what was noted before, to put back
+    /// with [`Checker::note_statement`] again.
+    #[inline]
+    pub(crate) fn note_statement(&mut self, end: Option<TextSize>) -> Option<TextSize> {
+        match self.recorder.as_deref_mut() {
+            Some(recorder) => std::mem::replace(&mut recorder.statement, end),
+            None => None,
+        }
+    }
+
+    /// Notes that `name` was made to name binding `id` in the current
+    /// scope, privately to the current file if `private` is set and the
+    /// scope is a unit's.
+    #[inline(never)]
+    pub(crate) fn note_name(&mut self, name: &Arc<str>, id: BindingId, private: bool) {
+        let index = self.scopes.scopes.len() - 1;
+        let at = match index {
+            0 => Some(ScopeAt::BuiltIn),
+            1 => Some(ScopeAt::Prelude),
+            _ => self
+                .unit_at(index)
+                .map(|unit| ScopeAt::Unit(u32::try_from(unit.index()).expect("few units"))),
+        };
+        let record = self.scopes.scopes[index].record;
+        let file = self.file;
+        let Some((recorder, owner)) = self.recording() else {
+            return;
+        };
+        let statement = recorder.statement;
+        match (at, record) {
+            (Some(at), _) => {
+                let from = match at {
+                    ScopeAt::Unit(_) => statement,
+                    _ => None,
+                };
+                let private = (private && matches!(at, ScopeAt::Unit(_))).then_some(file);
+                recorder
+                    .outer
+                    .push((at, (name.clone(), id, from), private, owner));
+            }
+            (None, Some(record)) => {
+                let (_, positional, names, _) = &mut recorder.scopes[record as usize];
+                let from = statement.filter(|_| *positional);
+                names.push((name.clone(), id, from));
+            }
+            (None, None) => {}
         }
     }
 
@@ -754,6 +1088,20 @@ impl Checker<'_> {
                 .get(&spread.syntax().text_range())
                 .map(|spreading| &spreading.ty)
         });
+        // A block given for a parameter has to fit its type.
+        for (arg, parameters) in args.iter().zip(&filled) {
+            let value = match arg {
+                Arg::Positional(value) => Some(value.clone()),
+                Arg::Named(named) => named.value(),
+                Arg::Spread(_) => None,
+            };
+            if let (Some(value), [index]) = (value, &parameters[..]) {
+                self.note_expected(&value, &function.params[*index].ty);
+            }
+        }
+        if let (Some(written), Some(index)) = (&trailing, block) {
+            self.note_expected(&Expr::Block(written.clone()), &function.params[index].ty);
+        }
         let mut arguments: Vec<Argument> = args
             .iter()
             .zip(filled)
@@ -844,6 +1192,42 @@ impl Checker<'_> {
                 end
             }
         });
+        Span::new(
+            self.file,
+            gcsl2_diagnostics::TextRange::new(start, end.max(start)),
+        )
+    }
+
+    /// Where code can be written inside `node`: from just after its first
+    /// `{`, or its start if it has none, to just before its last `}`, or,
+    /// if it has none yet, to its end and the space after it, where an
+    /// author goes on typing.
+    pub(crate) fn inside_braces(&self, node: &gcsl2_syntax::SyntaxNode) -> Span {
+        use gcsl2_syntax::SyntaxKind;
+        let mut start = node.text_range().start();
+        let open = node
+            .children_with_tokens()
+            .find(|element| element.kind() == SyntaxKind::LBrace);
+        if let Some(open) = &open {
+            start = open.text_range().end();
+        }
+        let end = match node.last_token() {
+            Some(close)
+                if close.kind() == SyntaxKind::RBrace
+                    && open.is_some_and(|open| open.text_range() != close.text_range()) =>
+            {
+                close.text_range().start()
+            }
+            _ => {
+                let mut end = node.text_range().end();
+                let mut next = node.last_token().and_then(|token| token.next_token());
+                while let Some(token) = next.filter(|token| token.kind().is_trivia()) {
+                    end = token.text_range().end();
+                    next = token.next_token();
+                }
+                end
+            }
+        };
         Span::new(
             self.file,
             gcsl2_diagnostics::TextRange::new(start, end.max(start)),
@@ -1883,6 +2267,119 @@ impl Checker<'_> {
         for fact in symbols.values_mut() {
             fact.declared.sort_by_key(|span| SpanKey::of(*span));
         }
+        // What each scope declared: a scope opened again, as a body checked
+        // again is, has the same place, and the last opened is what
+        // checking settled on.
+        let made: Fast<BindingId, ()> = recorder
+            .bindings
+            .iter()
+            .filter(|(.., owner)| keep(owner))
+            .map(|(id, ..)| (*id, ()))
+            .collect();
+        let mut name_of = |id: BindingId, symbols: &mut BTreeMap<SymbolKey, SymbolFact>| {
+            let key = self.binding_key(id);
+            // A name declared again, as a definition is where it is
+            // written, is of a binding another computation may have made,
+            // which knows it best.
+            if !made.contains_key(&id) && !symbols.contains_key(&key) {
+                let fact = self.binding_fact(
+                    id,
+                    None,
+                    false,
+                    &recorder.defaults,
+                    &mut definitions,
+                    &mut texts,
+                );
+                symbols.insert(key.clone(), fact);
+            }
+            key
+        };
+        // Each name once, by its binding, where it can be used from first,
+        // in the order first declared.
+        let once = |names: &mut dyn Iterator<Item = (&NamedHere, Option<FileId>)>| {
+            let mut seen: Fast<BindingId, usize> = Fast::default();
+            let mut kept: Vec<(NamedHere, Option<FileId>)> = Vec::new();
+            for ((name, id, from), private) in names {
+                match seen.get(id) {
+                    Some(&index) => kept[index].0.2 = kept[index].0.2.min(*from),
+                    None => {
+                        seen.insert(*id, kept.len());
+                        kept.push(((name.clone(), *id, *from), private));
+                    }
+                }
+            }
+            kept
+        };
+        let mut last: Fast<Span, usize> = Fast::default();
+        for (index, (span, _, _, owner)) in recorder.scopes.iter().enumerate() {
+            if keep(owner) {
+                last.insert(*span, index);
+            }
+        }
+        let mut last: Vec<usize> = last.into_values().collect();
+        last.sort_unstable();
+        let mut found: Vec<ScopeFact> = Vec::with_capacity(last.len() + 3);
+        for index in last {
+            let (span, _, names, _) = &recorder.scopes[index];
+            let names = once(&mut names.iter().map(|named| (named, None)))
+                .into_iter()
+                .map(|((name, id, from), private)| ScopeName {
+                    name,
+                    symbol: name_of(id, &mut symbols),
+                    from,
+                    private,
+                })
+                .collect();
+            found.push(ScopeFact {
+                at: ScopeAt::Block(*span),
+                names,
+            });
+        }
+        let mut outer: HashMap<ScopeAt, Vec<(&NamedHere, Option<FileId>)>> = HashMap::new();
+        for (at, named, private, owner) in &recorder.outer {
+            if keep(owner) {
+                outer.entry(*at).or_default().push((named, *private));
+            }
+        }
+        for (at, names) in outer {
+            let names = once(&mut names.into_iter())
+                .into_iter()
+                .map(|((name, id, from), private)| ScopeName {
+                    name,
+                    symbol: name_of(id, &mut symbols),
+                    from,
+                    private,
+                })
+                .collect();
+            found.push(ScopeFact { at, names });
+        }
+        found.sort_by_key(|scope| scope_order(scope.at));
+        let scopes = found;
+        let mut receivers: Vec<ReceiverFact> = recorder
+            .receivers
+            .into_iter()
+            .filter(|(_, (.., owner))| keep(owner))
+            .map(|(span, (receiver, of_type, _))| ReceiverFact {
+                span,
+                of_type,
+                receiver,
+            })
+            .collect();
+        receivers.sort_unstable_by_key(|receiver| SpanKey::of(receiver.span));
+        let mut expected: Vec<ExpectedFact> = recorder
+            .expected
+            .into_iter()
+            .filter(|(_, (_, owner))| keep(owner))
+            .map(|(block, (fields, _))| ExpectedFact { block, fields })
+            .collect();
+        expected.sort_unstable_by_key(|fact| SpanKey::of(fact.block));
+        let mut cases: Vec<CasesFact> = recorder
+            .cases
+            .into_iter()
+            .filter(|(_, (_, owner))| keep(owner))
+            .map(|(_, (fact, _))| fact)
+            .collect();
+        cases.sort_unstable_by_key(|fact| SpanKey::of(fact.at));
         for (at, (ty, owner)) in &recorder.results {
             if keep(owner) {
                 hints.insert(
@@ -1908,6 +2405,11 @@ impl Checker<'_> {
             hints: hints.into_values().collect(),
             impls: Vec::new(),
             calls: calls.into_iter().map(|(_, call)| call).collect(),
+            scopes,
+            units: Vec::new(),
+            receivers,
+            expected,
+            cases,
         })
     }
 
@@ -2084,6 +2586,51 @@ impl Checker<'_> {
                 }
             }
         }
+        // The units, and what each file of them sees besides its own.
+        let number = |unit: crate::module::UnitId| u32::try_from(unit.index()).expect("few units");
+        let mut targets: HashMap<FileId, Vec<(Span, u32)>> = HashMap::new();
+        for (path, unit) in self.modules.targets() {
+            targets
+                .entry(path.file)
+                .or_default()
+                .push((path, number(unit)));
+        }
+        for (id, unit) in self.modules.units() {
+            let mut imports = Vec::new();
+            let mut preludes = Vec::new();
+            for file in &unit.files {
+                if let Some(units) = self.file_imports.get(&file.file) {
+                    let mut units: Vec<u32> = units.iter().map(|unit| number(*unit)).collect();
+                    units.sort_unstable();
+                    imports.push((file.file, units));
+                }
+                if let Some(prelude) = self.file_preludes.get(&file.file) {
+                    preludes.push((file.file, number(*prelude)));
+                }
+            }
+            let directory = self.directory_fact(id).map(|fact| {
+                let key = fact.key.clone();
+                symbols.entry(key.clone()).or_insert(fact);
+                key
+            });
+            let mut paths: Vec<(Span, u32)> = unit
+                .files
+                .iter()
+                .flat_map(|file| targets.remove(&file.file).unwrap_or_default())
+                .collect();
+            paths.sort_by_key(|(path, _)| SpanKey::of(*path));
+            facts.units.push(UnitFact {
+                id: number(id),
+                name: unit.name.as_str().into(),
+                is_directory: unit.directory,
+                targets: paths,
+                files: unit.files.iter().map(|file| file.file).collect(),
+                parent: unit.parent.map(number),
+                imports,
+                preludes,
+                directory,
+            });
+        }
         facts.symbols = symbols.into_values().collect();
         facts.occurrences = occurrences.into_values().collect();
         for info in self.impls.iter() {
@@ -2249,6 +2796,38 @@ pub(crate) fn fill_params<'a>(
     (filled, block.filter(|index| !given[*index]))
 }
 
+/// `names`, each symbol once, where it can be used from first, in the
+/// order each was first named: a symbol named twice in one scope, as a
+/// definition is where its block begins and again where it is written, or
+/// by two computations, is named once.
+pub fn once_each(names: Vec<ScopeName>) -> Vec<ScopeName> {
+    let mut seen: HashMap<SymbolKey, usize> = HashMap::with_capacity(names.len());
+    let mut kept: Vec<ScopeName> = Vec::with_capacity(names.len());
+    for name in names {
+        match seen.get(&name.symbol) {
+            Some(&index) => {
+                let earlier = &mut kept[index];
+                earlier.from = earlier.from.min(name.from);
+            }
+            None => {
+                seen.insert(name.symbol.clone(), kept.len());
+                kept.push(name);
+            }
+        }
+    }
+    kept
+}
+
+/// Where a scope `at` is in the order of [`Facts::scopes`].
+pub fn scope_order(at: ScopeAt) -> (u8, u32, Option<SpanKey>) {
+    match at {
+        ScopeAt::BuiltIn => (0, 0, None),
+        ScopeAt::Prelude => (1, 0, None),
+        ScopeAt::Unit(unit) => (2, unit, None),
+        ScopeAt::Block(span) => (3, 0, Some(SpanKey::of(span))),
+    }
+}
+
 /// The declarations a walk of a type has unfolded on its way, on each side,
 /// so that a type that refers to itself is unfolded once on each path.
 #[derive(Default)]
@@ -2397,7 +2976,7 @@ pub(crate) fn dotted_key(span: Span, path: &Arc<str>) -> SymbolKey {
 }
 
 /// The key of the declaration of `def`, if it is written.
-fn decl_key(def: &crate::TypeDef) -> Option<SymbolKey> {
+pub(crate) fn decl_key(def: &crate::TypeDef) -> Option<SymbolKey> {
     match def.id() {
         DeclId::At(span, _) => Some(SymbolKey::At {
             span: SpanKey::of(*span),
@@ -2432,7 +3011,7 @@ fn type_definition(ty: &Ty) -> Option<SymbolKey> {
 
 /// Types shown as text, each shown once.
 #[derive(Default)]
-struct Texts {
+pub(crate) struct Texts {
     shown: HashMap<String, Arc<str>>,
     /// The texts of literal types, by literal.
     literals: HashMap<crate::ty::Literal, TypeText>,
@@ -2482,7 +3061,7 @@ impl Texts {
     /// `ty`, shown in full and widened, as [`Texts::shown`] shows it:
     /// worked out only once for a type that holds no other type, or whose
     /// parts are shared with one shown already.
-    fn text(&mut self, ty: &Ty) -> TypeText {
+    pub(crate) fn text(&mut self, ty: &Ty) -> TypeText {
         if let Some(index) = Self::plain(ty) {
             return PLAIN[index]
                 .get_or_init(|| Texts::default().shown(ty))
@@ -2549,7 +3128,7 @@ impl Texts {
 
     /// The signature of `function`, whose parameters' defaults, as
     /// written, are `defaults`, if they are known.
-    fn signature(
+    pub(crate) fn signature(
         &mut self,
         function: &FnTy,
         defaults: Option<&Vec<Option<Arc<str>>>>,

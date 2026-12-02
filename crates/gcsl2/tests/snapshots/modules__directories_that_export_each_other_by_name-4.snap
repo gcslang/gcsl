@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/modules.rs
+expression: "failure(&through, \"/proj/main.gcsl\")"
+---
+error: `libs/a` is used as a value while its object is being made
+  ╭▸ /proj/libs/a/a.gcsl:1:8
+  │
+1 │ export * from libs/b
+  │        ━
+  │
+  ╰ note: a directory's object holds what its `export`s share, and this would make it hold itself, directly or through other directories

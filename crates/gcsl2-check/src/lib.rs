@@ -52,6 +52,7 @@
 //! [`ir::Program`]: gcsl2_runtime::ir::Program
 
 mod block;
+mod complete;
 mod control;
 mod convert;
 mod dotted;

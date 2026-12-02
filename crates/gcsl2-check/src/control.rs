@@ -205,6 +205,8 @@ impl Checker<'_> {
             remaining = remaining.subtract(&pattern);
             remaining_widened = remaining_widened.subtract(&pattern);
         }
+        // What is left, however wrong an arm is, as one being written is.
+        self.note_cases(span, &remaining, has_else);
 
         if ok && !has_else && remaining != Ty::Never && remaining != Ty::Error {
             let scrutinee_span = subject.span;
@@ -1048,6 +1050,19 @@ impl Checker<'_> {
                 this.set_version(*id, version);
             }
             this.scopes.push();
+            // A `for`'s names can be used in its filter and its body.
+            if this.recorder.is_some()
+                && matches!(spec, LoopSpec::For { .. })
+                && let Some(body) = body
+            {
+                let inside = this.inside_braces(body.syntax());
+                // From the body's `{`, so that it holds the body's scope.
+                let start = filter.map_or(body.syntax().text_range().start(), |filter| {
+                    filter.syntax().text_range().start()
+                });
+                let range = gcsl2_diagnostics::TextRange::new(start, inside.range.end());
+                this.note_scope(Span::new(inside.file, range), false);
+            }
             if let LoopSpec::For {
                 patterns, items, ..
             } = spec

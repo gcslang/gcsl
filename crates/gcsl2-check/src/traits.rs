@@ -274,6 +274,19 @@ pub(crate) enum Lookup {
     Ambiguous(Ty, Candidate, Candidate),
 }
 
+/// What `object.name` is: see [`Checker::member_kind`].
+pub(crate) enum MemberKind {
+    /// A `static fn` of the type the object is, with the types its
+    /// `impl`'s type parameters take.
+    Static(DefId, HashMap<DeclId, Ty>),
+    /// A member of a trait the object's type is, or is bounded by, with
+    /// its type on the object.
+    Trait(Arc<TypeDef>, Arc<FnTy>),
+    /// The methods of that name values of the object's type have: if
+    /// there are none, a field is read.
+    Methods(Lookup),
+}
+
 /// A method found while the program runs, as the call of it needs to
 /// know: the value it is called on, and for each candidate, its `impl`'s
 /// type and its value, so that a call can check the arguments that must be
@@ -1616,21 +1629,24 @@ impl Checker<'_> {
         name_ref: &NameRef,
         span: Span,
     ) -> Option<Typed> {
-        if let Ty::Exact(inner) = &object.ty
-            && let Some(typed) = self.static_member(inner, name, span, name_ref)
-        {
-            return Some(typed);
-        }
-        // A value whose type is a trait, or a type parameter or an enum
-        // bounded by one, has the trait's members, whatever its `impl`s.
-        if let Some((trait_def, ty)) = self.trait_member(&object.ty, name) {
-            if self.recorder.is_some() {
-                let name_span = self.span(name_ref.syntax());
-                self.note_trait_member(name_span, &trait_def, name);
+        let lookup = match self.member_kind(&object.ty, name, span) {
+            MemberKind::Static(def, map) => {
+                self.note_def_named(name_ref, def);
+                let Some((node, function)) = self.method_ref(def, None, span) else {
+                    return Some(Typed::ERROR);
+                };
+                return Some(Typed::new(node, substitute_fn(&function, &map)));
             }
-            return self.trait_method_value(object, name, &trait_def, ty, span);
-        }
-        match self.find_methods(&object.ty, name, &|_| true) {
+            MemberKind::Trait(trait_def, ty) => {
+                if self.recorder.is_some() {
+                    let name_span = self.span(name_ref.syntax());
+                    self.note_trait_member(name_span, &trait_def, name);
+                }
+                return self.trait_method_value(object, name, &trait_def, ty, span);
+            }
+            MemberKind::Methods(lookup) => lookup,
+        };
+        match lookup {
             Lookup::None => self.read_field(object, name, name_ref, span),
             Lookup::Found(candidates) => {
                 // One method found while checking, not while running.
@@ -1666,19 +1682,25 @@ impl Checker<'_> {
         }
     }
 
+    /// The trait whose members a value of type `ty` has, if it has one's:
+    /// `ty` is the trait, or a type parameter or an enum bounded by it.
+    pub(crate) fn receiver_trait(&self, ty: &Ty) -> Option<Arc<TypeDef>> {
+        let mut bound = ty.clone();
+        loop {
+            match &bound {
+                Ty::Var(var) => bound = var.bound(),
+                Ty::Named(named) if named.def.is_trait() => return Some(named.def.clone()),
+                Ty::Named(named) => return self.enum_traits.get(named.def.id()).cloned(),
+                _ => return None,
+            }
+        }
+    }
+
     /// The trait a value of type `ty` has the member `name` of, because
     /// `ty` is the trait, or a type parameter or an enum bounded by it, and
     /// that member's type, called on such a value.
     pub(crate) fn trait_member(&self, ty: &Ty, name: &str) -> Option<(Arc<TypeDef>, Arc<FnTy>)> {
-        let mut bound = ty.clone();
-        let trait_def = loop {
-            match &bound {
-                Ty::Var(var) => bound = var.bound(),
-                Ty::Named(named) if named.def.is_trait() => break named.def.clone(),
-                Ty::Named(named) => break self.enum_traits.get(named.def.id())?.clone(),
-                _ => return None,
-            }
-        };
+        let trait_def = self.receiver_trait(ty)?;
         let info = self.traits.get(trait_def.id())?;
         let member = info.members.iter().find(|member| &*member.name == name)?;
         let member_ty = member.ty.clone()?;
@@ -1750,16 +1772,32 @@ impl Checker<'_> {
         self.report(diagnostic);
     }
 
-    /// `ty.name`, where `ty` is a type, read at `span`, with `name` written
-    /// as `name_ref`: its `static fn` of that name, if it has one.
-    fn static_member(
-        &mut self,
-        ty: &Ty,
-        name: &str,
-        span: Span,
-        name_ref: &NameRef,
-    ) -> Option<Typed> {
-        let found = self.statics.get(name)?.iter().find_map(|&position| {
+    /// What `object.name` is, on a value of type `ty`, read at `span`,
+    /// before anything is reported or made of it: a `static fn`, if the
+    /// value is a type with one of that name; else a member of a trait the
+    /// value's type is, or is bounded by; else the methods of that name
+    /// values of its type have, among which none means a field is read.
+    /// [`member`](Self::member) acts on it, and listing a type's members
+    /// asks it of each name, so that the two agree.
+    pub(crate) fn member_kind(&self, ty: &Ty, name: &str, span: Span) -> MemberKind {
+        if let Ty::Exact(inner) = ty
+            && let Some((def, map)) = self.find_static(inner, name, span)
+        {
+            return MemberKind::Static(def, map);
+        }
+        // A value whose type is a trait, or a type parameter or an enum
+        // bounded by one, has the trait's members, whatever its `impl`s.
+        if let Some((trait_def, function)) = self.trait_member(ty, name) {
+            return MemberKind::Trait(trait_def, function);
+        }
+        MemberKind::Methods(self.find_methods(ty, name, &|_| true))
+    }
+
+    /// `ty.name`, where `ty` is a type, read at `span`: its `static fn` of
+    /// that name, if it has one, with the types its `impl`'s type
+    /// parameters take.
+    fn find_static(&self, ty: &Ty, name: &str, span: Span) -> Option<(DefId, HashMap<DeclId, Ty>)> {
+        self.statics.get(name)?.iter().find_map(|&position| {
             let info = &self.impls[position];
             if info.broken || !self.visible(info) {
                 return None;
@@ -1773,13 +1811,7 @@ impl Checker<'_> {
             };
             let map = type_args(info, ty, span);
             info.ty.substitute(&map).same_as(ty).then_some((def, map))
-        });
-        let (def, map) = found?;
-        self.note_def_named(name_ref, def);
-        let Some((node, function)) = self.method_ref(def, None, span) else {
-            return Some(Typed::ERROR);
-        };
-        Some(Typed::new(node, substitute_fn(&function, &map)))
+        })
     }
 
     /// The type of `candidate`'s method, called on a value of type

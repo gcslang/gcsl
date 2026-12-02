@@ -957,6 +957,10 @@ impl Checker<'_> {
             .as_ref()
             .and_then(gcsl2_syntax::ast::Name::text)
             .map_or_else(|| "err".into(), Arc::from);
+        if self.recorder.is_some() {
+            let inside = self.inside_braces(clause.syntax());
+            self.note_scope(inside, false);
+        }
         self.declare_local(text, name_span, Some(input), caught.clone());
         let binding = BindingId(self.scopes.bindings.len() - 1);
         let info = &mut self.scopes.bindings[binding.0];

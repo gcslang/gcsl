@@ -1,0 +1,444 @@
+//! What a tool's completion needs that checking alone knows, recorded as
+//! facts: see [`crate::facts`].
+//!
+//! # Members
+//!
+//! Each value read with a dot, `value.name`, or with nothing after its
+//! dot yet, is recorded with what can be read from it there: the fields
+//! of its type, as narrowing has it there, and its methods, from the
+//! `impl`s visible where it is read; for a type, its `static fn`s; and,
+//! for an imported directory, which of its units it is, whose shared
+//! names a tool reads from the scopes recorded.
+//!
+//! The list is made by asking [`Checker::member_kind`], which decides what
+//! `value.name` reads, of every name a value could have a member of: each
+//! name some `impl` gives a method or a `static fn` of, each member of a
+//! trait the value's type is or is bounded by, and each field of its
+//! object types. So the list and the lookup cannot disagree: a name is
+//! listed exactly when reading it finds a member. A field that a method of
+//! the same name hides, as a method still wins over a field, is not
+//! listed. The members of values of one type read in one file are worked
+//! out once, since the `impl`s visible depend only on the file.
+
+use std::sync::Arc;
+
+use gcsl2_diagnostics::Span;
+use gcsl2_syntax::ast::Expr;
+
+use crate::facts::{
+    CaseFact, CasesFact, MemberFact, MemberFrom, Receiver, Role, SpanKey, SymbolKey, Texts,
+};
+use crate::function::Owner;
+use crate::traits::{Lookup, MemberKind, MethodSource};
+use crate::ty::DefKind;
+use crate::{Checker, Ty};
+
+/// Which type `ty` is, and where its parts are, for the types whose
+/// members are worked out once: one that holds no other type, by its
+/// kind, and one whose parts are shared, by where they are. `None` for a
+/// literal type, whose members are worked out each time.
+fn memo_key(ty: &Ty) -> Option<(u8, usize)> {
+    let at = |parts: *const ()| parts as usize;
+    Some(match ty {
+        Ty::Int => (0, 0),
+        Ty::Float => (1, 0),
+        Ty::Bool => (2, 0),
+        Ty::String => (3, 0),
+        Ty::None => (4, 0),
+        Ty::Range => (5, 0),
+        Ty::Any => (6, 0),
+        Ty::Never => (7, 0),
+        Ty::Error => (8, 0),
+        Ty::List(item) => (9, at(Arc::as_ptr(item).cast())),
+        Ty::Tuple(items) => (10, at(Arc::as_ptr(items).cast())),
+        Ty::Object(object) => (11, at(Arc::as_ptr(object).cast())),
+        Ty::Function(function) => (12, at(Arc::as_ptr(function).cast())),
+        Ty::Lambda(lambda) => (13, at(Arc::as_ptr(lambda).cast())),
+        Ty::Union(members) => (14, at(Arc::as_ptr(members).cast())),
+        Ty::Named(named) => (15, at(Arc::as_ptr(named).cast())),
+        Ty::Var(var) => (16, at(Arc::as_ptr(var).cast())),
+        Ty::Type(inner) => (17, at(Arc::as_ptr(inner).cast())),
+        Ty::Exact(inner) => (18, at(Arc::as_ptr(inner).cast())),
+        Ty::Literal(_) => return None,
+    })
+}
+
+/// The case `ty`, a member of what a `match` has not handled.
+fn case(ty: &Ty, texts: &mut Texts) -> CaseFact {
+    let written: Arc<str> = match ty {
+        // An object is told apart by its fields of literal types.
+        Ty::Object(object) => {
+            let told: Vec<String> = object
+                .fields()
+                .iter()
+                .filter(|(_, field)| matches!(field, Ty::Literal(_)))
+                .map(|(name, field)| format!("{}: {field}", gcsl2_syntax::name::display(name)))
+                .collect();
+            if told.is_empty() {
+                ty.to_string().into()
+            } else {
+                format!("{{ {} }}", told.join("; ")).into()
+            }
+        }
+        _ => ty.to_string().into(),
+    };
+    let (symbol, open) = match ty {
+        Ty::Named(named) => (
+            crate::facts::decl_key(&named.def),
+            matches!(named.def.kind, DefKind::Enum { .. }),
+        ),
+        _ => (None, false),
+    };
+    CaseFact {
+        written,
+        ty: texts.text(ty),
+        symbol,
+        open,
+    }
+}
+
+impl Checker<'_> {
+    /// Notes that `object`, of type `ty`, is read with a dot, `?.` if
+    /// `optional` is set: what can be read from it there.
+    #[inline]
+    pub(crate) fn note_receiver(&mut self, object: &Expr, ty: &Ty, optional: bool) {
+        if self.recorder.is_some() {
+            self.record_receiver(object, ty, optional);
+        }
+    }
+
+    #[inline(never)]
+    fn record_receiver(&mut self, object: &Expr, ty: &Ty, optional: bool) {
+        if self.recording().is_none() {
+            return;
+        }
+        let span = self.span(object.syntax());
+        // An imported directory is read through by its names: its object,
+        // if it is read as a value.
+        if matches!(ty, Ty::Error | Ty::Object(_))
+            && let Some(unit) = self.unit_named(object)
+        {
+            let unit = u32::try_from(unit.index()).expect("few units");
+            if let Some((recorder, owner)) = self.recording() {
+                recorder
+                    .receivers
+                    .insert(span, (Receiver::Unit(unit), false, owner));
+            }
+            return;
+        }
+        if *ty == Ty::Error {
+            return;
+        }
+        // A value that can be `none` has the members of the rest, which
+        // `?.` reads.
+        let ty = if optional || ty.members().contains(&Ty::None) {
+            ty.subtract(&Ty::None)
+        } else {
+            ty.clone()
+        };
+        let key = memo_key(&ty).map(|(kind, at)| (self.file, kind, at));
+        let known = key.and_then(|key| {
+            let recorder = self.recorder.as_deref()?;
+            recorder
+                .members
+                .get(&key)
+                .map(|(_, members)| members.clone())
+        });
+        let members = match known {
+            Some(members) => members,
+            None => {
+                let members: Arc<[MemberFact]> = self.members_of(&ty, span).into();
+                if let (Some(key), Some(recorder)) = (key, self.recorder.as_deref_mut()) {
+                    recorder.members.insert(key, (ty.clone(), members.clone()));
+                }
+                members
+            }
+        };
+        let of_type = matches!(ty, Ty::Exact(_));
+        if let Some((recorder, owner)) = self.recording() {
+            recorder
+                .receivers
+                .insert(span, (Receiver::Members(members), of_type, owner));
+        }
+    }
+
+    /// Notes that `value` is given where a value of type `expected` is
+    /// wanted: if it is an object block, the fields of the type are what
+    /// it can write, and so, for a block it gives one of them, are that
+    /// field's type's.
+    #[inline]
+    pub(crate) fn note_expected(&mut self, value: &Expr, expected: &Ty) {
+        if self.recorder.is_some() {
+            self.record_expected(value, expected, 0);
+        }
+    }
+
+    #[inline(never)]
+    fn record_expected(&mut self, value: &Expr, expected: &Ty, depth: usize) {
+        /// How deep blocks inside blocks are followed.
+        const DEEPEST: usize = 16;
+        let Expr::Block(block) = crate::function::unparenthesized(value) else {
+            return;
+        };
+        if depth > DEEPEST || self.recording().is_none() {
+            return;
+        }
+        let operational = expected.operational();
+        let mut fields: Vec<MemberFact> = Vec::new();
+        let mut texts = self
+            .recorder
+            .as_deref_mut()
+            .map(|recorder| std::mem::take(&mut recorder.texts))
+            .unwrap_or_default();
+        let mut inner: Vec<(Expr, Ty)> = Vec::new();
+        for member in operational.members().iter() {
+            let Ty::Object(object) = member else {
+                continue;
+            };
+            for (name, ty) in object.fields() {
+                if fields.iter().any(|field| field.name == *name) {
+                    continue;
+                }
+                let signature = match ty {
+                    Ty::Function(function) => Some(Box::new(texts.signature(function, None))),
+                    _ => None,
+                };
+                fields.push(MemberFact {
+                    name: name.clone(),
+                    role: Role::Field,
+                    symbols: expected.field_origins(name),
+                    ty: Some(texts.text(ty)),
+                    signature,
+                    from: MemberFrom::Field,
+                });
+                // A block the block gives this field has to fit its type.
+                for statement in block.statements() {
+                    if let gcsl2_syntax::ast::Stmt::Binding(binding) = statement
+                        && binding.name().and_then(|written| written.text()).as_deref()
+                            == Some(&**name)
+                        && let Some(value) = binding.value()
+                    {
+                        inner.push((value, ty.clone()));
+                    }
+                }
+            }
+        }
+        if let Some(recorder) = self.recorder.as_deref_mut() {
+            recorder.texts = texts;
+        }
+        if fields.is_empty() {
+            return;
+        }
+        let span = self.span(block.syntax());
+        if let Some((recorder, owner)) = self.recording() {
+            recorder.expected.insert(span, (fields.into(), owner));
+        }
+        for (value, ty) in inner {
+            self.record_expected(&value, &ty, depth + 1);
+        }
+    }
+
+    /// Notes that a `match`, or the `catch` of a `try`, at `span`, leaves
+    /// `remaining` unhandled after its arms, and has an `else` arm if
+    /// `has_else` is set.
+    #[inline]
+    pub(crate) fn note_cases(&mut self, span: Span, remaining: &Ty, has_else: bool) {
+        if self.recorder.is_some() {
+            self.record_cases(span, remaining, has_else);
+        }
+    }
+
+    #[inline(never)]
+    fn record_cases(&mut self, span: Span, remaining: &Ty, has_else: bool) {
+        let Some((recorder, owner)) = self.recording() else {
+            return;
+        };
+        let mut texts = std::mem::take(&mut recorder.texts);
+        let mut cases = Vec::new();
+        if !matches!(remaining, Ty::Never | Ty::Error) {
+            for member in remaining.members().iter() {
+                // `Bool` is `true | false`, each a case.
+                if *member == Ty::Bool {
+                    for value in [true, false] {
+                        let ty = Ty::Literal(crate::ty::Literal::Bool(value));
+                        cases.push(case(&ty, &mut texts));
+                    }
+                    continue;
+                }
+                cases.push(case(member, &mut texts));
+            }
+        }
+        recorder.texts = texts;
+        let fact = CasesFact {
+            at: span,
+            cases,
+            has_else,
+        };
+        recorder.cases.insert(span, (fact, owner));
+    }
+
+    /// The unit `object` names, if it is a name of an imported directory,
+    /// without reading it.
+    fn unit_named(&self, object: &Expr) -> Option<crate::module::UnitId> {
+        let Expr::Name(name) = object else {
+            return None;
+        };
+        let (id, _) = self.scopes.lookup(&name.text()?)?;
+        match self.imported.get(&id)? {
+            crate::module::Imported::Unit(unit) => Some(*unit),
+            _ => None,
+        }
+    }
+
+    /// Every member a value of type `ty`, read at `span`, has, as
+    /// [`member_kind`](Self::member_kind) finds each: its fields, in the
+    /// order its type lists them, then its `static fn`s, if it is a type,
+    /// the members of its trait, and its methods, by name.
+    pub(crate) fn members_of(&mut self, ty: &Ty, span: Span) -> Vec<MemberFact> {
+        let mut found: Vec<MemberFact> = Vec::new();
+        // Fields: those of its object types, which a read finds when no
+        // method of the name does.
+        let operational = ty.operational();
+        let members = operational.members();
+        let objects = !members.is_empty()
+            && members
+                .iter()
+                .all(|member| matches!(member, Ty::Object(_) | Ty::Error));
+        let mut field_names: Vec<Arc<str>> = Vec::new();
+        for member in members.iter() {
+            if let Ty::Object(object) = member {
+                for (name, _) in object.fields() {
+                    if !field_names.contains(name) {
+                        field_names.push(name.clone());
+                    }
+                }
+            }
+        }
+        let mut texts = self
+            .recorder
+            .as_deref_mut()
+            .map(|recorder| std::mem::take(&mut recorder.texts))
+            .unwrap_or_default();
+        for name in &field_names {
+            let MemberKind::Methods(Lookup::None) = self.member_kind(ty, name, span) else {
+                continue;
+            };
+            let Some(field_ty) = ty.field(name).filter(|_| objects) else {
+                continue;
+            };
+            let signature = match &field_ty {
+                Ty::Function(function) => Some(Box::new(texts.signature(function, None))),
+                _ => None,
+            };
+            found.push(MemberFact {
+                name: name.clone(),
+                role: Role::Field,
+                symbols: ty.field_origins(name),
+                ty: Some(texts.text(&field_ty)),
+                signature,
+                from: MemberFrom::Field,
+            });
+        }
+        // Methods, `static fn`s and members of traits, by name.
+        let mut names: Vec<Arc<str>> = self.methods.keys().cloned().collect();
+        if let Ty::Exact(_) = ty {
+            names.extend(self.statics.keys().cloned());
+        }
+        if let Some(trait_def) = self.receiver_trait(ty)
+            && let Some(info) = self.traits.get(trait_def.id())
+        {
+            names.extend(info.members.iter().map(|member| member.name.clone()));
+        }
+        names.sort();
+        names.dedup();
+        for name in names {
+            let member = match self.member_kind(ty, &name, span) {
+                MemberKind::Static(def, _) => {
+                    let binding = self.defs[def.0].binding();
+                    let span = match &self.defs[def.0].owner {
+                        Some(Owner::Impl { index, .. }) => self.impls[*index].span,
+                        _ => self.scopes.bindings[binding.0].name_span,
+                    };
+                    let extension = match &self.defs[def.0].owner {
+                        Some(Owner::Impl { index, .. }) => !self.impls[*index].global,
+                        _ => false,
+                    };
+                    MemberFact {
+                        name,
+                        role: Role::StaticFunction,
+                        symbols: vec![self.binding_key(binding)],
+                        ty: None,
+                        signature: None,
+                        from: MemberFrom::Method { span, extension },
+                    }
+                }
+                MemberKind::Trait(trait_def, function) => {
+                    let symbols = self
+                        .traits
+                        .get(trait_def.id())
+                        .and_then(|info| info.members.iter().find(|member| member.name == name))
+                        .map(|member| match member.default {
+                            Some(def) => self.binding_key(self.defs[def.0].binding()),
+                            None => SymbolKey::At {
+                                span: SpanKey::of(member.span),
+                                name: member.name.clone(),
+                            },
+                        })
+                        .into_iter()
+                        .collect();
+                    MemberFact {
+                        name,
+                        role: Role::Method,
+                        symbols,
+                        ty: Some(texts.text(&Ty::Function(function.clone()))),
+                        signature: Some(Box::new(texts.signature(&function, None))),
+                        from: MemberFrom::TraitMember,
+                    }
+                }
+                MemberKind::Methods(Lookup::Found(candidates)) => {
+                    let Some(first) = candidates.first() else {
+                        continue;
+                    };
+                    let info = &self.impls[first.index];
+                    let from = MemberFrom::Method {
+                        span: info.span,
+                        extension: !info.global,
+                    };
+                    match first.source {
+                        MethodSource::Def(def) => MemberFact {
+                            name,
+                            role: Role::Method,
+                            symbols: vec![self.binding_key(self.defs[def.0].binding())],
+                            ty: None,
+                            signature: None,
+                            from,
+                        },
+                        MethodSource::Native(_) => {
+                            let function = crate::ty::FnTy {
+                                type_params: Vec::new(),
+                                params: Vec::new(),
+                                result: Ty::String,
+                                ordered: false,
+                                throws: Some(crate::ty::Throws::nothing()),
+                            };
+                            MemberFact {
+                                name,
+                                role: Role::Method,
+                                symbols: Vec::new(),
+                                ty: Some(texts.text(&Ty::Function(Arc::new(function.clone())))),
+                                signature: Some(Box::new(texts.signature(&function, None))),
+                                from,
+                            }
+                        }
+                    }
+                }
+                MemberKind::Methods(_) => continue,
+            };
+            found.push(member);
+        }
+        if let Some(recorder) = self.recorder.as_deref_mut() {
+            recorder.texts = texts;
+        }
+        found
+    }
+}

@@ -203,6 +203,9 @@ pub(crate) struct Scope {
     /// Whether a spread in it is wrong, so that its object's type is not
     /// known.
     broken: bool,
+    /// Where a computation that records facts keeps what it declares, if
+    /// it does: see [`Checker::note_scope`].
+    pub(crate) record: Option<u32>,
 }
 
 impl Scope {
@@ -337,6 +340,7 @@ impl Checker<'_> {
     /// reported.
     pub(crate) fn declare_name(&mut self, name: Arc<str>, id: BindingId, private: bool) {
         let file = self.file;
+        let unit = self.unit_at(self.scopes.scopes.len() - 1);
         let scope = self.scopes.scopes.last().expect("a block is being checked");
         if scope.unit {
             let clash = if private {
@@ -346,11 +350,13 @@ impl Checker<'_> {
                     .copied()
                     .filter(|other| self.scopes.bindings[other.0].name_span.file != file)
             } else {
-                scope
-                    .private
+                // The first other file, in the unit's order, that declares
+                // it privately, whatever the files are numbered.
+                let files = unit.map_or(&[][..], |unit| &self.modules.unit(unit).files[..]);
+                files
                     .iter()
-                    .filter(|(other, _)| **other != file)
-                    .find_map(|(_, names)| names.get(&name).copied())
+                    .filter(|other| other.file != file)
+                    .find_map(|other| scope.private.get(&other.file)?.get(&name).copied())
             };
             if let Some(other) = clash {
                 let first = self.scopes.bindings[other.0].name_span;
@@ -368,6 +374,9 @@ impl Checker<'_> {
     /// [`declare_name`](Self::declare_name) does, without reporting a
     /// clash: for a name declared again where it was declared before.
     pub(crate) fn insert_name(&mut self, name: Arc<str>, id: BindingId, private: bool) {
+        if self.recorder.is_some() {
+            self.note_name(&name, id, private);
+        }
         let file = self.file;
         let scope = self.scopes.current();
         if private && scope.unit {
@@ -515,6 +524,9 @@ impl Checker<'_> {
         control: bool,
     ) -> (Typed, Vec<(gcsl2_diagnostics::FileId, Typed)>, Vec<SlotAt>) {
         let files = unit.map(|(files, _)| files);
+        // Names declared before the statements can be used anywhere in
+        // the block.
+        let statement_before = self.note_statement(None);
         if files.is_none() {
             self.declare_types(statements);
             self.declare_definitions(statements);
@@ -555,6 +567,9 @@ impl Checker<'_> {
         for (index, statement) in statements.iter().enumerate() {
             if let Some(files) = files {
                 self.switch_file(files[index]);
+            }
+            if self.recorder.is_some() {
+                self.note_statement(Some(statement.syntax().text_range().end()));
             }
             if self.diverging && !diverging_before && !unreachable_reported {
                 let end = statements
@@ -673,6 +688,7 @@ impl Checker<'_> {
                 }
             }
         }
+        self.note_statement(statement_before);
 
         let scope = self.scopes.current();
         let exports = !scope.fields.is_empty() || !scope.spreads.is_empty();
@@ -1209,6 +1225,7 @@ impl Checker<'_> {
 
         let mut typed = value;
         if let Some((Some(expected), ty_span)) = &annotation {
+            self.note_expected(&value_expr, expected);
             match self.convert(typed.clone(), expected, value_span) {
                 Some(converted) => typed = converted,
                 None => {

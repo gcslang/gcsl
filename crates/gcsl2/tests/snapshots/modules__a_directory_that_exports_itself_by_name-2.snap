@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/modules.rs
+expression: "failure(&files, \"/proj/lib/deep/a.gcsl\")"
+---
+error: `lib/deep` is used as a value while it is being checked
+  ╭▸ /proj/lib/deep/a.gcsl:1:8
+  │
+1 │ export lib/deep
+  │        ━━━━━━━━
+  │
+  ├ note: a directory's object is made once its files are checked, and one of them needs this
+  ╰ help: read the name you need through it, as in `helpers.join`, which can be done while it is being checked

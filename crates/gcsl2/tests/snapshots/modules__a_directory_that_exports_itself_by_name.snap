@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/modules.rs
+expression: "failure(&files, \"/proj/lib/a.gcsl\")"
+---
+error: `lib/deep` is used as a value while its object is being made
+  ╭▸ /proj/lib/deep/a.gcsl:1:8
+  │
+1 │ export lib/deep
+  │        ━━━━━━━━
+  │
+  ╰ note: a directory's object holds what its `export`s share, and this would make it hold itself, directly or through other directories

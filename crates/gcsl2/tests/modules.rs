@@ -285,6 +285,44 @@ fn a_private_name_and_a_public_one_in_another_file_clash() {
     insta::assert_snapshot!(failure(&files, "/proj/mod.gcsl"));
 }
 
+/// What [`failure`] gives for the file at `path` of `files`, which is the
+/// same every time: checked 16 times, so that a choice left to the order
+/// of a map, which differs from one map to the next, shows.
+fn same_failure(files: &[(&str, &str)], path: &str) -> String {
+    let first = failure(files, path);
+    for _ in 0..15 {
+        assert_eq!(
+            failure(files, path),
+            first,
+            "checking `{path}` again differs"
+        );
+    }
+    first
+}
+
+#[test]
+fn a_public_name_private_in_several_other_files_names_the_first() {
+    // The imports are bound before `helper = 1` is declared, so it clashes
+    // with both, and the first file of the directory is named.
+    let files = [
+        ("/proj/mod.gcsl", "import helper from other"),
+        ("/proj/b.gcsl", "import helper from other"),
+        ("/proj/c.gcsl", "helper = 1"),
+        ("/proj/other/a.gcsl", "helper = 2"),
+    ];
+    insta::assert_snapshot!(same_failure(&files, "/proj/c.gcsl"));
+}
+
+#[test]
+fn a_public_type_private_in_several_other_files_names_the_first() {
+    let files = [
+        ("/proj/mod.gcsl", "let type T = Int"),
+        ("/proj/b.gcsl", "let type T = Int"),
+        ("/proj/c.gcsl", "type T = String"),
+    ];
+    insta::assert_snapshot!(same_failure(&files, "/proj/c.gcsl"));
+}
+
 #[test]
 fn a_directory_does_not_see_its_submodules() {
     let files = [
@@ -551,6 +589,99 @@ fn export_of_everything_between_directories_in_a_circle() {
         ),
     ];
     assert_eq!(value(&files, "/proj/main.gcsl"), "[2, 1, 1, 2, 3]");
+}
+
+/// A directory that exports itself by name would hold its own object, a
+/// value that needs itself, which is reported rather than made.
+#[test]
+fn a_directory_that_exports_itself_by_name() {
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        ("/proj/lib/deep/a.gcsl", "export lib/deep\nx = 1"),
+        ("/proj/lib/a.gcsl", "import lib/deep\ny = deep.deep.deep"),
+    ];
+    insta::assert_snapshot!(failure(&files, "/proj/lib/a.gcsl"));
+    // Running its own file, whose value holds what it exports.
+    insta::assert_snapshot!(failure(&files, "/proj/lib/deep/a.gcsl"));
+}
+
+/// So would directories that each export the other by name, whether
+/// side by side or one above the other.
+#[test]
+fn directories_that_export_each_other_by_name() {
+    let beside = [
+        ("/proj/mod.gcsl", ""),
+        ("/proj/libs/a/a.gcsl", "export libs/b\nx = 1"),
+        ("/proj/libs/b/a.gcsl", "export libs/a\ny = 2"),
+        ("/proj/main.gcsl", "import libs/a\na.b.y"),
+    ];
+    insta::assert_snapshot!(failure(&beside, "/proj/main.gcsl"));
+    let above = [
+        ("/proj/mod.gcsl", ""),
+        ("/proj/lib/a.gcsl", "export lib/deep\nx = 1"),
+        ("/proj/lib/deep/a.gcsl", "export lib\ny = 2"),
+        ("/proj/main.gcsl", "import lib\nlib"),
+    ];
+    insta::assert_snapshot!(failure(&above, "/proj/main.gcsl"));
+    // One below that holds the directory above as a value of its own.
+    let held = [
+        ("/proj/mod.gcsl", ""),
+        ("/proj/lib/a.gcsl", "export lib/deep\nx = 1"),
+        ("/proj/lib/deep/a.gcsl", "import lib\nw = lib"),
+        ("/proj/main.gcsl", "import lib\nlib"),
+    ];
+    insta::assert_snapshot!(failure(&held, "/proj/main.gcsl"));
+    // One that exports everything another shares, which exports it by
+    // name.
+    let through = [
+        ("/proj/mod.gcsl", ""),
+        ("/proj/libs/a/a.gcsl", "export * from libs/b\nx = 1"),
+        ("/proj/libs/b/a.gcsl", "export libs/a\ny = 2"),
+        ("/proj/main.gcsl", "import libs/a\na"),
+    ];
+    insta::assert_snapshot!(failure(&through, "/proj/main.gcsl"));
+}
+
+/// A directory that exports everything it shares, or its own name under
+/// another, adds nothing that holds itself.
+#[test]
+fn a_directory_that_exports_from_itself() {
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        ("/proj/lib/other/a.gcsl", "z = 3"),
+        (
+            "/proj/lib/deep/a.gcsl",
+            "export * from lib/deep\nexport z from lib/other\nexport x as w from lib/deep\nx = 1",
+        ),
+        (
+            "/proj/main.gcsl",
+            "import lib/deep\n[deep.x, deep.z, deep.w, deep]",
+        ),
+    ];
+    assert_eq!(
+        value(&files, "/proj/main.gcsl"),
+        "[1, 3, 1, { w = 1; z = 3; x = 1 }]"
+    );
+}
+
+/// A directory, or a script inside it, can import the directory, and use
+/// its names and its object.
+#[test]
+fn a_directory_that_imports_itself() {
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        (
+            "/proj/lib/a.gcsl",
+            "import lib\nx = 1\nfn f(): Int { lib.x }\nfn g(): Int { lib.f() }",
+        ),
+        ("/proj/lib/tool.gcsls", "import lib\n[lib.g(), lib == lib]"),
+        ("/proj/main.gcsl", "import lib\n[lib.g(), lib, lib == lib]"),
+    ];
+    assert_eq!(
+        value(&files, "/proj/main.gcsl"),
+        "[1, { x = 1; f = <fn f>; g = <fn g> }, true]"
+    );
+    assert_eq!(value(&files, "/proj/lib/tool.gcsls"), "[1, true]");
 }
 
 #[test]

@@ -267,6 +267,9 @@ impl Checker<'_> {
     ) -> PendingTypes {
         let mut declared: Vec<(Arc<TypeDef>, TypeDecl, gcsl2_diagnostics::FileId)> = Vec::new();
         let mut seen: HashMap<(Option<gcsl2_diagnostics::FileId>, Arc<str>), Span> = HashMap::new();
+        // The same, in the order declared, to search in an order that
+        // does not depend on how files are numbered.
+        let mut seen_in_order: Vec<(bool, Arc<str>, Span)> = Vec::new();
         let mut members: Vec<(TypeDecl, gcsl2_diagnostics::FileId)> = Vec::new();
         // The traits written inline as enums' bounds, by their enums.
         let mut inline_traits: HashMap<DeclId, Arc<TypeDef>> = HashMap::new();
@@ -323,19 +326,19 @@ impl Checker<'_> {
             );
             let first = seen.get(&key).copied().or_else(|| {
                 files?;
-                seen.iter()
-                    .find(|((file, other), first)| {
-                        *other == name
-                            && file.is_some() != key.0.is_some()
-                            && first.file != span.file
+                seen_in_order
+                    .iter()
+                    .find(|(was_private, other, first)| {
+                        *other == name && *was_private != key.0.is_some() && first.file != span.file
                     })
-                    .map(|(_, first)| *first)
+                    .map(|(_, _, first)| *first)
             });
             if let Some(first) = first {
                 let diagnostic = self.declared_twice("the type", &name, span, first);
                 self.report(diagnostic);
                 continue;
             }
+            seen_in_order.push((key.0.is_some(), name.clone(), span));
             seen.insert(key, span);
             let unparameterized = match kind {
                 DefKind::Enum { .. } => Some("an enum"),
@@ -483,6 +486,10 @@ impl Checker<'_> {
                 continue;
             }
             self.scopes.push();
+            if self.recorder.is_some() {
+                let span = self.span(decl.syntax());
+                self.note_scope(span, false);
+            }
             self.declare_type_params(&def.params, decl.type_params().as_ref());
             let target = match decl.ty() {
                 // A host's value has no payload, and is a value of no other
@@ -1325,6 +1332,7 @@ impl Checker<'_> {
         let Some(ty) = ty else {
             return Typed::ERROR;
         };
+        self.note_expected(&Expr::Block(block.clone()), &ty);
         let shown = expr.target().map_or_else(
             || ty.to_string(),
             |target| target.syntax().text().to_string(),
