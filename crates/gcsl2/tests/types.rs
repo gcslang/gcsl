@@ -661,6 +661,43 @@ fn types_are_values() {
 }
 
 #[test]
+fn types_that_refer_to_themselves_are_compared_as_values() {
+    values(&[
+        (
+            "type Node = { next: Node? }\nlet n = Node\nn == Node",
+            "true",
+        ),
+        // An alias equals what it names, and a distinct type does not.
+        (
+            "type Node = { next: Node? }\ntype Other = { next: Other? }\ntype Wider = { next: Wider?; extra: Int }\n[Node == type { next: Node? }, Node == Other, Node == Wider, Wider is Type<Node>, Node is Type<Wider>]",
+            "[true, true, false, true, false]",
+        ),
+        (
+            "type Node = distinct { next: Node? }\n[Node == Node, Node == type { next: Node? }]",
+            "[true, false]",
+        ),
+        (
+            "type A = { b: B? }\ntype B = { a: A? }\n[A == A, A == type { b: B? }, A == B]",
+            "[true, true, false]",
+        ),
+        (
+            "type Tree<T> = { value: T; children: List<Tree<T>> }\n[Tree<Int> == Tree<Int>, Tree<Int> == Tree<String>]",
+            "[true, false]",
+        ),
+        // Inside other values, and as the type of a value.
+        (
+            "type Node = { next: Node? }\nlet n: Node = { next = none }\n[[Node] == [Node], { a = Node } == { a = Node }, typeof n == Node]",
+            "[true, true, true]",
+        ),
+        // A comparison that failed is not taken to hold afterwards.
+        (
+            "type A = { x: Int }\ntype B = { x: String }\nlet t: Type = type { p: A; q: String }\n[t is Type<{ p: B; q: Int } | { p: B }>, t is Type<{ p: B; q: Int } | { p: A }>]",
+            "[false, true]",
+        ),
+    ]);
+}
+
+#[test]
 fn types_are_fields_and_functions_are_attached_to_them() {
     values(&[
         // A type declared in an object block is a field of it, unless it

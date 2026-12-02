@@ -16,6 +16,17 @@
 //! program runs are flattened. A test of a value against a type follows
 //! the value, whose depth nothing bounds, so it runs on the evaluator's
 //! explicit stacks instead.
+//!
+//! Whether one type fits another also unfolds the declared types in it,
+//! and a declared type can refer to itself. While a pair with a declared
+//! type on either side is being worked out, it is taken to fit, so the
+//! comparison stops where the pair comes round again; it is no longer taken
+//! to fit once it has been worked out. The unfoldings of a type that refers
+//! to itself as it is declared come round again, so the depth is bounded
+//! by the number of different pairs. A generic type that refers to itself
+//! given a larger type, as in `type T<X> = { next: T<List<X>>? }`, never
+//! comes round, and comparing two of its uses that differ does not end:
+//! this is open (PEI-1840).
 
 use std::fmt;
 use std::sync::Arc;
@@ -249,6 +260,63 @@ impl RtType {
             _ => RtType::Union(flat.into()),
         }
     }
+
+    /// Whether the two are written the same: the same declarations, given
+    /// the same types, put together the same way. Such types fit each
+    /// other; two that are not the same may still have the same values.
+    pub fn same(&self, other: &RtType) -> bool {
+        use RtType as T;
+        let all = |mine: &[RtType], theirs: &[RtType]| {
+            mine.len() == theirs.len() && mine.iter().zip(theirs).all(|(a, b)| a.same(b))
+        };
+        match (self, other) {
+            (T::Any, T::Any)
+            | (T::Never, T::Never)
+            | (T::Int, T::Int)
+            | (T::Float, T::Float)
+            | (T::Bool, T::Bool)
+            | (T::String, T::String)
+            | (T::None, T::None)
+            | (T::Range, T::Range) => true,
+            (T::Literal(mine), T::Literal(theirs)) => crate::eval::values_equal(mine, theirs),
+            (T::List(mine), T::List(theirs))
+            | (T::Type(mine), T::Type(theirs))
+            | (T::Exact(mine), T::Exact(theirs)) => mine.same(theirs),
+            (T::Tuple(mine), T::Tuple(theirs)) | (T::Union(mine), T::Union(theirs)) => {
+                all(mine, theirs)
+            }
+            (T::Object(mine), T::Object(theirs)) => {
+                Arc::ptr_eq(mine, theirs)
+                    || (mine.fields.len() == theirs.fields.len()
+                        && mine.rests.len() == theirs.rests.len()
+                        && mine
+                            .fields
+                            .iter()
+                            .zip(&theirs.fields)
+                            .all(|((mine, _, a), (theirs, _, b))| mine.same(theirs) && a.same(b))
+                        && mine
+                            .rests
+                            .iter()
+                            .zip(&theirs.rests)
+                            .all(|((mine, a), (theirs, b))| mine.same(theirs) && a.same(b)))
+            }
+            (T::Callable(mine), T::Callable(theirs)) => {
+                Arc::ptr_eq(mine, theirs)
+                    || (mine.shape == theirs.shape
+                        && all(&mine.params, &theirs.params)
+                        && mine.result.same(&theirs.result))
+            }
+            (T::Named(mine), T::Named(theirs)) => {
+                mine.def == theirs.def && all(&mine.args, &theirs.args)
+            }
+            (T::Implicit(mine), T::Implicit(theirs)) => {
+                mine.family == theirs.family
+                    && mine.mark == theirs.mark
+                    && mine.payload.same(&theirs.payload)
+            }
+            _ => false,
+        }
+    }
 }
 
 impl Program {
@@ -273,12 +341,14 @@ impl Program {
     }
 }
 
-/// Working out whether one type fits another, with the pairs of declared
-/// types under comparison taken to fit, so that types that refer to
-/// themselves can be compared.
+/// Working out whether one type fits another.
 struct Fitting<'p> {
     program: &'p Program,
-    assumed: Vec<(u32, u32)>,
+    /// The pairs of types being compared, one of which is declared, that
+    /// enclose the comparison under way. Each is taken to fit while it is
+    /// being worked out, so that types that refer to themselves can be
+    /// compared: they fit if nothing tells them apart.
+    assumed: Vec<(RtType, RtType)>,
 }
 
 impl Fitting<'_> {
@@ -288,13 +358,34 @@ impl Fitting<'_> {
             (_, T::Any) | (T::Never, _) => return true,
             _ => {}
         }
-        if let (T::Named(mine), T::Named(theirs)) = (a, b) {
-            let pair = (mine.def, theirs.def);
-            if self.assumed.contains(&pair) && mine.args.len() == theirs.args.len() {
-                return true;
-            }
-            self.assumed.push(pair);
+        if a.same(b) {
+            return true;
         }
+        // A declared type is compared by unfolding it, which could go on
+        // without end if it refers to itself. Either side may be the one
+        // unfolded, so the pair is assumed when either is declared. It is
+        // assumed only until it has been worked out: one that failed must
+        // not hold for the comparisons after it.
+        if !matches!(a, T::Named(_)) && !matches!(b, T::Named(_)) {
+            return self.unfold(a, b);
+        }
+        if self
+            .assumed
+            .iter()
+            .any(|(mine, theirs)| mine.same(a) && theirs.same(b))
+        {
+            return true;
+        }
+        self.assumed.push((a.clone(), b.clone()));
+        let fits = self.unfold(a, b);
+        self.assumed.pop();
+        fits
+    }
+
+    /// Whether `a` fits `b`, taking any declared type on either side as
+    /// what it means.
+    fn unfold(&mut self, a: &RtType, b: &RtType) -> bool {
+        use RtType as T;
         let alias = |ty: &RtType| match ty {
             T::Named(named) => matches!(self.program.type_def(named.def).kind, TypeDefKind::Alias),
             _ => false,
