@@ -1,6 +1,7 @@
 //! What checking learned about a program, for tools: the symbol each name
-//! refers to, where each symbol is declared, and the types of what the
-//! code names and computes. See [`Analysis`].
+//! refers to, where each symbol is declared, the types of what the code
+//! names and computes, and what each call calls, for signature help. See
+//! [`Analysis`].
 //!
 //! An analysis is made by [`analyze_module`](crate::analyze_module) and
 //! [`analyze_file`](crate::analyze_file), which check exactly as
@@ -13,10 +14,11 @@
 //! what each top-level definition's answer found, a later fact about a
 //! place replacing an earlier one.
 //!
-//! It holds no types and no syntax: types are shown as text when they are
-//! recorded, and places are a file and a range, as diagnostics' are. So
-//! it can be sent and shared between threads, and outlives the request
-//! that made it.
+//! It holds no types and no syntax: types are shown as text when the facts
+//! are finished, and places are a file and a range, as diagnostics' are.
+//! So it can be sent and shared between threads, and outlives the request
+//! that made it. Merging moves the facts, rather than copying them, and
+//! sorts each kind in place, so that few are held twice at once.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;

@@ -17,7 +17,16 @@
 //!   [`SymbolKey`], which is the same in every computation.
 //! - **Uses:** each name read, assigned or called, each field read from a
 //!   directory or from a value of a declared object type, each method and
-//!   `static fn` found, each type named and each enum member.
+//!   `static fn` found, each type named and each enum member; `this`, as a
+//!   parameter of each definition it is read in; each name of a dotted
+//!   declaration, where it is declared and where it is read through its
+//!   object; and the directory an `import` of one names.
+//! - **Calls:** each call of something found callable, as soon as what it
+//!   calls is known, before its arguments are matched, so that a call that
+//!   is wrong or not finished is recorded too: where its arguments are
+//!   written, its signature, with the call's own types once they are worked
+//!   out, and the parameters each argument fills, by the rules calls are
+//!   matched by. See [`CallFact`].
 //! - **Types:** each expression's, as checked, which for a name is the
 //!   type narrowing gives it there; each binding's and parameter's whose
 //!   type was not written; and each definition's and lambda's result whose
@@ -43,6 +52,17 @@
 //! place checked only on trial, and never again, keeps what the trial
 //! found. A lambda checked again at each call, with each call's types, is
 //! recorded only as it is checked where it is made.
+//!
+//! # What a fact costs
+//!
+//! A computation gives a symbol's type and signature only if it declared
+//! or checked the symbol; one that only reads it gives which symbol it
+//! is. Types are shown as text when the facts are finished, the types of
+//! expressions first, each let go as it is shown, and a type that holds
+//! no other type, or whose parts are shared with one shown already, is
+//! shown once. On the `scale` example, analysis costs about 1.6 times
+//! what checking does in time and 1.4 times in memory; most of the rest is
+//! the type of every expression, its occurrences, and merging the facts.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
