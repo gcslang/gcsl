@@ -1062,7 +1062,7 @@ fn narrow_path(ty: &Ty, path: &[String], narrow: &dyn Fn(&Ty) -> Ty) -> Ty {
             }
             let mut fields = object.fields().to_vec();
             fields[index].1 = narrowed;
-            Some(Ty::Object(Arc::new(ObjectTy::new(fields))))
+            Some(Ty::Object(Arc::new(object.with_fields(fields))))
         }
         other => Some(other.clone()),
     });

@@ -1752,19 +1752,22 @@ impl Checker<'_> {
 pub(crate) fn promoted(ty: &Ty, expected: &Ty) -> Ty {
     match (ty, expected) {
         (Ty::Int | Ty::Literal(ty::Literal::Int(_)), _) if !Ty::Int.fits(expected) => Ty::Float,
-        (Ty::Object(object), Ty::Object(target)) => Ty::Object(std::sync::Arc::new(ObjectTy::new(
-            object
-                .fields()
-                .iter()
-                .map(|(name, field)| {
-                    let field = match target.field(name) {
-                        Some((_, target)) => promoted(field, target),
-                        None => field.clone(),
-                    };
-                    (name.clone(), field)
-                })
-                .collect(),
-        ))),
+        (Ty::Object(object), Ty::Object(target)) => Ty::Object(std::sync::Arc::new(
+            ObjectTy::new(
+                object
+                    .fields()
+                    .iter()
+                    .map(|(name, field)| {
+                        let field = match target.field(name) {
+                            Some((_, target)) => promoted(field, target),
+                            None => field.clone(),
+                        };
+                        (name.clone(), field)
+                    })
+                    .collect(),
+            )
+            .carrying(object),
+        )),
         _ => ty.clone(),
     }
 }

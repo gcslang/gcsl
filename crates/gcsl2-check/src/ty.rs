@@ -612,7 +612,11 @@ impl fmt::Debug for TypeVar {
 /// type parameters whose values it holds every field of, as in `{ ...T;
 /// built: Bool }`. A field it lists replaces a parameter's field of the
 /// same name.
-#[derive(Clone, PartialEq, Eq, Debug)]
+///
+/// It can also say where each field was written, for tools: its
+/// [`Origins`]. They are not part of the type: two types that differ only
+/// in them are equal, and are shown the same.
+#[derive(Clone)]
 pub struct ObjectTy {
     fields: Vec<(Arc<str>, Ty)>,
     spreads: Vec<Ty>,
@@ -623,6 +627,67 @@ pub struct ObjectTy {
     /// values, as in `{ [String]: Int }`. An object can have any number of
     /// them, so reading one gives an optional value.
     rests: Vec<(Ty, Ty)>,
+    /// Where its fields were written, if a checker that records facts made
+    /// it.
+    origins: Option<Origins>,
+}
+
+/// Where the fields of an object type were written, for tools: for each
+/// field, by its name, each place a value of the type could have had it
+/// written, as the key of the symbol declared there, in order. An object
+/// block's field is its binding's symbol; a written object type's field
+/// is a symbol of its own, declared at its name. See [`crate::facts`].
+///
+/// A field whose origins are not known has none. A name can be here that
+/// the type no longer lists, which nothing reads.
+pub type Origins = Arc<[(Arc<str>, Arc<[crate::facts::SymbolKey]>)]>;
+
+impl PartialEq for ObjectTy {
+    fn eq(&self, other: &Self) -> bool {
+        self.fields == other.fields
+            && self.spreads == other.spreads
+            && self.keyed == other.keyed
+            && self.rests == other.rests
+    }
+}
+
+impl Eq for ObjectTy {}
+
+impl fmt::Debug for ObjectTy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ObjectTy")
+            .field("fields", &self.fields)
+            .field("spreads", &self.spreads)
+            .field("keyed", &self.keyed)
+            .field("rests", &self.rests)
+            .finish()
+    }
+}
+
+/// The origins of `a` and `b` together: for each field, the places
+/// either says, in order.
+pub(crate) fn merge_origins(a: Option<&Origins>, b: Option<&Origins>) -> Option<Origins> {
+    let (a, b) = match (a, b) {
+        (None, None) => return None,
+        (Some(one), None) | (None, Some(one)) => return Some(one.clone()),
+        (Some(a), Some(b)) if Arc::ptr_eq(a, b) => return Some(a.clone()),
+        (Some(a), Some(b)) => (a, b),
+    };
+    let mut merged: Vec<(Arc<str>, Arc<[crate::facts::SymbolKey]>)> = a.to_vec();
+    for (name, places) in b.iter() {
+        match merged.iter_mut().find(|(field, _)| field == name) {
+            Some((_, known)) if Arc::ptr_eq(known, places) => {}
+            Some((_, known)) => {
+                let mut all: Vec<crate::facts::SymbolKey> =
+                    known.iter().chain(places.iter()).cloned().collect();
+                all.sort();
+                all.dedup();
+                *known = all.into();
+            }
+            None => merged.push((name.clone(), places.clone())),
+        }
+    }
+    Some(merged.into())
 }
 
 impl ObjectTy {
@@ -633,6 +698,7 @@ impl ObjectTy {
             spreads: Vec::new(),
             keyed: Vec::new(),
             rests: Vec::new(),
+            origins: None,
         }
     }
 
@@ -644,6 +710,7 @@ impl ObjectTy {
             spreads,
             keyed: Vec::new(),
             rests: Vec::new(),
+            origins: None,
         }
     }
 
@@ -660,15 +727,46 @@ impl ObjectTy {
             spreads,
             keyed,
             rests,
+            origins: None,
         }
     }
 
     /// This type with `fields` in place of its own, and the same spreads,
-    /// keys and types for other fields.
+    /// keys, types for other fields and origins.
     pub fn with_fields(&self, fields: Vec<(Arc<str>, Ty)>) -> Self {
         Self {
             fields,
-            ..self.clone()
+            spreads: self.spreads.clone(),
+            keyed: self.keyed.clone(),
+            rests: self.rests.clone(),
+            origins: self.origins.clone(),
+        }
+    }
+
+    /// Where its fields were written, if that is known.
+    pub fn origins(&self) -> Option<&Origins> {
+        self.origins.as_ref()
+    }
+
+    /// Where its field `name` was written, if that is known.
+    pub fn field_origins(&self, name: &str) -> Option<&Arc<[crate::facts::SymbolKey]>> {
+        self.origins
+            .as_ref()?
+            .iter()
+            .find_map(|(field, places)| (**field == *name).then_some(places))
+    }
+
+    /// This type, with `origins` for where its fields were written.
+    pub(crate) fn with_origins(mut self, origins: Option<Origins>) -> Self {
+        self.origins = origins;
+        self
+    }
+
+    /// This type, made from `from`, with its origins.
+    pub(crate) fn carrying(self, from: &ObjectTy) -> Self {
+        match &from.origins {
+            None => self,
+            Some(origins) => self.with_origins(Some(origins.clone())),
         }
     }
 
@@ -1055,6 +1153,8 @@ impl Ty {
             others.push((at, Ty::Bool));
         }
         let mut kept: Vec<(usize, Ty)> = Vec::with_capacity(others.len() + literals.len());
+        // Objects dropped that say where their fields were written.
+        let mut placed: Vec<Arc<ObjectTy>> = Vec::new();
         for (position, (index, member)) in others.iter().enumerate() {
             // Drop a member that fits inside another, keeping the first of
             // two equal ones.
@@ -1068,9 +1168,25 @@ impl Ty {
                 });
             if !absorbed {
                 kept.push((*index, member.clone()));
+            } else if let Ty::Object(object) = member
+                && object.origins.is_some()
+            {
+                placed.push(object.clone());
             }
         }
         let others_kept = kept.len();
+        // Where a dropped object's fields were written is where those of
+        // the object that holds it could have been.
+        for object in placed {
+            let member = Ty::Object(object.clone());
+            if let Some((_, Ty::Object(holder))) = kept[..others_kept]
+                .iter_mut()
+                .find(|(_, other)| matches!(other, Ty::Object(_)) && member.fits_strictly(other))
+            {
+                let origins = merge_origins(holder.origins.as_ref(), object.origins.as_ref());
+                *holder = Arc::new((**holder).clone().with_origins(origins));
+            }
+        }
         for (index, literal) in literals {
             if !kept[..others_kept]
                 .iter()
@@ -1194,7 +1310,8 @@ impl Ty {
                     fields,
                     pairs(&object.keyed),
                     pairs(&object.rests),
-                );
+                )
+                .carrying(object);
                 spread_into(&combined, &Ty::Object(Arc::new(listed)))
             }
             Ty::Function(function) => Ty::Function(Arc::new(FnTy {
@@ -1260,6 +1377,7 @@ impl Ty {
                     spreads: object.spreads.iter().map(each).collect(),
                     keyed: pairs(&object.keyed),
                     rests: pairs(&object.rests),
+                    origins: object.origins.clone(),
                 }))
             }
             Ty::Function(function) => Ty::Function(Arc::new(FnTy {
@@ -1412,16 +1530,19 @@ impl Ty {
                         .map(|(key, ty)| (key.clone(), ty.widen()))
                         .collect()
                 };
-                Ty::Object(Arc::new(ObjectTy::keyed(
-                    object.spreads.clone(),
-                    object
-                        .fields
-                        .iter()
-                        .map(|(name, ty)| (name.clone(), ty.widen()))
-                        .collect(),
-                    widen(&object.keyed),
-                    widen(&object.rests),
-                )))
+                Ty::Object(Arc::new(
+                    ObjectTy::keyed(
+                        object.spreads.clone(),
+                        object
+                            .fields
+                            .iter()
+                            .map(|(name, ty)| (name.clone(), ty.widen()))
+                            .collect(),
+                        widen(&object.keyed),
+                        widen(&object.rests),
+                    )
+                    .carrying(object),
+                ))
             }
             Ty::Union(members) => Ty::union(members.iter().map(Ty::widen)),
             // A callable's result widens too: `() => 1` stands for callables
@@ -1513,12 +1634,13 @@ impl Ty {
                         (key.clone(), ty)
                     })
                     .collect();
-                Some(Arc::new(ObjectTy::keyed(
-                    first.spreads.clone(),
-                    fields,
-                    keyed,
-                    first.rests.clone(),
-                )))
+                let origins = objects.iter().fold(None, |origins, object| {
+                    merge_origins(origins.as_ref(), object.origins.as_ref())
+                });
+                Some(Arc::new(
+                    ObjectTy::keyed(first.spreads.clone(), fields, keyed, first.rests.clone())
+                        .with_origins(origins),
+                ))
             }
             _ => None,
         }
@@ -1990,12 +2112,39 @@ pub(crate) fn spread_into(base: &Ty, given: &Ty) -> Ty {
             keyed.extend(given.keyed.iter().cloned());
             let mut rests = base.rests.clone();
             rests.extend(given.rests.iter().cloned());
-            made.push(Ty::Object(Arc::new(ObjectTy::keyed(
-                spreads, fields, keyed, rests,
-            ))));
+            made.push(Ty::Object(Arc::new(
+                ObjectTy::keyed(spreads, fields, keyed, rests)
+                    .with_origins(spread_origins(base, given)),
+            )));
         }
     }
     Ty::union(made)
+}
+
+/// Where the fields of an object made of those of `base` and then those
+/// of `given` were written: where `given`'s were, for those it lists, and
+/// otherwise where `base`'s were.
+fn spread_origins(base: &ObjectTy, given: &ObjectTy) -> Option<Origins> {
+    match (&base.origins, &given.origins) {
+        (None, None) => None,
+        (Some(base_origins), _) if given.fields.is_empty() => Some(base_origins.clone()),
+        (None, Some(given_origins)) => Some(given_origins.clone()),
+        (base_origins, given_origins) => {
+            let mut origins: Vec<(Arc<str>, Arc<[crate::facts::SymbolKey]>)> = base_origins
+                .iter()
+                .flat_map(|origins| origins.iter())
+                .filter(|(name, _)| given.field(name).is_none())
+                .cloned()
+                .collect();
+            origins.extend(
+                given_origins
+                    .iter()
+                    .flat_map(|origins| origins.iter())
+                    .cloned(),
+            );
+            Some(origins.into())
+        }
+    }
 }
 
 /// Whether some value is of both `a` and `b`, neither of which is a union,
@@ -2102,15 +2251,18 @@ pub(crate) fn same_fields(a: &Ty, b: &Ty) -> bool {
 /// its types.
 fn join_payloads(a: &Ty, b: &Ty) -> Ty {
     match (a, b) {
-        (Ty::Object(a), Ty::Object(b)) => Ty::Object(Arc::new(ObjectTy::new(
-            a.fields
-                .iter()
-                .map(|(name, ty)| {
-                    let other = b.field(name).map_or(Ty::Never, |(_, ty)| ty.clone());
-                    (name.clone(), Ty::union([ty.clone(), other]))
-                })
-                .collect(),
-        ))),
+        (Ty::Object(a), Ty::Object(b)) => Ty::Object(Arc::new(
+            ObjectTy::new(
+                a.fields
+                    .iter()
+                    .map(|(name, ty)| {
+                        let other = b.field(name).map_or(Ty::Never, |(_, ty)| ty.clone());
+                        (name.clone(), Ty::union([ty.clone(), other]))
+                    })
+                    .collect(),
+            )
+            .with_origins(merge_origins(a.origins.as_ref(), b.origins.as_ref())),
+        )),
         _ => Ty::union([a.clone(), b.clone()]),
     }
 }
@@ -2192,12 +2344,10 @@ fn intersect_member(member: &Ty, part: &Ty) -> Ty {
                 }
                 field.1 = narrowed;
             }
-            Ty::Object(Arc::new(ObjectTy::keyed(
-                object.spreads.clone(),
-                fields,
-                keyed,
-                object.rests.clone(),
-            )))
+            Ty::Object(Arc::new(
+                ObjectTy::keyed(object.spreads.clone(), fields, keyed, object.rests.clone())
+                    .carrying(object),
+            ))
         }
         (Ty::Tuple(items), Ty::Tuple(pattern)) if items.len() == pattern.len() => {
             let items: Vec<Ty> = items
