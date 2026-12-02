@@ -33,10 +33,11 @@
 //! # The answer
 //!
 //! A value answered must be of the operation's declared result type, and
-//! an error must be one it declares that it throws. Each is tested as a
-//! value is tested against a type, computing what the test needs of it. A
-//! host that answers otherwise has broken the declaration: an abort, which
-//! names the operation, and which no `catch` sees.
+//! an error, or the error of a failure answered, must be one it declares
+//! that it throws, whether it is answered at once or later. Each is tested
+//! as a value is tested against a type, computing what the test needs of
+//! it. A host that answers otherwise has broken the declaration: an abort,
+//! which names the operation, and which no `catch` sees.
 //!
 //! An error fails each call where it is written, in that call's context,
 //! with the call's place as its one step. So two identical calls in two
@@ -88,6 +89,12 @@ pub enum RawAnswer {
     Value(Value),
     /// A member of `Error`, which the call throws.
     Error(Value),
+    /// A failure of this program, as a run of the host's own gives it, such
+    /// as one that ran a body the call was given: the call fails with it,
+    /// keeping its place and trace, with the call's place added as a step.
+    /// Its error must be one the operation throws, as for
+    /// [`RawAnswer::Error`].
+    Failure(EvalError),
     /// A result the host gives later: the strand that needs it stops, and
     /// its run reports that it waits for the call.
     Pending(Pending),
@@ -158,12 +165,11 @@ impl Fulfil {
         self.0.settle(Some(Given::Error(error)));
     }
 
-    /// Gives the result: a failure of this program, as a run of the host's
-    /// own gives it, such as one that ran a body the call was given. The
-    /// call fails with it, keeping its place and trace, with the call's
-    /// place added as a step. It is not tested against what the operation
-    /// throws: what a body throws is the body's, which the runtime does not
-    /// know.
+    /// Gives the result: a failure of this program, as
+    /// [`RawAnswer::Failure`] answers at once. Its error must be one the
+    /// operation throws: a host that gives another has broken the
+    /// operation's declaration, which aborts, as for an answer given at
+    /// once.
     pub fn failure(self, failure: EvalError) {
         self.0.settle(Some(Given::Failure(failure)));
     }
@@ -841,6 +847,7 @@ pub(crate) mod tests {
                 match answer {
                     RawAnswer::Value(value) => fulfil.value(value),
                     RawAnswer::Error(error) => fulfil.error(error),
+                    RawAnswer::Failure(failure) => fulfil.failure(failure),
                     RawAnswer::Pending(_) => unreachable!("the tests' hosts answer at once"),
                 }
             }
@@ -1537,13 +1544,19 @@ pub(crate) mod tests {
     }
 
     /// `let y = sealed()`, written at 30, and the program's value `y`, read
-    /// at 40, or, if `caught`, `try sealed() catch 0`; and its outcome when
-    /// `sealed` is answered with a pending result, given as the failure of
-    /// another run.
-    fn given_a_failure(caught: bool) -> Result<Value, EvalError> {
+    /// at 40, or, if `caught`, `try sealed() catch 0`, with `sealed` declared
+    /// to throw `Error::Failed` if `declared`, and nothing if not; and its
+    /// outcome when `sealed` is answered with the failure of another run, at
+    /// once, later and on threads, as [`outcome`] compares them.
+    fn given_a_failure(caught: bool, declared: bool) -> Result<Value, EvalError> {
         let mut builder = ProgramBuilder::new();
         builder.set_error_family(ERROR);
-        let sealed = declare(&mut builder, "sealed", false, vec![], RtType::Int, vec![]);
+        let throws = if declared {
+            vec![failed_type()]
+        } else {
+            vec![]
+        };
+        let sealed = declare(&mut builder, "sealed", false, vec![], RtType::Int, throws);
         let root = if caught {
             try_catch(
                 &mut builder,
@@ -1565,27 +1578,14 @@ pub(crate) mod tests {
             let y = builder.slot(made);
             builder.add(NodeKind::Load(SlotRef::local(y)), place(40))
         };
-        let kept = Arc::new(Mutex::new(Vec::new()));
-        let keep = kept.clone();
-        let host = Host::new(vec![vec![]], move |_| {
-            let (pending, fulfil) = Pending::new();
-            keep.lock().unwrap().push(fulfil);
-            RawAnswer::Pending(pending)
-        });
-        let graph = Arc::new(Graph::with_operations(builder.finish(root), host));
-        let (outcome, stops) = drive(&mut Run::new(graph), |_| {
-            let failure = failure_of_another_run();
-            for fulfil in kept.lock().unwrap().drain(..) {
-                fulfil.failure(failure.clone());
-            }
-        });
-        assert_eq!(stops, 1);
-        outcome
+        let failure = failure_of_another_run();
+        let host = Host::new(vec![vec![]], move |_| RawAnswer::Failure(failure.clone()));
+        outcome(builder.finish(root), host)
     }
 
     #[test]
     fn a_failure_given_as_a_result_keeps_its_trace_and_is_caught() {
-        let error = given_a_failure(false).unwrap_err();
+        let error = given_a_failure(false, true).unwrap_err();
         // Where the other run failed, what needed it there, then the call
         // given it, and what needed that here.
         assert_eq!(error.span, place(10));
@@ -1601,7 +1601,23 @@ pub(crate) mod tests {
             error.error.unwrap().to_string(),
             r#"Error::Failed{ why = "inside" }"#
         );
-        assert_eq!(shown(given_a_failure(true)), "0");
+        assert_eq!(shown(given_a_failure(true, true)), "0");
+    }
+
+    #[test]
+    fn a_failure_given_as_a_result_whose_error_the_operation_does_not_throw_aborts() {
+        // A host that gives a failure as the result of an operation that
+        // does not throw its error has broken the declaration, at once or
+        // later, and no `try` sees it.
+        for caught in [false, true] {
+            let error = given_a_failure(caught, false).unwrap_err();
+            assert!(error.is_abort());
+            assert_eq!(error.span, place(30));
+            assert_eq!(
+                error.to_diagnostic().primary.message,
+                r#"this call was answered with the error `Error::Failed{ why = "inside" }`, but `test:sealed` throws nothing"#
+            );
+        }
     }
 
     /// [`outcome`] of a program and its host.

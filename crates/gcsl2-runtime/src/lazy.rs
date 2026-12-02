@@ -253,7 +253,19 @@ pub(crate) enum State {
     /// it while it is running here waits, unless that would never end: see
     /// [`crate::graph`]. `waited` says whether one waits, so that it is
     /// woken when the value is computed.
-    Running { span: Span, by: RunId, waited: bool },
+    ///
+    /// `read`, if its work was set aside and taken up again, is where the
+    /// code that took it up needed it, if a trace would say: what needed it
+    /// when its computation began is what the evaluator's `Fill` of it
+    /// records. `doom` is its own failure, once it is found to be a value
+    /// of a cycle: see [`Lazy::doom`].
+    Running {
+        span: Span,
+        by: RunId,
+        waited: bool,
+        read: Option<Option<Span>>,
+        doom: Option<Arc<EvalError>>,
+    },
     /// Being computed, by the code at the span, whose work was set aside:
     /// the strand computing it was cut here, and its work is kept, to be
     /// taken up by the next strand that needs the value. The work's top
@@ -261,11 +273,15 @@ pub(crate) enum State {
     /// [`crate::eval::Strand`]. `need` is the code that needed it when its
     /// computation began, if a trace says: whichever strand takes the work
     /// up, a failure in it has the trace it would have had, had it not
-    /// been set aside.
+    /// been set aside. `waited` says whether a run waits for a strand to
+    /// take the work up, so that it is woken when one does; `doom` is its
+    /// failure, if it is a value of a cycle, as for [`State::Running`].
     Suspended {
         span: Span,
         work: Box<crate::eval::Strand>,
         need: Option<Span>,
+        waited: bool,
+        doom: Option<Arc<EvalError>>,
     },
     /// Computed: its value is the cell's.
     Done,
@@ -302,6 +318,8 @@ impl State {
             span,
             by,
             waited: false,
+            read: None,
+            doom: None,
         }
     }
 }
@@ -512,15 +530,57 @@ impl Lazy {
     /// whether a run waits for it.
     pub(crate) fn suspend(&self, work: crate::eval::Strand, need: Option<Span>) -> bool {
         let mut state = self.lock();
-        let State::Running { span, waited, .. } = *state else {
+        let State::Running {
+            span, waited, doom, ..
+        } = &mut *state
+        else {
             unreachable!("only a value being computed has work to set aside");
         };
+        let (span, waited, doom) = (*span, *waited, doom.take());
         *state = State::Suspended {
             span,
             work: Box::new(work),
             need,
+            waited: false,
+            doom,
         };
         waited
+    }
+
+    /// Whether its work is set aside, for a strand to take up; if it is,
+    /// records that a run waits for that, so that the strand that takes it
+    /// up wakes the run.
+    pub(crate) fn wait_taken(&self) -> bool {
+        match &mut *self.lock() {
+            State::Suspended { waited, .. } => {
+                *waited = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Where it is computed, and, if its work was taken up, where the code
+    /// that took it up needed it: if it is being computed.
+    pub(crate) fn running_at(&self) -> Option<(Span, Option<Option<Span>>)> {
+        match &*self.lock() {
+            State::Running { span, read, .. } => Some((*span, *read)),
+            _ => None,
+        }
+    }
+
+    /// Records that it is a value of a cycle, being computed, whose own
+    /// failure is `error`: when its computation is abandoned, it fails with
+    /// that, whatever failure abandons it, and that failure goes on from it.
+    /// So each value of a cycle fails as itself, whichever value of the
+    /// cycle was needed first. A value found in a cycle again keeps the
+    /// failure it was given first.
+    pub(crate) fn doom(&self, error: Arc<EvalError>) {
+        if let State::Running { doom, .. } = &mut *self.lock()
+            && doom.is_none()
+        {
+            *doom = Some(error);
+        }
     }
 
     /// Records the computed value. Returns whether a run waits for it.
@@ -530,10 +590,28 @@ impl Lazy {
         self.finish(State::Done)
     }
 
-    /// Records that computing it failed with `error`. Returns whether a run
-    /// waits for it.
-    pub(crate) fn fail(&self, error: Arc<EvalError>) -> bool {
-        self.finish(State::Failed(error))
+    /// Records that computing it failed with `error`, after `needed` adds
+    /// to `error` what needed it. But a value of a cycle fails with its own
+    /// failure, which replaces `error`, and `needed` is not called: see
+    /// [`Lazy::doom`]. Returns whether a run waits for it.
+    pub(crate) fn fail(&self, error: &mut EvalError, needed: impl FnOnce(&mut EvalError)) -> bool {
+        let mut state = self.lock();
+        let State::Running { waited, doom, .. } = &mut *state else {
+            unreachable!("only a value being computed fails");
+        };
+        let waited = *waited;
+        let failure = match doom.take() {
+            Some(own) => {
+                *error = (*own).clone();
+                own
+            }
+            None => {
+                needed(error);
+                Arc::new(error.clone())
+            }
+        };
+        *state = State::Failed(failure);
+        waited
     }
 
     /// Records that the call whose answer it is was answered with `error`,

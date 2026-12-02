@@ -135,9 +135,13 @@ pub(crate) enum Waited {
     /// The value is no longer being computed by the run it was: it is
     /// computed, or failed, or being computed by another.
     Changed,
-    /// Waiting would never end: the value needs, through what each run
-    /// waits for, a value the run that needed it is computing.
+    /// The value is computed by a run on the thread of the run that needed
+    /// it, which is running it now, below a host's callback, and so cannot
+    /// finish it first.
     DependsOnItself,
+    /// Waiting would never end: the value needs, through what each run
+    /// waits for, this value, which the run that needed it is computing.
+    Cycle(Lazy),
     /// The value waits, through what each run waits for, for a call a
     /// host's callback is answering: the run that needed it is to stop and
     /// report the call, not block behind the host.
@@ -425,7 +429,7 @@ impl Graph {
                     Some(run) if run == me => {
                         #[cfg(test)]
                         self.counts[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        return Waited::DependsOnItself;
+                        return Waited::Cycle(waits_for.clone());
                     }
                     Some(run) => next = run,
                     None => break,
@@ -441,6 +445,27 @@ impl Graph {
                 .waits_for = Some(lazy.clone());
             #[cfg(test)]
             self.counts[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            runs = self
+                .finished
+                .wait(runs)
+                .expect("the table of runs is never poisoned");
+            runs.get_mut(&me)
+                .expect("a run waits while it runs")
+                .waits_for = None;
+        }
+    }
+
+    /// Waits until a strand has taken up the work of `lazy`, which `me`,
+    /// running on this thread, set aside for another run to take up: see
+    /// `Machine::hand_over`.
+    pub(crate) fn wait_taken(&self, me: RunId, lazy: &Lazy) {
+        let mut runs = self.runs();
+        // Marked under the table's lock, so that the strand that takes it
+        // up wakes this run only once it waits.
+        while lazy.wait_taken() {
+            runs.get_mut(&me)
+                .expect("a run waits while it runs")
+                .waits_for = Some(lazy.clone());
             runs = self
                 .finished
                 .wait(runs)
@@ -679,6 +704,229 @@ mod tests {
             // once.
             assert!(blocked >= 1, "one thread waited");
             assert_eq!(across, 1, "the other found the cycle through it");
+        }
+    }
+
+    /// `0 + other`, a value of a fragment built apart, reading `other`, a
+    /// global of another, at `at`, with the sum at `at + 10`: or, if
+    /// `tried`, `try 0 + other catch -1`, at `at + 20`. The fragment, and the
+    /// value's slot.
+    fn half_of_a_cycle(at: u32, tried: bool) -> (crate::ir::Part, crate::ir::Slot) {
+        use crate::operation::tests::{int, place};
+        let mut builder = ProgramBuilder::new();
+        let other = builder.external_global();
+        let sum = |builder: &mut ProgramBuilder| {
+            let zero = int(builder, 0);
+            let read = builder.add(NodeKind::Global(other), place(at));
+            builder.add(
+                NodeKind::Arith(ArithOp::Add, NumKind::Int, zero, read),
+                place(at + 10),
+            )
+        };
+        let value = if tried {
+            let body = builder.begin_body(0);
+            let value = sum(&mut builder);
+            builder.set_entry(body, value);
+            builder.end_body();
+            let catch = builder.begin_body(1);
+            let caught = int(&mut builder, -1);
+            builder.set_entry(catch, caught);
+            builder.end_body();
+            builder.add(
+                NodeKind::Try(Box::new(crate::ir::TryNode {
+                    body,
+                    catch: Some(catch),
+                })),
+                place(at + 20),
+            )
+        } else {
+            sum(&mut builder)
+        };
+        let slot = builder.slot(value);
+        (builder.finish_apart(value).expect("one fragment"), slot)
+    }
+
+    /// A program of two values that need each other, `a` and `b`, each in a
+    /// fragment of its own, `a` read at 100 and `b` at 200, each in a `try`
+    /// if `tried` says so; and a third, `x = try 0 + a catch -1`, read at
+    /// 300, a `try` around code that needs a value of the cycle, which is
+    /// made outside it. Its globals, `a`, `b` and `x`.
+    fn cycle(tried: [bool; 2]) -> (Program, [GlobalId; 3]) {
+        let mut builder = ProgramBuilder::new();
+        builder.set_error_family(crate::operation::tests::ERROR);
+        let globals = [
+            builder.external_global(),
+            builder.external_global(),
+            builder.external_global(),
+        ];
+        let root = builder.add(NodeKind::Global(globals[0]), span());
+        let [(a, a_slot), (b, b_slot), (x, x_slot)] = [
+            half_of_a_cycle(200, tried[0]),
+            half_of_a_cycle(100, tried[1]),
+            half_of_a_cycle(300, true),
+        ];
+        let linked = [
+            (a, a_slot, globals[1]),
+            (b, b_slot, globals[0]),
+            (x, x_slot, globals[0]),
+        ]
+        .into_iter()
+        .map(|(part, slot, other)| crate::ir::Linked {
+            fragment: part.fragment().clone(),
+            slot,
+            links: Box::new([other]),
+        })
+        .collect();
+        (builder.finish_linked(root, linked), globals)
+    }
+
+    /// The outcome of computing `global` of `graph` in full, with its place,
+    /// trace and error if it fails.
+    fn outcome(graph: &Graph, global: GlobalId) -> String {
+        format!("{:?}", Machine::global(graph, global).run())
+    }
+
+    /// What computing `a`, `b` and `x` of [`cycle`] gives, in that order,
+    /// after the cycle has been entered as `enter` does on `graph`.
+    fn after(graph: &Graph, globals: [GlobalId; 3], enter: impl FnOnce(&Graph)) -> [String; 3] {
+        enter(graph);
+        globals.map(|global| outcome(graph, global))
+    }
+
+    #[test]
+    fn every_value_of_a_cycle_fails_as_itself_whichever_is_needed_first() {
+        // Each value of the cycle fails with "depends on itself", at its
+        // own place, with the same trace, and a `try` around its code
+        // catches nothing, whether the cycle is entered from `a` or from
+        // `b`, on one thread, or from both at once on two; and `x`, whose
+        // `try` is around code that needs `a`, fails with `a`'s failure,
+        // since `a` is made outside it.
+        for tried in [[false, false], [true, false], [false, true], [true, true]] {
+            let (program, [a, b, x]) = cycle(tried);
+            let program = Arc::new(program);
+            let globals = [a, b, x];
+            let mut seen = Vec::new();
+            for first in [a, b] {
+                let graph = Graph::new(program.clone());
+                let mut entered = String::new();
+                let got = after(&graph, globals, |graph| entered = outcome(graph, first));
+                assert_eq!(entered, got[if first == a { 0 } else { 1 }]);
+                seen.push(got);
+            }
+            for _ in 0..50 {
+                let graph = Graph::new(program.clone());
+                let both = Arc::new(std::sync::Barrier::new(2));
+                let begun = std::sync::atomic::AtomicUsize::new(0);
+                let made = graph.began.set(Box::new(move || {
+                    // Each thread holds once it has begun its own value, so
+                    // that both are in the cycle at once.
+                    if begun.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2 {
+                        both.wait();
+                    }
+                }));
+                assert!(made.is_ok());
+                let got = after(&graph, globals, |graph| {
+                    let entered: Vec<String> = std::thread::scope(|scope| {
+                        let threads: Vec<_> = [a, b]
+                            .map(|global| scope.spawn(move || outcome(graph, global)))
+                            .into();
+                        threads
+                            .into_iter()
+                            .map(|thread| thread.join().unwrap())
+                            .collect()
+                    });
+                    assert_eq!(entered, [outcome(graph, a), outcome(graph, b)]);
+                });
+                let across = graph.counts[1].load(std::sync::atomic::Ordering::Relaxed);
+                assert_eq!(across, 1, "one thread found the cycle through the other");
+                seen.push(got);
+            }
+            for got in &seen {
+                assert_eq!(got, &seen[0], "tried {tried:?}");
+            }
+            let [a_got, b_got, x_got] = &seen[0];
+            let place = crate::operation::tests::place;
+            let at = |base: u32, tried: bool| place(base + if tried { 20 } else { 10 });
+            // Each at its own place, needed, around the cycle, by its own
+            // code's read of the other.
+            for (got, at, reads) in [
+                (a_got, at(200, tried[0]), place(200)),
+                (b_got, at(100, tried[1]), place(100)),
+            ] {
+                assert!(
+                    got.starts_with("Err(EvalError { kind: DependsOnItself"),
+                    "{got}"
+                );
+                assert!(got.contains(&format!("span: {at:?}")), "{got}");
+                assert!(got.contains(&format!("trace: [Value({reads:?})]")), "{got}");
+            }
+            assert_eq!(x_got, a_got, "x fails with a's failure");
+        }
+    }
+
+    /// A program of `count` values in a ring, each in a fragment of its
+    /// own, each `0 + ` the next, and the last the first; value `i` reads
+    /// the next at `400 + 30 * i`, in a `try` if `tried(i)`. The program's
+    /// value is the value `entry`. Its globals, in the ring's order.
+    fn ring(count: usize, entry: usize, tried: impl Fn(usize) -> bool) -> (Program, Vec<GlobalId>) {
+        let mut builder = ProgramBuilder::new();
+        builder.set_error_family(crate::operation::tests::ERROR);
+        let globals: Vec<GlobalId> = (0..count).map(|_| builder.external_global()).collect();
+        let root = builder.add(NodeKind::Global(globals[entry]), span());
+        let linked = (0..count)
+            .map(|at| {
+                let place = u32::try_from(400 + 30 * at).unwrap();
+                let (part, slot) = half_of_a_cycle(place, tried(at));
+                crate::ir::Linked {
+                    fragment: part.fragment().clone(),
+                    slot,
+                    links: Box::new([globals[(at + 1) % count]]),
+                }
+            })
+            .collect();
+        (builder.finish_linked(root, linked), globals)
+    }
+
+    #[test]
+    fn a_ring_of_values_fails_the_same_however_its_work_is_cut_and_entered() {
+        // Under `cut-check`, each evaluation of the program is also made
+        // with its strand cut at every value begun, and pieces taken up by
+        // other runs, which must give the same failure: so this reaches a
+        // cycle found in work set aside and taken up again. Every entry
+        // to the ring gives each value the same failure: its own place,
+        // and the reads around the ring from it, the last first.
+        const COUNT: usize = 12;
+        let place = crate::operation::tests::place;
+        let tried = |at: usize| at % 3 == 1;
+        let mut seen: Option<Vec<String>> = None;
+        for entry in 0..COUNT {
+            let (program, globals) = ring(COUNT, entry, tried);
+            let graph = Graph::new(program);
+            let entered = format!("{:?}", graph.evaluate());
+            let got: Vec<String> = globals
+                .iter()
+                .map(|global| outcome(&graph, *global))
+                .collect();
+            assert_eq!(entered, got[entry], "the program's failure is its value's");
+            match &seen {
+                Some(seen) => assert_eq!(&got, seen, "entered at {entry}"),
+                None => seen = Some(got),
+            }
+        }
+        for (at, got) in seen.unwrap().iter().enumerate() {
+            let own = 400 + 30 * at as u32 + if tried(at) { 20 } else { 10 };
+            let reads: Vec<String> = (0..COUNT - 1)
+                .rev()
+                .map(|ahead| {
+                    let reader = u32::try_from(400 + 30 * ((at + ahead) % COUNT)).unwrap();
+                    format!("Value({:?})", place(reader))
+                })
+                .collect();
+            assert!(got.contains(&format!("span: {:?}", place(own))), "{got}");
+            assert!(
+                got.contains(&format!("trace: [{}]", reads.join(", "))),
+                "{got}"
+            );
         }
     }
 
