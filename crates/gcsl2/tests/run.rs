@@ -71,6 +71,22 @@ fn a_first_default_given_by_position_cannot_also_be_named() {
 }
 
 #[test]
+fn a_callable_type_test_distinguishes_first_and_later_defaults() {
+    assert_eq!(
+        value(
+            r#"
+fn first(x: Int = 2): Int { x }
+fn later(x: Int, y: Int = 3): Int { x + y }
+fn first_fits(f: Any): Bool { f is (Never): Any }
+fn later_fits(f: Any): Bool { f is (Never, Never): Any }
+[first_fits(first), later_fits(later)]
+"#
+        ),
+        "[true, false]"
+    );
+}
+
+#[test]
 fn an_unknown_method_suggests_a_visible_method_of_similar_spelling() {
     insta::assert_snapshot!(failure(r#""abc".startsWth("a")"#));
     let diagnostic = failure(r#""x".toInt()"#);

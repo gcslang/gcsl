@@ -764,6 +764,10 @@ impl CallShape {
                     mine.rest == theirs.rest
                         && mine.escaping == theirs.escaping
                         && (!theirs.default || mine.default)
+                        // Only the first default still accepts a positional
+                        // argument. Later defaults cannot fill a required
+                        // position in the other callable's shape.
+                        && (index == 0 || theirs.default || !mine.default)
                 }
                 None => mine.default && !mine.call_only,
             })
