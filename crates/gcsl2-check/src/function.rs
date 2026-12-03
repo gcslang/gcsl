@@ -2199,9 +2199,16 @@ impl Checker<'_> {
         // parameters gives an object of its value and each one's state. A
         // lambda that changes its caller's bindings gives an object of that,
         // and of their values, as one object: see `NodeKind::CallInPlace`.
-        let coercion = written
-            .as_ref()
-            .and_then(|(written, _)| self.full_coercion(written));
+        let coercion = written.as_ref().and_then(|(written, _)| {
+            // A Float result needs a numeric conversion only if a return
+            // can give an Int. A redundant conversion can report an error
+            // in the caller that first needs this definition.
+            if written.unfold() == &Ty::Float && exits.iter().all(|exit| exit.ty.fits(written)) {
+                None
+            } else {
+                self.full_coercion(written)
+            }
+        });
         // A distinct value given as a result of its payload's type loses its
         // mark.
         let unmark = written.as_ref().is_some_and(|(written, _)| {
