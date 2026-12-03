@@ -1,0 +1,38 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+assertion_line: 39
+expression: "describe(\"import from libs/helpers\\nexport from \\\"./util.gcsl\\\"\")"
+---
+Root@0..50
+  Import@0..24
+    Ident@0..6 "import"
+    Whitespace@6..7 " "
+    Ident@7..11 "from"
+    Whitespace@11..12 " "
+    ImportPath@12..24
+      Ident@12..16 "libs"
+      Slash@16..17 "/"
+      Ident@17..24 "helpers"
+  Whitespace@24..25 "\n"
+  Import@25..50
+    Ident@25..31 "export"
+    Whitespace@31..32 " "
+    Ident@32..36 "from"
+    Whitespace@36..37 " "
+    ImportPath@37..50
+      StringExpr@37..50
+        StringOpen@37..38 "\""
+        StringContent@38..49 "./util.gcsl"
+        StringClose@49..50 "\""
+
+error: expected a name before `from`
+  ╭▸ input:1:8
+  │
+1 │ import from libs/helpers
+  ╰╴       ━━━━
+
+error: expected a name before `from`
+  ╭▸ input:2:8
+  │
+2 │ export from "./util.gcsl"
+  ╰╴       ━━━━

@@ -120,6 +120,69 @@ fn typed(asked: &Asked, completions: &Completions) -> String {
 
 // Names in an expression.
 
+/// `this` is offered where it can be written, in a definition called on
+/// an object, with the object's type: a method of an `impl`, a definition
+/// in an object block, as one at the top level of a directory's file is,
+/// and a lambda in either. A definition that is not called on one has
+/// none, even inside one that is.
+#[test]
+fn this_is_offered_in_a_definition_called_on_an_object() {
+    let method = "type Square = { side: Int }
+impl Square {
+    fn area(): Int { ‸ }
+}";
+    let found = one(method).completions();
+    let this = named(&found, "this");
+    assert_eq!(this.role, Some(Role::Parameter));
+    assert_eq!(this.ty.as_ref().map(|ty| &*ty.full), Some("This"));
+    assert!(this.symbol.is_some());
+    let object = one("box = { size = 2; fn double(): Int { [1].map((x) => x * ‸) } }");
+    let found = object.completions();
+    assert_eq!(
+        named(&found, "this").ty.as_ref().map(|ty| &*ty.full),
+        Some("{ size: Int }"),
+        "{}",
+        object.diagnostics()
+    );
+    let directory = one("fn top(): Int { ‸ }");
+    assert_eq!(
+        named(&directory.completions(), "this")
+            .ty
+            .as_ref()
+            .map(|ty| &*ty.full),
+        Some("{}")
+    );
+    for (text, why) in [
+        (
+            "type Square = { side: Int }
+impl Square {
+    static fn unit(): Square { ‸ }
+}",
+            "a `static fn`",
+        ),
+        (
+            "fn outer(): Int {
+    fn inner(): Int { ‸ }
+    1
+}",
+            "a definition in a definition's body",
+        ),
+        (
+            "type Square = { side: Int }
+impl Square {
+    fn area(): Int {
+        fn helper(): Int { ‸ }
+        1
+    }
+}",
+            "a definition in a method's body",
+        ),
+    ] {
+        let found = one(text).completions();
+        assert!(!offers(&found, "this"), "`this` is offered in {why}");
+    }
+}
+
 #[test]
 fn names_visible_in_a_body_nearest_first() {
     let asked = one("base = 10
@@ -853,14 +916,31 @@ fn names_a_directory_shares_and_directories_to_import() {
         "{list:?}"
     );
     assert!(!list.contains(&"hidden"));
-    // With nothing typed yet, today's parser reads `from` as the name
-    // imported, and what the path names is not known.
+    // With nothing typed yet, an import of no names yet from the path.
     let files = [
         (MOD, "base = 1"),
         ("/proj/lib/maths.gcsl", "fn double(x: Int): Int { x * 2 }"),
         ("/proj/app/main.gcsl", "import ‸ from lib\nvalue = 1"),
     ];
-    assert_eq!(ask(&files).completions().place, Place::Nothing);
+    let asked = ask(&files);
+    let found = asked.completions();
+    assert!(
+        matches!(found.place, Place::ImportName { .. }),
+        "{:?}",
+        found.place
+    );
+    assert_eq!(names(&found.candidates), ["double"]);
+    assert_eq!(typed(&asked, &found), "");
+    assert_eq!(
+        asked.diagnostics(),
+        "error: expected a name before `from`
+  ╭▸ /proj/app/main.gcsl:1:9
+  │
+1 │ import  from lib
+  ╰╴        ━━━━
+
+"
+    );
     let files = [
         (MOD, "base = 1"),
         ("/proj/lib/maths.gcsl", "fn double(x: Int): Int { x * 2 }"),

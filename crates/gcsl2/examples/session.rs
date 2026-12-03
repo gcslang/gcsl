@@ -12,7 +12,10 @@
 //! the file. Then it makes `EDITS` such edits, analyzing after each, and
 //! prints the memory the process holds as it goes. Times are printed, and,
 //! with the `count-computations` feature, how many computations of each
-//! kind of question each analysis began. Run it with an optimized build.
+//! kind of question each analysis began, how many times it was cut short
+//! and restarted, and how long each phase of it took. Before the edits, it
+//! analyzes the module again with nothing changed, and after an edit to a
+//! file it does not load. Run it with an optimized build.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -53,6 +56,14 @@ fn main() {
     };
     let cold = analyze(&mut session, "cold");
     memory("after the cold analysis");
+    graph(&session);
+    analyze(&mut session, "nothing changed");
+    // A script of the module's top, which the module does not load.
+    let script = dir.join("run/few.gcsls");
+    let few = std::fs::read_to_string(&script).expect("the scale example's module");
+    session.set_text(&script, format!("{few}\n# Changed.\n"));
+    analyze(&mut session, "a file the module does not load changed");
+    session.clear_text(&script);
     // The same length: nothing after it in the file moves.
     session.set_text(&file, text.replacen(body, "sum(xs) * 3", 1));
     let same = analyze(&mut session, "a body changed in place");
@@ -80,16 +91,47 @@ fn main() {
     }
 }
 
-/// Prints the computations the session has begun since last asked.
+/// Prints the computations the session has begun since last asked, and
+/// how long each phase of the request took.
 #[cfg(feature = "count-computations")]
 fn computations(session: &Session) {
     for (kind, count) in session.computations() {
         println!("  {kind}: {count}");
     }
+    for (phase, took) in session.phases() {
+        println!("  {phase}: {:.3} s", took.as_secs_f64());
+    }
 }
 
 #[cfg(not(feature = "count-computations"))]
 fn computations(_: &Session) {}
+
+/// Prints the cycles of definitions that may use each other, and how many
+/// definitions each may use.
+#[cfg(feature = "count-computations")]
+fn graph(session: &Session) {
+    let (cycles, used) = session.definition_graph();
+    println!(
+        "definitions: {}, in cycles: {} cycles of {} definitions, the largest {}",
+        used.len(),
+        cycles.len(),
+        cycles.iter().sum::<usize>(),
+        cycles.first().copied().unwrap_or(0)
+    );
+    let mut sorted = used.clone();
+    sorted.sort_unstable();
+    let at = |share: usize| sorted.get(sorted.len() * share / 100).copied().unwrap_or(0);
+    println!(
+        "definitions each may use: {} in all, median {}, 99th percentile {}, most {}",
+        used.iter().sum::<usize>(),
+        at(50),
+        at(99),
+        sorted.last().copied().unwrap_or(0)
+    );
+}
+
+#[cfg(not(feature = "count-computations"))]
+fn graph(_: &Session) {}
 
 /// Prints the memory the process holds now, and has held at most.
 fn memory(when: &str) {

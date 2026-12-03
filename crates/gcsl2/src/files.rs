@@ -63,8 +63,12 @@ pub(crate) struct Env {
     files: Mutex<Files>,
     /// How many computations of each kind of question have begun, by the
     /// question's type's name: see [`computing`].
-    #[cfg(feature = "count-computations")]
+    #[cfg(any(test, feature = "count-computations"))]
     pub(crate) computed: Mutex<std::collections::BTreeMap<&'static str, usize>>,
+    /// How long each phase of the requests since they were last asked for
+    /// took, in order: see [`Phases`].
+    #[cfg(feature = "count-computations")]
+    pub(crate) phases: Mutex<Vec<(&'static str, std::time::Duration)>>,
     /// How often definitions have been checked alone, to test that each is
     /// checked once however many threads need it.
     #[cfg(test)]
@@ -111,8 +115,10 @@ impl Env {
                 found: Vec::new(),
                 ids: HashMap::new(),
             }),
-            #[cfg(feature = "count-computations")]
+            #[cfg(any(test, feature = "count-computations"))]
             computed: Mutex::default(),
+            #[cfg(feature = "count-computations")]
+            phases: Mutex::default(),
             #[cfg(test)]
             counts: Counts::default(),
         }
@@ -172,11 +178,12 @@ impl Env {
 }
 
 /// Counts a computation of a question of type `Q` begun, one cut short
-/// included, with the `count-computations` feature, to measure what a
-/// session computes again after an edit. Without it, it does nothing.
+/// included, with the `count-computations` feature, and in the crate's
+/// tests, to measure what a session computes again after an edit.
+/// Otherwise it does nothing.
 #[inline]
 pub(crate) fn computing<Q>(cx: &Cx<'_, Env>) {
-    #[cfg(feature = "count-computations")]
+    #[cfg(any(test, feature = "count-computations"))]
     {
         let name = std::any::type_name::<Q>();
         let name = name.rsplit("::").next().unwrap_or(name);
@@ -187,8 +194,45 @@ pub(crate) fn computing<Q>(cx: &Cx<'_, Env>) {
             .entry(name)
             .or_default() += 1;
     }
-    #[cfg(not(feature = "count-computations"))]
+    #[cfg(not(any(test, feature = "count-computations")))]
     let _ = (cx, std::marker::PhantomData::<Q>);
+}
+
+/// The time each phase of a request takes, with the `count-computations`
+/// feature, recorded in the order they end: see
+/// [`Session::phases`](crate::Session::phases). Otherwise it does
+/// nothing, and costs nothing.
+pub(crate) struct Phases {
+    #[cfg(feature = "count-computations")]
+    since: std::time::Instant,
+}
+
+impl Phases {
+    /// Phases starting now.
+    #[inline]
+    pub(crate) fn start() -> Self {
+        Self {
+            #[cfg(feature = "count-computations")]
+            since: std::time::Instant::now(),
+        }
+    }
+
+    /// Records that the phase `name` of a request of `env` has ended, and
+    /// the next begins.
+    #[inline]
+    pub(crate) fn end(&mut self, env: &Env, name: &'static str) {
+        #[cfg(feature = "count-computations")]
+        {
+            let now = std::time::Instant::now();
+            env.phases
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((name, now - self.since));
+            self.since = now;
+        }
+        #[cfg(not(feature = "count-computations"))]
+        let _ = (env, name);
+    }
 }
 
 /// Adds every file `front` has found to `sources`, in the order of their

@@ -1,0 +1,42 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+assertion_line: 39
+expression: "describe(\"import from\\nimport from  # a comment\\nx = 1\")"
+---
+Root@0..42
+  Import@0..11
+    Ident@0..6 "import"
+    Whitespace@6..7 " "
+    ImportItem@7..11
+      Name@7..11
+        Ident@7..11 "from"
+  Whitespace@11..12 "\n"
+  Import@12..23
+    Ident@12..18 "import"
+    Whitespace@18..19 " "
+    ImportItem@19..23
+      Name@19..23
+        Ident@19..23 "from"
+  Whitespace@23..25 "  "
+  Comment@25..36 "# a comment"
+  Whitespace@36..37 "\n"
+  Binding@37..42
+    Name@37..38
+      Ident@37..38 "x"
+    Whitespace@38..39 " "
+    Eq@39..40 "="
+    Whitespace@40..41 " "
+    Literal@41..42
+      IntNumber@41..42 "1"
+
+error: expected `from`, found a name
+  ╭▸ input:2:1
+  │
+2 │ import from  # a comment
+  ╰╴━━━━━━
+
+error: expected `from`, found a name
+  ╭▸ input:3:1
+  │
+3 │ x = 1
+  ╰╴━

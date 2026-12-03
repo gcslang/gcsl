@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/modules.rs
+assertion_line: 703
+expression: "render(&outcome.diagnostics, &sources, Color::Never)"
+---
+warning: this exports what its own directory shares, which it shares already
+  ╭▸ /proj/lib/deep/a.gcsl:1:15
+  │
+1 │ export * from lib/deep
+  │               ━━━━━━━━
+  │
+  ├ note: `export *` adds what another directory shares to this one's
+  ╰ help: remove it

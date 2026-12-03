@@ -135,9 +135,11 @@ pub struct CallAt<'a> {
 /// A symbol's identity, which is the same for every occurrence of one
 /// declaration across an analysis, in any file. It means something only
 /// within its analysis: identities are numbered by where symbols are
-/// declared, files by their [`FileId`]s, so two analyses give one program
-/// the same only if their source maps gave its files the same
-/// identifiers, and an edit renumbers them.
+/// declared, with files in the order the request found them, the order
+/// its diagnostics are shown in. So two analyses of the same files from
+/// the same file give the same symbols the same identities, whatever
+/// [`FileId`]s their files were given, and an edit that declares a symbol
+/// renumbers those after it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct SymbolId(u32);
 
@@ -174,7 +176,8 @@ pub struct Symbol {
     pub role: Role,
     /// Where it is declared: nowhere for a built-in type or a member of an
     /// implicit enum, and in several places for a dotted declaration whose
-    /// parts are merged, each part's first name, in order.
+    /// parts are merged, each part's first name, in order, with files in
+    /// the order the request found them.
     pub declared: Vec<Span>,
     /// The comment lines written directly above where it is first
     /// declared, without their `#`s, if there are any.
@@ -246,7 +249,7 @@ impl Analysis {
         all.push(declared);
         all.push(facts.program);
         all.extend(facts.answers.into_iter().map(owned));
-        let mut merged = Merged::with_room(&all);
+        let mut merged = Merged::with_room(&all, Places::new(&facts.order));
         for facts in all {
             merged.add(facts);
         }
@@ -570,101 +573,63 @@ fn next_parameter(call: &Call, offset: TextSize) -> Option<usize> {
 #[cfg(test)]
 impl Analysis {
     /// This analysis, as text, with each file named as `sources` names it
-    /// and each symbol shown by its name, its role and where it is
-    /// declared, rather than by identifiers, which follow the order files
-    /// were given theirs: so that analyses of one program by requests that
-    /// numbered its files differently, as a session and a one-shot
-    /// function do, can be compared. What is in the order of symbols, or
-    /// of files, is sorted; the diagnostics are kept in their order.
+    /// rather than by its number: so that analyses of one program by
+    /// requests that numbered its files differently, as a session and a
+    /// one-shot function do, can be compared. Everything is shown in its
+    /// order, symbols by their identifiers, except what is kept for each
+    /// file, which is shown with files in order of their names: a tool
+    /// asks for a file's, and never goes through the files in the order of
+    /// their numbers.
     pub(crate) fn canonical(&self, sources: &SourceMap) -> String {
         use std::fmt::Write;
 
         let named = |text: String| with_file_names(&text, sources);
-        let mut keys: Vec<String> = Vec::with_capacity(self.symbols.len());
-        for symbol in &self.symbols {
-            let mut declared: Vec<String> = symbol
-                .declared
-                .iter()
-                .map(|span| named(format!("{span:?}")))
-                .collect();
-            declared.sort();
-            keys.push(format!("{}|{:?}|{declared:?}", symbol.name, symbol.role));
-        }
-        let mut unique = keys.clone();
-        unique.sort();
-        unique.dedup();
-        assert_eq!(unique.len(), keys.len(), "two symbols look the same");
-        let show = |text: String| {
-            let text = replace_numbered(&text, "SymbolId(", |id| keys[id as usize].clone());
-            named(text)
+        let by_name = |files: &mut Vec<FileId>| {
+            files.sort_by_key(|file| sources.file(*file).name().to_owned());
         };
-        let sorted = |mut lines: Vec<String>| {
-            lines.sort();
-            lines.join("\n")
-        };
-        let by_file = |map: &BTreeMap<FileId, Vec<Occurrence>>, sort: bool| {
-            sorted(
-                map.iter()
-                    .map(|(file, found)| {
-                        let mut found: Vec<String> = found
-                            .iter()
-                            .map(|occurrence| show(format!("{occurrence:?}")))
-                            .collect();
-                        if sort {
-                            found.sort();
-                        }
-                        format!("{}: {found:?}", sources.file(*file).name())
-                    })
-                    .collect(),
-            )
+        let per_file = |files: Vec<FileId>, of: &dyn Fn(FileId) -> String| {
+            let mut files = files;
+            by_name(&mut files);
+            files
+                .into_iter()
+                .map(|file| format!("{}: {}\n", sources.file(file).name(), named(of(file))))
+                .collect::<String>()
         };
         let mut text = String::new();
         for diagnostic in &self.diagnostics {
             let _ = writeln!(text, "{}", named(format!("{diagnostic:?}")));
         }
-        let symbols = self.symbols.iter().map(|symbol| {
-            let mut symbol = symbol.clone();
-            symbol
-                .declared
-                .sort_by_key(|span| named(format!("{span:?}")));
-            show(format!("{symbol:?}"))
+        let _ = writeln!(text, "symbols");
+        for (id, symbol) in self.symbols() {
+            let _ = writeln!(text, "{id:?} {}", named(format!("{symbol:?}")));
+        }
+        let occurrences = per_file(self.occurrences.keys().copied().collect(), &|file| {
+            format!("{:?}", self.occurrences(file))
         });
-        let _ = writeln!(text, "symbols\n{}", sorted(symbols.collect()));
-        let _ = writeln!(text, "occurrences\n{}", by_file(&self.occurrences, false));
-        let _ = writeln!(text, "more\n{}", by_file(&self.more, true));
-        let groups = self.groups.iter().map(|group| {
-            let mut group: Vec<String> = group
-                .iter()
-                .map(|member| keys[member.0 as usize].clone())
-                .collect();
-            group.sort();
-            format!("{group:?}")
+        let more = per_file(self.more.keys().copied().collect(), &|file| {
+            format!("{:?}", self.further_occurrences(file))
         });
-        let _ = writeln!(text, "groups\n{}", sorted(groups.collect()));
-        let cold = self.cold.iter().map(|place| show(format!("{place:?}")));
-        let _ = writeln!(text, "cold\n{}", sorted(cold.collect()));
-        let types = self.types.iter().map(|ty| show(format!("{ty:?}")));
-        let _ = writeln!(text, "types\n{}", sorted(types.collect()));
-        let hints = self.hints.iter().map(|(file, hints)| {
-            format!(
-                "{}: {}",
-                sources.file(*file).name(),
-                show(format!("{hints:?}"))
-            )
+        let _ = write!(text, "occurrences\n{occurrences}more\n{more}");
+        let _ = writeln!(text, "linked {:?}", self.linked);
+        let _ = writeln!(text, "groups {:?}", self.groups);
+        let _ = writeln!(text, "cold {}", named(format!("{:?}", self.cold)));
+        let mut files: Vec<FileId> = self.types.iter().map(|(span, _)| span.file).collect();
+        files.dedup();
+        let types = per_file(files, &|file| format!("{:?}", self.types_in(file)));
+        let hints = per_file(self.hints.keys().copied().collect(), &|file| {
+            format!("{:?}", self.inlay_hints(file))
         });
-        let _ = writeln!(text, "hints\n{}", sorted(hints.collect()));
-        let impls = self.impls.iter().map(|info| show(format!("{info:?}")));
-        let _ = writeln!(text, "impls\n{}", sorted(impls.collect()));
-        let calls = self.calls.iter().map(|(file, calls)| {
-            format!(
-                "{}: {}",
-                sources.file(*file).name(),
-                show(format!("{calls:?}"))
-            )
+        let _ = write!(text, "types\n{types}hints\n{hints}");
+        let _ = writeln!(text, "impls {}", named(format!("{:?}", self.impls)));
+        let calls = per_file(self.calls.keys().copied().collect(), &|file| {
+            format!("{:?}", self.calls(file))
         });
-        let _ = writeln!(text, "calls\n{}", sorted(calls.collect()));
-        let completion = self.tables.canonical().into_iter().map(show);
-        let _ = writeln!(text, "completion\n{}", sorted(completion.collect()));
+        let _ = write!(text, "calls\n{calls}");
+        let _ = write!(
+            text,
+            "completion\n{}",
+            named(self.tables.canonical(&|files| by_name(files)))
+        );
         text
     }
 }
@@ -718,9 +683,40 @@ fn owned(facts: Arc<Facts>) -> Facts {
     Arc::try_unwrap(facts).unwrap_or_else(|shared| (*shared).clone())
 }
 
+/// Where each file comes in the order the request found its files, which
+/// is what puts places in different files, and the symbols declared at
+/// them, in order, rather than the numbers the files were given: see
+/// [`Modules::set_order`](gcsl2_check::Modules::set_order).
+#[derive(Default)]
+struct Places(HashMap<FileId, u32>);
+
+impl Places {
+    /// The places of the files of `order`, each at its first.
+    fn new(order: &[FileId]) -> Self {
+        let mut places = HashMap::with_capacity(order.len());
+        for (place, file) in (0..).zip(order) {
+            places.entry(*file).or_insert(place);
+        }
+        Self(places)
+    }
+
+    /// Where `file` comes: after every file of the order if it is not one
+    /// of them, as the language's prelude is not.
+    fn of(&self, file: FileId) -> (u32, FileId) {
+        (self.0.get(&file).copied().unwrap_or(u32::MAX), file)
+    }
+
+    /// Where `span` comes: by its file, then where it starts and ends.
+    fn span(&self, span: Span) -> ((u32, FileId), TextSize, TextSize) {
+        (self.of(span.file), span.range.start(), span.range.end())
+    }
+}
+
 /// Facts being merged: see [`Analysis::new`].
 #[derive(Default)]
 struct Merged {
+    /// Where each file comes.
+    places: Places,
     /// Where in `known` each symbol is, by its key, in their order.
     symbols: BTreeMap<SymbolKey, usize>,
     /// What is known of each symbol, in the order found, and whether a
@@ -751,10 +747,12 @@ struct Merged {
 
 impl Merged {
     /// Facts being merged, with room for every fact about a place in
-    /// `all`, which are merged into lists made once, not grown.
-    fn with_room(all: &[Facts]) -> Self {
+    /// `all`, which are merged into lists made once, not grown, and files
+    /// in order by `places`.
+    fn with_room(all: &[Facts], places: Places) -> Self {
         let room = |count: fn(&Facts) -> usize| all.iter().map(count).sum();
         Self {
+            places,
             occurrences: Vec::with_capacity(room(|facts| facts.occurrences.len())),
             more: Vec::with_capacity(room(|facts| facts.more.len())),
             latest: all
@@ -805,7 +803,7 @@ impl Merged {
                         let definition = known.definition.take();
                         declared.extend(fact.declared.iter().copied());
                         *known = fact;
-                        declared.sort_by_key(|span| SpanKey::of(*span));
+                        declared.sort_by_key(|span| self.places.span(*span));
                         declared.dedup();
                         known.declared = declared;
                         known.definition = known.definition.take().or(definition);
@@ -816,7 +814,7 @@ impl Merged {
                             known.declared.push(*span);
                         }
                     }
-                    known.declared.sort_by_key(|span| SpanKey::of(*span));
+                    known.declared.sort_by_key(|span| self.places.span(*span));
                     if known.ty.is_none() && fact.ty.is_some() {
                         known.ty = fact.ty;
                         known.signature = fact.signature;
@@ -846,13 +844,23 @@ impl Merged {
         sources: &SourceMap,
     ) -> Analysis {
         let mut known = self.known;
-        let ids: HashMap<&SymbolKey, SymbolId> = self
+        let places = &self.places;
+        // Symbols are numbered by where they are declared, with files in
+        // the order the request found them, so that one program's symbols
+        // are numbered the same by any request that found its files in
+        // that order, whatever numbers the files were given.
+        let mut keys: Vec<(&SymbolKey, usize)> = self
             .symbols
-            .keys()
+            .iter()
+            .map(|(key, index)| (key, *index))
+            .collect();
+        keys.sort_by_cached_key(|(key, _)| key.ordered_by(|file| places.of(file)));
+        let ids: HashMap<&SymbolKey, SymbolId> = keys
+            .iter()
             .enumerate()
-            .map(|(index, key)| {
+            .map(|(index, (key, _))| {
                 (
-                    key,
+                    *key,
                     SymbolId(u32::try_from(index).expect("fewer than 2 ** 32 symbols")),
                 )
             })
@@ -964,7 +972,7 @@ impl Merged {
                 })
             })
             .collect();
-        cold.sort_by_key(|place| (place.field, SpanKey::of(place.span), place.kind));
+        cold.sort_by_key(|place| (place.field, places.span(place.span), place.kind));
         cold.dedup();
         let mut found = self.hints;
         last_of_each(&mut found, |hint| hint.at);
@@ -976,10 +984,15 @@ impl Merged {
                 ty: hint.ty,
             });
         }
-        let symbols = self
-            .symbols
-            .values()
-            .map(|index| known[*index].take().expect("each symbol once").0)
+        let symbols = keys
+            .iter()
+            .map(|(_, index)| known[*index].take().expect("each symbol once").0)
+            .map(|mut fact| {
+                // One computation's facts give a symbol's places in the
+                // order of the files' numbers.
+                fact.declared.sort_by_key(|span| places.span(*span));
+                fact
+            })
             .map(|fact| Symbol {
                 documentation: fact
                     .declared

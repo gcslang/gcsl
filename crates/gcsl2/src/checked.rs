@@ -48,7 +48,7 @@ use gcsl2_diagnostics::FileId;
 use gcsl2_engine::{CutShort, Cx, Cycle, Input, Jobs, Question};
 use gcsl2_syntax::Parse;
 
-use crate::files::{Env, Front, computing};
+use crate::files::{Env, Front, Phases, computing};
 
 /// The program a request loaded: an input, which the request gives once
 /// it has loaded the program, before anything asks what it declares.
@@ -81,6 +81,23 @@ impl Question<Env> for Program {
 
     fn recover(&self, _: &Cycle) -> Self::Answer {
         unreachable!("the program a request loaded asks for nothing")
+    }
+
+    /// The same program, loaded again by a request after no edit, or
+    /// after an edit to a file it does not load: the same units, with the
+    /// same trees, the same prelude and the same flag. Then what it
+    /// declares, and each definition's answer, is known still.
+    fn same(old: &Self::Answer, new: &Self::Answer) -> bool {
+        match (old, new) {
+            (None, None) => true,
+            (Some(old), Some(new)) => {
+                old.analyze == new.analyze
+                    && old.prelude.0 == new.prelude.0
+                    && Arc::ptr_eq(&old.prelude.1, &new.prelude.1)
+                    && old.modules.same(&new.modules)
+            }
+            _ => false,
+        }
     }
 }
 
@@ -221,9 +238,11 @@ pub(crate) fn declare_and_answer(
     front: &mut Front,
     jobs: &dyn Jobs,
     loaded: Loaded,
+    phases: &mut Phases,
 ) -> (Arc<Declared>, HashMap<Definition, Arc<CheckedDefinition>>) {
     front.set(&Program, Some(Arc::new(loaded)));
     let declared = front.ask(&ProgramDeclared);
+    phases.end(front.env(), "declaring");
     let questions: Vec<CheckDefinition> = declared
         .definitions()
         .into_iter()
@@ -235,6 +254,7 @@ pub(crate) fn declare_and_answer(
         .zip(answers)
         .filter_map(|(question, answer)| Some((question.0, answer?)))
         .collect();
+    phases.end(front.env(), "definitions");
     (declared, answers)
 }
 

@@ -642,8 +642,78 @@ fn directories_that_export_each_other_by_name() {
     insta::assert_snapshot!(failure(&through, "/proj/main.gcsl"));
 }
 
+/// What is wrong with an `export` is reported once, when the directory's
+/// object is made, however many places read the object: in statements,
+/// in definitions, in a lambda or in a loop.
+#[test]
+fn a_wrong_export_is_reported_once_however_often_it_is_read() {
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        ("/proj/lib/other/a.gcsl", "z = 3"),
+        ("/proj/lib/a.gcsl", "export w from lib/other\nx = 1"),
+        (
+            "/proj/main.gcsl",
+            "import lib\nfn one() { lib }\nfn two() { lib }\nf = () => lib\na = lib\nb = lib\nfor _i in [1, 2] { lib }\n[one(), two(), f(), a, b, lib.x]",
+        ),
+    ];
+    insta::assert_snapshot!(failure(&files, "/proj/main.gcsl"));
+    let checked = gcsl2::check_module(
+        &mut SourceMap::new(),
+        Arc::new(host(&files)),
+        &Options::new(),
+        &Sequential,
+        "/proj".as_ref(),
+    )
+    .unwrap();
+    assert_eq!(checked.diagnostics.len(), 1, "{:?}", checked.diagnostics);
+    // Running a file of the directory, whose own value is made, and whose
+    // object is read while it is being checked.
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        ("/proj/lib/other/a.gcsl", "z = 3"),
+        ("/proj/lib/a.gcsl", "export w from lib/other\nx = 1"),
+        (
+            "/proj/lib/b.gcsl",
+            "import lib\nfn one(): Int { lib.x }\ny = lib",
+        ),
+    ];
+    insta::assert_snapshot!(failure(&files, "/proj/lib/a.gcsl"));
+}
+
+/// A definition of a directory above, checked in place from one below,
+/// can read a name the directory above imports from the one below, whose
+/// scope is put aside meanwhile.
+#[test]
+fn a_definition_checked_from_below_reads_through_an_import_of_below() {
+    let files = [
+        (
+            "/proj/mod.gcsl",
+            "export * from lib/deep\nfn up(): Int { other.down() }",
+        ),
+        (
+            "/proj/lib/deep/a.gcsl",
+            "export lib/other\nfn here(): Int { up() }\nx = here()",
+        ),
+        ("/proj/lib/other/a.gcsl", "fn down(): Int { 1 }"),
+    ];
+    let checked = gcsl2::check_module(
+        &mut SourceMap::new(),
+        Arc::new(host(&files)),
+        &Options::new(),
+        &Sequential,
+        "/proj".as_ref(),
+    )
+    .unwrap();
+    assert_eq!(checked.diagnostics, []);
+    assert_eq!(
+        value(&files, "/proj/lib/deep/a.gcsl"),
+        "{ other = { down = <fn down> }; here = <fn here>; x = 1 }"
+    );
+}
+
 /// A directory that exports everything it shares, or its own name under
-/// another, adds nothing that holds itself.
+/// another, adds nothing that holds itself. Exporting everything it
+/// shares adds nothing at all, and is warned about.
 #[test]
 fn a_directory_that_exports_from_itself() {
     let files = [
@@ -658,10 +728,13 @@ fn a_directory_that_exports_from_itself() {
             "import lib/deep\n[deep.x, deep.z, deep.w, deep]",
         ),
     ];
+    let mut sources = SourceMap::new();
+    let outcome = run(&mut sources, &files, "/proj/main.gcsl");
     assert_eq!(
-        value(&files, "/proj/main.gcsl"),
-        "[1, 3, 1, { w = 1; z = 3; x = 1 }]"
+        outcome.value.map(|value| value.to_string()).as_deref(),
+        Some("[1, 3, 1, { w = 1; z = 3; x = 1 }]")
     );
+    insta::assert_snapshot!(render(&outcome.diagnostics, &sources, Color::Never));
 }
 
 /// A directory, or a script inside it, can import the directory, and use

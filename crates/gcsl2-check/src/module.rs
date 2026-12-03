@@ -183,6 +183,10 @@ pub struct Modules {
     /// The unit each file is in, worked out the first time it is asked for
     /// after the units last changed: see [`Modules::unit_of`].
     files: std::sync::OnceLock<HashMap<FileId, UnitId>>,
+    /// The program's files in the order they were found, and each file's
+    /// place in it, its first if it is there twice: see
+    /// [`Modules::set_order`].
+    order: Arc<(Vec<FileId>, HashMap<FileId, u32>)>,
 }
 
 impl Modules {
@@ -226,6 +230,35 @@ impl Modules {
             .copied()
     }
 
+    /// Records `order`, the program's files in the order they were found,
+    /// which is the order a reader of the program meets them in, and the
+    /// order its diagnostics are shown in. Where the checker chooses
+    /// between places in different files, or puts them in an order, it
+    /// follows this one, so that what it reports depends on the files and
+    /// not on how they are numbered. A file not in it, such as the
+    /// language's prelude, comes after every file that is.
+    pub fn set_order(&mut self, order: Vec<FileId>) {
+        let mut places = HashMap::with_capacity(order.len());
+        for (place, file) in order.iter().enumerate() {
+            places
+                .entry(*file)
+                .or_insert(u32::try_from(place).expect("fewer than 2 ** 32 files"));
+        }
+        self.order = Arc::new((order, places));
+    }
+
+    /// The program's files in the order they were found: see
+    /// [`set_order`](Self::set_order).
+    pub fn order(&self) -> &[FileId] {
+        &self.order.0
+    }
+
+    /// Where `file` comes in the order the program's files were found, as
+    /// a key to sort by: see [`set_order`](Self::set_order).
+    pub fn place(&self, file: FileId) -> (u32, FileId) {
+        (self.order.1.get(&file).copied().unwrap_or(u32::MAX), file)
+    }
+
     /// Every unit, with its identifier.
     pub fn units(&self) -> impl Iterator<Item = (UnitId, &Unit)> {
         self.units
@@ -237,6 +270,37 @@ impl Modules {
     /// Records that the import path written at `path` leads to `target`.
     pub fn set_target(&mut self, path: Span, target: UnitId) {
         self.targets.insert(path, target);
+    }
+
+    /// Whether `other` is the same program as this: the same units, with
+    /// the same files, whose syntax trees are the same trees, not equal
+    /// ones, the same declarations and shares, imports that lead to the
+    /// same units, and files found in the same order. Comparing trees by
+    /// identity costs one comparison of addresses a file.
+    pub fn same(&self, other: &Self) -> bool {
+        fn same_arc<T: PartialEq>(a: Option<&Arc<T>>, b: Option<&Arc<T>>) -> bool {
+            match (a, b) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+                _ => false,
+            }
+        }
+        self.units.len() == other.units.len()
+            && self.units.iter().zip(&other.units).all(|(a, b)| {
+                a.name == b.name
+                    && a.parent == b.parent
+                    && a.directory == b.directory
+                    && same_arc(a.declarations.as_ref(), b.declarations.as_ref())
+                    && same_arc(a.shared.as_ref(), b.shared.as_ref())
+                    && a.files.len() == b.files.len()
+                    && a.files.iter().zip(&b.files).all(|(a, b)| {
+                        a.file == b.file
+                            && a.prelude == b.prelude
+                            && std::ptr::eq(&**a.parse.green(), &**b.parse.green())
+                    })
+            })
+            && self.targets == other.targets
+            && (Arc::ptr_eq(&self.order, &other.order) || self.order.0 == other.order.0)
     }
 
     /// The unit the import path written at `path` leads to, if it leads to
@@ -294,9 +358,10 @@ pub(crate) struct UnitState {
     /// Its scope, while it is not on the stack.
     pub(crate) scope: Option<Scope>,
     pub(crate) progress: Progress,
-    /// The slot holding its object, once it is checked, unless it is
-    /// wrong, and the object's type.
-    pub(crate) object: Option<(SlotAt, crate::Ty)>,
+    /// Its object, once it is made: the slot holding it and its type,
+    /// unless it is wrong, as when an `export` is, which has been
+    /// reported then, once.
+    pub(crate) object: Option<Option<(SlotAt, crate::Ty)>>,
     /// Whether its object is being made: then what its `export`s share
     /// needs the object itself.
     pub(crate) making: bool,
@@ -879,7 +944,7 @@ impl Checker<'_> {
         self.leave_chain(entered);
         self.resume(suspended);
         self.unit_log.push(Logged::Made(id));
-        self.units[id.index()].object = made;
+        self.units[id.index()].object = Some(made);
     }
 
     /// Gives each of `exports`, the bindings an `export` made, the value of
@@ -1196,10 +1261,20 @@ impl Checker<'_> {
                 return bound;
             };
             let span = Span::new(self.file, star.text_range());
+            let own = self.unit_at(self.scopes.scopes.len() - 1);
+            if import.is_export() && own == Some(target) {
+                self.report(
+                    Diagnostic::warning(
+                        "this exports what its own directory shares, which it shares already",
+                        self.span(path.syntax()),
+                    )
+                    .with_note("`export *` adds what another directory shares to this one's")
+                    .with_help("remove it"),
+                );
+            }
             let mut names: Vec<Arc<str>> =
                 self.units[target.index()].public.keys().cloned().collect();
             names.sort();
-            let own = self.unit_at(self.scopes.scopes.len() - 1);
             for name in names {
                 // The unit's own names hide those it imports this way.
                 if own.is_some_and(|own| self.units[own.index()].declared.contains(&name)) {
@@ -1376,10 +1451,12 @@ impl Checker<'_> {
         }
         let state = &self.units[unit.index()];
         match &state.object {
-            Some((slot, ty)) => {
+            Some(Some((slot, ty))) => {
                 let (slot, ty) = (*slot, ty.clone());
                 Typed::new(self.load(slot, span), ty)
             }
+            // Made, and wrong, which was reported when it was made.
+            Some(None) => Typed::ERROR,
             None if state.progress == Progress::Checking => {
                 self.report(
                     Diagnostic::error(

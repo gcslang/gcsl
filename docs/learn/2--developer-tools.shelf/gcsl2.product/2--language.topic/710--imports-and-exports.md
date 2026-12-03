@@ -175,8 +175,25 @@ error: `lib/deep` is used as a value while its object is being made
 ```
 
 `export * from` the directory itself adds nothing, since the directory
-shares those names already. Two directories can each `export *` from the
-other, and then share each other's names.
+shares those names already, and is warned about:
+
+```text
+warning: this exports what its own directory shares, which it shares already
+  ╭▸ lib/deep/a.gcsl:1:15
+  │
+1 │ export * from lib/deep
+  │               ━━━━━━━━
+  │
+  ├ note: `export *` adds what another directory shares to this one's
+  ╰ help: remove it
+```
+
+Two directories can each `export *` from the other, and then share each
+other's names.
+
+A mistake in an `export`, such as a name the directory it names doesn't
+share, is reported once, when the directory's object is first made,
+however many places read the object.
 
 ## Not yet available
 

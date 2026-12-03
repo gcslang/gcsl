@@ -170,9 +170,11 @@
 //! depends on timing, but which questions are in it depends only on what
 //! each computation asks for. Since every question in it gets its
 //! recovery answer, whoever closes it, the answers are the same on every
-//! run, as the diagnostics then are. A recovery answer has the
-//! dependencies its computation recorded, so it is recomputed as any other
-//! answer is when one of them changes.
+//! run, as the diagnostics then are. Each keeps that recovery for the rest
+//! of the revision: a computation of it that is cut short, and computed
+//! again, gives it too, as the question that closed the cycle already has
+//! it. A recovery answer has the dependencies its computation recorded,
+//! so it is recomputed as any other answer is when one of them changes.
 //!
 //! [`Cycle`] lists the questions in a cycle, starting, for stability,
 //! with the one whose key is shown first in order. A question's recovery
@@ -237,12 +239,16 @@
 //! place on the path to the end of the runner's path, each asking for the
 //! next. The request gives each question in it its recovery for that
 //! cycle, which it gets the next time it is asked for in that revision,
-//! on any runner, without being computed; and starts again. Which
-//! questions are in a cycle depends only on what each computation asks
-//! for, so the answers are the same on every run, from wherever the cycle
-//! was entered, and no runner ever holds more than its budget. A recovery
-//! given this way records no dependencies, since nothing was computed, so
-//! it is computed again in a later revision rather than trusted.
+//! on any runner, without being computed; and starts again. A question in
+//! it that another runner is computing when it is found, as one of
+//! another request's can be, gets its recovery once its computation
+//! ends, in place of what that gives, as a question in a cycle across
+//! threads does. Which questions are in a cycle depends only on what each
+//! computation asks for, so the answers are the same on every run, from
+//! wherever the cycle was entered, and no runner ever holds more than its
+//! budget. A recovery given without its computation records no
+//! dependencies, since nothing was computed, so it is computed again in a
+//! later revision rather than trusted.
 //!
 //! This is the mechanism cancellation needs too: a pending change to an
 //! input can make every [`Cx::ask`] return at once, with nothing partial
@@ -347,7 +353,7 @@ use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{BuildHasher, Hash};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
 pub use cycle::{Cycle, Participant};
@@ -429,6 +435,9 @@ pub struct Engine<E> {
     waits: Mutex<HashMap<u64, Wait>>,
     /// How much weight of questions a runner may hold at once.
     max_depth: usize,
+    /// How many times a request has asked for a far end first, after
+    /// being cut short: see [`Engine::take_restarts`].
+    restarts: AtomicUsize,
 }
 
 /// A table of questions of one type, as the engine keeps it.
@@ -582,18 +591,31 @@ struct Frame {
 
 /// A slot whose answer is being computed, as a cycle sees it.
 trait Claimed: Send + Sync {
-    /// Records that it is in `cycle`, unless it is in one already.
-    fn mark(&self, cycle: &Arc<Cycle>);
+    /// Records that it is in `cycle`, a cycle across threads found in
+    /// `revision` while it is being computed, unless it is in one already:
+    /// its computation's answer is replaced by its recovery, and, as
+    /// [`ring`](Self::ring) records, so is any later one in that revision,
+    /// should this computation be cut short.
+    fn mark(&self, cycle: &Arc<Cycle>, revision: u64);
 
-    /// Records that it is in `cycle`, a cycle longer than the depth budget
-    /// that a request found in `revision`, so that it is given its
-    /// recovery the next time it is asked for in that revision, rather
-    /// than computed.
+    /// Records that it is in `cycle`, a cycle that a request found in
+    /// `revision`, unless it is in one found then already, so that it is
+    /// given its recovery the next time it is asked for in that revision,
+    /// rather than computed, and a computation of it under way gives its
+    /// recovery when it ends.
     fn ring(&self, cycle: &Arc<Cycle>, revision: u64);
+
+    /// The lock of its state, held until what it gives is dropped.
+    fn hold(&self) -> Box<dyn Held + '_>;
 
     /// Its question, as a cycle lists it.
     fn participant(&self) -> Participant;
 }
+
+/// A lock held: see [`Claimed::hold`].
+trait Held {}
+
+impl<T> Held for MutexGuard<'_, T> {}
 
 /// An answer another depends on.
 trait Dependency<E>: Send + Sync {
@@ -645,9 +667,10 @@ struct Slot<Q: Question<E>, E> {
     /// that releasing it need not look for waits otherwise. Set and
     /// cleared under the lock of `state`.
     waited: AtomicBool,
-    /// A cycle longer than the depth budget that it is in, and the
-    /// revision it was found in, which gives it its recovery the next time
-    /// it is asked for: see [`Claimed::ring`].
+    /// A cycle that it is in, across threads or longer than the depth
+    /// budget, and the revision it was found in, which gives it its
+    /// recovery whenever it is next computed or asked for in that
+    /// revision: see [`Claimed::ring`].
     ring: Mutex<Option<(Arc<Cycle>, u64)>>,
 }
 
@@ -700,7 +723,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// The address of `slot`, which identifies it while the engine lasts.
-fn address<T>(slot: &Arc<T>) -> usize {
+fn address<T: ?Sized>(slot: &Arc<T>) -> usize {
     Arc::as_ptr(slot).cast::<()>() as usize
 }
 
@@ -716,6 +739,7 @@ impl<E: Send + Sync + 'static> Engine<E> {
                 .collect(),
             waits: Mutex::new(HashMap::new()),
             max_depth: MAX_DEPTH,
+            restarts: AtomicUsize::new(0),
         }
     }
 
@@ -734,6 +758,13 @@ impl<E: Send + Sync + 'static> Engine<E> {
     /// The current revision, which each change to an input starts.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// How many times a request has been cut short, and asked for the
+    /// question it was cut short at first, since this was last asked: what
+    /// the depth budget costs.
+    pub fn take_restarts(&self) -> usize {
+        self.restarts.swap(0, Ordering::Relaxed)
     }
 
     /// The answer to `question`, from outside any computation: computed,
@@ -764,6 +795,7 @@ impl<E: Send + Sync + 'static> Engine<E> {
                     path.truncate(path.len() - cut.path.len());
                 }
                 Err(_) => {
+                    self.restarts.fetch_add(1, Ordering::Relaxed);
                     let cut = lock(&runner.far)
                         .take()
                         .and_then(|cut| cut.downcast::<Cut<E>>().ok())
@@ -776,9 +808,25 @@ impl<E: Send + Sync + 'static> Engine<E> {
                             let cycle = Arc::new(Cycle::new(
                                 ring.iter().map(|claimed| claimed.participant()).collect(),
                             ));
+                            // Each question's state is locked while they
+                            // are marked, so that none is stored between
+                            // two of them being marked: see
+                            // `Claim::finish`. In the order of their
+                            // slots' addresses, as any other request
+                            // marking a cycle locks them; nothing else
+                            // holds two slots' states at once.
+                            let mut slots: Vec<(usize, &Arc<dyn Claimed>)> = ring
+                                .iter()
+                                .map(|claimed| (address(claimed), claimed))
+                                .collect();
+                            slots.sort_by_key(|(at, _)| *at);
+                            slots.dedup_by_key(|(at, _)| *at);
+                            let held: Vec<Box<dyn Held + '_>> =
+                                slots.iter().map(|(_, claimed)| claimed.hold()).collect();
                             for claimed in &ring {
                                 claimed.ring(&cycle, self.revision);
                             }
+                            drop(held);
                             pending.clear();
                             path = Path::default();
                         }
@@ -999,8 +1047,7 @@ impl<E: Send + Sync + 'static> Engine<E> {
         let claim = Claim::new(self, &slot, runner);
         match self.settle(&slot, &old, runner) {
             Ok(memo) => {
-                let (answer, changed) = (memo.answer.clone(), memo.changed);
-                claim.finish(memo);
+                let (answer, changed) = claim.finish(memo);
                 Ok((answer, changed, slot))
             }
             Err(cut) => {
@@ -1122,7 +1169,7 @@ impl<E: Send + Sync + 'static> Engine<E> {
                 .collect(),
         ));
         for claimed in &claimed {
-            claimed.mark(&cycle);
+            claimed.mark(&cycle, self.revision);
         }
         Some(cycle)
     }
@@ -1177,13 +1224,26 @@ impl<'a, Q: Question<E>, E: Send + Sync + 'static> Claim<'a, Q, E> {
         }
     }
 
-    /// Makes `memo` the slot's answer, and wakes those waiting for it.
-    fn finish(mut self, memo: Memo<Q::Answer, E>) {
+    /// Makes `memo` the slot's answer, and wakes those waiting for it;
+    /// gives the answer, and the revision it last changed in. If a cycle
+    /// the slot is in was found while it was being computed, by a request
+    /// on another thread, the answer is its recovery instead. That is
+    /// looked at under the lock of its state, which a request holds while
+    /// it marks the questions of a cycle, so that a cycle is found either
+    /// before the answer is stored, and replaces it, or after, when no
+    /// question in it has an answer computed without a recovery.
+    fn finish(mut self, mut memo: Memo<Q::Answer, E>) -> (Q::Answer, u64) {
         let mut state = lock(&self.slot.state);
+        if let Some(cycle) = self.slot.in_ring(self.engine.revision) {
+            memo.answer = self.slot.key.recover(&cycle);
+            memo.changed = self.engine.revision;
+        }
+        let given = (memo.answer.clone(), memo.changed);
         *state = State::Done(memo);
         self.engine.release(self.slot, address(self.slot));
         drop(state);
         self.finished = true;
+        given
     }
 
     /// Gives the slot up, cut short, with `old`, the answer it had, if
@@ -1217,12 +1277,20 @@ impl<Q: Question<E>, E: Send + Sync + 'static> Drop for Claim<'_, Q, E> {
 }
 
 impl<Q: Question<E>, E: Send + Sync + 'static> Claimed for Slot<Q, E> {
-    fn mark(&self, cycle: &Arc<Cycle>) {
+    fn mark(&self, cycle: &Arc<Cycle>, revision: u64) {
         lock(&self.cycle).get_or_insert_with(|| cycle.clone());
+        self.ring(cycle, revision);
     }
 
     fn ring(&self, cycle: &Arc<Cycle>, revision: u64) {
-        *lock(&self.ring) = Some((cycle.clone(), revision));
+        let mut ring = lock(&self.ring);
+        if !matches!(&*ring, Some((_, found)) if *found == revision) {
+            *ring = Some((cycle.clone(), revision));
+        }
+    }
+
+    fn hold(&self) -> Box<dyn Held + '_> {
+        Box::new(lock(&self.state))
     }
 
     fn participant(&self) -> Participant {
@@ -1231,8 +1299,8 @@ impl<Q: Question<E>, E: Send + Sync + 'static> Claimed for Slot<Q, E> {
 }
 
 impl<Q: Question<E>, E> Slot<Q, E> {
-    /// The cycle longer than the depth budget that a request found it in,
-    /// in `revision`, if one did: see [`Claimed::ring`].
+    /// The cycle a request found it in, in `revision`, if one did: see
+    /// [`Claimed::ring`].
     fn in_ring(&self, revision: u64) -> Option<Arc<Cycle>> {
         match &*lock(&self.ring) {
             Some((cycle, found)) if *found == revision => Some(cycle.clone()),

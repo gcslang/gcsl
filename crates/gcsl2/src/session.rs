@@ -29,7 +29,7 @@ use gcsl2_check::facts::ProgramFacts;
 use gcsl2_diagnostics::{Diagnostic, FileId, SourceMap};
 use gcsl2_engine::Jobs;
 
-use crate::files::{self, Entries, Env, Front, Source, Text};
+use crate::files::{self, Entries, Env, Front, Phases, Source, Text};
 use crate::host::{DirEntry, Host, Options, normalize};
 use crate::units::FindModule;
 use crate::{Analysis, CheckedFile, CheckedModule, Target, checked, load};
@@ -40,11 +40,14 @@ use crate::{Analysis, CheckedFile, CheckedModule, Target, checked, load};
 ///
 /// After any edits, each request gives exactly what the matching one-shot
 /// function gives for the same files: the same diagnostics, in the same
-/// order, and the same analysis. Only the [`FileId`]s differ: a file keeps
-/// the one it was first given for as long as the session lives, whatever
-/// is edited, where a one-shot function numbers files in the order it
-/// finds them. A [`SymbolId`](crate::SymbolId) means something only within
-/// one [`Analysis`].
+/// order, and the same analysis, its symbols numbered the same. Only the
+/// [`FileId`]s differ: a file keeps the one it was first given for as long
+/// as the session lives, whatever is edited, where a one-shot function
+/// numbers files in the order it finds them. Nothing a request gives
+/// depends on those numbers: where it chooses between places in different
+/// files, or puts them in order, it follows the order the request found
+/// its files in. A [`SymbolId`](crate::SymbolId) means something only
+/// within one [`Analysis`].
 ///
 /// # Threads
 ///
@@ -213,13 +216,13 @@ impl Session {
     /// If `path` is in no module.
     pub fn analyze_module(&mut self, jobs: &dyn Jobs, path: &Path) -> io::Result<Arc<Analysis>> {
         let checked = self.module_checked(jobs, path, true);
+        let mut phases = Phases::start();
         self.sources = Arc::new(self.snapshot());
+        phases.end(self.front.env(), "source map");
         let (checked, facts) = checked?;
-        Ok(Arc::new(Analysis::new(
-            checked.diagnostics,
-            facts,
-            &self.sources,
-        )))
+        let analysis = Arc::new(Analysis::new(checked.diagnostics, facts, &self.sources));
+        phases.end(self.front.env(), "merging facts");
+        Ok(analysis)
     }
 
     /// Checks the program that running `path` would load, keeping what
@@ -257,16 +260,69 @@ impl Session {
     /// begun since this was last asked, those cut short included, by the
     /// question's name: to measure what a request computes again after an
     /// edit. Only with the `count-computations` feature.
-    #[cfg(feature = "count-computations")]
+    #[cfg(any(test, feature = "count-computations"))]
     pub fn computations(&self) -> BTreeMap<&'static str, usize> {
-        std::mem::take(
+        let mut counts = std::mem::take(
             &mut *self
                 .front
                 .env()
                 .computed
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
+        );
+        let restarts = self.front.take_restarts();
+        if restarts > 0 {
+            counts.insert("(restarts)", restarts);
+        }
+        counts
+    }
+
+    /// How long each phase of each request since this was last asked took,
+    /// in order: loading the program, declaring it, the definitions'
+    /// answers, verified or computed, the top-level statements, letting go
+    /// of what the request declared, and, for an analysis, the source map
+    /// and merging the facts. Only with the `count-computations` feature.
+    #[cfg(feature = "count-computations")]
+    pub fn phases(&self) -> Vec<(&'static str, std::time::Duration)> {
+        std::mem::take(
+            &mut *self
+                .front
+                .env()
+                .phases
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
         )
+    }
+
+    /// What the top-level definitions of the last request's program may use
+    /// of each other, as [`gcsl2_check::Declared::callees`] finds it: the
+    /// sizes of its strongly connected components that are cycles, of
+    /// definitions that may use each other, or one that may use itself,
+    /// largest first; and how many definitions each may use, the
+    /// dependencies of its computation besides what the program declares
+    /// and its callees, in the order of the definitions. Only with the
+    /// `count-computations` feature, to measure for later work.
+    #[cfg(feature = "count-computations")]
+    pub fn definition_graph(&self) -> (Vec<usize>, Vec<usize>) {
+        let declared = self.front.ask(&checked::ProgramDeclared);
+        let definitions = declared.definitions();
+        let index: std::collections::HashMap<gcsl2_check::Definition, usize> = definitions
+            .iter()
+            .enumerate()
+            .map(|(at, definition)| (*definition, at))
+            .collect();
+        let edges: Vec<Vec<usize>> = definitions
+            .iter()
+            .map(|definition| {
+                declared
+                    .callees(*definition)
+                    .iter()
+                    .filter_map(|callee| index.get(callee).copied())
+                    .collect()
+            })
+            .collect();
+        let used = edges.iter().map(Vec::len).collect();
+        (cycles(&edges), used)
     }
 
     /// Every file found, as the engine has them now.
@@ -292,6 +348,7 @@ impl Session {
         path: &Path,
         analyze: bool,
     ) -> io::Result<FileChecked> {
+        let mut phases = Phases::start();
         let front = &mut self.front;
         let loaded = load::load(front, jobs, path)?;
         let (prelude_file, prelude) = files::language_prelude(front);
@@ -301,6 +358,7 @@ impl Session {
                 diagnostics.extend(file.parse.diagnostics().iter().cloned());
             }
         }
+        phases.end(front.env(), "loading");
         let (declared, answers) = checked::declare_and_answer(
             front,
             jobs,
@@ -309,8 +367,10 @@ impl Session {
                 prelude: (prelude_file, prelude),
                 analyze,
             },
+            &mut phases,
         );
         let checked = declared.check_program(loaded.entry, loaded.file, Some(&answers));
+        phases.end(front.env(), "statements");
         let mut order = loaded.order;
         order.push(prelude_file);
         diagnostics.extend(checked.diagnostics);
@@ -332,6 +392,7 @@ impl Session {
         path: &Path,
         analyze: bool,
     ) -> io::Result<(CheckedModule, Option<ProgramFacts>)> {
+        let mut phases = Phases::start();
         let front = &mut self.front;
         let top = crate::module_top(front, path)?;
         let loaded = load::load_module(front, jobs, &top);
@@ -349,6 +410,7 @@ impl Session {
             .iter()
             .any(|unit| !loaded.modules.unit(*unit).files.is_empty());
         let mut facts = None;
+        phases.end(front.env(), "loading");
         if any_file {
             let (declared, answers) = checked::declare_and_answer(
                 front,
@@ -358,10 +420,14 @@ impl Session {
                     prelude: (prelude_file, prelude),
                     analyze,
                 },
+                &mut phases,
             );
             let (found, learned) = declared.analyze_units(&loaded.units, Some(&answers));
+            phases.end(front.env(), "statements");
             diagnostics.extend(found);
             facts = learned;
+            drop((declared, answers));
+            phases.end(front.env(), "dropping");
         }
         crate::sort_diagnostics(&mut diagnostics, &order);
         Ok((CheckedModule { top, diagnostics }, facts))
@@ -388,6 +454,66 @@ pub(crate) struct FileChecked {
         Arc<gcsl2_check::Declared>,
         std::collections::HashMap<gcsl2_check::Definition, Arc<gcsl2_check::CheckedDefinition>>,
     ),
+}
+
+/// The sizes of the strongly connected components of the graph whose
+/// node `n` has an edge to each of `edges[n]` that are cycles: of more
+/// than one node, or of one with an edge to itself; largest first.
+/// Tarjan's algorithm, without recursion.
+#[cfg(feature = "count-computations")]
+fn cycles(edges: &[Vec<usize>]) -> Vec<usize> {
+    const UNSEEN: usize = usize::MAX;
+    let count = edges.len();
+    let (mut order, mut low) = (vec![UNSEEN; count], vec![0; count]);
+    let mut on_stack = vec![false; count];
+    let (mut stack, mut sizes, mut next) = (Vec::new(), Vec::new(), 0);
+    for start in 0..count {
+        if order[start] != UNSEEN {
+            continue;
+        }
+        // Each node being visited, with the place of its next edge.
+        let mut visiting = vec![(start, 0)];
+        order[start] = next;
+        low[start] = next;
+        next += 1;
+        stack.push(start);
+        on_stack[start] = true;
+        while let Some(&mut (node, ref mut edge)) = visiting.last_mut() {
+            if let Some(&to) = edges[node].get(*edge) {
+                *edge += 1;
+                if order[to] == UNSEEN {
+                    order[to] = next;
+                    low[to] = next;
+                    next += 1;
+                    stack.push(to);
+                    on_stack[to] = true;
+                    visiting.push((to, 0));
+                } else if on_stack[to] {
+                    low[node] = low[node].min(order[to]);
+                }
+                continue;
+            }
+            visiting.pop();
+            if let Some(&(parent, _)) = visiting.last() {
+                low[parent] = low[parent].min(low[node]);
+            }
+            if low[node] == order[node] {
+                let mut size = 0;
+                while let Some(member) = stack.pop() {
+                    on_stack[member] = false;
+                    size += 1;
+                    if member == node {
+                        break;
+                    }
+                }
+                if size > 1 || edges[node].contains(&node) {
+                    sizes.push(size);
+                }
+            }
+        }
+    }
+    sizes.sort_unstable_by(|a, b| b.cmp(a));
+    sizes
 }
 
 /// The paths of `paths` at `path` or below it.
@@ -523,5 +649,7 @@ const _: () = {
     shared::<Session>();
 };
 
+#[cfg(test)]
+mod reuse;
 #[cfg(test)]
 mod tests;

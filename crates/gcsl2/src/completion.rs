@@ -195,6 +195,9 @@ struct BlockScope {
     /// file's list.
     parent: Option<usize>,
     names: Vec<Named>,
+    /// For a definition's parameters' scope, what `this` is in it: see
+    /// [`ScopeFact::this`].
+    this: Option<Option<SymbolId>>,
 }
 
 /// A unit's scope.
@@ -427,12 +430,16 @@ impl Tables {
         }
         // A later scope at one place replaces an earlier: it was checked
         // again, or by the computation whose facts win.
-        let mut blocks: HashMap<Span, Vec<gcsl2_check::facts::ScopeName>> = HashMap::new();
+        type Block = (
+            Vec<gcsl2_check::facts::ScopeName>,
+            Option<Option<SymbolKey>>,
+        );
+        let mut blocks: HashMap<Span, Block> = HashMap::new();
         let mut outer: HashMap<ScopeAt, Vec<gcsl2_check::facts::ScopeName>> = HashMap::new();
         for scope in scopes {
             match scope.at {
                 ScopeAt::Block(span) => {
-                    blocks.insert(span, scope.names);
+                    blocks.insert(span, (scope.names, scope.this));
                 }
                 at => outer.entry(at).or_default().extend(scope.names),
             }
@@ -486,11 +493,12 @@ impl Tables {
             scope.directory = unit.directory.as_ref().and_then(id);
         }
         let mut by_file: BTreeMap<FileId, Vec<BlockScope>> = BTreeMap::new();
-        for (span, names) in blocks {
+        for (span, (names, this)) in blocks {
             by_file.entry(span.file).or_default().push(BlockScope {
                 range: span.range,
                 parent: None,
                 names: plain(names),
+                this: this.map(|key| key.as_ref().and_then(id)),
             });
         }
         for scopes in by_file.values_mut() {
@@ -658,9 +666,23 @@ impl Tables {
         if let Some(scopes) = self.blocks.get(&file) {
             let mut at = self.innermost(file, offset);
             let mut origin = Origin::Block;
+            // Whether the innermost definition around the offset has been
+            // found, which decides what `this` is.
+            let mut in_definition = false;
             while let Some(index) = at {
                 let scope = &scopes[index];
                 add(latest(&scope.names, offset, origin), &mut found);
+                // `this`, in a definition called on an object, as a name
+                // its parameters' scope declares: a keyword, which no other
+                // name can be.
+                if let Some(this) = scope.this
+                    && !in_definition
+                {
+                    in_definition = true;
+                    if let Some(symbol) = this {
+                        found.push(("this".into(), symbol, origin));
+                    }
+                }
                 origin = Origin::EnclosingBlock;
                 at = scope.parent;
             }
@@ -758,93 +780,57 @@ impl Tables {
 
 #[cfg(test)]
 impl Tables {
-    /// These tables, as lines of text, for
-    /// [`Analysis::canonical`](crate::Analysis): each unit by its name,
-    /// since units are numbered in the order they were loaded.
-    pub(crate) fn canonical(&self) -> Vec<String> {
-        let unit = |id: &u32| {
-            self.units
-                .get(id)
-                .map_or_else(|| format!("unit {id}"), |scope| format!("<{}>", scope.name))
-        };
-        let mut lines = Vec::new();
-        for (file, scopes) in &self.blocks {
-            for scope in scopes {
-                // Its parent by where it is, not its place in the list.
-                let parent = scope.parent.map(|parent| scopes[parent].range);
-                lines.push(format!(
-                    "block {file:?} {:?} in {parent:?}: {:?}",
-                    scope.range, scope.names
-                ));
-            }
+    /// These tables, as text, for
+    /// [`Analysis::canonical`](crate::Analysis): everything in its order,
+    /// except what is kept for each file, which is shown with files in
+    /// the order `by_name` puts them in.
+    pub(crate) fn canonical(&self, by_name: &dyn Fn(&mut Vec<FileId>)) -> String {
+        fn per_file<T: std::fmt::Debug>(
+            what: &str,
+            map: &BTreeMap<FileId, T>,
+            by_name: &dyn Fn(&mut Vec<FileId>),
+        ) -> String {
+            let mut files: Vec<FileId> = map.keys().copied().collect();
+            by_name(&mut files);
+            files
+                .into_iter()
+                .map(|file| format!("{what} {file:?} {:?}\n", map[&file]))
+                .collect()
         }
+        let mut text = per_file("blocks", &self.blocks, by_name);
         for (id, scope) in &self.units {
-            let imports: Vec<(FileId, Vec<String>)> = scope
-                .imports
-                .iter()
-                .map(|(file, units)| (*file, units.iter().map(unit).collect()))
-                .collect();
-            let preludes: Vec<(FileId, String)> = scope
-                .preludes
-                .iter()
-                .map(|(file, prelude)| (*file, unit(prelude)))
-                .collect();
-            lines.push(format!(
-                "unit {} in {:?}: {imports:?} {preludes:?} {:?} {:?}",
-                unit(id),
-                scope.parent.as_ref().map(unit),
+            text += &format!(
+                "unit {id} {:?} {} in {:?}: {}{} {:?} {:?}\n",
+                scope.name,
+                scope.is_directory,
+                scope.parent,
+                per_file("imports", &scope.imports, by_name),
+                per_file("preludes", &scope.preludes, by_name),
                 scope.directory,
                 scope.names
-            ));
-        }
-        for (file, id) in &self.unit_of {
-            lines.push(format!("file {file:?} in {}", unit(id)));
-        }
-        lines.push(format!("prelude {:?}", self.prelude));
-        lines.push(format!("built-in {:?}", self.builtins));
-        for (file, receivers) in &self.receivers {
-            for receiver in receivers {
-                let has = match &receiver.has {
-                    Has::Unit(id) => unit(id),
-                    Has::Members(members) => format!("{members:?}"),
-                };
-                lines.push(format!(
-                    "receiver {file:?} {:?} {} {has}",
-                    receiver.range, receiver.of_type
-                ));
-            }
-        }
-        for (file, found) in &self.expected {
-            lines.extend(
-                found
-                    .iter()
-                    .map(|entry| format!("expected {file:?} {entry:?}")),
             );
         }
-        for (file, found) in &self.cases {
-            lines.extend(
-                found
-                    .iter()
-                    .map(|entry| format!("cases {file:?} {entry:?}")),
-            );
-        }
-        for (file, found) in &self.targets {
-            lines.extend(
-                found
-                    .iter()
-                    .map(|(range, id)| format!("target {file:?} {range:?} {}", unit(id))),
-            );
-        }
-        lines
+        text += &per_file("unit of", &self.unit_of, by_name);
+        text += &format!("prelude {:?}\n", self.prelude);
+        text += &format!("built-in {:?}\n", self.builtins);
+        text += &per_file("receivers", &self.receivers, by_name);
+        text += &per_file("expected", &self.expected, by_name);
+        text += &per_file("cases", &self.cases, by_name);
+        text += &per_file("targets", &self.targets, by_name);
+        text
     }
 }
 
 /// The member `fact` describes, with its symbols numbered by `id`.
 fn member(fact: &MemberFact, id: &dyn Fn(&SymbolKey) -> Option<SymbolId>) -> Member {
+    // In the order of their symbols, which is that of where they are
+    // declared, with files in the order the request found them.
+    let mut symbols: Vec<SymbolId> = fact.symbols.iter().filter_map(id).collect();
+    symbols.sort_unstable();
     Member {
         name: fact.name.clone(),
         role: fact.role,
-        symbols: fact.symbols.iter().filter_map(id).collect(),
+        symbols,
         ty: fact.ty.clone(),
         signature: fact.signature.as_deref().cloned(),
         origin: match fact.from {
@@ -1266,16 +1252,6 @@ impl Analysis {
         let path = import
             .children()
             .find(|node| node.kind() == SyntaxKind::ImportPath);
-        // With nothing written before it, the parser reads `from` as the
-        // name imported, and the path after it as an error: what it names
-        // is not known.
-        let misread = import
-            .children()
-            .filter(|node| node.kind() == SyntaxKind::ImportItem)
-            .any(|item| item.text() == "from" && offset <= item.text_range().start());
-        if from.is_none() && misread {
-            return None;
-        }
         match (from, &path) {
             (Some(from), Some(path)) if offset <= from => {
                 let span = Span::new(file, path.text_range());

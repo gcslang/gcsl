@@ -225,6 +225,24 @@ pub enum SymbolKey {
     },
 }
 
+impl SymbolKey {
+    /// A key to put symbols in order by, as their own order does, but
+    /// with each file where `place` puts it, rather than by its number:
+    /// see [`Modules::place`](crate::Modules::place).
+    pub fn ordered_by<P: Ord>(
+        &self,
+        place: impl Fn(FileId) -> P,
+    ) -> (u8, Option<P>, u32, u32, &str) {
+        match self {
+            Self::At { span, name } => (0, Some(place(span.file)), span.start, span.end, name),
+            Self::BuiltIn(name) => (1, None, 0, 0, name),
+            Self::ImplicitMember { family, name } => {
+                (2, Some(place(family.file)), family.start, family.end, name)
+            }
+        }
+    }
+}
+
 /// A [`Span`], ordered by its file and then where it starts and ends, so
 /// that facts can be put in an order that does not depend on how they
 /// were found.
@@ -525,6 +543,13 @@ pub struct ScopeFact {
     pub at: ScopeAt,
     /// What it declares.
     pub names: Vec<ScopeName>,
+    /// For the scope of a definition's parameters, what `this` is in it:
+    /// the symbol of the object a function in an object or a method is
+    /// called on, or `None` in a definition that has none, as a
+    /// `static fn` or a definition elsewhere has not, which hides one
+    /// outside it. `None` for any other scope, in which `this` is what it
+    /// is around it.
+    pub this: Option<Option<SymbolKey>>,
 }
 
 /// A unit of the program: a directory of a module, or a file that stands
@@ -719,6 +744,10 @@ pub struct ProgramFacts {
     pub answers: Vec<Arc<Facts>>,
     /// What the computation that checked the rest of the program found.
     pub program: Facts,
+    /// The program's files in the order they were found, which is the
+    /// order to put facts about places in different files in, rather than
+    /// that of their numbers: see [`Modules::set_order`](crate::Modules::set_order).
+    pub order: Vec<FileId>,
 }
 
 /// The top-level definition being checked when a fact was found, if one
@@ -846,6 +875,9 @@ pub(crate) struct Recorder {
     /// The names declared in the scopes around a file's: units', the
     /// prelude's and the built-in types'.
     outer: Vec<(ScopeAt, NamedHere, Option<FileId>, Within)>,
+    /// What `this` is in the scope of each definition's parameters, by
+    /// its place in `scopes`: see [`ScopeFact::this`].
+    this: Vec<(u32, Option<SymbolKey>, Within)>,
     /// The end of the statement of a block being checked, if one is: a
     /// name declared now can be used from there. `None` while a block's
     /// definitions and types are declared, before its statements.
@@ -1328,11 +1360,7 @@ impl Checker<'_> {
     /// is called on, of type `ty`. Each definition's `this` is a symbol of
     /// its own, a parameter declared at the definition's name.
     pub(crate) fn note_this(&mut self, span: Span, def: DefId, ty: &Ty) {
-        let at = self.scopes.bindings[self.defs[def.0].binding().0].name_span;
-        let key = SymbolKey::At {
-            span: SpanKey::of(at),
-            name: "this".into(),
-        };
+        let key = self.this_key(def);
         let Some((recorder, owner)) = self.recording() else {
             return;
         };
@@ -1342,13 +1370,60 @@ impl Checker<'_> {
                 .insert(span, (Target::Key(key), Access::Read, owner));
             return;
         }
+        let fact = self.this_fact(def, ty);
+        self.note_keyed(span, fact);
+    }
+
+    /// Notes what `this` is in the scope just opened for the parameters of
+    /// definition `def`: the object it is called on, of type `ty`, if it
+    /// is called on one. See [`ScopeFact::this`].
+    #[inline]
+    pub(crate) fn note_this_in_scope(&mut self, def: DefId, ty: Option<&Ty>) {
+        if self.recorder.is_some() {
+            self.record_this_in_scope(def, ty);
+        }
+    }
+
+    #[inline(never)]
+    fn record_this_in_scope(&mut self, def: DefId, ty: Option<&Ty>) {
+        let Some(index) = self.scopes.scopes.last().and_then(|scope| scope.record) else {
+            return;
+        };
+        let fact = ty.map(|ty| self.this_fact(def, ty));
+        if let Some((recorder, owner)) = self.recording() {
+            let key = fact.map(|fact| {
+                let key = fact.key.clone();
+                recorder.keyed.entry(key.clone()).or_insert((fact, owner));
+                key
+            });
+            recorder.this.push((index, key, owner));
+        }
+    }
+
+    /// The symbol of definition `def`'s `this`: a parameter declared at
+    /// the definition's name.
+    fn this_key(&self, def: DefId) -> SymbolKey {
+        SymbolKey::At {
+            span: SpanKey::of(self.this_at(def)),
+            name: "this".into(),
+        }
+    }
+
+    /// Where definition `def`'s `this` is declared: at its name.
+    fn this_at(&self, def: DefId) -> Span {
+        self.scopes.bindings[self.defs[def.0].binding().0].name_span
+    }
+
+    /// What is known of definition `def`'s `this`, of type `ty`.
+    fn this_fact(&self, def: DefId, ty: &Ty) -> SymbolFact {
+        let key = self.this_key(def);
+        let at = self.this_at(def);
         // An `impl`'s `This` is its type.
         let mut bound = ty.clone();
         while let Ty::Var(var) = &bound {
             bound = var.bound();
         }
-        let fact = SymbolFact {
-            key,
+        SymbolFact {
             name: "this".into(),
             role: Role::Parameter,
             declared: vec![at],
@@ -1357,8 +1432,8 @@ impl Checker<'_> {
             type_definition: type_definition(&bound),
             definition: None,
             owned: true,
-        };
-        self.note_keyed(span, fact);
+            key,
+        }
     }
 
     /// Notes the names of `parts`, the parts of dotted binding `id`, named
@@ -2170,8 +2245,8 @@ impl Checker<'_> {
             );
         }
         // A field named where it could have been written in several places
-        // names the first where nothing else is named, and the others
-        // besides.
+        // names the first where nothing else is named, first in the order
+        // the program's files were found, and the others besides.
         let mut more: Vec<OccurrenceFact> = Vec::new();
         for (span, (origins, access, owner)) in &recorder.fields {
             if !keep(owner) {
@@ -2181,7 +2256,14 @@ impl Checker<'_> {
             let primary = match occurrences.get(&at) {
                 Some(occurrence) => occurrence.symbol.clone(),
                 None => {
-                    let first = origins[0].clone();
+                    let first = origins
+                        .iter()
+                        .min_by(|a, b| {
+                            let place = |file| self.modules.place(file);
+                            a.ordered_by(place).cmp(&b.ordered_by(place))
+                        })
+                        .expect("a field noted has an origin")
+                        .clone();
                     occurrences.insert(
                         at,
                         OccurrenceFact {
@@ -2318,6 +2400,12 @@ impl Checker<'_> {
         }
         let mut last: Vec<usize> = last.into_values().collect();
         last.sort_unstable();
+        let mut this: Fast<u32, Option<SymbolKey>> = recorder
+            .this
+            .into_iter()
+            .filter(|(.., owner)| keep(owner))
+            .map(|(index, key, _)| (index, key))
+            .collect();
         let mut found: Vec<ScopeFact> = Vec::with_capacity(last.len() + 3);
         for index in last {
             let (span, _, names, _) = &recorder.scopes[index];
@@ -2333,6 +2421,7 @@ impl Checker<'_> {
             found.push(ScopeFact {
                 at: ScopeAt::Block(*span),
                 names,
+                this: this.remove(&u32::try_from(index).expect("fewer than 2 ** 32 scopes")),
             });
         }
         let mut outer: HashMap<ScopeAt, Vec<(&NamedHere, Option<FileId>)>> = HashMap::new();
@@ -2351,7 +2440,11 @@ impl Checker<'_> {
                     private,
                 })
                 .collect();
-            found.push(ScopeFact { at, names });
+            found.push(ScopeFact {
+                at,
+                names,
+                this: None,
+            });
         }
         found.sort_by_key(|scope| scope_order(scope.at));
         let scopes = found;
