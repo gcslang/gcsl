@@ -44,6 +44,8 @@ use crate::{Checker, Ty, Typed};
 pub(crate) enum TypeBinding {
     /// A type that takes no types, such as `Int`, or a type parameter.
     Plain(Ty),
+    /// An impl parameter, or a `This` that depends on it, in a static initializer.
+    StaticParameter,
     /// `List`, which takes the type of its items.
     List,
     /// `Type`, which can take the type its values fit inside.
@@ -188,7 +190,10 @@ impl Checker<'_> {
             TypeBinding::Decl(def) if def.params.is_empty() => Ty::Exact(Arc::new(Ty::Named(
                 Arc::new(NamedTy::new(def.clone(), Vec::new())),
             ))),
-            TypeBinding::List | TypeBinding::Type | TypeBinding::Decl(_) => Ty::Error,
+            TypeBinding::List
+            | TypeBinding::Type
+            | TypeBinding::Decl(_)
+            | TypeBinding::StaticParameter => Ty::Error,
         };
         let current = self.version(None, ty.clone(), span);
         self.scopes.bindings.push(BindingInfo {
@@ -829,6 +834,12 @@ impl Checker<'_> {
         self.note_mention(id, span);
         match self.scopes.bindings[id.0].ty_binding.clone() {
             Some(TypeBinding::Plain(ty)) => Some(ty),
+            Some(TypeBinding::StaticParameter) => {
+                if report {
+                    self.static_parameter_used(text, span);
+                }
+                None
+            }
             Some(TypeBinding::List) => {
                 if report {
                     self.report(
@@ -1019,6 +1030,12 @@ impl Checker<'_> {
         let wanted = match &binding {
             Some(TypeBinding::List | TypeBinding::Type) => 1,
             Some(TypeBinding::Decl(def)) if !def.params.is_empty() => def.params.len(),
+            Some(TypeBinding::StaticParameter) => {
+                if report {
+                    self.static_parameter_used(&text, name_span);
+                }
+                return None;
+            }
             _ => {
                 if report {
                     let message = if binding.is_some() {
@@ -1133,6 +1150,10 @@ impl Checker<'_> {
                 self.scopes.bindings[id.0].read = true;
                 Some(def)
             }
+            Some((_, Some(TypeBinding::StaticParameter))) => {
+                self.static_parameter_used(name, span);
+                None
+            }
             Some((_, Some(_))) => {
                 self.report(
                     Diagnostic::error(format!("{} is not an enum", quoted(name)), span)
@@ -1160,6 +1181,21 @@ impl Checker<'_> {
             Some(_) => None,
             None => Some(id),
         }
+    }
+
+    pub(crate) fn static_parameter_used(&mut self, name: &str, span: Span) {
+        let message = if name == "This" {
+            "`This` here depends on the `impl`'s type parameters".to_owned()
+        } else {
+            format!(
+                "a static value cannot use its `impl`'s type parameter {}",
+                quoted(name)
+            )
+        };
+        self.report(
+            Diagnostic::error(message, span)
+                .with_note("a static value belongs to the type, not to one use of it"),
+        );
     }
 
     /// The binding of the member `full`, as in `Toolchain::C`, of enum

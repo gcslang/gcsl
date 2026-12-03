@@ -569,6 +569,10 @@ impl Checker<'_> {
     /// which a call gives the type of the value it is called on. A `static
     /// fn` is called on no value, so there `This` is the `impl`'s type.
     pub(crate) fn enter_owner(&mut self, owner: Owner) -> Option<Ty> {
+        self.enter_member_owner(owner, false)
+    }
+
+    fn enter_member_owner(&mut self, owner: Owner, static_value: bool) -> Option<Ty> {
         self.scopes.push();
         match owner {
             Owner::Impl { index, is_static } => {
@@ -579,19 +583,27 @@ impl Checker<'_> {
                     info.ty.clone(),
                     info.span,
                 );
+                let dependent_this = static_value && crate::infer::mentions(&ty, &vars);
                 for var in vars {
-                    self.declare_type_binding(
-                        var.name.clone(),
-                        span,
-                        TypeBinding::Plain(Ty::Var(var)),
-                    );
+                    let name = var.name.clone();
+                    let binding = if static_value {
+                        TypeBinding::StaticParameter
+                    } else {
+                        TypeBinding::Plain(Ty::Var(var))
+                    };
+                    self.declare_type_binding(name, span, binding);
                 }
                 let (binding, receiver) = if is_static {
                     (ty, None)
                 } else {
                     (Ty::Var(this.clone()), Some(Ty::Var(this)))
                 };
-                self.declare_type_binding("This".into(), span, TypeBinding::Plain(binding));
+                let binding = if dependent_this {
+                    TypeBinding::StaticParameter
+                } else {
+                    TypeBinding::Plain(binding)
+                };
+                self.declare_type_binding("This".into(), span, binding);
                 receiver
             }
             Owner::Trait(id) => {
@@ -756,10 +768,6 @@ impl Checker<'_> {
         let Some(name) = name_node.text() else { return };
         let span = self.span(name_node.syntax());
         let info = &self.impls[index];
-        if !info.vars.is_empty() {
-            self.not_built(syntax.syntax(), "static values in generic `impl` blocks");
-            return;
-        }
         let prior = info
             .methods
             .iter()
@@ -2043,10 +2051,13 @@ impl Checker<'_> {
         });
         self.file_scope = self.scopes.scopes.len() - 1;
         self.switch_file(value.span.file);
-        self.enter_owner(Owner::Impl {
-            index,
-            is_static: true,
-        });
+        self.enter_member_owner(
+            Owner::Impl {
+                index,
+                is_static: true,
+            },
+            true,
+        );
         let syntax = StaticValue::cast(value.syntax.ptr.to_node(&self.root(value.span.file)))
             .expect("a static value declaration");
         self.begin_errors();

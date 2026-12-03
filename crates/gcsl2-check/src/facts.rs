@@ -2579,7 +2579,7 @@ impl Checker<'_> {
                 Vec::new(),
             )))),
             Some(TypeBinding::Plain(ty)) => Some(ty.clone()),
-            Some(TypeBinding::List | TypeBinding::Type) => None,
+            Some(TypeBinding::List | TypeBinding::Type | TypeBinding::StaticParameter) => None,
             None => match &binding.written {
                 Some((written, _)) => Some(written.clone()),
                 None if binding.declared == Ty::Error => None,

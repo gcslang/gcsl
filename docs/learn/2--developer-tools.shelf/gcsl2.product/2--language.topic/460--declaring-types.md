@@ -216,6 +216,9 @@ impl Batch { static size = 16 }
 Batch.size    # 16
 ```
 
+A generic type shares a static value across its type arguments. The
+initializer cannot use the `impl`'s type parameters.
+
 ## Giving an expression a type
 
 An ascription gives an expression a type, written after it with a `:`, in

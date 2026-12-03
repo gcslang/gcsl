@@ -123,6 +123,39 @@ fn a_static_value_and_a_method_share_one_name() {
 }
 
 #[test]
+fn static_values_in_generic_impls_do_not_need_type_arguments() {
+    assert_eq!(
+        value(
+            r#"
+let base = 6
+impl<T> List<T> {
+    static size = base + 1
+    static fn one(item: T): List<T> { [item] }
+}
+[(type List<Int>).size, (type List<String>).size, (type List<Int>).one(2)]
+"#,
+        ),
+        "[7, 7, [2]]"
+    );
+}
+
+#[test]
+fn a_static_value_cannot_use_an_impl_type_parameter() {
+    insta::assert_snapshot!(failure(
+        "impl<T> List<T> { static itemType = type T }\n(type List<Int>).itemType"
+    ));
+    for initializer in ["T", "(1: T)", "type This"] {
+        let diagnostic = failure(&format!(
+            "impl<T> List<T> {{ static bad = {initializer} }}\n(type List<Int>).bad"
+        ));
+        assert!(
+            diagnostic.contains("a static value belongs to the type, not to one use of it"),
+            "{diagnostic}"
+        );
+    }
+}
+
+#[test]
 fn a_static_declaration_recovers_at_the_next_member() {
     let diagnostic =
         failure("impl Int {\n    static bad =\n    static fn good(): Int { 2 }\n}\nInt.good()");
