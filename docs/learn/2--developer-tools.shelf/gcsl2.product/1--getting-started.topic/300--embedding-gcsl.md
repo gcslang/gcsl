@@ -32,7 +32,7 @@ use gcsl2::{
     Bindings, Load, MemoryHost, Options, Program, Sequential, Stop, View, Want,
 };
 
-let mut bindings = Bindings::new();
+let mut bindings = Bindings::standard();
 bindings.function("inventory:processorCount", || 8_i64);
 
 let loaded = Program::load_text(
@@ -71,6 +71,19 @@ items so you can request individual ones later.
 
 Bind a raw `Operation` with `Bindings::operation` when the callback
 needs direct control over handles and answer conversion.
+
+## Supply standard streams
+
+Start with `Bindings::standard()` to give the program the same `print`,
+`eprint` and `debug` behavior as `gcsl2 run`. To direct the streams to
+your own sinks, pass two Rust writers to `Bindings::standard_with_writers`.
+Writes flush before the callback returns.
+
+A program can import `"io"` to choose a writer explicitly. To provide
+your own `io` module, point `Files::replace_standard` at its directory
+and bind any operations it declares and uses. The loader checks the
+replacement against the bundled module's public declarations. The
+prelude and the rest of the program use the same replacement.
 
 ## Request a value
 
@@ -121,10 +134,10 @@ Rust data type with `Bindings::extern_type` and pass its data in an
 
 ## Inspect a program without performing operations
 
-Load with `Bindings::nothing()` to leave every operation's answer
-pending. You can look at an object and request its pure fields. A
-request for a field that needs a host answer gives a demand that locates
-the call in the source.
+Load with `Bindings::nothing()` to leave host operation answers pending.
+The prelude's `debug` passes its argument through silently. You can look
+at an object and request its pure fields. A request for a field that
+needs a host answer gives a demand that locates the call in the source.
 
 Use `Bindings::defer_all` to combine callbacks for operations you can
 answer with pending answers for the others. `Demand::deferred_call`

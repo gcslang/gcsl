@@ -84,11 +84,31 @@ A `.gcsl` file in no module stands alone. A `.gcsls` file is a script,
 which stands alone wherever it is, and imports what it needs. See
 [Laying Out a Project](~gcsl2/getting-started/laying-out-a-project).
 
+## Write a message from a program
+
+Use `print` to write a line to standard output. It writes strings as
+text and shows other values using their string or debug form. Use the
+named argument `end` to change what follows the value.
+
+```sh
+target/debug/gcsl2 run -e 'print("Building", end = "… "); print("done")'
+```
+
+```text
+Building… done
+```
+
+Use `eprint` to write a message to standard error. Both functions run
+in the order you call them. To inspect a value in unordered code, use
+`debug(value, label = "name")`. When the program computes that call,
+it writes the label and the value's debug form to standard error and
+passes the value through. You can omit the label.
+
 ## Check the result
 
-The value is printed on standard output, and the command exits with status
-0. If the value is the empty object, `{}`, nothing is printed: a program
-that only computes things for its own use has nothing to show.
+The command prints the program's value on standard output after any
+output from the program itself and exits with status 0. When the value
+is the empty object, `{}`, the command skips the value.
 
 The value is printed in its debug form, which is how it would be written in
 a program, so a string is printed in quotes, with its escapes:
@@ -101,8 +121,9 @@ target/debug/gcsl2 run -e '"say \"hi\""'
 "say \"hi\""
 ```
 
-If the program has an error, nothing is printed on standard output. The
-diagnostics go to standard error, and the command exits with status 1:
+If execution fails, output already written by the program remains
+visible. The command reports the failure on standard error and exits
+with status 1. For example, running `1 / 0` gives this diagnostic.
 
 ```text
 error: division by zero
