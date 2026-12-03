@@ -27,6 +27,10 @@ Code that only computes values has no effects that could happen in the
 wrong order, so computing it later, or not at all, never changes a
 program's meaning, only how much work it does.
 
+Ordered code is the exception. It runs where it is written, in the order
+written, and always, whether or not anything uses its result. See
+[Unordered and ordered functions](~gcsl2/language/functions#how-ordered-code-runs).
+
 ## What it means
 
 **An error in a value nobody uses never happens.** This program gives `1`:
@@ -55,8 +59,8 @@ warning: `x` is never used
 ```
 
 **An expression on its own is an error** unless it is its block's value,
-or a [guard](~gcsl2/language/assertions-and-guards#guards), because it
-would never be computed. See
+a [guard](~gcsl2/language/assertions-and-guards#guards), or ordered,
+because it would never be computed. See
 [Statements and Lines](~gcsl2/language/statements-and-lines).
 
 **A value used twice is computed once.** A spread copies the fields of an

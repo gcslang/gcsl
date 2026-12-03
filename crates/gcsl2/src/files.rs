@@ -41,7 +41,7 @@ use gcsl2_diagnostics::{FileId, SourceMap};
 use gcsl2_engine::{CutShort, Cx, Cycle, Engine, Input, Jobs, Question};
 use gcsl2_syntax::Parse;
 
-use crate::host::{DirEntry, FileKind, Host, Options};
+use crate::host::{DirEntry, FileKind, Files, Options};
 
 /// Where a file's text comes from.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -53,14 +53,18 @@ pub(crate) enum Source {
     /// The language's prelude, [`gcsl2_check::PRELUDE`], which every file
     /// sees: parsed once for each engine, however many requests it serves.
     Language,
+    StandardPrelude(crate::standard::Prelude),
+    Standard(&'static str),
 }
 
 /// What the front end's questions are asked in: the host, the options,
 /// and the files found so far.
 pub(crate) struct Env {
-    pub(crate) host: Arc<dyn Host>,
+    pub(crate) host: Arc<dyn Files>,
     pub(crate) options: Options,
-    files: Mutex<Files>,
+    /// Only the standard callbacks can receive this run's values.
+    pub(crate) standard_host_only: bool,
+    files: Mutex<FoundFiles>,
     /// How many computations of each kind of question have begun, by the
     /// question's type's name: see [`computing`].
     #[cfg(any(test, feature = "count-computations"))]
@@ -90,7 +94,7 @@ pub(crate) struct Counts {
 }
 
 /// The files found, each with its identifier.
-struct Files {
+struct FoundFiles {
     /// The identifier of the first, which follows those of the source map
     /// the files are added to.
     first: u32,
@@ -106,11 +110,12 @@ pub(crate) type Front = Engine<Env>;
 impl Env {
     /// An environment for `host` and `options`, whose files are to be
     /// added to `sources`, after those it holds.
-    pub(crate) fn new(host: Arc<dyn Host>, options: Options, sources: &SourceMap) -> Self {
+    pub(crate) fn new(host: Arc<dyn Files>, options: Options, sources: &SourceMap) -> Self {
         Self {
             host,
             options,
-            files: Mutex::new(Files {
+            standard_host_only: false,
+            files: Mutex::new(FoundFiles {
                 first: u32::try_from(sources.len()).expect("fewer than 2 ** 32 files"),
                 found: Vec::new(),
                 ids: HashMap::new(),
@@ -124,29 +129,50 @@ impl Env {
         }
     }
 
-    fn files(&self) -> std::sync::MutexGuard<'_, Files> {
+    fn files(&self) -> std::sync::MutexGuard<'_, FoundFiles> {
         self.files.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The identifier of the file `source`, given the next one if it has
     /// none yet.
     pub(crate) fn file(&self, source: &Source) -> FileId {
+        self.file_named(source, None)
+    }
+
+    pub(crate) fn file_named(&self, source: &Source, name: Option<&str>) -> FileId {
         let mut files = self.files();
         if let Some(id) = files.ids.get(source) {
             return *id;
         }
         let index = u32::try_from(files.found.len()).expect("fewer than 2 ** 32 files");
         let id = FileId::from_index(files.first + index);
-        let name = match source {
-            Source::Path(path) => self.host.display(path),
-            Source::Prelude(index) => {
-                format!("<prelude of .{}>", self.options.extensions[*index].name)
-            }
-            Source::Language => "<prelude>".to_owned(),
-        };
+        let name = name.map_or_else(
+            || match source {
+                Source::Path(path) => self.host.display(path),
+                Source::Prelude(index) => {
+                    format!("<prelude of .{}>", self.options.extensions[*index].name)
+                }
+                Source::Language => "<prelude>".to_owned(),
+                Source::StandardPrelude(prelude) => prelude.name().to_owned(),
+                Source::Standard(name) => format!("<standard module {name}>"),
+            },
+            str::to_owned,
+        );
         files.found.push((source.clone(), name));
         files.ids.insert(source.clone(), id);
         id
+    }
+
+    /// The files backed by paths, by source identifier.
+    pub(crate) fn paths(&self) -> HashMap<FileId, PathBuf> {
+        self.files()
+            .ids
+            .iter()
+            .filter_map(|(source, &id)| match source {
+                Source::Path(path) => Some((id, path.clone())),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The identifier of the file `source`, which a request has given it
@@ -277,6 +303,8 @@ impl Question<Env> for Text {
                 .unwrap_or_default()
                 .into()),
             Source::Language => Ok(gcsl2_check::PRELUDE.into()),
+            Source::StandardPrelude(prelude) => Ok(prelude.text().into()),
+            Source::Standard(name) => Ok(crate::standard::module(name).unwrap().1.into()),
         })
     }
 

@@ -1,0 +1,19 @@
+---
+source: crates/gcsl2/tests/ordered.rs
+assertion_line: 56
+expression: "failure(&\nwith_ops(\"type Show = trait { fn show(): {} }\\nimpl Show for Int { fn show(): {} { write(\\\"{this}\\\") } }\\nx = 1\"))"
+---
+error: this is ordered, but `show` is not declared ordered
+  ╭▸ input:4:37
+  │
+4 │ impl Show for Int { fn show(): {} { write("{this}") } }
+  │                        ┬───         ━━━━━━━━━━━━━━━
+  │                        │
+  │                        `show` is declared here, with no `->`
+  │
+  ╰ note: a definition is unordered unless it is declared with `->`, and unordered code cannot do anything ordered
+help: declare `show` ordered
+  ╭╴
+4 - impl Show for Int { fn show(): {} { write("{this}") } }
+4 + impl Show for Int { fn show() -> {} { write("{this}") } }
+  ╰╴

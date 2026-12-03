@@ -1,0 +1,1 @@
+extern fn debug<T>(value: T, label: String? = none): T

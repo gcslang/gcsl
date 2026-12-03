@@ -1,0 +1,22 @@
+---
+source: crates/gcsl2/tests/externs.rs
+assertion_line: 53
+expression: "failure(\"extern type Handle\\nextern fn open(path: String): Handle\\nimpl Handle {\\n    extern fn read() -> String\\n}\\nx = open(\\\"a\\\").read()\")"
+---
+error: no host performs `:open`
+  ╭▸ input:6:5
+  │
+2 │ extern fn open(path: String): Handle
+  │           ──── the operation is declared here
+  ┆
+6 │ x = open("a").read()
+  ╰╴    ━━━━ this uses it
+
+error: no host performs `:Handle.read`
+  ╭▸ input:6:5
+  │
+4 │     extern fn read() -> String
+  │               ──── the operation is declared here
+5 │ }
+6 │ x = open("a").read()
+  ╰╴    ━━━━━━━━━━━━━━ this uses it

@@ -1,0 +1,164 @@
+---
+title: Embedding GCSL
+type: concept
+description: Load a program in a Rust host, bind its operations, and
+  request the values your application needs.
+related:
+  - gcsl2/language/extern-declarations
+  - gcsl2/language/when-values-are-computed
+  - gcsl2/language/imports-and-exports
+---
+
+Embed GCSL in a Rust application to let users write configuration or
+describe work that your application performs. Load their program once
+with the `gcsl2` crate, then request the values your application needs.
+
+## Load a program
+
+The host supplies source files through `Files` and implementations
+through `Bindings`. A binding uses the form `module:name`. An imported
+module takes the name that first resolved to its directory. For the
+starting module, use `Load::module_name` to supply a name, or write
+`:name` when the module has no name.
+
+For example, an inventory application supplies a processor count to a
+configuration program. The operation follows its declaration in the
+source. The host supplies the count in the bound callback.
+
+```rust
+use std::sync::Arc;
+
+use gcsl2::{
+    Bindings, Load, MemoryHost, Options, Program, Sequential, Stop, View, Want,
+};
+
+let mut bindings = Bindings::standard();
+bindings.function("inventory:processorCount", || 8_i64);
+
+let loaded = Program::load_text(
+    Load {
+        files: Arc::new(MemoryHost::new()),
+        options: Options::new(),
+        module_name: Some("inventory"),
+        jobs: &Sequential,
+        bindings,
+    },
+    "inventory.gcsls",
+    "extern fn processorCount(): Int\nprocessorCount()",
+);
+let program = loaded.program.expect("a checked program");
+let mut request = program.request(Want::Look(program.root()));
+let Stop::Finished(Ok(handle)) = request.run() else {
+    panic!("expected the processor count");
+};
+let Some(View::Int(count)) = handle.view() else {
+    panic!("expected an integer");
+};
+assert_eq!(count.to_i64(), Some(8));
+```
+
+Read `Loaded::diagnostics` with `Loaded::sources` to show problems in
+the source. Loading checks the Rust function's argument and result
+types against the declaration. It also reports a missing implementation
+at each use of the operation. An unused operation can stay unbound.
+
+A typed function can take up to eight GCSL arguments. Use a Rust
+`String` for a string or an `i64` for an integer within its range. Use
+`Vec<T>` for a list, `BTreeMap<String, T>` for an object of string keys,
+and `Option<T>` for an optional value. The request prepares only what
+each conversion needs. For example, a `Vec<Handle>` gives you the list's
+items so you can request individual ones later.
+
+Bind a raw `Operation` with `Bindings::operation` when the callback
+needs direct control over handles and answer conversion.
+
+## Supply standard streams
+
+Start with `Bindings::standard()` to give the program the same `print`,
+`eprint` and `debug` behavior as `gcsl2 run`. To direct the streams to
+your own sinks, pass two Rust writers to `Bindings::standard_with_writers`.
+Writes flush before the callback returns.
+
+Use `Bindings::standard_for_evaluation()` if you only evaluate values
+with the standard callbacks. Use `Bindings::standard()` if your host
+also reads their identities. Adding a custom binding or deferring
+calls enables identity queries.
+
+A program can import `"io"` to choose a writer explicitly. To provide
+your own `io` module, point `Files::replace_standard` at its directory
+and bind any operations it declares and uses. The loader checks the
+replacement against the bundled module's public declarations. The
+prelude and the rest of the program use the same replacement.
+
+## Request a value
+
+A `Program` can serve requests on several host threads. Each request
+runs on one thread at a time and invokes callbacks on that thread. You
+can move a stopped request to another thread.
+
+`Want::Look` computes one level. If the value is an object, its view
+gives the fields as handles. Request only the fields you need.
+`Want::Complete` computes the entire value and all its parts. Calling
+`Handle::view` reads what a request already computed.
+
+`Handle::identity()` gives a fingerprint of how a value was made. It
+works before a request and gives the same answer after evaluation.
+`Handle::contents_identity()` gives a fingerprint once the outer value
+has been computed. It uses the made identities of any parts, so those
+parts can be requested later without changing the fingerprint. For
+example, a compiler callback can request a source string and use its
+contents identity to reuse a compilation when the text is unchanged.
+
+## Answer an operation
+
+A typed callback can give a value, return a declared error through
+`Result<T, E>` and `IntoError`, or return a pending result. Add
+`&OperationCall` as its first parameter to read the source location or
+create a pending answer. Keep the `Fulfil` from
+`OperationCall::pending` until the work is ready. It can give the answer
+once, from any thread.
+
+A request that needs a pending result returns `Stop::Waiting`. Each
+demand gives the call's identifier and its place in the source.
+`Demand::on_settled` lets the host schedule another run when an answer
+arrives. Dropping the request leaves shared work available to other
+requests.
+
+For ordered operations, use the call's main line and sequence number to
+perform the work in order. After a stop, `Request::overtaken` gives the
+calls that an earlier failure overtook on that request's line. Skip
+those calls.
+
+## Run a callable from the host
+
+Accept a `Callable` argument to run GCSL code from a callback.
+`Want::Call` takes the callable and a vector of argument handles and
+requests one level of the result. Use `Program::handle` to turn a Rust
+value converted to `Value` into an argument.
+
+After inspecting the callable, use `Callable::is_pure` to ask whether
+the checker can guarantee that calling it needs no host. A callable
+that invokes an unspecified callable argument needs that argument's
+purity to be known at the call site.
+
+Declare a callable parameter `escaping` if the host needs to keep it.
+`OperationCall::keep` gives the host a callable it can run later. For a
+call-only parameter, run the request while its callback is active.
+
+Use `Program::make` with the declaration's name and payload to make an
+unsealed distinct type or error member. For an `extern type`, bind its
+Rust data type with `Bindings::extern_type` and pass its data in an
+`Arc`. The typed conversion uses that binding to wrap the data.
+
+## Inspect a program without performing operations
+
+Load with `Bindings::nothing()` to leave host operation answers pending.
+The prelude's `debug` passes its argument through silently. You can look
+at an object and request its pure fields. A request for a field that
+needs a host answer gives a demand that locates the call in the source.
+
+Use `Bindings::defer_all` to combine callbacks for operations you can
+answer with pending answers for the others. `Demand::deferred_call`
+gives the arguments and operation of an unbound call for inspection.
+Use `Demand::take_fulfil` to take the once-only answer token when you
+are ready to perform the call.

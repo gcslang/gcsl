@@ -46,6 +46,76 @@ fn values(cases: &[(&str, &str)]) {
     }
 }
 
+/// The program's streams and value, as separate parts of the result.
+fn printed(text: &str) -> String {
+    let mut sources = SourceMap::new();
+    let outcome = run(&mut sources, "input", text);
+    assert!(
+        outcome.diagnostics.is_empty(),
+        "{}",
+        render(&outcome.diagnostics, &sources, Color::Never)
+    );
+    format!(
+        "stdout:\n{}\nstderr:\n{}\nvalue: {}",
+        outcome.stdout,
+        outcome.stderr,
+        outcome.value.unwrap()
+    )
+}
+
+#[test]
+fn printing_uses_to_string_and_can_choose_the_stream_and_end() {
+    insta::assert_snapshot!(printed(r#"import "io"
+type Report = { code: Int }
+impl ToString for Report { fn toString(): String { "code {this.code}" } }
+print("raw text")
+print(42, end = "!")
+print({ count = 2 }, to = io.stderr)
+eprint("done", end = ".")
+print(Report{ code = 7 })
+7"#), @r"
+    stdout:
+    raw text
+    42!code 7
+
+    stderr:
+    { count = 2 }
+    done.
+    value: 7
+    ");
+}
+
+#[test]
+fn printing_accepts_a_writer_implemented_in_the_program() {
+    insta::assert_snapshot!(printed(r#"import Writer from "io"
+type Prefix = { text: String }
+impl Writer for Prefix {
+    fn write(text: String) -> {} { eprint(this.text + text, end = "") }
+}
+print("content", to = Prefix{ text = "note: " })"#), @r"
+    stdout:
+
+    stderr:
+    note: content
+
+    value: {}
+    ");
+}
+
+#[test]
+fn debug_writes_once_from_unordered_code_and_passes_its_value_through() {
+    insta::assert_snapshot!(printed(r#"fn traced(n: Int): Int { debug(n, label = "n") }
+let value = traced(7)
+[value, value, traced(7)]"#), @r"
+    stdout:
+
+    stderr:
+    n: 7
+
+    value: [7, 7, 7]
+    ");
+}
+
 #[test]
 fn integer_arithmetic() {
     values(&[

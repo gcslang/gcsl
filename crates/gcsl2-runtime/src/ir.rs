@@ -75,7 +75,8 @@
 //! result that can fail before it chooses a side, and leaves the rest
 //! lazy.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
 use gcsl2_diagnostics::Span;
 
@@ -98,6 +99,11 @@ impl BodyId {
     /// in a builder, the first fragment's.
     pub const ROOT: BodyId = BodyId(0);
 
+    /// The body at `index` among a fragment's bodies.
+    pub(crate) fn new(index: usize) -> Self {
+        Self(u32::try_from(index).expect("fewer than 2 ** 32 bodies"))
+    }
+
     /// Its position among the bodies, which are numbered in the order they
     /// are begun.
     pub fn index(self) -> usize {
@@ -110,6 +116,11 @@ impl BodyId {
 pub struct FragmentId(u32);
 
 impl FragmentId {
+    /// The fragment at `index` among a program's.
+    pub(crate) fn new(index: usize) -> Self {
+        Self(u32::try_from(index).expect("fewer than 2 ** 32 fragments"))
+    }
+
     /// Its position among the program's fragments.
     pub fn index(self) -> usize {
         self.0 as usize
@@ -125,6 +136,62 @@ impl GlobalId {
     /// Its position in the program's table of globals.
     pub fn index(self) -> usize {
         self.0 as usize
+    }
+}
+
+/// Identifies an operation in a [`Program`]'s table of operations: see
+/// [`Operation`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct OpId(u32);
+
+impl OpId {
+    /// The operation at `index` in a program's table of operations.
+    pub(crate) fn new(index: usize) -> Self {
+        Self(u32::try_from(index).expect("fewer than 2 ** 32 operations"))
+    }
+
+    /// Its position in the program's table of operations.
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// An operation: an `extern fn`, a definition whose body the host
+/// provides. Its body in the program is a [`NodeKind::Operation`] that
+/// reads the body's inputs, so it is called, passed and stored as any
+/// function is; what it says here is what a host's binding is checked
+/// against, when a program is loaded and at each answer.
+///
+/// Types are as they are declared, each type parameter `Any`.
+#[derive(Clone, Debug)]
+pub struct Operation {
+    /// Its name, as a host binds it: the module that declares it, a
+    /// colon, and its dotted name there, as in `"io:Handle.write"`.
+    pub name: Arc<str>,
+    /// Whether it is ordered, written with `->`: an ordered call is issued
+    /// where evaluation reaches it, and an unordered one when its result is
+    /// first needed.
+    pub ordered: bool,
+    /// The types of its parameters, in order, a method's `this` first.
+    pub params: Vec<crate::types::RtType>,
+    /// The type of its result.
+    pub result: crate::types::RtType,
+    /// The members of `Error` it can throw, as written with `throws`: none
+    /// if it cannot throw.
+    pub throws: Vec<crate::types::RtType>,
+}
+
+impl Operation {
+    /// The operation, with its types' declarations numbered as `types`
+    /// gives: see [`Fragment::retabled`].
+    pub fn retabled(&self, types: &[u32]) -> Operation {
+        Operation {
+            name: self.name.clone(),
+            ordered: self.ordered,
+            params: self.params.iter().map(|ty| ty.retabled(types)).collect(),
+            result: self.result.retabled(types),
+            throws: self.throws.iter().map(|ty| ty.retabled(types)).collect(),
+        }
     }
 }
 
@@ -181,6 +248,7 @@ impl SlotRef {
 #[derive(Clone, Debug, Default)]
 pub struct Body {
     inputs: u32,
+    definition: Option<Span>,
     initializers: Vec<NodeId>,
     /// The node a function's body gives its result from; see
     /// [`ProgramBuilder::set_entry`].
@@ -197,6 +265,8 @@ pub struct Body {
     stateful: bool,
     /// For a function's body, how the function is called.
     shape: Option<Arc<CallShape>>,
+    /// The types of positional arguments supplied by a host.
+    host_params: Vec<crate::types::RtType>,
     /// For an instance of a lambda checked at each call, the body that
     /// stands for the lambda, whose captures it shares.
     instance_of: Option<BodyId>,
@@ -220,6 +290,15 @@ pub struct Body {
 }
 
 impl Body {
+    /// The positional parameter types used for host calls.
+    pub fn host_params(&self) -> &[crate::types::RtType] {
+        &self.host_params
+    }
+    /// The name of the definition with this body, if it has one.
+    pub fn definition(&self) -> Option<Span> {
+        self.definition
+    }
+
     /// How many slots a run of the body has.
     pub fn slot_count(&self) -> usize {
         self.inputs as usize + self.initializers.len()
@@ -295,6 +374,12 @@ impl Body {
     /// For a function's body, how the function is called.
     pub fn shape(&self) -> Option<&CallShape> {
         self.shape.as_deref()
+    }
+
+    /// For an instance of a lambda checked at each call, the body that
+    /// stands for the lambda.
+    pub(crate) fn instance_of(&self) -> Option<BodyId> {
+        self.instance_of
     }
 }
 
@@ -1026,6 +1111,20 @@ pub enum NodeKind {
     /// either. The checker makes it for an operation whose operand has the
     /// type `Never`.
     Diverge(Vec<NodeId>),
+    /// A call of an operation, which the host answers: the entry of an
+    /// `extern fn`'s body, given the body's inputs. The inputs are slots,
+    /// not nodes, so that the operation is given them not computed, and
+    /// computes only those its binding needs.
+    ///
+    /// Nothing evaluates it yet: see `docs/design/effects-and-requests.md`,
+    /// step 4.
+    Operation {
+        /// The operation, in the program's table.
+        op: OpId,
+        /// Its arguments, in the order of its parameters: slots of the
+        /// run the node is in, as a body's inputs are.
+        inputs: Vec<SlotRef>,
+    },
 }
 
 impl NodeKind {
@@ -1045,7 +1144,8 @@ impl NodeKind {
             | NodeKind::Unreachable
             | NodeKind::Fail(_)
             | NodeKind::Try(_)
-            | NodeKind::Closure { .. } => (None, None, &[]),
+            | NodeKind::Closure { .. }
+            | NodeKind::Operation { .. } => (None, None, &[]),
             NodeKind::Throw(error, cause) => (Some(*error), *cause, &[]),
             NodeKind::Call { callee, .. } | NodeKind::CallInPlace { callee, .. } => {
                 (Some(*callee), None, &[])
@@ -1107,10 +1207,11 @@ impl NodeKind {
             .chain(extra.iter().copied())
     }
 
-    /// Replaces each type declaration and conversion this one refers to,
-    /// by its place in a table, with the place `types` and `coercions`
-    /// give for it: see [`Fragment::retabled`].
-    fn retable(&mut self, types: &[u32], coercions: &[u32]) {
+    /// Replaces each type declaration, conversion and operation this one
+    /// refers to, by its place in a table, with the place `types`,
+    /// `coercions` and `operations` give for it: see
+    /// [`Fragment::retabled`].
+    fn retable(&mut self, types: &[u32], coercions: &[u32], operations: &[u32]) {
         match self {
             NodeKind::Const(Value::Type(ty)) => *ty = Arc::new(ty.retabled(types)),
             NodeKind::Is(tests, _) => *tests = retabled_tests(tests, types),
@@ -1171,6 +1272,9 @@ impl NodeKind {
             | NodeKind::Guarded(_)
             | NodeKind::Throw(..)
             | NodeKind::Diverge(_) => {}
+            // An operation is numbered in its builder's table: see
+            // [`Part::operations`].
+            NodeKind::Operation { op, .. } => *op = OpId::new(operations[op.index()] as usize),
         }
     }
 
@@ -1187,7 +1291,8 @@ impl NodeKind {
             | NodeKind::Load(_)
             | NodeKind::Global(_)
             | NodeKind::Unreachable
-            | NodeKind::Fail(_) => {}
+            | NodeKind::Fail(_)
+            | NodeKind::Operation { .. } => {}
             NodeKind::Neg(_, a)
             | NodeKind::IntToFloat(a)
             | NodeKind::SpreadItems(a)
@@ -1306,30 +1411,41 @@ impl Fragment {
         &self.bodies[id.index()]
     }
 
+    /// How many bodies it has.
+    pub(crate) fn body_count(&self) -> usize {
+        self.bodies.len()
+    }
+
     /// Whether node `id`'s value, computed in full, can fail.
     pub fn node_fails(&self, id: NodeId) -> bool {
         self.fails[id.0 as usize]
     }
 
     /// A copy of it whose code refers to the program's tables of type
-    /// declarations and conversions, where it referred to tables of its
-    /// own: each type declaration numbered `n` in its own is numbered
-    /// `types[n]`, and each conversion `coercions[n]`. A fragment built
-    /// apart that has tables of its own is linked into a program so: see
-    /// [`Part::uses_tables`].
+    /// declarations, conversions and operations, where it referred to
+    /// tables of its own: each type declaration numbered `n` in its own is
+    /// numbered `types[n]`, each conversion `coercions[n]`, and each
+    /// operation `operations[n]`. A fragment built apart that has tables of
+    /// its own is linked into a program so: see [`Part::uses_tables`].
     ///
     /// # Panics
     ///
-    /// If its code refers to a place that `types` or `coercions` does not
-    /// give.
-    pub fn retabled(&self, types: &[u32], coercions: &[u32]) -> Fragment {
+    /// If its code refers to a place that `types`, `coercions` or
+    /// `operations` does not give.
+    pub fn retabled(&self, types: &[u32], coercions: &[u32], operations: &[u32]) -> Fragment {
         let mut nodes = self.nodes.clone();
         for node in &mut nodes {
-            node.kind.retable(types, coercions);
+            node.kind.retable(types, coercions, operations);
+        }
+        let mut bodies = self.bodies.clone();
+        for body in &mut bodies {
+            for ty in &mut body.host_params {
+                *ty = ty.retabled(types);
+            }
         }
         Fragment {
             nodes,
-            bodies: self.bodies.clone(),
+            bodies,
             fails: self.fails.clone(),
         }
     }
@@ -1451,9 +1567,16 @@ pub struct Program {
     links: Vec<Box<[GlobalId]>>,
     entry: FragmentId,
     root: NodeId,
+    /// A specialization whose instance belongs to another fragment.
+    specialization_fragments: HashMap<(FragmentId, NodeId), FragmentId>,
+    compares_callables: OnceLock<bool>,
     globals: Vec<Global>,
     coercions: Vec<Coercion>,
     types: Vec<crate::types::TypeDef>,
+    /// The operations its code calls, which [`NodeKind::Operation`]
+    /// refers to.
+    operations: Vec<Operation>,
+    pure_operation: Option<OpId>,
     /// The number of the prelude's `Error`, whose members the language's
     /// own failures are.
     error_family: Option<u64>,
@@ -1463,6 +1586,35 @@ pub struct Program {
 }
 
 impl Program {
+    /// Records the bundled debug operation, which is a pass-through
+    /// when used with the host that answers nothing.
+    pub fn set_pure_operation(&mut self, index: usize) {
+        self.pure_operation = Some(OpId::new(index));
+    }
+
+    pub(crate) fn operation_needs_host(&self, op: OpId) -> bool {
+        self.pure_operation != Some(op)
+    }
+
+    /// Whether the evaluator can compare arbitrary values, including
+    /// callables in a container. Such comparisons use made identities.
+    pub(crate) fn can_compare_callables(&self) -> bool {
+        *self.compares_callables.get_or_init(|| {
+            self.fragments.iter().any(|fragment| {
+                fragment.nodes.iter().any(|node| {
+                    matches!(
+                        node.kind,
+                        NodeKind::Compare(_, CmpKind::Deep, ..)
+                            | NodeKind::Contains {
+                                kind: ContainsKind::Item,
+                                ..
+                            }
+                    )
+                })
+            })
+        })
+    }
+
     /// The fragment whose root node gives the program's value.
     pub fn entry(&self) -> FragmentId {
         self.entry
@@ -1472,6 +1624,13 @@ impl Program {
     /// [`BodyId::ROOT`].
     pub fn root(&self) -> NodeId {
         self.root
+    }
+
+    pub(crate) fn specialization_fragment(&self, fragment: FragmentId, node: NodeId) -> FragmentId {
+        self.specialization_fragments
+            .get(&(fragment, node))
+            .copied()
+            .unwrap_or(fragment)
     }
 
     /// The fragment `id` identifies.
@@ -1531,6 +1690,35 @@ impl Program {
         &self.types[index as usize]
     }
 
+    /// The type declarations of the table, each at its index.
+    pub(crate) fn type_defs(&self) -> &[crate::types::TypeDef] {
+        &self.types
+    }
+
+    /// The operation `id` identifies in the table.
+    pub fn operation(&self, id: OpId) -> &Operation {
+        &self.operations[id.index()]
+    }
+
+    /// How many operations the table holds.
+    pub fn operation_count(&self) -> usize {
+        self.operations.len()
+    }
+
+    /// The operations of the table, each at its [`OpId`]'s index.
+    pub fn operations(&self) -> &[Operation] {
+        &self.operations
+    }
+
+    /// Gives an operation the name its host binds it by.
+    ///
+    /// # Panics
+    ///
+    /// If the position is outside the operation table.
+    pub fn name_operation(&mut self, index: usize, name: Arc<str>) {
+        self.operations[index].name = name;
+    }
+
     /// The number of the prelude's `Error`, if the program has one.
     pub fn error_family(&self) -> Option<u64> {
         self.error_family
@@ -1553,9 +1741,18 @@ pub struct Part {
     globals: usize,
     coercions: Vec<Coercion>,
     types: Vec<crate::types::TypeDef>,
+    operations: Vec<Operation>,
 }
 
 impl Part {
+    /// The operations its own table holds, which its code refers to by
+    /// their places there, with their types numbered in its own table of
+    /// type declarations. A program that links it puts each in its own
+    /// table, and renumbers its code as [`Fragment::retabled`] does.
+    pub fn operations(&self) -> &[Operation] {
+        &self.operations
+    }
+
     /// Its fragment.
     pub fn fragment(&self) -> &Arc<Fragment> {
         &self.fragment
@@ -1567,11 +1764,11 @@ impl Part {
         self.globals
     }
 
-    /// Whether its code refers to its own tables of type declarations or
-    /// conversions, which a program it is linked into does not have: it is
-    /// then linked as [`Fragment::retabled`] renumbers it.
+    /// Whether its code refers to its own tables of type declarations,
+    /// conversions or operations, which a program it is linked into does
+    /// not have: it is then linked as [`Fragment::retabled`] renumbers it.
     pub fn uses_tables(&self) -> bool {
-        !self.types.is_empty() || !self.coercions.is_empty()
+        !self.types.is_empty() || !self.coercions.is_empty() || !self.operations.is_empty()
     }
 
     /// How many type declarations, and how many conversions, its own
@@ -1670,6 +1867,8 @@ pub struct ProgramBuilder {
     coercions: Vec<Coercion>,
     /// The type declarations that types as values refer to.
     types: Vec<crate::types::TypeDef>,
+    /// The operations [`NodeKind::Operation`] refers to.
+    operations: Vec<Operation>,
     /// Whether each node's value, computed in full, can fail.
     fails: Vec<bool>,
     error_family: Option<u64>,
@@ -1692,6 +1891,7 @@ impl Default for ProgramBuilder {
             open: vec![BodyId::ROOT],
             coercions: Vec::new(),
             types: Vec::new(),
+            operations: Vec::new(),
             fails: Vec::new(),
             error_family: None,
             message: None,
@@ -1768,6 +1968,15 @@ impl ProgramBuilder {
                     self.check_slot(*slot);
                 }
                 self.check_slot(*state);
+            }
+            NodeKind::Operation { op, inputs } => {
+                assert!(
+                    op.index() < self.operations.len(),
+                    "an operation is added to the table first"
+                );
+                for slot in inputs {
+                    self.check_slot(*slot);
+                }
             }
             NodeKind::Closure {
                 this: Some(this), ..
@@ -2227,6 +2436,11 @@ impl ProgramBuilder {
         self.bodies[body.index()].entry_node = Some(node);
     }
 
+    /// Records the source location of a definition with this body.
+    pub fn set_definition(&mut self, body: BodyId, span: Span) {
+        self.bodies[body.index()].definition = Some(span);
+    }
+
     /// Makes input `input` of the current body one that can be left out,
     /// taking the value of `slot` then. A default is computed in the run it
     /// is needed in, so it can read the inputs before it.
@@ -2335,6 +2549,23 @@ impl ProgramBuilder {
         self.coercions[index as usize] = coercion;
     }
 
+    /// Adds an operation to the table, for [`NodeKind::Operation`] to
+    /// call, and returns its identifier.
+    ///
+    /// # Panics
+    ///
+    /// If the table has `u32::MAX` operations.
+    pub fn add_operation(&mut self, operation: Operation) -> OpId {
+        let id = OpId(u32::try_from(self.operations.len()).expect("fewer than 2 ** 32 operations"));
+        self.operations.push(operation);
+        id
+    }
+
+    /// The operation `id` identifies in the table.
+    pub fn operation(&self, id: OpId) -> &Operation {
+        &self.operations[id.index()]
+    }
+
     /// How many bodies there are.
     pub fn body_count(&self) -> usize {
         self.bodies.len()
@@ -2344,6 +2575,11 @@ impl ProgramBuilder {
     /// of its type.
     pub fn set_shape(&mut self, body: BodyId, shape: Arc<CallShape>) {
         self.bodies[body.index()].shape = Some(shape);
+    }
+
+    /// Records the types of positional arguments for a host call.
+    pub fn set_host_params(&mut self, body: BodyId, params: Vec<crate::types::RtType>) {
+        self.bodies[body.index()].host_params = params;
     }
 
     /// Makes the current body a lambda that changes its caller's
@@ -2438,6 +2674,7 @@ impl ProgramBuilder {
             mut fragments,
             coercions,
             types,
+            operations,
             ..
         } = self.finish(root);
         Some(Part {
@@ -2445,6 +2682,7 @@ impl ProgramBuilder {
             globals,
             coercions,
             types,
+            operations,
         })
     }
 
@@ -2539,14 +2777,24 @@ impl ProgramBuilder {
         // fragment's nodes are made room for when the first is moved, so
         // that the room can be what chunks before it let go.
         let owners = self.node_bodies.iter().zip(self.fails);
-        for (mut made, (owner, fails)) in self.nodes.into_iter().flatten().zip(owners) {
+        let mut specialization_fragments = HashMap::new();
+        for (index, (mut made, (owner, fails))) in
+            self.nodes.into_iter().flatten().zip(owners).enumerate()
+        {
+            let fragment = fragment_of(*owner);
             if !one {
+                if let NodeKind::Specialize { body: instance, .. } = &made.kind {
+                    let home = fragment_of(*instance);
+                    if home != fragment {
+                        specialization_fragments
+                            .insert((fragment, NodeId(local_nodes[index])), home);
+                    }
+                }
                 made.kind.renumber(&node, &body);
             }
-            let fragment = fragment_of(*owner).index();
-            let into = &mut fragments[fragment];
+            let into = &mut fragments[fragment.index()];
             if into.nodes.capacity() == 0 {
-                let count = counts[fragment].0 as usize;
+                let count = counts[fragment.index()].0 as usize;
                 into.nodes.reserve_exact(count);
                 into.fails.reserve_exact(count);
             }
@@ -2627,9 +2875,13 @@ impl ProgramBuilder {
             links,
             entry: fragment_of(root_body),
             root,
+            specialization_fragments,
+            compares_callables: OnceLock::new(),
             globals,
             coercions: self.coercions,
             types: self.types,
+            operations: self.operations,
+            pure_operation: None,
             error_family: self.error_family,
             message,
         }
@@ -2787,6 +3039,7 @@ impl ProgramBuilder {
                     slots.extend(args.iter().flatten());
                     slots.push(*state);
                 }
+                NodeKind::Operation { inputs, .. } => slots.extend(inputs),
                 _ => {}
             }
             stack.extend(kind.operands());

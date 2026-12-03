@@ -30,8 +30,8 @@ use gcsl2_diagnostics::{Diagnostic, FileId, SourceMap};
 use gcsl2_engine::Jobs;
 
 use crate::files::{self, Entries, Env, Front, Phases, Source, Text};
-use crate::host::{DirEntry, Host, Options, normalize};
-use crate::units::FindModule;
+use crate::host::{DirEntry, Files, Options, normalize};
+use crate::units::{FindModule, ReplaceStandard};
 use crate::{Analysis, CheckedFile, CheckedModule, Target, checked, load};
 
 /// A module, or a file, kept open by a tool: an engine of questions that
@@ -71,7 +71,7 @@ pub struct Session {
 impl Session {
     /// A session over the files of `host`, with `options`, which has read
     /// nothing yet.
-    pub fn new(host: Arc<dyn Host>, options: &Options) -> Self {
+    pub fn new(host: Arc<dyn Files>, options: &Options) -> Self {
         let overlay = Arc::new(Overlay::new(host, true));
         let env = Env::new(overlay.clone(), options.clone(), &SourceMap::new());
         Self {
@@ -84,9 +84,19 @@ impl Session {
     /// A session to be used once, by a one-shot function, whose files are
     /// to be added to `sources`, after those it holds: it records nothing
     /// for edits, since it is told of none.
-    pub(crate) fn once(host: Arc<dyn Host>, options: &Options, sources: &SourceMap) -> Self {
+    pub(crate) fn once(host: Arc<dyn Files>, options: &Options, sources: &SourceMap) -> Self {
+        Self::one_request(host, options, sources, false)
+    }
+
+    pub(crate) fn one_request(
+        host: Arc<dyn Files>,
+        options: &Options,
+        sources: &SourceMap,
+        standard_host_only: bool,
+    ) -> Self {
         let overlay = Arc::new(Overlay::new(host, false));
-        let env = Env::new(overlay.clone(), options.clone(), sources);
+        let mut env = Env::new(overlay.clone(), options.clone(), sources);
+        env.standard_host_only = standard_host_only;
         Self {
             front: Front::new(env),
             overlay,
@@ -147,6 +157,7 @@ impl Session {
         }
         self.invalidate_dirs_above(&path);
         self.front.invalidate_all::<FindModule>();
+        self.front.invalidate_all::<ReplaceStandard>();
     }
 
     /// Invalidates the listing of each directory above `path` that has
@@ -197,7 +208,7 @@ impl Session {
     ///
     /// If the file at `path` cannot be read.
     pub fn check_file(&mut self, jobs: &dyn Jobs, path: &Path) -> io::Result<CheckedFile> {
-        let checked = self.file_checked(jobs, path, false);
+        let checked = self.file_checked(jobs, path, false, None);
         self.sources = Arc::new(self.snapshot());
         let checked = checked?;
         Ok(CheckedFile {
@@ -233,7 +244,7 @@ impl Session {
     ///
     /// If the file at `path` cannot be read.
     pub fn analyze_file(&mut self, jobs: &dyn Jobs, path: &Path) -> io::Result<Arc<Analysis>> {
-        let checked = self.file_checked(jobs, path, true);
+        let checked = self.file_checked(jobs, path, true, None);
         self.sources = Arc::new(self.snapshot());
         let checked = checked?;
         Ok(Arc::new(Analysis::new(
@@ -338,6 +349,10 @@ impl Session {
         files::add_files(&self.front, sources);
     }
 
+    pub(crate) fn paths(&self) -> std::collections::HashMap<FileId, PathBuf> {
+        self.front.env().paths()
+    }
+
     /// Loads and checks the program that running the file at `path` would
     /// run, as [`run_file_with`](crate::run_file_with) and
     /// [`check_file`](crate::check_file) do, recording what checking
@@ -347,10 +362,33 @@ impl Session {
         jobs: &dyn Jobs,
         path: &Path,
         analyze: bool,
+        module_name: Option<&str>,
     ) -> io::Result<FileChecked> {
-        let mut phases = Phases::start();
+        let phases = Phases::start();
+        let loaded = load::load(&self.front, jobs, path, module_name)?;
+        Ok(self.check_loaded(jobs, loaded, analyze, phases))
+    }
+
+    pub(crate) fn text_checked(
+        &mut self,
+        jobs: &dyn Jobs,
+        name: &str,
+        text: &str,
+        module_name: Option<&str>,
+    ) -> FileChecked {
+        let phases = Phases::start();
+        let loaded = load::load_text(&mut self.front, jobs, name, text, module_name);
+        self.check_loaded(jobs, loaded, false, phases)
+    }
+
+    fn check_loaded(
+        &mut self,
+        jobs: &dyn Jobs,
+        loaded: load::Loaded,
+        analyze: bool,
+        mut phases: Phases,
+    ) -> FileChecked {
         let front = &mut self.front;
-        let loaded = load::load(front, jobs, path)?;
         let (prelude_file, prelude) = files::language_prelude(front);
         let mut diagnostics = loaded.diagnostics;
         for (_, unit) in loaded.modules.units() {
@@ -375,13 +413,20 @@ impl Session {
         order.push(prelude_file);
         diagnostics.extend(checked.diagnostics);
         crate::sort_diagnostics(&mut diagnostics, &order);
-        Ok(FileChecked {
+        FileChecked {
             path: loaded.path,
+            order,
             diagnostics,
             program: checked.program,
+            root_type: checked.root_type,
+            #[cfg(test)]
+            ty: checked.ty,
+            host_declarations: checked.host_declarations,
+            externs: checked.externs,
+            operations: checked.operations,
             facts: checked.facts,
-            _request: (declared, answers),
-        })
+            _request: Some((declared, answers)),
+        }
     }
 
     /// Checks a module as [`check_module`](crate::check_module) does, and
@@ -434,15 +479,28 @@ impl Session {
     }
 }
 
+type CheckedRequest = (
+    Arc<gcsl2_check::Declared>,
+    std::collections::HashMap<gcsl2_check::Definition, Arc<gcsl2_check::CheckedDefinition>>,
+);
+
 /// A file's program, loaded and checked: what
 /// [`Session::file_checked`] gives.
 pub(crate) struct FileChecked {
     /// The file's path, normalized.
     pub(crate) path: PathBuf,
+    /// Files in the order they were loaded.
+    pub(crate) order: Vec<FileId>,
     /// The problems found, in the order they are shown.
     pub(crate) diagnostics: Vec<Diagnostic>,
     /// The program, if it could be built.
     pub(crate) program: Option<gcsl2_runtime::ir::Program>,
+    pub(crate) root_type: gcsl2_runtime::types::RtType,
+    #[cfg(test)]
+    pub(crate) ty: gcsl2_check::Ty,
+    pub(crate) host_declarations: Vec<gcsl2_check::HostDeclaration>,
+    pub(crate) externs: Vec<gcsl2_check::ExternUse>,
+    pub(crate) operations: Vec<gcsl2_diagnostics::Span>,
     /// What checking learned, if the request recorded it.
     pub(crate) facts: Option<ProgramFacts>,
     /// What the request declared and its answers, which a run lets go only
@@ -450,10 +508,7 @@ pub(crate) struct FileChecked {
     /// made a run of 3,000 directories 2.5% slower, though it does no more
     /// work, most likely because the program then ran in memory just freed
     /// rather than in new.
-    pub(crate) _request: (
-        Arc<gcsl2_check::Declared>,
-        std::collections::HashMap<gcsl2_check::Definition, Arc<gcsl2_check::CheckedDefinition>>,
-    ),
+    pub(crate) _request: Option<CheckedRequest>,
 }
 
 /// The sizes of the strongly connected components of the graph whose
@@ -536,7 +591,7 @@ fn from(path: &Path) -> (Bound<&Path>, Bound<&Path>) {
 /// at a path invalidates what was read there. A session used once records
 /// nothing, and has no text given.
 struct Overlay {
-    host: Arc<dyn Host>,
+    host: Arc<dyn Files>,
     /// Whether it records what is read.
     recording: bool,
     /// The text given for each file, by its path.
@@ -552,7 +607,7 @@ struct Read {
 }
 
 impl Overlay {
-    fn new(host: Arc<dyn Host>, recording: bool) -> Self {
+    fn new(host: Arc<dyn Files>, recording: bool) -> Self {
         Self {
             host,
             recording,
@@ -579,7 +634,7 @@ impl Overlay {
     }
 }
 
-impl Host for Overlay {
+impl Files for Overlay {
     fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
         if !self.recording {
             return self.host.read_dir(path);
@@ -636,6 +691,10 @@ impl Host for Overlay {
 
     fn find_module(&self, name: &str, importer: Option<&Path>) -> Option<PathBuf> {
         self.host.find_module(name, importer)
+    }
+
+    fn replace_standard(&self, name: &str) -> Option<PathBuf> {
+        self.host.replace_standard(name)
     }
 
     fn display(&self, path: &Path) -> String {

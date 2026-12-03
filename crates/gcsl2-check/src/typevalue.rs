@@ -31,6 +31,35 @@ use crate::{Checker, Ty, Typed};
 type Params = HashMap<DeclId, u32>;
 
 impl Checker<'_> {
+    /// A type's runtime name, including the module that declares it.
+    fn runtime_type_name(&self, def: &crate::TypeDef) -> Arc<str> {
+        let name = shown_name(&def.name);
+        let declaration = match def.id() {
+            crate::DeclId::At(span, _) | crate::DeclId::Member(span, _) => span.file,
+        };
+        let module = self
+            .modules
+            .unit_of(declaration)
+            .and_then(|unit| self.modules.module_name(unit))
+            .or_else(|| {
+                self._declared
+                    .as_ref()
+                    .filter(|declared| declared.file == declaration)
+                    .map(|_| "prelude")
+            });
+        module.map_or_else(
+            || Arc::from(name.as_str()),
+            |module| format!("{module}:{name}").into(),
+        )
+    }
+
+    /// A value's mark, with its declaration's runtime name.
+    pub(crate) fn runtime_mark(&self, named: &NamedTy) -> gcsl2_runtime::Mark {
+        let mut mark = named.mark();
+        mark.shown = self.runtime_type_name(&named.def);
+        mark
+    }
+
     /// `ty` as a value, at `span`: a constant, whose type is the one type
     /// `ty`. An error, having reported it, if `ty` cannot be kept while the
     /// program runs.
@@ -118,7 +147,7 @@ impl Checker<'_> {
                 RtType::Implicit(Arc::new(RtImplicit {
                     family,
                     mark: named.mark().id,
-                    name: shown_name(&named.def.name).into(),
+                    name: self.runtime_type_name(&named.def),
                     payload: each(self, named.payload())?,
                 }))
             }
@@ -154,6 +183,7 @@ impl Checker<'_> {
                 TypeDefKind::Distinct(NamedTy::new(def.clone(), Vec::new()).mark().id)
             }
             DefKind::Enum { .. } => TypeDefKind::Enum(def.mark_number()),
+            DefKind::Extern => TypeDefKind::Extern(NamedTy::new(def.clone(), Vec::new()).mark().id),
             DefKind::Member { family, .. } => {
                 let family_index = self.rt_def(family);
                 TypeDefKind::Member {
@@ -163,7 +193,7 @@ impl Checker<'_> {
             }
         };
         let index = self.builder.add_type_def(TypeDef {
-            name: shown_name(&def.name).into(),
+            name: self.runtime_type_name(def),
             kind,
             target: RtType::Any,
         });
@@ -232,7 +262,8 @@ impl Checker<'_> {
         let Some(operand) = expr.operand() else {
             return Typed::ERROR;
         };
-        let typed = self.expr(&operand);
+        // The operand is never run.
+        let (typed, _) = self.unevaluated(|this| this.expr(&operand));
         if typed.ty == Ty::Error {
             return Typed::ERROR;
         }

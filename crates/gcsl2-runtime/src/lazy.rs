@@ -56,17 +56,31 @@
 //! A value whose computation fails remembers its failure: needing it again
 //! gives the same error.
 //!
+//! # Reading a value threads share
+//!
+//! The values of a program's graph are shared by the requests made into
+//! it, on many threads. A computed value is read without taking its lock,
+//! as one load with no write to it, so that threads reading the values
+//! they share do not contend for them: on twelve threads, reading a graph
+//! one shares takes as long as reading a graph of one's own. Its lock is
+//! taken to compute it, and to wait for another thread computing it. See
+//! `docs/design/effects-and-requests.md`, "The cost of sharing values
+//! between threads", for what this costs and what was measured.
+//!
 //! [`Body::captures`]: crate::ir::Body::captures
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use gcsl2_diagnostics::Span;
 
 use crate::error::EvalError;
-use crate::ir::{BodyId, Coercion, Fragment, FragmentId, Slot, SlotRef};
+use crate::identity::Hash;
+use crate::ir::{BodyId, Coercion, FragmentId, OpId, Program, Slot, SlotRef};
+use crate::operation::{LazyValue, Need};
 use crate::value::{Function, Value};
+use crate::value_identity::Origin;
 
 /// A run of a `try`'s body: where failures in the code it runs go while
 /// it is running.
@@ -76,6 +90,48 @@ pub(crate) struct Activation {
     parent: Context,
     /// Whether the `try` is still running, so that it can catch.
     active: AtomicBool,
+    /// The steps of ordered code it catches the failures of that were set
+    /// aside, which it waits for before it finishes.
+    steps: Steps,
+}
+
+/// Steps of ordered code set aside while an ordered call in each was
+/// pending, so that the code after them went on: what a `try`, or a run,
+/// waits for before it finishes, in the order they were set aside, each
+/// with the code that needed it. See [`crate::eval`], "Ordered calls".
+#[derive(Debug, Default)]
+pub(crate) struct Steps {
+    /// Whether there are any, read without the lock.
+    any: AtomicBool,
+    list: Mutex<Vec<(Lazy, Option<Span>)>>,
+}
+
+impl Steps {
+    /// Adds the steps that are still held here, without taking them.
+    pub(crate) fn dependencies(&self, values: &mut Vec<Lazy>) {
+        values.extend(self.lock().iter().map(|(step, _)| step.clone()));
+    }
+    /// Adds `step`, which the code at `need` needed.
+    pub(crate) fn push(&self, step: Lazy, need: Option<Span>) {
+        let mut list = self.lock();
+        list.push((step, need));
+        self.any.store(true, Ordering::Release);
+    }
+
+    /// Takes every step, the first set aside first.
+    pub(crate) fn take(&self) -> Vec<(Lazy, Option<Span>)> {
+        if !self.any.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut list = self.lock();
+        self.any.store(false, Ordering::Release);
+        std::mem::take(&mut *list)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<(Lazy, Option<Span>)>> {
+        // Held only to add or take, which cannot panic, so never poisoned.
+        self.list.lock().expect("a list of steps is never poisoned")
+    }
 }
 
 /// Where code runs: in a run of a `try`'s body, or, if `None`, at the top
@@ -88,12 +144,18 @@ impl Activation {
         Arc::new(Self {
             parent,
             active: AtomicBool::new(true),
+            steps: Steps::default(),
         })
     }
 
     /// The context the `try` ran in.
     pub(crate) fn parent(&self) -> &Context {
         &self.parent
+    }
+
+    /// The steps it waits for before it finishes.
+    pub(crate) fn steps(&self) -> &Steps {
+        &self.steps
     }
 
     /// Records that the `try` has finished, so that it catches nothing
@@ -137,9 +199,21 @@ pub(crate) fn within(context: &Context, activation: &Arc<Activation>) -> bool {
 #[derive(Clone)]
 pub(crate) struct Lazy(Arc<Cell>);
 
+type Contents = Mutex<Vec<(Need, Hash)>>;
+
 /// What a [`Lazy`] shares.
 struct Cell {
+    /// How it is computed, until it has been.
     state: Mutex<State>,
+    /// Its value, once computed, which is read without taking the lock: a
+    /// load, with no write, so that threads reading values they share do
+    /// not contend for them. It is set before the state becomes
+    /// [`State::Done`].
+    done: OnceLock<Value>,
+    /// How the value was made. Kept even when the recipe is gone.
+    made: OnceLock<Origin>,
+    /// The contents at depths a host has actually needed to fingerprint.
+    contents: OnceLock<Box<Contents>>,
     /// Where it was made, which its code runs in.
     context: Context,
     /// Whether computing it in full can fail, as far as the checker knows:
@@ -148,6 +222,8 @@ struct Cell {
 }
 
 pub(crate) enum State {
+    /// The result of the loaded file.
+    Entry,
     /// Not computed: slot `slot` of a run of body `body` of `fragment`,
     /// whose initializer computes it reading `env`, the lazy values of the
     /// slots the initializer can read, in the order the body's captures
@@ -172,6 +248,12 @@ pub(crate) enum State {
         inputs: Vec<Option<Lazy>>,
         span: Span,
     },
+    /// A call a host requests, with arguments still lazy.
+    HostCall {
+        callable: Option<Lazy>,
+        args: Vec<(Lazy, crate::types::RtType)>,
+        span: Span,
+    },
     /// Not computed: `source`, and if that is a function in an object that
     /// is not bound, bound to `object`. Reported at `span`.
     Bind {
@@ -179,12 +261,56 @@ pub(crate) enum State {
         object: Lazy,
         span: Span,
     },
-    /// Being computed, by the code at the span.
-    Running(Span),
-    /// Computed.
-    Done(Value),
+    /// Not issued: the answer of a call of operation `op` with `args`,
+    /// written at `place`. See [`crate::operation`].
+    Operation {
+        op: OpId,
+        args: Box<[LazyValue]>,
+        place: Span,
+    },
+    /// Being computed, by the code at `span`, on the stacks of the run of
+    /// the evaluator `by`, which a thread is running now. A run that needs
+    /// it while it is running here waits, unless that would never end: see
+    /// [`crate::graph`]. `waited` says whether one waits, so that it is
+    /// woken when the value is computed.
+    ///
+    /// `read`, if its work was set aside and taken up again, is where the
+    /// code that took it up needed it, if a trace would say: what needed it
+    /// when its computation began is what the evaluator's `Fill` of it
+    /// records. `doom` is its own failure, once it is found to be a value
+    /// of a cycle: see [`Lazy::doom`].
+    Running {
+        span: Span,
+        by: RunId,
+        waited: bool,
+        read: Option<Option<Span>>,
+        doom: Option<Arc<EvalError>>,
+    },
+    /// Being computed, by the code at the span, whose work was set aside:
+    /// the strand computing it was cut here, and its work is kept, to be
+    /// taken up by the next strand that needs the value. The work's top
+    /// task says what it waits for, if anything: see
+    /// [`crate::eval::Strand`]. `need` is the code that needed it when its
+    /// computation began, if a trace says: whichever strand takes the work
+    /// up, a failure in it has the trace it would have had, had it not
+    /// been set aside. `waited` says whether a run waits for a strand to
+    /// take the work up, so that it is woken when one does; `doom` is its
+    /// failure, if it is a value of a cycle, as for [`State::Running`].
+    Suspended {
+        span: Span,
+        work: Box<crate::eval::Strand>,
+        need: Option<Span>,
+        waited: bool,
+        doom: Option<Arc<EvalError>>,
+    },
+    /// Computed: its value is the cell's.
+    Done,
     /// Computing it failed, with this error, which needing it again gives.
     Failed(Arc<EvalError>),
+    /// The answer of a call that the host answered with this error, which
+    /// each call that needs it throws where it is written, in its own
+    /// context: see [`crate::operation`].
+    Refused(Arc<EvalError>),
 }
 
 impl Drop for State {
@@ -195,18 +321,87 @@ impl Drop for State {
             State::Call { inputs, .. } => {
                 dismantle(std::mem::take(inputs).into_iter().flatten().collect());
             }
+            State::HostCall { callable, args, .. } => {
+                dismantle(
+                    callable
+                        .take()
+                        .into_iter()
+                        .chain(std::mem::take(args).into_iter().map(|(arg, _)| arg))
+                        .collect(),
+                );
+            }
             State::Bind { source, .. } => dismantle(source.take().into_iter().collect()),
-            State::Running(_) | State::Done(_) | State::Failed(_) => {}
+            State::Operation { args, .. } => {
+                dismantle(std::mem::take(args).into_iter().map(|arg| arg.0).collect());
+            }
+            State::Suspended { work, .. } => dismantle(work.take_next()),
+            State::Entry
+            | State::Running { .. }
+            | State::Done
+            | State::Failed(_)
+            | State::Refused(_) => {}
         }
     }
 }
 
+impl State {
+    /// Being computed, by the code at `span`, on the stacks of `by`.
+    pub(crate) fn running(span: Span, by: RunId) -> Self {
+        State::Running {
+            span,
+            by,
+            waited: false,
+            read: None,
+            doom: None,
+        }
+    }
+}
+
+/// Identifies a run of the evaluator: a machine running a strand of a
+/// graph, from when it starts until it stops, on one thread.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct RunId(u64);
+
+impl RunId {
+    /// A run no other has been or will be.
+    pub(crate) fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 impl Lazy {
+    pub(crate) fn host_call(
+        callable: Lazy,
+        args: Vec<(Lazy, crate::types::RtType)>,
+        span: Span,
+    ) -> Self {
+        Self::new(
+            State::HostCall {
+                callable: Some(callable),
+                args,
+                span,
+            },
+            None,
+            true,
+        )
+    }
+    /// A reference that does not keep this value alive.
+    pub(crate) fn downgrade(&self) -> WeakLazy {
+        WeakLazy(Arc::downgrade(&self.0))
+    }
     fn new(state: State, context: Context, fails: bool) -> Self {
+        Self::made(state, OnceLock::new(), context, fails)
+    }
+
+    fn made(state: State, done: OnceLock<Value>, context: Context, fails: bool) -> Self {
         #[cfg(any(test, feature = "count-cells"))]
         count::made();
         Self(Arc::new(Cell {
             state: Mutex::new(state),
+            done,
+            made: OnceLock::new(),
+            contents: OnceLock::new(),
             context,
             fails,
         }))
@@ -241,9 +436,14 @@ impl Lazy {
         Self::done(Value::None)
     }
 
+    /// The loaded file's result, before it is needed.
+    pub(crate) fn entry() -> Self {
+        Self::new(State::Entry, None, true)
+    }
+
     /// A value already computed.
     pub(crate) fn done(value: Value) -> Self {
-        Self::new(State::Done(value), None, false)
+        Self::made(State::Done, OnceLock::from(value), None, false)
     }
 
     /// A call of `function` with `inputs`, made at `span` in `context`, run
@@ -302,17 +502,34 @@ impl Lazy {
         )
     }
 
+    /// The answer of a call of operation `op` with `args`, written at
+    /// `place`, issued when it is first needed. `fails` says whether the
+    /// operation can throw. Its context is the top level: the code that
+    /// computes it only tests the host's answer, and an error answered
+    /// fails each call that needs it in that call's own context.
+    pub(crate) fn operation(op: OpId, args: Box<[LazyValue]>, place: Span, fails: bool) -> Self {
+        Self::new(State::Operation { op, args, place }, None, fails)
+    }
+
     /// Where it was made, which its code runs in.
     pub(crate) fn context(&self) -> &Context {
         &self.0.context
     }
 
+    /// Where it is: which no other lazy value can be while it lives.
+    pub(crate) fn address(&self) -> usize {
+        Arc::as_ptr(&self.0).addr()
+    }
+
     /// Whether computing it can fail, as far as the checker knows: a value
     /// that has failed can, and one computed can only in its parts.
     pub(crate) fn may_fail(&self) -> bool {
+        if self.computed().is_some() {
+            return false;
+        }
         match &*self.lock() {
-            State::Done(_) => false,
-            State::Failed(_) => true,
+            State::Done => false,
+            State::Failed(_) | State::Refused(_) => true,
             _ => self.0.fails,
         }
     }
@@ -332,37 +549,199 @@ impl Lazy {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
+    /// The value, if it has been computed, read without taking the lock.
+    pub(crate) fn computed(&self) -> Option<&Value> {
+        self.0.done.get()
+    }
+
+    pub(crate) fn fingerprint(&self, need: Need) -> Option<Hash> {
+        if need == Need::Lazy
+            && let Some(Origin::Hash(hash)) = self.origin()
+        {
+            return Some(hash);
+        }
+        self.0
+            .contents
+            .get()?
+            .lock()
+            .expect("value fingerprints did not panic")
+            .iter()
+            .find_map(|(depth, hash)| (*depth == need).then_some(*hash))
+    }
+
+    pub(crate) fn keep_fingerprint(&self, need: Need, hash: Hash) -> Hash {
+        if need == Need::Lazy
+            && let Origin::Hash(kept) = self.keep_origin(Origin::Hash(hash))
+        {
+            return kept;
+        }
+        let mut contents = self
+            .0
+            .contents
+            .get_or_init(Box::default)
+            .lock()
+            .expect("value fingerprints did not panic");
+        if let Some((_, kept)) = contents.iter().find(|(depth, _)| *depth == need) {
+            return *kept;
+        }
+        contents.push((need, hash));
+        hash
+    }
+
+    pub(crate) fn origin(&self) -> Option<Origin> {
+        self.0.made.get().copied()
+    }
+
+    pub(crate) fn keep_origin(&self, origin: Origin) -> Origin {
+        *self.0.made.get_or_init(|| origin)
+    }
+
     /// The value, if it has been computed.
     pub(crate) fn value(&self) -> Option<Value> {
+        self.computed().cloned()
+    }
+
+    /// The run computing it, if it is being computed.
+    pub(crate) fn running_by(&self) -> Option<RunId> {
         match &*self.lock() {
-            State::Done(value) => Some(value.clone()),
-            State::Pending { .. }
-            | State::Coerce { .. }
-            | State::Call { .. }
-            | State::Bind { .. }
-            | State::Running(_)
-            | State::Failed(_) => None,
+            State::Running { by, .. } => Some(*by),
+            _ => None,
         }
     }
 
-    /// Records the computed value.
-    pub(crate) fn fill(&self, value: Value) {
-        let mut state = self.lock();
-        debug_assert!(
-            matches!(*state, State::Running(_)),
-            "only a value being computed is filled"
-        );
-        *state = State::Done(value);
+    /// Records that a run waits for it, if `by` is still computing it, so
+    /// that the run is woken when it is computed. Returns whether `by` was.
+    pub(crate) fn wait_on(&self, by: RunId) -> bool {
+        match &mut *self.lock() {
+            State::Running {
+                by: running,
+                waited,
+                ..
+            } if *running == by => {
+                *waited = true;
+                true
+            }
+            _ => false,
+        }
     }
 
-    /// Records that computing it failed with `error`.
-    pub(crate) fn fail(&self, error: Arc<EvalError>) {
+    /// Sets aside `work`, the work of computing it, cut from the strand
+    /// that was computing it, for the next strand that needs it to take up.
+    /// The code at `need` needed it when its computation began. Returns
+    /// whether a run waits for it.
+    pub(crate) fn suspend(&self, work: crate::eval::Strand, need: Option<Span>) -> bool {
         let mut state = self.lock();
-        debug_assert!(
-            matches!(*state, State::Running(_)),
-            "only a value being computed fails"
-        );
-        *state = State::Failed(error);
+        let State::Running {
+            span, waited, doom, ..
+        } = &mut *state
+        else {
+            unreachable!("only a value being computed has work to set aside");
+        };
+        let (span, waited, doom) = (*span, *waited, doom.take());
+        *state = State::Suspended {
+            span,
+            work: Box::new(work),
+            need,
+            waited: false,
+            doom,
+        };
+        waited
+    }
+
+    /// Whether its work is set aside, for a strand to take up; if it is,
+    /// records that a run waits for that, so that the strand that takes it
+    /// up wakes the run.
+    pub(crate) fn wait_taken(&self) -> bool {
+        match &mut *self.lock() {
+            State::Suspended { waited, .. } => {
+                *waited = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Where it is computed, and, if its work was taken up, where the code
+    /// that took it up needed it: if it is being computed.
+    pub(crate) fn running_at(&self) -> Option<(Span, Option<Option<Span>>)> {
+        match &*self.lock() {
+            State::Running { span, read, .. } => Some((*span, *read)),
+            _ => None,
+        }
+    }
+
+    /// Records that it is a value of a cycle, being computed, whose own
+    /// failure is `error`: when its computation is abandoned, it fails with
+    /// that, whatever failure abandons it, and that failure goes on from it.
+    /// So each value of a cycle fails as itself, whichever value of the
+    /// cycle was needed first. A value found in a cycle again keeps the
+    /// failure it was given first.
+    pub(crate) fn doom(&self, error: Arc<EvalError>) {
+        if let State::Running { doom, .. } = &mut *self.lock()
+            && doom.is_none()
+        {
+            *doom = Some(error);
+        }
+    }
+
+    /// Records the computed value. Returns whether a run waits for it.
+    pub(crate) fn fill(&self, value: Value) -> bool {
+        let set = self.0.done.set(value);
+        debug_assert!(set.is_ok(), "a value is computed once");
+        self.finish(State::Done)
+    }
+
+    /// Records that computing it failed with `error`, after `needed` adds
+    /// to `error` what needed it. But a value of a cycle fails with its own
+    /// failure, which replaces `error`, and `needed` is not called: see
+    /// [`Lazy::doom`]. Returns whether a run waits for it.
+    pub(crate) fn fail(&self, error: &mut EvalError, needed: impl FnOnce(&mut EvalError)) -> bool {
+        let mut state = self.lock();
+        let State::Running { waited, doom, .. } = &mut *state else {
+            unreachable!("only a value being computed fails");
+        };
+        let waited = *waited;
+        let failure = match doom.take() {
+            Some(own) => {
+                *error = (*own).clone();
+                own
+            }
+            None => {
+                needed(error);
+                Arc::new(error.clone())
+            }
+        };
+        *state = State::Failed(failure);
+        waited
+    }
+
+    /// Records that the call whose answer it is was answered with `error`,
+    /// which each call that needs it throws. Returns whether a run waits
+    /// for it.
+    pub(crate) fn refuse(&self, error: Arc<EvalError>) -> bool {
+        self.finish(State::Refused(error))
+    }
+
+    /// Replaces the state of a value being computed with `state`, and
+    /// returns whether a run waits for it.
+    fn finish(&self, state: State) -> bool {
+        let mut old = self.lock();
+        let State::Running { waited, .. } = *old else {
+            unreachable!("only a value being computed is finished");
+        };
+        *old = state;
+        waited
+    }
+}
+
+/// A reference to a graph-owned value that a pending answer can hold
+/// without forming a reference cycle.
+#[derive(Clone, Debug)]
+pub(crate) struct WeakLazy(Weak<Cell>);
+
+impl WeakLazy {
+    pub(crate) fn upgrade(&self) -> Option<Lazy> {
+        self.0.upgrade().map(Lazy)
     }
 }
 
@@ -375,14 +754,22 @@ impl Drop for Cell {
 
 impl fmt::Debug for Lazy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(value) = self.computed() {
+            return write!(f, "Lazy({value:?})");
+        }
         match self.0.state.try_lock().as_deref() {
-            Ok(State::Done(value)) => write!(f, "Lazy({value:?})"),
+            Ok(State::Entry) => f.write_str("Lazy(entry)"),
+            Ok(State::Done) => f.write_str("Lazy(done)"),
             Ok(State::Pending { slot, .. }) => write!(f, "Lazy(pending {slot:?})"),
             Ok(State::Coerce { .. }) => f.write_str("Lazy(converting)"),
             Ok(State::Call { .. }) => f.write_str("Lazy(call)"),
+            Ok(State::HostCall { .. }) => f.write_str("Lazy(host call)"),
             Ok(State::Bind { .. }) => f.write_str("Lazy(binding)"),
-            Ok(State::Running(_)) => f.write_str("Lazy(running)"),
+            Ok(State::Operation { .. }) => f.write_str("Lazy(not issued)"),
+            Ok(State::Running { .. }) => f.write_str("Lazy(running)"),
+            Ok(State::Suspended { .. }) => f.write_str("Lazy(suspended)"),
             Ok(State::Failed(_)) => f.write_str("Lazy(failed)"),
+            Ok(State::Refused(_)) => f.write_str("Lazy(refused)"),
             Err(_) => f.write_str("Lazy(locked)"),
         }
     }
@@ -392,13 +779,18 @@ impl fmt::Debug for Lazy {
 /// nested however deeply, or a chain of pending values however long,
 /// cannot overflow the stack. Each lazy value that only these hold has what
 /// it holds taken out before it is dropped, so that its own `drop` has
-/// nothing to do: a computed object's fields, a computed list's items, or
-/// a pending value's environment.
+/// nothing to do: a computed object's fields, a computed list's items, a
+/// pending value's environment, or the value the work of a suspended value
+/// needs next, which a chain of suspended values holds each by the one
+/// before.
 pub(crate) fn dismantle(mut values: Vec<Lazy>) {
     while let Some(value) = values.pop() {
         let Ok(mut cell) = Arc::try_unwrap(value.0) else {
             continue;
         };
+        if let Some(value) = cell.done.take() {
+            values.extend(value.into_parts());
+        }
         let state = cell
             .state
             .get_mut()
@@ -409,29 +801,62 @@ pub(crate) fn dismantle(mut values: Vec<Lazy>) {
             State::Call { inputs, .. } => {
                 values.extend(std::mem::take(inputs).into_iter().flatten())
             }
-            State::Bind { source, .. } => values.extend(source.take()),
-            State::Done(value) => {
-                values.extend(std::mem::replace(value, Value::None).into_parts());
+            State::HostCall { callable, args, .. } => {
+                values.extend(callable.take());
+                values.extend(std::mem::take(args).into_iter().map(|(arg, _)| arg));
             }
-            State::Running(_) | State::Failed(_) => {}
+            State::Bind { source, .. } => values.extend(source.take()),
+            State::Operation { args, .. } => {
+                values.extend(std::mem::take(args).into_iter().map(|arg| arg.0));
+            }
+            State::Suspended { work, .. } => values.extend(work.take_next()),
+            State::Entry
+            | State::Done
+            | State::Running { .. }
+            | State::Failed(_)
+            | State::Refused(_) => {}
         }
     }
 }
 
 /// The slots code can read while it runs: the lazy values of the slots
-/// `captures` lists, in the same order. The code is that of `fragment`,
-/// `code`.
-pub(crate) struct Env<'p> {
+/// its captures list, in the same order. The code is `code` of body `body`
+/// of `fragment`.
+///
+/// It names its code rather than borrowing it, so that it can be kept
+/// past one run of the evaluator, as the work of a value that waits is:
+/// what it reads is found in the program the code is run with.
+pub(crate) struct Env {
     pub(crate) fragment: FragmentId,
-    pub(crate) code: &'p Fragment,
-    pub(crate) captures: &'p [SlotRef],
+    pub(crate) body: BodyId,
+    pub(crate) code: Code,
     pub(crate) values: Box<[Lazy]>,
 }
 
-impl Env<'_> {
-    /// The lazy value in `slot`, which must be one the code can read.
-    pub(crate) fn slot(&self, slot: SlotRef) -> &Lazy {
-        lookup(self.captures, &self.values, slot)
+/// Which code of a body an [`Env`] is for.
+#[derive(Clone, Copy)]
+pub(crate) enum Code {
+    /// Its entry node: the program's root, a loop's control, or a
+    /// function's result.
+    Entry,
+    /// The initializer of a slot.
+    Initializer(Slot),
+}
+
+impl Env {
+    /// The slots its code can read, as `program` lists them.
+    pub(crate) fn captures<'p>(&self, program: &'p Program) -> &'p [SlotRef] {
+        let body = program.fragment(self.fragment).body(self.body);
+        match self.code {
+            Code::Entry => body.entry_captures(),
+            Code::Initializer(slot) => body.captures(slot),
+        }
+    }
+
+    /// The lazy value in `slot`, which must be one the code can read, as
+    /// `program` lists them.
+    pub(crate) fn slot(&self, program: &Program, slot: SlotRef) -> &Lazy {
+        lookup(self.captures(program), &self.values, slot)
     }
 }
 
@@ -474,6 +899,13 @@ pub(crate) fn capture(
 
 /// Counts of lazy values on this thread, for measuring how much an
 /// evaluation keeps.
+///
+/// Each thread counts the values it makes and the values it frees, so that
+/// counting costs no more than on one thread. A value made on one thread
+/// can be freed on another, as when threads share a graph: the counts then
+/// tell how many are alive only summed over every thread that made or
+/// freed one, with wrapping arithmetic, since one thread's count can fall
+/// below zero. [`peak`] means nothing on a thread whose count has.
 #[cfg(any(test, feature = "count-cells"))]
 pub mod count {
     use std::cell::Cell;
@@ -485,29 +917,56 @@ pub mod count {
 
     pub(super) fn made() {
         LIVE.with(|live| {
-            let now = live.get() + 1;
+            let now = live.get().wrapping_add(1);
             live.set(now);
             PEAK.with(|peak| peak.set(peak.get().max(now)));
         });
     }
 
     pub(super) fn freed() {
-        LIVE.with(|live| live.set(live.get() - 1));
+        LIVE.with(|live| live.set(live.get().wrapping_sub(1)));
     }
 
-    /// How many lazy values made on this thread are alive.
+    /// How many lazy values made on this thread are alive, less those made
+    /// on other threads that this thread has freed: see [the module
+    /// documentation](self).
     pub fn live() -> usize {
         LIVE.with(Cell::get)
     }
 
     /// The most lazy values made on this thread that were alive at once
     /// since [`reset_peak`].
+    #[cfg(feature = "count-cells")]
     pub fn peak() -> usize {
         PEAK.with(Cell::get)
     }
 
     /// Starts measuring [`peak`] again from now.
+    #[cfg(feature = "count-cells")]
     pub fn reset_peak() {
         PEAK.with(|peak| peak.set(live()));
+    }
+
+    /// Takes this thread's count since it was `before` back to `before`,
+    /// and returns what it took, for a thread that did work for another
+    /// to give the other, with [`give`].
+    #[cfg(feature = "cut-check")]
+    pub(crate) fn take_since(before: usize) -> usize {
+        let taken = live().wrapping_sub(before);
+        LIVE.with(|live| live.set(before));
+        taken
+    }
+
+    /// Adds `taken`, what [`take_since`] took on a thread that did work for
+    /// this one, to this thread's count. The peak counts it as alive at
+    /// once, after the work: what was alive at once during the work, on the
+    /// other thread, is not seen.
+    #[cfg(feature = "cut-check")]
+    pub(crate) fn give(taken: usize) {
+        LIVE.with(|live| {
+            let now = live.get().wrapping_add(taken);
+            live.set(now);
+            PEAK.with(|peak| peak.set(peak.get().max(now)));
+        });
     }
 }

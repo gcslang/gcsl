@@ -30,7 +30,7 @@ const ROUNDS: usize = 4;
 type Form = (&'static str, fn(usize) -> String);
 
 /// Each form, with an input of `n` of whatever it repeats.
-const FORMS: [Form; 33] = [
+const FORMS: [Form; 35] = [
     ("comments after brackets never closed", |n| {
         format!("{}{}fn g() {{ 1 }}", "f(".repeat(400), "# c\n".repeat(n))
     }),
@@ -75,6 +75,12 @@ const FORMS: [Form; 33] = [
         format!("let x: Int{} = 1", " ?".repeat(n))
     }),
     ("functions with effects", |n| "fn f() -> { 1 }\n".repeat(n)),
+    ("`extern` declarations", |n| {
+        "extern fn f() -> {}\nextern type T\n".repeat(n)
+    }),
+    ("traits' members that give `{}`", |n| {
+        format!("type T = trait {{ {}}}", "fn f() -> {}; ".repeat(n))
+    }),
     ("operators", |n| vec!["x"; n].join(" + ")),
     ("comparisons", |n| vec!["x"; n].join(" < ")),
     ("arguments", |n| format!("f({})", "1, ".repeat(n))),

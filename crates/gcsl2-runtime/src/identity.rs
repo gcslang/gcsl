@@ -1,0 +1,1745 @@
+//! Identity: what identifies code, by how it is made.
+//!
+//! The contract between language and host says that a definition's
+//! identity does not change with comments, formatting, or unrelated code in
+//! its file, is the same across processes and machines, and is computed
+//! from the checked form of that one definition, so that a host can cache
+//! on it. See `docs/design/effects-and-requests.md`, "Identity".
+//!
+//! # What is hashed
+//!
+//! The identity of a body of code, or of the value a slot of one holds, is
+//! a hash of an encoding of its nodes, followed by their structure from
+//! the body's entry and its slots' initializers, never by the numbers the
+//! checker gave nodes, bodies or globals. Nothing in it is a place in the
+//! source.
+//!
+//! - **What code reads from outside it is encoded by that thing's
+//!   identity**: a global, or a slot of a body around it, by the identity
+//!   of the slot's initializer, both the same way, so that a definition
+//!   read through a global and one read from a slot around it agree. So a
+//!   change to what code calls, or to a value it captures, changes its
+//!   identity, and moving or adding unrelated declarations, which only
+//!   renumbers the slots and globals around it, does not. A slot that only
+//!   makes a function is encoded as that function, its name and its body's
+//!   identity, and so is every function made, wherever its body was
+//!   made: so a definition checked apart, which reads another through a
+//!   global holding its function, and one checked in place, which makes
+//!   the other's function where it refers to it, agree.
+//! - **A body made inside code**, a function's, a loop's or a `try`'s, is
+//!   encoded by its identity too, which encodes each of its slots, by its
+//!   number, and its entry. A slot of a body is numbered by where it is
+//!   written in that body, which is that body's own structure.
+//! - **Code that needs itself**, a function that calls itself, or two that
+//!   call each other, is found while its identity is being found. Such a
+//!   reference is encoded as how far back, among the things being found,
+//!   it points. So each thing's identity is found from itself, whichever
+//!   was asked for first; one found on the way to another, which refers
+//!   to something further back, is not kept, since it depends on where the
+//!   search began.
+//! - **Types are encoded by their names as written and their meanings**,
+//!   a type that refers to itself once in each encoding, and the marks of
+//!   distinct types and enums' members by their types' names. Never by
+//!   their places in the program's table, or the numbers marks carry,
+//!   which are a file's number and a place in it.
+//! - **An operation is encoded by its name, as a host binds it, and its
+//!   signature**, not its place in the program's table.
+//!
+//! # What "the same across processes" rests on
+//!
+//! The encoding is made from the program alone, in an order its structure
+//! fixes: no address, no hash seeded for the process, and no order in which
+//! a map is walked goes into it. Every variable-length part is preceded by
+//! its length, every choice by a tag, and integers are written in a fixed
+//! width, little-endian, so that two different encodings never read the
+//! same. The first byte is the encoding's version. The hash is FNV-1a of
+//! 128 bits, written out here, so that it does not change with the Rust
+//! standard library's hashers, whose output is not promised to stay.
+//!
+//! # What it does not yet do
+//!
+//! Types and marks are encoded by the names written in their declarations,
+//! which are not qualified by module: two types of one name declared in two
+//! modules are encoded alike, wherever a type is encoded only by name.
+//! What this needs from the checker is a name for each type declaration
+//! that no other declaration of a program shares and that does not change
+//! with formatting, such as its module and its name in it, as a binding
+//! names it (`"module:name"`), on `TypeDef`, `Mark` and `RtImplicit`.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::error::{ArithError, ErrorKind, Sequence};
+use crate::host::Identity;
+use crate::ir::{
+    ArithOp, ArmTest, BodyId, CallShape, CmpKind, CmpOp, Coercion, ContainsKind, Dynamic, ExitKind,
+    FieldSource, FragmentId, Iterate, JoinKind, KeptRest, ListSource, NodeId, NodeKind, NumKind,
+    Operation, Program, Slot, SlotRef, TypeTest,
+};
+use crate::key::{Key, KeyFilter};
+use crate::types::{RtType, TypeDefKind};
+use crate::value::{MarkId, Value};
+
+/// The version of the encoding, its first byte: a change to the encoding
+/// changes it, so that no identity of the old encoding is taken for one of
+/// the new.
+const VERSION: u8 = 2;
+
+/// FNV-1a, of 128 bits, of `bytes`, big-endian.
+fn fnv1a_128(bytes: &[u8]) -> [u8; 16] {
+    let mut hash = Fingerprint::new();
+    hash.write(bytes);
+    hash.finish()
+}
+
+pub(crate) type Hash = [u8; 16];
+
+pub(crate) struct Fingerprint(u128);
+
+impl Fingerprint {
+    pub(crate) fn new() -> Self {
+        Self(0x6c62_272e_07bb_0142_62b8_2175_6295_c58d)
+    }
+
+    pub(crate) fn write(&mut self, bytes: &[u8]) {
+        const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+        for byte in bytes {
+            self.0 = (self.0 ^ u128::from(*byte)).wrapping_mul(PRIME);
+        }
+    }
+
+    pub(crate) fn finish(self) -> Hash {
+        self.0.to_be_bytes()
+    }
+}
+
+/// Something with an identity: a body of a fragment, all of its code, or
+/// the value a slot of a body holds, which its initializer computes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Item {
+    Body(FragmentId, BodyId),
+    Entry(FragmentId, NodeId),
+    /// A loop's body, all of its code, whose entry is the loop's control,
+    /// which the body does not record.
+    Loop(FragmentId, BodyId, NodeId),
+    Slot(FragmentId, BodyId, Slot),
+    /// A runtime recipe supplies the initializer's captures as inputs.
+    Recipe(FragmentId, BodyId, Slot),
+}
+
+impl Item {
+    fn body(self) -> (FragmentId, BodyId) {
+        match self {
+            Item::Body(fragment, body)
+            | Item::Loop(fragment, body, _)
+            | Item::Recipe(fragment, body, _)
+            | Item::Slot(fragment, body, _) => (fragment, body),
+            Item::Entry(fragment, _) => (fragment, BodyId::ROOT),
+        }
+    }
+
+    /// Whether all of its body's code is encoded with it, so that a slot
+    /// of the body is encoded by its number.
+    fn is_body(self) -> bool {
+        matches!(self, Item::Body(..) | Item::Loop(..))
+    }
+}
+
+/// The identities of a program's code, each found when it is first asked
+/// for, and kept. Finding none costs nothing.
+pub struct CodeIdentities {
+    program: Arc<Program>,
+    /// For each fragment, once it is needed, the body each of its bodies is
+    /// made in, if it is made in one.
+    parents: Vec<Option<Box<[Option<BodyId>]>>>,
+    /// The name of the type each mark is of, once it is needed.
+    marks: Option<HashMap<MarkId, Arc<str>>>,
+    /// The name of each enum, by the number its members' marks carry.
+    families: HashMap<u64, Arc<str>>,
+    /// The identities found that do not depend on where a search began.
+    found: HashMap<Item, [u8; 16]>,
+}
+
+/// What is left to encode of a thing whose identity is being found, last
+/// first.
+enum Work {
+    /// A node of the body the thing is in.
+    Node(NodeId),
+    /// A slot, as the body's code refers to it.
+    Slot(SlotRef),
+    /// Another thing, by its identity.
+    Item(Item),
+}
+
+/// A thing whose identity is being found.
+struct Frame {
+    item: Item,
+    out: Vec<u8>,
+    work: Vec<Work>,
+    /// The lowest place, among the things being found, that its encoding
+    /// referred to as how far back it is, if any.
+    lowest: usize,
+    /// The type declarations whose meanings its encoding holds, so that a
+    /// type that refers to itself is encoded once.
+    types: Vec<u32>,
+    /// The conversions of the program's table its encoding holds, so that
+    /// a conversion that refers to itself is encoded once.
+    coercions: Vec<u32>,
+}
+
+impl CodeIdentities {
+    /// The identities of `program`'s code, none found yet.
+    pub fn new(program: Arc<Program>) -> Self {
+        let parents = vec![None; program.fragment_count()];
+        Self {
+            program,
+            parents,
+            marks: None,
+            families: HashMap::new(),
+            found: HashMap::new(),
+        }
+    }
+
+    /// The identity of body `body` of `fragment`, all of its code: that of
+    /// a definition, if it is a function's body.
+    pub fn body(&mut self, fragment: FragmentId, body: BodyId) -> Identity {
+        Identity::from_bytes(&self.body_hash(fragment, body))
+    }
+
+    pub(crate) fn body_hash(&mut self, fragment: FragmentId, body: BodyId) -> Hash {
+        self.find(Item::Body(fragment, body))
+    }
+
+    pub(crate) fn entry_hash(&mut self) -> Hash {
+        self.find(Item::Entry(self.program.entry(), self.program.root()))
+    }
+
+    pub(crate) fn recipe_hash(&mut self, fragment: FragmentId, body: BodyId, slot: Slot) -> Hash {
+        self.find(Item::Recipe(fragment, body, slot))
+    }
+
+    pub(crate) fn coercion_hash(&mut self, coercion: &Coercion) -> Hash {
+        self.encode(|code, frame| code.coercion(frame, coercion))
+    }
+
+    pub(crate) fn type_hash(&mut self, ty: &RtType) -> Hash {
+        self.encode(|code, frame| code.rt_type(frame, ty))
+    }
+
+    pub(crate) fn key_hash(&mut self, key: &Key) -> Hash {
+        self.encode(|code, frame| code.key(frame, key))
+    }
+
+    fn encode(&mut self, encode: impl FnOnce(&mut Self, &mut Frame)) -> Hash {
+        let mut frame = Frame {
+            item: Item::Entry(self.program.entry(), self.program.root()),
+            out: vec![VERSION],
+            work: Vec::new(),
+            lowest: usize::MAX,
+            types: Vec::new(),
+            coercions: Vec::new(),
+        };
+        encode(self, &mut frame);
+        fnv1a_128(&frame.out)
+    }
+
+    /// Each function of the program, with its name and its identity: the
+    /// body of each definition, or lambda, that code makes a function of.
+    /// A reference to a definition makes the function anew where it is
+    /// written, so a function is found from the code that refers to it, and
+    /// listed once, the first time, by fragment, from each fragment's root
+    /// body down.
+    pub fn definitions(&mut self) -> Vec<(Arc<str>, Identity)> {
+        let program = self.program.clone();
+        let mut found = Vec::new();
+        for index in 0..program.fragment_count() {
+            let fragment = FragmentId::new(index);
+            let code = program.fragment(fragment);
+            let mut seen = std::collections::HashSet::from([BodyId::ROOT]);
+            // Each body to look in, with a node its body does not record as
+            // its entry: the program's value, a node of its entry's root
+            // body, or a loop's control.
+            let root = (fragment == program.entry()).then(|| program.root());
+            let mut bodies = vec![(BodyId::ROOT, root)];
+            let mut next = 0;
+            while let Some(&(body, more)) = bodies.get(next) {
+                next += 1;
+                let of = code.body(body);
+                let mut work: Vec<NodeId> = (of.input_count()..of.slot_count())
+                    .filter_map(|slot| of.initializer(Slot::new(slot)))
+                    .chain(of.entry_node())
+                    .chain(more)
+                    .collect();
+                work.reverse();
+                while let Some(id) = work.pop() {
+                    let kind = &code.node(id).kind;
+                    let made: Vec<(BodyId, Option<NodeId>)> = match kind {
+                        NodeKind::Closure {
+                            body: function,
+                            name,
+                            ..
+                        } => {
+                            if !seen.contains(function) {
+                                found.push((name.clone(), fragment, *function));
+                            }
+                            vec![(*function, None)]
+                        }
+                        NodeKind::Loop(looping) => vec![(looping.body, Some(looping.control))],
+                        NodeKind::Try(trying) => std::iter::once(trying.body)
+                            .chain(trying.catch)
+                            .map(|body| (body, None))
+                            .collect(),
+                        NodeKind::Specialize { body: instance, .. }
+                            if program.specialization_fragment(fragment, id) == fragment =>
+                        {
+                            vec![(*instance, None)]
+                        }
+                        _ => Vec::new(),
+                    };
+                    for (made, more) in made {
+                        if seen.insert(made) {
+                            bodies.push((made, more));
+                        }
+                    }
+                    work.extend(kind.operands().rev());
+                }
+            }
+        }
+        found
+            .into_iter()
+            .map(|(name, fragment, body)| (name, self.body(fragment, body)))
+            .collect()
+    }
+
+    /// The identity of the value that slot `slot` of a run of body `body` of
+    /// `fragment` holds, as its initializer computes it. `None` for an
+    /// input, which whatever runs the body gives.
+    pub fn slot(&mut self, fragment: FragmentId, body: BodyId, slot: Slot) -> Option<Identity> {
+        self.program.body((fragment, body)).initializer(slot)?;
+        Some(Identity::from_bytes(
+            &self.find(Item::Slot(fragment, body, slot)),
+        ))
+    }
+
+    /// Finds the identity of `item`, and of each thing it refers to that
+    /// has none found yet, on an explicit stack, so that code nested however
+    /// deeply, or a chain of values however long, is found without
+    /// recursing.
+    fn find(&mut self, item: Item) -> [u8; 16] {
+        if let Some(found) = self.found.get(&item) {
+            return *found;
+        }
+        let mut stack = vec![self.frame(item)];
+        // Most recipes do not descend into another item. Use an index
+        // for deep searches so checking back edges stays linear.
+        let mut active: Option<HashMap<Item, usize>> = None;
+        // The identity of a thing just found, which the frame below refers
+        // to, if it was not kept.
+        let mut done: Option<(Item, [u8; 16])> = None;
+        loop {
+            let top = stack.len() - 1;
+            let Some(work) = stack[top].work.pop() else {
+                let frame = stack.pop().expect("the top is there");
+                if let Some(active) = &mut active {
+                    active.remove(&frame.item);
+                }
+                let hash = fnv1a_128(&frame.out);
+                // It refers to nothing found before it, so it is the same
+                // wherever a search for it begins.
+                if frame.lowest >= top {
+                    self.found.insert(frame.item, hash);
+                }
+                let Some(below) = stack.last_mut() else {
+                    return hash;
+                };
+                below.lowest = below.lowest.min(frame.lowest);
+                done = Some((frame.item, hash));
+                continue;
+            };
+            match work {
+                Work::Node(id) => self.node(&mut stack[top], id),
+                Work::Slot(slot) => self.slot_ref(&mut stack[top], slot),
+                Work::Item(item) => {
+                    if let Some(hash) = self.found.get(&item).copied().or_else(|| {
+                        done.take()
+                            .filter(|(just, _)| *just == item)
+                            .map(|(_, hash)| hash)
+                    }) {
+                        let out = &mut stack[top].out;
+                        out.push(b'r');
+                        out.extend_from_slice(&hash);
+                    } else if let Some(at) = match &active {
+                        Some(active) => active.get(&item).copied(),
+                        None => stack.iter().position(|frame| frame.item == item),
+                    } {
+                        let frame = &mut stack[top];
+                        frame.out.push(b'b');
+                        number(&mut frame.out, top - at);
+                        frame.lowest = frame.lowest.min(at);
+                    } else {
+                        stack[top].work.push(Work::Item(item));
+                        let frame = self.frame(item);
+                        if active.is_none() && stack.len() == 32 {
+                            active = Some(
+                                stack
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(at, frame)| (frame.item, at))
+                                    .collect(),
+                            );
+                        }
+                        if let Some(active) = &mut active {
+                            active.insert(item, stack.len());
+                        }
+                        stack.push(frame);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A frame that finds `item`'s identity: what it begins with, and what
+    /// is left to encode.
+    fn frame(&mut self, item: Item) -> Frame {
+        let program = self.program.clone();
+        let mut out = vec![VERSION];
+        let mut work = Vec::new();
+        match item {
+            Item::Body(fragment, body) | Item::Loop(fragment, body, _) => {
+                let code = program.fragment(fragment).body(body);
+                let entry = match item {
+                    Item::Loop(.., control) => Some(control),
+                    _ => code.entry_node(),
+                };
+                out.push(b'B');
+                number(&mut out, code.input_count());
+                flag(&mut out, code.is_method());
+                flag(&mut out, code.is_stateful());
+                match code.shape() {
+                    Some(shape) => {
+                        out.push(b's');
+                        call_shape(&mut out, shape);
+                    }
+                    None => out.push(b'n'),
+                }
+                // A method's synthetic receiver default belongs to the
+                // environment in which it was made. Checking a definition
+                // apart builds it without that environment. Its explicitly
+                // declared defaults are part of its code in either case.
+                let receiver = code.is_method().then(|| code.default_for(0)).flatten();
+                for input in usize::from(code.is_method())..code.input_count() {
+                    match code.default_for(input) {
+                        Some(slot) => {
+                            out.push(b'd');
+                            number(&mut out, slot.index());
+                        }
+                        None => out.push(b'n'),
+                    }
+                }
+                number(
+                    &mut out,
+                    code.slot_count() - code.input_count() - usize::from(receiver.is_some()),
+                );
+                number(&mut out, usize::from(entry.is_some()));
+                // Each slot's initializer, in order, then the entry: pushed
+                // in reverse.
+                work.extend(entry.map(Work::Node));
+                for slot in (code.input_count()..code.slot_count()).rev() {
+                    let slot = Slot::new(slot);
+                    if Some(slot) == receiver {
+                        continue;
+                    }
+                    let initializer = code
+                        .initializer(slot)
+                        .expect("a slot past the inputs has an initializer");
+                    work.push(Work::Node(initializer));
+                }
+            }
+            Item::Slot(fragment, body, slot) | Item::Recipe(fragment, body, slot) => {
+                out.push(if matches!(item, Item::Slot(..)) {
+                    b'S'
+                } else {
+                    b'R'
+                });
+                let initializer = program
+                    .fragment(fragment)
+                    .body(body)
+                    .initializer(slot)
+                    .expect("only a slot with an initializer has an identity");
+                work.push(Work::Node(initializer));
+            }
+            Item::Entry(_, root) => {
+                out.push(b'E');
+                work.push(Work::Node(root));
+            }
+        }
+        Frame {
+            item,
+            out,
+            work,
+            lowest: usize::MAX,
+            types: Vec::new(),
+            coercions: Vec::new(),
+        }
+    }
+
+    /// The body `up` bodies out from `body` of `fragment`, if it is known.
+    fn ancestor(&mut self, fragment: FragmentId, mut body: BodyId, up: u32) -> Option<BodyId> {
+        let program = self.program.clone();
+        let parents = self.parents[fragment.index()]
+            .get_or_insert_with(|| parents(&program, fragment).into_boxed_slice());
+        for _ in 0..up {
+            body = parents[body.index()]?;
+        }
+        Some(body)
+    }
+
+    /// Encodes `slot`, as code in the body of `frame` refers to it.
+    fn slot_ref(&mut self, frame: &mut Frame, slot: SlotRef) {
+        let (fragment, body) = frame.item.body();
+        if let Item::Recipe(_, _, initializer) = frame.item {
+            let captures = self.program.body((fragment, body)).captures(initializer);
+            let input = captures
+                .binary_search(&slot)
+                .expect("an initializer reads only its captures");
+            frame.out.extend_from_slice(&[11, b'c']);
+            number(&mut frame.out, input);
+            return;
+        }
+        // A slot of the body whose code is all encoded here: by its number.
+        if slot.up == 0 && frame.item.is_body() {
+            frame.out.extend_from_slice(&[11, b'l']);
+            number(&mut frame.out, slot.slot.index());
+            return;
+        }
+        let Some(owner) = self.ancestor(fragment, body, slot.up) else {
+            // Not made in a body that is known: as it is written.
+            frame.out.extend_from_slice(&[11, b'u']);
+            number(&mut frame.out, slot.up as usize);
+            number(&mut frame.out, slot.slot.index());
+            return;
+        };
+        let code = self.program.fragment(fragment).body(owner);
+        if code.initializer(slot.slot).is_none() {
+            // An input, which whatever runs the body gives: by how far out
+            // it is, and its number.
+            frame.out.extend_from_slice(&[11, b'p']);
+            number(&mut frame.out, slot.up as usize);
+            number(&mut frame.out, slot.slot.index());
+            return;
+        }
+        self.read(frame, fragment, owner, slot.slot);
+    }
+
+    /// Encodes a read of `slot` of `body` of `fragment`, a slot around the
+    /// code of `frame` or a global, by the identity of its initializer. A
+    /// slot that only makes a function, as a definition checked apart is
+    /// read through, is encoded as the function made where it is read,
+    /// which is how a definition checked in place refers to another: so
+    /// the two agree.
+    fn read(&mut self, frame: &mut Frame, fragment: FragmentId, body: BodyId, slot: Slot) {
+        let program = self.program.clone();
+        let code = program.fragment(fragment);
+        let initializer = code
+            .body(body)
+            .initializer(slot)
+            .expect("an input is not read by its identity");
+        if let NodeKind::Closure {
+            body: function,
+            up: 0,
+            name,
+            this: None,
+        } = &code.node(initializer).kind
+        {
+            closure(&mut frame.out, name, false);
+            frame.work.push(Work::Item(Item::Body(fragment, *function)));
+            return;
+        }
+        frame.out.push(11);
+        frame
+            .work
+            .push(Work::Item(Item::Slot(fragment, body, slot)));
+    }
+
+    /// The declaration behind a closure which is statically unbound.
+    /// A linked method is bound by a separate node at its use.
+    fn unbound_method(
+        &self,
+        mut fragment: FragmentId,
+        mut node: NodeId,
+    ) -> Option<(FragmentId, BodyId, Arc<str>)> {
+        let mut seen = std::collections::HashSet::new();
+        while seen.insert((fragment, node)) {
+            match &self.program.fragment(fragment).node(node).kind {
+                NodeKind::Global(global) => {
+                    let global = self.program.global(self.program.linked(fragment, *global));
+                    fragment = global.fragment;
+                    node = self
+                        .program
+                        .body((fragment, BodyId::ROOT))
+                        .initializer(global.slot)?;
+                }
+                NodeKind::Closure {
+                    body,
+                    name,
+                    this: None,
+                    ..
+                } if self.program.body((fragment, *body)).is_method() => {
+                    return Some((fragment, *body, name.clone()));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// The names of the types marks are of, and of the enums, by the
+    /// numbers they carry: made the first time one is needed.
+    fn names(&mut self) -> &HashMap<MarkId, Arc<str>> {
+        if self.marks.is_none() {
+            let mut marks = HashMap::new();
+            for def in self.program.type_defs() {
+                match &def.kind {
+                    TypeDefKind::Distinct(mark)
+                    | TypeDefKind::Member { mark, .. }
+                    | TypeDefKind::Extern(mark) => {
+                        marks.insert(mark.clone(), def.name.clone());
+                    }
+                    TypeDefKind::Enum(family) => {
+                        self.families.insert(*family, def.name.clone());
+                    }
+                    TypeDefKind::Alias => {}
+                }
+            }
+            self.marks = Some(marks);
+        }
+        self.marks.as_ref().expect("made above")
+    }
+
+    /// The name of the type that values carrying `mark` are of.
+    pub(crate) fn mark_name(&mut self, mark: &MarkId) -> Arc<str> {
+        if let Some(name) = self.names().get(mark) {
+            return name.clone();
+        }
+        match mark {
+            // A member created by constructing it, with no declaration: by
+            // its enum's name and its own.
+            MarkId::Member { family, name } => {
+                self.names();
+                let family = self
+                    .families
+                    .get(family)
+                    .cloned()
+                    .unwrap_or_else(|| format!("?{family}").into());
+                format!("{family}::{name}").into()
+            }
+            MarkId::Distinct(number) => format!("?{number}").into(),
+        }
+    }
+
+    /// The name of the enum declared with the number `family`.
+    fn family_name(&mut self, family: u64) -> Arc<str> {
+        self.names();
+        self.families
+            .get(&family)
+            .cloned()
+            .unwrap_or_else(|| "?".into())
+    }
+
+    /// Encodes node `id` of the body of `frame`, and arranges for what it
+    /// computes from to be encoded after it, in order.
+    fn node(&mut self, frame: &mut Frame, id: NodeId) {
+        let program = self.program.clone();
+        let (fragment, _) = frame.item.body();
+        let kind = &program.fragment(fragment).node(id).kind;
+        // What is encoded after the node's own parts, in order.
+        let mut next: Vec<Work> = Vec::new();
+        let nodes = |next: &mut Vec<Work>, ids: &[NodeId]| {
+            next.extend(ids.iter().copied().map(Work::Node));
+        };
+        let out = &mut frame.out;
+        match kind {
+            NodeKind::Const(value) => {
+                out.push(1);
+                self.value(frame, value);
+            }
+            NodeKind::Neg(kind, operand) => {
+                out.push(2);
+                num_kind(out, *kind);
+                next.push(Work::Node(*operand));
+            }
+            NodeKind::IntToFloat(operand) => {
+                out.push(3);
+                next.push(Work::Node(*operand));
+            }
+            NodeKind::SpreadItems(operand) => {
+                out.push(4);
+                next.push(Work::Node(*operand));
+            }
+            NodeKind::Arith(op, kind, left, right) => {
+                out.push(5);
+                out.push(arith_op(*op));
+                num_kind(out, *kind);
+                nodes(&mut next, &[*left, *right]);
+            }
+            NodeKind::Compare(op, kind, left, right) => {
+                out.push(6);
+                out.push(cmp_op(*op));
+                out.push(cmp_kind(*kind));
+                nodes(&mut next, &[*left, *right]);
+            }
+            NodeKind::Chain(operands, comparisons) => {
+                out.push(7);
+                number(out, comparisons.len());
+                for (op, kind) in comparisons {
+                    out.push(cmp_op(*op));
+                    out.push(cmp_kind(*kind));
+                }
+                number(out, operands.len());
+                nodes(&mut next, operands);
+            }
+            NodeKind::Not(operand) => {
+                out.push(8);
+                next.push(Work::Node(*operand));
+            }
+            NodeKind::And(left, right) => {
+                out.push(9);
+                nodes(&mut next, &[*left, *right]);
+            }
+            NodeKind::Or(left, right) => {
+                out.push(10);
+                nodes(&mut next, &[*left, *right]);
+            }
+            // A slot's encoding says how it is read: see `slot_ref`.
+            NodeKind::Load(slot) => next.push(Work::Slot(*slot)),
+            // As a slot around the code is: by the identity of its
+            // initializer.
+            NodeKind::Global(global) => {
+                let global = program.global(program.linked(fragment, *global));
+                self.read(frame, global.fragment, BodyId::ROOT, global.slot);
+            }
+            NodeKind::Bind(function, this) => {
+                if let Some((fragment, body, name)) = self.unbound_method(fragment, *function) {
+                    closure(out, &name, true);
+                    next.push(Work::Item(Item::Body(fragment, body)));
+                } else {
+                    out.push(13);
+                    next.push(Work::Node(*function));
+                }
+                next.push(Work::Slot(*this));
+            }
+            NodeKind::Object(object) => {
+                out.push(14);
+                let fields = object.shape.fields();
+                number(out, fields.len());
+                for field in fields {
+                    self.key(frame, &field.key);
+                    text(&mut frame.out, &field.written);
+                }
+                let out = &mut frame.out;
+                number(out, object.spreads.len());
+                nodes(&mut next, &object.spreads);
+                for source in &object.fields {
+                    match source {
+                        FieldSource::Slot(slot) => {
+                            out.push(b's');
+                            next.push(Work::Slot(*slot));
+                        }
+                        FieldSource::Spread { spread, field } => {
+                            out.push(b'p');
+                            number(out, *spread as usize);
+                            number(out, *field as usize);
+                        }
+                    }
+                }
+                number(out, object.keys.len());
+                nodes(&mut next, &object.keys);
+                number(out, object.dynamic.len());
+                for dynamic in &object.dynamic {
+                    match dynamic {
+                        Dynamic::Spread { spread, before } => {
+                            out.push(b'p');
+                            number(out, *spread as usize);
+                            number(out, *before as usize);
+                        }
+                        Dynamic::Entry { key, value, before } => {
+                            out.push(b'e');
+                            number(out, *key as usize);
+                            number(out, *before as usize);
+                            next.push(Work::Slot(*value));
+                        }
+                    }
+                }
+            }
+            NodeKind::Field(object, index) => {
+                out.push(15);
+                number(out, *index as usize);
+                next.push(Work::Node(*object));
+            }
+            NodeKind::Interpolate { texts, values } => {
+                out.push(16);
+                number(out, texts.len());
+                for part in texts {
+                    text(out, part);
+                }
+                nodes(&mut next, values);
+            }
+            NodeKind::Join(kind, left, right) => {
+                out.push(17);
+                out.push(match kind {
+                    JoinKind::String => 0,
+                    JoinKind::List => 1,
+                });
+                nodes(&mut next, &[*left, *right]);
+            }
+            NodeKind::Loop(looping) => {
+                out.push(18);
+                out.push(match looping.iterate {
+                    Iterate::Nothing => 0,
+                    Iterate::List { positions: false } => 1,
+                    Iterate::List { positions: true } => 2,
+                    Iterate::Range => 3,
+                    Iterate::String => 4,
+                    Iterate::Object => 5,
+                });
+                number(out, looping.exits.len());
+                for exit in &looping.exits {
+                    out.push(match exit.kind {
+                        ExitKind::Next => 0,
+                        ExitKind::Skip => 1,
+                        ExitKind::Stop => 2,
+                        ExitKind::Return => 3,
+                    });
+                    number(out, exit.carried.len());
+                    for slot in &exit.carried {
+                        number(out, slot.index());
+                    }
+                    match exit.value {
+                        Some(slot) => {
+                            out.push(b'v');
+                            number(out, slot.index());
+                        }
+                        None => out.push(b'n'),
+                    }
+                }
+                flag(out, looping.collect);
+                flag(out, looping.returns);
+                match &looping.keys {
+                    Some(keys) => {
+                        out.push(b'k');
+                        self.key_filter(frame, keys);
+                    }
+                    None => frame.out.push(b'n'),
+                }
+                let out = &mut frame.out;
+                flag(out, looping.iterable.is_some());
+                next.extend(looping.iterable.map(Work::Node));
+                next.push(Work::Item(Item::Loop(
+                    fragment,
+                    looping.body,
+                    looping.control,
+                )));
+                number(out, looping.initial.len());
+                next.extend(looping.initial.iter().copied().map(Work::Slot));
+            }
+            NodeKind::List(list) => {
+                out.push(19);
+                number(out, list.spreads.len());
+                nodes(&mut next, &list.spreads);
+                number(out, list.items.len());
+                for item in &list.items {
+                    match item {
+                        ListSource::Slot(slot) => {
+                            out.push(b's');
+                            next.push(Work::Slot(*slot));
+                        }
+                        ListSource::Spread(spread) => {
+                            out.push(b'p');
+                            number(out, *spread as usize);
+                        }
+                    }
+                }
+            }
+            NodeKind::Range {
+                start,
+                end,
+                inclusive,
+            } => {
+                out.push(20);
+                flag(out, start.is_some());
+                flag(out, end.is_some());
+                flag(out, *inclusive);
+                next.extend(start.iter().chain(end).copied().map(Work::Node));
+            }
+            NodeKind::Index(sequence, base, index) => {
+                out.push(21);
+                out.push(sequence_tag(*sequence));
+                nodes(&mut next, &[*base, *index]);
+            }
+            NodeKind::Slice(sequence, base, range) => {
+                out.push(22);
+                out.push(sequence_tag(*sequence));
+                nodes(&mut next, &[*base, *range]);
+            }
+            NodeKind::CheckLength { list, count, rest } => {
+                out.push(23);
+                number(out, *count);
+                flag(out, *rest);
+                next.push(Work::Node(*list));
+            }
+            NodeKind::Contains {
+                kind,
+                negate,
+                needle,
+                haystack,
+            } => {
+                out.push(24);
+                out.push(match kind {
+                    ContainsKind::Item => 0,
+                    ContainsKind::Substring => 1,
+                    ContainsKind::Key => 2,
+                });
+                flag(out, *negate);
+                nodes(&mut next, &[*needle, *haystack]);
+            }
+            NodeKind::If {
+                condition,
+                branches,
+            } => {
+                out.push(25);
+                nodes(&mut next, &[*condition, branches[0], branches[1]]);
+            }
+            NodeKind::Is(tests, operand) => {
+                out.push(26);
+                self.type_tests(frame, tests);
+                next.push(Work::Node(*operand));
+            }
+            NodeKind::Match {
+                scrutinee,
+                tests,
+                arms,
+                guards,
+            } => {
+                out.push(27);
+                number(out, tests.len());
+                for test in tests {
+                    match test {
+                        ArmTest::Any => frame.out.push(b'a'),
+                        ArmTest::Kind(kinds) => {
+                            frame.out.push(b'k');
+                            self.type_tests(frame, kinds);
+                        }
+                        ArmTest::Guard(guard) => {
+                            frame.out.push(b'g');
+                            number(&mut frame.out, *guard as usize);
+                        }
+                    }
+                }
+                let out = &mut frame.out;
+                number(out, arms.len());
+                number(out, guards.len());
+                next.push(Work::Node(*scrutinee));
+                nodes(&mut next, arms);
+                nodes(&mut next, guards);
+            }
+            // `hint` is where the field usually is, which changes nothing
+            // the field read gives.
+            NodeKind::FieldNamed {
+                object, name, bind, ..
+            } => {
+                out.push(28);
+                flag(out, *bind);
+                self.key(frame, name);
+                next.push(Work::Node(*object));
+            }
+            NodeKind::Lookup {
+                object,
+                key,
+                filter,
+            } => {
+                out.push(29);
+                self.key_filter(frame, filter);
+                nodes(&mut next, &[*object, *key]);
+            }
+            NodeKind::Coerce(operand, coercion) => {
+                out.push(30);
+                self.coercion(frame, coercion);
+                next.push(Work::Node(*operand));
+            }
+            NodeKind::Mark(operand, mark) => {
+                out.push(31);
+                let name = self.mark_name(&mark.id);
+                text(&mut frame.out, &name);
+                text(&mut frame.out, &mark.shown);
+                next.push(Work::Node(*operand));
+            }
+            NodeKind::TestType { value, ty } => {
+                out.push(32);
+                nodes(&mut next, &[*value, *ty]);
+            }
+            NodeKind::TypeUnion(left, right) => {
+                out.push(33);
+                nodes(&mut next, &[*left, *right]);
+            }
+            NodeKind::Specialize {
+                function,
+                body: instance,
+            } => {
+                out.push(34);
+                next.push(Work::Node(*function));
+                let home = program.specialization_fragment(fragment, id);
+                next.push(Work::Item(Item::Body(home, *instance)));
+            }
+            // Not by how many bodies out its body was made, which only says
+            // where the values it reads come from: its body's identity
+            // encodes those by their identities.
+            NodeKind::Closure {
+                body: function,
+                name,
+                this,
+                ..
+            } => {
+                closure(out, name, this.is_some());
+                next.push(Work::Item(Item::Body(fragment, *function)));
+                next.extend(this.map(Work::Slot));
+            }
+            NodeKind::CallInPlace {
+                callee,
+                args,
+                state,
+            } => {
+                out.push(36);
+                next.push(Work::Node(*callee));
+                arguments(out, &mut next, args);
+                next.push(Work::Slot(*state));
+            }
+            NodeKind::Call { callee, args } => {
+                out.push(37);
+                next.push(Work::Node(*callee));
+                arguments(out, &mut next, args);
+            }
+            NodeKind::HasLength { list, len } => {
+                out.push(38);
+                number(out, *len);
+                next.push(Work::Node(*list));
+            }
+            NodeKind::Unreachable => out.push(39),
+            NodeKind::DebugString(operand) => {
+                out.push(40);
+                next.push(Work::Node(*operand));
+            }
+            NodeKind::Fail(kind) => {
+                out.push(41);
+                self.error_kind(frame, kind);
+            }
+            NodeKind::Try(trying) => {
+                out.push(42);
+                flag(out, trying.catch.is_some());
+                next.push(Work::Item(Item::Body(fragment, trying.body)));
+                next.extend(
+                    trying
+                        .catch
+                        .map(|catch| Work::Item(Item::Body(fragment, catch))),
+                );
+            }
+            NodeKind::Report(report) => {
+                out.push(43);
+                text(out, &report.condition);
+                number(out, report.texts.len());
+                for part in &report.texts {
+                    text(out, part);
+                }
+                flag(out, report.compares);
+                flag(out, report.message.is_some());
+                number(out, report.shown.len());
+                nodes(&mut next, &report.shown);
+                next.extend(report.message.map(Work::Node));
+            }
+            NodeKind::Guarded(guarded) => {
+                out.push(44);
+                number(out, guarded.len());
+                nodes(&mut next, guarded);
+            }
+            NodeKind::Throw(error, cause) => {
+                out.push(45);
+                flag(out, cause.is_some());
+                next.push(Work::Node(*error));
+                next.extend(cause.map(Work::Node));
+            }
+            NodeKind::Diverge(operands) => {
+                out.push(46);
+                number(out, operands.len());
+                nodes(&mut next, operands);
+            }
+            NodeKind::Operation { op, inputs } => {
+                out.push(47);
+                self.operation(frame, program.operation(*op));
+                number(&mut frame.out, inputs.len());
+                next.extend(inputs.iter().copied().map(Work::Slot));
+            }
+        }
+        frame.work.extend(next.into_iter().rev());
+    }
+
+    /// Encodes `operation` by its name, as a host binds it, and its
+    /// signature.
+    fn operation(&mut self, frame: &mut Frame, operation: &Operation) {
+        text(&mut frame.out, &operation.name);
+        flag(&mut frame.out, operation.ordered);
+        number(&mut frame.out, operation.params.len());
+        for param in &operation.params {
+            self.rt_type(frame, param);
+        }
+        self.rt_type(frame, &operation.result);
+        number(&mut frame.out, operation.throws.len());
+        for error in &operation.throws {
+            self.rt_type(frame, error);
+        }
+    }
+
+    /// Encodes `value`, a constant of the code, computed in full.
+    fn value(&mut self, frame: &mut Frame, value: &Value) {
+        match value {
+            Value::Int(int) => {
+                frame.out.push(b'i');
+                text(&mut frame.out, &int.to_string());
+            }
+            Value::Float(float) => {
+                frame.out.push(b'f');
+                frame
+                    .out
+                    .extend_from_slice(&float.get().to_bits().to_le_bytes());
+            }
+            Value::Bool(value) => {
+                frame.out.push(b'b');
+                flag(&mut frame.out, *value);
+            }
+            Value::String(string) => {
+                frame.out.push(b's');
+                text(&mut frame.out, string);
+            }
+            Value::None => frame.out.push(b'n'),
+            Value::Range(range) => {
+                frame.out.push(b'g');
+                for end in [&range.start, &range.end] {
+                    match end {
+                        Some(int) => {
+                            frame.out.push(b'i');
+                            text(&mut frame.out, &int.to_string());
+                        }
+                        None => frame.out.push(b'n'),
+                    }
+                }
+                flag(&mut frame.out, range.inclusive);
+            }
+            Value::List(list) => {
+                frame.out.push(b'l');
+                number(&mut frame.out, list.len());
+                for item in list.items() {
+                    self.part(frame, item.computed());
+                }
+            }
+            Value::Object(object) => {
+                frame.out.push(b'o');
+                number(&mut frame.out, object.fields().len());
+                for (name, field) in object.shape().fields().iter().zip(object.fields()) {
+                    self.key(frame, &name.key);
+                    text(&mut frame.out, &name.written);
+                    self.part(frame, field.computed());
+                }
+            }
+            Value::Marked(marked) => {
+                frame.out.push(b'm');
+                let name = self.mark_name(&marked.mark.id);
+                text(&mut frame.out, &name);
+                text(&mut frame.out, &marked.mark.shown);
+                self.value(frame, &marked.value);
+            }
+            Value::Type(ty) => {
+                frame.out.push(b't');
+                self.rt_type(frame, ty);
+            }
+            Value::Extern(host) => {
+                frame.out.push(b'x');
+                let name = self.mark_name(&host.mark().id);
+                text(&mut frame.out, &name);
+                let identity = host.identity().as_bytes();
+                number(&mut frame.out, identity.len());
+                frame.out.extend_from_slice(identity);
+            }
+            // The checker does not make a function a constant.
+            Value::Function(function) => {
+                frame.out.push(b'F');
+                text(&mut frame.out, function.name());
+            }
+        }
+    }
+
+    /// Encodes a part of a constant, which is computed.
+    fn part(&mut self, frame: &mut Frame, value: Option<&Value>) {
+        match value {
+            Some(value) => self.value(frame, value),
+            None => frame.out.push(b'?'),
+        }
+    }
+
+    /// Encodes `key` by the value it stands for, not by its own encoding,
+    /// which holds the numbers marks carry.
+    fn key(&mut self, frame: &mut Frame, key: &Key) {
+        self.value(frame, &key.to_value());
+    }
+
+    fn key_filter(&mut self, frame: &mut Frame, filter: &KeyFilter) {
+        number(&mut frame.out, filter.keys.len());
+        for key in &filter.keys {
+            self.key(frame, key);
+        }
+        number(&mut frame.out, filter.tests.len());
+        for tests in &filter.tests {
+            match tests {
+                Some(tests) => {
+                    frame.out.push(b't');
+                    self.type_tests(frame, tests);
+                }
+                None => frame.out.push(b'n'),
+            }
+        }
+    }
+
+    fn type_tests(&mut self, frame: &mut Frame, tests: &[TypeTest]) {
+        number(&mut frame.out, tests.len());
+        for test in tests {
+            match test {
+                TypeTest::Int => frame.out.push(0),
+                TypeTest::Float => frame.out.push(1),
+                TypeTest::Bool => frame.out.push(2),
+                TypeTest::String => frame.out.push(3),
+                TypeTest::None => frame.out.push(4),
+                TypeTest::List => frame.out.push(5),
+                TypeTest::Range => frame.out.push(6),
+                TypeTest::Object => frame.out.push(7),
+                TypeTest::Callable(shape) => {
+                    frame.out.push(8);
+                    call_shape(&mut frame.out, shape);
+                }
+                TypeTest::Literal(value) => {
+                    frame.out.push(9);
+                    self.value(frame, value);
+                }
+                TypeTest::Mark(mark) => {
+                    frame.out.push(10);
+                    let name = self.mark_name(mark);
+                    text(&mut frame.out, &name);
+                }
+                TypeTest::Family(family) => {
+                    frame.out.push(11);
+                    let name = self.family_name(*family);
+                    text(&mut frame.out, &name);
+                }
+                TypeTest::Type(ty) => {
+                    frame.out.push(12);
+                    self.rt_type(frame, ty);
+                }
+                TypeTest::Exact(ty) => {
+                    frame.out.push(13);
+                    self.rt_type(frame, ty);
+                }
+            }
+        }
+    }
+
+    /// Encodes `ty`: a declared type by its name as written, the types its
+    /// parameters are given, and, the first time in this encoding, its
+    /// meaning.
+    fn rt_type(&mut self, frame: &mut Frame, ty: &RtType) {
+        match ty {
+            RtType::Any => frame.out.push(0),
+            RtType::Never => frame.out.push(1),
+            RtType::Int => frame.out.push(2),
+            RtType::Float => frame.out.push(3),
+            RtType::Bool => frame.out.push(4),
+            RtType::String => frame.out.push(5),
+            RtType::None => frame.out.push(6),
+            RtType::Range => frame.out.push(7),
+            RtType::Literal(value) => {
+                frame.out.push(8);
+                self.value(frame, value);
+            }
+            RtType::List(item) => {
+                frame.out.push(9);
+                self.rt_type(frame, item);
+            }
+            RtType::Tuple(items) => {
+                frame.out.push(10);
+                number(&mut frame.out, items.len());
+                for item in items.iter() {
+                    self.rt_type(frame, item);
+                }
+            }
+            RtType::Object(object) => {
+                frame.out.push(11);
+                number(&mut frame.out, object.fields.len());
+                for (key, written, field) in &object.fields {
+                    self.key(frame, key);
+                    text(&mut frame.out, written);
+                    self.rt_type(frame, field);
+                }
+                number(&mut frame.out, object.rests.len());
+                for (key, value) in &object.rests {
+                    self.rt_type(frame, key);
+                    self.rt_type(frame, value);
+                }
+            }
+            RtType::Callable(callable) => {
+                frame.out.push(12);
+                call_shape(&mut frame.out, &callable.shape);
+                number(&mut frame.out, callable.params.len());
+                for param in &callable.params {
+                    self.rt_type(frame, param);
+                }
+                self.rt_type(frame, &callable.result);
+            }
+            RtType::Union(members) => {
+                frame.out.push(13);
+                number(&mut frame.out, members.len());
+                for member in members.iter() {
+                    self.rt_type(frame, member);
+                }
+            }
+            RtType::Named(named) => {
+                frame.out.push(14);
+                text(&mut frame.out, &self.program.type_def(named.def).name);
+                number(&mut frame.out, named.args.len());
+                for arg in &named.args {
+                    self.rt_type(frame, arg);
+                }
+                match frame.types.iter().position(|def| *def == named.def) {
+                    Some(at) => {
+                        frame.out.push(b'b');
+                        number(&mut frame.out, at);
+                    }
+                    None => {
+                        frame.types.push(named.def);
+                        let program = self.program.clone();
+                        let def = program.type_def(named.def);
+                        match &def.kind {
+                            TypeDefKind::Alias => frame.out.push(b'a'),
+                            TypeDefKind::Distinct(_) => frame.out.push(b'd'),
+                            TypeDefKind::Enum(_) => frame.out.push(b'e'),
+                            TypeDefKind::Extern(_) => frame.out.push(b'x'),
+                            TypeDefKind::Member { family, .. } => {
+                                frame.out.push(b'm');
+                                text(&mut frame.out, &program.type_def(*family).name);
+                            }
+                        }
+                        self.rt_type(frame, &def.target);
+                    }
+                }
+            }
+            RtType::Implicit(member) => {
+                frame.out.push(15);
+                text(&mut frame.out, &member.name);
+                if let Some(family) = self.program.type_defs().get(member.family as usize) {
+                    text(&mut frame.out, &family.name);
+                } else {
+                    // Standalone runtime programs can supply an implicit
+                    // member without a declaration for its family.
+                    text(&mut frame.out, "");
+                    number(&mut frame.out, member.family as usize);
+                }
+                self.rt_type(frame, &member.payload);
+            }
+            RtType::AnyCallable => frame.out.push(19),
+            RtType::StringMap(values) => {
+                frame.out.push(20);
+                self.rt_type(frame, values);
+            }
+            RtType::Type(bound) => {
+                frame.out.push(16);
+                self.rt_type(frame, bound);
+            }
+            RtType::Exact(exact) => {
+                frame.out.push(17);
+                self.rt_type(frame, exact);
+            }
+            RtType::Param(index) => {
+                frame.out.push(18);
+                number(&mut frame.out, *index as usize);
+            }
+        }
+    }
+
+    /// Encodes `coercion`: one of the program's table, which can refer to
+    /// itself, the first time in this encoding.
+    fn coercion(&mut self, frame: &mut Frame, coercion: &Coercion) {
+        match coercion {
+            Coercion::Float => frame.out.push(0),
+            Coercion::Object {
+                shape,
+                fields,
+                rests,
+            } => {
+                frame.out.push(1);
+                number(&mut frame.out, shape.fields().len());
+                for (name, field) in shape.fields().iter().zip(fields) {
+                    self.key(frame, &name.key);
+                    text(&mut frame.out, &name.written);
+                    self.maybe_coercion(frame, field.as_deref());
+                }
+                number(&mut frame.out, rests.len());
+                for KeptRest {
+                    keys,
+                    within,
+                    coercion,
+                } in rests
+                {
+                    for tests in [keys, within] {
+                        match tests {
+                            Some(tests) => {
+                                frame.out.push(b't');
+                                self.type_tests(frame, tests);
+                            }
+                            None => frame.out.push(b'n'),
+                        }
+                    }
+                    self.maybe_coercion(frame, coercion.as_deref());
+                }
+            }
+            Coercion::List(item) => {
+                frame.out.push(2);
+                self.coercion(frame, item);
+            }
+            Coercion::Tuple(items) => {
+                frame.out.push(3);
+                number(&mut frame.out, items.len());
+                for item in items {
+                    self.maybe_coercion(frame, item.as_deref());
+                }
+            }
+            Coercion::Method => frame.out.push(4),
+            Coercion::Union(members) => {
+                frame.out.push(5);
+                number(&mut frame.out, members.len());
+                for member in members {
+                    self.coercion(frame, member);
+                }
+            }
+            Coercion::Recursive(index) => {
+                frame.out.push(6);
+                match frame.coercions.iter().position(|seen| seen == index) {
+                    Some(at) => {
+                        frame.out.push(b'b');
+                        number(&mut frame.out, at);
+                    }
+                    None => {
+                        frame.out.push(b'c');
+                        frame.coercions.push(*index);
+                        let program = self.program.clone();
+                        self.coercion(frame, program.coercion(*index));
+                    }
+                }
+            }
+            Coercion::Keep(fields) => {
+                frame.out.push(7);
+                number(&mut frame.out, fields.len());
+                for (name, coercion) in fields {
+                    text(&mut frame.out, name);
+                    self.coercion(frame, coercion);
+                }
+            }
+            Coercion::Plain(payload) => {
+                frame.out.push(8);
+                self.maybe_coercion(frame, payload.as_deref());
+            }
+        }
+    }
+
+    fn maybe_coercion(&mut self, frame: &mut Frame, coercion: Option<&Coercion>) {
+        match coercion {
+            Some(coercion) => {
+                frame.out.push(b'c');
+                self.coercion(frame, coercion);
+            }
+            None => frame.out.push(b'n'),
+        }
+    }
+
+    /// Encodes the failure a `Fail` node raises.
+    fn error_kind(&mut self, frame: &mut Frame, kind: &ErrorKind) {
+        let out = &mut frame.out;
+        match kind {
+            ErrorKind::DependsOnItself => out.push(0),
+            ErrorKind::CallTooDeep => out.push(1),
+            ErrorKind::Arith(arith) => {
+                out.push(2);
+                out.push(match arith {
+                    ArithError::DivisionByZero => 0,
+                    ArithError::IntTooLarge => 1,
+                    ArithError::FloatOverflow => 2,
+                    ArithError::IntTooLargeForFloat => 3,
+                    ArithError::NegativeIntExponent => 4,
+                    ArithError::ZeroToNegativePower => 5,
+                    ArithError::NegativeToFractionalPower => 6,
+                });
+            }
+            ErrorKind::IndexOutOfRange {
+                index,
+                sequence,
+                len,
+            } => {
+                out.push(3);
+                text(out, &index.to_string());
+                out.push(sequence_tag(*sequence));
+                number(out, *len);
+            }
+            ErrorKind::PatternLength { wanted, rest, len } => {
+                out.push(4);
+                number(out, *wanted);
+                flag(out, *rest);
+                number(out, *len);
+            }
+            ErrorKind::DuplicateKey { key } => {
+                out.push(5);
+                text(out, key);
+            }
+            ErrorKind::WrongThis { method, expected } => {
+                out.push(6);
+                text(out, method);
+                text(out, expected);
+            }
+            ErrorKind::SliceOutOfRange {
+                range,
+                sequence,
+                len,
+            } => {
+                out.push(7);
+                self.value(frame, &Value::Range((**range).clone()));
+                frame.out.push(sequence_tag(*sequence));
+                number(&mut frame.out, *len);
+            }
+            ErrorKind::Thrown => out.push(8),
+            ErrorKind::BrokeDeclaration {
+                operation,
+                answer,
+                allowed,
+                error,
+            } => {
+                out.push(9);
+                text(out, operation);
+                text(out, answer);
+                text(out, allowed.as_deref().unwrap_or(""));
+                flag(out, allowed.is_some());
+                flag(out, *error);
+            }
+            ErrorKind::NoHost { operation } => {
+                out.push(10);
+                text(out, operation);
+            }
+            ErrorKind::ForeignValue => out.push(11),
+            ErrorKind::HostCall(detail) => {
+                out.push(12);
+                text(out, detail);
+            }
+        }
+    }
+}
+
+/// For each body of `fragment`, the body it is made in, if any: found from
+/// the nodes that make bodies, a `try`'s and a loop's in the body they are
+/// nodes of, and a function's `up` bodies out from that, as
+/// [`NodeKind::Closure`] says; a lambda's instance in the body the lambda
+/// is made in.
+pub(crate) fn parents(program: &Program, fragment: FragmentId) -> Vec<Option<BodyId>> {
+    let code = program.fragment(fragment);
+    let count = code.body_count();
+    // Each body made, the body whose node makes it, and how far out from
+    // that it is made.
+    let mut made: Vec<(BodyId, BodyId, u32)> = Vec::new();
+    let mut instances: Vec<(BodyId, BodyId)> = Vec::new();
+    // Each loop's body's control, which the body does not record as its
+    // entry. A loop's body is begun after the body its loop is a node of,
+    // so it is found before its body is looked in.
+    let mut controls: Vec<Option<NodeId>> = vec![None; count];
+    for index in 0..count {
+        let body = BodyId::new(index);
+        let of = code.body(body);
+        if let Some(lambda) = of.instance_of() {
+            instances.push((body, lambda));
+        }
+        // The program's value is a node of its entry's root body.
+        let root = (body == BodyId::ROOT && fragment == program.entry()).then(|| program.root());
+        let mut work: Vec<NodeId> = (of.input_count()..of.slot_count())
+            .filter_map(|slot| of.initializer(Slot::new(slot)))
+            .chain(of.entry_node())
+            .chain(root)
+            .chain(controls[index])
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        while let Some(id) = work.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let kind = &code.node(id).kind;
+            match kind {
+                NodeKind::Loop(looping) => {
+                    made.push((looping.body, body, 0));
+                    controls[looping.body.index()] = Some(looping.control);
+                }
+                NodeKind::Try(trying) => {
+                    made.push((trying.body, body, 0));
+                    made.extend(trying.catch.map(|catch| (catch, body, 0)));
+                }
+                NodeKind::Closure {
+                    body: function, up, ..
+                } => made.push((*function, body, *up)),
+                _ => {}
+            }
+            work.extend(kind.operands());
+        }
+    }
+    let mut parents: Vec<Option<BodyId>> = vec![None; count];
+    let ancestor = |parents: &[Option<BodyId>], mut body: BodyId, up: u32| {
+        for _ in 0..up {
+            body = parents[body.index()]?;
+        }
+        Some(body)
+    };
+    // Until nothing more is found: a body made `up` bodies out needs the
+    // bodies around the one that makes it found first.
+    loop {
+        let mut changed = false;
+        for (child, maker, up) in &made {
+            if parents[child.index()].is_none()
+                && let Some(parent) = ancestor(&parents, *maker, *up)
+                && parent != *child
+            {
+                parents[child.index()] = Some(parent);
+                changed = true;
+            }
+        }
+        for (instance, lambda) in &instances {
+            if parents[instance.index()].is_none()
+                && let Some(parent) = parents[lambda.index()]
+            {
+                parents[instance.index()] = Some(parent);
+                changed = true;
+            }
+        }
+        if !changed {
+            return parents;
+        }
+    }
+}
+
+/// Writes `value` in a fixed width.
+fn number(out: &mut Vec<u8>, value: usize) {
+    out.extend_from_slice(&(value as u64).to_le_bytes());
+}
+
+fn flag(out: &mut Vec<u8>, value: bool) {
+    out.push(u8::from(value));
+}
+
+/// Writes `value`, after its length.
+fn text(out: &mut Vec<u8>, value: &str) {
+    number(out, value.len());
+    out.extend_from_slice(value.as_bytes());
+}
+
+/// Writes the parts of a function made from a body, before the body's
+/// identity: its name, which its debug form shows, and whether it is bound
+/// to an object.
+fn closure(out: &mut Vec<u8>, name: &str, bound: bool) {
+    out.push(35);
+    text(out, name);
+    flag(out, bound);
+}
+
+fn call_shape(out: &mut Vec<u8>, shape: &CallShape) {
+    flag(out, shape.ordered);
+    number(out, shape.params.len());
+    for param in &shape.params {
+        flag(out, param.default);
+        flag(out, param.rest);
+        flag(out, param.escaping);
+        flag(out, param.call_only);
+    }
+}
+
+/// Writes which of `args` are given, and arranges for those given to be
+/// encoded, in order.
+fn arguments(out: &mut Vec<u8>, next: &mut Vec<Work>, args: &[Option<SlotRef>]) {
+    number(out, args.len());
+    for arg in args {
+        flag(out, arg.is_some());
+        next.extend(arg.map(Work::Slot));
+    }
+}
+
+fn num_kind(out: &mut Vec<u8>, kind: NumKind) {
+    out.push(match kind {
+        NumKind::Int => 0,
+        NumKind::Float => 1,
+    });
+}
+
+fn arith_op(op: ArithOp) -> u8 {
+    match op {
+        ArithOp::Add => 0,
+        ArithOp::Sub => 1,
+        ArithOp::Mul => 2,
+        ArithOp::Div => 3,
+        ArithOp::FloorDiv => 4,
+        ArithOp::Rem => 5,
+        ArithOp::Pow => 6,
+    }
+}
+
+fn cmp_op(op: CmpOp) -> u8 {
+    match op {
+        CmpOp::Eq => 0,
+        CmpOp::Ne => 1,
+        CmpOp::Lt => 2,
+        CmpOp::Le => 3,
+        CmpOp::Gt => 4,
+        CmpOp::Ge => 5,
+    }
+}
+
+fn cmp_kind(kind: CmpKind) -> u8 {
+    match kind {
+        CmpKind::Int => 0,
+        CmpKind::Float => 1,
+        CmpKind::IntFloat => 2,
+        CmpKind::FloatInt => 3,
+        CmpKind::Number => 4,
+        CmpKind::Bool => 5,
+        CmpKind::String => 6,
+        CmpKind::Deep => 7,
+    }
+}
+
+fn sequence_tag(sequence: Sequence) -> u8 {
+    match sequence {
+        Sequence::List => 0,
+        Sequence::String => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_hash_is_fnv_1a_of_128_bits() {
+        // The test vectors published with the algorithm.
+        assert_eq!(
+            u128::from_be_bytes(fnv1a_128(b"")),
+            0x6c62_272e_07bb_0142_62b8_2175_6295_c58d
+        );
+        assert_eq!(
+            u128::from_be_bytes(fnv1a_128(b"a")),
+            0xd228_cb69_6f1a_8caf_7891_2b70_4e4a_8964
+        );
+    }
+}

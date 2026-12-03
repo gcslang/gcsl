@@ -347,6 +347,16 @@ impl Checker<'_> {
                 );
                 continue;
             }
+            if let Some(word) = syntax.extern_token() {
+                self.report(
+                    Diagnostic::error(
+                        "a trait's member is not `extern`",
+                        Span::new(self.file, word.text_range()),
+                    )
+                    .with_note("a trait says what its types' methods are; an `impl` of it for an `extern type` can declare an `extern fn`"),
+                );
+                continue;
+            }
             let Some(name_node) = syntax.name() else {
                 continue;
             };

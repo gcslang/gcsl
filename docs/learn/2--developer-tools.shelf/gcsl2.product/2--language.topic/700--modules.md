@@ -159,6 +159,39 @@ Values stay lazy across files and directories. A value of another
 directory is computed when it is first needed, and at most once, however
 many files read it.
 
+## When a file runs
+
+The file is the unit for effects. A file's top-level effects, its ordered
+statements, `let`s and fields, run at most once, before the effects of any
+file that mentions it. A file mentions another when it uses a name the
+other declares at its top level, or imports the other's directory, which
+mentions every file of it. The file run mentions what it needs, those
+files mention what they need, and so on: each of them runs its effects
+before the files that mention it, and the file run runs its own last. A
+file that nothing mentions doesn't run, even in the directory of the file
+run.
+
+In a module with these two files:
+
+```gcsl
+# lib/setup.gcsl
+fn check(name: String) -> Int { throw "{name} is missing" }
+let _found = check("compiler")
+compiler = "cc"
+
+# main.gcsls
+import lib
+command = lib.compiler
+```
+
+Running `main.gcsls` fails with `compiler is missing`: the effect at the
+top level of `lib/setup.gcsl` runs before `main.gcsls` gives its value.
+
+Effects belong in definitions. An effect at the top level of a file that
+another file mentions is warned about, and two files with effects at their
+top level that mention each other, directly or through other files, are an
+error: neither could run first.
+
 ## Dotted declarations
 
 A declaration whose name has dots declares a field of nested objects:

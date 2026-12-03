@@ -68,13 +68,17 @@ pub(crate) enum UnitKey {
     Alone(PathBuf),
     /// The prelude of the extension at this place in the options.
     Prelude(usize),
+    /// The prelude's definitions that use standard modules.
+    StandardPrelude(crate::standard::Prelude),
+    /// A module shipped with the language.
+    Standard(&'static str),
 }
 
 impl UnitKey {
     /// Whether it is a directory of a module, whose object holds every
     /// public declaration of its files.
     pub(crate) fn is_dir(&self) -> bool {
-        matches!(self, Self::Dir(_))
+        matches!(self, Self::Dir(_) | Self::Standard(_))
     }
 }
 
@@ -128,6 +132,14 @@ impl Question<Env> for UnitFiles {
             }
             UnitKey::Prelude(index) => {
                 let file = cx.env().found_file(&Source::Prelude(*index));
+                (None, vec![(file, PathBuf::new())])
+            }
+            UnitKey::StandardPrelude(prelude) => {
+                let file = cx.env().found_file(&Source::StandardPrelude(*prelude));
+                (None, vec![(file, PathBuf::new())])
+            }
+            UnitKey::Standard(name) => {
+                let file = cx.env().found_file(&Source::Standard(name));
                 (None, vec![(file, PathBuf::new())])
             }
         };
@@ -243,6 +255,32 @@ pub(crate) struct FindModule {
     pub(crate) name: String,
     pub(crate) importer: Option<PathBuf>,
 }
+
+/// The host's explicit replacement for a standard module, if any.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct ReplaceStandard(pub(crate) &'static str);
+
+impl Question<Env> for ReplaceStandard {
+    type Answer = Option<PathBuf>;
+
+    fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
+        Ok(cx
+            .env()
+            .host
+            .replace_standard(self.0)
+            .map(|top| normalize(&top)))
+    }
+
+    fn recover(&self, _: &Cycle) -> Self::Answer {
+        unreachable!("finding a replacement asks for nothing")
+    }
+
+    fn same(old: &Self::Answer, new: &Self::Answer) -> bool {
+        old == new
+    }
+}
+
+impl Input<Env> for ReplaceStandard {}
 
 impl Question<Env> for FindModule {
     type Answer = Option<PathBuf>;
@@ -363,17 +401,19 @@ pub(crate) enum ImportError {
     ModuleNoDir { name: String, missing: String },
     /// No module of the name.
     NoSuchModule,
+    /// An ordinary host module mapped to a standard name.
+    StandardCollision { name: &'static str, found: String },
 }
 
 impl Question<Env> for ImportTarget {
-    type Answer = Result<UnitKey, ImportError>;
+    type Answer = Result<ResolvedImport, ImportError>;
 
     fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
         computing::<Self>(cx);
         match &self.spec {
-            ImportSpec::Unquoted(text) => self.unquoted(cx, text),
+            ImportSpec::Unquoted(text) => self.unquoted(cx, text).map(unnamed),
             ImportSpec::Quoted(text) if is_relative(text) => {
-                relative(cx, &normalize(&self.dir.join(text)))
+                relative(cx, &normalize(&self.dir.join(text))).map(unnamed)
             }
             ImportSpec::Quoted(text) => self.module(cx, text),
         }
@@ -389,11 +429,28 @@ impl Question<Env> for ImportTarget {
 }
 
 /// Where an import leads, or [`CutShort`].
-type Target = Result<Result<UnitKey, ImportError>, CutShort>;
+type Target = Result<UnitKey, ImportError>;
+
+/// The unit an import reaches and, for a named import, the module that
+/// supplied it. A path inside that module uses the module's prefix.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct ResolvedImport {
+    pub(crate) key: UnitKey,
+    pub(crate) module: Option<(PathBuf, String)>,
+    pub(crate) replacement: Option<&'static str>,
+}
+
+fn unnamed(target: Target) -> Result<ResolvedImport, ImportError> {
+    target.map(|key| ResolvedImport {
+        key,
+        module: None,
+        replacement: None,
+    })
+}
 
 impl ImportTarget {
     /// Where an unquoted path leads, from the top of the module.
-    fn unquoted(&self, cx: &Cx<'_, Env>, text: &str) -> Target {
+    fn unquoted(&self, cx: &Cx<'_, Env>, text: &str) -> Result<Target, CutShort> {
         let Some(top) = &self.top else {
             return Ok(Err(ImportError::NoModule));
         };
@@ -422,8 +479,35 @@ impl ImportTarget {
     }
 
     /// Where a quoted path naming another module leads.
-    fn module(&self, cx: &Cx<'_, Env>, text: &str) -> Target {
+    fn module(
+        &self,
+        cx: &Cx<'_, Env>,
+        text: &str,
+    ) -> Result<Result<ResolvedImport, ImportError>, CutShort> {
         let segments: Vec<&str> = text.split('/').collect();
+        if let Some((name, _)) = crate::standard::module(segments[0]) {
+            let replacement = cx.ask(&ReplaceStandard(name))?;
+            if let Some(top) = replacement {
+                return self.named(cx, name.to_owned(), top, &segments[1..], Some(name));
+            }
+            if let Some(top) = cx.ask(&FindModule {
+                name: name.to_owned(),
+                importer: self.top.clone(),
+            })? {
+                return Ok(Err(ImportError::StandardCollision {
+                    name,
+                    found: cx.env().host.display(&top),
+                }));
+            }
+            return Ok(if segments.len() == 1 {
+                unnamed(Ok(UnitKey::Standard(name)))
+            } else {
+                Err(ImportError::ModuleNoDir {
+                    name: name.to_owned(),
+                    missing: segments[1].to_owned(),
+                })
+            });
+        }
         for length in (1..=segments.len()).rev() {
             let name = segments[..length].join("/");
             let Some(top) = cx.ask(&FindModule {
@@ -433,27 +517,42 @@ impl ImportTarget {
             else {
                 continue;
             };
-            if cx.ask(&Listing(top.clone()))?.markers.is_empty() {
-                return Ok(Err(ImportError::NoMarker {
-                    name,
-                    found: cx.env().host.display(&top),
-                }));
-            }
-            return Ok(match walk(cx, &top, segments[length..].iter().copied())? {
-                Ok(dir) => Ok(UnitKey::Dir(dir)),
-                Err(reached) => Err(ImportError::ModuleNoDir {
-                    name,
-                    missing: segments[length..length + reached + 1].join("/"),
-                }),
-            });
+            return self.named(cx, name, top, &segments[length..], None);
         }
         Ok(Err(ImportError::NoSuchModule))
+    }
+
+    fn named(
+        &self,
+        cx: &Cx<'_, Env>,
+        name: String,
+        top: PathBuf,
+        segments: &[&str],
+        replacement: Option<&'static str>,
+    ) -> Result<Result<ResolvedImport, ImportError>, CutShort> {
+        if cx.ask(&Listing(top.clone()))?.markers.is_empty() {
+            return Ok(Err(ImportError::NoMarker {
+                name,
+                found: cx.env().host.display(&top),
+            }));
+        }
+        Ok(match walk(cx, &top, segments.iter().copied())? {
+            Ok(dir) => Ok(ResolvedImport {
+                key: UnitKey::Dir(dir),
+                module: Some((top, name)),
+                replacement,
+            }),
+            Err(reached) => Err(ImportError::ModuleNoDir {
+                name,
+                missing: segments[..=reached].join("/"),
+            }),
+        })
     }
 }
 
 /// Where a quoted path relative to the importing file leads, to `path`: a
 /// directory of a module, or a file, which stands alone.
-fn relative(cx: &Cx<'_, Env>, path: &Path) -> Target {
+fn relative(cx: &Cx<'_, Env>, path: &Path) -> Result<Target, CutShort> {
     if cx.ask(&Text(Source::Path(path.to_path_buf())))?.is_ok() {
         return Ok(Ok(UnitKey::Alone(path.to_path_buf())));
     }

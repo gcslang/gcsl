@@ -64,6 +64,11 @@ pub enum RtType {
     Object(Arc<RtObject>),
     /// Callables called this way.
     Callable(Arc<RtCallable>),
+    /// Any callable. Used by a host binding that accepts a callable of
+    /// any signature.
+    AnyCallable,
+    /// Objects with only string keys, each mapped to the given type.
+    StringMap(Arc<RtType>),
     /// The values of each member.
     Union(Arc<[RtType]>),
     /// A declared type, given types for its parameters.
@@ -121,7 +126,7 @@ pub struct RtImplicit {
     pub family: u32,
     /// Its mark.
     pub mark: MarkId,
-    /// Its name, as in `Problem::NoPort`.
+    /// Its name, including the module when known.
     pub name: Arc<str>,
     /// The type of its payload.
     pub payload: RtType,
@@ -130,7 +135,7 @@ pub struct RtImplicit {
 /// A type declaration in the program's table.
 #[derive(Clone, Debug)]
 pub struct TypeDef {
-    /// Its name, as it is written.
+    /// Its name, including the module when known.
     pub name: Arc<str>,
     /// What kind of type it declares.
     pub kind: TypeDefKind,
@@ -155,6 +160,10 @@ pub enum TypeDefKind {
         /// The enum's place in the program's table.
         family: u32,
     },
+    /// An `extern type`, whose values a host makes, each a
+    /// [`Value::Extern`] with this mark. It has no payload: its meaning is
+    /// `Any`, since its values are values of no other type.
+    Extern(MarkId),
 }
 
 impl RtType {
@@ -167,6 +176,7 @@ impl RtType {
         match self {
             RtType::Param(index) => args.get(*index as usize).cloned().unwrap_or(RtType::Any),
             RtType::List(element) => RtType::List(Arc::new(each(element))),
+            RtType::StringMap(element) => RtType::StringMap(Arc::new(each(element))),
             RtType::Tuple(items) => RtType::Tuple(items.iter().map(each).collect()),
             RtType::Union(members) => RtType::Union(members.iter().map(each).collect()),
             RtType::Object(object) => RtType::Object(Arc::new(RtObject {
@@ -199,6 +209,7 @@ impl RtType {
         let each = |ty: &RtType| ty.retabled(types);
         match self {
             RtType::List(element) => RtType::List(Arc::new(each(element))),
+            RtType::StringMap(element) => RtType::StringMap(Arc::new(each(element))),
             RtType::Tuple(items) => RtType::Tuple(items.iter().map(each).collect()),
             RtType::Union(members) => RtType::Union(members.iter().map(each).collect()),
             RtType::Object(object) => RtType::Object(Arc::new(RtObject {
@@ -233,6 +244,7 @@ impl RtType {
             RtType::Type(inner) => RtType::Type(Arc::new(each(inner))),
             RtType::Exact(inner) => RtType::Exact(Arc::new(each(inner))),
             RtType::Any
+            | RtType::AnyCallable
             | RtType::Never
             | RtType::Int
             | RtType::Float
@@ -271,6 +283,7 @@ impl RtType {
         };
         match (self, other) {
             (T::Any, T::Any)
+            | (T::AnyCallable, T::AnyCallable)
             | (T::Never, T::Never)
             | (T::Int, T::Int)
             | (T::Float, T::Float)
@@ -280,6 +293,7 @@ impl RtType {
             | (T::Range, T::Range) => true,
             (T::Literal(mine), T::Literal(theirs)) => crate::eval::values_equal(mine, theirs),
             (T::List(mine), T::List(theirs))
+            | (T::StringMap(mine), T::StringMap(theirs))
             | (T::Type(mine), T::Type(theirs))
             | (T::Exact(mine), T::Exact(theirs)) => mine.same(theirs),
             (T::Tuple(mine), T::Tuple(theirs)) | (T::Union(mine), T::Union(theirs)) => {
@@ -449,6 +463,16 @@ impl Fitting<'_> {
             (T::Tuple(items), T::List(element)) => {
                 items.iter().all(|item| self.fits(item, element))
             }
+            (T::Object(mine), T::StringMap(value)) => {
+                mine.fields
+                    .iter()
+                    .all(|(key, _, ty)| key.as_name().is_some() && self.fits(ty, value))
+                    && mine
+                        .rests
+                        .iter()
+                        .all(|(key, ty)| self.fits(key, &T::String) && self.fits(ty, value))
+            }
+            (T::StringMap(mine), T::StringMap(theirs)) => self.fits(mine, theirs),
             (T::Object(mine), T::Object(theirs)) => {
                 let listed = theirs.fields.iter().all(|(key, _, theirs)| {
                     mine.fields
@@ -458,7 +482,15 @@ impl Fitting<'_> {
                 });
                 listed
                     && theirs.rests.iter().all(|(key, value)| {
-                        mine.rests
+                        mine.fields.iter().all(|(field, _, ty)| {
+                            theirs
+                                .fields
+                                .iter()
+                                .any(|(listed, _, _)| listed.same(field))
+                                || !self.fits(&T::Literal(field.to_value()), key)
+                                || self.fits(ty, value)
+                        }) && mine
+                            .rests
                             .iter()
                             .all(|(other, ty)| !self.overlap(other, key) || self.fits(ty, value))
                     })
@@ -472,6 +504,7 @@ impl Fitting<'_> {
                         .all(|(mine, theirs)| self.fits(theirs, mine))
                     && self.fits(&mine.result, &theirs.result)
             }
+            (T::Callable(_), T::AnyCallable) => true,
             (T::Int, T::Int)
             | (T::Float, T::Float)
             | (T::Bool, T::Bool)
@@ -535,6 +568,8 @@ impl fmt::Display for RtType {
                 f.write_str(" }")
             }
             RtType::Callable(callable) => f.write_str(&callable.written),
+            RtType::AnyCallable => f.write_str("any callable"),
+            RtType::StringMap(value) => write!(f, "an object of string keys and {value} values"),
             RtType::Union(members) => {
                 for (index, member) in members.iter().enumerate() {
                     if index > 0 {
@@ -551,7 +586,7 @@ impl fmt::Display for RtType {
                 f.write_str(&named.name)?;
                 write_args(f, &named.args)
             }
-            RtType::Implicit(member) => f.write_str(&member.name),
+            RtType::Implicit(member) => f.write_str(crate::value::local_type_name(&member.name)),
             RtType::Type(inner) if matches!(**inner, RtType::Any) => f.write_str("Type"),
             RtType::Type(inner) => write!(f, "Type<{inner}>"),
             RtType::Exact(inner) => write!(f, "typeof {inner}"),

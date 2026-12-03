@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/ordered.rs
+assertion_line: 56
+expression: "failure(&\nwith_ops(\"type Show = trait { fn show(): {} }\\nimpl Show for Int { fn show() -> {} { write(\\\"{this}\\\") } }\\nx = 1\"))"
+---
+error: `show` does not fit `Show`'s member
+  ╭▸ input:4:24
+  │
+4 │ impl Show for Int { fn show() -> {} { write("{this}") } }
+  │                        ━━━━
+  │
+  ├ note: this is `() -> {}`
+  ╰ note: `Show` wants `(): {}`

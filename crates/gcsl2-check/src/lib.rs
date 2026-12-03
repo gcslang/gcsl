@@ -69,7 +69,10 @@ mod layered;
 mod list;
 mod module;
 mod named;
+mod operation;
+mod replacement;
 mod shared;
+mod steps;
 mod string;
 mod suggest;
 mod test;
@@ -85,6 +88,7 @@ use gcsl2_runtime::ir::{NodeId, NodeKind, Program, ProgramBuilder, Slot, SlotRef
 use gcsl2_syntax::{Parse, SyntaxNode};
 
 pub use module::{Declarations, Modules, Unit, UnitFile, UnitId, declarations};
+pub use operation::{ExternKind, ExternUse, HostDeclaration};
 pub use shared::{Export, Member, Shared, export_of, exports_of, share};
 pub use ty::{
     DeclId, DefKind, FnTy, Literal, NamedTy, ObjectTy, ParamTy, Role, Ty, TypeDef, TypeVar,
@@ -110,8 +114,21 @@ pub struct Checked {
     pub program: Option<Program>,
     /// The type of the program's value.
     pub ty: Ty,
+    /// The root's type as the runtime keeps it.
+    pub root_type: gcsl2_runtime::types::RtType,
+    /// The declarations that the host can refer to by name.
+    pub host_declarations: Vec<HostDeclaration>,
     /// The problems found.
     pub diagnostics: Vec<Diagnostic>,
+    /// Each use of an `extern` declaration written in the code checked,
+    /// in the order of where they are, each once: what a host's bindings
+    /// are compared with. See [`ExternUse`].
+    pub externs: Vec<ExternUse>,
+    /// Where the `extern fn` of each operation of the program's table is
+    /// declared, its name's place, in the table's order: what a host's
+    /// binding of each is found by, since an operation's name does not say
+    /// which module declares it. Empty if there is no program.
+    pub operations: Vec<Span>,
     /// What checking learned, if what the program declares was made
     /// [`recording`](Declared::recording).
     pub facts: Option<facts::ProgramFacts>,
@@ -128,6 +145,7 @@ pub struct Checked {
 /// What it holds is worked out in the order checking always has: the
 /// built-in types, the prelude, then the units, in the order given.
 pub struct Declared {
+    standard_host_only: bool,
     /// The language's prelude's file, which a computation over it starts
     /// in, whatever file a request starts in.
     file: FileId,
@@ -170,6 +188,9 @@ pub struct Declared {
     prelude_span: Span,
     body_kinds: Vec<Option<failure::BodyKind>>,
     body_fails: Vec<failure::BodyFails>,
+    /// The uses of `extern` declarations in what it declares, such as an
+    /// `extern type` named in a type declaration's meaning.
+    extern_uses: Arc<Vec<ExternUse>>,
     /// What declaring the program learned, if every computation over it
     /// records what it learns: see [`Declared::recording`].
     facts: Option<Arc<facts::Facts>>,
@@ -183,6 +204,16 @@ impl Declared {
     /// alone, not on which file a request starts in.
     pub fn new(modules: Modules, prelude: (FileId, &Parse)) -> Self {
         Checker::start(modules, prelude, false).into_declared()
+    }
+
+    /// Declares a program that will only call the standard host. Ordinary
+    /// language checks and lowering are kept, along with the declarations
+    /// the standard host can bind. No host can call a language callable
+    /// through the resulting parameter metadata.
+    pub fn for_standard_host(modules: Modules, prelude: (FileId, &Parse)) -> Self {
+        let mut declared = Self::new(modules, prelude);
+        declared.standard_host_only = true;
+        declared
     }
 
     /// Declares `modules` as [`Declared::new`] does, recording what it
@@ -374,13 +405,20 @@ impl Declared {
         let mut coercions = std::mem::take(&mut checker.recursive_coercions);
         coercions.sort_by_key(|(_, index)| *index);
         let coercions: Vec<Ty> = coercions.into_iter().map(|(ty, _)| ty).collect();
+        let operations = checker.operation_places();
         if let Some(body) = &body {
             debug_assert_eq!(
                 body.part.table_sizes(),
                 (types.len(), coercions.len()),
                 "what is at each place of an answer's tables is known"
             );
+            debug_assert_eq!(
+                body.part.operations().len(),
+                operations.len(),
+                "where each operation of an answer's table is declared is known"
+            );
         }
+        let externs = checker.extern_uses_of(Some(id));
         let ty = checker.defs[id.0].checked_type();
         let too_deep = checker.too_deep && !self.too_deep;
         // What this computation changed of the program's bindings that
@@ -419,6 +457,8 @@ impl Declared {
         let lambda = ty
             .as_ref()
             .is_some_and(|ty| Ty::Function(ty.clone()).mentions_lambda());
+        let mut mentions: Vec<((FileId, FileId), Span)> = checker.mentions.into_iter().collect();
+        mentions.sort_by_key(|((from, to), _)| (from.index(), to.index()));
         Ok(Some(CheckedDefinition {
             ty: ty.map(Ty::Function),
             diagnostics: reported,
@@ -427,6 +467,9 @@ impl Declared {
             links,
             types,
             coercions,
+            operations,
+            externs,
+            mentions,
             reads,
             flags,
             excused,
@@ -508,6 +551,16 @@ pub struct CheckedDefinition {
     /// each place of its part's own table converts to, which a program
     /// that links the part puts in its own.
     coercions: Vec<Ty>,
+    /// Where the `extern fn` of the operation at each place of its part's
+    /// own table is written, by which a program that links the part finds
+    /// it in its own: see [`operation`].
+    operations: Vec<Span>,
+    /// Each use of an `extern` declaration written in it, in the order of
+    /// where they are, each once. See [`ExternUse`].
+    pub externs: Vec<ExternUse>,
+    /// Each file its computation's code mentions, by the file the code is
+    /// in, with where it first does: see [`steps`].
+    mentions: Vec<((FileId, FileId), Span)>,
     /// The bindings from outside it that its body read, as
     /// `verify_reads` checks them where it is declared.
     reads: Vec<function::OuterRead>,
@@ -576,16 +629,40 @@ struct Body {
 }
 
 impl Checker<'_> {
+    fn standard_host_only(&self) -> bool {
+        self._declared
+            .as_ref()
+            .is_some_and(|declared| declared.standard_host_only)
+    }
+
     /// Checks the program, whose value is that of `file`, a file of unit
     /// `entry`, and lowers it: see [`Declared::check_program`].
     fn check_program(mut self, entry: UnitId, file: FileId) -> Checked {
         self.check_unit(entry);
         let typed = self.file_values.get(&file).cloned().unwrap_or(Typed::ERROR);
+        self.check_standard_replacements();
         self.finish_units();
+        // The main lines of the files whose effects run, before the value,
+        // in the fragment of the file run's unit.
+        let lines = self.main_lines(Some(file));
+        let typed = if lines.is_empty() {
+            typed
+        } else {
+            let open = self.enter_fragment(entry);
+            let span = Span::new(file, self.root(file).text_range());
+            let typed = self.guarded(typed, &lines, span);
+            self.builder.reopen_only(open);
+            typed
+        };
         if !self.diagnostics.iter().any(Diagnostic::is_error) {
             self.message_body();
         }
         let facts = self.program_facts();
+        let externs = self.extern_uses_of(None);
+        let host_declarations =
+            self.host_declarations(!self.diagnostics.iter().any(Diagnostic::is_error));
+        let mut root_type = gcsl2_runtime::types::RtType::Any;
+        let mut operations = Vec::new();
         let has_errors = self.diagnostics.iter().any(Diagnostic::is_error);
         let program = match typed.node {
             Some(node) if !has_errors => {
@@ -618,14 +695,31 @@ impl Checker<'_> {
                         links,
                     });
                 }
-                Some(self.builder.finish_linked(node, linked))
+                if let Some(ty) = self.rt_type(&typed.ty, &HashMap::new()) {
+                    root_type = ty;
+                }
+                operations = self.operation_places();
+                let mut program = self.builder.finish_linked(node, linked);
+                if !self.modules.standard_preludes.is_empty()
+                    && let Some(debug) = host_declarations
+                        .iter()
+                        .find(|decl| decl.standard_prelude && decl.name.as_ref() == "prelude:debug")
+                    && let Some(index) = operations.iter().position(|span| *span == debug.span)
+                {
+                    program.set_pure_operation(index);
+                }
+                Some(program)
             }
             _ => None,
         };
         Checked {
             program,
             ty: typed.ty,
+            root_type,
+            host_declarations,
             diagnostics: std::mem::take(&mut self.diagnostics),
+            externs,
+            operations,
             facts,
         }
     }
@@ -657,7 +751,8 @@ impl Checker<'_> {
     /// conversion of its tables is put in the program's, where it is
     /// found by what it is, so that a type is at one place in the
     /// program's table however many fragments use it, as types as values
-    /// need.
+    /// need; and so is each operation, found by where its `extern fn` is
+    /// written, so that identical calls of it are one call.
     fn retabled(
         &mut self,
         answer: &CheckedDefinition,
@@ -672,7 +767,17 @@ impl Checker<'_> {
             .iter()
             .map(|ty| self.recursive_coercion(ty))
             .collect();
-        Arc::new(body.part.fragment().retabled(&types, &coercions))
+        let operations: Vec<u32> = answer
+            .operations
+            .iter()
+            .zip(body.part.operations())
+            .map(|(place, operation)| self.linked_operation(*place, operation, &types))
+            .collect();
+        Arc::new(
+            body.part
+                .fragment()
+                .retabled(&types, &coercions, &operations),
+        )
     }
 
     /// Checks `units`, as [`Declared::check_units`] does.
@@ -680,7 +785,9 @@ impl Checker<'_> {
         for unit in units {
             self.check_unit(*unit);
         }
+        self.check_standard_replacements();
         self.finish_units();
+        self.main_lines(None);
         let facts = self.program_facts();
         (std::mem::take(&mut self.diagnostics), facts)
     }
@@ -782,6 +889,8 @@ impl Checker<'_> {
             declared_at: layered::Layered::default(),
             implicit_members: layered::Layered::default(),
             recursive_coercions: Vec::new(),
+            operations: Vec::new(),
+            extern_uses: Vec::new(),
             prechecked: Vec::new(),
             generic_ok: None,
             implicit_scope: None,
@@ -821,6 +930,12 @@ impl Checker<'_> {
             changed_defs: Vec::new(),
             guard_facts: None,
             callee_binding: None,
+            operation_used: None,
+            callee_operation: false,
+            steps: Vec::new(),
+            last_step: None,
+            mentions: HashMap::new(),
+            file_lines: HashMap::new(),
             body_kinds: Vec::new(),
             body_fails: Vec::new(),
             reported_in: Vec::new(),
@@ -880,6 +995,7 @@ impl Checker<'_> {
             "declaring a program checks none of its code"
         );
         Declared {
+            standard_host_only: false,
             file: self.file,
             files: self.files,
             syntax_errors: self.syntax_errors,
@@ -918,6 +1034,12 @@ impl Checker<'_> {
             prelude_span: self.prelude_span,
             body_kinds: self.body_kinds,
             body_fails: self.body_fails,
+            extern_uses: Arc::new(
+                self.extern_uses
+                    .into_iter()
+                    .map(|(_, found)| found)
+                    .collect(),
+            ),
             facts: None,
         }
     }
@@ -991,6 +1113,13 @@ impl Checker<'_> {
             declared_at: layered::Layered::over(declared.declared_at.clone()),
             implicit_members: layered::Layered::over(declared.implicit_members.clone()),
             recursive_coercions: Vec::new(),
+            operations: Vec::new(),
+            // What declaring found is the program's, not a definition's.
+            extern_uses: declared
+                .extern_uses
+                .iter()
+                .map(|found| (None, found.clone()))
+                .collect(),
             prechecked: Vec::new(),
             generic_ok: None,
             implicit_scope: None,
@@ -1037,6 +1166,12 @@ impl Checker<'_> {
             changed_defs: Vec::new(),
             guard_facts: None,
             callee_binding: None,
+            operation_used: None,
+            callee_operation: false,
+            steps: Vec::new(),
+            last_step: None,
+            mentions: HashMap::new(),
+            file_lines: HashMap::new(),
             body_kinds: if answering {
                 Vec::new()
             } else {
@@ -1336,6 +1471,13 @@ pub(crate) struct Checker<'a> {
     /// The conversions made for types that refer to themselves, and where
     /// each is in the program's table.
     recursive_coercions: Vec<(Ty, u32)>,
+    /// The operation of each `extern fn` this computation put in the
+    /// program's table, by where the `extern fn` is written: see
+    /// [`operation`].
+    operations: Vec<(Span, gcsl2_runtime::ir::OpId)>,
+    /// Each use of an `extern` declaration found, with the top-level
+    /// definition being checked when it was, as for `reported_in`.
+    extern_uses: Vec<(Option<function::DefId>, ExternUse)>,
     /// The arguments of the generic call being checked that were checked
     /// already, to work out its type arguments, by their places in the
     /// source.
@@ -1440,6 +1582,21 @@ pub(crate) struct Checker<'a> {
     guard_facts: Option<Vec<flow::Fact>>,
     /// The binding a call's callee names, if it is a name.
     callee_binding: Option<block::BindingId>,
+    /// Where an `extern fn` was last used, as a call's callee is checked.
+    operation_used: Option<Span>,
+    /// Whether a call's callee is an `extern fn`, an operation.
+    callee_operation: bool,
+    /// The stretches of code whose steps are being gathered, innermost
+    /// last: see [`steps`].
+    steps: Vec<steps::StepScope>,
+    /// The read of the step made last: see [`Checker::step`].
+    last_step: Option<NodeId>,
+    /// Each file that code checked here mentions, by the file it is in,
+    /// with where it first does: see [`steps`].
+    mentions: HashMap<(FileId, FileId), Span>,
+    /// The main line of each file whose top level does something ordered:
+    /// see [`steps`].
+    file_lines: HashMap<FileId, steps::FileLine>,
     /// What each body that is not a function's is, by the body's number.
     body_kinds: Vec<Option<failure::BodyKind>>,
     /// What is known about whether each body's nodes can fail, by the

@@ -357,6 +357,65 @@ z = twice((k) => k + 1, bump({ major = 1; minor = 2 }).minor) + fails(1)
     );
 }
 
+/// An `extern fn` is a definition and an `extern type` a type, to tools
+/// as to code: with their roles, signatures and documentation, and found
+/// where they are used.
+#[test]
+fn extern_declarations_are_symbols() {
+    let a = one("# A virtual machine.
+extern type Vm
+
+# Boots a machine.
+extern fn boot(image: String, cpus: Int = 1) -> Vm throws Error::BootFailed
+type Error::BootFailed = { reason: String }
+type Writer = trait { fn write(text: String) -> {} }
+impl Writer for Vm {
+    # Writes to its console.
+    extern fn write(text: String) -> {}
+}
+fn start(image: String) -> Vm { boot(image, cpus = 2) }
+");
+    let vm = a.symbol(MOD, "extern type Vm", "Vm");
+    let symbol = a.analysis.symbol(vm);
+    assert_eq!(symbol.role, Role::Type);
+    assert_eq!(symbol.documentation.as_deref(), Some("A virtual machine."));
+    let boot = a.symbol(MOD, "extern fn boot", "boot");
+    let symbol = a.analysis.symbol(boot);
+    assert_eq!(symbol.role, Role::Function);
+    assert_eq!(symbol.documentation.as_deref(), Some("Boots a machine."));
+    let signature = symbol.signature.as_ref().expect("a signature");
+    let params: Vec<String> = signature
+        .params
+        .iter()
+        .map(|param| {
+            format!(
+                "{}: {} {:?}",
+                param.name.as_deref().unwrap_or("?"),
+                param.ty.full,
+                param.default.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(params, ["image: String None", "cpus: Int Some(\"1\")"]);
+    assert_eq!(&*signature.result.full, "Vm");
+    assert!(signature.ordered);
+    let throws = signature.throws.as_ref().expect("it throws");
+    assert_eq!(&*throws.errors, "Error::BootFailed");
+    assert_eq!(a.at(MOD, "{ boot(image", "boot"), (boot, Access::Call));
+    assert_eq!(
+        a.at(MOD, "start(image: String) -> Vm", "Vm"),
+        (vm, Access::Read)
+    );
+    let write = a.symbol(MOD, "extern fn write", "write");
+    let symbol = a.analysis.symbol(write);
+    assert_eq!(symbol.role, Role::Method);
+    assert_eq!(
+        symbol.documentation.as_deref(),
+        Some("Writes to its console.")
+    );
+    assert!(symbol.signature.as_ref().expect("a signature").ordered);
+}
+
 #[test]
 fn fields_of_declared_types_and_of_blocks() {
     let a = one("type Size = {

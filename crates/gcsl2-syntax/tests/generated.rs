@@ -146,7 +146,7 @@ static PIECES: LazyLock<Vec<&str>> = LazyLock::new(|| {
 /// names, plain, in backticks and as a string's tag.
 const WORDS: &str = "true false and or not let mut if else for in while match break \
     continue is none fn return this typeof try catch throw assert type impl import export \
-    from as static escaping sealed distinct enum implicit trait throws x y f a-b c++ Int \
+    from as static extern escaping sealed distinct enum implicit trait throws x y f a-b c++ Int \
     List T `q` ` `` `let` r sh";
 
 const NUMBERS: &str = "0 1 42 1.5 1e9 1.5e-3 0x 0xff 0b2 1_ 1__0 007 1foo";
@@ -182,6 +182,7 @@ const PROGRAMS: &[&str] = &[
     "x = \"\"\"\n  a {y + 1}\n  \"\"\"\nr\"a\\q{b}\"\nVersion{ \"1.3\" }\nToolchain::C{ root = 1 }\n(x: Int) ?? -2 ** 2",
     "fn load(path: String): Config throws Error::NotFound | Error::Parse { 1 }\nlet f: (escaping (Int): Int, Int) -> Int = g\ntype Shape = enum trait { fn area(): Float }",
     "let t: { best: Int; [String]: Int; ...T } = x\n[80] = \"http\"\n$name = 1\ny = obj.$key\nx = 1 \\ # why\n+ 2",
+    "extern type Vm\nextern fn boot(image: String) -> Vm throws Error::Boot\nlet extern fn id(n: Int): Int\ntype W = trait { fn write(text: String) -> {}; fn log() -> {} { 1 } }\nimpl W for Vm { extern fn write(text: String) -> {} }",
 ];
 
 /// A string of pieces of the language, with or without space between.
@@ -259,6 +260,7 @@ const LAID_OUT: &[&str] = &[
     "type Point = {\n    x: Int\n    y: List<Int>\n}\nlet p = Point{\n    x = 1\n    y = f(2, g(3))\n}\nimport a from libs/b\nlet total = items\n    .map { x => x.cost }\n    .sum()\n",
     "impl Point {\n    fn norm(): Float {\n        let xs = [\n            this.x,\n            this.y,\n        ]\n        xs.sum() ** 0.5\n    }\n}\nlet f = (a, b) => a + b\nexport { f }\nfor x in xs {\n    print(\"{x.name}: {x.value}\")\n}\n",
     "let config = {\n    name = \"kernel\"\n    deps = [\n        \"zlib\",\n        \"musl\",\n    ]\n    build = (dir: Path) => {\n        run(\"make\", dir = dir)\n    }\n}\nlet y = try load(path) catch err {\n    else => none\n}\nwhile i < n { i += 1 }\n",
+    "extern type Handle\n\ntype Writer = trait {\n    fn write(text: String) -> {}\n}\n\nimpl Writer for Handle {\n    extern fn write(text: String) -> {} throws Error::Io\n}\n\nextern fn compile(\n    source: String,\n    flags: List<String>,\n): String\nlet out = compile(\"a\", flags = [\n    \"-O2\",\n])\n",
 ];
 
 /// A program as an author leaves it while typing: a line cut short, a

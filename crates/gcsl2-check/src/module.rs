@@ -99,15 +99,16 @@
 //! needed. A name read through an import, as in `helpers.join`, is read
 //! from the unit's scope, which needs no object.
 //!
-//! # Where the rules for effects will go
+//! # Effects
 //!
-//! Effects are not built. The file is the unit for them: a file's
-//! top-level effects run at most once, before those of any file that
-//! mentions something it declares. A unit keeps its files apart, with the
-//! statements of each and the order they were checked in, so the rule
-//! belongs where a unit is checked, [`Checker::check_unit`]: each file's
-//! top-level effects become a sequence of their own, which a read of any
-//! of its names, from another file, runs first.
+//! The file is the unit for effects: a file's top-level effects run at most
+//! once, before those of any file that mentions something it declares, and
+//! a file that nothing mentions does not run. Where a unit is checked, each
+//! file's top-level steps and guards, in the order written, are its main
+//! line, apart from the unit's guards; the files each file mentions are
+//! recorded as its code is checked; and the main lines of the files that
+//! run come before the value of the file run, each after those of the
+//! files it mentions. See [`crate::steps`].
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -176,6 +177,11 @@ pub struct Unit {
 #[derive(Clone, Debug, Default)]
 pub struct Modules {
     units: Vec<Unit>,
+    pub(crate) standard_preludes: Vec<UnitId>,
+    standard_modules: Vec<UnitId>,
+    pub(crate) standard_replacements: Vec<(UnitId, UnitId)>,
+    /// The module's name, separately from the directory's display name.
+    names: HashMap<UnitId, Arc<str>>,
     /// The unit each import's path leads to, by where the path is written.
     /// A path that leads nowhere has been reported, and is not here.
     targets: HashMap<Span, UnitId>,
@@ -189,6 +195,48 @@ pub struct Modules {
 }
 
 impl Modules {
+    /// Makes the library prelude's declarations visible in every file.
+    pub fn add_standard_prelude(&mut self, prelude: UnitId) {
+        self.standard_preludes.push(prelude);
+    }
+
+    /// Records a standard module that programs can import.
+    pub fn add_standard_module(&mut self, module: UnitId) {
+        self.standard_modules.push(module);
+    }
+
+    pub(crate) fn is_standard_module(&self, unit: UnitId) -> bool {
+        self.standard_modules.contains(&unit)
+            || self
+                .standard_replacements
+                .iter()
+                .any(|&(_, replacement)| replacement == unit)
+    }
+
+    /// Records a replacement and the standard unit it must match.
+    pub fn set_standard_replacement(&mut self, standard: UnitId, replacement: UnitId) {
+        let pair = (standard, replacement);
+        if !self.standard_replacements.contains(&pair) {
+            self.standard_replacements.push(pair);
+        }
+    }
+
+    pub(crate) fn is_standard_contract(&self, unit: UnitId) -> bool {
+        self.standard_replacements
+            .iter()
+            .any(|&(standard, _)| standard == unit)
+    }
+
+    /// Records the name of the module containing `unit`.
+    pub fn set_module_name(&mut self, unit: UnitId, name: Arc<str>) {
+        self.names.insert(unit, name);
+    }
+
+    /// The import name of the module containing `unit`, if it has one.
+    pub fn module_name(&self, unit: UnitId) -> Option<&str> {
+        self.names.get(&unit).map(AsRef::as_ref)
+    }
+
     /// A program with no units yet.
     pub fn new() -> Self {
         Self::default()
@@ -299,6 +347,10 @@ impl Modules {
                     })
             })
             && self.targets == other.targets
+            && self.names == other.names
+            && self.standard_preludes == other.standard_preludes
+            && self.standard_modules == other.standard_modules
+            && self.standard_replacements == other.standard_replacements
             && (Arc::ptr_eq(&self.order, &other.order) || self.order.0 == other.order.0)
     }
 
@@ -916,7 +968,7 @@ impl Checker<'_> {
     }
 
     /// Where unit `id`'s object is shown: at its first file.
-    fn unit_span(&self, id: UnitId) -> Span {
+    pub(crate) fn unit_span(&self, id: UnitId) -> Span {
         self.modules
             .unit(id)
             .files
@@ -1018,14 +1070,22 @@ impl Checker<'_> {
         if found.is_some_and(|(_, index)| index >= CHAIN_START) {
             return found;
         }
-        let Some(prelude) = self.file_preludes.get(&self.file).copied() else {
-            return found;
-        };
-        match self.unit_binding(prelude, name, check) {
-            // As if in the language's prelude's scope.
-            Some(id) => Some((id, CHAIN_START - 1)),
-            None => found,
+        if let Some(prelude) = self.file_preludes.get(&self.file).copied()
+            && let Some(id) = self.unit_binding(prelude, name, check)
+        {
+            return Some((id, CHAIN_START - 1));
         }
+        for index in 0..self.modules.standard_preludes.len() {
+            let prelude = self.modules.standard_preludes[index];
+            if prelude.index() < self.units.len()
+                && self.units[prelude.index()].public.contains_key(name)
+                && self.modules.unit_of(self.file) != Some(prelude)
+                && let Some(id) = self.unit_binding(prelude, name, check)
+            {
+                return Some((id, CHAIN_START - 1));
+            }
+        }
+        found
     }
 
     /// Declares every unit's types, definitions and `impl`s, each in its

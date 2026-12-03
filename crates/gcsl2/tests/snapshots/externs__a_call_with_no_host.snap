@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/externs.rs
+assertion_line: 53
+expression: "failure(\"extern fn now(): Int\\nx = now() + 1\")"
+---
+error: no host performs `:now`
+  ╭▸ input:2:5
+  │
+1 │ extern fn now(): Int
+  │           ─── the operation is declared here
+2 │ x = now() + 1
+  ╰╴    ━━━ this uses it

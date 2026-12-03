@@ -3,10 +3,11 @@
 //! This crate runs the language's stages in order: loading, parsing,
 //! checking and evaluation. Programs that embed GCSL, such as the `gcsl2`
 //! command, use it rather than the stages directly. It is also where the
-//! embedding API will grow.
+//! embedding API. Load a [`Program`] to bind operations and make
+//! [`Request`]s into its shared values.
 //!
 //! [`run`] runs text that stands alone. [`run_file`] runs a file, with the
-//! module it is in and what it imports, which a [`Host`] supplies: see
+//! module it is in and what it imports, which a [`Files`] implementation supplies: see
 //! [`host`] for that interface, which is provisional, and [`load`] for
 //! what is read. [`parse_module`] parses every file of a module, and
 //! [`check_module`] checks it. [`check_definitions`] checks each of its
@@ -31,13 +32,17 @@
 mod analysis;
 mod checked;
 mod completion;
+mod conversion;
 mod declared;
 mod files;
 mod host;
 mod load;
 #[cfg(test)]
 mod memory;
+mod program;
+mod request;
 mod session;
+mod standard;
 mod units;
 
 use std::path::{Path, PathBuf};
@@ -49,14 +54,25 @@ pub use analysis::{
     TypeText,
 };
 pub use completion::{Candidate, Completions, Origin, Place};
+pub use conversion::{FromGcsl, IntoError, IntoGcsl, IntoOperation, Mismatch, OperationSignature};
 pub use gcsl2_check::{MAX_CHECK_DEPTH, ObjectTy, Ty};
 pub use gcsl2_diagnostics::{
     self as diagnostics, Diagnostic, FileId, SourceMap, Span, TextRange, TextSize,
 };
 pub use gcsl2_engine::{Jobs, Sequential};
-pub use gcsl2_runtime::{Float, Int, Object, Value};
+pub use gcsl2_runtime::{
+    CallId, ExternValue, Float, HostData, Identity, Int, Key, LineId, Mark, MarkId, Marked, Need,
+    Object, Order, Range, Value, ir::Operation as OperationInfo, types::RtType,
+};
 pub use gcsl2_syntax::{MAX_NESTING, Parse};
-pub use host::{DirEntry, Extension, Host, MemoryHost, Options};
+/// The former name of [`Files`].
+pub use host::Files as Host;
+pub use host::{DirEntry, Extension, Files, MemoryHost, Options};
+pub use program::{Bindings, HostTypes, Load, Loaded, MakeError, Operation, Program};
+pub use request::{
+    Answer, Call as OperationCall, Callable, Definition, Demand, Failure, Fulfil, Handle,
+    NotEscaping, Pending, Request, Stop, View, Want,
+};
 pub use session::Session;
 
 /// The result of running a program.
@@ -68,6 +84,10 @@ pub struct Outcome {
     /// Every problem found: errors, which stop the program running or
     /// mean it failed, and warnings, which do not.
     pub diagnostics: Vec<Diagnostic>,
+    /// Text written to standard output as the program ran.
+    pub stdout: String,
+    /// Text written to standard error as the program ran.
+    pub stderr: String,
 }
 
 impl Outcome {
@@ -86,53 +106,27 @@ impl Outcome {
 /// top-level definition alone, as an answer of a request's engine, and
 /// the rest of the program from those answers. See [`run_file_with`].
 pub fn run(sources: &mut SourceMap, name: &str, text: &str) -> Outcome {
-    let checked = check_text(sources, name, text);
-    finish(checked.diagnostics, checked.program)
+    let stdout = standard::Capture::default();
+    let stderr = standard::Capture::default();
+    let load = Load {
+        files: Arc::new(MemoryHost::new()),
+        options: Options::new(),
+        module_name: None,
+        jobs: &Sequential,
+        bindings: Bindings::standard_with_writers(stdout.clone(), stderr.clone()).for_evaluation(),
+    };
+    finish(
+        Program::text(load, sources, name, text, true),
+        stdout,
+        stderr,
+    )
 }
 
-/// Checks `text`, a file's contents, as [`run`] does, adding it to
-/// `sources` as `name`: the program, its type, and every problem found,
-/// parsing's included, in the order they are shown. Nothing else of the
-/// check is kept: the request's engine, what it declared and its answers
-/// are dropped.
-fn check_text(sources: &mut SourceMap, name: &str, text: &str) -> gcsl2_check::Checked {
-    let file = sources.add(name, text);
-    let parse = gcsl2_syntax::parse(file, text);
-    let mut front = files::Front::new(files::Env::new(
-        Arc::new(MemoryHost::new()),
-        Options::new(),
-        sources,
-    ));
-    let (prelude_file, prelude) = files::language_prelude(&front);
-    files::add_files(&front, sources);
-    let mut modules = gcsl2_check::Modules::new();
-    let unit = modules.add(gcsl2_check::Unit {
-        name: String::new(),
-        files: vec![gcsl2_check::UnitFile {
-            file,
-            parse: parse.clone(),
-            prelude: None,
-        }],
-        parent: None,
-        directory: false,
-        declarations: None,
-        shared: None,
-    });
-    let (declared, answers) = checked::declare_and_answer(
-        &mut front,
-        &Sequential,
-        checked::Loaded {
-            modules,
-            prelude: (prelude_file, prelude),
-            analyze: false,
-        },
-        &mut files::Phases::start(),
-    );
-    let mut checked = declared.check_program(unit, file, Some(&answers));
-    let mut diagnostics = parse.diagnostics().to_vec();
-    diagnostics.append(&mut checked.diagnostics);
-    sort_diagnostics(&mut diagnostics, &[prelude_file, file]);
-    checked.diagnostics = diagnostics;
+#[cfg(test)]
+fn check_text(sources: &mut SourceMap, name: &str, text: &str) -> session::FileChecked {
+    let mut session = Session::once(Arc::new(MemoryHost::new()), &Options::new(), sources);
+    let checked = session.text_checked(&Sequential, name, text, None);
+    session.add_files(sources);
     checked
 }
 
@@ -152,7 +146,7 @@ fn check_text(sources: &mut SourceMap, name: &str, text: &str) -> gcsl2_check::C
 /// If the file at `path` cannot be read.
 pub fn run_file(
     sources: &mut SourceMap,
-    host: Arc<dyn Host>,
+    host: Arc<dyn Files>,
     options: &Options,
     path: &Path,
 ) -> std::io::Result<Outcome> {
@@ -172,18 +166,23 @@ pub fn run_file(
 /// If the file at `path` cannot be read.
 pub fn run_file_with(
     sources: &mut SourceMap,
-    host: Arc<dyn Host>,
+    host: Arc<dyn Files>,
     options: &Options,
     jobs: &dyn Jobs,
     path: &Path,
 ) -> std::io::Result<Outcome> {
-    let mut session = Session::once(host, options, sources);
-    let checked = session.file_checked(jobs, path, false);
-    session.add_files(sources);
-    let checked = checked?;
-    // What else the request made, and the session, are let go once the
-    // program has run.
-    Ok(finish(checked.diagnostics, checked.program))
+    let stdout = standard::Capture::default();
+    let stderr = standard::Capture::default();
+    let load = Load {
+        files: host,
+        options: options.clone(),
+        module_name: None,
+        jobs,
+        bindings: Bindings::standard_with_writers(stdout.clone(), stderr.clone()).for_evaluation(),
+    };
+    Program::file_then(load, sources, path, true, |loaded| {
+        finish(loaded, stdout, stderr)
+    })
 }
 
 /// What a path is, for a tool deciding how to check it: what
@@ -216,7 +215,7 @@ pub enum Target {
 /// # Errors
 ///
 /// If the file at `path` cannot be read, as [`run_file_with`] fails then.
-pub fn classify(host: Arc<dyn Host>, options: &Options, path: &Path) -> std::io::Result<Target> {
+pub fn classify(host: Arc<dyn Files>, options: &Options, path: &Path) -> std::io::Result<Target> {
     Session::once(host, options, &SourceMap::new()).classify(path)
 }
 
@@ -247,13 +246,13 @@ pub struct CheckedFile {
 /// If the file at `path` cannot be read.
 pub fn check_file(
     sources: &mut SourceMap,
-    host: Arc<dyn Host>,
+    host: Arc<dyn Files>,
     options: &Options,
     jobs: &dyn Jobs,
     path: &Path,
 ) -> std::io::Result<CheckedFile> {
     let mut session = Session::once(host, options, sources);
-    let checked = session.file_checked(jobs, path, false);
+    let checked = session.file_checked(jobs, path, false, None);
     session.add_files(sources);
     let checked = checked?;
     Ok(CheckedFile {
@@ -276,13 +275,13 @@ pub fn check_file(
 /// If the file at `path` cannot be read.
 pub fn analyze_file(
     sources: &mut SourceMap,
-    host: Arc<dyn Host>,
+    host: Arc<dyn Files>,
     options: &Options,
     jobs: &dyn Jobs,
     path: &Path,
 ) -> std::io::Result<Analysis> {
     let mut session = Session::once(host, options, sources);
-    let checked = session.file_checked(jobs, path, true);
+    let checked = session.file_checked(jobs, path, true, None);
     session.add_files(sources);
     let session::FileChecked {
         diagnostics,
@@ -296,43 +295,39 @@ pub fn analyze_file(
     Ok(Analysis::new(diagnostics, facts, sources))
 }
 
-/// Runs `program`, unless `diagnostics`, the problems found before it
-/// runs, in the order they are shown, include an error.
-fn finish(
-    mut diagnostics: Vec<Diagnostic>,
-    program: Option<gcsl2_runtime::ir::Program>,
-) -> Outcome {
-    let program = match program {
-        Some(program) if !diagnostics.iter().any(Diagnostic::is_error) => program,
-        _ => {
-            return Outcome {
-                value: None,
-                diagnostics,
-            };
-        }
-    };
-    match gcsl2_runtime::evaluate(&program) {
-        Ok(value) => Outcome {
-            value: Some(value),
-            diagnostics,
-        },
-        Err(error) => {
-            // An error the program threw says its own message, with its
-            // `message()` method, unless giving it fails too.
-            let message = |error: &gcsl2_runtime::EvalError| {
-                gcsl2_runtime::message(&program, error).unwrap_or_else(|| {
-                    error
-                        .error
-                        .as_deref()
-                        .map_or_else(|| "an error".to_owned(), ToString::to_string)
-                })
-            };
-            diagnostics.push(error.to_diagnostic_with(&message));
-            Outcome {
-                value: None,
-                diagnostics,
+/// Runs the checked program and gives the one-shot API its value.
+fn finish(loaded: Loaded, stdout: standard::Capture, stderr: standard::Capture) -> Outcome {
+    let Loaded {
+        program,
+        mut diagnostics,
+        ..
+    } = loaded;
+    let value = program.and_then(|program| {
+        let root = program.root();
+        match program.request(Want::Complete(root)).run() {
+            Stop::Finished(Ok(handle)) => handle.value(),
+            Stop::Finished(Err(failure)) => {
+                diagnostics.push(Arc::unwrap_or_clone(failure.diagnostic));
+                None
+            }
+            Stop::Waiting(demands) => {
+                let place = demands
+                    .first()
+                    .map(|demand| demand.place)
+                    .unwrap_or_else(|| program.entry_place());
+                diagnostics.push(Diagnostic::error(
+                    "internal error: a one-shot run is waiting for a host",
+                    place,
+                ));
+                None
             }
         }
+    });
+    Outcome {
+        value,
+        diagnostics,
+        stdout: stdout.text(),
+        stderr: stderr.text(),
     }
 }
 
@@ -374,7 +369,7 @@ pub struct ParsedFile {
 /// If `path` is in no module.
 pub fn parse_module(
     sources: &mut SourceMap,
-    host: Arc<dyn Host>,
+    host: Arc<dyn Files>,
     options: &Options,
     jobs: &dyn Jobs,
     path: &Path,
@@ -476,7 +471,7 @@ pub struct CheckedModule {
 /// If `path` is in no module.
 pub fn check_module(
     sources: &mut SourceMap,
-    host: Arc<dyn Host>,
+    host: Arc<dyn Files>,
     options: &Options,
     jobs: &dyn Jobs,
     path: &Path,
@@ -497,7 +492,7 @@ pub fn check_module(
 /// If `path` is in no module.
 pub fn analyze_module(
     sources: &mut SourceMap,
-    host: Arc<dyn Host>,
+    host: Arc<dyn Files>,
     options: &Options,
     jobs: &dyn Jobs,
     path: &Path,
@@ -545,7 +540,7 @@ pub struct CheckedDefinitions {
 /// If `path` is in no module.
 pub fn check_definitions(
     sources: &mut SourceMap,
-    host: Arc<dyn Host>,
+    host: Arc<dyn Files>,
     options: &Options,
     jobs: &dyn Jobs,
     path: &Path,

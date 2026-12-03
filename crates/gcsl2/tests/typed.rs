@@ -1,0 +1,556 @@
+//! Typed host operations and calls back into a program.
+
+#[path = "support/replay.rs"]
+mod replay;
+
+use replay::{RequestForTest, TestRequest as Request};
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+use gcsl2::{
+    Answer, Bindings, Callable, FromGcsl, HostData, Identity, IntoError, Load, Loaded, MakeError,
+    MemoryHost, Mismatch, Need, Operation, OperationCall, Options, Pending, Program, Sequential,
+    Stop, Value, View, Want,
+};
+
+fn load(bindings: Bindings, text: &str) -> Loaded {
+    Program::load_text(
+        Load {
+            files: Arc::new(MemoryHost::new()),
+            options: Options::new(),
+            module_name: Some("test"),
+            jobs: &Sequential,
+            bindings,
+        },
+        "input.gcsls",
+        text,
+    )
+}
+
+fn program(loaded: Loaded) -> Program {
+    assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+    loaded.program.expect("a checked program")
+}
+
+fn drive(mut request: Request) -> Result<gcsl2::Handle, gcsl2::Failure> {
+    loop {
+        match request.run() {
+            Stop::Finished(result) => return result,
+            Stop::Waiting(demands) => {
+                let (wake, wait) = mpsc::channel();
+                for demand in demands {
+                    let wake = wake.clone();
+                    demand.on_settled(move || {
+                        let _ = wake.send(());
+                    });
+                }
+                wait.recv_timeout(Duration::from_secs(5))
+                    .expect("the host gives an answer");
+            }
+        }
+    }
+}
+
+fn show(handle: &gcsl2::Handle) -> String {
+    Value::from_gcsl(handle).unwrap().to_string()
+}
+
+#[test]
+fn typed_and_raw_operations_agree_on_scalar_and_structural_conversions() {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "exercises all eight supported parameters"
+    )]
+    fn calculate(
+        a: bool,
+        b: i64,
+        c: f64,
+        d: String,
+        e: Arc<str>,
+        f: Vec<i64>,
+        g: Option<i64>,
+        h: BTreeMap<String, i64>,
+    ) -> Vec<String> {
+        vec![format!("{a} {b} {c} {d} {e}"), format!("{f:?} {g:?} {h:?}")]
+    }
+    struct Raw;
+    impl Operation for Raw {
+        fn needs(&self) -> &[Need] {
+            &[
+                Need::Look,
+                Need::Look,
+                Need::Look,
+                Need::Look,
+                Need::Look,
+                Need::Parts(&Need::Look),
+                Need::Look,
+                Need::Parts(&Need::Look),
+            ]
+        }
+        fn call(&self, call: &OperationCall<'_>) -> Answer {
+            let [a, b, c, d, e, f, g, h] = call.args() else {
+                panic!("eight arguments");
+            };
+            Answer::Value(Value::list(
+                calculate(
+                    FromGcsl::from_gcsl(a).unwrap(),
+                    FromGcsl::from_gcsl(b).unwrap(),
+                    FromGcsl::from_gcsl(c).unwrap(),
+                    FromGcsl::from_gcsl(d).unwrap(),
+                    FromGcsl::from_gcsl(e).unwrap(),
+                    FromGcsl::from_gcsl(f).unwrap(),
+                    FromGcsl::from_gcsl(g).unwrap(),
+                    FromGcsl::from_gcsl(h).unwrap(),
+                )
+                .into_iter()
+                .map(Value::from),
+            ))
+        }
+    }
+    let text = "extern fn calculate(a: Bool, b: Int, c: Float, d: String, e: String, f: List<Int>, g: Int?, h: { [String]: Int }): List<String>\n\
+                calculate(true, 2, 3.5, \"d\", \"e\", [6, 7], none, { m = 8 })";
+    let result = |binding| {
+        let program = program(load(binding, text));
+        show(&drive(program.test_request(Want::Complete(program.root()))).unwrap())
+    };
+    let mut raw = Bindings::new();
+    raw.operation("test:calculate", Raw);
+    let mut typed = Bindings::new();
+    typed.function("test:calculate", calculate);
+    let expected = result(raw);
+    assert!(expected.contains("true 2 3.5 d e"));
+    assert!(expected.contains("[6, 7] None"));
+    assert_eq!(result(typed), expected);
+}
+
+#[test]
+fn a_typed_operation_reports_all_argument_demands_before_it_runs() {
+    let text = "extern fn read(n: Int): Int\nextern fn sum(values: List<Int>, extra: Int): Int\nsum([read(1), read(2)], read(3))";
+    for typed in [false, true] {
+        struct RawSum;
+        impl Operation for RawSum {
+            fn needs(&self) -> &[Need] {
+                &[Need::Parts(&Need::Look), Need::Look]
+            }
+            fn call(&self, call: &OperationCall<'_>) -> Answer {
+                let values = Vec::<i64>::from_gcsl(&call.args()[0]).unwrap();
+                let extra = i64::from_gcsl(&call.args()[1]).unwrap();
+                Answer::Value((values.into_iter().sum::<i64>() + extra).into())
+            }
+        }
+        let mut bindings = Bindings::new();
+        bindings.defer_all();
+        if typed {
+            bindings.function("test:sum", |values: Vec<i64>, extra: i64| {
+                values.into_iter().sum::<i64>() + extra
+            });
+        } else {
+            bindings.operation("test:sum", RawSum);
+        }
+        let program = program(load(bindings, text));
+        let mut request = program.test_request(Want::Look(program.root()));
+        let Stop::Waiting(demands) = request.run() else {
+            panic!("the arguments must wait");
+        };
+        assert_eq!(demands.len(), 3);
+        let mut values = Vec::new();
+        for demand in demands {
+            let call = demand.deferred_call().unwrap();
+            assert_eq!(call.operation().name.as_ref(), "test:read");
+            let arg = drive(program.test_request(Want::Look(call.args()[0].clone()))).unwrap();
+            let number = i64::from_gcsl(&arg).unwrap();
+            values.push(number);
+            demand.take_fulfil().unwrap().value(number);
+        }
+        values.sort_unstable();
+        assert_eq!(values, [1, 2, 3]);
+        assert!(matches!(request.run(), Stop::Finished(Ok(handle)) if show(&handle) == "6"));
+    }
+}
+
+#[test]
+fn a_vector_of_handles_keeps_its_items_lazy() {
+    let mut bindings = Bindings::new();
+    bindings.function("test:count", |values: Vec<gcsl2::Handle>| {
+        assert!(values.iter().all(|value| value.view().is_none()));
+        values.len() as i64
+    });
+    bindings.defer_all();
+    let program = program(load(
+        bindings,
+        "extern fn read(): Int\nextern fn count(values: List<Int>): Int\ncount([read(), read()])",
+    ));
+    assert_eq!(
+        show(&drive(program.test_request(Want::Look(program.root()))).unwrap()),
+        "2"
+    );
+}
+
+#[test]
+fn a_typed_binding_mismatch_is_a_load_error_at_its_declaration() {
+    for tail in ["scale(2)", "0"] {
+        let mut bindings = Bindings::new();
+        bindings.function("test:scale", |text: String| text.len() as i64);
+        let loaded = load(
+            bindings,
+            &format!("extern fn scale(value: Int): Int\n{tail}"),
+        );
+        assert!(loaded.program.is_none(), "{tail}: {:?}", loaded.diagnostics);
+        let problem = loaded
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.is_error())
+            .unwrap();
+        assert!(
+            problem.message.contains("does not fit its declaration"),
+            "{problem:?}"
+        );
+        let span = problem.primary.span;
+        assert_eq!(
+            &loaded.sources.file(span.file).text()
+                [usize::from(span.range.start())..usize::from(span.range.end())],
+            "scale"
+        );
+    }
+}
+
+#[test]
+fn a_typed_map_rejects_declared_fields_of_the_wrong_type_or_key() {
+    for ty in ["{ word: String }", "{ [1]: Int }"] {
+        let mut bindings = Bindings::new();
+        bindings.function("test:count", |values: BTreeMap<String, i64>| {
+            values.len() as i64
+        });
+        let loaded = load(bindings, &format!("extern fn count(values: {ty}): Int\n0"));
+        assert!(loaded.program.is_none(), "{ty}: {:?}", loaded.diagnostics);
+    }
+}
+
+#[test]
+fn constructing_distinct_and_error_values_checks_the_payload_and_seal() {
+    let program = program(load(
+        Bindings::new(),
+        "type Port = distinct Int\ntype Error::BadPort = { port: Int }\ntype Token = sealed distinct String\n0",
+    ));
+    let port = program.make("test:Port", Value::from(80_i64)).unwrap();
+    assert_eq!(port.to_string(), "Port{ 80 }");
+    assert_eq!(
+        program.make("test:Port", Value::Bool(true)).unwrap_err(),
+        MakeError::Payload("test:Port".to_owned())
+    );
+    let error = program
+        .make(
+            "test:Error::BadPort",
+            Value::object([("port", 0_i64.into())]),
+        )
+        .unwrap();
+    assert!(error.to_string().contains("Error::BadPort"));
+    assert_eq!(
+        program.make("test:Token", "secret".into()).unwrap_err(),
+        MakeError::Sealed("test:Token".to_owned())
+    );
+}
+
+#[test]
+fn a_host_can_call_a_callable_with_arguments_including_rest_arguments() {
+    let program = program(load(
+        Bindings::new(),
+        "fn sum(first: Int, ...rest: Int): Int { first + rest[0] + rest[1] }\nsum",
+    ));
+    let result = drive(program.test_request(Want::Look(program.root()))).unwrap();
+    let Some(View::Callable(callable)) = result.view() else {
+        panic!("expected a callable")
+    };
+    let args = [3_i64, 9, 12]
+        .into_iter()
+        .map(|n| program.handle(n.into()).unwrap())
+        .collect();
+    assert_eq!(
+        show(
+            &drive(program.test_request(Want::Call {
+                callable: callable.clone(),
+                args
+            }))
+            .unwrap()
+        ),
+        "24"
+    );
+    let failure = drive(program.test_request(Want::Call {
+        callable,
+        args: vec![program.handle("not an integer".into()).unwrap()],
+    }))
+    .unwrap_err();
+    assert!(failure.diagnostic.message.contains("host could not call"));
+}
+
+#[test]
+fn a_method_read_from_an_object_keeps_its_receiver_when_called() {
+    let program = program(load(
+        Bindings::new(),
+        "let o = { x = 8; fn get(): Int { this.x } }\no",
+    ));
+    let result = drive(program.test_request(Want::Look(program.root()))).unwrap();
+    let Some(View::Object(fields)) = result.view() else {
+        panic!("expected an object")
+    };
+    let method = fields.into_iter().find(|(key, _)| key.is("get")).unwrap().1;
+    let value = drive(program.test_request(Want::Look(method))).unwrap();
+    let Some(View::Callable(callable)) = value.view() else {
+        panic!("expected a callable")
+    };
+    let result = drive(program.test_request(Want::Call {
+        callable,
+        args: vec![],
+    }))
+    .unwrap();
+    assert_eq!(show(&result), "8");
+}
+
+#[test]
+fn a_call_only_callable_can_be_invoked_only_during_its_callback() {
+    let saved = Arc::new(Mutex::new(None));
+    let kept = saved.clone();
+    let mut bindings = Bindings::new();
+    bindings.function(
+        "test:invoke",
+        move |call: &OperationCall<'_>, body: Callable| -> i64 {
+            assert!(call.keep(0).is_err());
+            let result = drive(call.program().test_request(Want::Call {
+                callable: body.clone(),
+                args: vec![],
+            }))
+            .unwrap();
+            *kept.lock().unwrap() = Some(body);
+            i64::from_gcsl(&result).unwrap()
+        },
+    );
+    let program = program(load(
+        bindings,
+        "extern fn invoke(body: (): Int): Int\ninvoke(() => 3)",
+    ));
+    assert_eq!(
+        show(&drive(program.test_request(Want::Look(program.root()))).unwrap()),
+        "3"
+    );
+    let callable = saved.lock().unwrap().take().unwrap();
+    let error = drive(program.test_request(Want::Call {
+        callable,
+        args: vec![],
+    }))
+    .unwrap_err();
+    assert!(error.error.is_none());
+    assert!(error.diagnostic.primary.message.contains("call-only"));
+}
+
+struct Vm(i64);
+
+impl HostData for Vm {
+    fn identity(&self) -> Identity {
+        Identity::from_bytes(&self.0.to_le_bytes())
+    }
+    fn debug(&self) -> String {
+        format!("Vm({})", self.0)
+    }
+}
+
+struct BootFailed(String);
+
+impl IntoError for BootFailed {
+    fn error_type() -> Option<&'static str> {
+        Some("vm:Error::BootFailed")
+    }
+    fn into_error(self, program: &Program) -> Result<Answer, Mismatch> {
+        program
+            .make(
+                "vm:Error::BootFailed",
+                Value::object([("reason", self.0.into())]),
+            )
+            .map(Answer::Error)
+            .map_err(|error| Mismatch::new(error.to_string()))
+    }
+}
+
+type VmJobs = Arc<Mutex<HashMap<gcsl2::CallId, replay::Job>>>;
+
+fn drive_vm(mut request: Request, jobs: &VmJobs) -> Result<gcsl2::Handle, gcsl2::Failure> {
+    loop {
+        match request.run() {
+            Stop::Finished(result) => return result,
+            Stop::Waiting(demands) => {
+                // The host starts work after seeing the demand, making the
+                // pending stops independent of how fast a worker runs.
+                for demand in demands {
+                    let job = jobs
+                        .lock()
+                        .unwrap()
+                        .remove(&demand.call)
+                        .expect("a job for the demand");
+                    std::thread::spawn(job).join().unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_vm_host_runs_escaping_bodies_and_forwards_their_values_and_failures() {
+    let files = MemoryHost::new().with_module("vm", "/vm").with_file(
+        "/vm/mod.gcsl",
+        "extern type Vm\ntype Error::BootFailed = { reason: String }\n\
+                                  extern fn boot(image: String) -> Vm throws Error::BootFailed\n\
+                                  extern fn compile(source: String): String\n\
+                                  extern fn id(machine: Vm): Int\n\
+                                  extern fn sealed<R>(escaping body: () -> R): R",
+    );
+    for typed in [false, true] {
+        let mut bindings = Bindings::new();
+        bindings.extern_type::<Vm>("vm:Vm");
+        let boot = |image: String| {
+            image
+                .parse::<i64>()
+                .map(|id| Arc::new(Vm(id)))
+                .map_err(|_| BootFailed(image))
+        };
+        let jobs = VmJobs::default();
+        // The driver owns the queue. A queued request can own the program
+        // and its bindings while the driver waits for a demand.
+        let compile_jobs = Arc::downgrade(&jobs);
+        let compile = move |call: &OperationCall<'_>, source: String| -> Pending {
+            let (pending, fulfil) = call.pending();
+            compile_jobs.upgrade().unwrap().lock().unwrap().insert(
+                call.id(),
+                Box::new(move || fulfil.value(format!("{source}.img"))),
+            );
+            pending
+        };
+        let sealed_jobs = Arc::downgrade(&jobs);
+        let sealed = move |call: &OperationCall<'_>, body: Callable| -> Pending {
+            assert!(call.keep(0).is_ok());
+            let (pending, fulfil) = call.pending();
+            let request = call.program().test_request(Want::Call {
+                callable: body,
+                args: vec![],
+            });
+            let jobs = sealed_jobs.clone();
+            sealed_jobs.upgrade().unwrap().lock().unwrap().insert(
+                call.id(),
+                Box::new(move || match drive_vm(request, &jobs.upgrade().unwrap()) {
+                    Ok(value) => fulfil.handle(value),
+                    Err(failure) => fulfil.failure(failure),
+                }),
+            );
+            pending
+        };
+        if typed {
+            bindings
+                .function("vm:boot", boot)
+                .function("vm:compile", compile)
+                .function("vm:id", |machine: Arc<Vm>| machine.0)
+                .function("vm:sealed", sealed);
+        } else {
+            struct Look<F>(F);
+            impl<F: Fn(&OperationCall<'_>) -> Answer + Send + Sync + 'static> Operation for Look<F> {
+                fn needs(&self) -> &[Need] {
+                    &[Need::Look]
+                }
+                fn call(&self, call: &OperationCall<'_>) -> Answer {
+                    (self.0)(call)
+                }
+            }
+            bindings.operation(
+                "vm:boot",
+                Look(move |call: &OperationCall<'_>| {
+                    match boot(String::from_gcsl(&call.args()[0]).unwrap()) {
+                        Ok(vm) => Answer::Value(call.program().wrap(vm).unwrap()),
+                        Err(error) => error.into_error(call.program()).unwrap(),
+                    }
+                }),
+            );
+            bindings.operation(
+                "vm:compile",
+                Look(move |call: &OperationCall<'_>| {
+                    Answer::Pending(compile(call, String::from_gcsl(&call.args()[0]).unwrap()))
+                }),
+            );
+            bindings.operation(
+                "vm:id",
+                Look(|call: &OperationCall<'_>| {
+                    Answer::Value(Arc::<Vm>::from_gcsl(&call.args()[0]).unwrap().0.into())
+                }),
+            );
+            bindings.operation("vm:sealed", move |call: &OperationCall<'_>| {
+                Answer::Pending(sealed(call, call.keep(0).unwrap()))
+            });
+        }
+        let text = "import \"vm\"\n\
+                    known = vm.sealed(() => vm.compile(\"kernel\"))\n\
+                    machine = vm.id(vm.boot(\"12\"))\n\
+                    broken = try vm.boot(\"bad\") catch \"could not boot\"\n\
+                    failure = try vm.sealed(() => throw \"boot failed in the body\") catch \"caught\"";
+        let program = program(Program::load_text(
+            Load {
+                files: Arc::new(files.clone()),
+                options: Options::new(),
+                module_name: None,
+                jobs: &Sequential,
+                bindings,
+            },
+            "build.gcsls",
+            text,
+        ));
+        let value =
+            show(&drive_vm(program.test_request(Want::Complete(program.root())), &jobs).unwrap());
+        assert_eq!(
+            value,
+            "{ known = \"kernel.img\"; machine = 12; broken = \"could not boot\"; failure = \"caught\" }"
+        );
+    }
+}
+
+#[test]
+fn earlier_typed_cases_agree_across_eight_request_threads() {
+    replay::compare(&[
+        (
+            stringify!(typed_and_raw_operations_agree_on_scalar_and_structural_conversions),
+            typed_and_raw_operations_agree_on_scalar_and_structural_conversions,
+        ),
+        (
+            stringify!(a_typed_operation_reports_all_argument_demands_before_it_runs),
+            a_typed_operation_reports_all_argument_demands_before_it_runs,
+        ),
+        (
+            stringify!(a_vector_of_handles_keeps_its_items_lazy),
+            a_vector_of_handles_keeps_its_items_lazy,
+        ),
+        (
+            stringify!(a_typed_binding_mismatch_is_a_load_error_at_its_declaration),
+            a_typed_binding_mismatch_is_a_load_error_at_its_declaration,
+        ),
+        (
+            stringify!(a_typed_map_rejects_declared_fields_of_the_wrong_type_or_key),
+            a_typed_map_rejects_declared_fields_of_the_wrong_type_or_key,
+        ),
+        (
+            stringify!(constructing_distinct_and_error_values_checks_the_payload_and_seal),
+            constructing_distinct_and_error_values_checks_the_payload_and_seal,
+        ),
+        (
+            stringify!(a_host_can_call_a_callable_with_arguments_including_rest_arguments),
+            a_host_can_call_a_callable_with_arguments_including_rest_arguments,
+        ),
+        (
+            stringify!(a_method_read_from_an_object_keeps_its_receiver_when_called),
+            a_method_read_from_an_object_keeps_its_receiver_when_called,
+        ),
+        (
+            stringify!(a_call_only_callable_can_be_invoked_only_during_its_callback),
+            a_call_only_callable_can_be_invoked_only_during_its_callback,
+        ),
+        (
+            stringify!(the_vm_host_runs_escaping_bodies_and_forwards_their_values_and_failures),
+            the_vm_host_runs_escaping_bodies_and_forwards_their_values_and_failures,
+        ),
+    ]);
+}

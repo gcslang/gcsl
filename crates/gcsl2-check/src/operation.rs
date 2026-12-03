@@ -1,0 +1,477 @@
+//! `extern` declarations: operations and a host's types.
+//!
+//! A host declares what it provides in GCSL, with no body:
+//!
+//! ```gcsl
+//! extern type Vm
+//! extern fn boot(image: String) -> Vm throws Error::BootFailed
+//! ```
+//!
+//! An `extern fn` is a definition in every way but its body: it is
+//! declared, called, passed, stored, imported and written in an `impl` as
+//! any definition is, and has a callable type made from its signature,
+//! ordered if it is written with `->`. Its parameters' types and its
+//! result's must be written, since there is no body to infer them from,
+//! and what it throws is exactly what its `throws` says, so none written
+//! means it cannot throw. Its body is an operation: a
+//! [`NodeKind::Operation`] that reads the body's inputs, `this` first for a
+//! method, which the host answers. The operation, with its name,
+//! orderedness and declared types, is in the program's table of
+//! operations, once however many fragments use it: a definition checked
+//! alone has a table of its own, which a program that links it renumbers
+//! into its own (see [`Checker::retabled`]).
+//!
+//! An `extern type` is a type of its own, whose values only its host
+//! makes. It has no payload, so it fits only itself, and `T{ … }` is
+//! refused. A value of it is a host's value with its mark.
+//!
+//! Both are declared at the top level of a file, or, for an `extern fn`,
+//! in an `impl` there.
+//!
+//! A lambda given to an operation's call-only parameter cannot change its
+//! caller's bindings, as one given to a definition's can: a host runs a
+//! callable it is given by a request of its own, so a change could not come
+//! back. A call of an `extern fn` that is given one is refused, at the
+//! lambda ([`Checker::call_value`]). A call-only parameter of the caller's
+//! own, passed on to an operation, is not refused: its state is given back
+//! as it was given.
+//!
+//! # Uses
+//!
+//! Each place an `extern` declaration is used, a reference to an `extern
+//! fn` or a name of an `extern type` written in code, is recorded with the
+//! declaration it names: an answer lists those in its definition
+//! ([`CheckedDefinition::externs`]), and a checked program every one in
+//! the code it checked ([`Checked::externs`]). "Used" means written in the
+//! code checked, whether or not a run reaches it, so that a host's
+//! bindings can be compared with them before anything runs. Checking does
+//! not depend on bindings: the `gcsl2` crate compares them.
+//!
+//! [`NodeKind::Operation`]: gcsl2_runtime::ir::NodeKind::Operation
+//! [`CheckedDefinition::externs`]: crate::CheckedDefinition::externs
+//! [`Checked::externs`]: crate::Checked::externs
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use gcsl2_diagnostics::{Diagnostic, Span};
+use gcsl2_runtime::ir::{NodeId, NodeKind, Operation, SlotRef};
+use gcsl2_runtime::types::RtType;
+use gcsl2_syntax::SyntaxNode;
+
+use crate::ty::{FnTy, TypeVar};
+use crate::{Checker, Ty, UnitId};
+
+/// What an `extern` declaration declares.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum ExternKind {
+    /// An `extern fn`: an operation.
+    Fn,
+    /// An `extern type`.
+    Type,
+}
+
+/// A use of an `extern` declaration: where it is written, and which
+/// declaration it names.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ExternUse {
+    /// Where it is used.
+    pub at: Span,
+    /// What the declaration declares.
+    pub kind: ExternKind,
+    /// The declaration's dotted name in the unit that declares it, as in
+    /// `boot`, or `Handle.write` for a method.
+    pub name: Arc<str>,
+    /// Where the declaration's name is written.
+    pub declared: Span,
+    /// The unit that declares it, unless the language's prelude does.
+    pub unit: Option<UnitId>,
+}
+
+/// A function or type a host might name in its bindings.
+#[derive(Clone, Debug)]
+pub struct HostDeclaration {
+    /// The name the host uses, including the module.
+    pub name: Arc<str>,
+    /// Where the name is declared.
+    pub span: Span,
+    /// What the host can supply, if this is an `extern` declaration.
+    pub kind: Option<ExternKind>,
+    /// The mark of an extern type.
+    pub mark: Option<gcsl2_runtime::MarkId>,
+    /// A named type that can be described to the runtime.
+    pub ty: Option<RtType>,
+    /// Whether only the declaration's own directory can make values.
+    pub sealed: bool,
+    /// The parameters declared `escaping`, excluding a method receiver.
+    pub escaping: Vec<bool>,
+    /// Whether the declaration belongs to the bundled library prelude.
+    pub standard_prelude: bool,
+    /// Whether this declaration is part of a standard module or its replacement.
+    pub standard_module: bool,
+}
+
+impl Checker<'_> {
+    /// Each function and type declared at the top level, including
+    /// declarations whose bodies or types the runtime will never need.
+    pub(crate) fn host_declarations(&mut self, lower: bool) -> Vec<HostDeclaration> {
+        let mut declarations = Vec::new();
+        let prelude = self._declared.as_ref().map(|declared| declared.file);
+        let standard_host_only = self.standard_host_only();
+        for index in 0..self.defs.len() {
+            let def = &self.defs[index];
+            if def
+                .unit()
+                .is_some_and(|unit| self.modules.is_standard_contract(unit))
+            {
+                continue;
+            }
+            let standard_prelude = def
+                .unit()
+                .is_some_and(|unit| self.modules.standard_preludes.contains(&unit));
+            let standard_module = def
+                .unit()
+                .is_some_and(|unit| self.modules.is_standard_module(unit));
+            if standard_host_only && !def.operation && !standard_prelude && !standard_module {
+                continue;
+            }
+            let span = self.scopes.bindings[def.binding().0].name_span;
+            if def.unit().is_some() || Some(span.file) == prelude {
+                declarations.push(HostDeclaration {
+                    name: self.host_name(
+                        def.unit(),
+                        &self.operation_name(crate::function::DefId(index)),
+                    ),
+                    span,
+                    kind: def.operation.then_some(ExternKind::Fn),
+                    mark: None,
+                    ty: None,
+                    sealed: false,
+                    escaping: def.checked_type().map_or_else(Vec::new, |ty| {
+                        ty.params.iter().map(|param| param.escaping).collect()
+                    }),
+                    standard_prelude,
+                    standard_module,
+                });
+            }
+        }
+        let mut types = Vec::new();
+        for index in 0..self.scopes.bindings.len() {
+            let info = &self.scopes.bindings[index];
+            let Some(crate::named::TypeBinding::Decl(def)) = &info.ty_binding else {
+                continue;
+            };
+            let unit = self.type_units.get(def.id()).copied();
+            if unit.is_some_and(|unit| self.modules.is_standard_contract(unit)) {
+                continue;
+            }
+            if (unit.is_some() || Some(info.name_span.file) == prelude)
+                && matches!(def.id(), crate::DeclId::At(span, _) if *span == info.name_span)
+            {
+                types.push((def.clone(), unit, info.name_span));
+            }
+        }
+        for (def, unit, span) in types {
+            let external = matches!(def.kind, crate::DefKind::Extern);
+            let standard_prelude =
+                unit.is_some_and(|unit| self.modules.standard_preludes.contains(&unit));
+            let standard_module = unit.is_some_and(|unit| self.modules.is_standard_module(unit));
+            if standard_host_only && !external && !standard_prelude && !standard_module {
+                continue;
+            }
+            let named = crate::NamedTy::new(def.clone(), Vec::new());
+            let mark = matches!(
+                def.kind,
+                crate::DefKind::Extern | crate::DefKind::Distinct | crate::DefKind::Member { .. }
+            )
+            .then(|| named.mark().id);
+            let ty = if lower && def.params.is_empty() && mark.is_some() {
+                self.rt_type(&Ty::Named(Arc::new(named)), &HashMap::new())
+            } else {
+                None
+            };
+            declarations.push(HostDeclaration {
+                name: self.host_name(unit, &def.name),
+                span,
+                kind: external.then_some(ExternKind::Type),
+                mark,
+                ty,
+                sealed: self.sealed.get(def.id()).is_some(),
+                escaping: Vec::new(),
+                standard_prelude,
+                standard_module,
+            });
+        }
+        declarations
+    }
+
+    fn host_name(&self, unit: Option<UnitId>, name: &str) -> Arc<str> {
+        let module = unit.map_or(Some("prelude"), |unit| self.modules.module_name(unit));
+        format!("{}:{name}", module.unwrap_or_default()).into()
+    }
+
+    /// Reports `syntax`, `what`, an `extern` declaration, if it is not
+    /// declared at the top level of a file, or in the language's prelude.
+    pub(crate) fn check_extern_placed(&mut self, syntax: &SyntaxNode, what: &str) {
+        let scope = self.scopes.scopes.len() - 1;
+        if scope < crate::module::CHAIN_START || self.unit_at(scope).is_some() {
+            return;
+        }
+        let span = self.span(syntax);
+        self.report(
+            Diagnostic::error(format!("{what} belongs at the top level of a file"), span)
+                .with_note("a host provides what it declares to the whole program, so it belongs where the program can see it"),
+        );
+    }
+
+    /// Records a use, at `at`, of the `extern` declaration whose name is
+    /// `binding`'s.
+    pub(crate) fn note_extern_use(
+        &mut self,
+        kind: ExternKind,
+        binding: crate::block::BindingId,
+        at: Span,
+    ) {
+        let info = &self.scopes.bindings[binding.0];
+        let declared = info.name_span;
+        // A method is found at its own name where its `impl` is checked.
+        if at == declared {
+            return;
+        }
+        let unit = match (kind, info.def, &info.ty_binding) {
+            (ExternKind::Fn, Some(def), _) => self.defs[def.0].unit(),
+            (ExternKind::Type, _, Some(crate::named::TypeBinding::Decl(def))) => {
+                self.type_units.get(def.id()).copied()
+            }
+            _ => None,
+        };
+        let name = match info.def {
+            Some(def) => self.operation_name(def),
+            None => info.name.clone(),
+        };
+        let found = ExternUse {
+            at,
+            kind,
+            name,
+            declared,
+            unit,
+        };
+        let definition = self.checking_definition();
+        self.extern_uses.push((definition, found));
+    }
+
+    /// The name of definition `id`, an `extern fn`, as its operation is
+    /// named: its dotted name, after its type's name if it is a method.
+    pub(crate) fn operation_name(&self, id: crate::function::DefId) -> Arc<str> {
+        let name = self.def_name(id);
+        match &self.defs[id.0].owner {
+            Some(crate::function::Owner::Impl { index, .. }) => {
+                format!("{}.{name}", self.impls[*index].ty).into()
+            }
+            _ => name,
+        }
+    }
+
+    /// The node, in the body being built, that calls the operation of
+    /// definition `id`, an `extern fn` of type `ty`, written at `span`: the
+    /// entry of its body, which reads the body's inputs, the first
+    /// `inputs`, in order. The operation is put in the program's table the
+    /// first time.
+    pub(crate) fn operation_node(
+        &mut self,
+        id: crate::function::DefId,
+        ty: &FnTy,
+        inputs: usize,
+        receiver: Option<&Ty>,
+        span: Span,
+    ) -> NodeId {
+        let at = self.scopes.bindings[self.defs[id.0].binding().0].name_span;
+        let op = match self.operations.iter().find(|(place, _)| *place == at) {
+            Some((_, op)) => *op,
+            None => {
+                let operation = self.operation(id, ty, receiver);
+                let op = self.builder.add_operation(operation);
+                self.operations.push((at, op));
+                op
+            }
+        };
+        let inputs = (0..inputs)
+            .map(|index| SlotRef::local(self.builder.input(index)))
+            .collect();
+        let node = self.add(NodeKind::Operation { op, inputs }, span);
+        // It fails as what it is declared to throw says.
+        let fails = ty
+            .throws
+            .as_ref()
+            .is_some_and(|throws| throws.errors != Ty::Never);
+        self.mark_fails(node, fails);
+        node
+    }
+
+    /// The operation of definition `id`, an `extern fn` of type `ty`, as
+    /// the program's table holds it, with each type parameter `Any`.
+    fn operation(
+        &mut self,
+        id: crate::function::DefId,
+        ty: &FnTy,
+        receiver: Option<&Ty>,
+    ) -> Operation {
+        // A method's `this` is of `This`, which stands for its `impl`'s
+        // type.
+        let receiver = receiver.map(|receiver| match receiver {
+            Ty::Var(var) => var.bound(),
+            other => other.clone(),
+        });
+        let receiver = receiver.as_ref();
+        let mut vars = Vec::new();
+        for param in &ty.params {
+            vars_of(&param.ty, &mut vars);
+        }
+        vars_of(&ty.result, &mut vars);
+        if let Some(receiver) = receiver {
+            vars_of(receiver, &mut vars);
+        }
+        let any: HashMap<_, _> = vars.iter().map(|var| (var.id().clone(), Ty::Any)).collect();
+        let rt = |this: &mut Self, ty: &Ty| {
+            this.rt_type(&ty.substitute(&any), &HashMap::new())
+                .unwrap_or(RtType::Any)
+        };
+        let mut params = Vec::with_capacity(ty.params.len() + 1);
+        if let Some(receiver) = receiver {
+            params.push(rt(self, receiver));
+        }
+        for param in &ty.params {
+            let declared = if param.rest {
+                Ty::List(Arc::new(param.ty.clone()))
+            } else {
+                param.ty.clone()
+            };
+            params.push(rt(self, &declared));
+        }
+        let result = rt(self, &ty.result);
+        let throws = ty
+            .throws
+            .as_deref()
+            .map_or_else(Vec::new, |throws| members(&throws.errors))
+            .iter()
+            .map(|error| rt(self, error))
+            .collect();
+        let name = self.operation_name(id);
+        let unit = self.defs[id.0].unit();
+        let name = if unit
+            .and_then(|unit| self.modules.module_name(unit))
+            .is_some()
+        {
+            self.host_name(unit, &name)
+        } else {
+            name
+        };
+        Operation {
+            name,
+            ordered: ty.ordered,
+            params,
+            result,
+            throws,
+        }
+    }
+
+    /// The places of the `extern fn`s whose operations are in this
+    /// computation's builder's table, in the table's order: what a
+    /// definition checked alone gives with its part, so that the program
+    /// that links it finds each.
+    pub(crate) fn operation_places(&self) -> Vec<Span> {
+        let mut places = self.operations.clone();
+        places.sort_by_key(|(_, op)| op.index());
+        places.into_iter().map(|(place, _)| place).collect()
+    }
+
+    /// The place in the program's table of the operation of the `extern
+    /// fn` written at `place`, `operation` in a part's own table, putting
+    /// it there, with its types' declarations numbered as `types` gives,
+    /// if it is not yet.
+    pub(crate) fn linked_operation(
+        &mut self,
+        place: Span,
+        operation: &Operation,
+        types: &[u32],
+    ) -> u32 {
+        let op = match self.operations.iter().find(|(at, _)| *at == place) {
+            Some((_, op)) => *op,
+            None => {
+                let op = self.builder.add_operation(operation.retabled(types));
+                self.operations.push((place, op));
+                op
+            }
+        };
+        u32::try_from(op.index()).expect("fewer than 2 ** 32 operations")
+    }
+
+    /// The uses of `extern` declarations found in this computation, in the
+    /// order of where they are, each once; only those found while
+    /// checking definition `id`, if it is given.
+    pub(crate) fn extern_uses_of(&self, id: Option<crate::function::DefId>) -> Vec<ExternUse> {
+        let mut uses: Vec<ExternUse> = self
+            .extern_uses
+            .iter()
+            .filter(|(definition, _)| id.is_none() || *definition == id)
+            .filter(|(_, found)| {
+                !self
+                    .modules
+                    .unit_of(found.at.file)
+                    .is_some_and(|unit| self.modules.is_standard_contract(unit))
+            })
+            .map(|(_, found)| found.clone())
+            .collect();
+        uses.sort_by_key(|found| {
+            let (at, declared) = (found.at, found.declared);
+            (
+                at.file.index(),
+                at.range.start(),
+                at.range.end(),
+                found.kind,
+                declared.file.index(),
+                declared.range.start(),
+            )
+        });
+        uses.dedup();
+        uses
+    }
+}
+
+/// The members of `errors`, a union of members of `Error` or one.
+fn members(errors: &Ty) -> Vec<Ty> {
+    match errors {
+        Ty::Never => Vec::new(),
+        Ty::Union(members) => members.to_vec(),
+        other => vec![other.clone()],
+    }
+}
+
+/// Adds to `found` each type parameter `ty` holds that it does not hold.
+fn vars_of(ty: &Ty, found: &mut Vec<Arc<TypeVar>>) {
+    let mut each = |ty: &Ty| vars_of(ty, found);
+    match ty {
+        Ty::Var(var) => {
+            if !found.contains(var) {
+                found.push(var.clone());
+            }
+        }
+        Ty::Named(named) => named.args.iter().for_each(each),
+        Ty::List(element) | Ty::Type(element) | Ty::Exact(element) => each(element),
+        Ty::Tuple(items) | Ty::Union(items) => items.iter().for_each(each),
+        Ty::Object(object) => {
+            object.fields().iter().for_each(|(_, ty)| each(ty));
+            object.spreads().iter().for_each(&mut each);
+            object.keyed_fields().iter().for_each(|(_, ty)| each(ty));
+            for (key, ty) in object.rests() {
+                each(key);
+                each(ty);
+            }
+        }
+        Ty::Function(function) => {
+            function.params.iter().for_each(|param| each(&param.ty));
+            each(&function.result);
+        }
+        _ => {}
+    }
+}

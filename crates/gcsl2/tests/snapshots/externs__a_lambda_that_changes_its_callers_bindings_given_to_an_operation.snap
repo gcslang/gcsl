@@ -1,0 +1,28 @@
+---
+source: crates/gcsl2/tests/externs.rs
+assertion_line: 53
+expression: "failure(\"extern type Handle\\nextern fn each(xs: List<Int>, f: (Int): {}): {}\\nimpl Handle {\\n    extern fn visit(f: (Int): {}): {}\\n}\\nfn sum(h: Handle): Int {\\n    let mut count = 0\\n    let _a = each([1, 2], x => count += x)\\n    let _b = each([3]) { x => count += x }\\n    let _c = h.visit(x => count += x)\\n    let _d = each([4], _x => {})\\n    count\\n}\\nx = 1\")"
+---
+error: a lambda that changes its caller's bindings cannot be given to an operation
+  ╭▸ input:8:27
+  │
+8 │     let _a = each([1, 2], x => count += x)
+  │                           ━━━━━━━━━━━━━━━ this changes `count`
+  │
+  ╰ note: a host runs a callable it is given by a request of its own, so what the lambda changes could not come back
+
+error: a lambda that changes its caller's bindings cannot be given to an operation
+  ╭▸ input:9:24
+  │
+9 │     let _b = each([3]) { x => count += x }
+  │                        ━━━━━━━━━━━━━━━━━━━ this changes `count`
+  │
+  ╰ note: a host runs a callable it is given by a request of its own, so what the lambda changes could not come back
+
+error: a lambda that changes its caller's bindings cannot be given to an operation
+   ╭▸ input:10:22
+   │
+10 │     let _c = h.visit(x => count += x)
+   │                      ━━━━━━━━━━━━━━━ this changes `count`
+   │
+   ╰ note: a host runs a callable it is given by a request of its own, so what the lambda changes could not come back

@@ -1,0 +1,14 @@
+---
+source: crates/gcsl2/tests/externs.rs
+assertion_line: 53
+expression: "failure(\"extern fn f(): Int { 1 }\\nx = 1\")"
+---
+error: an `extern fn` has no body
+  ╭▸ input:1:20
+  │
+1 │ extern fn f(): Int { 1 }
+  │        ┬─          ━
+  │        │
+  │        its host provides what it does
+  │
+  ╰ help: to write its body, declare it with `fn`, without `extern`

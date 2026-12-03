@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/externs.rs
+assertion_line: 53
+expression: "failure(\"extern fn now()\\nx = 1\")"
+---
+error: an `extern fn` needs its result's type written
+  ╭▸ input:1:11
+  │
+1 │ extern fn now()
+  │           ━━━
+  │
+  ├ note: it has no body to infer its result from
+  ╰ help: write the type after its parameters, as in `extern fn now(): Int`, or `-> {}` for an ordered one that gives nothing

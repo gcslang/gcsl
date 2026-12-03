@@ -1,0 +1,18 @@
+---
+source: crates/gcsl2/tests/externs.rs
+assertion_line: 53
+expression: "failure(\"type Writer = trait {\\n    fn write(text: String) -> {}\\n}\\nimpl Writer for Int {}\\nx = 1\")"
+---
+error: this `impl` of `Writer` lacks `write`
+  ╭▸ input:4:1
+  │
+4 │ impl Writer for Int {}
+  │ ━━━━━━━━━━━━━━━━━━━
+  │
+  ╰ note: `Writer` has no default for it, so every `impl` must give it
+help: add it
+  ╭╴
+4 ± impl Writer for Int {
+5 +     fn write(text: String) -> {} {
+6 +     }
+  ╰╴

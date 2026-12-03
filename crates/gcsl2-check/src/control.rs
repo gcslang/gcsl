@@ -309,13 +309,17 @@ pub(crate) struct Subject {
 /// Checks an arm's value, if it has one. An assignment in its place has
 /// been reported, but is checked, so that the binding counts as changed.
 fn arm_value(checker: &mut Checker, arm: &MatchArm, control: bool) -> Typed {
-    if let Some(assignment) = arm.assignment() {
-        checker.assignment(&assignment);
-        return Typed::ERROR;
-    }
-    arm.body().map_or(Typed::ERROR, |body| {
-        checker.control = control;
-        checker.expr(&body)
+    // Its steps run only if it is chosen.
+    let span = checker.span(arm.syntax());
+    checker.lazily(control, span, |checker| {
+        if let Some(assignment) = arm.assignment() {
+            checker.assignment(&assignment);
+            return Typed::ERROR;
+        }
+        arm.body().map_or(Typed::ERROR, |body| {
+            checker.control = control;
+            checker.expr(&body)
+        })
     })
 }
 
@@ -375,6 +379,16 @@ pub(crate) enum PlanItem {
     Branch(Selector, Vec<Vec<PlanItem>>),
 }
 
+impl PlanItem {
+    fn has_guard(&self) -> bool {
+        match self {
+            Self::Guard(_) => true,
+            Self::Branch(_, branches) => branches.iter().flatten().any(Self::has_guard),
+            Self::Exit(_) => false,
+        }
+    }
+}
+
 /// What chooses among a branch's sequences.
 pub(crate) enum Selector {
     /// A condition in a slot: the first sequence if it is `true`.
@@ -402,6 +416,7 @@ struct Round {
     control: Option<NodeId>,
     value: Typed,
     collect: bool,
+    guarded: bool,
 }
 
 /// What [`Checker::checkpoint`] records.
@@ -416,6 +431,8 @@ pub(crate) struct Checkpoint {
     too_deep: bool,
     /// How many units had been begun.
     units: usize,
+    /// How many steps the code being checked had gathered.
+    steps: usize,
 }
 
 /// What a loop is, beyond its body.
@@ -759,6 +776,7 @@ impl Checker<'_> {
         span: Span,
         statement: bool,
     ) -> Typed {
+        let mark = self.steps_mark();
         let mut parts: Vec<&SyntaxNode> = body.iter().map(BlockExpr::syntax).collect();
         let filter = match &spec {
             LoopSpec::For { filter, .. } => filter.as_ref(),
@@ -856,10 +874,17 @@ impl Checker<'_> {
             control,
             value,
             collect,
+            guarded,
         } = round;
 
         let node = self.loop_node(&spec, body_id, &initial, &context, control, collect, span);
         let loop_slot = node.map(|node| self.slot(node));
+        // A loop with ordered code in it runs where it is written.
+        if let Some(slot) = loop_slot
+            && self.stepped_since(mark)
+        {
+            self.step_slot(slot, span);
+        }
 
         // Each carried binding the loop changes takes its value from the
         // loop's. Its type is the union over every iteration, widened.
@@ -892,7 +917,11 @@ impl Checker<'_> {
         self.after_returns(&context, loop_slot, collect, statement, span);
 
         if !collect {
-            return self.empty_object(span);
+            let unit = self.empty_object(span);
+            if guarded && let Some(slot) = loop_slot {
+                return self.guarded(unit, &[slot], span);
+            }
+            return unit;
         }
         let ty = Ty::List(Arc::new(value.ty.widen()));
         let Some(loop_slot) = loop_slot else {
@@ -1041,6 +1070,9 @@ impl Checker<'_> {
                 plan: vec![Vec::new()],
                 result: None,
             });
+            // Its steps, those of its filter or condition first, are items
+            // of its plan.
+            this.begin_steps(true);
             // Each iteration starts with the values the one before ended
             // with.
             for ((id, slot), entry) in inputs.iter().zip(entries) {
@@ -1107,6 +1139,15 @@ impl Checker<'_> {
             // and gives `{}` too.
             let collect = collect && value.ty != Ty::empty_object();
             if !this.diverging {
+                // The body's last expression is its value, so the block
+                // did not put it in the plan as a guard. An empty result
+                // can still fail, as when that expression is `assert`.
+                if value.ty == Ty::empty_object()
+                    && let Some(node) = value.node.filter(|node| this.builder.fails(*node))
+                {
+                    let slot = this.slot(node);
+                    this.plan_guard(true, slot);
+                }
                 let collected = collect.then(|| value.node.map(|node| this.slot(node)));
                 this.exit(ExitKind::Next, collected, value.ty.clone(), span);
             }
@@ -1131,6 +1172,8 @@ impl Checker<'_> {
                 let selector = slot.map(Selector::If);
                 this.plan_branch(true, selector, vec![then, vec![PlanItem::Exit(index)]]);
             }
+            let unplanned = this.end_steps();
+            debug_assert!(unplanned.is_empty(), "a loop's steps are planned");
 
             let plan = this
                 .loops
@@ -1140,6 +1183,7 @@ impl Checker<'_> {
                 .pop()
                 .expect("the loop's own sequence");
             let control = this.control_node(&plan, span);
+            let guarded = !collect && plan.iter().any(PlanItem::has_guard);
             this.pop_scope();
             let context = this.loops.pop().expect("this loop");
             Round {
@@ -1148,6 +1192,7 @@ impl Checker<'_> {
                 control,
                 value,
                 collect,
+                guarded,
             }
         });
         self.builder.end_body();
@@ -1169,6 +1214,7 @@ impl Checker<'_> {
             clashes: self.reported_clashes.len(),
             too_deep: self.too_deep,
             units: self.unit_log.len(),
+            steps: self.steps_gathered(),
         }
     }
 
@@ -1217,6 +1263,9 @@ impl Checker<'_> {
         // A report of nesting too deeply made on trial is forgotten with
         // it, so that it is made again.
         self.too_deep = checkpoint.too_deep;
+        // So are the steps made on trial, whose slots are gone.
+        self.take_steps(checkpoint.steps);
+        self.last_step = None;
         self.end_trial();
     }
 

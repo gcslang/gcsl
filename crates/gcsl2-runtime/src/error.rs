@@ -112,15 +112,44 @@ pub enum ErrorKind {
     },
     /// An error the program threw, which its value describes.
     Thrown,
+    /// A host answered a call of an operation as its declaration does not
+    /// allow: with a value not of the type it gives, or an error it does
+    /// not throw. An abort.
+    BrokeDeclaration {
+        /// The operation, as a host binds it.
+        operation: Arc<str>,
+        /// The host's answer, in its debug form, shortened if it is long.
+        answer: Arc<str>,
+        /// What the declaration allows: the type it gives, or the errors
+        /// it throws, `None` if it throws none.
+        allowed: Option<Arc<str>>,
+        /// Whether the answer was an error.
+        error: bool,
+    },
+    /// A call of an operation that no host performs. An abort.
+    NoHost {
+        /// The operation, as a host binds it.
+        operation: Arc<str>,
+    },
+    /// A host tried to use a value or failure from another program.
+    ForeignValue,
+    /// A host could not call a value with the arguments it supplied.
+    HostCall(Arc<str>),
 }
 
 impl ErrorKind {
     /// Whether it is an abort: a failure no `catch` can catch, because an
-    /// evaluation passed a limit on what it can use.
+    /// evaluation passed a limit on what it can use, or its host broke the
+    /// contract.
     pub fn is_abort(&self) -> bool {
         matches!(
             self,
-            ErrorKind::CallTooDeep | ErrorKind::Arith(ArithError::IntTooLarge)
+            ErrorKind::CallTooDeep
+                | ErrorKind::Arith(ArithError::IntTooLarge)
+                | ErrorKind::BrokeDeclaration { .. }
+                | ErrorKind::NoHost { .. }
+                | ErrorKind::ForeignValue
+                | ErrorKind::HostCall(_)
         )
     }
 
@@ -135,7 +164,12 @@ impl ErrorKind {
         };
         let text = |text: &str| Value::String(text.into());
         let (name, fields): (&str, Vec<(&str, Value)>) = match self {
-            ErrorKind::CallTooDeep | ErrorKind::Thrown => return None,
+            ErrorKind::CallTooDeep
+            | ErrorKind::Thrown
+            | ErrorKind::BrokeDeclaration { .. }
+            | ErrorKind::NoHost { .. }
+            | ErrorKind::ForeignValue
+            | ErrorKind::HostCall(_) => return None,
             ErrorKind::Arith(ArithError::IntTooLarge) => return None,
             ErrorKind::DependsOnItself => ("DependsOnItself", Vec::new()),
             ErrorKind::Arith(ArithError::DivisionByZero) => ("DivisionByZero", Vec::new()),
@@ -264,6 +298,8 @@ pub struct EvalError {
     pub trace: Vec<TraceStep>,
     /// The error this one was thrown from, with `from`.
     pub cause: Option<Arc<EvalError>>,
+    /// The call whose callable argument produced this failure.
+    pub argument_of: Option<crate::CallId>,
 }
 
 impl PartialEq for EvalError {
@@ -282,6 +318,7 @@ impl EvalError {
             error: None,
             trace: Vec::new(),
             cause: None,
+            argument_of: None,
         }
     }
 
@@ -415,6 +452,44 @@ impl EvalError {
                 .with_note(
                     "a slice must start and end within what it slices, and not end before it starts",
                 );
+            }
+            ErrorKind::BrokeDeclaration {
+                operation,
+                answer,
+                allowed,
+                error: answered_error,
+            } => {
+                let label = match (answered_error, allowed) {
+                    (false, Some(ty)) => {
+                        format!(
+                            "this call was answered with `{answer}`, which is not of the type `{ty}`"
+                        )
+                    }
+                    (true, Some(errors)) => format!(
+                        "this call was answered with the error `{answer}`, which is not one of `{errors}`"
+                    ),
+                    (true, None) => format!(
+                        "this call was answered with the error `{answer}`, but `{operation}` throws nothing"
+                    ),
+                    (false, None) => format!("this call was answered with `{answer}`"),
+                };
+                return error(
+                    &format!("the host broke the declaration of `{operation}`"),
+                    &label,
+                )
+                .with_note("a host must answer an operation as its `extern fn` declares it");
+            }
+            ErrorKind::NoHost { operation } => {
+                return error(&format!("no host performs `{operation}`"), "this calls it");
+            }
+            ErrorKind::ForeignValue => {
+                return error(
+                    "a host used a value from another program",
+                    "while evaluating this",
+                );
+            }
+            ErrorKind::HostCall(detail) => {
+                return error("the host could not call this value", detail);
             }
         };
         match arith {

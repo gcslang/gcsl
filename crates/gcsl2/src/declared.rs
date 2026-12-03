@@ -106,8 +106,8 @@ impl Question<Env> for ExportEdges {
                     .ask(&ImportTarget::new(unit.top.clone(), path, spec))?
                     .ok()
                     .map(|target| {
-                        let directory = target.is_dir();
-                        (target, directory)
+                        let directory = target.key.is_dir();
+                        (target.key, directory)
                     }),
                 _ => None,
             };

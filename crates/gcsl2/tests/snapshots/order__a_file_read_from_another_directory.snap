@@ -1,0 +1,36 @@
+---
+source: crates/gcsl2/tests/order.rs
+assertion_line: 212
+expression: "run_tree(&[(\"m/mod.gcsl\", \"\"),\n(\"m/lib/l.gcsl\",\n\"fn boom(m: String) -> Int { throw m }\\nlet _e = boom(\\\"lib top\\\")\\nv = 3\\n\",),\n(\"m/main.gcsl\", \"import lib\\nw = lib.v\\n\"),], \"m/main.gcsl\",)"
+---
+warning: this is an effect at the top level of a file that another file mentions
+  ╭▸ m/lib/l.gcsl:2:1
+  │
+2 │ let _e = boom("lib top")
+  │ ━━━━━━━━━━━━━━━━━━━━━━━━
+  │
+  ⸬  m/main.gcsl:1:1
+  │
+1 │ import lib
+  │ ────────── the file is mentioned here
+  │
+  ├ note: a file's top-level effects run once, before the effects of the files that mention it
+  ╰ help: effects belong in definitions
+
+error: lib top
+  ╭▸ m/lib/l.gcsl:1:29
+  │
+1 │ fn boom(m: String) -> Int { throw m }
+  │                             ━━━━━━━ this was thrown, and nothing caught it
+  ╰╴
+note: in this call
+  ╭▸ m/lib/l.gcsl:2:10
+  │
+2 │ let _e = boom("lib top")
+  ╰╴         ───────────────
+note: needed by this
+  ╭▸ m/main.gcsl:1:1
+  │
+1 │ ┌ import lib
+2 │ │ w = lib.v
+  ╰╴└──────────┘

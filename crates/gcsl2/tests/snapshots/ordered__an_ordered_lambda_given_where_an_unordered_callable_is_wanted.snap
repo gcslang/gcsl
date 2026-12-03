@@ -1,0 +1,14 @@
+---
+source: crates/gcsl2/tests/ordered.rs
+assertion_line: 56
+expression: "failure(&\nwith_ops(\"fn each(xs: List<Int>, f: (Int): {}): {} { for x in xs { f(x) }; {} }\\nfn all() -> {} { each([1, 2], x => write(\\\"{x}\\\")) }\\nx = 1\"))"
+---
+error: this is ordered, but the lambda it is in is given where an unordered callable is wanted
+  ╭▸ input:4:36
+  │
+4 │ fn all() -> {} { each([1, 2], x => write("{x}")) }
+  │                               ┬────━━━━━━━━━━━━
+  │                               │
+  │                               this lambda is ordered because of it
+  │
+  ╰ note: a callable type written with `:` is unordered: when its code runs, and whether it runs, cannot be observed

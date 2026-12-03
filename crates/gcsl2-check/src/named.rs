@@ -303,7 +303,10 @@ impl Checker<'_> {
             };
             let span = self.span(name_node.syntax());
             let trait_members = decl.trait_members();
-            let kind = if decl.word("enum").is_some() {
+            let kind = if decl.extern_token().is_some() {
+                self.check_extern_placed(decl.syntax(), "an `extern type`");
+                DefKind::Extern
+            } else if decl.word("enum").is_some() {
                 DefKind::Enum {
                     implicit: decl.word("implicit").is_some(),
                 }
@@ -340,6 +343,7 @@ impl Checker<'_> {
             let unparameterized = match kind {
                 DefKind::Enum { .. } => Some("an enum"),
                 DefKind::Trait => Some("a trait"),
+                DefKind::Extern => Some("an `extern type`"),
                 _ => None,
             };
             if let (Some(what), Some(params)) = (unparameterized, decl.type_params()) {
@@ -488,6 +492,10 @@ impl Checker<'_> {
             }
             self.declare_type_params(&def.params, decl.type_params().as_ref());
             let target = match decl.ty() {
+                // A host's value has no payload, and is a value of no other
+                // type but `Any`; a meaning written for one has been
+                // reported.
+                _ if matches!(def.kind, DefKind::Extern) => Ty::Any,
                 Some(ty) => self.type_expr(&ty, true).unwrap_or(Ty::Error),
                 // An enum's bound can be left out.
                 None if matches!(def.kind, DefKind::Enum { .. }) => Ty::Any,
@@ -809,6 +817,7 @@ impl Checker<'_> {
     /// `None` if it names none, which is reported if `report` is set.
     fn binding_type(&mut self, id: BindingId, text: &str, span: Span, report: bool) -> Option<Ty> {
         self.scopes.bindings[id.0].read = true;
+        self.note_mention(id, span);
         match self.scopes.bindings[id.0].ty_binding.clone() {
             Some(TypeBinding::Plain(ty)) => Some(ty),
             Some(TypeBinding::List) => {
@@ -826,6 +835,9 @@ impl Checker<'_> {
             }
             Some(TypeBinding::Type) => Some(Ty::Type(Arc::new(Ty::Any))),
             Some(TypeBinding::Decl(def)) if def.params.is_empty() => {
+                if matches!(def.kind, DefKind::Extern) {
+                    self.note_extern_use(crate::ExternKind::Type, id, span);
+                }
                 Some(Ty::Named(Arc::new(NamedTy::new(def, Vec::new()))))
             }
             Some(TypeBinding::Decl(def)) => {
@@ -1338,6 +1350,22 @@ impl Checker<'_> {
             );
             return Typed { node: None, ty };
         }
+        // A host's type is made only by its host.
+        if let Ty::Named(named) = ty.unfold()
+            && matches!(named.def.kind, DefKind::Extern)
+        {
+            let at = expr
+                .target()
+                .map_or(span, |target| self.span(target.syntax()));
+            self.report(
+                Diagnostic::error(
+                    format!("`{shown}` is an `extern type`, so only its host makes one"),
+                    at,
+                )
+                .with_note("a value of it comes from an `extern fn` that gives one"),
+            );
+            return Typed { node: None, ty };
+        }
         // A sealed type is made only where it is declared.
         if let Ty::Named(named) = ty.unfold()
             && let Some(home) = self.sealed.get(named.def.id()).copied()
@@ -1384,7 +1412,7 @@ impl Checker<'_> {
                 );
                 return Typed { node: None, ty };
             }
-            Ty::Named(named) => (named.payload().clone(), Some(named.mark())),
+            Ty::Named(named) => (named.payload().clone(), Some(self.runtime_mark(named))),
             _ => (ty.clone(), None),
         };
         if typed.ty == Ty::Error {
@@ -1570,7 +1598,7 @@ impl Checker<'_> {
             }
         }
         let named = NamedTy::implicit(def, typed.ty.clone(), Some(span));
-        let mark = named.mark();
+        let mark = self.runtime_mark(&named);
         let node = typed
             .node
             .map(|node| self.add(NodeKind::Mark(node, Arc::new(mark)), span));

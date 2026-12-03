@@ -4,6 +4,7 @@ use std::fmt::{self, Write as _};
 use std::sync::Arc;
 
 use crate::float::Float;
+use crate::host::ExternValue;
 use crate::int::Int;
 use crate::ir::{BodyId, FragmentId};
 use crate::key::Key;
@@ -36,6 +37,36 @@ pub enum Value {
     Marked(Arc<Marked>),
     /// A type.
     Type(Arc<crate::types::RtType>),
+    /// A value of an `extern type`: a host's data, with its type's mark.
+    Extern(ExternValue),
+}
+
+macro_rules! from_scalar {
+    ($from:ty, $variant:ident) => {
+        impl From<$from> for Value {
+            fn from(value: $from) -> Self {
+                Self::$variant(value.into())
+            }
+        }
+    };
+}
+
+from_scalar!(i64, Int);
+from_scalar!(Int, Int);
+from_scalar!(Float, Float);
+from_scalar!(bool, Bool);
+from_scalar!(&str, String);
+from_scalar!(String, String);
+from_scalar!(Arc<str>, String);
+
+impl TryFrom<f64> for Value {
+    type Error = &'static str;
+
+    fn try_from(value: f64) -> Result<Self, Self::Error> {
+        Float::new(value)
+            .map(Self::Float)
+            .ok_or("expected a finite float")
+    }
 }
 
 /// A value of a distinct type or an enum's member.
@@ -52,14 +83,28 @@ pub struct Marked {
     pub thrown: Option<Arc<crate::EvalError>>,
 }
 
-/// The mark of a distinct type or an enum's member: which type it is, and
-/// its name, as the value's debug form shows it.
+/// The mark of a distinct type or an enum's member, with its name.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Mark {
     /// Which type it is.
     pub id: MarkId,
-    /// The type's name, as in `Version` or `Toolchain::C`.
+    /// The type's name, including the name of its module when known.
     pub shown: Arc<str>,
+}
+
+impl Mark {
+    /// The type's name as the value's debug form shows it.
+    pub fn display_name(&self) -> &str {
+        local_type_name(&self.shown)
+    }
+}
+
+/// Separates the optional module prefix from the name within it.
+pub(crate) fn local_type_name(name: &str) -> &str {
+    match name.split_once(':') {
+        Some((_, name)) if !name.starts_with(':') => name,
+        _ => name,
+    }
 }
 
 /// Which type a mark is of.
@@ -79,6 +124,75 @@ pub enum MarkId {
 }
 
 impl Value {
+    /// Makes a list of values supplied by a host.
+    pub fn list(items: impl IntoIterator<Item = Value>) -> Self {
+        Self::List(List::new(
+            items.into_iter().map(Lazy::done).collect::<Vec<_>>(),
+        ))
+    }
+
+    /// Makes an object. If a key is repeated, its last value wins and the
+    /// field retains its first position.
+    pub fn object<K: Into<Key>>(fields: impl IntoIterator<Item = (K, Value)>) -> Self {
+        let mut names: Vec<FieldName> = Vec::new();
+        let mut values = Vec::new();
+        for (key, value) in fields {
+            let key = key.into();
+            let value = Lazy::done(value);
+            if let Some(index) = names.iter().position(|field| field.key.same(&key)) {
+                values[index] = value;
+            } else {
+                names.push(FieldName::keyed(key));
+                values.push(value);
+            }
+        }
+        Self::Object(Object::new(Arc::new(Shape::new(names)), values.into()))
+    }
+
+    /// Whether a raw value can cross from a host into a graph. Executable
+    /// values and lazy parts travel as graph-owned handles instead.
+    pub fn is_host_value(&self, extern_type: impl Fn(&ExternValue) -> bool) -> bool {
+        let mut values = vec![self];
+        while let Some(value) = values.pop() {
+            let parts = match value {
+                Self::Function(_) | Self::Type(_) => return false,
+                Self::Extern(value) if !extern_type(value) => return false,
+                Self::Marked(marked) => {
+                    if marked.thrown.is_some() {
+                        return false;
+                    }
+                    values.push(&marked.value);
+                    continue;
+                }
+                Self::Object(object) => object.fields(),
+                Self::List(list) => list.items(),
+                _ => continue,
+            };
+            for part in parts {
+                let Some(part) = part.computed() else {
+                    return false;
+                };
+                values.push(part);
+            }
+        }
+        true
+    }
+
+    /// The lazy parts held by this value, without computing them.
+    pub(crate) fn parts(&self) -> Vec<Lazy> {
+        match self {
+            Self::Object(object) => object.fields().to_vec(),
+            Self::List(list) => list.items().to_vec(),
+            Self::Function(function) => {
+                let mut parts = function.outer().to_vec();
+                parts.extend(function.this().cloned());
+                parts
+            }
+            Self::Marked(marked) => marked.value.parts(),
+            _ => Vec::new(),
+        }
+    }
+
     /// The value with its marks taken off: what an operation on it sees.
     pub fn plain(self) -> Value {
         let mut value = self;
@@ -100,13 +214,18 @@ impl Value {
         value
     }
 
-    /// The marks the value carries, outermost first.
+    /// The marks the value carries, outermost first. A value of an `extern
+    /// type` carries its type's last: it is a mark with nothing under it.
     pub fn marks(&self) -> impl Iterator<Item = &Mark> {
-        let mut value = self;
-        std::iter::from_fn(move || match value {
+        let mut value = Some(self);
+        std::iter::from_fn(move || match value? {
             Value::Marked(marked) => {
-                value = &marked.value;
+                value = Some(&marked.value);
                 Some(&marked.mark)
+            }
+            Value::Extern(host) => {
+                value = None;
+                Some(host.mark())
             }
             _ => None,
         })
@@ -200,7 +319,7 @@ impl Function {
     }
 
     /// Its body, and the fragment the body is in.
-    pub(crate) fn body(&self) -> (FragmentId, BodyId) {
+    pub fn body(&self) -> (FragmentId, BodyId) {
         (self.0.fragment, self.0.body)
     }
 
@@ -359,6 +478,11 @@ impl Drop for ListData {
 }
 
 impl List {
+    /// The item at `index`, without computing it.
+    pub fn lazy_item(&self, index: usize) -> Option<crate::LazyValue> {
+        self.items().get(index).cloned().map(crate::LazyValue)
+    }
+
     pub(crate) fn new(items: impl Into<Box<[Lazy]>>) -> Self {
         Self(Arc::new(ListData {
             items: items.into(),
@@ -411,6 +535,11 @@ impl fmt::Display for Range {
 }
 
 impl Object {
+    /// The field at `index`, without computing it.
+    pub fn lazy_field(&self, index: usize) -> Option<crate::LazyValue> {
+        self.fields().get(index).cloned().map(crate::LazyValue)
+    }
+
     pub(crate) fn new(shape: Arc<Shape>, fields: Box<[Lazy]>) -> Self {
         debug_assert_eq!(shape.fields().len(), fields.len(), "one value per field");
         Self(Arc::new(ObjectData {
@@ -487,7 +616,8 @@ impl Value {
             | Value::Object(_)
             | Value::Function(_)
             | Value::Marked(_)
-            | Value::Type(_) => None,
+            | Value::Type(_)
+            | Value::Extern(_) => None,
         }
     }
 }
@@ -547,9 +677,11 @@ impl fmt::Display for Value {
                 Value::Range(range) => write!(f, "{range}")?,
                 Value::Function(function) => write!(f, "<fn {}>", function.name())?,
                 Value::Type(ty) => write!(f, "{ty}")?,
+                // As its host shows it.
+                Value::Extern(host) => f.write_str(&host.data().debug())?,
                 // As it is made: `Version{ "1.3" }`, `Rectangle{ width = 3 }`.
                 Value::Marked(marked) => {
-                    f.write_str(&marked.mark.shown)?;
+                    f.write_str(marked.mark.display_name())?;
                     match &marked.value {
                         Value::Object(object) if object.is_empty() => f.write_str("{}")?,
                         Value::Object(_) => pieces.push(Piece::Value(marked.value.clone())),

@@ -1,0 +1,846 @@
+//! Requests made by hosts through the public interface.
+
+#[path = "support/replay.rs"]
+mod replay;
+
+use replay::{RequestForTest, TestRequest as Request};
+
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+
+use gcsl2::{
+    Answer, Bindings, Demand, Failure, Fulfil, Handle, Int, Load, Loaded, Marked, MemoryHost,
+    OperationCall, Options, Program, Sequential, SourceMap, Stop, Value, View, Want, run,
+};
+
+fn load(bindings: Bindings) -> Load<'static> {
+    Load {
+        files: Arc::new(MemoryHost::new()),
+        options: Options::new(),
+        module_name: Some("test"),
+        jobs: &Sequential,
+        bindings,
+    }
+}
+
+fn program(loaded: Loaded) -> Program {
+    assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+    loaded.program.expect("a program")
+}
+
+fn finished(request: &mut Request) -> Result<Handle, Failure> {
+    let Stop::Finished(result) = request.run() else {
+        panic!("the request should finish")
+    };
+    result
+}
+
+fn waiting(request: &mut Request) -> Vec<Demand> {
+    let Stop::Waiting(demands) = request.run() else {
+        panic!("the request should wait")
+    };
+    demands
+}
+
+fn integer(value: &Handle) -> i64 {
+    let Some(View::Int(value)) = value.view() else {
+        panic!("expected an integer")
+    };
+    value.to_i64().expect("a small integer")
+}
+
+fn fields(program: &Program) -> Vec<(gcsl2::Key, Handle)> {
+    let object = finished(&mut program.test_request(Want::Look(program.root()))).unwrap();
+    let Some(View::Object(fields)) = object.view() else {
+        panic!("expected an object")
+    };
+    fields
+}
+
+fn int(value: i64) -> Value {
+    Value::Int(Int::from(value))
+}
+
+#[test]
+fn debug_without_a_host_leaves_the_argument_lazy() {
+    let mut deferred = Bindings::new();
+    deferred.defer_all();
+    for bindings in [Bindings::nothing(), deferred] {
+        let program = program(Program::load_text(
+            load(bindings),
+            "input.gcsls",
+            "extern fn expensive(): Int\ndebug({ first = 7; later = expensive() })",
+        ));
+        let values = fields(&program);
+        let first = finished(&mut program.test_request(Want::Look(values[0].1.clone()))).unwrap();
+        assert_eq!(integer(&first), 7);
+        assert_eq!(
+            waiting(&mut program.test_request(Want::Complete(program.root()))).len(),
+            1
+        );
+    }
+    let program = program(Program::load_text(
+        load(Bindings::new()),
+        "input.gcsls",
+        "debug(7)",
+    ));
+    assert_eq!(
+        integer(&finished(&mut program.test_request(Want::Complete(program.root()))).unwrap()),
+        7
+    );
+}
+
+const REPLACEMENT_IO: &str = r#"
+type Writer = trait { fn write(text: String) -> {} }
+extern type Handle
+impl Writer for Handle { extern fn write(text: String) -> {} throws Error::Io }
+stdout: Handle = standardHandle(2)
+stderr: Handle = standardHandle(1)
+let extern fn standardHandle(descriptor: Int): Handle
+type Error::Io = { path: String; reason: String }
+"#;
+
+#[test]
+fn a_host_can_replace_io_for_the_program_and_the_prelude() {
+    let host = MemoryHost::new()
+        .with_file("/replacement/mod.gcsl", REPLACEMENT_IO)
+        .with_standard_replacement("io", "/replacement");
+    let outcome = gcsl2::run_file(
+        &mut SourceMap::new(),
+        Arc::new(host.with_file(
+            "/input.gcsls",
+            "import \"io\"\nprint(\"out\")\nprint(\"explicit\", to = io.stdout)\neprint(\"err\")",
+        )),
+        &Options::new(),
+        Path::new("/input.gcsls"),
+    )
+    .unwrap();
+    assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+    assert!(outcome.succeeded());
+    assert_eq!(outcome.stdout, "err\n");
+    assert_eq!(outcome.stderr, "out\nexplicit\n");
+}
+
+#[test]
+fn a_standard_replacement_may_strengthen_an_operation() {
+    let files = MemoryHost::new()
+        .with_file(
+            "/replacement/mod.gcsl",
+            REPLACEMENT_IO.replace("-> {} throws Error::Io", ": {}"),
+        )
+        .with_standard_replacement("io", "/replacement");
+    let mut bindings = Bindings::standard_with_writers(io::sink(), io::sink());
+    bindings.function("io:Handle.write", |_: Handle, _: String| ());
+    let loaded = Program::load_text(
+        Load {
+            files: Arc::new(files),
+            ..load(bindings)
+        },
+        "input.gcsls",
+        "import \"io\"\nfn log(): {} { io.stdout.write(\"message\") }\nlog()",
+    );
+    let program = program(loaded);
+    finished(&mut program.test_request(Want::Complete(program.root()))).unwrap();
+}
+
+#[test]
+fn a_standard_replacement_must_keep_the_standard_signatures() {
+    for (source, name) in [
+        (
+            REPLACEMENT_IO.replace("stderr: Handle = standardHandle(1)", ""),
+            "stderr",
+        ),
+        (REPLACEMENT_IO.replace("stdout: Handle = standardHandle(2)", "stdout = 2"), "stdout"),
+        (REPLACEMENT_IO.replace("; reason: String", ""), "Error::Io"),
+        (REPLACEMENT_IO.replace("let extern fn standardHandle(descriptor: Int): Handle", "let extern fn standardHandle(descriptor: Int): Handle\ntype Error::New = { reason: String }").replace("throws Error::Io", "throws Error::Io | Error::New"), "Handle.write"),
+    ] {
+        let files = MemoryHost::new()
+            .with_file("/replacement/mod.gcsl", source)
+            .with_standard_replacement("io", "/replacement");
+        let loaded = Program::load_text(Load { files: Arc::new(files), ..load(Bindings::nothing()) }, "input.gcsls", "import \"io\"\nio");
+        assert!(loaded.program.is_none(), "accepted change to `{name}`");
+        assert!(loaded.diagnostics.iter().any(|d| d.message.contains("replacement") && d.message.contains(name)), "{:?}", loaded.diagnostics);
+    }
+}
+
+#[test]
+fn a_host_module_named_io_must_be_declared_a_replacement() {
+    let files = MemoryHost::new()
+        .with_file("/local/mod.gcsl", "n = 7")
+        .with_module("io", "/local");
+    let loaded = Program::load_text(
+        Load {
+            files: Arc::new(files),
+            ..load(Bindings::nothing())
+        },
+        "input.gcsls",
+        "import \"io\"\nio",
+    );
+    assert!(loaded.program.is_none());
+    assert!(
+        loaded
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("conflicts with a standard module"))
+    );
+}
+
+#[test]
+fn a_standard_writer_failure_is_caught_as_an_io_error() {
+    struct Broken;
+    impl Write for Broken {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("stream unavailable"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let program = program(Program::load_text(
+        load(Bindings::standard_with_writers(Broken, io::sink())),
+        "input.gcsls",
+        "try print(\"hello\") catch err { else => err }",
+    ));
+    let value = finished(&mut program.test_request(Want::Complete(program.root()))).unwrap();
+    let Some(View::Marked { ty, .. }) = value.view() else {
+        panic!("expected Error::Io");
+    };
+    assert!(ty.shown.ends_with("Error::Io"));
+}
+
+fn message_error() -> Value {
+    let outcome = run(
+        &mut SourceMap::new(),
+        "input.gcsls",
+        "try throw \"from the host\"",
+    );
+    let Some(Value::Marked(marked)) = outcome.value else {
+        panic!("{:?}", outcome.diagnostics)
+    };
+    Value::Marked(Arc::new(Marked {
+        mark: marked.mark.clone(),
+        value: marked.value.clone(),
+        thrown: None,
+    }))
+}
+
+const READ: &str = "extern fn read(): Int throws Error::Message\ntry read() catch 7";
+
+#[test]
+fn a_host_answers_with_a_value() {
+    let mut bindings = Bindings::new();
+    bindings.operation("test:read", |call: &OperationCall<'_>| {
+        assert_eq!(call.operation().name.as_ref(), "test:read");
+        assert!(call.args().is_empty());
+        assert!(call.order().is_none());
+        assert_eq!(
+            call.program().sources().file(call.place().file).name(),
+            "input.gcsls"
+        );
+        Answer::Value(int(3))
+    });
+    let program = program(Program::load_text(load(bindings), "input.gcsls", READ));
+    assert!(program.root().view().is_none());
+    assert_eq!(
+        integer(&finished(&mut program.test_request(Want::Complete(program.root()))).unwrap()),
+        3
+    );
+}
+
+#[test]
+fn a_host_answers_with_a_declared_error() {
+    let mut bindings = Bindings::new();
+    bindings.operation("test:read", |_: &OperationCall<'_>| {
+        Answer::Error(message_error())
+    });
+    let program = program(Program::load_text(load(bindings), "input.gcsls", READ));
+    assert_eq!(
+        integer(&finished(&mut program.test_request(Want::Look(program.root()))).unwrap()),
+        7
+    );
+}
+
+#[test]
+fn a_pending_result_settles_on_another_thread() {
+    let (sent, received) = mpsc::channel();
+    let mut bindings = Bindings::new();
+    bindings.operation("test:read", move |call: &OperationCall<'_>| {
+        let (pending, fulfil) = call.pending();
+        sent.send((call.id(), fulfil)).unwrap();
+        Answer::Pending(pending)
+    });
+    let program = program(Program::load_text(load(bindings), "input.gcsls", READ));
+    let mut request = program.test_request(Want::Look(program.root()));
+    let demands = waiting(&mut request);
+    let (id, fulfil) = received.recv().unwrap();
+    assert_eq!(demands.len(), 1);
+    assert_eq!(demands[0].call, id);
+    assert_eq!(waiting(&mut request)[0].call, id);
+    assert_eq!(program.root().depends_on(), [id]);
+    let (wake, woken) = mpsc::channel();
+    demands[0].on_settled(move || wake.send(()).unwrap());
+    let value = std::thread::spawn(move || {
+        fulfil.value(int(4));
+        finished(&mut request).unwrap()
+    })
+    .join()
+    .unwrap();
+    assert_eq!(woken.try_recv(), Ok(()));
+    assert!(demands[0].is_settled());
+    assert_eq!(integer(&value), 4);
+}
+
+#[test]
+fn answers_that_break_the_declaration_abort() {
+    for later in [false, true] {
+        for error in [false, true] {
+            let mut bindings = Bindings::new();
+            bindings.operation("test:read", move |call: &OperationCall<'_>| {
+                let value = if error {
+                    message_error()
+                } else {
+                    Value::Bool(true)
+                };
+                match (later, error) {
+                    (true, _) => {
+                        let (pending, fulfil) = call.pending();
+                        if error {
+                            fulfil.error(value)
+                        } else {
+                            fulfil.value(value)
+                        }
+                        Answer::Pending(pending)
+                    }
+                    (false, true) => Answer::Error(value),
+                    (false, false) => Answer::Value(value),
+                }
+            });
+            let loaded = Program::load_text(
+                load(bindings),
+                "input.gcsls",
+                "extern fn read(): Int\nread()",
+            );
+            let program = program(loaded);
+            let failure =
+                finished(&mut program.test_request(Want::Look(program.root()))).unwrap_err();
+            assert!(failure.error.is_none());
+            assert!(
+                failure
+                    .diagnostic
+                    .message
+                    .contains("broke the declaration of `test:read`")
+            );
+        }
+    }
+}
+
+#[test]
+fn a_missing_binding_is_reported_where_it_is_used() {
+    let unused = Program::load_text(
+        load(Bindings::new()),
+        "input.gcsls",
+        "extern fn read(): Int\n1",
+    );
+    assert!(unused.program.is_some());
+    assert!(unused.diagnostics.is_empty());
+    let used = Program::load_text(
+        load(Bindings::new()),
+        "input.gcsls",
+        "extern fn read(): Int\nfn unused(): Int { read() }\n1",
+    );
+    assert!(used.program.is_none());
+    let error = used.diagnostics.iter().find(|d| d.is_error()).unwrap();
+    assert_eq!(error.message, "no host performs `test:read`");
+    let span = error.primary.span;
+    let text = used.sources.file(span.file).text();
+    assert_eq!(
+        &text[usize::from(span.range.start())..usize::from(span.range.end())],
+        "read"
+    );
+}
+
+#[test]
+fn load_checks_names_and_declaration_kinds_even_when_unused() {
+    for (name, has_error) in [
+        ("test:absent", false),
+        ("test:Handle", true),
+        ("test:ordinary", true),
+        ("bad-name", true),
+    ] {
+        let mut bindings = Bindings::new();
+        bindings.operation(name, |_: &OperationCall<'_>| Answer::Value(int(1)));
+        let loaded = Program::load_text(
+            load(bindings),
+            "input.gcsls",
+            "extern type Handle\nfn ordinary(): Int { 1 }\n1",
+        );
+        assert_eq!(
+            loaded.diagnostics.len(),
+            1,
+            "{name}: {:?}",
+            loaded.diagnostics
+        );
+        assert_eq!(loaded.diagnostics[0].is_error(), has_error, "{name}");
+        assert_eq!(loaded.program.is_none(), has_error, "{name}");
+    }
+}
+
+#[test]
+fn an_import_uses_the_first_module_name_the_loader_found() {
+    let files = MemoryHost::new()
+        .with_file(
+            "/main.gcsls",
+            "import \"provider\" as a\nimport \"alias\" as b\n[a.read(), b.read()]",
+        )
+        .with_file("/lib/mod.gcsl", "extern fn read(): Int")
+        .with_module("provider", "/lib")
+        .with_module("alias", "/lib");
+    let mut bindings = Bindings::new();
+    bindings.operation("provider:read", |call: &OperationCall<'_>| {
+        assert_eq!(call.operation().name.as_ref(), "provider:read");
+        Answer::Value(int(10))
+    });
+    let program = program(
+        Program::load_file(
+            Load {
+                files: Arc::new(files),
+                ..load(bindings)
+            },
+            Path::new("/main.gcsls"),
+        )
+        .unwrap(),
+    );
+    let value = finished(&mut program.test_request(Want::Complete(program.root()))).unwrap();
+    let Some(View::List(items)) = value.view() else {
+        panic!("expected a list")
+    };
+    assert_eq!(items.iter().map(integer).collect::<Vec<_>>(), [10, 10]);
+}
+
+#[test]
+fn a_try_catches_an_ordered_calls_late_failure() {
+    let pending = Arc::new(Mutex::new(None));
+    let answer = pending.clone();
+    let mut bindings = Bindings::new();
+    bindings.operation("test:read", move |call: &OperationCall<'_>| {
+        assert_eq!(call.order().unwrap().number, 0);
+        let (pending, fulfil) = call.pending();
+        *answer.lock().unwrap() = Some(fulfil);
+        Answer::Pending(pending)
+    });
+    let text = "extern fn read() -> Int throws Error::Message\ntry { let _a = read(); 1 } catch 7";
+    let program = program(Program::load_text(load(bindings), "input.gcsls", text));
+    let mut request = program.test_request(Want::Look(program.root()));
+    assert_eq!(waiting(&mut request).len(), 1);
+    pending
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap()
+        .error(message_error());
+    assert_eq!(integer(&finished(&mut request).unwrap()), 7);
+}
+
+#[test]
+fn ordered_work_stays_with_the_file_after_a_request_is_abandoned() {
+    let pending = Arc::new(Mutex::new(Vec::new()));
+    let answer = pending.clone();
+    let mut bindings = Bindings::new();
+    bindings.operation("test:write", move |call: &OperationCall<'_>| {
+        let (pending, fulfil) = call.pending();
+        answer
+            .lock()
+            .unwrap()
+            .push((call.id(), call.order().unwrap(), fulfil));
+        Answer::Pending(pending)
+    });
+    let text = "extern fn write() -> {}\nwrite()\nwrite()\n1";
+    let program = program(Program::load_text(load(bindings), "input.gcsls", text));
+    let mut first = program.test_request(Want::Look(program.root()));
+    let demands = waiting(&mut first);
+    let mut pending = std::mem::take(&mut *pending.lock().unwrap());
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0].1.line, pending[1].1.line);
+    assert_eq!((pending[0].1.number, pending[1].1.number), (0, 1));
+    let mut second = program.test_request(Want::Look(program.root()));
+    assert_eq!(waiting(&mut second)[0].call, demands[0].call);
+    drop(first);
+    let unit = run(&mut SourceMap::new(), "unit", "{}").value.unwrap();
+    for (_, _, fulfil) in pending.drain(..) {
+        fulfil.value(unit.clone());
+    }
+    assert_eq!(integer(&finished(&mut second).unwrap()), 1);
+}
+
+#[test]
+fn a_late_error_reports_overtaken_calls_to_the_original_request() {
+    let pending = Arc::new(Mutex::new(Vec::new()));
+    let answer = pending.clone();
+    let mut bindings = Bindings::new();
+    bindings.operation("test:write", move |call: &OperationCall<'_>| {
+        let (pending, fulfil) = call.pending();
+        answer.lock().unwrap().push((call.id(), fulfil));
+        Answer::Pending(pending)
+    });
+    let text = "extern fn write() -> {} throws Error::Message\nwrite()\nwrite()\n1";
+    let program = program(Program::load_text(load(bindings), "input.gcsls", text));
+    let mut first = program.test_request(Want::Look(program.root()));
+    let demands = waiting(&mut first);
+    let mut pending = pending
+        .lock()
+        .unwrap()
+        .drain(..)
+        .collect::<Vec<_>>()
+        .into_iter();
+    let (earlier, fulfil) = pending.next().expect("the first call");
+    let (later, _) = pending.next().expect("the call issued after it");
+    assert_eq!(demands[0].call, earlier);
+    let mut second = program.test_request(Want::Look(program.root()));
+    assert_eq!(waiting(&mut second)[0].call, earlier);
+    fulfil.error(message_error());
+    assert!(finished(&mut second).is_err());
+    assert!(finished(&mut first).is_err());
+    assert_eq!(first.overtaken(), [later]);
+    assert!(first.overtaken().is_empty());
+}
+
+#[test]
+fn a_host_can_give_a_handle_after_a_stop() {
+    let pending = Arc::new(Mutex::new(None));
+    let answer = pending.clone();
+    let mut bindings = Bindings::new();
+    bindings.operation("test:relay", move |call: &OperationCall<'_>| {
+        let (pending, fulfil) = call.pending();
+        *answer.lock().unwrap() = Some((fulfil, call.args()[0].clone()));
+        Answer::Pending(pending)
+    });
+    let text = "extern fn relay(n: Int): Int\nrelay(20 * 2)";
+    let program = program(Program::load_text(load(bindings), "input.gcsls", text));
+    let mut request = program.test_request(Want::Look(program.root()));
+    assert_eq!(waiting(&mut request).len(), 1);
+    let (fulfil, handle) = pending.lock().unwrap().take().unwrap();
+    fulfil.handle(handle);
+    assert_eq!(integer(&finished(&mut request).unwrap()), 40);
+}
+
+#[test]
+fn a_reentrant_request_can_detect_a_cycle_through_its_callback() {
+    let mut bindings = Bindings::new();
+    bindings.operation("test:read", |call: &OperationCall<'_>| {
+        let program = call.program();
+        let failure = finished(&mut program.test_request(Want::Look(program.root()))).unwrap_err();
+        assert!(failure.diagnostic.message.contains("depends on itself"));
+        Answer::Value(int(13))
+    });
+    let program = program(Program::load_text(
+        load(bindings),
+        "input.gcsls",
+        "extern fn read(): Int\nread()",
+    ));
+    assert_eq!(
+        integer(&finished(&mut program.test_request(Want::Look(program.root()))).unwrap()),
+        13
+    );
+}
+
+#[test]
+fn a_failure_has_a_diagnostic_when_its_message_needs_a_host() {
+    let text = "extern fn explain(): String\n\
+                type Error::Broken = Int\n\
+                impl Error for Error::Broken { fn message(): String { explain() } }\n\
+                throw Error::Broken{ 8 }";
+    let program = program(Program::load_text(
+        load(Bindings::nothing()),
+        "input.gcsls",
+        text,
+    ));
+    let failure = finished(&mut program.test_request(Want::Look(program.root()))).unwrap_err();
+    assert!(failure.error.is_some());
+    assert!(failure.diagnostic.message.contains("Error::Broken"));
+}
+
+#[test]
+fn a_host_that_answers_nothing_can_look_at_pure_fields() {
+    let text = "extern fn read(): Int\nknown = 1 + 2\nunknown = read()";
+    let program = program(Program::load_text(
+        load(Bindings::nothing()),
+        "input.gcsls",
+        text,
+    ));
+    let fields = fields(&program);
+    let field = |name| {
+        fields
+            .iter()
+            .find(|(key, _)| key.is(name))
+            .unwrap()
+            .1
+            .clone()
+    };
+    let known = field("known");
+    let unknown = field("unknown");
+    // An already computed constant and a lazy field both remain usable
+    // after an abandoned attempt to compute the whole object.
+    let mut whole = program.test_request(Want::Complete(program.root()));
+    let demands = waiting(&mut whole);
+    drop(whole);
+    assert_eq!(
+        integer(&finished(&mut program.test_request(Want::Look(known))).unwrap()),
+        3
+    );
+    assert!(unknown.view().is_none());
+    let mut again = program.test_request(Want::Look(unknown.clone()));
+    assert_eq!(waiting(&mut again)[0].call, demands[0].call);
+    assert_eq!(unknown.depends_on(), [demands[0].call]);
+}
+
+#[test]
+fn defer_all_reports_the_calls_found_by_a_complete_request() {
+    let mut bindings = Bindings::new();
+    bindings.defer_all();
+    let text = "extern fn read(n: Int): Int\n[read(1), read(2)]";
+    let program = program(Program::load_text(load(bindings), "input.gcsls", text));
+    let mut request = program.test_request(Want::Complete(program.root()));
+    let demands = waiting(&mut request);
+    assert_eq!(demands.len(), 2);
+    for (index, demand) in demands.iter().enumerate() {
+        let call = demand.deferred_call().unwrap();
+        assert_eq!(call.id(), demand.call);
+        assert_eq!(call.operation().name.as_ref(), "test:read");
+        assert_eq!(call.args().len(), 1);
+        assert_eq!(call.place(), demand.place);
+        let fulfil = demand.take_fulfil().expect("a deferred call has a token");
+        assert!(demand.take_fulfil().is_none());
+        fulfil.value(int(index as i64 + 10));
+        assert!(demand.deferred_call().is_none());
+    }
+    let root = finished(&mut request).unwrap();
+    let Some(View::List(items)) = root.view() else {
+        panic!("expected a list")
+    };
+    assert_eq!(items.iter().map(integer).collect::<Vec<_>>(), [10, 11]);
+}
+
+#[test]
+fn a_resumed_entry_keeps_a_step_it_issues_after_waiting() {
+    let mut bindings = Bindings::new();
+    bindings.defer_all();
+    let text =
+        "extern fn first() -> Int\nextern fn write(n: Int) -> {}\nwrite(first())\nwrite(9)\n8";
+    let program = program(Program::load_text(load(bindings), "input.gcsls", text));
+    let mut first = program.test_request(Want::Look(program.root()));
+    let first_call = waiting(&mut first).remove(0);
+    assert_eq!(
+        first_call
+            .deferred_call()
+            .unwrap()
+            .operation()
+            .name
+            .as_ref(),
+        "test:first"
+    );
+    drop(first);
+    first_call.take_fulfil().unwrap().value(int(5));
+    let mut second = program.test_request(Want::Look(program.root()));
+    let demands = waiting(&mut second);
+    assert_eq!(demands.len(), 2);
+    assert!(program.root().view().is_none());
+    drop(second);
+    let unit = run(&mut SourceMap::new(), "unit", "{}").value.unwrap();
+    for demand in demands {
+        demand.take_fulfil().unwrap().value(unit.clone());
+    }
+    assert_eq!(
+        integer(&finished(&mut program.test_request(Want::Look(program.root()))).unwrap()),
+        8
+    );
+}
+
+#[test]
+fn a_host_can_return_a_lazy_argument_as_a_handle() {
+    let issued = Arc::new(AtomicUsize::new(0));
+    let count = issued.clone();
+    let mut bindings = Bindings::new();
+    bindings.operation("test:relay", |call: &OperationCall<'_>| {
+        assert!(call.args()[0].view().is_none());
+        Answer::Handle(call.args()[0].clone())
+    });
+    bindings.operation("test:read", move |_: &OperationCall<'_>| {
+        count.fetch_add(1, Ordering::Relaxed);
+        Answer::Value(int(12))
+    });
+    let text = "extern fn read(): Int\nextern fn relay(n: Int): Int\nrelay(read())";
+    let program = program(Program::load_text(load(bindings), "input.gcsls", text));
+    assert_eq!(
+        integer(&finished(&mut program.test_request(Want::Look(program.root()))).unwrap()),
+        12
+    );
+    assert_eq!(issued.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn a_loaded_definition_has_a_code_identity_and_place() {
+    let identity = |text| {
+        let program = program(Program::load_text(
+            load(Bindings::new()),
+            "/src/input.gcsls",
+            text,
+        ));
+        let handle = finished(&mut program.test_request(Want::Look(program.root()))).unwrap();
+        let Some(View::Callable(callable)) = handle.view() else {
+            panic!("expected a callable")
+        };
+        let definition = callable.definition().expect("a named definition");
+        assert_eq!(definition.name.as_ref(), "f");
+        assert_eq!(definition.directory, Path::new("/src"));
+        assert_eq!(definition.place.file.index(), 0);
+        definition.identity().clone()
+    };
+    let base = identity("fn f(x: Int): Int { x + 1 }\nf");
+    assert_eq!(
+        base,
+        identity("# comment\nfn ignored(): Int { 0 }\nfn f(x: Int): Int { x + 1 }\nf")
+    );
+    assert_ne!(base, identity("fn f(x: Int): Int { x + 2 }\nf"));
+}
+
+#[test]
+fn a_view_keeps_the_module_in_a_type_mark() {
+    let text = "type Port = distinct Int\nPort{ 8 }";
+    let program = program(Program::load_text(
+        load(Bindings::new()),
+        "input.gcsls",
+        text,
+    ));
+    let value = finished(&mut program.test_request(Want::Look(program.root()))).unwrap();
+    let Some(View::Marked { ty, payload }) = value.view() else {
+        panic!("expected the declared type's mark");
+    };
+    assert_eq!(ty.shown.as_ref(), "test:Port");
+    assert_eq!(ty.display_name(), "Port");
+    assert!(matches!(payload.ty(), gcsl2::RtType::Int));
+}
+
+#[test]
+fn the_public_types_can_cross_threads() {
+    fn shared<T: Send + Sync>() {}
+    fn send<T: Send>() {}
+    shared::<Program>();
+    shared::<Handle>();
+    shared::<Bindings>();
+    shared::<gcsl2::Pending>();
+    shared::<Demand>();
+    send::<gcsl2::Request>();
+    send::<Fulfil>();
+}
+
+#[test]
+fn earlier_host_cases_agree_across_eight_request_threads() {
+    replay::compare(&[
+        (
+            stringify!(debug_without_a_host_leaves_the_argument_lazy),
+            debug_without_a_host_leaves_the_argument_lazy,
+        ),
+        (
+            stringify!(a_host_can_replace_io_for_the_program_and_the_prelude),
+            a_host_can_replace_io_for_the_program_and_the_prelude,
+        ),
+        (
+            stringify!(a_standard_replacement_may_strengthen_an_operation),
+            a_standard_replacement_may_strengthen_an_operation,
+        ),
+        (
+            stringify!(a_standard_replacement_must_keep_the_standard_signatures),
+            a_standard_replacement_must_keep_the_standard_signatures,
+        ),
+        (
+            stringify!(a_host_module_named_io_must_be_declared_a_replacement),
+            a_host_module_named_io_must_be_declared_a_replacement,
+        ),
+        (
+            stringify!(a_standard_writer_failure_is_caught_as_an_io_error),
+            a_standard_writer_failure_is_caught_as_an_io_error,
+        ),
+        (
+            stringify!(a_host_answers_with_a_value),
+            a_host_answers_with_a_value,
+        ),
+        (
+            stringify!(a_host_answers_with_a_declared_error),
+            a_host_answers_with_a_declared_error,
+        ),
+        (
+            stringify!(a_pending_result_settles_on_another_thread),
+            a_pending_result_settles_on_another_thread,
+        ),
+        (
+            stringify!(answers_that_break_the_declaration_abort),
+            answers_that_break_the_declaration_abort,
+        ),
+        (
+            stringify!(a_missing_binding_is_reported_where_it_is_used),
+            a_missing_binding_is_reported_where_it_is_used,
+        ),
+        (
+            stringify!(load_checks_names_and_declaration_kinds_even_when_unused),
+            load_checks_names_and_declaration_kinds_even_when_unused,
+        ),
+        (
+            stringify!(an_import_uses_the_first_module_name_the_loader_found),
+            an_import_uses_the_first_module_name_the_loader_found,
+        ),
+        (
+            stringify!(a_try_catches_an_ordered_calls_late_failure),
+            a_try_catches_an_ordered_calls_late_failure,
+        ),
+        (
+            stringify!(ordered_work_stays_with_the_file_after_a_request_is_abandoned),
+            ordered_work_stays_with_the_file_after_a_request_is_abandoned,
+        ),
+        (
+            stringify!(a_late_error_reports_overtaken_calls_to_the_original_request),
+            a_late_error_reports_overtaken_calls_to_the_original_request,
+        ),
+        (
+            stringify!(a_host_can_give_a_handle_after_a_stop),
+            a_host_can_give_a_handle_after_a_stop,
+        ),
+        (
+            stringify!(a_reentrant_request_can_detect_a_cycle_through_its_callback),
+            a_reentrant_request_can_detect_a_cycle_through_its_callback,
+        ),
+        (
+            stringify!(a_failure_has_a_diagnostic_when_its_message_needs_a_host),
+            a_failure_has_a_diagnostic_when_its_message_needs_a_host,
+        ),
+        (
+            stringify!(a_host_that_answers_nothing_can_look_at_pure_fields),
+            a_host_that_answers_nothing_can_look_at_pure_fields,
+        ),
+        (
+            stringify!(defer_all_reports_the_calls_found_by_a_complete_request),
+            defer_all_reports_the_calls_found_by_a_complete_request,
+        ),
+        (
+            stringify!(a_resumed_entry_keeps_a_step_it_issues_after_waiting),
+            a_resumed_entry_keeps_a_step_it_issues_after_waiting,
+        ),
+        (
+            stringify!(a_host_can_return_a_lazy_argument_as_a_handle),
+            a_host_can_return_a_lazy_argument_as_a_handle,
+        ),
+        (
+            stringify!(a_loaded_definition_has_a_code_identity_and_place),
+            a_loaded_definition_has_a_code_identity_and_place,
+        ),
+        (
+            stringify!(a_view_keeps_the_module_in_a_type_mark),
+            a_view_keeps_the_module_in_a_type_mark,
+        ),
+        (
+            stringify!(the_public_types_can_cross_threads),
+            the_public_types_can_cross_threads,
+        ),
+    ]);
+}

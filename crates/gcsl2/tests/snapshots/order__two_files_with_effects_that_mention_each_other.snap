@@ -1,0 +1,18 @@
+---
+source: crates/gcsl2/tests/order.rs
+assertion_line: 229
+expression: "run_tree(&[(\"m/mod.gcsl\", \"\"), DEFS, (\"m/a.gcsl\", \"let _e = ok(1)\\nx = y\\n\"),\n(\"m/b.gcsl\", \"let _e2 = ok(2)\\ny = 2\\nz = x\\n\"), (\"m/main.gcsl\", \"w = z\\n\"),],\n\"m/main.gcsl\",)"
+---
+error: two files with effects at their top level mention each other
+  ╭▸ m/a.gcsl:1:1
+  │
+1 │ let _e = ok(1)
+  │ ━━━━━━━━━━━━━━
+  │
+  ⸬  m/b.gcsl:1:1
+  │
+1 │ let _e2 = ok(2)
+  │ ─────────────── the other file's first effect
+  │
+  ├ note: a file's top-level effects run before those of any file that mentions it, so neither can run first
+  ╰ help: move the effects into definitions

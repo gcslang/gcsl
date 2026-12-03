@@ -1,0 +1,36 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+assertion_line: 39
+expression: "describe(\"extern type Vm = Int\\nx = 1\")"
+---
+Root@0..26
+  TypeDecl@0..20
+    Ident@0..6 "extern"
+    Whitespace@6..7 " "
+    Ident@7..11 "type"
+    Whitespace@11..12 " "
+    Name@12..14
+      Ident@12..14 "Vm"
+    Whitespace@14..15 " "
+    Eq@15..16 "="
+    Whitespace@16..17 " "
+    NameRef@17..20
+      Ident@17..20 "Int"
+  Whitespace@20..21 "\n"
+  Binding@21..26
+    Name@21..22
+      Ident@21..22 "x"
+    Whitespace@22..23 " "
+    Eq@23..24 "="
+    Whitespace@24..25 " "
+    Literal@25..26
+      IntNumber@25..26 "1"
+
+error: an `extern type` has no meaning written
+  ╭▸ input:1:16
+  │
+1 │ extern type Vm = Int
+  │                ━
+  │
+  ├ note: its host makes its values, and nothing else can, so it is a type of its own
+  ╰ help: to name another type, write `type Name = …` without `extern`

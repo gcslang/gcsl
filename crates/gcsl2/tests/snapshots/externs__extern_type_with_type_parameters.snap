@@ -1,0 +1,10 @@
+---
+source: crates/gcsl2/tests/externs.rs
+assertion_line: 53
+expression: "failure(\"extern type T<A>\\nx = 1\")"
+---
+error: an `extern type` cannot take type parameters yet
+  ╭▸ input:1:14
+  │
+1 │ extern type T<A>
+  ╰╴             ━━━

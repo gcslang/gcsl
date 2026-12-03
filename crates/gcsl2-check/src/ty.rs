@@ -162,6 +162,11 @@ pub enum DefKind {
         /// the fields it was made with.
         implicit: bool,
     },
+    /// An `extern type`: a type of its own, whose values only its host
+    /// makes, which have no payload. Its meaning is `Any`, since its
+    /// values are values of no other type, so it fits only itself and
+    /// `Any`.
+    Extern,
 }
 
 /// Which declaration a type, or a type parameter, is: where it is written.

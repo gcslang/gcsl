@@ -5,7 +5,7 @@
 //! designed yet. It is the least that running a module needs, and will
 //! change.
 //!
-//! A [`Host`] reads files and directories, and finds a module that a
+//! A [`Files`] implementation reads files and directories, and finds a module that a
 //! quoted path names, such as `"github.com/gcslib/ppk"`. The language
 //! never touches the disk itself: the `gcsl2` command gives it a host that
 //! reads the disk, and tests give it a [`MemoryHost`]. Paths are a host's
@@ -35,7 +35,7 @@ pub struct DirEntry {
 /// Files can be read on several threads at once, those of the host's jobs,
 /// so a host is shared between threads. Each method answers at once from
 /// what the host has: see [`gcsl2_engine`] on waiting for the host.
-pub trait Host: Send + Sync {
+pub trait Files: Send + Sync {
     /// The entries of the directory at `path`.
     ///
     /// # Errors
@@ -55,6 +55,12 @@ pub trait Host: Send + Sync {
     /// the module whose top is `importer`, or of no module if it is
     /// `None`; `None` if the host has no such module.
     fn find_module(&self, name: &str, importer: Option<&Path>) -> Option<PathBuf>;
+
+    /// The top directory of this host's replacement for the standard
+    /// module `name`. The replacement applies throughout the program.
+    fn replace_standard(&self, _name: &str) -> Option<PathBuf> {
+        None
+    }
 
     /// How diagnostics name the file at `path`.
     fn display(&self, path: &Path) -> String {
@@ -147,6 +153,7 @@ pub(crate) struct FileKind {
 pub struct MemoryHost {
     files: BTreeMap<PathBuf, String>,
     modules: BTreeMap<String, PathBuf>,
+    replacements: BTreeMap<String, PathBuf>,
 }
 
 impl MemoryHost {
@@ -169,9 +176,21 @@ impl MemoryHost {
         self.modules.insert(name.into(), normalize(&path.into()));
         self
     }
+
+    /// Uses the module at `path` in place of the standard module `name`.
+    #[must_use]
+    pub fn with_standard_replacement(
+        mut self,
+        name: impl Into<String>,
+        path: impl Into<PathBuf>,
+    ) -> Self {
+        self.replacements
+            .insert(name.into(), normalize(&path.into()));
+        self
+    }
 }
 
-impl Host for MemoryHost {
+impl Files for MemoryHost {
     fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
         let path = normalize(path);
         let mut files = BTreeSet::new();
@@ -213,6 +232,10 @@ impl Host for MemoryHost {
 
     fn find_module(&self, name: &str, _importer: Option<&Path>) -> Option<PathBuf> {
         self.modules.get(name).cloned()
+    }
+
+    fn replace_standard(&self, name: &str) -> Option<PathBuf> {
+        self.replacements.get(name).cloned()
     }
 }
 
