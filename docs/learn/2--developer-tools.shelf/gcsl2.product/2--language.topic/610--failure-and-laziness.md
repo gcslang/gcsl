@@ -125,6 +125,6 @@ made outside any `try` does.
 
 ## Aborts
 
-An abort, such as an `Int` growing past its size limit, is not an error and
-is never caught, whatever the laziness rules would say: see
-[Errors](~gcsl2/language/errors#aborts).
+An [abort](~gcsl2/language/errors#aborts) stops the evaluation when it
+runs. No `catch` handles it, even when an `abort` expression gives an
+`Error` as its reason.

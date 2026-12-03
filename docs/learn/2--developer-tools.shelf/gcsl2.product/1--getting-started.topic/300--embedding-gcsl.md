@@ -78,6 +78,9 @@ Start with `Bindings::standard()` to give the program the same `print`,
 `eprint` and `debug` behavior as `gcsl2 run`. To direct the streams to
 your own sinks, pass two Rust writers to `Bindings::standard_with_writers`.
 Writes flush before the callback returns.
+If formatting or writing throws an error, `print` and `eprint` abort with
+it. A host can call `Failure::is_abort()` to recognize the abort and
+read the original error from `Failure::error`.
 
 Use `Bindings::standard_for_evaluation()` if you only evaluate values
 with the standard callbacks. Use `Bindings::standard()` if your host

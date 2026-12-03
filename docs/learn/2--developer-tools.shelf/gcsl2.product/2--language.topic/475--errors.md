@@ -230,8 +230,21 @@ can throw anything.
 
 ## Aborts
 
-An abort stops an evaluation, and no `catch` can catch it. These are
-aborts:
+Use `abort` when the program cannot sensibly go on. It stops the
+evaluation and takes the decision away from every caller. Throw an
+ordinary failure so the caller can choose how to handle it.
+
+```gcsl
+abort "the configuration has no targets"
+```
+
+The reason can be a string or a member of `Error`. `gcsl2 run` reports
+the reason and traces what needed the value. An abort only runs when
+evaluation reaches it. It ends the branch with type `Never`, and as a
+statement it acts as a [guard](~gcsl2/language/assertions-and-guards).
+
+No `catch` can catch an abort. A callable that aborts can still declare
+that it throws no errors. The runtime also aborts in these cases:
 
 - An `Int` whose result would pass its [size
   limit](~gcsl2/language/numbers).
@@ -243,8 +256,8 @@ A value that depends on itself is an ordinary error, and can be caught.
 ## A failure nothing catches
 
 A failure that nothing catches ends the program. `gcsl2 run` reports it at
-the `throw`, or at the operation that failed, with the error's message from
-its `message()` method. Notes after it trace what needed the value that
+the `throw`, the `abort` or the operation that failed. For an error, the
+report uses its `message()` method. Notes trace what needed the value that
 failed, from the failure outward, and then the errors it was thrown from.
 This program fails:
 

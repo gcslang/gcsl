@@ -92,8 +92,8 @@ fn next(x: Int?): Int {
 next(1)    # 2
 ```
 
-An `if` whose branch always throws narrows the code after it in the same
-way:
+An `if` whose branch always throws or aborts narrows the code after it in
+the same way:
 
 ```gcsl
 fn next(x: Int?): Int {
@@ -111,11 +111,11 @@ guard when all of these hold:
 
 1. It is not a declaration: not a field, a `let`, or a definition.
 2. It is not its block's value.
-3. It can throw.
+3. It can throw or abort.
 4. It gives `{}`, or is an `if`, `for`, `while`, or `match` statement.
 
-An `assert` is a guard, and so is an `if` that throws, and a call of a
-function that checks something and gives `{}`.
+Guards include `assert`, an `if` with a branch that throws or aborts, and
+a call of a function that checks something and gives `{}`.
 
 **Every guard in a block runs before the block gives its value**, in the
 order written. A guard protects the whole block: reading a field declared
