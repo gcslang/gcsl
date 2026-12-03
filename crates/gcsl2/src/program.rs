@@ -12,8 +12,8 @@ use gcsl2_runtime::{CodeIdentities, Graph, HostData, Issue, LazyValue, RawAnswer
 use crate::request::{Answer, Call, Fulfil, Handle, Pending, Request, Want};
 use crate::session::FileChecked;
 use crate::{
-    Diagnostic, FileId, Files, Jobs, MarkId, Need, Options, Order, RtType, Session, SourceMap,
-    Span, Value,
+    Diagnostic, FileId, Files, IntoOperation, Jobs, MarkId, Mismatch, Need, OperationSignature,
+    Options, Order, RtType, Session, SourceMap, Span, Value,
 };
 
 /// The files, checker jobs and operation bindings used to load a program.
@@ -83,6 +83,11 @@ impl Bindings {
         self
     }
 
+    /// Binds a typed Rust function by its `module:name`.
+    pub fn function<Args>(&mut self, name: &str, function: impl IntoOperation<Args>) -> &mut Self {
+        self.operation(name, function.into_operation())
+    }
+
     /// Associates an extern declaration with the Rust type of its data.
     pub fn extern_type<T: HostData>(&mut self, name: &str) -> &mut Self {
         self.entries
@@ -108,6 +113,12 @@ pub trait Operation: Send + Sync + 'static {
     /// An empty slice leaves every argument lazy.
     fn needs(&self) -> &[Need] {
         &[]
+    }
+
+    /// A signature to verify when the program loads. Raw operations
+    /// can leave this to the runtime's answer checks.
+    fn signature(&self, _: &HostTypes) -> Result<Option<OperationSignature>, Mismatch> {
+        Ok(None)
     }
 }
 
@@ -137,7 +148,56 @@ pub(crate) struct ProgramData {
     pub(crate) root_type: RtType,
     pub(crate) identities: Mutex<CodeIdentities>,
     extern_types: HashMap<MarkId, TypeId>,
+    types: HostTypes,
 }
+
+/// The types available to a host conversion when a program loads.
+#[derive(Default)]
+pub struct HostTypes {
+    declared: HashMap<Arc<str>, HostDeclaration>,
+    external: HashMap<TypeId, Arc<str>>,
+}
+
+impl HostTypes {
+    /// The runtime type of a named declaration.
+    pub fn declared(&self, name: &str) -> Option<&RtType> {
+        self.declared.get(name)?.ty.as_ref()
+    }
+
+    /// The extern type bound to the Rust data type `T`.
+    pub fn external<T: HostData>(&self) -> Option<&RtType> {
+        self.declared(self.external.get(&TypeId::of::<T>())?)
+    }
+}
+
+/// Why a host value cannot be made in this program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MakeError {
+    /// The name does not denote a constructible distinct type or member.
+    UnknownType(String),
+    /// The declaration permits construction only in its own directory.
+    Sealed(String),
+    /// The supplied payload does not have the declaration's type.
+    Payload(String),
+    /// The Rust data type does not have an extern binding.
+    UnboundExtern,
+    /// The value contains data that cannot enter this program as a raw value.
+    ForeignValue,
+}
+
+impl std::fmt::Display for MakeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownType(name) => write!(f, "`{name}` does not name a constructible type"),
+            Self::Sealed(name) => write!(f, "`{name}` is sealed"),
+            Self::Payload(name) => write!(f, "the payload does not fit `{name}`"),
+            Self::UnboundExtern => f.write_str("the Rust data type has no extern binding"),
+            Self::ForeignValue => f.write_str("the value cannot be given to this program"),
+        }
+    }
+}
+
+impl std::error::Error for MakeError {}
 
 impl Program {
     /// Loads a file with the files it can see and the modules it imports.
@@ -198,7 +258,9 @@ impl Program {
         if let Some(mut ir) = checked.program.take()
             && !checked.diagnostics.iter().any(Diagnostic::is_error)
         {
-            let operations = bind.then(|| bind_operations(&mut checked, &bindings, &mut ir));
+            let types = host_types(&checked, &bindings);
+            let operations =
+                bind.then(|| bind_operations(&mut checked, &bindings, &mut ir, &types));
             let ir = Arc::new(ir);
             if !checked.diagnostics.iter().any(Diagnostic::is_error) {
                 program = Some(Self(Arc::new_cyclic(|this| {
@@ -231,6 +293,7 @@ impl Program {
                         sources: sources.clone(),
                         identities: Mutex::new(CodeIdentities::new(ir)),
                         extern_types,
+                        types,
                     }
                 })));
             }
@@ -278,17 +341,125 @@ impl Program {
             self.0.extern_types.get(&value.mark().id) == Some(&data.type_id())
         })
     }
+
+    /// Makes a value of an unsealed distinct type or enum member.
+    ///
+    /// # Errors
+    ///
+    /// If the declaration is missing, sealed, or its payload has a different type.
+    pub fn make(&self, name: &str, payload: Value) -> Result<Value, MakeError> {
+        let declaration = self
+            .0
+            .types
+            .declared
+            .get(name)
+            .filter(|decl| decl.kind != Some(ExternKind::Type))
+            .ok_or_else(|| MakeError::UnknownType(name.to_owned()))?;
+        if declaration.sealed {
+            return Err(MakeError::Sealed(name.to_owned()));
+        }
+        let (Some(mark), Some(RtType::Named(ty))) = (&declaration.mark, &declaration.ty) else {
+            return Err(MakeError::UnknownType(name.to_owned()));
+        };
+        let graph = &self.0.graph;
+        if !self.accepts_raw(&payload)
+            || !graph.check_value(payload.clone(), graph.program().payload(ty))
+        {
+            return Err(MakeError::Payload(name.to_owned()));
+        }
+        Ok(Value::Marked(Arc::new(crate::Marked {
+            mark: crate::Mark {
+                id: mark.clone(),
+                shown: declaration.name.clone(),
+            },
+            value: payload,
+            thrown: None,
+        })))
+    }
+
+    /// Wraps host data in the extern type bound to its Rust type.
+    ///
+    /// # Errors
+    ///
+    /// If the host did not bind this Rust type.
+    pub fn wrap<T: HostData>(&self, data: Arc<T>) -> Result<Value, MakeError> {
+        let types = &self.0.types;
+        let name = types
+            .external
+            .get(&TypeId::of::<T>())
+            .ok_or(MakeError::UnboundExtern)?;
+        let declaration = &types.declared[name];
+        let mark = crate::Mark {
+            id: declaration.mark.clone().ok_or(MakeError::UnboundExtern)?,
+            shown: name.clone(),
+        };
+        Ok(Value::Extern(crate::ExternValue::new(mark, data)))
+    }
+
+    /// Gives a host value a handle for use as a request argument.
+    ///
+    /// # Errors
+    ///
+    /// If the value contains data that cannot cross the raw host boundary.
+    pub fn handle(&self, value: Value) -> Result<Handle, MakeError> {
+        if !self.accepts_raw(&value) {
+            return Err(MakeError::ForeignValue);
+        }
+        let ty = match &value {
+            Value::Int(_) => RtType::Int,
+            Value::Float(_) => RtType::Float,
+            Value::Bool(_) => RtType::Bool,
+            Value::String(_) => RtType::String,
+            Value::None => RtType::None,
+            Value::Range(_) => RtType::Range,
+            Value::Marked(marked) => self
+                .0
+                .types
+                .declared(&marked.mark.shown)
+                .cloned()
+                .unwrap_or(RtType::Any),
+            Value::Extern(value) => self
+                .0
+                .types
+                .declared(&value.mark().shown)
+                .cloned()
+                .unwrap_or(RtType::Any),
+            _ => RtType::Any,
+        };
+        Ok(self.wrap_value(value, ty))
+    }
+}
+
+fn host_types(checked: &FileChecked, bindings: &Bindings) -> HostTypes {
+    let mut types = HostTypes::default();
+    for declaration in checked
+        .host_declarations
+        .iter()
+        .filter(|decl| decl.ty.is_some())
+    {
+        types
+            .declared
+            .insert(declaration.name.clone(), declaration.clone());
+        if declaration.kind == Some(ExternKind::Type)
+            && let Some(Binding::Type(ty)) = bindings.entries.get(declaration.name.as_ref())
+        {
+            types.external.insert(*ty, declaration.name.clone());
+        }
+    }
+    types
 }
 
 struct BoundOperation {
     implementation: Option<Arc<dyn Operation>>,
     needs: Vec<Need>,
+    escaping: Vec<bool>,
 }
 
 fn bind_operations(
     checked: &mut FileChecked,
     bindings: &Bindings,
     ir: &mut gcsl2_runtime::ir::Program,
+    types: &HostTypes,
 ) -> Vec<BoundOperation> {
     let mut by_span = HashMap::new();
     let mut by_name: BTreeMap<&str, Vec<&HostDeclaration>> = BTreeMap::new();
@@ -300,6 +471,7 @@ fn bind_operations(
             .push(declaration);
     }
     let entry = ir.fragment(ir.entry()).node(ir.root()).span;
+    let mut rust_types = std::collections::HashSet::new();
     for (name, binding) in &bindings.entries {
         let valid = name
             .split_once(':')
@@ -313,7 +485,16 @@ fn bind_operations(
                 format!("the host's binding `{name}` names no declaration"),
                 entry,
             )),
-            Some([declaration]) if declaration.kind == Some(binding.kind()) => {}
+            Some([declaration]) if declaration.kind == Some(binding.kind()) => {
+                if let Binding::Type(ty) = binding
+                    && !rust_types.insert(*ty)
+                {
+                    checked.diagnostics.push(Diagnostic::error(
+                        format!("the host binds the same Rust data type again as `{name}`"),
+                        declaration.span,
+                    ));
+                }
+            }
             Some([declaration]) => checked.diagnostics.push(Diagnostic::error(
                 format!("binding `{name}` has the wrong declaration kind"),
                 declaration.span,
@@ -359,6 +540,51 @@ fn bind_operations(
             let needs = implementation
                 .as_ref()
                 .map_or(&[][..], |operation| operation.needs());
+            if let Some(implementation) = &implementation {
+                match implementation.signature(types) {
+                    Ok(Some(signature)) => {
+                        let fits = signature.params.len() == operation.params.len()
+                            && operation
+                                .params
+                                .iter()
+                                .zip(&signature.params)
+                                .all(|(given, accepted)| ir.type_fits(given, accepted))
+                            && signature
+                                .result
+                                .as_ref()
+                                .is_none_or(|given| ir.type_fits(given, &operation.result))
+                            && signature.throws.as_ref().is_none_or(|given| {
+                                ir.type_fits(given, &RtType::union(operation.throws.clone()))
+                            });
+                        if !fits {
+                            diagnostics.push(
+                                Diagnostic::error(
+                                    format!(
+                                        "the typed binding for `{}` does not fit its declaration",
+                                        operation.name
+                                    ),
+                                    span,
+                                )
+                                .with_note(format!(
+                                    "the Rust binding accepts {:?} and gives {:?}, throwing {:?}",
+                                    signature.params, signature.result, signature.throws
+                                )),
+                            );
+                        }
+                    }
+                    Err(mismatch) => diagnostics.push(
+                        Diagnostic::error(
+                            format!(
+                                "the typed binding for `{}` cannot be checked",
+                                operation.name
+                            ),
+                            span,
+                        )
+                        .with_note(mismatch.to_string()),
+                    ),
+                    Ok(None) => {}
+                }
+            }
             let needs = if needs.is_empty() {
                 vec![Need::Lazy; operation.params.len()]
             } else {
@@ -376,6 +602,15 @@ fn bind_operations(
             BoundOperation {
                 implementation,
                 needs,
+                escaping: by_span.get(&span).map_or_else(Vec::new, |declaration| {
+                    let receivers = operation
+                        .params
+                        .len()
+                        .saturating_sub(declaration.escaping.len());
+                    std::iter::repeat_n(false, receivers)
+                        .chain(declaration.escaping.iter().copied())
+                        .collect()
+                }),
             }
         })
         .collect();
@@ -397,6 +632,7 @@ pub(crate) struct DeferredCall {
     pub(crate) order: Option<Order>,
     pub(crate) place: Span,
     pub(crate) fulfil: Mutex<Option<Fulfil>>,
+    pub(crate) escaping: Vec<bool>,
 }
 
 impl Issue for Issuer {
@@ -410,7 +646,8 @@ impl Issue for Issuer {
                 .upgrade()
                 .expect("a running request owns its program"),
         );
-        let Some(operation) = &self.operations[raw.op().index()].implementation else {
+        let bound = &self.operations[raw.op().index()];
+        let Some(operation) = &bound.implementation else {
             if self.record {
                 let (pending, fulfil) = Pending::at(&program, raw.place());
                 pending.raw.attach(Arc::new(DeferredCall {
@@ -419,12 +656,13 @@ impl Issue for Issuer {
                     order: raw.order(),
                     place: raw.place(),
                     fulfil: Mutex::new(Some(fulfil)),
+                    escaping: bound.escaping.clone(),
                 }));
                 return RawAnswer::Pending(pending.raw);
             }
             return RawAnswer::Pending(gcsl2_runtime::Pending::new().0);
         };
-        let call = Call::new(&program, raw);
+        let call = Call::new(&program, raw, &bound.escaping);
         operation.call(&call).into_raw(&program, raw.place())
     }
 }

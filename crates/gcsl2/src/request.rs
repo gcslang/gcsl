@@ -12,8 +12,8 @@ use gcsl2_runtime::{
 
 use crate::program::{DeferredCall, ProgramData};
 use crate::{
-    CallId, Diagnostic, ExternValue, Float, Identity, Int, Key, Mark, OperationInfo, Order,
-    Program, Range, RtType, Span, Value,
+    CallId, Diagnostic, ExternValue, Float, Identity, Int, Key, Mark, Mismatch, OperationInfo,
+    Order, Program, Range, RtType, Span, Value,
 };
 
 /// How far to compute a value in a request.
@@ -22,6 +22,13 @@ pub enum Want {
     Look(Handle),
     /// Compute the value and its parts in full.
     Complete(Handle),
+    /// Calls a callable with positional arguments and looks at its result.
+    Call {
+        /// The callable to invoke.
+        callable: Callable,
+        /// Arguments from the calling program, still lazy.
+        args: Vec<Handle>,
+    },
 }
 
 /// Work that a host can run on one thread at a time and move between runs.
@@ -31,6 +38,7 @@ pub struct Request {
     run: Option<Run>,
     finished: Option<Result<Handle, Failure>>,
     overtaken: Vec<CallId>,
+    access: Option<Arc<ArgumentAccess>>,
     _one_thread: PhantomData<Cell<()>>,
 }
 
@@ -45,11 +53,38 @@ pub enum Stop {
 
 impl Request {
     pub(crate) fn new(program: &Program, want: Want) -> Self {
-        let (target, complete) = match want {
-            Want::Look(handle) => (handle, false),
-            Want::Complete(handle) => (handle, true),
+        let (target, complete, access, valid) = match want {
+            Want::Look(handle) => (handle, false, None, true),
+            Want::Complete(handle) => (handle, true, None, true),
+            Want::Call { callable, args } => {
+                let valid = callable.handle.belongs_to(program)
+                    && args
+                        .iter()
+                        .all(|arg| arg.belongs_to(program) && arg.can_escape());
+                let access = callable.handle.access.clone();
+                let place = access
+                    .as_ref()
+                    .map_or_else(|| program.entry_place(), |access| access.place);
+                let ty = match callable.handle.view_type() {
+                    RtType::Callable(callable) => callable.result.clone(),
+                    _ => RtType::Any,
+                };
+                let args = args
+                    .into_iter()
+                    .map(|arg| {
+                        let ty = arg.ty.clone();
+                        (arg.into_lazy(place), ty)
+                    })
+                    .collect();
+                let target = Handle::new(
+                    program,
+                    callable.handle.into_lazy(place).call(args, place),
+                    ty,
+                );
+                (target, false, access, valid)
+            }
         };
-        let (run, finished) = if target.belongs_to(program) {
+        let (run, finished) = if valid && target.belongs_to(program) {
             (
                 Some(Run::for_value(
                     program.0.graph.clone(),
@@ -68,6 +103,7 @@ impl Request {
             run,
             finished,
             overtaken: Vec::new(),
+            access,
             _one_thread: PhantomData,
         }
     }
@@ -77,6 +113,25 @@ impl Request {
     pub fn run(&mut self) -> Stop {
         if let Some(result) = &self.finished {
             return Stop::Finished(result.clone());
+        }
+        if let Some(access) = &self.access
+            && access
+                .scope
+                .as_ref()
+                .is_some_and(|scope| scope.upgrade().is_none())
+        {
+            let failure = Failure::new(
+                &self.program,
+                EvalError::new(
+                    ErrorKind::HostCall(
+                        "a call-only argument was kept after its callback returned".into(),
+                    ),
+                    access.place,
+                ),
+            );
+            self.run = None;
+            self.finished = Some(Err(failure.clone()));
+            return Stop::Finished(Err(failure));
         }
         let run = self.run.as_mut().expect("an unfinished request has a run");
         let stop = run.step();
@@ -89,9 +144,12 @@ impl Request {
                     .collect(),
             ),
             RunStop::Finished(result) => {
-                let result = result
-                    .map(|_| self.target.clone())
-                    .map_err(|error| Failure::new(&self.program, error));
+                let result = result.map(|_| self.target.clone()).map_err(|mut error| {
+                    if let Some(access) = &self.access {
+                        error.argument_of = Some(access.call);
+                    }
+                    Failure::new(&self.program, error)
+                });
                 self.finished = Some(result.clone());
                 self.run = None;
                 Stop::Finished(result)
@@ -138,11 +196,20 @@ impl Demand {
         Some(Call {
             program: &self.program,
             operation,
-            args: Call::handles(&self.program, operation, &call.args),
+            args: Call::handles(
+                &self.program,
+                operation,
+                &call.args,
+                &call.escaping,
+                self.call,
+                call.place,
+                None,
+            ),
             id: self.call,
             order: call.order,
             place: call.place,
             chain: self.chain.clone(),
+            _scope: None,
         })
     }
 
@@ -217,19 +284,59 @@ pub struct Call<'a> {
     order: Option<Order>,
     place: Span,
     chain: Vec<Span>,
+    _scope: Option<Arc<()>>,
+}
+
+#[derive(Clone)]
+struct ArgumentAccess {
+    call: CallId,
+    place: Span,
+    /// Escaping parameters have no callback lifetime limit.
+    scope: Option<Weak<()>>,
 }
 
 impl<'a> Call<'a> {
-    fn handles(program: &Program, operation: &OperationInfo, args: &[LazyValue]) -> Vec<Handle> {
+    fn handles(
+        program: &Program,
+        operation: &OperationInfo,
+        args: &[LazyValue],
+        escaping: &[bool],
+        call: CallId,
+        place: Span,
+        scope: Option<&Arc<()>>,
+    ) -> Vec<Handle> {
         args.iter()
             .zip(&operation.params)
-            .map(|(arg, ty)| Handle::new(program, arg.clone(), ty.clone()))
+            .enumerate()
+            .map(|(index, (arg, ty))| {
+                let mut handle = Handle::new(program, arg.clone(), ty.clone());
+                if program
+                    .0
+                    .graph
+                    .program()
+                    .type_fits(ty, &RtType::AnyCallable)
+                {
+                    let scope = (!escaping.get(index).copied().unwrap_or(false))
+                        .then(|| scope.map_or_else(Weak::new, Arc::downgrade));
+                    handle.access = Some(Arc::new(ArgumentAccess { call, place, scope }));
+                }
+                handle
+            })
             .collect()
     }
 
-    pub(crate) fn new(program: &'a Program, raw: &'a RawCall<'_>) -> Self {
+    pub(crate) fn new(program: &'a Program, raw: &'a RawCall<'_>, escaping: &[bool]) -> Self {
         let operation = raw.operation();
-        let args = Self::handles(program, operation, raw.args());
+        let scope = Arc::new(());
+        let args = Self::handles(
+            program,
+            operation,
+            raw.args(),
+            escaping,
+            raw.id(),
+            raw.place(),
+            Some(&scope),
+        );
         Self {
             program,
             operation,
@@ -238,6 +345,7 @@ impl<'a> Call<'a> {
             order: raw.order(),
             place: raw.place(),
             chain: raw.chain().iter().map(TraceStep::span).collect(),
+            _scope: Some(scope),
         }
     }
 
@@ -249,6 +357,33 @@ impl<'a> Call<'a> {
     /// The arguments in parameter order, including the receiver for a method.
     pub fn args(&self) -> &[Handle] {
         &self.args
+    }
+
+    /// Keeps a callable argument declared `escaping` for later use.
+    ///
+    /// # Errors
+    ///
+    /// If the argument is missing, call-only, or has a non-callable type.
+    pub fn keep(&self, arg: usize) -> Result<Callable, NotEscaping> {
+        let handle = self.args.get(arg).ok_or(NotEscaping)?;
+        if handle
+            .access
+            .as_ref()
+            .is_none_or(|access| access.scope.is_some())
+        {
+            return Err(NotEscaping);
+        }
+        handle.callable().map_err(|_| NotEscaping)
+    }
+
+    pub(crate) fn mismatch(&self, mismatch: Mismatch) -> Answer {
+        let kind = ErrorKind::BrokeDeclaration {
+            operation: self.operation.name.clone(),
+            answer: mismatch.to_string().into(),
+            allowed: None,
+            error: false,
+        };
+        Answer::Failure(Failure::new(self.program, EvalError::new(kind, self.place)))
     }
 
     /// The call's identifier, as a demand reports it.
@@ -282,6 +417,18 @@ impl<'a> Call<'a> {
     }
 }
 
+/// The argument cannot be kept as an escaping callable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotEscaping;
+
+impl fmt::Display for NotEscaping {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the argument is not an escaping callable")
+    }
+}
+
+impl std::error::Error for NotEscaping {}
+
 /// An operation's answer, checked against its declaration.
 #[derive(Debug)]
 pub enum Answer {
@@ -302,7 +449,9 @@ impl Answer {
         let origin = Arc::downgrade(&program.0);
         match self {
             Self::Value(value) if program.accepts_raw(&value) => RawAnswer::Value(value),
-            Self::Handle(handle) if handle.belongs_to(program) => RawAnswer::Handle(handle.value),
+            Self::Handle(handle) if handle.belongs_to(program) && handle.can_escape() => {
+                RawAnswer::Handle(handle.into_lazy(place))
+            }
             Self::Error(error) if program.accepts_raw(&error) => RawAnswer::Error(error),
             Self::Failure(failure) if failure.program.ptr_eq(&origin) => {
                 RawAnswer::Failure(Arc::unwrap_or_clone(failure.runtime))
@@ -381,8 +530,9 @@ impl Fulfil {
 
     /// Gives an existing value of the calling program.
     pub fn handle(self, handle: Handle) {
-        if self.program.ptr_eq(&Arc::downgrade(&handle.program.0)) {
-            self.raw.handle(&handle.program.0.graph, handle.value);
+        if handle.can_escape() && self.program.ptr_eq(&Arc::downgrade(&handle.program.0)) {
+            let graph = handle.program.0.graph.clone();
+            self.raw.handle(&graph, handle.into_lazy(self.place));
         } else {
             self.raw
                 .failure(EvalError::new(ErrorKind::ForeignValue, self.place));
@@ -411,6 +561,8 @@ pub struct Handle {
     program: Program,
     value: LazyValue,
     ty: RtType,
+    access: Option<Arc<ArgumentAccess>>,
+    receiver: Option<LazyValue>,
 }
 
 impl fmt::Debug for Handle {
@@ -427,11 +579,26 @@ impl Handle {
             program: program.clone(),
             value,
             ty,
+            access: None,
+            receiver: None,
         }
     }
 
     fn belongs_to(&self, program: &Program) -> bool {
         Arc::ptr_eq(&self.program.0, &program.0)
+    }
+
+    fn can_escape(&self) -> bool {
+        self.access
+            .as_ref()
+            .is_none_or(|access| access.scope.is_none())
+    }
+
+    fn into_lazy(self, place: Span) -> LazyValue {
+        match self.receiver {
+            Some(receiver) => self.value.bind_to(receiver, place),
+            None => self.value,
+        }
     }
 
     /// The value's static type at the boundary where the handle was made.
@@ -447,6 +614,31 @@ impl Handle {
 
     pub(crate) fn value(&self) -> Option<Value> {
         self.value.value()
+    }
+
+    pub(crate) fn callable(&self) -> Result<Callable, Mismatch> {
+        if matches!(self.value().map(Value::plain), Some(Value::Function(_)))
+            || self
+                .program
+                .0
+                .graph
+                .program()
+                .type_fits(&self.ty, &RtType::AnyCallable)
+        {
+            Ok(Callable {
+                handle: self.clone(),
+            })
+        } else {
+            Err(Mismatch::new("expected a callable"))
+        }
+    }
+
+    pub(crate) fn plain_view(&self) -> Option<View> {
+        let mut view = self.view()?;
+        while let View::Marked { payload, .. } = view {
+            view = payload.view()?;
+        }
+        Some(view)
     }
 
     /// Follows aliases to find the shape whose parts the host sees.
@@ -518,7 +710,9 @@ impl Handle {
                         let value = object
                             .lazy_field(index)
                             .expect("a field in the object's shape");
-                        (field.key.clone(), Self::new(&self.program, value, ty))
+                        let mut handle = Self::new(&self.program, value, ty);
+                        handle.receiver = Some(self.value.clone());
+                        (field.key.clone(), handle)
                     })
                     .collect();
                 View::Object(fields)
@@ -540,14 +734,15 @@ impl Handle {
                     }
                     _ => RtType::Any,
                 };
+                let mut payload = self.program.wrap_value(marked.value.clone(), ty);
+                payload.access = self.access.clone();
                 View::Marked {
                     ty: marked.mark.clone(),
-                    payload: self.program.wrap_value(marked.value.clone(), ty),
+                    payload,
                 }
             }
-            Value::Function(function) => View::Callable(Callable {
-                program: self.program.clone(),
-                function,
+            Value::Function(_) => View::Callable(Callable {
+                handle: self.clone(),
             }),
             Value::Type(ty) => View::Type(ty),
             Value::Extern(value) => View::Extern(value),
@@ -593,39 +788,44 @@ pub enum View {
 /// A callable value, which can describe its definition.
 #[derive(Clone)]
 pub struct Callable {
-    program: Program,
-    function: gcsl2_runtime::Function,
+    handle: Handle,
 }
 
 impl fmt::Debug for Callable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Callable")
-            .field(&self.function.name())
-            .finish()
+        f.debug_struct("Callable").finish_non_exhaustive()
     }
 }
 
 impl Callable {
-    /// The definition that made this callable, if it comes from a declaration.
+    /// The callable's handle, which can be looked at before inspection.
+    pub fn handle(&self) -> &Handle {
+        &self.handle
+    }
+
+    /// The definition behind this callable if its value is computed and
+    /// comes from a declaration.
     pub fn definition(&self) -> Option<Definition> {
-        let body = self.function.body();
-        let place = self.program.0.graph.program().body(body).definition()?;
-        let identity = self
-            .program
+        let Value::Function(function) = self.handle.value()?.plain() else {
+            return None;
+        };
+        let body = function.body();
+        let program = &self.handle.program;
+        let place = program.0.graph.program().body(body).definition()?;
+        let identity = program
             .0
             .identities
             .lock()
             .expect("identity calculation did not panic")
             .body(body.0, body.1);
-        let path = self
-            .program
+        let path = program
             .0
             .paths
             .get(&place.file)
             .map_or(Path::new(""), PathBuf::as_path);
         Some(Definition {
             kind: Arc::from("fn"),
-            name: Arc::from(self.function.name()),
+            name: Arc::from(function.name()),
             directory: path.parent().unwrap_or(Path::new("")).to_path_buf(),
             place,
             identity,

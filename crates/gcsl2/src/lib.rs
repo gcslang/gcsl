@@ -32,6 +32,7 @@
 mod analysis;
 mod checked;
 mod completion;
+mod conversion;
 mod declared;
 mod files;
 mod host;
@@ -52,6 +53,7 @@ pub use analysis::{
     TypeText,
 };
 pub use completion::{Candidate, Completions, Origin, Place};
+pub use conversion::{FromGcsl, IntoError, IntoGcsl, IntoOperation, Mismatch, OperationSignature};
 pub use gcsl2_check::{MAX_CHECK_DEPTH, ObjectTy, Ty};
 pub use gcsl2_diagnostics::{
     self as diagnostics, Diagnostic, FileId, SourceMap, Span, TextRange, TextSize,
@@ -65,10 +67,10 @@ pub use gcsl2_syntax::{MAX_NESTING, Parse};
 /// The former name of [`Files`].
 pub use host::Files as Host;
 pub use host::{DirEntry, Extension, Files, MemoryHost, Options};
-pub use program::{Bindings, Load, Loaded, Operation, Program};
+pub use program::{Bindings, HostTypes, Load, Loaded, MakeError, Operation, Program};
 pub use request::{
-    Answer, Call as OperationCall, Callable, Definition, Demand, Failure, Fulfil, Handle, Pending,
-    Request, Stop, View, Want,
+    Answer, Call as OperationCall, Callable, Definition, Demand, Failure, Fulfil, Handle,
+    NotEscaping, Pending, Request, Stop, View, Want,
 };
 pub use session::Session;
 
