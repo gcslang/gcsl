@@ -145,6 +145,7 @@ pub struct Checked {
 /// What it holds is worked out in the order checking always has: the
 /// built-in types, the prelude, then the units, in the order given.
 pub struct Declared {
+    standard_host_only: bool,
     /// The language's prelude's file, which a computation over it starts
     /// in, whatever file a request starts in.
     file: FileId,
@@ -203,6 +204,16 @@ impl Declared {
     /// alone, not on which file a request starts in.
     pub fn new(modules: Modules, prelude: (FileId, &Parse)) -> Self {
         Checker::start(modules, prelude, false).into_declared()
+    }
+
+    /// Declares a program that will only call the standard host. Ordinary
+    /// language checks and lowering are kept, along with the declarations
+    /// the standard host can bind. No host can call a language callable
+    /// through the resulting parameter metadata.
+    pub fn for_standard_host(modules: Modules, prelude: (FileId, &Parse)) -> Self {
+        let mut declared = Self::new(modules, prelude);
+        declared.standard_host_only = true;
+        declared
     }
 
     /// Declares `modules` as [`Declared::new`] does, recording what it
@@ -618,6 +629,12 @@ struct Body {
 }
 
 impl Checker<'_> {
+    fn standard_host_only(&self) -> bool {
+        self._declared
+            .as_ref()
+            .is_some_and(|declared| declared.standard_host_only)
+    }
+
     /// Checks the program, whose value is that of `file`, a file of unit
     /// `entry`, and lowers it: see [`Declared::check_program`].
     fn check_program(mut self, entry: UnitId, file: FileId) -> Checked {
@@ -978,6 +995,7 @@ impl Checker<'_> {
             "declaring a program checks none of its code"
         );
         Declared {
+            standard_host_only: false,
             file: self.file,
             files: self.files,
             syntax_errors: self.syntax_errors,

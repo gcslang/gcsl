@@ -2261,15 +2261,17 @@ impl Checker<'_> {
         if let Some(entry) = entry {
             self.builder.set_entry(body, entry);
             self.builder.set_shape(body, Arc::new(ty.shape()));
-            let params = ty
-                .params
-                .iter()
-                .map(|param| {
-                    self.rt_type(&param.ty, &HashMap::new())
-                        .unwrap_or(gcsl2_runtime::types::RtType::Any)
-                })
-                .collect();
-            self.builder.set_host_params(body, params);
+            if !self.standard_host_only() {
+                let params = ty
+                    .params
+                    .iter()
+                    .map(|param| {
+                        self.rt_type(&param.ty, &HashMap::new())
+                            .unwrap_or(gcsl2_runtime::types::RtType::Any)
+                    })
+                    .collect();
+                self.builder.set_host_params(body, params);
+            }
             if let Some(def) = spec.def {
                 self.builder.set_definition(
                     body,

@@ -117,12 +117,22 @@ impl Checker<'_> {
     pub(crate) fn host_declarations(&mut self, lower: bool) -> Vec<HostDeclaration> {
         let mut declarations = Vec::new();
         let prelude = self._declared.as_ref().map(|declared| declared.file);
+        let standard_host_only = self.standard_host_only();
         for index in 0..self.defs.len() {
             let def = &self.defs[index];
             if def
                 .unit()
                 .is_some_and(|unit| self.modules.is_standard_contract(unit))
             {
+                continue;
+            }
+            let standard_prelude = def
+                .unit()
+                .is_some_and(|unit| self.modules.standard_preludes.contains(&unit));
+            let standard_module = def
+                .unit()
+                .is_some_and(|unit| self.modules.is_standard_module(unit));
+            if standard_host_only && !def.operation && !standard_prelude && !standard_module {
                 continue;
             }
             let span = self.scopes.bindings[def.binding().0].name_span;
@@ -140,12 +150,8 @@ impl Checker<'_> {
                     escaping: def.checked_type().map_or_else(Vec::new, |ty| {
                         ty.params.iter().map(|param| param.escaping).collect()
                     }),
-                    standard_prelude: def
-                        .unit()
-                        .is_some_and(|unit| self.modules.standard_preludes.contains(&unit)),
-                    standard_module: def
-                        .unit()
-                        .is_some_and(|unit| self.modules.is_standard_module(unit)),
+                    standard_prelude,
+                    standard_module,
                 });
             }
         }
@@ -167,6 +173,12 @@ impl Checker<'_> {
         }
         for (def, unit, span) in types {
             let external = matches!(def.kind, crate::DefKind::Extern);
+            let standard_prelude =
+                unit.is_some_and(|unit| self.modules.standard_preludes.contains(&unit));
+            let standard_module = unit.is_some_and(|unit| self.modules.is_standard_module(unit));
+            if standard_host_only && !external && !standard_prelude && !standard_module {
+                continue;
+            }
             let named = crate::NamedTy::new(def.clone(), Vec::new());
             let mark = matches!(
                 def.kind,
@@ -186,9 +198,8 @@ impl Checker<'_> {
                 ty,
                 sealed: self.sealed.get(def.id()).is_some(),
                 escaping: Vec::new(),
-                standard_prelude: unit
-                    .is_some_and(|unit| self.modules.standard_preludes.contains(&unit)),
-                standard_module: unit.is_some_and(|unit| self.modules.is_standard_module(unit)),
+                standard_prelude,
+                standard_module,
             });
         }
         declarations

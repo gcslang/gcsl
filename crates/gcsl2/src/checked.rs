@@ -118,6 +118,8 @@ impl Question<Env> for ProgramDeclared {
         let (prelude_file, prelude) = &loaded.prelude;
         let declare = if loaded.analyze {
             Declared::recording
+        } else if cx.env().standard_host_only {
+            Declared::for_standard_host
         } else {
             Declared::new
         };

@@ -115,7 +115,11 @@ pub fn run(sources: &mut SourceMap, name: &str, text: &str) -> Outcome {
         jobs: &Sequential,
         bindings: Bindings::standard_with_writers(stdout.clone(), stderr.clone()).for_evaluation(),
     };
-    finish(Program::text(load, sources, name, text), stdout, stderr)
+    finish(
+        Program::text(load, sources, name, text, true),
+        stdout,
+        stderr,
+    )
 }
 
 #[cfg(test)]
@@ -176,7 +180,9 @@ pub fn run_file_with(
         jobs,
         bindings: Bindings::standard_with_writers(stdout.clone(), stderr.clone()).for_evaluation(),
     };
-    Program::file_then(load, sources, path, |loaded| finish(loaded, stdout, stderr))
+    Program::file_then(load, sources, path, true, |loaded| {
+        finish(loaded, stdout, stderr)
+    })
 }
 
 /// What a path is, for a tool deciding how to check it: what

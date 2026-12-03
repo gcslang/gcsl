@@ -262,7 +262,7 @@ impl Program {
     /// Loads a standalone file from text. Relative imports start at the
     /// directory in `name`.
     pub fn load_text(load: Load<'_>, name: &str, text: &str) -> Loaded {
-        Self::text(load, &mut SourceMap::new(), name, text)
+        Self::text(load, &mut SourceMap::new(), name, text, false)
     }
 
     pub(crate) fn file(
@@ -270,7 +270,7 @@ impl Program {
         sources: &mut SourceMap,
         path: &Path,
     ) -> std::io::Result<Loaded> {
-        Self::file_then(load, sources, path, std::convert::identity)
+        Self::file_then(load, sources, path, false, std::convert::identity)
     }
 
     /// Lets a one-shot run evaluate while the checked request and its
@@ -279,9 +279,11 @@ impl Program {
         load: Load<'_>,
         sources: &mut SourceMap,
         path: &Path,
+        standard_host_only: bool,
         finish: impl FnOnce(Loaded) -> T,
     ) -> std::io::Result<T> {
-        let mut session = Session::once(load.files, &load.options, sources);
+        let mut session =
+            Session::one_request(load.files, &load.options, sources, standard_host_only);
         let checked = session.file_checked(load.jobs, path, false, load.module_name);
         session.add_files(sources);
         let mut checked = checked?;
@@ -292,8 +294,15 @@ impl Program {
         Ok(result)
     }
 
-    pub(crate) fn text(load: Load<'_>, sources: &mut SourceMap, name: &str, text: &str) -> Loaded {
-        let mut session = Session::once(load.files, &load.options, sources);
+    pub(crate) fn text(
+        load: Load<'_>,
+        sources: &mut SourceMap,
+        name: &str,
+        text: &str,
+        standard_host_only: bool,
+    ) -> Loaded {
+        let mut session =
+            Session::one_request(load.files, &load.options, sources, standard_host_only);
         let checked = session.text_checked(load.jobs, name, text, load.module_name);
         session.add_files(sources);
         Self::from_checked(checked, sources, session.paths(), load.bindings)

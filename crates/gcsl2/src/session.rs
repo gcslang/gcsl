@@ -85,8 +85,18 @@ impl Session {
     /// to be added to `sources`, after those it holds: it records nothing
     /// for edits, since it is told of none.
     pub(crate) fn once(host: Arc<dyn Files>, options: &Options, sources: &SourceMap) -> Self {
+        Self::one_request(host, options, sources, false)
+    }
+
+    pub(crate) fn one_request(
+        host: Arc<dyn Files>,
+        options: &Options,
+        sources: &SourceMap,
+        standard_host_only: bool,
+    ) -> Self {
         let overlay = Arc::new(Overlay::new(host, false));
-        let env = Env::new(overlay.clone(), options.clone(), sources);
+        let mut env = Env::new(overlay.clone(), options.clone(), sources);
+        env.standard_host_only = standard_host_only;
         Self {
             front: Front::new(env),
             overlay,

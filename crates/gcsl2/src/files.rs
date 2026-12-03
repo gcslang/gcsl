@@ -62,6 +62,8 @@ pub(crate) enum Source {
 pub(crate) struct Env {
     pub(crate) host: Arc<dyn Files>,
     pub(crate) options: Options,
+    /// Only the standard callbacks can receive this run's values.
+    pub(crate) standard_host_only: bool,
     files: Mutex<FoundFiles>,
     /// How many computations of each kind of question have begun, by the
     /// question's type's name: see [`computing`].
@@ -112,6 +114,7 @@ impl Env {
         Self {
             host,
             options,
+            standard_host_only: false,
             files: Mutex::new(FoundFiles {
                 first: u32::try_from(sources.len()).expect("fewer than 2 ** 32 files"),
                 found: Vec::new(),
