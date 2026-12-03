@@ -122,6 +122,10 @@ fn a_library_failure_keeps_its_original_diagnostic_for_the_host() {
             failure.diagnostic.message,
             failure.full_diagnostic().message
         );
+        if !show_library {
+            assert!(failure.trace.is_empty());
+            assert!(!failure.runtime_error().trace.is_empty());
+        }
     }
 }
 
@@ -139,15 +143,19 @@ eprint(Report{ code = 7 })"#,
     ));
     let failure = finished(&mut program.test_request(Want::Complete(program.root()))).unwrap_err();
     assert!(failure.is_abort());
-    assert_eq!(failure.diagnostic.primary.message, "`eprint` aborted here");
+    assert_eq!(
+        failure.diagnostic.primary.message,
+        "this was thrown, and nothing caught it"
+    );
     let source = |span: gcsl2::Span| &program.sources().file(span.file).text()[span.range];
-    assert!(source(failure.diagnostic.primary.span).starts_with("eprint("));
+    assert!(source(failure.diagnostic.primary.span).starts_with("throw "));
+    assert!(!failure.trace.contains(&failure.diagnostic.primary.span));
     assert!(failure.trace.iter().any(|&span| source(span) == "broken()"));
     assert!(
         failure
             .trace
             .iter()
-            .any(|&span| source(span).starts_with("throw "))
+            .any(|&span| source(span).starts_with("eprint("))
     );
     assert!(
         failure

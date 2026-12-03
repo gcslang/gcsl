@@ -305,10 +305,12 @@ a use of a value, "needed by this", or a call, "in this call".
 
 ## Where library failures are reported
 
-When a library throws or aborts, the diagnostic points at the call in
-your code. The trace shows the steps in your code, including work a
-library callback ran. For example, `Int.parse("zz")` points at that
-call and reports that `Int.parse` threw the error.
+When a library throws or aborts, the diagnostic points at the call
+closest to the failure in your code. For example, in
+`print(Int.parse("zz"))`, it points at `Int.parse("zz")` and says that
+`Int.parse` threw the error. The trace shows the steps in your code
+that needed the result. If a callback in your code throws, the diagnostic
+points at its `throw`.
 
 Run `gcsl2 run --library-trace script.gcsls` to see the library's source
 locations and its trace steps while debugging the library. A library

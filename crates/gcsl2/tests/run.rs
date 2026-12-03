@@ -1,7 +1,10 @@
 //! Running programs from source text to a value or diagnostics.
 
+use std::path::Path;
+use std::sync::Arc;
+
 use gcsl2::diagnostics::{Color, render};
-use gcsl2::{MAX_CHECK_DEPTH, MAX_NESTING, SourceMap, run};
+use gcsl2::{MAX_CHECK_DEPTH, MAX_NESTING, MemoryHost, Options, SourceMap, run, run_file};
 
 /// The value of `text`, as it is shown. The program must run without any
 /// diagnostic, not even a warning.
@@ -246,6 +249,58 @@ announce(false)"#,
     );
     assert_eq!(outcome.stdout, "building\n");
     assert!(outcome.succeeded());
+}
+
+const LAZY_LIBRARY_FAILURE: &str =
+    "fn parse(s: String): Int { Int.parse(s) }\nprint(parse(\"zz\"))";
+
+#[test]
+fn a_lazy_library_failure_points_at_the_call_that_failed() {
+    insta::assert_snapshot!(failure(LAZY_LIBRARY_FAILURE));
+}
+
+#[test]
+fn an_inline_library_argument_failure_points_at_the_inner_call() {
+    insta::assert_snapshot!(failure(r#"print(Int.parse("zz"))"#));
+}
+
+#[test]
+fn an_author_call_needing_a_value_uses_the_same_trace_wording() {
+    insta::assert_snapshot!(failure(
+        r#"fn need(n: Int) -> Int { n + 1 }
+fn parse(s: String): Int { Int.parse(s) }
+need(parse("zz"))"#
+    ));
+}
+
+#[test]
+fn a_library_abort_forwarding_an_author_error_points_at_the_throw() {
+    insta::assert_snapshot!(failure(
+        r#"type Report = { code: Int }
+impl ToString for Report {
+    fn toString(): String {
+        let fail = (code: Int) => throw "bad code {code}"
+        fail(this.code)
+    }
+}
+print(Report{ code = 7 })"#
+    ));
+}
+
+#[test]
+fn a_full_library_trace_keeps_its_original_failure_and_steps() {
+    let mut sources = SourceMap::new();
+    let path = Path::new("/input.gcsls");
+    let host = MemoryHost::new().with_file(path, LAZY_LIBRARY_FAILURE);
+    let outcome = run_file(
+        &mut sources,
+        Arc::new(host),
+        &Options::new().with_library_trace(),
+        path,
+    )
+    .unwrap();
+    assert!(!outcome.succeeded());
+    insta::assert_snapshot!(render(&outcome.diagnostics, &sources, Color::Never));
 }
 
 #[test]

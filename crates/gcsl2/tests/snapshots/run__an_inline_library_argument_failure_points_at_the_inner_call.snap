@@ -1,0 +1,15 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(r#\"print(Int.parse(\"zz\"))\"#)"
+---
+error: expected an Int in radix 10, got "zz"
+  ╭▸ input:1:7
+  │
+1 │ print(Int.parse("zz"))
+  │       ━━━━━━━━━━━━━━━ `Int.parse` threw this
+  ╰╴
+note: in this call
+  ╭▸ input:1:1
+  │
+1 │ print(Int.parse("zz"))
+  ╰╴──────────────────────

@@ -6,6 +6,7 @@ use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
+use gcsl2_diagnostics::Label;
 use gcsl2_runtime::{
     ErrorKind, EvalError, LazyValue, RawAnswer, RawCall, RawDemand, Run, RunStop, TraceStep,
 };
@@ -291,17 +292,18 @@ impl Failure {
         let reason = library(runtime.span)
             .then(|| runtime.aborted_from())
             .flatten();
+        let original = reason.map(|reason| reason.to_diagnostic_with(&message));
         let mut full_diagnostic = runtime.to_diagnostic_with(&message);
-        if let Some(reason) = reason {
-            let original = reason.to_diagnostic_with(&message);
-            let leading = gcsl2_diagnostics::Label {
+        if let Some(original) = &original {
+            let leading = Label {
                 span: original.primary.span,
                 message: "the error that caused this abort".into(),
                 related: true,
             };
-            full_diagnostic
-                .secondary
-                .splice(0..0, std::iter::once(leading).chain(original.secondary));
+            full_diagnostic.secondary.splice(
+                0..0,
+                std::iter::once(leading).chain(original.secondary.iter().cloned()),
+            );
         }
         let full_diagnostic = Arc::new(full_diagnostic);
         let error = runtime
@@ -310,55 +312,48 @@ impl Failure {
             .cloned()
             .map(|value| program.wrap_value(value, RtType::Any));
         let show_library = program.0.library_trace;
-        let trace = reason
+        let mut trace: Vec<_> = reason
             .into_iter()
             .flat_map(|error| {
                 std::iter::once(error.span).chain(error.trace.iter().map(TraceStep::span))
             })
             .chain(runtime.trace.iter().map(TraceStep::span))
-            .filter(|&span| show_library || !library(span))
             .collect();
         let diagnostic = if show_library {
             full_diagnostic.clone()
         } else {
             let mut diagnostic = (*full_diagnostic).clone();
-            diagnostic.secondary.retain(|label| !library(label.span));
             if library(runtime.span) {
-                let call = runtime.trace.iter().rev().find_map(|step| match *step {
-                    TraceStep::DefinedCall { place, definition }
-                        if !library(place) && library(definition) =>
-                    {
-                        Some((place, definition))
-                    }
-                    _ => None,
-                });
-                let boundary = call
-                    .map(|(site, definition)| (site, library_call_name(program, definition)))
+                // The error forwarded by a library abort may already have
+                // an author location, as when a formatter calls user code.
+                let origin = reason.zip(original.as_ref());
+                let author = origin
+                    .and_then(|(reason, original)| {
+                        if library(reason.span) {
+                            library_boundary(program, reason)
+                                .map(|(step, label)| (step + 1, step + 1, label))
+                        } else {
+                            Some((0, 0, original.primary.clone()))
+                        }
+                    })
                     .or_else(|| {
-                        runtime
-                            .trace
-                            .iter()
-                            .rev()
-                            .map(TraceStep::span)
-                            .find(|&span| !library(span))
-                            .map(|site| (site, "the library".into()))
+                        let (step, label) = library_boundary(program, &runtime)?;
+                        // The original diagnostic also labels its causes,
+                        // which are not steps in the host's trace.
+                        let (trace_offset, label_offset) =
+                            origin.map_or((0, 0), |(reason, original)| {
+                                (1 + reason.trace.len(), 1 + original.secondary.len())
+                            });
+                        Some((trace_offset + step, label_offset + step, label))
                     });
-                if let Some((site, name)) = boundary {
-                    diagnostic.primary.span = site;
-                    diagnostic.primary.message = match &runtime.kind {
-                        ErrorKind::Aborted(_) => format!("{name} aborted here"),
-                        ErrorKind::Thrown => format!("{name} threw this"),
-                        _ => format!("{name} failed here"),
-                    };
-                    if let Some(index) = diagnostic
-                        .secondary
-                        .iter()
-                        .rposition(|label| label.span == site)
-                    {
-                        diagnostic.secondary.remove(index);
-                    }
+                if let Some((trace_index, label_index, label)) = author {
+                    diagnostic.primary = label;
+                    diagnostic.secondary.remove(label_index);
+                    trace.remove(trace_index);
                 }
             }
+            diagnostic.secondary.retain(|label| !library(label.span));
+            trace.retain(|&span| !library(span));
             Arc::new(diagnostic)
         };
         Self {
@@ -376,6 +371,33 @@ impl Failure {
     fn into_runtime(self) -> EvalError {
         Arc::unwrap_or_clone(self.details).runtime
     }
+}
+
+/// Where a failure in the library first reaches the author's code.
+fn library_boundary(program: &Program, error: &EvalError) -> Option<(usize, Label)> {
+    let library = &program.0.library_files;
+    let (index, step) = error
+        .trace
+        .iter()
+        .enumerate()
+        .find(|(_, step)| !library.contains(&step.span().file))?;
+    let name = match *step {
+        TraceStep::DefinedCall { definition, .. } if library.contains(&definition.file) => {
+            library_call_name(program, definition)
+        }
+        _ => "the library".into(),
+    };
+    let message = match error.kind {
+        ErrorKind::Aborted(_) => format!("{name} aborted here"),
+        ErrorKind::Thrown => format!("{name} threw this"),
+        _ => format!("{name} failed here"),
+    };
+    let label = Label {
+        span: step.span(),
+        message,
+        related: false,
+    };
+    Some((index, label))
 }
 
 fn library_call_name(program: &Program, definition: Span) -> String {

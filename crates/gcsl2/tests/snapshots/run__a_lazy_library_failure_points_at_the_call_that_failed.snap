@@ -1,0 +1,20 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: failure(LAZY_LIBRARY_FAILURE)
+---
+error: expected an Int in radix 10, got "zz"
+  ╭▸ input:1:28
+  │
+1 │ fn parse(s: String): Int { Int.parse(s) }
+  │                            ━━━━━━━━━━━━ `Int.parse` threw this
+  ╰╴
+note: in this call
+  ╭▸ input:2:7
+  │
+2 │ print(parse("zz"))
+  ╰╴      ───────────
+note: in this call
+  ╭▸ input:2:1
+  │
+2 │ print(parse("zz"))
+  ╰╴──────────────────
