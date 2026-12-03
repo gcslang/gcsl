@@ -60,7 +60,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gcsl2_diagnostics::{Diagnostic, Span, TextRange};
-use gcsl2_runtime::ir::{ArmTest, BodyId, CallShape, NodeId, NodeKind};
+use gcsl2_runtime::ir::{ArmTest, NodeId, NodeKind};
 use gcsl2_syntax::ast::{FnDef, ImplDecl, MemberList, NameRef, Pattern, Stmt};
 use gcsl2_syntax::name;
 
@@ -106,8 +106,6 @@ pub(crate) enum ImplKind {
     /// from it. It is the least specific of the trait's `impl`s, and does
     /// not conflict with them.
     Defaults,
-    /// `Debug` for every value, which the language provides.
-    Native,
 }
 
 /// An `impl` block.
@@ -149,33 +147,17 @@ pub(crate) struct ImplInfo {
 #[derive(Clone)]
 pub(crate) struct ImplMethod {
     pub(crate) name: Arc<str>,
-    pub(crate) source: MethodSource,
+    pub(crate) source: DefId,
     pub(crate) is_static: bool,
     /// Where its name is.
     pub(crate) span: Span,
-}
-
-/// A method the language provides.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Native {
-    /// `debugString()`: the value's debug form.
-    DebugString,
-}
-
-/// Where a method's body is.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum MethodSource {
-    /// A definition: one written in an `impl` block, or a trait's default.
-    Def(DefId),
-    /// A method the language provides.
-    Native(Native),
 }
 
 /// A method that a value can have: the `impl` it comes from, and its body.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Candidate {
     pub(crate) index: usize,
-    pub(crate) source: MethodSource,
+    pub(crate) source: DefId,
 }
 
 /// The candidates for methods of one name, by what their `impl`s' types
@@ -654,7 +636,8 @@ impl Checker<'_> {
         let Some(ty) = ty else {
             return;
         };
-        if let (Some(trait_def), Some(debug)) = (&trait_def, &self.prelude.debug)
+        if !self.in_prelude
+            && let (Some(trait_def), Some(debug)) = (&trait_def, &self.prelude.debug)
             && trait_def.id() == debug.id()
         {
             self.report(
@@ -717,37 +700,12 @@ impl Checker<'_> {
             }
             methods.push(ImplMethod {
                 name,
-                source: MethodSource::Def(def),
+                source: def,
                 is_static,
                 span: name_span,
             });
         }
         self.impls[index].methods = methods;
-    }
-
-    /// Declares `Debug` for every value, which the language provides.
-    pub(crate) fn declare_native_debug(&mut self, debug: Arc<TypeDef>, span: Span) {
-        let this = self.type_var_at(span, Role::NativeThis, "This");
-        self.impls.push(ImplInfo {
-            trait_def: Some(debug),
-            ty: Ty::Any,
-            bounded: Ty::Any,
-            vars: Vec::new(),
-            this,
-            methods: vec![ImplMethod {
-                name: "debugString".into(),
-                source: MethodSource::Native(Native::DebugString),
-                is_static: false,
-                span,
-            }],
-            span,
-            syntax: None,
-            kind: ImplKind::Native,
-            broken: false,
-            prelude: true,
-            global: true,
-            unit: None,
-        });
     }
 
     /// Works out what each trait means, now that every `impl` is known:
@@ -852,7 +810,7 @@ impl Checker<'_> {
                     .or_default()
                     .push(Candidate {
                         index: position,
-                        source: MethodSource::Def(default),
+                        source: default,
                     });
             }
         }
@@ -1182,7 +1140,7 @@ impl Checker<'_> {
         else {
             return;
         };
-        let methods: Vec<(Arc<str>, MethodSource, bool, Span)> = self.impls[index]
+        let methods: Vec<(Arc<str>, DefId, bool, Span)> = self.impls[index]
             .methods
             .iter()
             .map(|method| {
@@ -1194,11 +1152,9 @@ impl Checker<'_> {
                 )
             })
             .collect();
-        for (_, source, _, span) in &methods {
-            if let MethodSource::Def(def) = source {
-                self.method_type(*def, *span);
-                self.verify_reads(*def);
-            }
+        for (_, def, _, span) in &methods {
+            self.method_type(*def, *span);
+            self.verify_reads(*def);
         }
         let Some(trait_def) = self.impls[index].trait_def.clone() else {
             return;
@@ -1213,7 +1169,7 @@ impl Checker<'_> {
         &mut self,
         index: usize,
         trait_def: &Arc<TypeDef>,
-        methods: &[(Arc<str>, MethodSource, bool, Span)],
+        methods: &[(Arc<str>, DefId, bool, Span)],
     ) {
         let trait_name = shown_name(&trait_def.name);
         let (trait_this, members): (Arc<TypeVar>, Vec<MemberSummary>) = {
@@ -1261,10 +1217,10 @@ impl Checker<'_> {
                 );
                 continue;
             };
-            let (Some(wanted), MethodSource::Def(def)) = (wanted, source) else {
+            let Some(wanted) = wanted else {
                 continue;
             };
-            let Some(given) = self.method_type(*def, *at) else {
+            let Some(given) = self.method_type(*source, *at) else {
                 continue;
             };
             // The trait's `This` is this `impl`'s.
@@ -1650,13 +1606,7 @@ impl Checker<'_> {
             Lookup::None => self.read_field(object, name, name_ref, span),
             Lookup::Found(candidates) => {
                 // One method found while checking, not while running.
-                if let [
-                    Candidate {
-                        source: MethodSource::Def(def),
-                        ..
-                    },
-                ] = candidates[..]
-                {
+                if let [Candidate { source: def, .. }] = candidates[..] {
                     self.note_def_named(name_ref, def);
                 }
                 self.method_value(object, name, &candidates, span)
@@ -1806,11 +1756,11 @@ impl Checker<'_> {
                 .methods
                 .iter()
                 .find(|method| method.is_static && &*method.name == name)?;
-            let MethodSource::Def(def) = method.source else {
-                return None;
-            };
             let map = type_args(info, ty, span);
-            info.ty.substitute(&map).same_as(ty).then_some((def, map))
+            info.ty
+                .substitute(&map)
+                .same_as(ty)
+                .then_some((method.source, map))
         })
     }
 
@@ -1824,19 +1774,7 @@ impl Checker<'_> {
         receiver: &Ty,
         span: Span,
     ) -> Option<Arc<FnTy>> {
-        let def = match candidate.source {
-            MethodSource::Native(Native::DebugString) => {
-                return Some(Arc::new(FnTy {
-                    type_params: Vec::new(),
-                    params: Vec::new(),
-                    result: Ty::String,
-                    ordered: false,
-                    throws: Some(crate::ty::Throws::nothing()),
-                }));
-            }
-            MethodSource::Def(def) => def,
-        };
-        let function = self.method_type(def, span)?;
+        let function = self.method_type(candidate.source, span)?;
         let info = &self.impls[candidate.index];
         let mut map = type_args(info, receiver, span);
         let this = this_type(receiver);
@@ -2063,55 +2001,8 @@ impl Checker<'_> {
         receiver: SlotAt,
         span: Span,
     ) -> Option<NodeId> {
-        match candidate.source {
-            MethodSource::Def(def) => self
-                .method_ref(def, Some(receiver), span)
-                .map(|(node, _)| node),
-            MethodSource::Native(native) => {
-                let body = self.native_body(native);
-                let up = self.builder.depth() - self.root_depth;
-                let this = self.slot_ref(receiver);
-                Some(self.add(
-                    NodeKind::Closure {
-                        body,
-                        up: u32::try_from(up).expect("bodies nest fewer than 2 ** 32 deep"),
-                        name: "debugString".into(),
-                        this: Some(this),
-                    },
-                    span,
-                ))
-            }
-        }
-    }
-
-    /// The body of `native`, a method the language provides, made the
-    /// first time a fragment of the program needs it, in its root body.
-    fn native_body(&mut self, native: Native) -> BodyId {
-        let root = self.builder.current_root();
-        if let Some(body) = self.native_bodies.get(&(root, native)) {
-            return *body;
-        }
-        let suspended = self.builder.suspend_to(root);
-        let body = self.builder.begin_body(1);
-        self.builder.set_method();
-        let span = self.prelude_span;
-        let input = SlotAt::at(&self.builder, self.builder.depth(), self.builder.input(0));
-        let value = self.load(input, span);
-        let entry = match native {
-            Native::DebugString => self.add(NodeKind::DebugString(value), span),
-        };
-        self.builder.set_entry(body, entry);
-        self.builder.set_shape(
-            body,
-            Arc::new(CallShape {
-                params: Vec::new(),
-                ordered: false,
-            }),
-        );
-        self.builder.end_body();
-        self.builder.reopen(suspended);
-        self.native_bodies.insert((root, native), body);
-        body
+        self.method_ref(candidate.source, Some(receiver), span)
+            .map(|(node, _)| node)
     }
 
     /// The call, at `span`, of a method found while the program runs,
@@ -2266,6 +2157,17 @@ impl Checker<'_> {
         let fields = self.scopes.current().declared_fields();
         for (name, span) in fields {
             if !self.methods.contains_key(&name) {
+                continue;
+            }
+            // A primitive can share the name of a method that exposes it.
+            // The imported module's declaration remains directly named.
+            if self.scopes.lookup(&name).is_some_and(|(binding, _)| {
+                let binding = &self.scopes.bindings[binding.0];
+                binding.name_span == span
+                    && binding.def.is_some_and(|id| {
+                        self.defs[id.0].provider == Some(crate::operation::Provider::Builtin)
+                    })
+            }) {
                 continue;
             }
             if let Lookup::Found(_) = self.find_methods(ty, &name, &|_| true) {

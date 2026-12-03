@@ -29,7 +29,7 @@ use crate::facts::{
     CaseFact, CasesFact, MemberFact, MemberFrom, Receiver, Role, SpanKey, SymbolKey, Texts,
 };
 use crate::function::Owner;
-use crate::traits::{Lookup, MemberKind, MethodSource};
+use crate::traits::{Lookup, MemberKind};
 use crate::ty::DefKind;
 use crate::{Checker, Ty};
 
@@ -404,32 +404,13 @@ impl Checker<'_> {
                         span: info.span,
                         extension: !info.global,
                     };
-                    match first.source {
-                        MethodSource::Def(def) => MemberFact {
-                            name,
-                            role: Role::Method,
-                            symbols: vec![self.binding_key(self.defs[def.0].binding())],
-                            ty: None,
-                            signature: None,
-                            from,
-                        },
-                        MethodSource::Native(_) => {
-                            let function = crate::ty::FnTy {
-                                type_params: Vec::new(),
-                                params: Vec::new(),
-                                result: Ty::String,
-                                ordered: false,
-                                throws: Some(crate::ty::Throws::nothing()),
-                            };
-                            MemberFact {
-                                name,
-                                role: Role::Method,
-                                symbols: Vec::new(),
-                                ty: Some(texts.text(&Ty::Function(Arc::new(function.clone())))),
-                                signature: Some(Box::new(texts.signature(&function, None))),
-                                from,
-                            }
-                        }
+                    MemberFact {
+                        name,
+                        role: Role::Method,
+                        symbols: vec![self.binding_key(self.defs[first.source.0].binding())],
+                        ty: None,
+                        signature: None,
+                        from,
                     }
                 }
                 MemberKind::Methods(_) => continue,

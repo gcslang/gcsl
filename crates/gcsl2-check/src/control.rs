@@ -1266,11 +1266,7 @@ impl Checker<'_> {
         self.scopes.restore_warned(checkpoint.warned);
         self.restore_defs(checkpoint.defs);
         self.restore_generics(checkpoint.bodies);
-        // The bodies of methods the language provides, made since, are
-        // forgotten, and so is any method found while the program runs
-        // whose call was not reached.
-        self.native_bodies
-            .retain_own(|_, body| body.index() < checkpoint.bodies);
+        // Forget dispatches whose calls were not reached.
         self.forget_bodies(checkpoint.bodies);
         self.dispatches.clear();
         self.reported_clashes.truncate(checkpoint.clashes);

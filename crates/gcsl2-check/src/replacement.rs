@@ -7,7 +7,7 @@ use gcsl2_diagnostics::{Diagnostic, Span};
 
 use crate::module::UnitId;
 use crate::named::TypeBinding;
-use crate::traits::{ImplKind, MethodSource};
+use crate::traits::ImplKind;
 use crate::ty::{DeclId, DefKind, FnTy, Role, TypeDef, TypeVar};
 use crate::{Checker, Ty};
 
@@ -148,12 +148,7 @@ impl Checker<'_> {
                         std::slice::from_ref(&expected.this),
                         std::slice::from_ref(&imp.this),
                     )?;
-                    let fits = match (method.source, given.source) {
-                        (MethodSource::Def(a), MethodSource::Def(b)) => {
-                            self.replacement_fn(&vars, a, b)
-                        }
-                        (a, b) => a == b,
-                    };
+                    let fits = self.replacement_fn(&vars, method.source, given.source);
                     Some((given.span, fits))
                 });
                 if !found.is_some_and(|(_, fits)| fits) {

@@ -87,9 +87,8 @@ pub(crate) struct Def {
     /// Whether the errors it throws are written, as in `fn f() throws
     /// Error::NotFound { … }`, so that it keeps them.
     throws_written: bool,
-    /// Whether it is an `extern fn`, whose body is its host's operation:
-    /// see [`operation`](crate::operation).
-    pub(crate) operation: bool,
+    /// Who supplies its body, if it is an `extern fn`.
+    pub(crate) provider: Option<crate::operation::Provider>,
     name: Arc<str>,
     binding: BindingId,
     /// The index of the scope of the block it is declared in.
@@ -631,10 +630,13 @@ impl Checker<'_> {
             self.note_binding(binding, false);
             let at = self.span(def.syntax());
             self.def_at.insert(at, DefId(self.defs.len()));
+            let provider = def
+                .extern_token()
+                .map(|_| self.extern_provider(def.extern_provider()));
             self.defs.push(Def {
                 syntax: crate::Place::new(self.file, def.syntax()),
                 throws_written: def.throws().is_some(),
-                operation: def.extern_token().is_some(),
+                provider,
                 name: name.clone(),
                 binding,
                 scope: self.scopes.scopes.len() - 1,
@@ -680,10 +682,13 @@ impl Checker<'_> {
         self.note_binding(binding, false);
         let at = self.span(def.syntax());
         self.def_at.insert(at, DefId(self.defs.len()));
+        let provider = def
+            .extern_token()
+            .map(|_| self.extern_provider(def.extern_provider()));
         self.defs.push(Def {
             syntax: crate::Place::new(self.file, def.syntax()),
             throws_written: def.throws().is_some(),
-            operation: def.extern_token().is_some(),
+            provider,
             name: full,
             binding,
             scope: self.scopes.scopes.len() - 1,
@@ -808,7 +813,7 @@ impl Checker<'_> {
         used: Option<Span>,
     ) -> Option<(DefBody, Arc<FnTy>)> {
         if let Some(at) = used
-            && self.defs[id.0].operation
+            && self.defs[id.0].provider == Some(crate::operation::Provider::Host)
         {
             let binding = self.defs[id.0].binding;
             self.note_extern_use(crate::ExternKind::Fn, binding, at);
@@ -1086,8 +1091,8 @@ impl Checker<'_> {
             method: (self.scopes.scopes[scope].object
                 && owner.is_none()
                 && syntax.prefix().is_none()
-                && !self.defs[id.0].operation)
-                .then_some(scope),
+                && self.defs[id.0].provider.is_none())
+            .then_some(scope),
             receiver: receiver.flatten(),
             static_fn,
             carried: Vec::new(),
@@ -1318,10 +1323,13 @@ impl Checker<'_> {
             attached: None,
         });
         self.note_binding(binding, false);
+        let provider = syntax
+            .extern_token()
+            .map(|_| self.extern_provider(syntax.extern_provider()));
         self.defs.push(Def {
             syntax: crate::Place::new(self.file, syntax.syntax()),
             throws_written: syntax.throws().is_some(),
-            operation: syntax.extern_token().is_some(),
+            provider,
             name,
             binding,
             scope: self.scopes.scopes.len() - 1,
@@ -1517,7 +1525,7 @@ impl Checker<'_> {
         let this = self
             .this()
             .filter(|this| this.scope == def_scope && self.scopes.scopes[def_scope].object)
-            .filter(|_| !self.defs[id.0].operation)
+            .filter(|_| self.defs[id.0].provider.is_none())
             .map(|this| this.slot);
         let node = self.def_function(id, body, this, span);
         Typed::new(node, Ty::Function(ty))
@@ -2243,16 +2251,25 @@ impl Checker<'_> {
             match (operation, spec.def) {
                 (Some(_), Some(def)) if ok => {
                     let inputs = first + params.len();
-                    let call = self.operation_node(def, &ty, inputs, spec.receiver.as_ref(), span);
-                    if states == 0 {
-                        Some(call)
-                    } else {
+                    use crate::operation::Provider;
+                    let receiver = spec.receiver.as_ref();
+                    let call = match self.defs[def.0].provider {
+                        Some(Provider::Builtin) => self.builtin_node(def, &ty, receiver, span),
+                        Some(Provider::Host) => {
+                            Some(self.operation_node(def, &ty, inputs, receiver, span))
+                        }
+                        Some(Provider::Invalid) | None => None,
+                    };
+                    call.map(|call| {
+                        if states == 0 {
+                            return call;
+                        }
                         let mut fields = vec![self.slot(call)];
                         fields.extend((inputs..inputs + states).map(|input| {
                             SlotAt::at(&self.builder, depth, self.builder.input(input))
                         }));
-                        Some(pair_object(self, &fields, span))
-                    }
+                        pair_object(self, &fields, span)
+                    })
                 }
                 (Some(_), _) => None,
                 (None, _) => entry,
@@ -4154,19 +4171,15 @@ impl crate::Declared {
             let methods = self.methods.get(name).map_or(&[][..], Vec::as_slice);
             if methods.len() <= MAX_CALLEE_METHODS {
                 for method in methods {
-                    if let crate::traits::MethodSource::Def(id) = method.source {
-                        add(id);
-                    }
+                    add(method.source);
                 }
             }
             let statics = self.statics.get(name).map_or(&[][..], Vec::as_slice);
             if statics.len() <= MAX_CALLEE_METHODS {
                 for &index in statics {
                     for method in &self.impls[index].methods {
-                        if let crate::traits::MethodSource::Def(id) = method.source
-                            && *method.name == *name
-                        {
-                            add(id);
+                        if *method.name == *name {
+                            add(method.source);
                         }
                     }
                 }

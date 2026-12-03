@@ -244,12 +244,6 @@ impl<K: Eq + Hash, V> Layered<K, V> {
         self.own.insert(key, value)
     }
 
-    /// Keeps only the entries this computation added that `keep` takes,
-    /// which must take every one of the program's.
-    pub(crate) fn retain_own(&mut self, keep: impl FnMut(&K, &mut V) -> bool) {
-        self.own.retain(keep);
-    }
-
     /// Forgets `key`'s entry, which this computation added.
     pub(crate) fn forget(&mut self, key: &K) {
         debug_assert!(

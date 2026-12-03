@@ -1024,8 +1024,9 @@ impl CodeIdentities {
                 next.push(Work::Node(*list));
             }
             NodeKind::Unreachable => out.push(39),
-            NodeKind::DebugString(operand) => {
-                out.push(40);
+            NodeKind::Builtin(builtin, operand) => {
+                out.push(49);
+                text(out, builtin.name());
                 next.push(Work::Node(*operand));
             }
             NodeKind::Fail(kind) => {

@@ -305,6 +305,15 @@ impl Checker<'_> {
             let trait_members = decl.trait_members();
             let kind = if decl.extern_token().is_some() {
                 self.check_extern_placed(decl.syntax(), "an `extern type`");
+                let provider = decl.extern_provider();
+                if self.extern_provider(provider.clone()) == crate::operation::Provider::Builtin
+                    && let Some(provider) = provider
+                {
+                    self.report(Diagnostic::error(
+                        "the runtime provides no external types",
+                        self.span(provider.syntax()),
+                    ));
+                }
                 DefKind::Extern
             } else if decl.word("enum").is_some() {
                 DefKind::Enum {

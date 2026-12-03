@@ -2735,10 +2735,8 @@ impl Checker<'_> {
             let methods = info
                 .methods
                 .iter()
-                .filter_map(|method| {
-                    let crate::traits::MethodSource::Def(def) = method.source else {
-                        return None;
-                    };
+                .map(|method| {
+                    let def = method.source;
                     let key = self.binding_key(self.defs[def.0].binding());
                     let member = members.and_then(|info| {
                         let member = info
@@ -2750,7 +2748,7 @@ impl Checker<'_> {
                             name: member.name.clone(),
                         })
                     });
-                    Some((key, member))
+                    (key, member)
                 })
                 .collect();
             facts.impls.push(ImplFact {

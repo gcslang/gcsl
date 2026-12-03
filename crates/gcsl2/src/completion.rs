@@ -102,6 +102,8 @@ pub enum Place {
     /// In the path of an `import` or `export`: the directories of the
     /// module.
     ImportPath,
+    /// Inside the quoted provider of an `extern` declaration.
+    ExternProvider,
     /// A place where nothing can be offered: in a comment, a string or a
     /// number, where a name is being declared, or after a dot on a value
     /// whose type is not known.
@@ -888,6 +890,26 @@ impl Analysis {
         let offset = offset.min(TextSize::of(&**text));
         let parse = gcsl2_syntax::parse(file, text);
         let root = parse.syntax();
+        if let Some(typed) = extern_provider_at(&root, file, offset) {
+            let candidates = ["builtin", "host"]
+                .into_iter()
+                .map(|name| Candidate {
+                    name: name.into(),
+                    role: None,
+                    ty: None,
+                    signature: None,
+                    documentation: None,
+                    symbol: None,
+                    more: Vec::new(),
+                    origin: Origin::Keyword,
+                })
+                .collect();
+            return Completions {
+                place: Place::ExternProvider,
+                typed,
+                candidates,
+            };
+        }
         let at = At::new(&root, file, offset);
         let empty = Completions {
             place: Place::Nothing,
@@ -1437,6 +1459,32 @@ impl Analysis {
             origin,
         }
     }
+}
+
+/// The part of a provider word already typed inside its quotes.
+fn extern_provider_at(root: &SyntaxNode, file: FileId, offset: TextSize) -> Option<Span> {
+    let token = root.token_at_offset(offset).left_biased()?;
+    let parent = token.parent()?;
+    let provider = parent
+        .ancestors()
+        .find(|node| node.kind() == SyntaxKind::ExternProvider)?;
+    let string = provider.first_child()?;
+    let tokens: Vec<_> = string
+        .children_with_tokens()
+        .filter_map(|element| element.into_token())
+        .collect();
+    let start = tokens
+        .iter()
+        .find(|token| token.kind() == SyntaxKind::StringOpen)?
+        .text_range()
+        .end();
+    let end = tokens
+        .iter()
+        .find(|token| token.kind() == SyntaxKind::StringClose)
+        .map_or(string.text_range().end(), |token| {
+            token.text_range().start()
+        });
+    (start <= offset && offset <= end).then(|| Span::new(file, TextRange::new(start, offset)))
 }
 
 /// The `match`, or the `catch`, whose arm starts at the place `at`, whose
