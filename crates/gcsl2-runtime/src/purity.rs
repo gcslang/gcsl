@@ -382,7 +382,10 @@ impl Walk<'_> {
                     .or_else(|| this.map(|slot| self.slot(body, slot)));
                 self.apply((body.0, *target), args);
             }
-            NodeKind::Specialize { body: target, .. } => self.apply((body.0, *target), args),
+            NodeKind::Specialize { body: target, .. } => {
+                let home = self.program.specialization_fragment(body.0, node);
+                self.apply((home, *target), args);
+            }
             NodeKind::Bind(function, receiver) => {
                 args.receiver = Some(self.slot(body, *receiver));
                 self.todo.push(Need::Invoke((body, *function), args));

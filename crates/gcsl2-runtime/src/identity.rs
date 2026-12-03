@@ -231,7 +231,11 @@ impl CodeIdentities {
                             .chain(trying.catch)
                             .map(|body| (body, None))
                             .collect(),
-                        NodeKind::Specialize { body: instance, .. } => vec![(*instance, None)],
+                        NodeKind::Specialize { body: instance, .. }
+                            if program.specialization_fragment(fragment, id) == fragment =>
+                        {
+                            vec![(*instance, None)]
+                        }
                         _ => Vec::new(),
                     };
                     for (made, more) in made {
@@ -882,7 +886,8 @@ impl CodeIdentities {
             } => {
                 out.push(34);
                 next.push(Work::Node(*function));
-                next.push(Work::Item(Item::Body(fragment, *instance)));
+                let home = program.specialization_fragment(fragment, id);
+                next.push(Work::Item(Item::Body(home, *instance)));
             }
             // Not by how many bodies out its body was made, which only says
             // where the values it reads come from: its body's identity

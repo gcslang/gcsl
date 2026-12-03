@@ -75,6 +75,7 @@
 //! result that can fail before it chooses a side, and leaves the rest
 //! lazy.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use gcsl2_diagnostics::Span;
@@ -1566,6 +1567,8 @@ pub struct Program {
     links: Vec<Box<[GlobalId]>>,
     entry: FragmentId,
     root: NodeId,
+    /// A specialization whose instance belongs to another fragment.
+    specialization_fragments: HashMap<(FragmentId, NodeId), FragmentId>,
     globals: Vec<Global>,
     coercions: Vec<Coercion>,
     types: Vec<crate::types::TypeDef>,
@@ -1601,6 +1604,13 @@ impl Program {
     /// [`BodyId::ROOT`].
     pub fn root(&self) -> NodeId {
         self.root
+    }
+
+    pub(crate) fn specialization_fragment(&self, fragment: FragmentId, node: NodeId) -> FragmentId {
+        self.specialization_fragments
+            .get(&(fragment, node))
+            .copied()
+            .unwrap_or(fragment)
     }
 
     /// The fragment `id` identifies.
@@ -2747,14 +2757,24 @@ impl ProgramBuilder {
         // fragment's nodes are made room for when the first is moved, so
         // that the room can be what chunks before it let go.
         let owners = self.node_bodies.iter().zip(self.fails);
-        for (mut made, (owner, fails)) in self.nodes.into_iter().flatten().zip(owners) {
+        let mut specialization_fragments = HashMap::new();
+        for (index, (mut made, (owner, fails))) in
+            self.nodes.into_iter().flatten().zip(owners).enumerate()
+        {
+            let fragment = fragment_of(*owner);
             if !one {
+                if let NodeKind::Specialize { body: instance, .. } = &made.kind {
+                    let home = fragment_of(*instance);
+                    if home != fragment {
+                        specialization_fragments
+                            .insert((fragment, NodeId(local_nodes[index])), home);
+                    }
+                }
                 made.kind.renumber(&node, &body);
             }
-            let fragment = fragment_of(*owner).index();
-            let into = &mut fragments[fragment];
+            let into = &mut fragments[fragment.index()];
             if into.nodes.capacity() == 0 {
-                let count = counts[fragment].0 as usize;
+                let count = counts[fragment.index()].0 as usize;
                 into.nodes.reserve_exact(count);
                 into.fails.reserve_exact(count);
             }
@@ -2835,6 +2855,7 @@ impl ProgramBuilder {
             links,
             entry: fragment_of(root_body),
             root,
+            specialization_fragments,
             globals,
             coercions: self.coercions,
             types: self.types,

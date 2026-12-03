@@ -136,6 +136,35 @@ fn an_ordinary_operation_called_debug_still_needs_a_host() {
     assert_eq!(flags(&loaded.program.unwrap()), [false]);
 }
 
+#[test]
+fn an_instance_from_another_fragment_uses_its_own_code() {
+    let files = MemoryHost::new()
+        .with_file("/project/mod.gcsl", "")
+        .with_file("/project/lib/mod.gcsl", "twice = (a, b) => a + b + a")
+        .with_file(
+            "/project/main.gcsl",
+            "import lib\nfn f(): Int { lib.twice(2, 3) }\nf",
+        );
+    let loaded = Program::load_file(
+        Load {
+            files: Arc::new(files),
+            options: Options::new(),
+            module_name: None,
+            jobs: &Sequential,
+            bindings: Bindings::nothing(),
+        },
+        Path::new("/project/main.gcsl"),
+    )
+    .unwrap();
+    assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+    let program = loaded.program.unwrap();
+    let View::Callable(callable) = look(&program, program.root()) else {
+        panic!("a callable")
+    };
+    assert_eq!(callable.is_pure(), Some(true));
+    assert!(callable.definition().is_some());
+}
+
 struct Twelve;
 
 impl Jobs for Twelve {
