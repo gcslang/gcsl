@@ -1,0 +1,20 @@
+---
+source: crates/gcsl2/tests/methods.rs
+expression: "uncaught(\"(-1).sqrt()\")"
+---
+error: sqrt has no finite result for -1
+    ╭▸ <prelude>:304:38
+    │
+304 │     floatMath(number, operation) ?? (throw Error::Domain{ operation = operation; value = value })
+    │                                      ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ this was thrown, and nothing caught it
+    ╰╴
+note: in this call
+    ╭▸ <prelude>:335:45
+    │
+335 │     fn sqrt(): Float throws Error::Domain { math(this, "sqrt") }
+    ╰╴                                            ──────────────────
+note: in this call
+    ╭▸ methods:1:1
+    │
+  1 │ (-1).sqrt()
+    ╰╴───────────

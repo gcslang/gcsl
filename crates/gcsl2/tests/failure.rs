@@ -24,6 +24,14 @@ fn value(text: &str) -> String {
     }
 }
 
+#[test]
+fn returning_a_float_does_not_add_an_error_to_its_first_caller() {
+    assert_eq!(
+        value("fn real(): Float { 1.5 }\nfn value(): Float throws Never { real() }\nvalue()"),
+        "1.5"
+    );
+}
+
 /// The rendered diagnostics for `text`, which must fail.
 fn failure(text: &str) -> String {
     let mut sources = SourceMap::new();

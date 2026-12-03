@@ -292,10 +292,19 @@ impl Walk<'_> {
             self.todo.push(Need::Slot(field, Usage::Complete));
             return;
         }
-        if let NodeKind::Builtin(builtin, input) = kind
-            && builtin.need() == crate::Need::Look
-        {
-            self.todo.push(Need::Outer((body, *input)));
+        if let Some((builtin, inputs)) = match kind {
+            NodeKind::Builtin(builtin, input) => Some((builtin, std::slice::from_ref(input))),
+            NodeKind::BuiltinMany(builtin, inputs) => Some((builtin, inputs.as_ref())),
+            _ => None,
+        } {
+            self.todo
+                .extend(inputs.iter().enumerate().map(|(index, input)| {
+                    let node = (body, *input);
+                    match builtin.need(index) {
+                        crate::Need::Look => Need::Outer(node),
+                        _ => Need::Value(node),
+                    }
+                }));
             return;
         }
         self.todo

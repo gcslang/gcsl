@@ -61,7 +61,7 @@ use gcsl2_runtime::types::RtType;
 use gcsl2_syntax::SyntaxNode;
 use gcsl2_syntax::ast::{StringExpr, StringPart};
 
-use crate::ty::{FnTy, TypeVar};
+use crate::ty::{FnTy, Literal, TypeVar};
 use crate::{Checker, Ty, UnitId};
 
 /// Who supplies an extern declaration.
@@ -76,8 +76,15 @@ fn primitive_type(ty: &RtType) -> Ty {
     match ty {
         RtType::Any => Ty::Any,
         RtType::Int => Ty::Int,
+        RtType::Float => Ty::Float,
+        RtType::Bool => Ty::Bool,
         RtType::String => Ty::String,
+        RtType::None => Ty::None,
+        RtType::Literal(gcsl2_runtime::Value::String(text)) => {
+            Ty::Literal(Literal::String(text.clone()))
+        }
         RtType::List(item) => Ty::List(Arc::new(primitive_type(item))),
+        RtType::Union(types) => Ty::written_union(types.iter().map(primitive_type)),
         _ => unreachable!("the primitive table uses only known types"),
     }
 }
@@ -376,32 +383,50 @@ impl Checker<'_> {
             );
             return None;
         }
-        let (param, result) = builtin.signature();
+        let (params, result) = builtin.signature();
         let receiver = receiver.map(|receiver| match receiver {
             Ty::Var(this) => this.bound(),
             receiver => receiver.clone(),
         });
-        let input = match (receiver.as_ref(), ty.params.as_slice()) {
-            (Some(receiver), []) => Some(receiver),
-            (None, [param]) if !param.rest && !param.escaping => Some(&param.ty),
-            _ => None,
-        };
+        let arity = ty.params.len() + usize::from(receiver.is_some());
+        let input = receiver
+            .iter()
+            .chain(ty.params.iter().map(|param| &param.ty));
         if !ty.type_params.is_empty()
-            || !input.is_some_and(|input| input.same_as(&primitive_type(&param)))
+            || arity != params.len()
+            || ty.params.iter().any(|param| param.rest || param.escaping)
+            || !input
+                .zip(&params)
+                .all(|(input, param)| input.same_as(&primitive_type(param)))
             || !ty.result.same_as(&primitive_type(&result))
         {
+            let params = params
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
             self.report(
                 Diagnostic::error(
                     format!("this declaration does not fit the primitive `{name}`"),
                     at,
                 )
-                .with_note(format!("the primitive has signature `({param}): {result}`")),
+                .with_note(format!(
+                    "the primitive has signature `({params}): {result}`"
+                )),
             );
             return None;
         }
-        let slot = self.builder.input(0);
-        let input = self.add(NodeKind::Load(SlotRef::local(slot)), span);
-        Some(self.add(NodeKind::Builtin(builtin, input), span))
+        let load = |this: &mut Self, index| {
+            let slot = this.builder.input(index);
+            this.add(NodeKind::Load(SlotRef::local(slot)), span)
+        };
+        let kind = if arity == 1 {
+            NodeKind::Builtin(builtin, load(self, 0))
+        } else {
+            let arguments = (0..arity).map(|index| load(self, index)).collect();
+            NodeKind::BuiltinMany(builtin, arguments)
+        };
+        Some(self.add(kind, span))
     }
 
     /// The operation of definition `id`, an `extern fn` of type `ty`, as

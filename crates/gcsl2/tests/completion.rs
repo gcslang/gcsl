@@ -768,6 +768,114 @@ y = 1");
 // What a type allows.
 
 #[test]
+fn bundled_methods_offer_signatures_and_documentation_without_a_call() {
+    let strings = one(r#"value = "text".‸"#).completions();
+    for name in [
+        "len",
+        "isEmpty",
+        "isBlank",
+        "contains",
+        "startsWith",
+        "endsWith",
+        "indexOf",
+        "lastIndexOf",
+        "isWhitespace",
+        "isAlphabetic",
+        "isNumeric",
+        "isAscii",
+        "removePrefix",
+        "removeSuffix",
+        "replace",
+        "upper",
+        "lower",
+        "repeat",
+        "padStart",
+        "padEnd",
+        "indent",
+        "reverse",
+        "lines",
+        "codePoints",
+        "compare",
+    ] {
+        let method = named(&strings, name);
+        assert_eq!(method.role, Some(Role::Method), "{name}");
+        assert!(method.signature.is_some(), "{name}");
+        assert!(method.documentation.is_some(), "{name}");
+    }
+    let replace = named(&strings, "replace").signature.as_ref().unwrap();
+    assert_eq!(&*replace.result.full, "String");
+    assert_eq!(replace.params[2].name.as_deref(), Some("limit"));
+    assert_eq!(replace.params[2].default.as_deref(), Some("none"));
+    assert_eq!(
+        &*replace.throws.as_ref().unwrap().errors,
+        "Error::InvalidArgument"
+    );
+
+    let ints = one("value = (10).‸").completions();
+    let floats = one("value = 10.0.‸").completions();
+    for numbers in [&ints, &floats] {
+        for name in [
+            "abs", "sign", "min", "max", "clamp", "toFloat", "sqrt", "exp", "ln", "log", "sin",
+            "cos", "tan", "asin", "acos", "atan", "atan2", "compare",
+        ] {
+            let method = named(numbers, name);
+            assert!(method.signature.is_some(), "{name}");
+            assert!(method.documentation.is_some(), "{name}");
+        }
+    }
+    for (numbers, methods) in [
+        (
+            &ints,
+            [
+                "isEven",
+                "isOdd",
+                "bitAnd",
+                "bitOr",
+                "bitXor",
+                "shiftLeft",
+                "shiftRight",
+            ]
+            .as_slice(),
+        ),
+        (
+            &floats,
+            ["floor", "ceil", "round", "truncate", "roundTo", "isWhole"].as_slice(),
+        ),
+    ] {
+        for name in methods {
+            let method = named(numbers, name);
+            assert!(method.signature.is_some(), "{name}");
+            assert!(method.documentation.is_some(), "{name}");
+        }
+    }
+    assert_eq!(
+        &*named(&ints, "min").signature.as_ref().unwrap().result.full,
+        "Int"
+    );
+    assert_eq!(
+        &*named(&floats, "min")
+            .signature
+            .as_ref()
+            .unwrap()
+            .result
+            .full,
+        "Float"
+    );
+
+    for (source, name, result) in [
+        ("value = String.‸", "fromCodePoints", "String"),
+        ("value = Int.‸", "parse", "Int"),
+        ("value = Float.‸", "parse", "Float"),
+    ] {
+        let completions = one(source).completions();
+        let method = named(&completions, name);
+        assert_eq!(method.role, Some(Role::StaticFunction));
+        assert_eq!(&*method.signature.as_ref().unwrap().result.full, result);
+        assert!(method.documentation.is_some(), "{name}");
+    }
+}
+
+#[test]
 fn static_functions_after_a_type() {
     let asked = one("type Version = distinct String
 impl Version {
