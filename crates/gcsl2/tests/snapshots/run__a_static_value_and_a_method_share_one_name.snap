@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"type Sample = distinct Int\\nimpl Sample { static code = 7 }\\nimpl Sample { fn code(): Int { 7 } }\\n1\")"
+---
+error: `code` is defined twice for this type
+  ╭▸ input:3:18
+  │
+2 │ impl Sample { static code = 7 }
+  │                      ──── first defined here
+3 │ impl Sample { fn code(): Int { 7 } }
+  ╰╴                 ━━━━

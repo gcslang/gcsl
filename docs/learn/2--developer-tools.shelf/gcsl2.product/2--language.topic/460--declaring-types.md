@@ -203,6 +203,19 @@ Only making one is limited. A spread of a sealed value gives its plain
 payload, so an edited copy can't skip the function that checks it. An alias
 can't be sealed, because any value of its type is one already.
 
+## Static values
+
+An `impl` can give a type a value named with `static`. Read it through
+the type. The program computes it the first time it is needed and shares
+that result across reads. Static values and methods on the same type need
+different names.
+
+```gcsl
+type Batch = distinct Int
+impl Batch { static size = 16 }
+Batch.size    # 16
+```
+
 ## Giving an expression a type
 
 An ascription gives an expression a type, written after it with a `:`, in

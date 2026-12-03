@@ -60,10 +60,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gcsl2_diagnostics::{Diagnostic, Span, TextRange};
-use gcsl2_runtime::ir::{ArmTest, NodeId, NodeKind};
-use gcsl2_syntax::ast::{FnDef, ImplDecl, MemberList, NameRef, Pattern, Stmt};
+use gcsl2_runtime::ir::{ArmTest, BodyId, NodeId, NodeKind};
+use gcsl2_syntax::ast::{FnDef, ImplDecl, MemberList, NameRef, Pattern, StaticValue, Stmt};
 use gcsl2_syntax::name;
 
+use crate::block::{BindingId, BindingInfo};
 use crate::expr::{Operand, quoted};
 use crate::function::{DefId, Owner};
 use crate::named::{TypeBinding, shown_name};
@@ -124,6 +125,7 @@ pub(crate) struct ImplInfo {
     /// `This` inside it: a type parameter bounded by its type.
     pub(crate) this: Arc<TypeVar>,
     pub(crate) methods: Vec<ImplMethod>,
+    statics: Vec<StaticDecl>,
     /// Where it is: from `impl` to the type it is for.
     pub(crate) span: Span,
     /// Where it is written, if it is written.
@@ -143,6 +145,23 @@ pub(crate) struct ImplInfo {
     pub(crate) unit: Option<crate::module::UnitId>,
 }
 
+impl ImplInfo {
+    fn has_statics(&self) -> bool {
+        !self.statics.is_empty() || self.methods.iter().any(|method| method.is_static)
+    }
+
+    fn member_names(&self) -> impl Iterator<Item = (&Arc<str>, Span, bool)> {
+        self.methods
+            .iter()
+            .map(|method| (&method.name, method.span, method.is_static))
+            .chain(
+                self.statics
+                    .iter()
+                    .map(|value| (&value.name, value.span, true)),
+            )
+    }
+}
+
 /// A method of an `impl` block.
 #[derive(Clone)]
 pub(crate) struct ImplMethod {
@@ -151,6 +170,21 @@ pub(crate) struct ImplMethod {
     pub(crate) is_static: bool,
     /// Where its name is.
     pub(crate) span: Span,
+}
+
+#[derive(Clone)]
+pub(crate) struct StaticDecl {
+    name: Arc<str>,
+    pub(crate) binding: BindingId,
+    syntax: crate::Place,
+    span: Span,
+}
+
+#[derive(Clone)]
+pub(crate) struct StaticComputed {
+    slot: Option<SlotAt>,
+    ty: Ty,
+    throws: Ty,
 }
 
 /// A method that a value can have: the `impl` it comes from, and its body.
@@ -261,6 +295,8 @@ pub(crate) enum MemberKind {
     /// A `static fn` of the type the object is, with the types its
     /// `impl`'s type parameters take.
     Static(DefId, HashMap<DeclId, Ty>),
+    /// A static value and the `impl` that declares it.
+    StaticValue(usize, StaticDecl),
     /// A member of a trait the object's type is, or is bounded by, with
     /// its type on the object.
     Trait(Arc<TypeDef>, Arc<FnTy>),
@@ -514,6 +550,7 @@ impl Checker<'_> {
             vars: Vec::new(),
             this,
             methods: Vec::new(),
+            statics: Vec::new(),
             span,
             syntax: None,
             kind: ImplKind::Defaults,
@@ -675,6 +712,7 @@ impl Checker<'_> {
             vars,
             this,
             methods: Vec::new(),
+            statics: Vec::new(),
             span,
             syntax: Some(crate::Place::new(self.file, decl.syntax())),
             kind: ImplKind::Written,
@@ -706,6 +744,80 @@ impl Checker<'_> {
             });
         }
         self.impls[index].methods = methods;
+        for syntax in decl.members().iter().flat_map(MemberList::static_values) {
+            self.declare_static(index, &syntax);
+        }
+    }
+
+    fn declare_static(&mut self, index: usize, syntax: &StaticValue) {
+        let Some(name_node) = syntax.name() else {
+            return;
+        };
+        let Some(name) = name_node.text() else { return };
+        let span = self.span(name_node.syntax());
+        let info = &self.impls[index];
+        if !info.vars.is_empty() {
+            self.not_built(syntax.syntax(), "static values in generic `impl` blocks");
+            return;
+        }
+        let prior = info
+            .methods
+            .iter()
+            .find(|method| method.name.as_ref() == name)
+            .map(|method| method.span)
+            .or_else(|| {
+                info.statics
+                    .iter()
+                    .find(|value| value.name.as_ref() == name)
+                    .map(|value| value.span)
+            });
+        if let Some(prior) = prior {
+            let (first, second) = if prior.range.start() < span.range.start() {
+                (prior, span)
+            } else {
+                (span, prior)
+            };
+            self.report(
+                Diagnostic::error(format!("{} is defined twice", quoted(&name)), second)
+                    .with_label(first, "first defined here"),
+            );
+            return;
+        }
+        let name: Arc<str> = name.into();
+        let binding = BindingId(self.scopes.bindings.len());
+        let current = self.version(None, Ty::Error, span);
+        self.scopes.bindings.push(BindingInfo {
+            name: name.clone(),
+            name_span: span,
+            local: true,
+            mut_range: None,
+            written: None,
+            declared: Ty::Error,
+            current,
+            read: true,
+            assigned: false,
+            def: None,
+            call_only: None,
+            ty_binding: None,
+            attached: None,
+        });
+        self.note_static_binding(binding);
+        self.impls[index].statics.push(StaticDecl {
+            name,
+            binding,
+            syntax: crate::Place::new(self.file, syntax.syntax()),
+            span,
+        });
+    }
+
+    fn note_static_binding(&mut self, binding: BindingId) {
+        if let Some(recorder) = &mut self.recorder {
+            let prior = recorder
+                .declaring
+                .replace((crate::facts::Role::StaticValue, true));
+            self.note_binding(binding, false);
+            self.recorder.as_mut().expect("recording").declaring = prior;
+        }
     }
 
     /// Works out what each trait means, now that every `impl` is known:
@@ -776,6 +888,12 @@ impl Checker<'_> {
         let mut index: HashMap<Arc<str>, Vec<Candidate>> = HashMap::new();
         let mut statics: HashMap<Arc<str>, Vec<usize>> = HashMap::new();
         for (position, info) in self.impls.iter().enumerate() {
+            for value in &info.statics {
+                statics
+                    .entry(value.name.clone())
+                    .or_default()
+                    .push(position);
+            }
             for method in &info.methods {
                 if method.is_static {
                     let positions = statics.entry(method.name.clone()).or_default();
@@ -893,6 +1011,31 @@ impl Checker<'_> {
                 if !may_overlap(&a.bounded, &b.bounded) {
                     continue;
                 }
+                if (a.global || b.global || a.unit == b.unit)
+                    && (a.has_statics() || b.has_statics())
+                    && a.bounded.same_as(&b.bounded)
+                {
+                    let conflicts: Vec<_> = b
+                        .member_names()
+                        .filter_map(|(name, span, is_static)| {
+                            let (_, prior, _) =
+                                a.member_names().find(|(other, _, prior_static)| {
+                                    (is_static || *prior_static) && name == *other
+                                })?;
+                            Some((name.clone(), span, prior))
+                        })
+                        .collect();
+                    for (name, span, prior) in conflicts {
+                        self.report(
+                            Diagnostic::error(
+                                format!("{} is defined twice for this type", quoted(&name)),
+                                span,
+                            )
+                            .with_label(prior, "first defined here"),
+                        );
+                    }
+                }
+                let (a, b) = (&self.impls[earlier], &self.impls[later]);
                 let more_specific = |x: &Ty, y: &Ty| nominal(x) && x.fits(y) && !y.fits(x);
                 let nested =
                     more_specific(&a.bounded, &b.bounded) || more_specific(&b.bounded, &a.bounded);
@@ -928,7 +1071,9 @@ impl Checker<'_> {
                             .iter()
                             .filter(|method| !method.is_static)
                             .filter(|method| {
-                                a.methods.iter().any(|other| other.name == method.name)
+                                a.methods
+                                    .iter()
+                                    .any(|other| !other.is_static && other.name == method.name)
                             })
                             .map(|method| (method.name.clone(), method.span))
                             .collect();
@@ -1586,6 +1731,20 @@ impl Checker<'_> {
         span: Span,
     ) -> Option<Typed> {
         let lookup = match self.member_kind(&object.ty, name, span) {
+            MemberKind::StaticValue(index, value) => {
+                let at = self.span(name_ref.syntax());
+                self.note_occurrence(at, value.binding, crate::facts::Access::Read);
+                let Some(computed) = self.check_static(index, &value, at) else {
+                    return Some(Typed::ERROR);
+                };
+                self.throws(&computed.throws);
+                self.note_type(at, &computed.ty);
+                let node = computed.slot.map(|slot| self.load(slot, span));
+                return Some(Typed {
+                    node,
+                    ty: computed.ty,
+                });
+            }
             MemberKind::Static(def, map) => {
                 self.note_def_named(name_ref, def);
                 let Some((node, function)) = self.method_ref(def, None, span) else {
@@ -1731,9 +1890,9 @@ impl Checker<'_> {
     /// asks it of each name, so that the two agree.
     pub(crate) fn member_kind(&self, ty: &Ty, name: &str, span: Span) -> MemberKind {
         if let Ty::Exact(inner) = ty
-            && let Some((def, map)) = self.find_static(inner, name, span)
+            && let Some(member) = self.find_static(inner, name, span)
         {
-            return MemberKind::Static(def, map);
+            return member;
         }
         // A value whose type is a trait, or a type parameter or an enum
         // bounded by one, has the trait's members, whatever its `impl`s.
@@ -1743,25 +1902,196 @@ impl Checker<'_> {
         MemberKind::Methods(self.find_methods(ty, name, &|_| true))
     }
 
+    pub(crate) fn unknown_method(
+        &self,
+        ty: &Ty,
+        name: &str,
+        span: Span,
+        name_span: Span,
+    ) -> Option<Diagnostic> {
+        let names = if matches!(ty, Ty::Exact(_)) {
+            &self.statics
+        } else {
+            return self.unknown_instance_method(ty, name, span, name_span);
+        };
+        let visible = names.keys().map(AsRef::as_ref).filter(|candidate| {
+            matches!(
+                self.member_kind(ty, candidate, span),
+                MemberKind::Static(..)
+            )
+        });
+        Self::missing_method(ty, name, name_span, visible)
+    }
+
+    fn unknown_instance_method(
+        &self,
+        ty: &Ty,
+        name: &str,
+        span: Span,
+        name_span: Span,
+    ) -> Option<Diagnostic> {
+        let trait_names = self
+            .receiver_trait(ty)
+            .and_then(|def| self.traits.get(def.id()));
+        let names = self.methods.keys().map(AsRef::as_ref).chain(
+            trait_names
+                .into_iter()
+                .flat_map(|info| info.members.iter().map(|member| member.name.as_ref())),
+        );
+        let visible = names.filter(|candidate| {
+            matches!(
+                self.member_kind(ty, candidate, span),
+                MemberKind::Methods(Lookup::Found(_)) | MemberKind::Trait(..)
+            )
+        });
+        Self::missing_method(ty, name, name_span, visible)
+    }
+
+    fn missing_method<'a>(
+        ty: &Ty,
+        name: &str,
+        at: Span,
+        visible: impl Iterator<Item = &'a str>,
+    ) -> Option<Diagnostic> {
+        let mut visible = visible.peekable();
+        visible.peek()?;
+        let mut diagnostic = Diagnostic::error(
+            format!("`{}` has no method {}", ty.widen(), quoted(name)),
+            at,
+        );
+        if let Some(candidate) = crate::suggest::similar(name, visible) {
+            diagnostic = diagnostic.with_possible_suggestion(
+                format!("a method with a similar name exists: {}", quoted(candidate)),
+                at,
+                name::display(candidate),
+            );
+        }
+        Some(diagnostic)
+    }
+
     /// `ty.name`, where `ty` is a type, read at `span`: its `static fn` of
     /// that name, if it has one, with the types its `impl`'s type
     /// parameters take.
-    fn find_static(&self, ty: &Ty, name: &str, span: Span) -> Option<(DefId, HashMap<DeclId, Ty>)> {
+    fn find_static(&self, ty: &Ty, name: &str, span: Span) -> Option<MemberKind> {
         self.statics.get(name)?.iter().find_map(|&position| {
             let info = &self.impls[position];
             if info.broken || !self.visible(info) {
                 return None;
             }
+            let map = type_args(info, ty, span);
+            if !info.ty.substitute(&map).same_as(ty) {
+                return None;
+            }
+            if let Some(value) = info
+                .statics
+                .iter()
+                .find(|value| value.name.as_ref() == name)
+            {
+                return Some(MemberKind::StaticValue(position, value.clone()));
+            }
             let method = info
                 .methods
                 .iter()
                 .find(|method| method.is_static && &*method.name == name)?;
-            let map = type_args(info, ty, span);
-            info.ty
-                .substitute(&map)
-                .same_as(ty)
-                .then_some((method.source, map))
+            Some(MemberKind::Static(method.source, map))
         })
+    }
+
+    /// Checks a static initializer in its declaration's scope. Its value
+    /// is a lazy slot of the owning fragment, shared by every reference.
+    fn check_static(
+        &mut self,
+        index: usize,
+        value: &StaticDecl,
+        at: Span,
+    ) -> Option<StaticComputed> {
+        if self.answering {
+            // A separate definition answer cannot own a copy of the slot.
+            self.unanswerable = true;
+            return None;
+        }
+        let unit = self.impls[index].unit;
+        if let Some(unit) = unit {
+            self.check_unit(unit);
+        }
+        if let Some(computed) = self.static_values.get(&value.binding) {
+            let computed = computed.clone();
+            if computed.is_none() {
+                self.report(
+                    Diagnostic::error("this static value needs itself", at)
+                        .with_label(value.span, "declared here"),
+                );
+            }
+            return computed;
+        }
+        self.static_values.insert(value.binding, None);
+        if self.trials > 0 {
+            self.static_log.push(value.binding);
+        }
+        let suspended = if let Some(unit) = unit {
+            self.suspend(unit)
+        } else {
+            let open = self.builder.open_only(vec![BodyId::ROOT]);
+            self.suspend_bodies(open)
+        };
+        let entered = unit.map(|unit| self.enter_chain(unit));
+        let hidden = unit.is_none().then(|| {
+            (
+                std::mem::take(&mut self.unit_stack),
+                self.scopes.scopes.split_off(crate::module::CHAIN_START),
+            )
+        });
+        self.file_scope = self.scopes.scopes.len() - 1;
+        self.switch_file(value.span.file);
+        self.enter_owner(Owner::Impl {
+            index,
+            is_static: true,
+        });
+        let syntax = StaticValue::cast(value.syntax.ptr.to_node(&self.root(value.span.file)))
+            .expect("a static value declaration");
+        self.begin_errors();
+        self.begin_steps(false);
+        let typed = syntax.value().map_or(Typed::ERROR, |expr| self.expr(&expr));
+        self.end_steps();
+        let errors = self.end_errors();
+        if let Some(place) = errors.ordered {
+            self.report(Diagnostic::error(
+                "a static value cannot perform ordered work",
+                place,
+            ));
+        }
+        let computed = StaticComputed {
+            slot: typed.node.map(|node| self.slot(node)),
+            ty: typed.ty,
+            throws: errors.ty,
+        };
+        self.scopes.scopes.pop();
+        if let Some(entered) = entered {
+            self.leave_chain(entered);
+        }
+        if let Some((units, scopes)) = hidden {
+            self.unit_stack = units;
+            self.scopes.scopes.extend(scopes);
+        }
+        self.resume(suspended);
+        self.scopes.bindings[value.binding.0].declared = computed.ty.clone();
+        self.scopes.bindings[value.binding.0].current.ty = computed.ty.clone();
+        self.note_static_binding(value.binding);
+        self.static_values
+            .insert(value.binding, Some(computed.clone()));
+        Some(computed)
+    }
+
+    pub(crate) fn check_static_values(&mut self) {
+        let values: Vec<_> = self
+            .impls
+            .iter()
+            .enumerate()
+            .flat_map(|(index, info)| info.statics.iter().map(move |value| (index, value.clone())))
+            .collect();
+        for (index, value) in values {
+            self.check_static(index, &value, value.span);
+        }
     }
 
     /// The type of `candidate`'s method, called on a value of type

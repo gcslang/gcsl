@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"fn f(x: Int = 2): Int { x }\\nf(1, x = 3)\")"
+---
+error: `x` is given twice
+  ╭▸ input:2:6
+  │
+2 │ f(1, x = 3)
+  ╰╴     ━

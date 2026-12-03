@@ -2008,7 +2008,38 @@ impl MemberList {
             .map(FnDef)
     }
 
+    /// The static values declared in this block, in order.
+    pub fn static_values(&self) -> impl Iterator<Item = StaticValue> {
+        self.0.children().filter_map(StaticValue::cast)
+    }
+
     /// The underlying node.
+    pub fn syntax(&self) -> &SyntaxNode {
+        &self.0
+    }
+}
+
+/// `static name = value` in an `impl`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct StaticValue(SyntaxNode);
+
+impl StaticValue {
+    /// Views a node of this kind as a static value declaration.
+    pub fn cast(node: SyntaxNode) -> Option<Self> {
+        (node.kind() == SyntaxKind::StaticValue).then_some(Self(node))
+    }
+
+    /// The declared name.
+    pub fn name(&self) -> Option<Name> {
+        self.0.children().find_map(Name::cast)
+    }
+
+    /// The initializer, if present.
+    pub fn value(&self) -> Option<Expr> {
+        self.0.children().find_map(Expr::cast)
+    }
+
+    /// The declaration's syntax.
     pub fn syntax(&self) -> &SyntaxNode {
         &self.0
     }

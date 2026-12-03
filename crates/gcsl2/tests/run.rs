@@ -46,6 +46,77 @@ fn values(cases: &[(&str, &str)]) {
     }
 }
 
+#[test]
+fn a_first_default_can_be_given_by_position_or_left_out() {
+    values(&[
+        (
+            "fn f(x: Int = 2, y: Int = 3): Int { x * 10 + y }\n[f(), f(1), f(y = 4), f(x = 1), f(...[1])]",
+            "[23, 13, 24, 13, 13]",
+        ),
+        (
+            "fn f(x: Int = 2, y: Int): Int { x * 10 + y }\n[f(1, 3), f(y = 4)]",
+            "[13, 24]",
+        ),
+        ("let f = (x: Int = 2) => x + 1\n[f(), f(5)]", "[3, 6]"),
+        (
+            "fn f(x: Int = 2): Int { x }\nfn apply(g: (Int): Int): Int { g(7) }\napply(f)",
+            "7",
+        ),
+    ]);
+}
+
+#[test]
+fn a_first_default_given_by_position_cannot_also_be_named() {
+    insta::assert_snapshot!(failure("fn f(x: Int = 2): Int { x }\nf(1, x = 3)"));
+}
+
+#[test]
+fn an_unknown_method_suggests_a_visible_method_of_similar_spelling() {
+    insta::assert_snapshot!(failure(r#""abc".startsWth("a")"#));
+    let diagnostic = failure(r#""x".toInt()"#);
+    assert!(
+        diagnostic.contains("`String` has no method `toInt`"),
+        "{diagnostic}"
+    );
+}
+
+#[test]
+fn static_values_are_lazy_and_read_through_the_type() {
+    values(&[(
+        r#"
+type Scale = distinct Int
+let base = 20
+impl Scale {
+    static offset = base + 1
+    static unused = abort "unneeded static value"
+    static fn next(): Int { Scale.offset + 1 }
+}
+fn from_prelude(): Float { Float.pi }
+let ty = Scale
+[ty.offset, Scale.next(), from_prelude(), Float.e]
+"#,
+        "[21, 22, 3.141592653589793, 2.718281828459045]",
+    )]);
+}
+
+#[test]
+fn a_static_value_and_a_method_share_one_name() {
+    insta::assert_snapshot!(failure(
+        "type Sample = distinct Int\nimpl Sample { static code = 7 }\nimpl Sample { fn code(): Int { 7 } }\n1"
+    ));
+}
+
+#[test]
+fn a_static_declaration_recovers_at_the_next_member() {
+    let diagnostic =
+        failure("impl Int {\n    static bad =\n    static fn good(): Int { 2 }\n}\nInt.good()");
+    assert!(
+        diagnostic.contains("expected an expression"),
+        "{diagnostic}"
+    );
+    assert!(!diagnostic.contains("has no method `good`"), "{diagnostic}");
+}
+
 /// The program's streams and value, as separate parts of the result.
 fn printed(text: &str) -> String {
     let mut sources = SourceMap::new();

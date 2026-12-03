@@ -431,6 +431,7 @@ pub(crate) struct Checkpoint {
     bindings: usize,
     warned: Vec<HashSet<Arc<str>>>,
     defs: crate::function::DefsCheckpoint,
+    statics: usize,
     bodies: usize,
     clashes: usize,
     too_deep: bool,
@@ -1224,6 +1225,7 @@ impl Checker<'_> {
             bindings: self.scopes.bindings.len(),
             warned: self.scopes.warned(),
             defs: self.defs_checkpoint(),
+            statics: self.static_log.len(),
             bodies: self.builder.body_count(),
             clashes: self.reported_clashes.len(),
             too_deep: self.too_deep,
@@ -1244,6 +1246,7 @@ impl Checker<'_> {
         self.trials -= 1;
         if self.trials == 0 {
             self.def_log.clear();
+            self.static_log.clear();
         }
     }
 
@@ -1265,6 +1268,11 @@ impl Checker<'_> {
             .forget_from(&crate::block::BindingId(checkpoint.bindings));
         self.scopes.restore_warned(checkpoint.warned);
         self.restore_defs(checkpoint.defs);
+        for binding in self.static_log.drain(checkpoint.statics..) {
+            self.static_values.remove(&binding);
+            self.scopes.bindings[binding.0].declared = Ty::Error;
+            self.scopes.bindings[binding.0].current.ty = Ty::Error;
+        }
         self.restore_generics(checkpoint.bodies);
         // Forget dispatches whose calls were not reached.
         self.forget_bodies(checkpoint.bodies);

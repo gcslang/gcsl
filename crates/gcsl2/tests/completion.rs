@@ -683,6 +683,15 @@ fn g(): Int { 1 }",
     assert!(offers(&found, "w"));
 }
 
+#[test]
+fn a_first_default_is_filled_by_an_argument_given_by_position() {
+    let asked = one("fn f(first: Int = 2, next: Int = 3): Int { first + next }\nvalue = f(1, ‸)");
+    let found = asked.completions();
+    assert!(matches!(found.place, Place::Argument { .. }));
+    assert!(!offers(&found, "first"));
+    assert_eq!(named(&found, "next").origin, Origin::Parameter);
+}
+
 // Fields of a block that has to fit a type.
 
 #[test]
@@ -766,6 +775,23 @@ y = 1");
 }
 
 // What a type allows.
+
+#[test]
+fn a_static_value_is_offered_on_its_type() {
+    let asked = one(
+        "type Scale = distinct Int\nimpl Scale {\n    # A fixed multiplier.\n    static factor = 3\n}\nvalue = Scale.‸",
+    );
+    let completions = asked.completions();
+    let factor = named(&completions, "factor");
+    assert_eq!(factor.role, Some(Role::StaticValue));
+    assert_eq!(factor.documentation.as_deref(), Some("A fixed multiplier."));
+    assert_eq!(
+        factor.ty.as_ref().map(|ty| ty.widened.as_ref()),
+        Some("Int")
+    );
+    assert!(offers(&one("value = Float.‸").completions(), "pi"));
+    assert!(!offers(&one("value = 1.0.‸").completions(), "pi"));
+}
 
 #[test]
 fn bundled_methods_offer_signatures_and_documentation_without_a_call() {

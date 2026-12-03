@@ -1,0 +1,16 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(r#\"\"abc\".startsWth(\"a\")\"#)"
+---
+error: `String` has no method `startsWth`
+  ╭▸ input:1:7
+  │
+1 │ "abc".startsWth("a")
+  │ ┬──── ━━━━━━━━━
+  │ │
+  │ this is a `String`
+  ╰╴
+help: a method with a similar name exists: `startsWith`
+  ╭╴
+1 │ "abc".startsWith("a")
+  ╰╴             +

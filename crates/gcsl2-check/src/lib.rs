@@ -840,6 +840,7 @@ impl Checker<'_> {
         for unit in units {
             self.check_unit(*unit);
         }
+        self.check_static_values();
         self.check_standard_replacements();
         self.finish_units();
         self.main_lines(None);
@@ -962,6 +963,8 @@ impl Checker<'_> {
             impls: layered::Fixed::default(),
             methods: layered::Fixed::default(),
             statics: layered::Fixed::default(),
+            static_values: HashMap::new(),
+            static_log: Vec::new(),
             method_index: layered::Fixed::default(),
             enum_traits: layered::Fixed::default(),
             traits_ready: false,
@@ -1193,6 +1196,8 @@ impl Checker<'_> {
             impls: declared.impls.share(),
             methods: declared.methods.share(),
             statics: declared.statics.share(),
+            static_values: HashMap::new(),
+            static_log: Vec::new(),
             method_index: declared.method_index.share(),
             enum_traits: declared.enum_traits.share(),
             traits_ready: true,
@@ -1594,6 +1599,10 @@ pub(crate) struct Checker<'a> {
     /// The `impl`s that give a `static fn` of each name, by their places
     /// in `impls`, in order, once every `impl` is known.
     statics: layered::Fixed<HashMap<std::sync::Arc<str>, Vec<usize>>>,
+    /// Static initializers already reached in this computation. A `None`
+    /// value is being checked, and cannot be used to infer its own type.
+    static_values: HashMap<BindingId, Option<traits::StaticComputed>>,
+    static_log: Vec<BindingId>,
     /// The trait each enum bounded by one is bounded by, by the enum's
     /// identity.
     enum_traits: layered::Fixed<HashMap<ty::DeclId, std::sync::Arc<ty::TypeDef>>>,

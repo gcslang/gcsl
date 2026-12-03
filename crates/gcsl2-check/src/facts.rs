@@ -160,6 +160,8 @@ pub enum Role {
     Method,
     /// A `static fn` of an `impl`.
     StaticFunction,
+    /// A value declared with `static` in an `impl`.
+    StaticValue,
     /// A type declared as an alias or a distinct type.
     Type,
     /// A type parameter, or `This`.

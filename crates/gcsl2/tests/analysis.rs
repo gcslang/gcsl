@@ -1020,6 +1020,34 @@ fn an_imported_directory_is_a_symbol() {
 /// The cursor in a test's text, which [`help_in`] takes out.
 const CURSOR: char = '‸';
 
+#[test]
+fn a_static_value_read_goes_to_its_declaration_with_its_type() {
+    let a = one(
+        "type Scale = distinct Int\nimpl Scale {\n    # A fixed multiplier.\n    static factor = 3\n}\nvalue = Scale.factor",
+    );
+    let declared = a.symbol(MOD, "static factor", "factor");
+    assert_eq!(
+        a.at(MOD, "Scale.factor", "factor"),
+        (declared, Access::Read)
+    );
+    assert_eq!(a.ty(MOD, "Scale.factor", "factor"), "3");
+    assert_eq!(
+        a.analysis.symbol(declared).documentation.as_deref(),
+        Some("A fixed multiplier.")
+    );
+}
+
+#[test]
+fn signature_help_selects_the_first_parameter_even_with_a_default() {
+    for call in ["f(‸)", "f(‸1)"] {
+        let text = format!(
+            "fn f(first: Int = 2, later: Int = 3): Int {{ first + later }}\nvalue = {call}"
+        );
+        let help = help_in(&[(MOD, &text)], MOD).expect("a call at the cursor");
+        assert!(help.contains("[first: Int = 2]"), "{help}");
+    }
+}
+
 /// Signature help at the cursor in the file at `path` of `files`, the
 /// module at `/proj`, which may be wrong: what is called, as written, and
 /// its signature, with the parameter the argument at the cursor fills, or

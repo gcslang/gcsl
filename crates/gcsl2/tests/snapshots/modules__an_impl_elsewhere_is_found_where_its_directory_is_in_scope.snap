@@ -2,7 +2,7 @@
 source: crates/gcsl2/tests/modules.rs
 expression: "failure(&[(\"/proj/mod.gcsl\", \"\"),\n(\"/proj/ext/a.gcsl\", \"impl Int { fn twice(): Int { this * 2 } }\"),\n(\"/proj/elsewhere/c.gcsl\", \"import ext\\nx = 1\"),\n(\"/proj/elsewhere/d.gcsl\", \"5.twice()\"),], \"/proj/elsewhere/d.gcsl\")"
 ---
-error: `.` reads a field of an object, not of an `Int`
+error: `Int` has no method `twice`
   ╭▸ /proj/elsewhere/d.gcsl:1:3
   │
 1 │ 5.twice()

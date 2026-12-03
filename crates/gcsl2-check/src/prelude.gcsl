@@ -454,3 +454,11 @@ impl String {
     # Removes whitespace or the given set of code points from the end.
     fn trimEnd(chars: String? = none): String { stringTrim(this, chars, "end") }
 }
+
+impl Float {
+    # The ratio of a circle's circumference to its diameter.
+    static pi = 3.141592653589793
+
+    # The base of the natural logarithm.
+    static e = 2.718281828459045
+}

@@ -517,6 +517,22 @@ pub(crate) fn order(files: &[(FileId, Vec<Stmt>)]) -> Vec<(u32, u32)> {
                     .or_default()
                     .extend(names_read(def.syntax()));
             }
+            if let Stmt::Impl(implementation) = statement {
+                for value in implementation
+                    .members()
+                    .iter()
+                    .flat_map(|members| members.static_values())
+                {
+                    if let (Some(name), Some(initializer)) =
+                        (value.name().and_then(|name| name.text()), value.value())
+                    {
+                        def_reads
+                            .entry(name.into())
+                            .or_default()
+                            .extend(names_read(initializer.syntax()));
+                    }
+                }
+            }
         }
     }
     // The file and statement that declares each public field.
@@ -805,8 +821,13 @@ impl Checker<'_> {
     /// Puts aside the state about the code being checked, so that unit
     /// `id` can be checked from its top level, in its fragment's root body.
     pub(crate) fn suspend(&mut self, id: UnitId) -> Suspended {
-        self.units_begun_at.push(self.on_demand.len());
         let bodies = self.enter_fragment(id);
+        self.suspend_bodies(bodies)
+    }
+
+    /// Suspends checking after the root of the fragment to build has been opened.
+    pub(crate) fn suspend_bodies(&mut self, bodies: Vec<gcsl2_runtime::ir::BodyId>) -> Suspended {
+        self.units_begun_at.push(self.on_demand.len());
         let branch_start = std::mem::replace(&mut self.branch_start, self.next_seq);
         Suspended {
             bodies,
