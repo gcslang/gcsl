@@ -226,11 +226,13 @@ impl Checker<'_> {
             slots: Vec::new(),
         });
         let mark = self.steps_mark();
+        let aborts = self.throwing.last().is_some_and(|errors| errors.aborts);
         let typed = check(self);
         self.steps.pop();
         let stepped = self.stepped_since(mark);
         if let Some(errors) = self.throwing.last_mut() {
             errors.steps = mark;
+            errors.aborts = aborts;
         }
         (typed, stepped)
     }

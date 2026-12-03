@@ -103,6 +103,28 @@ print("content", to = Prefix{ text = "note: " })"#), @r"
 }
 
 #[test]
+fn printing_fits_a_function_with_a_narrow_throws_clause() {
+    let mut sources = SourceMap::new();
+    let outcome = run(
+        &mut sources,
+        "input",
+        r#"fn announce(problem: Bool) -> Int throws Error::Message {
+    print("building")
+    if problem { throw "could not build" }
+    7
+}
+announce(false)"#,
+    );
+    assert!(
+        outcome.diagnostics.is_empty(),
+        "{}",
+        render(&outcome.diagnostics, &sources, Color::Never)
+    );
+    assert_eq!(outcome.stdout, "building\n");
+    assert!(outcome.succeeded());
+}
+
+#[test]
 fn debug_writes_once_from_unordered_code_and_passes_its_value_through() {
     insta::assert_snapshot!(printed(r#"fn traced(n: Int): Int { debug(n, label = "n") }
 let value = traced(7)

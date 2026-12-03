@@ -682,7 +682,7 @@ impl Checker<'_> {
                     });
                     let errors = self.end_errors();
                     self.control = false;
-                    let throws = errors.can_throw();
+                    let can_fail = errors.can_throw() || errors.aborts;
                     let ordered = errors.steps > 0;
                     self.merge_errors(errors);
                     // The steps in it run before it.
@@ -696,7 +696,8 @@ impl Checker<'_> {
                             .iter()
                             .any(|(id, _)| id.0 < bindings_before);
                     // So is a guard: a statement, not the block's value,
-                    // that can throw, and gives `{}` or is a branch or loop.
+                    // that can throw or abort, and gives `{}` or is a branch
+                    // or loop.
                     let scope = self.scopes.current();
                     let exports = !scope.fields.is_empty() || !scope.spreads.is_empty();
                     let is_value = match files {
@@ -712,7 +713,7 @@ impl Checker<'_> {
                     // An ordered statement is a step, which is never "never
                     // used": it ran.
                     let guard =
-                        !is_value && throws && (branching || typed.ty.fits(&Ty::empty_object()));
+                        !is_value && can_fail && (branching || typed.ty.fits(&Ty::empty_object()));
                     if let Some(node) = typed.node
                         && !is_value
                         && (ordered || guard)

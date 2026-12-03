@@ -545,6 +545,7 @@ fn starts_expression(kind: SyntaxKind) -> bool {
             | K::TypeofKw
             | K::TryKw
             | K::ThrowKw
+            | K::AbortKw
             | K::AssertKw
             | K::LBracket
     )
@@ -603,6 +604,7 @@ fn is_path_token(kind: SyntaxKind) -> bool {
                 | K::TryKw
                 | K::CatchKw
                 | K::ThrowKw
+                | K::AbortKw
                 | K::AssertKw
                 | K::IntNumber
                 | K::FloatNumber
@@ -2951,6 +2953,7 @@ impl Parser<'_> {
     fn failure_expr(&mut self) -> u32 {
         match self.current() {
             SyntaxKind::ThrowKw => self.throw_expr(),
+            SyntaxKind::AbortKw => self.abort_expr(),
             SyntaxKind::TryKw => self.try_expr(),
             _ => self.assert_expr(),
         }
@@ -2972,6 +2975,16 @@ impl Parser<'_> {
             self.bump();
             depth = depth.max(self.keyword_operand(from));
         }
+        self.finish();
+        depth + 1
+    }
+
+    /// `abort reason`. Returns its depth.
+    fn abort_expr(&mut self) -> u32 {
+        self.start(SyntaxKind::AbortExpr);
+        let keyword = self.current_range();
+        self.bump();
+        let depth = self.keyword_operand(keyword);
         self.finish();
         depth + 1
     }
@@ -3337,7 +3350,7 @@ impl Parser<'_> {
             K::LParen if self.parenthesized_params() => Some(self.lambda()),
             K::LParen => self.parenthesized(),
             K::ReturnKw => Some(self.return_expr()),
-            K::ThrowKw | K::TryKw | K::AssertKw => Some(self.failure_expr()),
+            K::ThrowKw | K::AbortKw | K::TryKw | K::AssertKw => Some(self.failure_expr()),
             K::ThisKw => {
                 self.start(K::ThisExpr);
                 self.bump();

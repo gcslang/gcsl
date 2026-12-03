@@ -1077,6 +1077,10 @@ impl CodeIdentities {
                 number(&mut frame.out, inputs.len());
                 next.extend(inputs.iter().copied().map(Work::Slot));
             }
+            NodeKind::Abort(reason) => {
+                out.push(48);
+                next.push(Work::Node(*reason));
+            }
         }
         frame.work.extend(next.into_iter().rev());
     }
@@ -1539,6 +1543,13 @@ impl CodeIdentities {
             ErrorKind::HostCall(detail) => {
                 out.push(12);
                 text(out, detail);
+            }
+            ErrorKind::Aborted(reason) => {
+                out.push(13);
+                flag(out, reason.is_some());
+                if let Some(reason) = reason {
+                    text(out, reason);
+                }
             }
         }
     }

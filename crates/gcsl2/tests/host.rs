@@ -187,27 +187,139 @@ fn a_host_module_named_io_must_be_declared_a_replacement() {
     );
 }
 
+struct BrokenWriter;
+
+impl Write for BrokenWriter {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(io::Error::other("stream unavailable"))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[test]
 fn a_standard_writer_failure_is_caught_as_an_io_error() {
-    struct Broken;
-    impl Write for Broken {
-        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-            Err(io::Error::other("stream unavailable"))
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
     let program = program(Program::load_text(
-        load(Bindings::standard_with_writers(Broken, io::sink())),
+        load(Bindings::standard_with_writers(BrokenWriter, io::sink())),
         "input.gcsls",
-        "try print(\"hello\") catch err { else => err }",
+        "import \"io\"\ntry io.stdout.write(\"hello\") catch err { else => err }",
     ));
     let value = finished(&mut program.test_request(Want::Complete(program.root()))).unwrap();
     let Some(View::Marked { ty, .. }) = value.view() else {
         panic!("expected Error::Io");
     };
     assert!(ty.shown.ends_with("Error::Io"));
+}
+
+#[test]
+fn print_aborts_with_the_writers_original_error() {
+    for call in [r#"print("hello")"#, r#"eprint("hello")"#] {
+        let program = program(Program::load_text(
+            load(Bindings::standard_with_writers(BrokenWriter, BrokenWriter)),
+            "input.gcsls",
+            call,
+        ));
+        let failure =
+            finished(&mut program.test_request(Want::Complete(program.root()))).unwrap_err();
+        assert!(failure.is_abort());
+        assert!(failure.diagnostic.message.contains("stream unavailable"));
+        let Some(View::Marked { ty, payload }) = failure.error.unwrap().view() else {
+            panic!("expected Error::Io");
+        };
+        assert!(ty.shown.ends_with("Error::Io"));
+        let Some(View::Object(fields)) = payload.view() else {
+            panic!("expected the Error::Io fields");
+        };
+        assert!(fields.iter().any(|(key, value)| {
+            key.written().as_ref() == "reason"
+                && matches!(value.view(), Some(View::String(reason)) if reason.as_ref() == "stream unavailable")
+        }));
+    }
+}
+
+#[test]
+fn print_aborts_with_an_error_from_to_string() {
+    let program = program(Program::load_text(
+        load(Bindings::standard_with_writers(io::sink(), io::sink())),
+        "input.gcsls",
+        r#"type Report = { code: Int }
+impl ToString for Report {
+    fn toString(): String { throw Error::Message{ "cannot format report" } }
+}
+print(Report{ code = 7 })"#,
+    ));
+    let failure = finished(&mut program.test_request(Want::Complete(program.root()))).unwrap_err();
+    assert!(failure.is_abort());
+    assert_eq!(failure.diagnostic.message, "cannot format report");
+    let Some(View::Marked { ty, payload }) = failure.error.unwrap().view() else {
+        panic!("expected Error::Message");
+    };
+    assert!(ty.shown.ends_with("Error::Message"));
+    assert!(
+        matches!(payload.view(), Some(View::String(reason)) if reason.as_ref() == "cannot format report")
+    );
+}
+
+#[test]
+fn a_request_reports_abort_reasons_and_traces() {
+    for (reason, has_error) in [
+        (r#""stopped here""#, false),
+        (r#"Error::Message{ "stopped here" }"#, true),
+    ] {
+        let text = format!("fn stop(): Int {{ abort {reason} }}\nstop()");
+        let program = program(Program::load_text(
+            load(Bindings::new()),
+            "input.gcsls",
+            &text,
+        ));
+        let failure =
+            finished(&mut program.test_request(Want::Complete(program.root()))).unwrap_err();
+        assert!(failure.is_abort());
+        assert_eq!(failure.diagnostic.message, "stopped here");
+        assert_eq!(failure.error.is_some(), has_error);
+        assert!(!failure.trace.is_empty());
+    }
+}
+
+#[test]
+fn an_error_abort_forwarded_by_a_host_stays_an_abort_when_shared() {
+    for pending in [false, true] {
+        let count = Arc::new(AtomicUsize::new(0));
+        let calls = count.clone();
+        let mut bindings = Bindings::new();
+        bindings.operation("test:relay", move |call: &OperationCall<'_>| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            let failure = finished(
+                &mut call
+                    .program()
+                    .test_request(Want::Complete(call.args()[0].clone())),
+            )
+            .unwrap_err();
+            if pending {
+                let (pending, fulfil) = call.pending();
+                fulfil.failure(failure);
+                Answer::Pending(pending)
+            } else {
+                Answer::Failure(failure)
+            }
+        });
+        let program = program(Program::load_text(
+            load(bindings),
+            "input.gcsls",
+            r#"let extern fn relay(value: Int): Int
+let reason: Int = abort Error::Message{ "stopped here" }
+first = relay(reason)
+second = relay(reason)"#,
+        ));
+        for (_, handle) in fields(&program) {
+            let failure = finished(&mut program.test_request(Want::Look(handle))).unwrap_err();
+            assert!(failure.is_abort());
+            assert_eq!(failure.diagnostic.message, "stopped here");
+            assert!(failure.error.is_some());
+        }
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+    }
 }
 
 fn message_error() -> Value {
@@ -761,6 +873,22 @@ fn earlier_host_cases_agree_across_eight_request_threads() {
         (
             stringify!(a_standard_writer_failure_is_caught_as_an_io_error),
             a_standard_writer_failure_is_caught_as_an_io_error,
+        ),
+        (
+            stringify!(print_aborts_with_the_writers_original_error),
+            print_aborts_with_the_writers_original_error,
+        ),
+        (
+            stringify!(print_aborts_with_an_error_from_to_string),
+            print_aborts_with_an_error_from_to_string,
+        ),
+        (
+            stringify!(a_request_reports_abort_reasons_and_traces),
+            a_request_reports_abort_reasons_and_traces,
+        ),
+        (
+            stringify!(an_error_abort_forwarded_by_a_host_stays_an_abort_when_shared),
+            an_error_abort_forwarded_by_a_host_stays_an_abort_when_shared,
         ),
         (
             stringify!(a_host_answers_with_a_value),

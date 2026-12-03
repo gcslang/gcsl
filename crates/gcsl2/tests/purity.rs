@@ -137,6 +137,26 @@ fn an_ordinary_operation_called_debug_still_needs_a_host() {
 }
 
 #[test]
+fn abort_only_needs_a_host_if_its_reason_does() {
+    let loaded = Program::load_text(
+        Load {
+            files: Arc::new(MemoryHost::new()),
+            options: Options::new(),
+            module_name: None,
+            jobs: &Sequential,
+            bindings: Bindings::nothing(),
+        },
+        "abort.gcsls",
+        r#"extern fn reason(): String
+fn stop(): Int { abort "stopped" }
+fn stopWithReason(): Int { abort reason() }
+[stop, stopWithReason]"#,
+    );
+    assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+    assert_eq!(flags(&loaded.program.unwrap()), [true, false]);
+}
+
+#[test]
 fn an_instance_from_another_fragment_uses_its_own_code() {
     let files = MemoryHost::new()
         .with_file("/project/mod.gcsl", "")

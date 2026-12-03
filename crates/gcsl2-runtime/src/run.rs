@@ -191,6 +191,25 @@ mod tests {
     use crate::types::RtType;
     use crate::{Need, RawAnswer, RawCall};
 
+    #[test]
+    fn an_abort_bypasses_a_catch_when_work_is_cut_and_taken_up() {
+        let mut builder = ProgramBuilder::new();
+        builder.set_error_family(ERROR);
+        let tried = try_catch(
+            &mut builder,
+            |builder| {
+                let reason = string(builder, "stop");
+                builder.add(NodeKind::Abort(reason), place(10))
+            },
+            7,
+        );
+        let graph = Graph::new(Arc::new(builder.finish(tried)));
+        let failure = graph.evaluate().unwrap_err();
+        assert!(failure.is_abort());
+        assert_eq!(failure.span, place(10));
+        assert_eq!(failure.to_diagnostic().message, "stop");
+    }
+
     #[cfg(feature = "cut-check")]
     #[test]
     fn cutting_an_entry_look_that_receives_a_lazy_handle_keeps_its_result() {

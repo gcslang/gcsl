@@ -125,6 +125,7 @@ impl Checker<'_> {
             Expr::Typeof(expr) => self.typeof_expr(expr),
             Expr::Ascribe(expr) => self.ascribe(expr),
             Expr::Throw(expr) => self.throw_expr(expr),
+            Expr::Abort(expr) => self.abort_expr(expr),
             Expr::Try(expr) => self.try_expr(expr),
             Expr::Assert(expr) => self.assert_expr(expr),
         }

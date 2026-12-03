@@ -112,6 +112,9 @@ pub enum ErrorKind {
     },
     /// An error the program threw, which its value describes.
     Thrown,
+    /// An abort written in the program, with its text if the reason is a
+    /// string. An error reason is carried by the failure.
+    Aborted(Option<Arc<str>>),
     /// A host answered a call of an operation as its declaration does not
     /// allow: with a value not of the type it gives, or an error it does
     /// not throw. An abort.
@@ -139,12 +142,13 @@ pub enum ErrorKind {
 
 impl ErrorKind {
     /// Whether it is an abort: a failure no `catch` can catch, because an
-    /// evaluation passed a limit on what it can use, or its host broke the
-    /// contract.
+    /// program aborted, an evaluation passed a limit on what it can use,
+    /// or its host broke the contract.
     pub fn is_abort(&self) -> bool {
         matches!(
             self,
-            ErrorKind::CallTooDeep
+            ErrorKind::Aborted(_)
+                | ErrorKind::CallTooDeep
                 | ErrorKind::Arith(ArithError::IntTooLarge)
                 | ErrorKind::BrokeDeclaration { .. }
                 | ErrorKind::NoHost { .. }
@@ -166,6 +170,7 @@ impl ErrorKind {
         let (name, fields): (&str, Vec<(&str, Value)>) = match self {
             ErrorKind::CallTooDeep
             | ErrorKind::Thrown
+            | ErrorKind::Aborted(_)
             | ErrorKind::BrokeDeclaration { .. }
             | ErrorKind::NoHost { .. }
             | ErrorKind::ForeignValue
@@ -291,7 +296,7 @@ pub struct EvalError {
     /// negative exponent, the index out of range, the operation whose
     /// result did not fit, or the `throw`.
     pub span: Span,
-    /// The error as a value, a member of `Error`, unless this is an abort.
+    /// The error as a value, a member of `Error`, if there is one.
     pub error: Option<Box<Value>>,
     /// What needed the value that failed, in order: each step needed the
     /// one before.
@@ -378,6 +383,14 @@ impl EvalError {
             ErrorKind::Thrown => {
                 return Diagnostic::error(message(self), self.span)
                     .with_primary_label("this was thrown, and nothing caught it");
+            }
+            ErrorKind::Aborted(text) => {
+                return Diagnostic::error(
+                    text.as_ref()
+                        .map_or_else(|| message(self), ToString::to_string),
+                    self.span,
+                )
+                .with_primary_label("this aborted the evaluation");
             }
             ErrorKind::DependsOnItself => {
                 return error(

@@ -52,6 +52,7 @@ kinds! {
     TryKw,
     CatchKw,
     ThrowKw,
+    AbortKw,
     AssertKw,
     Ident,
     /// A name in backticks, such as `` `rust-1.83` ``.
@@ -256,6 +257,7 @@ kinds! {
     ImplDecl,
     /// `throw error`, perhaps `from` a cause.
     ThrowExpr,
+    AbortExpr,
     /// `try value`, perhaps with a `catch`.
     TryExpr,
     /// `catch fallback`, or `catch err { arms }`, after a `try`'s value.
@@ -328,6 +330,7 @@ impl SyntaxKind {
             K::TryKw => "`try`",
             K::CatchKw => "`catch`",
             K::ThrowKw => "`throw`",
+            K::AbortKw => "`abort`",
             K::AssertKw => "`assert`",
             K::Ident | K::QuotedIdent => "a name",
             K::StringTag => "a string's tag",
@@ -441,6 +444,7 @@ impl SyntaxKind {
             K::MemberList => "members",
             K::ImplDecl => "an `impl` block",
             K::ThrowExpr => "a `throw`",
+            K::AbortExpr => "an `abort`",
             K::TryExpr => "a `try`",
             K::CatchClause => "a `catch`",
             K::AssertExpr => "an `assert`",

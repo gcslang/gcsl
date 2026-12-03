@@ -352,6 +352,8 @@ pub enum Expr {
     Ascribe(AscribeExpr),
     /// `throw error`.
     Throw(ThrowExpr),
+    /// An abort with a reason.
+    Abort(AbortExpr),
     /// `try value catch fallback`.
     Try(TryExpr),
     /// `assert condition`.
@@ -392,6 +394,7 @@ impl Expr {
             SyntaxKind::TypeofExpr => Expr::Typeof(TypeofExpr(node)),
             SyntaxKind::AscribeExpr => Expr::Ascribe(AscribeExpr(node)),
             SyntaxKind::ThrowExpr => Expr::Throw(ThrowExpr(node)),
+            SyntaxKind::AbortExpr => Expr::Abort(AbortExpr(node)),
             SyntaxKind::TryExpr => Expr::Try(TryExpr(node)),
             SyntaxKind::AssertExpr => Expr::Assert(AssertExpr(node)),
             _ => return None,
@@ -431,6 +434,7 @@ impl Expr {
             Expr::Typeof(expr) => &expr.0,
             Expr::Ascribe(expr) => &expr.0,
             Expr::Throw(expr) => &expr.0,
+            Expr::Abort(expr) => &expr.0,
             Expr::Try(expr) => &expr.0,
             Expr::Assert(expr) => &expr.0,
         }
@@ -1464,6 +1468,17 @@ impl ThrowExpr {
     }
 }
 
+/// `abort reason`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct AbortExpr(SyntaxNode);
+
+impl AbortExpr {
+    /// The reason for aborting.
+    pub fn reason(&self) -> Option<Expr> {
+        self.0.children().find_map(Expr::cast)
+    }
+}
+
 /// `try value`, perhaps with a `catch`.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct TryExpr(SyntaxNode);
@@ -2443,6 +2458,7 @@ syntax_accessors!(
     KeyName,
     ComputedName,
     ThrowExpr,
+    AbortExpr,
     TryExpr,
     CatchClause,
     AssertExpr,

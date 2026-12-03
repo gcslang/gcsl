@@ -121,6 +121,85 @@ fn throw_and_catch() {
 }
 
 #[test]
+fn an_abort_narrows_and_an_unused_abort_stays_lazy() {
+    assert_eq!(
+        value(
+            r#"fn get(value: Int | None): Int {
+    let _unused = abort "only if needed"
+    if value == none { abort "no value" }
+    value + 1
+}
+get(6)"#
+        ),
+        "7"
+    );
+}
+
+#[test]
+fn an_abort_can_guard_an_unordered_function() {
+    for guard in [
+        r#"abort "stopped""#,
+        r#"if test { abort "stopped" }"#,
+        r#"for item in [test] { if item { abort "stopped" }; {} }"#,
+    ] {
+        let text = format!("fn get(test: Bool): Int {{ {guard}; 7 }}\nget(true)");
+        let shown = failure(&text);
+        assert!(shown.contains("error: stopped"), "{shown}");
+        assert!(shown.contains("this aborted the evaluation"), "{shown}");
+    }
+}
+
+#[test]
+fn an_abort_needs_a_string_or_an_error() {
+    for reason in ["42", "true", "none", "{}", "[\"reason\"]"] {
+        let shown = failure(&format!("abort {reason}"));
+        assert!(
+            shown.contains("`abort` needs a string or an error"),
+            "{shown}"
+        );
+        assert!(shown.contains("this is "), "{shown}");
+    }
+}
+
+#[test]
+fn abort_can_be_a_quoted_field_name() {
+    assert_eq!(value("{ `abort` = 7 }"), "{ `abort` = 7 }");
+}
+
+#[test]
+fn an_abort_alone_does_not_make_a_try_catch_anything() {
+    let shown = failure(r#"try (abort "stopped") catch 7"#);
+    assert!(shown.contains("nothing in it can throw"), "{shown}");
+    assert!(shown.contains("error: stopped"), "{shown}");
+    assert!(shown.contains("this aborted the evaluation"), "{shown}");
+}
+
+#[test]
+fn a_catch_handles_a_throw_but_passes_an_abort_with_the_same_error() {
+    let text = r#"fn run(stop: Bool): Int {
+    try {
+        if stop { abort Error::Message{ "stopped" } }
+        throw Error::Message{ "stopped" }
+    } catch 7
+}"#;
+    assert_eq!(value(&format!("{text}\nrun(false)")), "7");
+    let shown = failure(&format!("{text}\nrun(true)"));
+    assert!(shown.contains("this aborted the evaluation"), "{shown}");
+    assert!(!shown.contains("nothing in it can throw"), "{shown}");
+}
+
+#[test]
+fn a_try_does_not_force_an_unused_field_that_only_aborts() {
+    assert!(
+        warned(
+            r#"let fields = try { { ok = 7; unused = abort "only if needed" } }
+fields.ok"#
+        )
+        .ends_with("value: 7")
+    );
+}
+
+#[test]
 fn errors_flow_through_callables() {
     // `apply` throws what the callable given to it throws, so the arms
     // need no `else`.
