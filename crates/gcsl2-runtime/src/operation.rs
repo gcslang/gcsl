@@ -415,11 +415,6 @@ impl Line {
         })
     }
 
-    /// Which line it is.
-    pub(crate) fn id(&self) -> LineId {
-        self.id
-    }
-
     /// The place of the next call issued on it, which is `call`.
     pub(crate) fn next(&self, call: CallId) -> Order {
         let number = self.next.fetch_add(1, Ordering::Relaxed);

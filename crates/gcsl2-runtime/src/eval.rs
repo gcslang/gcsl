@@ -92,7 +92,7 @@
 //! the step was written first. An abort waits for nothing.
 
 use std::cmp::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use gcsl2_diagnostics::Span;
 
@@ -108,8 +108,7 @@ use crate::ir::{
 use crate::key::{Key, KeyFilter};
 use crate::lazy::{Activation, Code, Context, Env, Lazy, RunId, State, capture, catcher, within};
 use crate::operation::{
-    CallId, CallKey, Given, LazyValue, Line, Need, Order, Pending, RawAnswer, RawCall, RawDemand,
-    Settle,
+    CallId, CallKey, Given, LazyValue, Line, Need, Pending, RawAnswer, RawCall, RawDemand, Settle,
 };
 use crate::types::{RtType, TypeDefKind};
 use crate::value::{FieldName, Function, List, Marked, Object, Range, Shape, Value};
@@ -218,7 +217,7 @@ enum Task {
         place: Span,
         call: CallId,
         pending: Pending,
-        order: Option<Order>,
+        order: Option<(Weak<Line>, u64)>,
     },
     /// Compute every field or item of a value, if it is an object or a
     /// list.
@@ -1431,13 +1430,13 @@ impl<'p> Machine<'p> {
                 order,
             } => match pending.answer() {
                 Some(given) => {
-                    // An ordered call of this run's line found to have
-                    // failed overtook the calls issued after it.
-                    if let Some(order) = order
-                        && order.line == self.line.id()
+                    // A different run can take this work up. Report the
+                    // failure on the line that issued the call.
+                    if let Some((line, number)) = order
+                        && let Some(line) = line.upgrade()
                     {
                         let failed = !matches!(given, Given::Value(_));
-                        self.line.received(order.number, failed);
+                        line.received(number, failed);
                     }
                     self.test_answer(op, place, given)?;
                 }
@@ -1842,7 +1841,7 @@ impl<'p> Machine<'p> {
                     place,
                     call,
                     pending,
-                    order,
+                    order: order.map(|order| (Arc::downgrade(&self.line), order.number)),
                 });
                 return;
             }
