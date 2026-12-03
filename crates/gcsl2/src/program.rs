@@ -254,15 +254,26 @@ impl Program {
         sources: &mut SourceMap,
         path: &Path,
     ) -> std::io::Result<Loaded> {
+        Self::file_then(load, sources, path, std::convert::identity)
+    }
+
+    /// Lets a one-shot run evaluate while the checked request and its
+    /// session still live, as when checking and evaluation ran in one scope.
+    pub(crate) fn file_then<T>(
+        load: Load<'_>,
+        sources: &mut SourceMap,
+        path: &Path,
+        finish: impl FnOnce(Loaded) -> T,
+    ) -> std::io::Result<T> {
         let mut session = Session::once(load.files, &load.options, sources);
         let checked = session.file_checked(load.jobs, path, false, load.module_name);
         session.add_files(sources);
-        Ok(Self::from_checked(
-            checked?,
-            sources,
-            session.paths(),
-            load.bindings,
-        ))
+        let mut checked = checked?;
+        let request = checked._request.take();
+        let loaded = Self::from_checked(checked, sources, session.paths(), load.bindings);
+        let result = finish(loaded);
+        drop((request, session));
+        Ok(result)
     }
 
     pub(crate) fn text(load: Load<'_>, sources: &mut SourceMap, name: &str, text: &str) -> Loaded {

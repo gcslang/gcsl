@@ -415,7 +415,7 @@ impl Session {
             externs: checked.externs,
             operations: checked.operations,
             facts: checked.facts,
-            _request: (declared, answers),
+            _request: Some((declared, answers)),
         }
     }
 
@@ -493,10 +493,10 @@ pub(crate) struct FileChecked {
     /// made a run of 3,000 directories 2.5% slower, though it does no more
     /// work, most likely because the program then ran in memory just freed
     /// rather than in new.
-    pub(crate) _request: (
+    pub(crate) _request: Option<(
         Arc<gcsl2_check::Declared>,
         std::collections::HashMap<gcsl2_check::Definition, Arc<gcsl2_check::CheckedDefinition>>,
-    ),
+    )>,
 }
 
 /// The sizes of the strongly connected components of the graph whose

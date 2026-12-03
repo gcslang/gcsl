@@ -176,7 +176,7 @@ pub fn run_file_with(
         jobs,
         bindings: Bindings::standard_with_writers(stdout.clone(), stderr.clone()),
     };
-    Ok(finish(Program::file(load, sources, path)?, stdout, stderr))
+    Program::file_then(load, sources, path, |loaded| finish(loaded, stdout, stderr))
 }
 
 /// What a path is, for a tool deciding how to check it: what
