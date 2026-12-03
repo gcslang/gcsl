@@ -55,14 +55,28 @@ pub struct Marked {
     pub thrown: Option<Arc<crate::EvalError>>,
 }
 
-/// The mark of a distinct type or an enum's member: which type it is, and
-/// its name, as the value's debug form shows it.
+/// The mark of a distinct type or an enum's member, with its name.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Mark {
     /// Which type it is.
     pub id: MarkId,
-    /// The type's name, as in `Version` or `Toolchain::C`.
+    /// The type's name, including the name of its module when known.
     pub shown: Arc<str>,
+}
+
+impl Mark {
+    /// The type's name as the value's debug form shows it.
+    pub fn display_name(&self) -> &str {
+        local_type_name(&self.shown)
+    }
+}
+
+/// Separates the optional module prefix from the name within it.
+pub(crate) fn local_type_name(name: &str) -> &str {
+    match name.split_once(':') {
+        Some((_, name)) if !name.starts_with(':') => name,
+        _ => name,
+    }
 }
 
 /// Which type a mark is of.
@@ -82,6 +96,50 @@ pub enum MarkId {
 }
 
 impl Value {
+    /// Whether a raw value can cross from a host into a graph. Executable
+    /// values and lazy parts travel as graph-owned handles instead.
+    pub fn is_host_value(&self, extern_type: impl Fn(&ExternValue) -> bool) -> bool {
+        let mut values = vec![self];
+        while let Some(value) = values.pop() {
+            let parts = match value {
+                Self::Function(_) | Self::Type(_) => return false,
+                Self::Extern(value) if !extern_type(value) => return false,
+                Self::Marked(marked) => {
+                    if marked.thrown.is_some() {
+                        return false;
+                    }
+                    values.push(&marked.value);
+                    continue;
+                }
+                Self::Object(object) => object.fields(),
+                Self::List(list) => list.items(),
+                _ => continue,
+            };
+            for part in parts {
+                let Some(part) = part.computed() else {
+                    return false;
+                };
+                values.push(part);
+            }
+        }
+        true
+    }
+
+    /// The lazy parts held by this value, without computing them.
+    pub(crate) fn parts(&self) -> Vec<Lazy> {
+        match self {
+            Self::Object(object) => object.fields().to_vec(),
+            Self::List(list) => list.items().to_vec(),
+            Self::Function(function) => {
+                let mut parts = function.outer().to_vec();
+                parts.extend(function.this().cloned());
+                parts
+            }
+            Self::Marked(marked) => marked.value.parts(),
+            _ => Vec::new(),
+        }
+    }
+
     /// The value with its marks taken off: what an operation on it sees.
     pub fn plain(self) -> Value {
         let mut value = self;
@@ -208,7 +266,7 @@ impl Function {
     }
 
     /// Its body, and the fragment the body is in.
-    pub(crate) fn body(&self) -> (FragmentId, BodyId) {
+    pub fn body(&self) -> (FragmentId, BodyId) {
         (self.0.fragment, self.0.body)
     }
 
@@ -367,6 +425,11 @@ impl Drop for ListData {
 }
 
 impl List {
+    /// The item at `index`, without computing it.
+    pub fn lazy_item(&self, index: usize) -> Option<crate::LazyValue> {
+        self.items().get(index).cloned().map(crate::LazyValue)
+    }
+
     pub(crate) fn new(items: impl Into<Box<[Lazy]>>) -> Self {
         Self(Arc::new(ListData {
             items: items.into(),
@@ -419,6 +482,11 @@ impl fmt::Display for Range {
 }
 
 impl Object {
+    /// The field at `index`, without computing it.
+    pub fn lazy_field(&self, index: usize) -> Option<crate::LazyValue> {
+        self.fields().get(index).cloned().map(crate::LazyValue)
+    }
+
     pub(crate) fn new(shape: Arc<Shape>, fields: Box<[Lazy]>) -> Self {
         debug_assert_eq!(shape.fields().len(), fields.len(), "one value per field");
         Self(Arc::new(ObjectData {
@@ -560,7 +628,7 @@ impl fmt::Display for Value {
                 Value::Extern(host) => f.write_str(&host.data().debug())?,
                 // As it is made: `Version{ "1.3" }`, `Rectangle{ width = 3 }`.
                 Value::Marked(marked) => {
-                    f.write_str(&marked.mark.shown)?;
+                    f.write_str(marked.mark.display_name())?;
                     match &marked.value {
                         Value::Object(object) if object.is_empty() => f.write_str("{}")?,
                         Value::Object(_) => pieces.push(Piece::Value(marked.value.clone())),

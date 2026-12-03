@@ -51,7 +51,7 @@ use std::sync::Arc;
 use crate::error::EvalError;
 use crate::eval::{Machine, Needed, Stopped, Strand};
 use crate::graph::Graph;
-use crate::operation::{CallId, Line, RawDemand};
+use crate::operation::{CallId, LazyValue, Line, RawDemand};
 use crate::value::Value;
 
 /// A request into a program's graph: what it computes, and the main line
@@ -86,6 +86,21 @@ pub enum RunStop {
 }
 
 impl Run {
+    /// A run that computes a value of this graph, optionally in full.
+    pub fn for_value(graph: Arc<Graph>, value: LazyValue, complete: bool) -> Self {
+        Self {
+            line: Line::new(),
+            strand: Some(Strand::needing(Needed {
+                lazy: value.0,
+                complete,
+                need: None,
+                calls: 0,
+                below: Default::default(),
+            })),
+            graph,
+        }
+    }
+
     /// A run that computes the value of `graph`'s program in full.
     pub fn new(graph: Arc<Graph>) -> Self {
         Self {

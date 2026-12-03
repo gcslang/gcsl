@@ -247,6 +247,7 @@ impl SlotRef {
 #[derive(Clone, Debug, Default)]
 pub struct Body {
     inputs: u32,
+    definition: Option<Span>,
     initializers: Vec<NodeId>,
     /// The node a function's body gives its result from; see
     /// [`ProgramBuilder::set_entry`].
@@ -286,6 +287,11 @@ pub struct Body {
 }
 
 impl Body {
+    /// The name of the definition with this body, if it has one.
+    pub fn definition(&self) -> Option<Span> {
+        self.definition
+    }
+
     /// How many slots a run of the body has.
     pub fn slot_count(&self) -> usize {
         self.inputs as usize + self.initializers.len()
@@ -1651,6 +1657,15 @@ impl Program {
         &self.operations
     }
 
+    /// Gives an operation the name its host binds it by.
+    ///
+    /// # Panics
+    ///
+    /// If the position is outside the operation table.
+    pub fn name_operation(&mut self, index: usize, name: Arc<str>) {
+        self.operations[index].name = name;
+    }
+
     /// The number of the prelude's `Error`, if the program has one.
     pub fn error_family(&self) -> Option<u64> {
         self.error_family
@@ -2366,6 +2381,11 @@ impl ProgramBuilder {
             "a body's entry is one of its nodes"
         );
         self.bodies[body.index()].entry_node = Some(node);
+    }
+
+    /// Records the source location of a definition with this body.
+    pub fn set_definition(&mut self, body: BodyId, span: Span) {
+        self.bodies[body.index()].definition = Some(span);
     }
 
     /// Makes input `input` of the current body one that can be left out,

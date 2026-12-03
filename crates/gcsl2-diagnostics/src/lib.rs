@@ -34,7 +34,7 @@ impl FileId {
 }
 
 /// A file's name and text.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SourceFile {
     name: String,
     text: Arc<str>,
@@ -53,7 +53,7 @@ impl SourceFile {
 }
 
 /// The source text that spans point into.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct SourceMap {
     files: Vec<SourceFile>,
 }

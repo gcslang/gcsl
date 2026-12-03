@@ -74,6 +74,10 @@ use crate::value::Value;
 /// depends on itself.
 pub struct Graph {
     program: Arc<Program>,
+    entry: OnceLock<Lazy>,
+    /// Values given back by deferred answers. The answer keeps a weak
+    /// reference in case the value depends on the answer itself.
+    returned: Mutex<Vec<Lazy>>,
     /// What answers the program's operations, if anything does.
     issue: Option<Arc<dyn Issue>>,
     /// For each operation, how far each of its arguments is computed
@@ -197,6 +201,8 @@ impl Graph {
     ) -> Self {
         Self {
             issue,
+            entry: OnceLock::new(),
+            returned: Mutex::new(Vec::new()),
             needs,
             calls: Mutex::new(HashMap::new()),
             roots: (0..program.fragment_count())
@@ -227,6 +233,80 @@ impl Graph {
     /// The program.
     pub fn program(&self) -> &Arc<Program> {
         &self.program
+    }
+
+    /// The loaded file's result, which requests into this graph share.
+    pub fn entry(&self) -> crate::LazyValue {
+        crate::LazyValue(self.entry.get_or_init(Lazy::entry).clone())
+    }
+
+    pub(crate) fn retain_returned(&self, value: Lazy) -> crate::lazy::WeakLazy {
+        let weak = value.downgrade();
+        self.returned
+            .lock()
+            .expect("the table of returned values did not panic")
+            .push(value);
+        weak
+    }
+
+    /// The issued calls a value of this graph can reach without forcing it.
+    pub fn dependencies(&self, value: &crate::LazyValue) -> Vec<crate::CallId> {
+        let mut visited = std::collections::HashSet::new();
+        let mut values = vec![value.0.clone()];
+        let mut calls = Vec::new();
+        // Keep visited values alive, so a concurrent run cannot free one
+        // and reuse its address for a value we have yet to see.
+        let mut held = Vec::new();
+        while let Some(value) = values.pop() {
+            if !visited.insert(value.address()) {
+                continue;
+            }
+            if let Some(computed) = value.computed() {
+                values.extend(computed.parts());
+            } else {
+                let mut running = None;
+                match &*value.lock() {
+                    crate::lazy::State::Pending { env, .. } => values.extend(env.iter().cloned()),
+                    crate::lazy::State::Coerce { source, .. } => {
+                        values.extend(source.iter().cloned())
+                    }
+                    crate::lazy::State::Bind { source, object, .. } => {
+                        values.extend(source.iter().cloned());
+                        values.push(object.clone());
+                    }
+                    crate::lazy::State::Call {
+                        function, inputs, ..
+                    } => {
+                        values.extend(function.outer().iter().cloned());
+                        values.extend(function.this().cloned());
+                        values.extend(inputs.iter().flatten().cloned());
+                    }
+                    crate::lazy::State::Operation { args, .. } => {
+                        values.extend(args.iter().map(|arg| arg.0.clone()));
+                    }
+                    crate::lazy::State::Suspended { work, .. } => {
+                        work.dependencies(&mut values, &mut calls)
+                    }
+                    crate::lazy::State::Running { by, .. } => running = Some(*by),
+                    crate::lazy::State::Done => {
+                        values.extend(value.computed().into_iter().flat_map(Value::parts))
+                    }
+                    _ => {}
+                }
+                if let Some(run) = running
+                    && let Some(run) = self.runs().get(&run)
+                {
+                    if let Some(calling) = &run.calling {
+                        calls.push(calling.call);
+                    }
+                    values.extend(run.waits_for.iter().cloned());
+                }
+            }
+            held.push(value);
+        }
+        let mut seen = std::collections::HashSet::new();
+        calls.retain(|call| seen.insert(*call));
+        calls
     }
 
     /// What answers the program's operations, if anything does.

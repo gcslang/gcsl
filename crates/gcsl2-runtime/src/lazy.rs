@@ -71,7 +71,7 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use gcsl2_diagnostics::Span;
 
@@ -105,6 +105,10 @@ pub(crate) struct Steps {
 }
 
 impl Steps {
+    /// Adds the steps that are still held here, without taking them.
+    pub(crate) fn dependencies(&self, values: &mut Vec<Lazy>) {
+        values.extend(self.lock().iter().map(|(step, _)| step.clone()));
+    }
     /// Adds `step`, which the code at `need` needed.
     pub(crate) fn push(&self, step: Lazy, need: Option<Span>) {
         let mut list = self.lock();
@@ -210,6 +214,8 @@ struct Cell {
 }
 
 pub(crate) enum State {
+    /// The result of the loaded file.
+    Entry,
     /// Not computed: slot `slot` of a run of body `body` of `fragment`,
     /// whose initializer computes it reading `env`, the lazy values of the
     /// slots the initializer can read, in the order the body's captures
@@ -306,7 +312,11 @@ impl Drop for State {
                 dismantle(std::mem::take(args).into_iter().map(|arg| arg.0).collect());
             }
             State::Suspended { work, .. } => dismantle(work.take_next()),
-            State::Running { .. } | State::Done | State::Failed(_) | State::Refused(_) => {}
+            State::Entry
+            | State::Running { .. }
+            | State::Done
+            | State::Failed(_)
+            | State::Refused(_) => {}
         }
     }
 }
@@ -338,6 +348,10 @@ impl RunId {
 }
 
 impl Lazy {
+    /// A reference that does not keep this value alive.
+    pub(crate) fn downgrade(&self) -> WeakLazy {
+        WeakLazy(Arc::downgrade(&self.0))
+    }
     fn new(state: State, context: Context, fails: bool) -> Self {
         Self::made(state, OnceLock::new(), context, fails)
     }
@@ -380,6 +394,11 @@ impl Lazy {
     /// that replaces it is made. It is never read.
     pub(crate) fn placeholder() -> Self {
         Self::done(Value::None)
+    }
+
+    /// The loaded file's result, before it is needed.
+    pub(crate) fn entry() -> Self {
+        Self::new(State::Entry, None, true)
     }
 
     /// A value already computed.
@@ -633,6 +652,17 @@ impl Lazy {
     }
 }
 
+/// A reference to a graph-owned value that a pending answer can hold
+/// without forming a reference cycle.
+#[derive(Clone, Debug)]
+pub(crate) struct WeakLazy(Weak<Cell>);
+
+impl WeakLazy {
+    pub(crate) fn upgrade(&self) -> Option<Lazy> {
+        self.0.upgrade().map(Lazy)
+    }
+}
+
 #[cfg(any(test, feature = "count-cells"))]
 impl Drop for Cell {
     fn drop(&mut self) {
@@ -646,6 +676,7 @@ impl fmt::Debug for Lazy {
             return write!(f, "Lazy({value:?})");
         }
         match self.0.state.try_lock().as_deref() {
+            Ok(State::Entry) => f.write_str("Lazy(entry)"),
             Ok(State::Done) => f.write_str("Lazy(done)"),
             Ok(State::Pending { slot, .. }) => write!(f, "Lazy(pending {slot:?})"),
             Ok(State::Coerce { .. }) => f.write_str("Lazy(converting)"),
@@ -692,7 +723,11 @@ pub(crate) fn dismantle(mut values: Vec<Lazy>) {
                 values.extend(std::mem::take(args).into_iter().map(|arg| arg.0));
             }
             State::Suspended { work, .. } => values.extend(work.take_next()),
-            State::Done | State::Running { .. } | State::Failed(_) | State::Refused(_) => {}
+            State::Entry
+            | State::Done
+            | State::Running { .. }
+            | State::Failed(_)
+            | State::Refused(_) => {}
         }
     }
 }

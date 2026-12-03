@@ -131,6 +131,8 @@ pub enum ErrorKind {
         /// The operation, as a host binds it.
         operation: Arc<str>,
     },
+    /// A host tried to use a value or failure from another program.
+    ForeignValue,
 }
 
 impl ErrorKind {
@@ -144,6 +146,7 @@ impl ErrorKind {
                 | ErrorKind::Arith(ArithError::IntTooLarge)
                 | ErrorKind::BrokeDeclaration { .. }
                 | ErrorKind::NoHost { .. }
+                | ErrorKind::ForeignValue
         )
     }
 
@@ -161,7 +164,8 @@ impl ErrorKind {
             ErrorKind::CallTooDeep
             | ErrorKind::Thrown
             | ErrorKind::BrokeDeclaration { .. }
-            | ErrorKind::NoHost { .. } => return None,
+            | ErrorKind::NoHost { .. }
+            | ErrorKind::ForeignValue => return None,
             ErrorKind::Arith(ArithError::IntTooLarge) => return None,
             ErrorKind::DependsOnItself => ("DependsOnItself", Vec::new()),
             ErrorKind::Arith(ArithError::DivisionByZero) => ("DivisionByZero", Vec::new()),
@@ -470,6 +474,12 @@ impl EvalError {
             }
             ErrorKind::NoHost { operation } => {
                 return error(&format!("no host performs `{operation}`"), "this calls it");
+            }
+            ErrorKind::ForeignValue => {
+                return error(
+                    "a host used a value from another program",
+                    "while evaluating this",
+                );
             }
         };
         match arith {

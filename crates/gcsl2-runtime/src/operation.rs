@@ -56,7 +56,7 @@ use gcsl2_diagnostics::Span;
 use crate::error::{EvalError, TraceStep};
 use crate::ir::{OpId, Operation};
 use crate::key::Key;
-use crate::lazy::{Lazy, Steps};
+use crate::lazy::{Lazy, Steps, WeakLazy};
 use crate::value::{MarkId, Value};
 
 /// What answers a program's operations: the host, as the runtime sees it.
@@ -87,6 +87,8 @@ pub enum Need {
 pub enum RawAnswer {
     /// The call's result.
     Value(Value),
+    /// A lazy result already in this graph.
+    Handle(LazyValue),
     /// A member of `Error`, which the call throws.
     Error(Value),
     /// A failure of this program, as a run of the host's own gives it, such
@@ -155,6 +157,11 @@ impl fmt::Debug for Pending {
 }
 
 impl Fulfil {
+    /// Gives a lazy result of the same graph.
+    pub fn handle(self, graph: &crate::Graph, value: LazyValue) {
+        self.0
+            .settle(Some(Given::Handle(graph.retain_returned(value.0))));
+    }
     /// Gives the result: the call's value.
     pub fn value(self, value: Value) {
         self.0.settle(Some(Given::Value(value)));
@@ -180,6 +187,8 @@ impl Fulfil {
 pub(crate) enum Given {
     /// The call's value.
     Value(Value),
+    /// A lazy result already in the graph.
+    Handle(WeakLazy),
     /// A member of `Error`, which the call throws.
     Error(Value),
     /// A failure, which the call fails with.
@@ -262,6 +271,8 @@ impl Settle {
 pub struct RawDemand {
     /// The call.
     pub call: CallId,
+    /// Where the operation was called.
+    pub place: Span,
     /// What needed its result, innermost first: the steps a failure there
     /// would have in its trace.
     pub chain: Vec<TraceStep>,
@@ -286,6 +297,7 @@ impl fmt::Debug for RawDemand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RawDemand")
             .field("call", &self.call)
+            .field("place", &self.place)
             .field("chain", &self.chain)
             .field("settled", &self.is_settled())
             .finish()
@@ -348,6 +360,11 @@ impl RawCall<'_> {
 pub struct LazyValue(pub(crate) Lazy);
 
 impl LazyValue {
+    /// Wraps a value already computed.
+    pub fn computed(value: Value) -> Self {
+        Self(Lazy::done(value))
+    }
+
     /// Its value, if it has been computed.
     pub fn value(&self) -> Option<Value> {
         self.0.value()
@@ -841,6 +858,7 @@ pub(crate) mod tests {
             for (fulfil, answer) in kept {
                 match answer {
                     RawAnswer::Value(value) => fulfil.value(value),
+                    RawAnswer::Handle(_) => unreachable!("the tests' hosts give raw values"),
                     RawAnswer::Error(error) => fulfil.error(error),
                     RawAnswer::Failure(failure) => fulfil.failure(failure),
                     RawAnswer::Pending(_) => unreachable!("the tests' hosts answer at once"),

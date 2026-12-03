@@ -16,7 +16,7 @@ use crate::value::Mark;
 ///
 /// It must be safe to share between threads, and must never change, since
 /// values never do.
-pub trait HostData: Send + Sync + 'static {
+pub trait HostData: Send + Sync + std::any::Any {
     /// Which thing it is. Two values the host regards as the same thing
     /// must give the same identity, in every process: the language treats
     /// them as equal, and as one key.

@@ -1153,7 +1153,7 @@ impl CodeIdentities {
             }
             RtType::Named(named) => {
                 frame.out.push(14);
-                text(&mut frame.out, &named.name);
+                text(&mut frame.out, &self.program.type_def(named.def).name);
                 number(&mut frame.out, named.args.len());
                 for arg in &named.args {
                     self.rt_type(frame, arg);
@@ -1369,6 +1369,7 @@ impl CodeIdentities {
                 out.push(10);
                 text(out, operation);
             }
+            ErrorKind::ForeignValue => out.push(11),
         }
     }
 }

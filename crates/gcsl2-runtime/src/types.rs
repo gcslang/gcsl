@@ -121,7 +121,7 @@ pub struct RtImplicit {
     pub family: u32,
     /// Its mark.
     pub mark: MarkId,
-    /// Its name, as in `Problem::NoPort`.
+    /// Its name, including the module when known.
     pub name: Arc<str>,
     /// The type of its payload.
     pub payload: RtType,
@@ -130,7 +130,7 @@ pub struct RtImplicit {
 /// A type declaration in the program's table.
 #[derive(Clone, Debug)]
 pub struct TypeDef {
-    /// Its name, as it is written.
+    /// Its name, including the module when known.
     pub name: Arc<str>,
     /// What kind of type it declares.
     pub kind: TypeDefKind,
@@ -555,7 +555,7 @@ impl fmt::Display for RtType {
                 f.write_str(&named.name)?;
                 write_args(f, &named.args)
             }
-            RtType::Implicit(member) => f.write_str(&member.name),
+            RtType::Implicit(member) => f.write_str(crate::value::local_type_name(&member.name)),
             RtType::Type(inner) if matches!(**inner, RtType::Any) => f.write_str("Type"),
             RtType::Type(inner) => write!(f, "Type<{inner}>"),
             RtType::Exact(inner) => write!(f, "typeof {inner}"),

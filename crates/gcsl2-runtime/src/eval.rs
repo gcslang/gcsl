@@ -261,6 +261,8 @@ enum Task {
     /// Go back to running in this context, after computing a value made
     /// in another.
     Restore(Context),
+    /// Wait for the file's ordered steps before publishing its result.
+    EndEntry(Box<crate::lazy::Steps>),
     /// Finish a `try` whose result is on the top of the value stack, and
     /// which has settled it, once the steps it waits for have finished. A
     /// failure that unwinds to this is caught here if it is this `try`'s.
@@ -286,6 +288,8 @@ enum Task {
     Rethrow(Arc<EvalError>, Context),
     /// Push a lazy value, after computing it if it has not been.
     Force(Lazy),
+    /// Check an answer given as a handle after its own value is known.
+    TestHandleAnswer(OpId, Span),
     /// Push a lazy value whose work was set aside, after taking the work
     /// up: the top task of a piece of work cut from a strand, which needs
     /// the value above it. The code at the span, if one is given, needed
@@ -604,6 +608,35 @@ pub(crate) struct Strand {
 }
 
 impl Strand {
+    /// Adds the values and outstanding calls held by suspended work.
+    pub(crate) fn dependencies(&self, values: &mut Vec<Lazy>, calls: &mut Vec<CallId>) {
+        for env in &self.envs {
+            values.extend(env.values.iter().cloned());
+        }
+        for value in &self.values {
+            values.extend(value.parts());
+        }
+        for task in &self.tasks {
+            match task {
+                Task::Receive { call, pending, .. } => match pending.answer() {
+                    None => calls.push(*call),
+                    Some(Given::Handle(value)) => values.extend(value.upgrade()),
+                    _ => {}
+                },
+                Task::Force(value)
+                | Task::Resume(value, ..)
+                | Task::Look(value, _)
+                | Task::CompleteLazy(value) => values.push(value.clone()),
+                Task::EndEntry(steps) => steps.dependencies(values),
+                Task::TryEnd(frame) => frame.activation.steps().dependencies(values),
+                Task::Unwinding(unwinding) => {
+                    unwinding.frame.activation.steps().dependencies(values)
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Takes out the lazy values it holds that hold the rest of a chain:
     /// the value its top task needs next, if it is work cut from a strand
     /// that needs the value above it, the slots its code reads, and the
@@ -1068,6 +1101,15 @@ impl<'p> Machine<'p> {
                     record(&mut error, TraceStep::Call(span));
                 }
                 Task::Restore(context) => self.context = context,
+                Task::EndEntry(steps) if !error.is_abort() => {
+                    let steps = steps.take();
+                    if !steps.is_empty() {
+                        self.tasks
+                            .push(Task::Rethrow(Arc::new(error), context.clone()));
+                        self.await_steps(steps);
+                        return Ok(());
+                    }
+                }
                 // A step set aside that a `try` waited for failed: the
                 // failure the `try` was reached by first is let go, since
                 // the step's came before it.
@@ -1416,6 +1458,11 @@ impl<'p> Machine<'p> {
                 }
             }
             Task::Force(lazy) => self.force(&lazy),
+            Task::EndEntry(steps) => self.await_steps(steps.take()),
+            Task::TestHandleAnswer(op, place) => {
+                let value = self.pop();
+                self.test_answer(op, place, Given::Value(value))?;
+            }
             Task::Discard => {
                 self.pop();
             }
@@ -1439,7 +1486,7 @@ impl<'p> Machine<'p> {
                     if let Some((line, number)) = order
                         && let Some(line) = line.upgrade()
                     {
-                        let failed = !matches!(given, Given::Value(_));
+                        let failed = !matches!(given, Given::Value(_) | Given::Handle(_));
                         line.received(number, failed);
                     }
                     self.test_answer(op, place, given)?;
@@ -1450,6 +1497,7 @@ impl<'p> Machine<'p> {
                 None => {
                     let demand = RawDemand {
                         call,
+                        place,
                         chain: chain(&self.tasks, &self.below, place),
                         settle: pending.settle().clone(),
                     };
@@ -1822,6 +1870,10 @@ impl<'p> Machine<'p> {
         returned.settle(None);
         let answer = match answer {
             RawAnswer::Value(value) => Given::Value(value),
+            RawAnswer::Handle(value) => {
+                self.test_handle_answer(op, place, &value.0);
+                return;
+            }
             RawAnswer::Error(error) => Given::Error(error),
             RawAnswer::Failure(failure) => Given::Failure(failure),
             // Received as the next task. If it is not given yet, the
@@ -1835,6 +1887,7 @@ impl<'p> Machine<'p> {
                 if !pending.is_settled() {
                     self.stopping = Some(RawDemand {
                         call,
+                        place,
                         chain: chain(&self.tasks, &self.below, place),
                         settle: pending.settle().clone(),
                     });
@@ -1890,6 +1943,13 @@ impl<'p> Machine<'p> {
         let throws = || RtType::union(operation.throws.clone());
         let (value, ty, error, failure) = match answer {
             Given::Value(value) => (value, operation.result.clone(), false, None),
+            Given::Handle(value) => {
+                let value = value
+                    .upgrade()
+                    .ok_or_else(|| EvalError::new(ErrorKind::ForeignValue, place))?;
+                self.test_handle_answer(op, place, &value);
+                return Ok(());
+            }
             Given::Error(error) => (error, throws(), true, None),
             Given::Failure(failure) => match failure.error.as_deref().cloned() {
                 Some(error) => (error, throws(), true, Some(Box::new(failure))),
@@ -1909,6 +1969,11 @@ impl<'p> Machine<'p> {
         };
         self.test_type(Box::new(testing));
         Ok(())
+    }
+
+    fn test_handle_answer(&mut self, op: OpId, place: Span, value: &Lazy) {
+        self.tasks.push(Task::TestHandleAnswer(op, place));
+        self.force_at(value, Some(place));
     }
 
     /// Goes on after the host answered a call of `op`, written at `place`:
@@ -2389,6 +2454,18 @@ impl<'p> Machine<'p> {
         }
         let mut state = lazy.lock();
         match &mut *state {
+            State::Entry => {
+                let fragment = self.program.entry();
+                let root = self.program.root();
+                let span = self.program.fragment(fragment).node(root).span;
+                *state = State::running(span, self.run);
+                drop(state);
+                self.begin_computing(lazy, need);
+                self.tasks.push(Task::EndEntry(Box::default()));
+                self.tasks.push(Task::Leave);
+                self.tasks.push(Task::Eval(root));
+                self.envs.push(self.graph.root(fragment));
+            }
             // Computed since it was looked at above.
             State::Done => {
                 drop(state);
@@ -2533,6 +2610,7 @@ impl<'p> Machine<'p> {
                             let chain = chain_of(place, steps.chain(self.below.steps()));
                             self.stopping = Some(RawDemand {
                                 call,
+                                place,
                                 chain,
                                 settle,
                             });
@@ -2576,6 +2654,7 @@ impl<'p> Machine<'p> {
                         self.tasks.push(Task::Resume(lazy.clone(), need, self.step));
                         self.stopping = Some(RawDemand {
                             call: calling.call,
+                            place: calling.place,
                             chain: chain(&self.tasks, &self.below, calling.place),
                             settle: calling.settle,
                         });
@@ -3850,7 +3929,13 @@ impl Machine<'_> {
         self.values.push(Value::None);
         match catcher(step.context()).cloned() {
             Some(activation) => activation.steps().push(step, need),
-            None => self.line.steps().push(step, need),
+            None => {
+                let steps = self.tasks.iter().rev().find_map(|task| match task {
+                    Task::EndEntry(steps) => Some(steps.as_ref()),
+                    _ => None,
+                });
+                steps.unwrap_or_else(|| self.line.steps()).push(step, need);
+            }
         }
     }
 
