@@ -2662,7 +2662,9 @@ impl Parser<'_> {
             self.bump();
             let next_member = self.line_break_before()
                 && (self.current() == K::FnKw
-                    || (self.current() == K::Ident && self.current_text() == "static"));
+                    || (self.current() == K::Ident
+                        && self.current_text() == "static"
+                        && (self.nth(1) == K::FnKw || self.nth(1).is_name())));
             let value = if next_member {
                 None
             } else {

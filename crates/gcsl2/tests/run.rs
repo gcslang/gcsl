@@ -131,6 +131,10 @@ fn a_static_declaration_recovers_at_the_next_member() {
         "{diagnostic}"
     );
     assert!(!diagnostic.contains("has no method `good`"), "{diagnostic}");
+    assert_eq!(
+        value("let static = 2\nimpl Int {\n    static n =\n        static\n}\nInt.n"),
+        "2"
+    );
 }
 
 /// The program's streams and value, as separate parts of the result.
