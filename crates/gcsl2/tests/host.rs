@@ -1,5 +1,6 @@
 //! Requests made by hosts through the public interface.
 
+use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -55,6 +56,153 @@ fn fields(program: &Program) -> Vec<(gcsl2::Key, Handle)> {
 
 fn int(value: i64) -> Value {
     Value::Int(Int::from(value))
+}
+
+#[test]
+fn debug_without_a_host_leaves_the_argument_lazy() {
+    let mut deferred = Bindings::new();
+    deferred.defer_all();
+    for bindings in [Bindings::nothing(), deferred] {
+        let program = program(Program::load_text(
+            load(bindings),
+            "input.gcsls",
+            "extern fn expensive(): Int\ndebug({ first = 7; later = expensive() })",
+        ));
+        let values = fields(&program);
+        let first = finished(&mut program.request(Want::Look(values[0].1.clone()))).unwrap();
+        assert_eq!(integer(&first), 7);
+        assert_eq!(
+            waiting(&mut program.request(Want::Complete(program.root()))).len(),
+            1
+        );
+    }
+    let program = program(Program::load_text(
+        load(Bindings::new()),
+        "input.gcsls",
+        "debug(7)",
+    ));
+    assert_eq!(
+        integer(&finished(&mut program.request(Want::Complete(program.root()))).unwrap()),
+        7
+    );
+}
+
+const REPLACEMENT_IO: &str = r#"
+type Writer = trait { fn write(text: String) -> {} }
+extern type Handle
+impl Writer for Handle { extern fn write(text: String) -> {} throws Error::Io }
+stdout: Handle = standardHandle(2)
+stderr: Handle = standardHandle(1)
+let extern fn standardHandle(descriptor: Int): Handle
+type Error::Io = { path: String; reason: String }
+"#;
+
+#[test]
+fn a_host_can_replace_io_for_the_program_and_the_prelude() {
+    let host = MemoryHost::new()
+        .with_file("/replacement/mod.gcsl", REPLACEMENT_IO)
+        .with_standard_replacement("io", "/replacement");
+    let outcome = gcsl2::run_file(
+        &mut SourceMap::new(),
+        Arc::new(host.with_file(
+            "/input.gcsls",
+            "import \"io\"\nprint(\"out\")\nprint(\"explicit\", to = io.stdout)\neprint(\"err\")",
+        )),
+        &Options::new(),
+        Path::new("/input.gcsls"),
+    )
+    .unwrap();
+    assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+    assert!(outcome.succeeded());
+    assert_eq!(outcome.stdout, "err\n");
+    assert_eq!(outcome.stderr, "out\nexplicit\n");
+}
+
+#[test]
+fn a_standard_replacement_may_strengthen_an_operation() {
+    let files = MemoryHost::new()
+        .with_file(
+            "/replacement/mod.gcsl",
+            REPLACEMENT_IO.replace("-> {} throws Error::Io", ": {}"),
+        )
+        .with_standard_replacement("io", "/replacement");
+    let mut bindings = Bindings::standard_with_writers(io::sink(), io::sink());
+    bindings.function("io:Handle.write", |_: Handle, _: String| ());
+    let loaded = Program::load_text(
+        Load {
+            files: Arc::new(files),
+            ..load(bindings)
+        },
+        "input.gcsls",
+        "import \"io\"\nfn log(): {} { io.stdout.write(\"message\") }\nlog()",
+    );
+    let program = program(loaded);
+    finished(&mut program.request(Want::Complete(program.root()))).unwrap();
+}
+
+#[test]
+fn a_standard_replacement_must_keep_the_standard_signatures() {
+    for (source, name) in [
+        (
+            REPLACEMENT_IO.replace("stderr: Handle = standardHandle(1)", ""),
+            "stderr",
+        ),
+        (REPLACEMENT_IO.replace("stdout: Handle = standardHandle(2)", "stdout = 2"), "stdout"),
+        (REPLACEMENT_IO.replace("; reason: String", ""), "Error::Io"),
+        (REPLACEMENT_IO.replace("let extern fn standardHandle(descriptor: Int): Handle", "let extern fn standardHandle(descriptor: Int): Handle\ntype Error::New = { reason: String }").replace("throws Error::Io", "throws Error::Io | Error::New"), "Handle.write"),
+    ] {
+        let files = MemoryHost::new()
+            .with_file("/replacement/mod.gcsl", source)
+            .with_standard_replacement("io", "/replacement");
+        let loaded = Program::load_text(Load { files: Arc::new(files), ..load(Bindings::nothing()) }, "input.gcsls", "import \"io\"\nio");
+        assert!(loaded.program.is_none(), "accepted change to `{name}`");
+        assert!(loaded.diagnostics.iter().any(|d| d.message.contains("replacement") && d.message.contains(name)), "{:?}", loaded.diagnostics);
+    }
+}
+
+#[test]
+fn a_host_module_named_io_must_be_declared_a_replacement() {
+    let files = MemoryHost::new()
+        .with_file("/local/mod.gcsl", "n = 7")
+        .with_module("io", "/local");
+    let loaded = Program::load_text(
+        Load {
+            files: Arc::new(files),
+            ..load(Bindings::nothing())
+        },
+        "input.gcsls",
+        "import \"io\"\nio",
+    );
+    assert!(loaded.program.is_none());
+    assert!(
+        loaded
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("conflicts with a standard module"))
+    );
+}
+
+#[test]
+fn a_standard_writer_failure_is_caught_as_an_io_error() {
+    struct Broken;
+    impl Write for Broken {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("stream unavailable"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let program = program(Program::load_text(
+        load(Bindings::standard_with_writers(Broken, io::sink())),
+        "input.gcsls",
+        "try print(\"hello\") catch err { else => err }",
+    ));
+    let value = finished(&mut program.request(Want::Complete(program.root()))).unwrap();
+    let Some(View::Marked { ty, .. }) = value.view() else {
+        panic!("expected Error::Io");
+    };
+    assert!(ty.shown.ends_with("Error::Io"));
 }
 
 fn message_error() -> Value {

@@ -28,6 +28,79 @@ fn run_prints_the_value() {
 }
 
 #[test]
+fn run_prints_before_a_failure_on_the_process_streams() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("run_prints_before_failure");
+    write_tree(
+        &dir,
+        &[(
+            "script.gcsls",
+            r#"print("first", end = " ")
+eprint("second")
+fn fail() -> {} { throw "stopped" }
+fail()
+print("unreachable")
+"#,
+        )],
+    );
+    let path = dir.join("combined");
+    let stream = std::fs::File::create(&path).unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_gcsl2"))
+        .arg("run")
+        .arg("--color=never")
+        .arg(dir.join("script.gcsls"))
+        .stdout(stream.try_clone().unwrap())
+        .stderr(stream)
+        .status()
+        .unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(status.code(), Some(1));
+    assert!(text.starts_with("first second\nerror:"), "{text}");
+    assert!(text.contains("stopped"), "{text}");
+    assert!(!text.contains("unreachable"), "{text}");
+}
+
+#[test]
+fn run_binds_print_in_eval_and_on_standard_input() {
+    let text = "print(\"stream\")\n21\n";
+    let eval = gcsl2(&["run", "-e", text]);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_gcsl2"))
+        .args(["run", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+    let input = child.wait_with_output().unwrap();
+    for output in [eval, input] {
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(stdout(&output), "stream\n21\n");
+        assert!(output.stderr.is_empty());
+    }
+}
+
+#[test]
+fn run_reports_an_unbound_operation_before_running_the_program() {
+    let output = gcsl2(&[
+        "run",
+        "--color=never",
+        "-e",
+        "extern fn custom() -> {}\nprint(\"would print\")\ncustom()",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let text = stderr(&output);
+    assert!(text.contains("no host performs `:custom`"), "{text}");
+    assert!(text.contains("<program>:3:1"), "{text}");
+}
+
+#[test]
 fn run_prints_a_string_in_quotes() {
     let output = gcsl2(&["run", "-e", r#""say \"hi\"""#]);
     assert!(output.status.success(), "{output:?}");
