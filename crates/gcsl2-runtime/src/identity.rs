@@ -272,6 +272,9 @@ impl CodeIdentities {
             return *found;
         }
         let mut stack = vec![self.frame(item)];
+        // Most recipes do not descend into another item. Use an index
+        // for deep searches so checking back edges stays linear.
+        let mut active: Option<HashMap<Item, usize>> = None;
         // The identity of a thing just found, which the frame below refers
         // to, if it was not kept.
         let mut done: Option<(Item, [u8; 16])> = None;
@@ -279,6 +282,9 @@ impl CodeIdentities {
             let top = stack.len() - 1;
             let Some(work) = stack[top].work.pop() else {
                 let frame = stack.pop().expect("the top is there");
+                if let Some(active) = &mut active {
+                    active.remove(&frame.item);
+                }
                 let hash = fnv1a_128(&frame.out);
                 // It refers to nothing found before it, so it is the same
                 // wherever a search for it begins.
@@ -304,7 +310,10 @@ impl CodeIdentities {
                         let out = &mut stack[top].out;
                         out.push(b'r');
                         out.extend_from_slice(&hash);
-                    } else if let Some(at) = stack.iter().position(|frame| frame.item == item) {
+                    } else if let Some(at) = match &active {
+                        Some(active) => active.get(&item).copied(),
+                        None => stack.iter().position(|frame| frame.item == item),
+                    } {
                         let frame = &mut stack[top];
                         frame.out.push(b'b');
                         number(&mut frame.out, top - at);
@@ -312,6 +321,18 @@ impl CodeIdentities {
                     } else {
                         stack[top].work.push(Work::Item(item));
                         let frame = self.frame(item);
+                        if active.is_none() && stack.len() == 32 {
+                            active = Some(
+                                stack
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(at, frame)| (frame.item, at))
+                                    .collect(),
+                            );
+                        }
+                        if let Some(active) = &mut active {
+                            active.insert(item, stack.len());
+                        }
                         stack.push(frame);
                     }
                 }
