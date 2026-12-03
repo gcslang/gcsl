@@ -29,14 +29,11 @@ source. The host supplies the count in the bound callback.
 use std::sync::Arc;
 
 use gcsl2::{
-    Answer, Bindings, Int, Load, MemoryHost, OperationCall, Options,
-    Program, Sequential, Stop, Value, View, Want,
+    Bindings, Load, MemoryHost, Options, Program, Sequential, Stop, View, Want,
 };
 
 let mut bindings = Bindings::new();
-bindings.operation("inventory:processorCount", |_: &OperationCall<'_>| {
-    Answer::Value(Value::Int(Int::from(8)))
-});
+bindings.function("inventory:processorCount", || 8_i64);
 
 let loaded = Program::load_text(
     Load {
@@ -61,9 +58,19 @@ assert_eq!(count.to_i64(), Some(8));
 ```
 
 Read `Loaded::diagnostics` with `Loaded::sources` to show problems in
-the source. Loading reports a missing implementation at each use of the
-operation, including uses that a request might never reach. An unused
-operation can stay unbound.
+the source. Loading checks the Rust function's argument and result
+types against the declaration. It also reports a missing implementation
+at each use of the operation. An unused operation can stay unbound.
+
+A typed function can take up to eight GCSL arguments. Use a Rust
+`String` for a string or an `i64` for an integer within its range. Use
+`Vec<T>` for a list, `BTreeMap<String, T>` for an object of string keys,
+and `Option<T>` for an optional value. The request prepares only what
+each conversion needs. For example, a `Vec<Handle>` gives you the list's
+items so you can request individual ones later.
+
+Bind a raw `Operation` with `Bindings::operation` when the callback
+needs direct control over handles and answer conversion.
 
 ## Request a value
 
@@ -78,10 +85,12 @@ gives the fields as handles. Request only the fields you need.
 
 ## Answer an operation
 
-A callback can give a value, throw an error declared by the operation,
-or return a pending result. Use `OperationCall::pending` to obtain the
-pending answer and its `Fulfil`. Keep the `Fulfil` until the work is
-ready. It can give the answer once, from any thread.
+A typed callback can give a value, return a declared error through
+`Result<T, E>` and `IntoError`, or return a pending result. Add
+`&OperationCall` as its first parameter to read the source location or
+create a pending answer. Keep the `Fulfil` from
+`OperationCall::pending` until the work is ready. It can give the answer
+once, from any thread.
 
 A request that needs a pending result returns `Stop::Waiting`. Each
 demand gives the call's identifier and its place in the source.
@@ -94,6 +103,22 @@ perform the work in order. After a stop, `Request::overtaken` gives the
 calls that an earlier failure overtook on that request's line. Skip
 those calls.
 
+## Run a callable from the host
+
+Accept a `Callable` argument to run GCSL code from a callback.
+`Want::Call` takes the callable and a vector of argument handles and
+requests one level of the result. Use `Program::handle` to turn a Rust
+value converted to `Value` into an argument.
+
+Declare a callable parameter `escaping` if the host needs to keep it.
+`OperationCall::keep` gives the host a callable it can run later. For a
+call-only parameter, run the request while its callback is active.
+
+Use `Program::make` with the declaration's name and payload to make an
+unsealed distinct type or error member. For an `extern type`, bind its
+Rust data type with `Bindings::extern_type` and pass its data in an
+`Arc`. The typed conversion uses that binding to wrap the data.
+
 ## Inspect a program without performing operations
 
 Load with `Bindings::nothing()` to leave every operation's answer
@@ -104,3 +129,5 @@ the call in the source.
 Use `Bindings::defer_all` to combine callbacks for operations you can
 answer with pending answers for the others. `Demand::deferred_call`
 gives the arguments and operation of an unbound call for inspection.
+Use `Demand::take_fulfil` to take the once-only answer token when you
+are ready to perform the call.
