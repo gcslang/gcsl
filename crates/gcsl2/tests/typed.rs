@@ -414,16 +414,18 @@ fn the_vm_host_runs_escaping_bodies_and_forwards_their_values_and_failures() {
                 .map_err(|_| BootFailed(image))
         };
         let jobs = VmJobs::default();
-        let compile_jobs = jobs.clone();
+        // The driver owns the queue. A queued request can own the program
+        // and its bindings while the driver waits for a demand.
+        let compile_jobs = Arc::downgrade(&jobs);
         let compile = move |call: &OperationCall<'_>, source: String| -> Pending {
             let (pending, fulfil) = call.pending();
-            compile_jobs.lock().unwrap().insert(
+            compile_jobs.upgrade().unwrap().lock().unwrap().insert(
                 call.id(),
                 Box::new(move || fulfil.value(format!("{source}.img"))),
             );
             pending
         };
-        let sealed_jobs = jobs.clone();
+        let sealed_jobs = Arc::downgrade(&jobs);
         let sealed = move |call: &OperationCall<'_>, body: Callable| -> Pending {
             assert!(call.keep(0).is_ok());
             let (pending, fulfil) = call.pending();
@@ -431,8 +433,8 @@ fn the_vm_host_runs_escaping_bodies_and_forwards_their_values_and_failures() {
                 callable: body,
                 args: vec![],
             });
-            let jobs = Arc::downgrade(&sealed_jobs);
-            sealed_jobs.lock().unwrap().insert(
+            let jobs = sealed_jobs.clone();
+            sealed_jobs.upgrade().unwrap().lock().unwrap().insert(
                 call.id(),
                 Box::new(move || match drive_vm(request, &jobs.upgrade().unwrap()) {
                     Ok(value) => fulfil.handle(value),
