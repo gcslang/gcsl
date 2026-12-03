@@ -82,6 +82,9 @@ primitives! {
     StringIndent: "stringIndent"(StringType, StringType) -> StringType, &[], text::indent;
     /// Lines separated by LF or CRLF.
     StringLines: "stringLines"(StringType) -> list(StringType), &[], text::lines;
+    /// The pieces separated by a literal separator or runs of Unicode whitespace.
+    StringSplit: "stringSplit"(StringType, optional(StringType), optional(IntType)) -> list(StringType),
+        &[], text::split;
     /// The Unicode scalar values of the characters.
     StringCodePoints: "stringCodePoints"(StringType) -> list(IntType), &[], text::code_points;
     /// Text made of valid Unicode scalar values.

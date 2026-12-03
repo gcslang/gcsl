@@ -58,6 +58,23 @@ An empty fill throws the same error when padding is needed. Repetition
 and padding throw that error when the result exceeds the runtime's
 expansion limit.
 
+## Splitting strings
+
+`split(separator = none, limit = none)` gives a list of pieces. Without a
+separator, it splits at runs of Unicode whitespace and skips empty pieces.
+With a separator, it keeps empty pieces, including at the ends of the string.
+The limit is the most pieces to give. The last piece keeps the rest of the
+string, starting at the next non-whitespace character for a whitespace
+split. A limit of one gives the whole string as a single piece.
+
+| Example | Gives |
+| --- | --- |
+| `"a,b,c".split(",", limit = 2)` | `["a", "b,c"]` |
+| `"a  b  c".split(limit = 2)` | `["a", "b  c"]` |
+| `",a,,b,".split(",")` | `["", "a", "", "b", ""]` |
+
+An empty separator or a limit below one throws `Error::InvalidArgument`.
+
 ## Lines and code points
 
 | Method | Result | Example | Gives |

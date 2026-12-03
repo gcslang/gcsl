@@ -819,6 +819,7 @@ fn bundled_methods_offer_signatures_and_documentation_without_a_call() {
         "padEnd",
         "indent",
         "reverse",
+        "split",
         "lines",
         "codePoints",
         "compare",
@@ -834,6 +835,16 @@ fn bundled_methods_offer_signatures_and_documentation_without_a_call() {
     assert_eq!(replace.params[2].default.as_deref(), Some("none"));
     assert_eq!(
         &*replace.throws.as_ref().unwrap().errors,
+        "Error::InvalidArgument"
+    );
+    let split = named(&strings, "split").signature.as_ref().unwrap();
+    assert_eq!(&*split.result.full, "List<String>");
+    assert_eq!(split.params[0].name.as_deref(), Some("separator"));
+    assert_eq!(split.params[0].default.as_deref(), Some("none"));
+    assert_eq!(split.params[1].name.as_deref(), Some("limit"));
+    assert_eq!(split.params[1].default.as_deref(), Some("none"));
+    assert_eq!(
+        &*split.throws.as_ref().unwrap().errors,
         "Error::InvalidArgument"
     );
 

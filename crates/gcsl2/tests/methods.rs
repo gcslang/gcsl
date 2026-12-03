@@ -101,6 +101,48 @@ fn trimming_uses_a_set_of_code_points_or_unicode_whitespace() {
 }
 
 #[test]
+fn splitting_keeps_empty_parts_and_the_remainder_after_a_separator() {
+    cases(&[
+        (
+            r#"["a,b,c".split(",", limit = 2), ",a,,b,".split(","), "".split(","), "a,b".split(",", limit = 1)]"#,
+            r#"[["a", "b,c"], ["", "a", "", "b", ""], [""], ["a,b"]]"#,
+        ),
+        (
+            r#"["α🙂é🙂β".split("🙂", limit = 2), "aaa".split("aa"), "a,b".split(separator = ",", limit = 10 ** 30)]"#,
+            r#"[["α", "é🙂β"], ["", "a"], ["a", "b"]]"#,
+        ),
+    ]);
+}
+
+#[test]
+fn splitting_on_whitespace_keeps_the_capped_tail_as_written() {
+    cases(&[
+        (
+            r#"["a  b  c".split(limit = 2), " \u{2003}é\t🙂  \n".split(), " \t ".split(), "".split()]"#,
+            r#"[["a", "b  c"], ["é", "🙂"], [], []]"#,
+        ),
+        (
+            r#"["  a  b \t".split(limit = 2), "  a  b \t".split(limit = 3), "  a  b \t".split(limit = 1), "".split(limit = 1)]"#,
+            r#"[["a", "b \t"], ["a", "b"], ["  a  b \t"], [""]]"#,
+        ),
+    ]);
+}
+
+#[test]
+fn splitting_reports_invalid_separators_and_limits() {
+    cases(&[(
+        r#"
+fn problem(separator: String?, limit: Int?): String {
+    try { "x".split(separator, limit = limit).len().toString() }
+    catch err { Error::InvalidArgument => err.parameter }
+}
+[problem("", 1), problem(",", 0), problem(none, -1)]
+"#,
+        r#"["separator", "limit", "limit"]"#,
+    )]);
+}
+
+#[test]
 fn numbers_keep_their_types_and_round_at_the_documented_boundaries() {
     cases(&[
         (
@@ -262,7 +304,7 @@ fn every_method_is_pure() {
     (s: String) => s.repeat(2), (s: String) => s.padStart(2), (s: String) => s.padEnd(2),
     (s: String) => s.indent("a"), (s: String) => s.reverse(), (s: String) => s.lines(),
     (s: String) => s.codePoints(), String.fromCodePoints, (s: String) => s.compare("a"),
-    Int.parse, Float.parse,
+    Int.parse, Float.parse, (s: String) => s.split(),
     (n: Int) => n.abs(), (n: Float) => n.abs(), (n: Int) => n.sign(), (n: Int) => n.min(3),
     (n: Int) => n.max(3), (n: Int) => n.clamp(1, 3), (n: Int) => n.toFloat(), (n: Int) => n.sqrt(),
     (n: Int) => n.exp(), (n: Int) => n.ln(), (n: Int) => n.log(2), (n: Int) => n.sin(),
@@ -282,7 +324,7 @@ fn every_method_is_pure() {
     let Some(View::List(items)) = root.view() else {
         panic!("a list of callables")
     };
-    assert_eq!(items.len(), 60);
+    assert_eq!(items.len(), 61);
     for (index, handle) in items.into_iter().enumerate() {
         let Stop::Finished(Ok(handle)) = program.request(Want::Look(handle)).run() else {
             panic!("callable {index} is pure");

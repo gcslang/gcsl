@@ -202,6 +202,40 @@ pub(super) fn lines(args: &[Value]) -> Answer {
     Ok(Value::list(string(&args[0]).lines().map(Value::from)))
 }
 
+pub(super) fn split(args: &[Value]) -> Answer {
+    let text = string(&args[0]);
+    let limit = match args[2].plain_ref() {
+        Value::None => usize::MAX,
+        Value::Int(limit) if limit < &1.into() => 0,
+        Value::Int(limit) => nonnegative(limit).unwrap_or(usize::MAX),
+        _ => unreachable!("an optional integer"),
+    };
+    let pieces = match args[1].plain_ref() {
+        Value::String(separator) => {
+            Value::list(text.splitn(limit, separator.as_ref()).map(Value::from))
+        }
+        Value::None if limit == 1 => Value::list([args[0].plain_ref().clone()]),
+        Value::None => Value::list(whitespace_pieces(text, limit).map(Value::from)),
+        _ => unreachable!("an optional string"),
+    };
+    Ok(pieces)
+}
+
+fn whitespace_pieces(mut rest: &str, limit: usize) -> impl Iterator<Item = &str> {
+    (0..limit).map_while(move |index| {
+        rest = rest.trim_start_matches(char::is_whitespace);
+        if rest.is_empty() {
+            return None;
+        }
+        if index == limit - 1 {
+            return Some(rest);
+        }
+        let (piece, tail) = rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len()));
+        rest = tail;
+        Some(piece)
+    })
+}
+
 pub(super) fn code_points(args: &[Value]) -> Answer {
     Ok(Value::list(
         string(&args[0])

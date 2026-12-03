@@ -453,6 +453,17 @@ impl String {
 
     # Removes whitespace or the given set of code points from the end.
     fn trimEnd(chars: String? = none): String { stringTrim(this, chars, "end") }
+
+    # Splits at a separator or at runs of whitespace, keeping the remainder at the limit.
+    fn split(separator: String? = none, limit: Int? = none): List<String> throws Error::InvalidArgument {
+        if limit is Int and limit < 1 {
+            throw Error::InvalidArgument{ parameter = "limit"; reason = "expected at least one piece" }
+        }
+        if separator == "" {
+            throw Error::InvalidArgument{ parameter = "separator"; reason = "expected a nonempty separator" }
+        }
+        stringSplit(this, separator, limit)
+    }
 }
 
 impl Float {
@@ -462,3 +473,5 @@ impl Float {
     # The base of the natural logarithm.
     static e = 2.718281828459045
 }
+
+let extern "builtin" fn stringSplit(text: String, separator: String?, limit: Int?): List<String>
