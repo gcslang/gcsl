@@ -105,6 +105,10 @@ first_failures! {
     coalesce_not_needed: "fn g(x: Int?) -> Int {\n    let _v = x ?? f(\"a\")\n    f(\"b\")\n}\ng(1)" => "b",
     coalesce_needed: "fn g(x: Int?) -> Int {\n    let _v = x ?? f(\"a\")\n    f(\"b\")\n}\ng(none)" => "a",
     a_chain_decided_early: "fn g() -> Int {\n    let _c = 2 < 1 < f(\"a\")\n    f(\"b\")\n}\ng()" => "b",
+    a_chain_that_needs_its_last_operand: "fn g() -> Int {\n    let _c = 1 < 2 < f(\"a\")\n    f(\"b\")\n}\ng()" => "a",
+    // `?.` calls only if the object is not `none`.
+    an_optional_call_of_none: "fn g(x: { m: () -> Int }?) -> Int {\n    let _v = x?.m()\n    f(\"b\")\n}\ng(none)" => "b",
+    an_optional_call_of_an_object: "fn g(x: { m: () -> Int }?) -> Int {\n    let _v = x?.m()\n    f(\"b\")\n}\ng({ m = () => f(\"m\") })" => "m",
     // A default runs only if no argument is given.
     a_default_not_needed: "fn h(x: Int = f(\"default\")) -> Int { x }\nfn g() -> Int {\n    let _a = h(x = 1)\n    f(\"b\")\n}\ng()" => "b",
     a_default_needed: "fn h(x: Int = f(\"default\")) -> Int { x }\nfn g() -> Int {\n    let _a = h()\n    f(\"b\")\n}\ng()" => "default",
@@ -212,6 +216,35 @@ fn a_file_nothing_mentions_does_not_run() {
         "m/main.gcsl",
     );
     assert_eq!(shown, "value { w = 1 }");
+}
+
+/// A file mentioned only in a definition's body runs, whether or not the
+/// definition is called: a mention is where the code is written. The
+/// definition is checked alone, so the mention comes with its answer.
+#[test]
+fn a_file_mentioned_only_in_a_definition() {
+    for value in ["use()", "1"] {
+        let shown = run_tree(
+            &[
+                ("m/mod.gcsl", ""),
+                DEFS,
+                (
+                    "m/a.gcsl",
+                    "let _e = fail(\"a top\")\nfn helper(): Int { 1 }\n",
+                ),
+                (
+                    "m/main.gcsl",
+                    &format!("fn use(): Int {{ helper() }}\nw = {value}\n"),
+                ),
+            ],
+            "m/main.gcsl",
+        );
+        let errors: Vec<&str> = shown
+            .lines()
+            .filter(|line| line.starts_with("error"))
+            .collect();
+        assert_eq!(errors, ["error: a top"], "{shown}");
+    }
 }
 
 /// A directory read through an import runs its files' top-level effects
