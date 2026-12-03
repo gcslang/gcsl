@@ -1388,7 +1388,7 @@ impl CodeIdentities {
 /// nodes of, and a function's `up` bodies out from that, as
 /// [`NodeKind::Closure`] says; a lambda's instance in the body the lambda
 /// is made in.
-fn parents(program: &Program, fragment: FragmentId) -> Vec<Option<BodyId>> {
+pub(crate) fn parents(program: &Program, fragment: FragmentId) -> Vec<Option<BodyId>> {
     let code = program.fragment(fragment);
     let count = code.body_count();
     // Each body made, the body whose node makes it, and how far out from

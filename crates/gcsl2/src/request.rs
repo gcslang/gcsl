@@ -803,6 +803,16 @@ impl fmt::Debug for Callable {
 }
 
 impl Callable {
+    /// Whether the callable is known to need no host when invoked.
+    /// An unresolved call is treated as needing a host. `None` if the
+    /// callable has not been inspected yet.
+    pub fn is_pure(&self) -> Option<bool> {
+        let Value::Function(function) = self.handle.value()?.plain() else {
+            return None;
+        };
+        Some(self.handle.program.0.graph.callable_is_pure(&function))
+    }
+
     /// The callable's handle, which can be looked at before inspection.
     pub fn handle(&self) -> &Handle {
         &self.handle

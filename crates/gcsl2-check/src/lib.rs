@@ -682,7 +682,16 @@ impl Checker<'_> {
                     root_type = ty;
                 }
                 operations = self.operation_places();
-                Some(self.builder.finish_linked(node, linked))
+                let mut program = self.builder.finish_linked(node, linked);
+                if !self.modules.standard_preludes.is_empty()
+                    && let Some(debug) = host_declarations
+                        .iter()
+                        .find(|decl| decl.standard_prelude && decl.name.as_ref() == "prelude:debug")
+                    && let Some(index) = operations.iter().position(|span| *span == debug.span)
+                {
+                    program.set_pure_operation(index);
+                }
+                Some(program)
             }
             _ => None,
         };

@@ -74,6 +74,7 @@ use crate::value::Value;
 /// depends on itself.
 pub struct Graph {
     program: Arc<Program>,
+    purities: OnceLock<Box<Mutex<crate::purity::Purities>>>,
     entry: OnceLock<Lazy>,
     /// Values held by pending results and their records. The leases
     /// refer back weakly in case a value needs its own pending result.
@@ -252,6 +253,7 @@ impl Graph {
         Self {
             issue,
             entry: OnceLock::new(),
+            purities: OnceLock::new(),
             retained: Arc::default(),
             needs,
             calls: Mutex::new(HashMap::new()),
@@ -269,6 +271,16 @@ impl Graph {
             #[cfg(test)]
             began: OnceLock::new(),
         }
+    }
+
+    /// Whether invoking a known callable needs no host, according to
+    /// the checked program's purity facts.
+    pub fn callable_is_pure(&self, function: &crate::Function) -> bool {
+        self.purities
+            .get_or_init(Box::default)
+            .lock()
+            .expect("purity checking did not panic")
+            .is_pure(&self.program, function.body(), function.this().is_some())
     }
 
     /// Calls what a test asked to be called when a run begins computing a

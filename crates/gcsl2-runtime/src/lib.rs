@@ -18,6 +18,7 @@ pub mod ir;
 mod key;
 mod lazy;
 mod operation;
+mod purity;
 mod report;
 mod run;
 pub mod types;

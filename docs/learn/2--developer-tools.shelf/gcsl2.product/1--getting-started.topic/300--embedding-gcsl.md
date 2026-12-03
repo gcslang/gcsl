@@ -123,6 +123,11 @@ Accept a `Callable` argument to run GCSL code from a callback.
 requests one level of the result. Use `Program::handle` to turn a Rust
 value converted to `Value` into an argument.
 
+After inspecting the callable, use `Callable::is_pure` to ask whether
+the checker can guarantee that calling it needs no host. A callable
+that invokes an unspecified callable argument needs that argument's
+purity to be known at the call site.
+
 Declare a callable parameter `escaping` if the host needs to keep it.
 `OperationCall::keep` gives the host a callable it can run later. For a
 call-only parameter, run the request while its callback is active.

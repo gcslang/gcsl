@@ -1572,6 +1572,7 @@ pub struct Program {
     /// The operations its code calls, which [`NodeKind::Operation`]
     /// refers to.
     operations: Vec<Operation>,
+    pure_operation: Option<OpId>,
     /// The number of the prelude's `Error`, whose members the language's
     /// own failures are.
     error_family: Option<u64>,
@@ -1581,6 +1582,16 @@ pub struct Program {
 }
 
 impl Program {
+    /// Records the bundled debug operation, which is a pass-through
+    /// when used with the host that answers nothing.
+    pub fn set_pure_operation(&mut self, index: usize) {
+        self.pure_operation = Some(OpId::new(index));
+    }
+
+    pub(crate) fn operation_needs_host(&self, op: OpId) -> bool {
+        self.pure_operation != Some(op)
+    }
+
     /// The fragment whose root node gives the program's value.
     pub fn entry(&self) -> FragmentId {
         self.entry
@@ -2828,6 +2839,7 @@ impl ProgramBuilder {
             coercions: self.coercions,
             types: self.types,
             operations: self.operations,
+            pure_operation: None,
             error_family: self.error_family,
             message,
         }
