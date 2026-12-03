@@ -275,13 +275,22 @@ pub enum TraceStep {
     Value(Span),
     /// A call, whose body needed it.
     Call(Span),
+    /// A call whose definition and call site are both known.
+    DefinedCall {
+        /// The site of the call.
+        place: Span,
+        /// The definition actually invoked at that site.
+        definition: Span,
+    },
 }
 
 impl TraceStep {
     /// Where the step is.
     pub fn span(&self) -> Span {
         match self {
-            TraceStep::Value(span) | TraceStep::Call(span) => *span,
+            TraceStep::Value(span)
+            | TraceStep::Call(span)
+            | TraceStep::DefinedCall { place: span, .. } => *span,
         }
     }
 }
@@ -332,6 +341,15 @@ impl EvalError {
         self.kind.is_abort()
     }
 
+    /// The original failure if a caught error was used as the reason for
+    /// an abort.
+    pub fn aborted_from(&self) -> Option<&EvalError> {
+        match (&self.kind, self.error.as_deref()) {
+            (ErrorKind::Aborted(None), Some(Value::Marked(marked))) => marked.thrown.as_deref(),
+            _ => None,
+        }
+    }
+
     /// The error as a diagnostic, with its trace and the errors it was
     /// thrown from. `message` gives the message of an error the program
     /// threw, as its `message()` method does; the language's own failures
@@ -341,7 +359,7 @@ impl EvalError {
         for step in &self.trace {
             let text = match step {
                 TraceStep::Value(_) => "needed by this",
-                TraceStep::Call(_) => "in this call",
+                TraceStep::Call(_) | TraceStep::DefinedCall { .. } => "in this call",
             };
             diagnostic = diagnostic.with_related(step.span(), text);
         }

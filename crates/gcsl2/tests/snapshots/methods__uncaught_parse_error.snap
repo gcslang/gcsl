@@ -3,13 +3,7 @@ source: crates/gcsl2/tests/methods.rs
 expression: "uncaught(r#\"Int.parse(\"z\", radix = 10)\"#)"
 ---
 error: expected an Int in radix 10, got "z"
-    ╭▸ <prelude>:437:35
-    │
-437 │         parseInt(text, radix) ?? (throw Error::Parse{ text = text; expected = "an Int in radix {radix}" })
-    │                                   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ this was thrown, and nothing caught it
-    ╰╴
-note: in this call
-    ╭▸ methods:1:1
-    │
-  1 │ Int.parse("z", radix = 10)
-    ╰╴──────────────────────────
+  ╭▸ methods:1:1
+  │
+1 │ Int.parse("z", radix = 10)
+  ╰╴━━━━━━━━━━━━━━━━━━━━━━━━━━ `Int.parse` threw this

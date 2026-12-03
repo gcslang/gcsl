@@ -88,6 +88,8 @@ pub struct Extension {
 pub struct Options {
     /// The extensions added, beyond `.gcsl` and `.gcsls`.
     pub extensions: Vec<Extension>,
+    /// Show library source and trace steps in runtime failure diagnostics.
+    pub library_trace: bool,
 }
 
 impl Options {
@@ -100,6 +102,13 @@ impl Options {
     #[must_use]
     pub fn with_extension(mut self, extension: Extension) -> Self {
         self.extensions.push(extension);
+        self
+    }
+
+    /// Shows the full library trace in runtime failure diagnostics.
+    #[must_use]
+    pub fn with_library_trace(mut self) -> Self {
+        self.library_trace = true;
         self
     }
 

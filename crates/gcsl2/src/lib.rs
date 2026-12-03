@@ -61,8 +61,8 @@ pub use gcsl2_diagnostics::{
 };
 pub use gcsl2_engine::{Jobs, Sequential};
 pub use gcsl2_runtime::{
-    CallId, ExternValue, Float, HostData, Identity, Int, Key, LineId, Mark, MarkId, Marked, Need,
-    Object, Order, Range, Value, ir::Operation as OperationInfo, types::RtType,
+    CallId, EvalError, ExternValue, Float, HostData, Identity, Int, Key, LineId, Mark, MarkId,
+    Marked, Need, Object, Order, Range, Value, ir::Operation as OperationInfo, types::RtType,
 };
 pub use gcsl2_syntax::{MAX_NESTING, Parse};
 /// The former name of [`Files`].

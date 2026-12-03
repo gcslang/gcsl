@@ -353,6 +353,10 @@ impl Session {
         self.front.env().paths()
     }
 
+    pub(crate) fn library_files(&self) -> Vec<FileId> {
+        self.front.env().library_files()
+    }
+
     /// Loads and checks the program that running the file at `path` would
     /// run, as [`run_file_with`](crate::run_file_with) and
     /// [`check_file`](crate::check_file) do, recording what checking

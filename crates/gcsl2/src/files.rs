@@ -102,6 +102,7 @@ struct FoundFiles {
     found: Vec<(Source, String)>,
     /// Each file's identifier, by its source.
     ids: HashMap<Source, FileId>,
+    library: Vec<FileId>,
 }
 
 /// The engine the front end's questions are asked of.
@@ -119,6 +120,7 @@ impl Env {
                 first: u32::try_from(sources.len()).expect("fewer than 2 ** 32 files"),
                 found: Vec::new(),
                 ids: HashMap::new(),
+                library: Vec::new(),
             }),
             #[cfg(any(test, feature = "count-computations"))]
             computed: Mutex::default(),
@@ -160,7 +162,17 @@ impl Env {
         );
         files.found.push((source.clone(), name));
         files.ids.insert(source.clone(), id);
+        if matches!(
+            source,
+            Source::Language | Source::StandardPrelude(_) | Source::Standard(_)
+        ) {
+            files.library.push(id);
+        }
         id
+    }
+
+    pub(crate) fn library_files(&self) -> Vec<FileId> {
+        self.files().library.clone()
     }
 
     /// The files backed by paths, by source identifier.

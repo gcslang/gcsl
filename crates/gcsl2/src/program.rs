@@ -195,6 +195,8 @@ pub(crate) struct ProgramData {
     pub(crate) graph: Arc<Graph>,
     pub(crate) sources: Arc<SourceMap>,
     pub(crate) paths: HashMap<FileId, PathBuf>,
+    pub(crate) library_files: Vec<FileId>,
+    pub(crate) library_trace: bool,
     pub(crate) root_type: RtType,
     pub(crate) identities: Mutex<CodeIdentities>,
     extern_types: HashMap<MarkId, TypeId>,
@@ -288,7 +290,13 @@ impl Program {
         session.add_files(sources);
         let mut checked = checked?;
         let request = checked._request.take();
-        let loaded = Self::from_checked(checked, sources, session.paths(), load.bindings);
+        let loaded = Self::from_checked(
+            checked,
+            sources,
+            &session,
+            load.bindings,
+            load.options.library_trace,
+        );
         let result = finish(loaded);
         drop((request, session));
         Ok(result)
@@ -305,16 +313,25 @@ impl Program {
             Session::one_request(load.files, &load.options, sources, standard_host_only);
         let checked = session.text_checked(load.jobs, name, text, load.module_name);
         session.add_files(sources);
-        Self::from_checked(checked, sources, session.paths(), load.bindings)
+        Self::from_checked(
+            checked,
+            sources,
+            &session,
+            load.bindings,
+            load.options.library_trace,
+        )
     }
 
     fn from_checked(
         mut checked: FileChecked,
         sources: &SourceMap,
-        paths: HashMap<FileId, PathBuf>,
+        session: &Session,
         bindings: Bindings,
+        library_trace: bool,
     ) -> Loaded {
         let sources = Arc::new(sources.clone());
+        let paths = session.paths();
+        let library_files = session.library_files();
         let mut program = None;
         if let Some(mut ir) = checked.program.take()
             && !checked.diagnostics.iter().any(Diagnostic::is_error)
@@ -348,6 +365,8 @@ impl Program {
                         graph: Arc::new(graph),
                         root_type: checked.root_type,
                         paths,
+                        library_files,
+                        library_trace,
                         sources: sources.clone(),
                         identities: Mutex::new(CodeIdentities::new(ir)),
                         extern_types,

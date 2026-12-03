@@ -246,43 +246,156 @@ impl Demand {
 pub struct Failure {
     /// The error that was thrown or given as the reason for an abort.
     pub error: Option<Handle>,
-    /// The places that needed the failing value, innermost first.
+    /// The places that needed the failing value, innermost first, after
+    /// applying the program's library trace option.
     pub trace: Vec<Span>,
     /// The diagnostic for the failure.
     pub diagnostic: Arc<Diagnostic>,
+    details: Arc<FailureDetails>,
+}
+
+#[derive(Clone, Debug)]
+struct FailureDetails {
+    full_diagnostic: Arc<Diagnostic>,
     program: Weak<ProgramData>,
-    runtime: Arc<EvalError>,
+    runtime: EvalError,
 }
 
 impl Failure {
     /// Whether the evaluation aborted and could never have caught this
     /// failure.
     pub fn is_abort(&self) -> bool {
-        self.runtime.is_abort()
+        self.details.runtime.is_abort()
+    }
+
+    /// The original failure with its unfiltered source positions and trace.
+    pub fn runtime_error(&self) -> &EvalError {
+        &self.details.runtime
+    }
+
+    /// The diagnostic with the library's own source and trace included.
+    pub fn full_diagnostic(&self) -> &Diagnostic {
+        &self.details.full_diagnostic
     }
 
     fn new(program: &Program, runtime: EvalError) -> Self {
-        let diagnostic = runtime.to_diagnostic_with(&|error| {
+        let message = |error: &EvalError| {
             program.0.graph.message(error).unwrap_or_else(|| {
                 error
                     .error
                     .as_deref()
                     .map_or_else(|| "an error".to_owned(), ToString::to_string)
             })
-        });
+        };
+        let library = |span: Span| program.0.library_files.contains(&span.file);
+        let reason = library(runtime.span)
+            .then(|| runtime.aborted_from())
+            .flatten();
+        let mut full_diagnostic = runtime.to_diagnostic_with(&message);
+        if let Some(reason) = reason {
+            let original = reason.to_diagnostic_with(&message);
+            let leading = gcsl2_diagnostics::Label {
+                span: original.primary.span,
+                message: "the error that caused this abort".into(),
+                related: true,
+            };
+            full_diagnostic
+                .secondary
+                .splice(0..0, std::iter::once(leading).chain(original.secondary));
+        }
+        let full_diagnostic = Arc::new(full_diagnostic);
         let error = runtime
             .error
             .as_deref()
             .cloned()
             .map(|value| program.wrap_value(value, RtType::Any));
-        let trace = runtime.trace.iter().map(TraceStep::span).collect();
+        let show_library = program.0.library_trace;
+        let trace = reason
+            .into_iter()
+            .flat_map(|error| {
+                std::iter::once(error.span).chain(error.trace.iter().map(TraceStep::span))
+            })
+            .chain(runtime.trace.iter().map(TraceStep::span))
+            .filter(|&span| show_library || !library(span))
+            .collect();
+        let diagnostic = if show_library {
+            full_diagnostic.clone()
+        } else {
+            let mut diagnostic = (*full_diagnostic).clone();
+            diagnostic.secondary.retain(|label| !library(label.span));
+            if library(runtime.span) {
+                let call = runtime.trace.iter().rev().find_map(|step| match *step {
+                    TraceStep::DefinedCall { place, definition }
+                        if !library(place) && library(definition) =>
+                    {
+                        Some((place, definition))
+                    }
+                    _ => None,
+                });
+                let boundary = call
+                    .map(|(site, definition)| (site, library_call_name(program, definition)))
+                    .or_else(|| {
+                        runtime
+                            .trace
+                            .iter()
+                            .rev()
+                            .map(TraceStep::span)
+                            .find(|&span| !library(span))
+                            .map(|site| (site, "the library".into()))
+                    });
+                if let Some((site, name)) = boundary {
+                    diagnostic.primary.span = site;
+                    diagnostic.primary.message = match &runtime.kind {
+                        ErrorKind::Aborted(_) => format!("{name} aborted here"),
+                        ErrorKind::Thrown => format!("{name} threw this"),
+                        _ => format!("{name} failed here"),
+                    };
+                    if let Some(index) = diagnostic
+                        .secondary
+                        .iter()
+                        .rposition(|label| label.span == site)
+                    {
+                        diagnostic.secondary.remove(index);
+                    }
+                }
+            }
+            Arc::new(diagnostic)
+        };
         Self {
             error,
             trace,
-            diagnostic: Arc::new(diagnostic),
-            program: Arc::downgrade(&program.0),
-            runtime: Arc::new(runtime),
+            diagnostic,
+            details: Arc::new(FailureDetails {
+                full_diagnostic,
+                program: Arc::downgrade(&program.0),
+                runtime,
+            }),
         }
+    }
+
+    fn into_runtime(self) -> EvalError {
+        Arc::unwrap_or_clone(self.details).runtime
+    }
+}
+
+fn library_call_name(program: &Program, definition: Span) -> String {
+    use gcsl2_syntax::ast::Stmt;
+
+    let source = program.sources().file(definition.file);
+    let name = &source.text()[definition.range];
+    let syntax = gcsl2_syntax::parse(definition.file, source.text()).syntax();
+    let implementation = syntax
+        .covering_element(definition.range)
+        .parent()
+        .and_then(|node| {
+            node.ancestors().find_map(|node| match Stmt::cast(node) {
+                Some(Stmt::Impl(implementation)) => Some(implementation),
+                _ => None,
+            })
+        });
+    match implementation.and_then(|implementation| implementation.self_ty()) {
+        Some(ty) => format!("`{}.{name}`", ty.syntax().text()),
+        None => format!("`{name}`"),
     }
 }
 
@@ -464,8 +577,8 @@ impl Answer {
                 RawAnswer::Handle(handle.into_lazy(place))
             }
             Self::Error(error) if program.accepts_raw(&error) => RawAnswer::Error(error),
-            Self::Failure(failure) if failure.program.ptr_eq(&origin) => {
-                RawAnswer::Failure(Arc::unwrap_or_clone(failure.runtime))
+            Self::Failure(failure) if failure.details.program.ptr_eq(&origin) => {
+                RawAnswer::Failure(failure.into_runtime())
             }
             Self::Pending(pending) if pending.program.ptr_eq(&origin) => {
                 RawAnswer::Pending(pending.raw)
@@ -557,8 +670,8 @@ impl Fulfil {
 
     /// Gives a failure from a request into the calling program.
     pub fn failure(self, failure: Failure) {
-        if self.program.ptr_eq(&failure.program) {
-            self.raw.failure(Arc::unwrap_or_clone(failure.runtime));
+        if self.program.ptr_eq(&failure.details.program) {
+            self.raw.failure(failure.into_runtime());
         } else {
             self.raw
                 .failure(EvalError::new(ErrorKind::ForeignValue, self.place));

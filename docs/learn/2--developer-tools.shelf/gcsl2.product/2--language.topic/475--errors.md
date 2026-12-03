@@ -302,3 +302,16 @@ The trace is the chain of what needed the failed value, not a list of
 calls in progress, because values are computed when they are needed: see
 [Failure and Laziness](~gcsl2/language/failure-and-laziness). Each step is
 a use of a value, "needed by this", or a call, "in this call".
+
+## Where library failures are reported
+
+When a library throws or aborts, the diagnostic points at the call in
+your code. The trace shows the steps in your code, including work a
+library callback ran. For example, `Int.parse("zz")` points at that
+call and reports that `Int.parse` threw the error.
+
+Run `gcsl2 run --library-trace script.gcsls` to see the library's source
+locations and its trace steps while debugging the library. A library
+supplied by the host is treated as part of the caller's code.
+An embedding host can show the same trace with
+`Options::with_library_trace()`.

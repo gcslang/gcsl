@@ -867,7 +867,10 @@ fn needed(marks: impl IntoIterator<Item = Mark>, below: &Below, calls: usize) ->
     for mark in marks {
         match mark {
             Mark::Step(step) => {
-                calls_above += usize::from(matches!(step, TraceStep::Call(_)));
+                calls_above += usize::from(matches!(
+                    step,
+                    TraceStep::Call(_) | TraceStep::DefinedCall { .. }
+                ));
                 steps.push(step);
             }
             Mark::Needed(lazy, prepare, need) => {
@@ -1148,9 +1151,18 @@ impl<'p> Machine<'p> {
                     self.envs.pop();
                 }
                 Task::Return(span) => {
-                    self.envs.pop();
+                    let definition = self
+                        .envs
+                        .pop()
+                        .and_then(|env| self.program.body((env.fragment, env.body)).definition());
                     self.calls -= 1;
-                    record(&mut error, TraceStep::Call(span));
+                    let step = definition.map_or(TraceStep::Call(span), |definition| {
+                        TraceStep::DefinedCall {
+                            place: span,
+                            definition,
+                        }
+                    });
+                    record(&mut error, step);
                 }
                 Task::Restore(context) => self.context = context,
                 Task::RestoreEntry(entry) => self.entry = entry,

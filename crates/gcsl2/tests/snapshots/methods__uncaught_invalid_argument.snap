@@ -3,13 +3,7 @@ source: crates/gcsl2/tests/methods.rs
 expression: "uncaught(r#\"\"é\".repeat(-2)\"#)"
 ---
 error: invalid argument count: must be non-negative
-    ╭▸ <prelude>:210:13
-    │
-210 │             throw Error::InvalidArgument{ parameter = "count"; reason = "must be non-negative" }
-    │             ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ this was thrown, and nothing caught it
-    ╰╴
-note: in this call
-    ╭▸ methods:1:1
-    │
-  1 │ "é".repeat(-2)
-    ╰╴──────────────
+  ╭▸ methods:1:1
+  │
+1 │ "é".repeat(-2)
+  ╰╴━━━━━━━━━━━━━━ `String.repeat` threw this

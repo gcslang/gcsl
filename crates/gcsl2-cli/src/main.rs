@@ -46,6 +46,10 @@ struct RunArgs {
         allow_hyphen_values = true
     )]
     text: Option<String>,
+
+    /// Show library source and trace steps in runtime failures.
+    #[arg(long)]
+    library_trace: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -78,6 +82,7 @@ fn main() -> ExitCode {
     let color = cli.color.resolve();
     match cli.command {
         Command::Run(args) => {
+            let library_trace = args.library_trace;
             let program = match program(args) {
                 Ok(program) => program,
                 Err(message) => {
@@ -87,7 +92,10 @@ fn main() -> ExitCode {
             };
             let load = |files: Arc<dyn Files>| Load {
                 files,
-                options: Options::new(),
+                options: Options {
+                    library_trace,
+                    ..Options::new()
+                },
                 module_name: None,
                 jobs: &Sequential,
                 bindings: Bindings::standard_for_evaluation(),
