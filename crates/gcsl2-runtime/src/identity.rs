@@ -87,14 +87,30 @@ const VERSION: u8 = 2;
 
 /// FNV-1a, of 128 bits, of `bytes`, big-endian.
 fn fnv1a_128(bytes: &[u8]) -> [u8; 16] {
-    const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
-    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
-    let mut hash = OFFSET;
-    for byte in bytes {
-        hash ^= u128::from(*byte);
-        hash = hash.wrapping_mul(PRIME);
+    let mut hash = Fingerprint::new();
+    hash.write(bytes);
+    hash.finish()
+}
+
+pub(crate) type Hash = [u8; 16];
+
+pub(crate) struct Fingerprint(u128);
+
+impl Fingerprint {
+    pub(crate) fn new() -> Self {
+        Self(0x6c62_272e_07bb_0142_62b8_2175_6295_c58d)
     }
-    hash.to_be_bytes()
+
+    pub(crate) fn write(&mut self, bytes: &[u8]) {
+        const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+        for byte in bytes {
+            self.0 = (self.0 ^ u128::from(*byte)).wrapping_mul(PRIME);
+        }
+    }
+
+    pub(crate) fn finish(self) -> Hash {
+        self.0.to_be_bytes()
+    }
 }
 
 /// Something with an identity: a body of a fragment, all of its code, or
@@ -102,10 +118,13 @@ fn fnv1a_128(bytes: &[u8]) -> [u8; 16] {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Item {
     Body(FragmentId, BodyId),
+    Entry(FragmentId, NodeId),
     /// A loop's body, all of its code, whose entry is the loop's control,
     /// which the body does not record.
     Loop(FragmentId, BodyId, NodeId),
     Slot(FragmentId, BodyId, Slot),
+    /// A runtime recipe supplies the initializer's captures as inputs.
+    Recipe(FragmentId, BodyId, Slot),
 }
 
 impl Item {
@@ -113,7 +132,9 @@ impl Item {
         match self {
             Item::Body(fragment, body)
             | Item::Loop(fragment, body, _)
+            | Item::Recipe(fragment, body, _)
             | Item::Slot(fragment, body, _) => (fragment, body),
+            Item::Entry(fragment, _) => (fragment, BodyId::ROOT),
         }
     }
 
@@ -182,7 +203,44 @@ impl CodeIdentities {
     /// The identity of body `body` of `fragment`, all of its code: that of
     /// a definition, if it is a function's body.
     pub fn body(&mut self, fragment: FragmentId, body: BodyId) -> Identity {
-        Identity::from_bytes(&self.find(Item::Body(fragment, body)))
+        Identity::from_bytes(&self.body_hash(fragment, body))
+    }
+
+    pub(crate) fn body_hash(&mut self, fragment: FragmentId, body: BodyId) -> Hash {
+        self.find(Item::Body(fragment, body))
+    }
+
+    pub(crate) fn entry_hash(&mut self) -> Hash {
+        self.find(Item::Entry(self.program.entry(), self.program.root()))
+    }
+
+    pub(crate) fn recipe_hash(&mut self, fragment: FragmentId, body: BodyId, slot: Slot) -> Hash {
+        self.find(Item::Recipe(fragment, body, slot))
+    }
+
+    pub(crate) fn coercion_hash(&mut self, coercion: &Coercion) -> Hash {
+        self.encode(|code, frame| code.coercion(frame, coercion))
+    }
+
+    pub(crate) fn type_hash(&mut self, ty: &RtType) -> Hash {
+        self.encode(|code, frame| code.rt_type(frame, ty))
+    }
+
+    pub(crate) fn key_hash(&mut self, key: &Key) -> Hash {
+        self.encode(|code, frame| code.key(frame, key))
+    }
+
+    fn encode(&mut self, encode: impl FnOnce(&mut Self, &mut Frame)) -> Hash {
+        let mut frame = Frame {
+            item: Item::Entry(self.program.entry(), self.program.root()),
+            out: vec![VERSION],
+            work: Vec::new(),
+            lowest: usize::MAX,
+            types: Vec::new(),
+            coercions: Vec::new(),
+        };
+        encode(self, &mut frame);
+        fnv1a_128(&frame.out)
     }
 
     /// Each function of the program, with its name and its identity: the
@@ -397,14 +455,22 @@ impl CodeIdentities {
                     work.push(Work::Node(initializer));
                 }
             }
-            Item::Slot(fragment, body, slot) => {
-                out.push(b'S');
+            Item::Slot(fragment, body, slot) | Item::Recipe(fragment, body, slot) => {
+                out.push(if matches!(item, Item::Slot(..)) {
+                    b'S'
+                } else {
+                    b'R'
+                });
                 let initializer = program
                     .fragment(fragment)
                     .body(body)
                     .initializer(slot)
                     .expect("only a slot with an initializer has an identity");
                 work.push(Work::Node(initializer));
+            }
+            Item::Entry(_, root) => {
+                out.push(b'E');
+                work.push(Work::Node(root));
             }
         }
         Frame {
@@ -431,6 +497,15 @@ impl CodeIdentities {
     /// Encodes `slot`, as code in the body of `frame` refers to it.
     fn slot_ref(&mut self, frame: &mut Frame, slot: SlotRef) {
         let (fragment, body) = frame.item.body();
+        if let Item::Recipe(_, _, initializer) = frame.item {
+            let captures = self.program.body((fragment, body)).captures(initializer);
+            let input = captures
+                .binary_search(&slot)
+                .expect("an initializer reads only its captures");
+            frame.out.extend_from_slice(&[11, b'c']);
+            number(&mut frame.out, input);
+            return;
+        }
         // A slot of the body whose code is all encoded here: by its number.
         if slot.up == 0 && frame.item.is_body() {
             frame.out.extend_from_slice(&[11, b'l']);
@@ -542,7 +617,7 @@ impl CodeIdentities {
     }
 
     /// The name of the type that values carrying `mark` are of.
-    fn mark_name(&mut self, mark: &MarkId) -> Arc<str> {
+    pub(crate) fn mark_name(&mut self, mark: &MarkId) -> Arc<str> {
         if let Some(name) = self.names().get(mark) {
             return name.clone();
         }
@@ -550,10 +625,15 @@ impl CodeIdentities {
             // A member created by constructing it, with no declaration: by
             // its enum's name and its own.
             MarkId::Member { family, name } => {
-                let family = self.family_name(*family);
+                self.names();
+                let family = self
+                    .families
+                    .get(family)
+                    .cloned()
+                    .unwrap_or_else(|| format!("?{family}").into());
                 format!("{family}::{name}").into()
             }
-            MarkId::Distinct(_) => "?".into(),
+            MarkId::Distinct(number) => format!("?{number}").into(),
         }
     }
 
@@ -1259,8 +1339,14 @@ impl CodeIdentities {
             RtType::Implicit(member) => {
                 frame.out.push(15);
                 text(&mut frame.out, &member.name);
-                let program = self.program.clone();
-                text(&mut frame.out, &program.type_def(member.family).name);
+                if let Some(family) = self.program.type_defs().get(member.family as usize) {
+                    text(&mut frame.out, &family.name);
+                } else {
+                    // Standalone runtime programs can supply an implicit
+                    // member without a declaration for its family.
+                    text(&mut frame.out, "");
+                    number(&mut frame.out, member.family as usize);
+                }
                 self.rt_type(frame, &member.payload);
             }
             RtType::AnyCallable => frame.out.push(19),

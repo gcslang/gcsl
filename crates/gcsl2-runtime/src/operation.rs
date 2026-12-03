@@ -16,14 +16,10 @@
 //! computed.
 //!
 //! - **An unordered call** is issued when its result is first needed, and
-//!   two identical calls are one piece of work. Until a value's identity is
-//!   built (step 11 of the plan), two calls are identical when they are of
-//!   one operation and each of their arguments is the same lazy value, or,
-//!   if the host asks for it computed in full, has the same contents,
-//!   encoded strictly: an integer is not a float, and fields keep their
-//!   order. An argument that holds a callable or a type is never the same
-//!   as another by its contents. So two calls are sometimes issued where
-//!   identity would find one, but never one where there are two.
+//!   two identical calls are one piece of work. The argument keys are
+//!   their contents as far as the binding needs, with made fingerprints
+//!   at the boundary. The key is independent of any earlier evaluation
+//!   beyond the depth the binding needs.
 //! - **An ordered call** is never shared, and is numbered on its main line:
 //!   the request running it.
 //!
@@ -55,9 +51,8 @@ use gcsl2_diagnostics::Span;
 
 use crate::error::{EvalError, TraceStep};
 use crate::ir::{OpId, Operation};
-use crate::key::Key;
 use crate::lazy::{Lazy, Steps};
-use crate::value::{MarkId, Value};
+use crate::value::Value;
 
 /// What answers a program's operations: the host, as the runtime sees it.
 pub trait Issue: Send + Sync {
@@ -541,132 +536,11 @@ impl Line {
 }
 
 /// What makes two unordered calls one: see the module's documentation.
+/// The operation and the fingerprints at the depths its binding asks for.
 #[derive(PartialEq, Eq, Hash)]
 pub(crate) struct CallKey {
-    op: OpId,
-    args: Box<[ArgKey]>,
-}
-
-#[derive(PartialEq, Eq, Hash)]
-enum ArgKey {
-    /// The contents of an argument computed in full.
-    Contents(Box<[u8]>),
-    /// The lazy value itself, by its address, which the table of calls
-    /// keeps alive so that no other value can be given it.
-    Same(usize),
-}
-
-impl CallKey {
-    /// The key of a call of `op` with `args`, which `needs` says how far
-    /// were computed.
-    pub(crate) fn new(op: OpId, args: &[LazyValue], needs: &[Need]) -> Self {
-        let args = args
-            .iter()
-            .zip(needs)
-            .map(|(arg, need)| {
-                let contents = match need {
-                    Need::Complete => arg.0.computed().and_then(contents),
-                    Need::Lazy | Need::Look | Need::Parts(_) => None,
-                };
-                match contents {
-                    Some(bytes) => ArgKey::Contents(bytes.into()),
-                    None => ArgKey::Same(arg.0.address()),
-                }
-            })
-            .collect();
-        Self { op, args }
-    }
-}
-
-/// The strict encoding of `value`, computed in full: two values with the
-/// same encoding are the same, as a host sees them. `None` if it holds a
-/// callable or a type, or a part that is not computed.
-fn contents(value: &Value) -> Option<Vec<u8>> {
-    /// What is left to encode, last first.
-    enum Work<'v> {
-        Value(&'v Value),
-        /// A field's key, with its tag.
-        Key(u8, &'v [u8]),
-    }
-    let mut out = Vec::new();
-    let mut work = vec![Work::Value(value)];
-    let text = |out: &mut Vec<u8>, tag: u8, bytes: &[u8]| {
-        out.push(tag);
-        out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-        out.extend_from_slice(bytes);
-    };
-    let mark = |out: &mut Vec<u8>, id: &MarkId| match id {
-        MarkId::Distinct(number) => {
-            out.push(b'd');
-            out.extend_from_slice(&number.to_le_bytes());
-        }
-        MarkId::Member { family, name } => {
-            out.push(b'e');
-            out.extend_from_slice(&family.to_le_bytes());
-            text(out, b's', name.as_bytes());
-        }
-    };
-    while let Some(item) = work.pop() {
-        let value = match item {
-            Work::Key(tag, bytes) => {
-                text(&mut out, tag, bytes);
-                continue;
-            }
-            Work::Value(value) => value,
-        };
-        match value {
-            Value::Int(int) => text(&mut out, b'i', int.to_string().as_bytes()),
-            Value::Float(float) => {
-                out.push(b'f');
-                out.extend_from_slice(&float.get().to_bits().to_le_bytes());
-            }
-            Value::Bool(value) => out.extend_from_slice(&[b'b', u8::from(*value)]),
-            Value::None => out.push(b'n'),
-            Value::String(string) => text(&mut out, b's', string.as_bytes()),
-            Value::Range(range) => {
-                out.push(b'r');
-                for end in [&range.start, &range.end] {
-                    match end {
-                        Some(int) => text(&mut out, b'i', int.to_string().as_bytes()),
-                        None => out.push(b'n'),
-                    }
-                }
-                out.push(u8::from(range.inclusive));
-            }
-            Value::List(list) => {
-                text(&mut out, b'l', &(list.len() as u64).to_le_bytes());
-                for item in list.items().iter().rev() {
-                    work.push(Work::Value(item.computed()?));
-                }
-            }
-            Value::Object(object) => {
-                text(
-                    &mut out,
-                    b'o',
-                    &(object.fields().len() as u64).to_le_bytes(),
-                );
-                let names = object.shape().fields();
-                for (name, field) in names.iter().zip(object.fields()).rev() {
-                    work.push(Work::Value(field.computed()?));
-                    match &name.key {
-                        Key::Name(name) => work.push(Work::Key(b'k', name.as_bytes())),
-                        Key::Value { encoded, .. } => work.push(Work::Key(b'v', encoded)),
-                        Key::Extern(_) => return None,
-                    }
-                }
-            }
-            Value::Marked(marked) => {
-                mark(&mut out, &marked.mark.id);
-                work.push(Work::Value(&marked.value));
-            }
-            Value::Extern(host) => {
-                mark(&mut out, &host.mark().id);
-                text(&mut out, b'x', host.identity().as_bytes());
-            }
-            Value::Function(_) | Value::Type(_) => return None,
-        }
-    }
-    Some(out)
+    pub(crate) op: OpId,
+    pub(crate) args: Box<[crate::identity::Hash]>,
 }
 
 #[cfg(test)]
@@ -682,6 +556,7 @@ pub(crate) mod tests {
     use crate::ir::{NodeId, NodeKind, Program, ProgramBuilder, SlotRef, TryNode};
     use crate::run::{Run, RunStop};
     use crate::types::{RtImplicit, RtType};
+    use crate::value::MarkId;
 
     /// The place `at` in a file of the tests.
     pub(crate) fn place(at: u32) -> Span {
@@ -1235,7 +1110,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn arguments_not_computed_are_one_call_only_when_they_are_one_value() {
+    fn arguments_made_alike_are_one_call_without_computing_them() {
         let mut builder = ProgramBuilder::new();
         let f = declare(
             &mut builder,
@@ -1268,7 +1143,41 @@ pub(crate) mod tests {
             RawAnswer::Value(Value::String("".into()))
         });
         outcome(builder.finish(root), host.clone()).unwrap();
-        assert_eq!(host.calls(), ["f(_)", "f(_)"]);
+        assert_eq!(host.calls(), ["f(_)"]);
+    }
+
+    #[test]
+    fn an_unordered_answer_releases_its_arguments() {
+        let mut builder = ProgramBuilder::new();
+        declare(
+            &mut builder,
+            "f",
+            false,
+            vec![RtType::Int],
+            RtType::Int,
+            vec![],
+        );
+        let root = int(&mut builder, 0);
+        let host = Host::new(vec![vec![Need::Lazy]], |_| {
+            RawAnswer::Value(Value::Int(1.into()))
+        });
+        let graph = Arc::new(Graph::with_operations(builder.finish(root), host));
+        let op = OpId::new(0);
+        let arg = LazyValue::computed(Value::Int(0.into()));
+        let weak = arg.0.downgrade();
+        let key = CallKey {
+            op,
+            args: Box::new([graph.identities.of(&arg.0, Need::Lazy).unwrap()]),
+        };
+        let answer = graph.unordered(key, || {
+            Lazy::operation(op, Box::new([arg]), place(0), false)
+        });
+        let mut run = Run::for_value(graph.clone(), LazyValue(answer), false);
+        assert!(matches!(run.step(), RunStop::Finished(Ok(Value::Int(_)))));
+        assert!(
+            weak.upgrade().is_none(),
+            "the cached answer no longer needs its argument"
+        );
     }
 
     #[test]

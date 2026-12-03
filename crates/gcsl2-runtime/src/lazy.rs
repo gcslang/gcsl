@@ -76,9 +76,11 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use gcsl2_diagnostics::Span;
 
 use crate::error::EvalError;
+use crate::identity::Hash;
 use crate::ir::{BodyId, Coercion, FragmentId, OpId, Program, Slot, SlotRef};
-use crate::operation::LazyValue;
+use crate::operation::{LazyValue, Need};
 use crate::value::{Function, Value};
+use crate::value_identity::Origin;
 
 /// A run of a `try`'s body: where failures in the code it runs go while
 /// it is running.
@@ -197,6 +199,8 @@ pub(crate) fn within(context: &Context, activation: &Arc<Activation>) -> bool {
 #[derive(Clone)]
 pub(crate) struct Lazy(Arc<Cell>);
 
+type Contents = Mutex<Vec<(Need, Hash)>>;
+
 /// What a [`Lazy`] shares.
 struct Cell {
     /// How it is computed, until it has been.
@@ -206,6 +210,10 @@ struct Cell {
     /// not contend for them. It is set before the state becomes
     /// [`State::Done`].
     done: OnceLock<Value>,
+    /// How the value was made. Kept even when the recipe is gone.
+    made: OnceLock<Origin>,
+    /// The contents at depths a host has actually needed to fingerprint.
+    contents: OnceLock<Box<Contents>>,
     /// Where it was made, which its code runs in.
     context: Context,
     /// Whether computing it in full can fail, as far as the checker knows:
@@ -392,6 +400,8 @@ impl Lazy {
         Self(Arc::new(Cell {
             state: Mutex::new(state),
             done,
+            made: OnceLock::new(),
+            contents: OnceLock::new(),
             context,
             fails,
         }))
@@ -542,6 +552,48 @@ impl Lazy {
     /// The value, if it has been computed, read without taking the lock.
     pub(crate) fn computed(&self) -> Option<&Value> {
         self.0.done.get()
+    }
+
+    pub(crate) fn fingerprint(&self, need: Need) -> Option<Hash> {
+        if need == Need::Lazy
+            && let Some(Origin::Hash(hash)) = self.origin()
+        {
+            return Some(hash);
+        }
+        self.0
+            .contents
+            .get()?
+            .lock()
+            .expect("value fingerprints did not panic")
+            .iter()
+            .find_map(|(depth, hash)| (*depth == need).then_some(*hash))
+    }
+
+    pub(crate) fn keep_fingerprint(&self, need: Need, hash: Hash) -> Hash {
+        if need == Need::Lazy
+            && let Origin::Hash(kept) = self.keep_origin(Origin::Hash(hash))
+        {
+            return kept;
+        }
+        let mut contents = self
+            .0
+            .contents
+            .get_or_init(Box::default)
+            .lock()
+            .expect("value fingerprints did not panic");
+        if let Some((_, kept)) = contents.iter().find(|(depth, _)| *depth == need) {
+            return *kept;
+        }
+        contents.push((need, hash));
+        hash
+    }
+
+    pub(crate) fn origin(&self) -> Option<Origin> {
+        self.0.made.get().copied()
+    }
+
+    pub(crate) fn keep_origin(&self, origin: Origin) -> Origin {
+        *self.0.made.get_or_init(|| origin)
     }
 
     /// The value, if it has been computed.
@@ -884,11 +936,13 @@ pub mod count {
 
     /// The most lazy values made on this thread that were alive at once
     /// since [`reset_peak`].
+    #[cfg(feature = "count-cells")]
     pub fn peak() -> usize {
         PEAK.with(Cell::get)
     }
 
     /// Starts measuring [`peak`] again from now.
+    #[cfg(feature = "count-cells")]
     pub fn reset_peak() {
         PEAK.with(|peak| peak.set(live()));
     }

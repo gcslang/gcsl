@@ -60,12 +60,14 @@ use std::thread::ThreadId;
 
 use gcsl2_diagnostics::Span;
 
+use crate::Identity;
 use crate::error::EvalError;
 use crate::eval::{self, Machine};
 use crate::ir::{BodyId, FragmentId, GlobalId, OpId, Program};
 use crate::lazy::{Code, Env, Lazy, RunId};
 use crate::operation::{CallId, CallKey, Issue, LazyValue, Need, Settle};
 use crate::value::Value;
+use crate::value_identity::ValueIdentities;
 
 /// A program's shared graph of values, which every evaluation of it reads,
 /// on whatever threads, so that each value is computed at most once for
@@ -74,6 +76,7 @@ use crate::value::Value;
 /// depends on itself.
 pub struct Graph {
     program: Arc<Program>,
+    pub(crate) identities: ValueIdentities,
     purities: OnceLock<Box<Mutex<crate::purity::Purities>>>,
     entry: OnceLock<Lazy>,
     /// Values held by pending results and their records. The leases
@@ -85,7 +88,7 @@ pub struct Graph {
     /// before a call of it is issued.
     needs: Box<[Box<[Need]>]>,
     /// Each unordered call issued.
-    calls: Mutex<HashMap<CallKey, Issued>>,
+    unordered: Mutex<HashMap<CallKey, Lazy>>,
     /// For each fragment, once its root body has run, the lazy values of
     /// the slots its entry node reads, if it has one.
     roots: Box<[OnceLock<Box<[Lazy]>>]>,
@@ -106,15 +109,6 @@ pub struct Graph {
     /// it wants them.
     #[cfg(test)]
     began: OnceLock<Box<dyn Fn() + Send + Sync>>,
-}
-
-/// An unordered call issued.
-struct Issued {
-    /// Its answer.
-    answer: Lazy,
-    /// The arguments it was issued with, kept so that the addresses its
-    /// key holds stay theirs.
-    _args: Box<[LazyValue]>,
 }
 
 /// Retains a lazy host answer until it is taken up or dropped. The table
@@ -256,13 +250,14 @@ impl Graph {
             purities: OnceLock::new(),
             retained: Arc::default(),
             needs,
-            calls: Mutex::new(HashMap::new()),
+            unordered: Mutex::new(HashMap::new()),
             roots: (0..program.fragment_count())
                 .map(|_| OnceLock::new())
                 .collect(),
             globals: (0..program.global_count())
                 .map(|_| OnceLock::new())
                 .collect(),
+            identities: ValueIdentities::new(program.clone()),
             program,
             runs: Mutex::new(HashMap::new()),
             finished: Condvar::new(),
@@ -300,6 +295,23 @@ impl Graph {
     /// The loaded file's result, which requests into this graph share.
     pub fn entry(&self) -> crate::LazyValue {
         crate::LazyValue(self.entry.get_or_init(Lazy::entry).clone())
+    }
+
+    /// How a value from this graph was made, without computing it.
+    pub fn identity(&self, value: &LazyValue) -> Identity {
+        let hash = self
+            .identities
+            .of(&value.0, Need::Lazy)
+            .expect("a value has an origin");
+        Identity::from_bytes(&hash)
+    }
+
+    /// The value's outer contents, with its parts by how they were made.
+    /// Returns `None` until the outer value has been computed.
+    pub fn contents_identity(&self, value: &LazyValue) -> Option<Identity> {
+        self.identities
+            .of(&value.0, Need::Look)
+            .map(|hash| Identity::from_bytes(&hash))
     }
 
     /// Tests a fully computed host value against a type of this graph.
@@ -396,28 +408,15 @@ impl Graph {
         &self.needs[op.index()]
     }
 
-    /// The answer of the unordered call `key`, made by `make` from the
-    /// call's arguments if no identical call has been made.
-    pub(crate) fn unordered(
-        &self,
-        key: CallKey,
-        args: Box<[LazyValue]>,
-        make: impl FnOnce(Box<[LazyValue]>) -> Lazy,
-    ) -> Lazy {
+    /// The answer of this unordered call, made if no identical call was made.
+    pub(crate) fn unordered(&self, key: CallKey, make: impl FnOnce() -> Lazy) -> Lazy {
         // Held only to look up and insert, which cannot panic, so never
         // poisoned.
         let mut calls = self
-            .calls
+            .unordered
             .lock()
             .expect("the table of calls is never poisoned");
-        calls
-            .entry(key)
-            .or_insert_with(|| Issued {
-                answer: make(args.clone()),
-                _args: args,
-            })
-            .answer
-            .clone()
+        calls.entry(key).or_insert_with(make).clone()
     }
 
     /// The program's value, computed in full: every field of an object it

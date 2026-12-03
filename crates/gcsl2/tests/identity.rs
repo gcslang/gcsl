@@ -8,8 +8,12 @@
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use gcsl2::{Bindings, Load, MemoryHost, Options, Sequential, Stop, View, Want};
+use gcsl2::{
+    Answer, Bindings, Handle, HostData, Load, MemoryHost, Need, Operation, OperationCall, Options,
+    Sequential, Stop, Value, View, Want,
+};
 use gcsl2_diagnostics::SourceMap;
 use gcsl2_runtime::ir::Program;
 use gcsl2_runtime::{CodeIdentities, Identity};
@@ -103,6 +107,186 @@ fn loaded_identity(text: &str) -> Identity {
         panic!("the program gives a callable")
     };
     callable.definition().unwrap().identity().clone()
+}
+
+fn load_values(text: &str, bindings: Bindings) -> gcsl2::Program {
+    let loaded = gcsl2::Program::load_text(
+        Load {
+            files: Arc::new(MemoryHost::new()),
+            options: Options::new(),
+            module_name: Some("identity"),
+            jobs: &Sequential,
+            bindings,
+        },
+        "values.gcsls",
+        text,
+    );
+    assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+    loaded.program.unwrap()
+}
+
+fn request(program: &gcsl2::Program, want: Want) -> Handle {
+    let mut request = program.request(want);
+    loop {
+        match request.run() {
+            Stop::Finished(result) => return result.unwrap(),
+            Stop::Waiting(demands) => {
+                let (send, receive) = std::sync::mpsc::channel();
+                for demand in &demands {
+                    let send = send.clone();
+                    demand.on_settled(move || send.send(()).unwrap());
+                }
+                for _ in demands {
+                    receive.recv().unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn made_identity_survives_evaluation_and_contents_match_by_value() {
+    let program = load_values("let x = 1 + 2\nx", Bindings::new());
+    let handle = program.root();
+    let made = handle.identity();
+    assert!(handle.contents_identity().is_none());
+    request(&program, Want::Look(handle.clone()));
+    let direct = program.handle(Value::Int(3.into())).unwrap();
+    assert_eq!(made, handle.identity());
+    assert_ne!(made, direct.identity());
+    assert_eq!(handle.contents_identity(), direct.contents_identity());
+    assert_eq!(Some(direct.identity()), direct.contents_identity());
+    let literal = load_values("3", Bindings::new());
+    assert_eq!(literal.root().identity(), direct.identity());
+}
+
+#[test]
+fn a_container_keeps_its_contents_identity_as_its_parts_are_computed() {
+    let program = load_values("[1 + 2, 4 + 5]", Bindings::new());
+    let root = request(&program, Want::Look(program.root()));
+    let View::List(items) = root.view().unwrap() else {
+        panic!("a list")
+    };
+    assert!(items[0].contents_identity().is_none());
+    let made = root.identity();
+    let contents = root.contents_identity().unwrap();
+    request(&program, Want::Complete(root.clone()));
+    assert_eq!(made, root.identity());
+    assert_eq!(Some(contents), root.contents_identity());
+    assert!(items[0].contents_identity().is_some());
+}
+
+#[test]
+fn an_opaque_value_uses_its_hosts_identity() {
+    struct FileId(u8);
+    impl HostData for FileId {
+        fn identity(&self) -> Identity {
+            Identity::from_bytes(&[self.0])
+        }
+
+        fn debug(&self) -> String {
+            "file".into()
+        }
+    }
+
+    let mut bindings = Bindings::new();
+    bindings.extern_type::<FileId>("identity:File");
+    let program = load_values("extern type File\nFile", bindings);
+    let handle = |id| {
+        program
+            .handle(program.wrap(Arc::new(FileId(id))).unwrap())
+            .unwrap()
+    };
+    let left = handle(0);
+    assert_eq!(left.identity(), handle(0).identity());
+    assert_eq!(Some(left.identity()), left.contents_identity());
+    assert_ne!(left.identity(), handle(1).identity());
+}
+
+#[test]
+fn callables_compare_by_body_and_by_how_their_captures_were_made() {
+    let program = load_values(
+        "fn make(n: Int): (): Int { () => n }\n[make(2) == make(2), make(2) == make(1 + 1)]",
+        Bindings::new(),
+    );
+    let root = request(&program, Want::Complete(program.root()));
+    let View::List(items) = root.view().unwrap() else {
+        panic!("a list")
+    };
+    assert!(matches!(items[0].view(), Some(View::Bool(true))));
+    assert!(matches!(items[1].view(), Some(View::Bool(false))));
+}
+
+struct Count {
+    need: [Need; 1],
+    calls: Arc<AtomicUsize>,
+}
+
+impl Operation for Count {
+    fn call(&self, _: &OperationCall<'_>) -> Answer {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Answer::Value(Value::Int(0.into()))
+    }
+
+    fn needs(&self) -> &[Need] {
+        &self.need
+    }
+}
+
+#[test]
+fn unordered_sharing_uses_the_binding_depth_even_after_deeper_evaluation() {
+    let text = "extern fn inspectArg(arg: Any): Int\n\
+        let a = [1 + 2]\nlet b = [0 + 3]\nlet c = [1 + 2]\n\
+        { first = a; left = inspectArg(a); right = inspectArg(b); again = inspectArg(c) }";
+    for (need, expected) in [
+        (Need::Lazy, 2),
+        (Need::Look, 2),
+        (Need::Parts(&Need::Look), 1),
+        (Need::Complete, 1),
+    ] {
+        for eager in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut bindings = Bindings::new();
+            bindings.operation(
+                "identity:inspectArg",
+                Count {
+                    need: [need],
+                    calls: calls.clone(),
+                },
+            );
+            let program = load_values(text, bindings);
+            let root = request(&program, Want::Look(program.root()));
+            let View::Object(fields) = root.view().unwrap() else {
+                panic!("an object")
+            };
+            if eager {
+                request(&program, Want::Complete(fields[0].1.clone()));
+            }
+            if eager {
+                let start = std::sync::Barrier::new(8);
+                std::thread::scope(|scope| {
+                    for index in 0..8 {
+                        let program = &program;
+                        let start = &start;
+                        let value = fields[1 + index % 3].1.clone();
+                        scope.spawn(move || {
+                            start.wait();
+                            request(program, Want::Look(value));
+                        });
+                    }
+                });
+            } else {
+                for (_, value) in &fields[1..] {
+                    request(&program, Want::Look(value.clone()));
+                }
+            }
+            assert_eq!(
+                calls.load(Ordering::Relaxed),
+                expected,
+                "{need:?}, eager {eager}"
+            );
+        }
+    }
 }
 
 #[test]

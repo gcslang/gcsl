@@ -197,6 +197,7 @@ mod tests {
         struct Relay {
             graph: std::sync::Weak<Graph>,
             deferred: bool,
+            argument: std::sync::Mutex<Option<LazyValue>>,
         }
         impl crate::Issue for Relay {
             fn needs(&self, _: crate::ir::OpId) -> Vec<Need> {
@@ -204,6 +205,7 @@ mod tests {
             }
             fn issue(&self, call: &RawCall<'_>) -> RawAnswer {
                 let handle = call.args()[0].clone();
+                *self.argument.lock().unwrap() = Some(handle.clone());
                 if self.deferred {
                     let (pending, fulfil) = crate::Pending::new();
                     fulfil.handle(&self.graph.upgrade().unwrap(), handle);
@@ -233,25 +235,40 @@ mod tests {
         for deferred in [false, true] {
             crate::eval::cut::compare(
                 |cutting| {
+                    let mut relay = None;
                     let graph = Arc::new_cyclic(|graph| {
-                        Graph::with_operations(
-                            ir.clone(),
-                            Arc::new(Relay {
-                                graph: graph.clone(),
-                                deferred,
-                            }),
-                        )
+                        let host = Arc::new(Relay {
+                            graph: graph.clone(),
+                            deferred,
+                            argument: std::sync::Mutex::new(None),
+                        });
+                        relay = Some(host.clone());
+                        Graph::with_operations(ir.clone(), host)
                     });
-                    let mut run = Run::for_value(graph.clone(), graph.entry(), false);
+                    let entry = graph.entry();
+                    assert!(graph.contents_identity(&entry).is_none());
+                    let mut run = Run::for_value(graph.clone(), entry.clone(), false);
                     run.cutting = cutting;
                     let RunStop::Finished(result) = run.step() else {
                         panic!("relay answers at once")
                     };
-                    result
+                    let argument = relay.unwrap().argument.lock().unwrap().take().unwrap();
+                    let fingerprints = [graph.identity(&entry), graph.identity(&argument)];
+                    let contents = [
+                        graph.contents_identity(&entry),
+                        graph.contents_identity(&argument),
+                    ];
+                    assert!(contents.iter().all(Option::is_some));
+                    (result, fingerprints, contents)
                 },
-                crate::eval::same_outcome,
+                |left, right| {
+                    crate::eval::same_outcome(&left.0, &right.0)
+                        && left.1 == right.1
+                        && left.2 == right.2
+                },
                 |answer| format!("{answer:?}"),
             )
+            .0
             .unwrap();
         }
     }

@@ -611,6 +611,18 @@ impl Handle {
         &self.ty
     }
 
+    /// How the value was made, from its code and inputs. This is available
+    /// without computing it and stays the same after computation.
+    pub fn identity(&self) -> Identity {
+        self.program.0.graph.identity(&self.value)
+    }
+
+    /// The computed outer contents, with parts identified by how they were
+    /// made. Returns `None` until the outer value has been computed.
+    pub fn contents_identity(&self) -> Option<Identity> {
+        self.program.0.graph.contents_identity(&self.value)
+    }
+
     /// The outstanding calls reachable through this value and its parts.
     /// This computes nothing and can include calls the value never needs.
     pub fn depends_on(&self) -> Vec<CallId> {

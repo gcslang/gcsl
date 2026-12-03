@@ -1805,6 +1805,10 @@ impl<'p> Machine<'p> {
                     false
                 }
             }
+            (Value::Function(left), Value::Function(right)) => {
+                left.same(right)
+                    || self.graph.identities.callable(left) == self.graph.identities.callable(right)
+            }
             _ => self::equal(&left, &right),
         };
         if same {
@@ -2005,12 +2009,24 @@ impl<'p> Machine<'p> {
             .collect();
         let operation = program.operation(*op);
         let fails = !operation.throws.is_empty();
-        let answer = if operation.ordered {
+        let answer = if operation.ordered || self.graph.issuer().is_none() {
             Lazy::operation(*op, args, place, fails)
         } else {
-            let key = CallKey::new(*op, &args, self.graph.needs(*op));
+            let key = CallKey {
+                op: *op,
+                args: args
+                    .iter()
+                    .zip(self.graph.needs(*op))
+                    .map(|(arg, need)| {
+                        self.graph
+                            .identities
+                            .of(&arg.0, *need)
+                            .expect("each argument was prepared")
+                    })
+                    .collect(),
+            };
             self.graph
-                .unordered(key, args, |args| Lazy::operation(*op, args, place, fails))
+                .unordered(key, || Lazy::operation(*op, args, place, fails))
         };
         self.force_at(&answer, Some(place));
     }
@@ -2673,6 +2689,7 @@ impl<'p> Machine<'p> {
             return;
         }
         let mut state = lazy.lock();
+        self.graph.identities.remember(lazy, &state);
         match &mut *state {
             State::Entry => {
                 let fragment = self.program.entry();

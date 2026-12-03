@@ -23,6 +23,7 @@ mod report;
 mod run;
 pub mod types;
 mod value;
+mod value_identity;
 
 pub use error::{ArithError, ErrorKind, EvalError, Sequence, TraceStep};
 pub use eval::{MAX_CALL_DEPTH, evaluate};

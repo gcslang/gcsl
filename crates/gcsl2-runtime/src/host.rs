@@ -29,10 +29,8 @@ pub trait HostData: Send + Sync + std::any::Any {
 /// What identifies a thing: two things with the same identity are the
 /// same.
 ///
-/// It is bytes: those a host gives for its data, or a stable hash of how
-/// code is made, which [`crate::CodeIdentities`] finds. The identity of
-/// the language's own values, by how they are made, is built later in this
-/// stage (step 11 of the plan).
+/// It is bytes: those a host gives for its data, or a stable fingerprint
+/// of checked code or a value in a graph.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Identity(Arc<[u8]>);
 
