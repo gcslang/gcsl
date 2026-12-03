@@ -79,6 +79,11 @@ Start with `Bindings::standard()` to give the program the same `print`,
 your own sinks, pass two Rust writers to `Bindings::standard_with_writers`.
 Writes flush before the callback returns.
 
+Use `Bindings::standard_for_evaluation()` if you only evaluate values
+with the standard callbacks. Use `Bindings::standard()` if your host
+also reads their identities. Adding a custom binding or deferring
+calls enables identity queries.
+
 A program can import `"io"` to choose a writer explicitly. To provide
 your own `io` module, point `Files::replace_standard` at its directory
 and bind any operations it declares and uses. The loader checks the
