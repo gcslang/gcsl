@@ -113,7 +113,7 @@ pub fn run(sources: &mut SourceMap, name: &str, text: &str) -> Outcome {
         options: Options::new(),
         module_name: None,
         jobs: &Sequential,
-        bindings: Bindings::standard_with_writers(stdout.clone(), stderr.clone()),
+        bindings: Bindings::standard_with_writers(stdout.clone(), stderr.clone()).for_evaluation(),
     };
     finish(Program::text(load, sources, name, text), stdout, stderr)
 }
@@ -174,7 +174,7 @@ pub fn run_file_with(
         options: options.clone(),
         module_name: None,
         jobs,
-        bindings: Bindings::standard_with_writers(stdout.clone(), stderr.clone()),
+        bindings: Bindings::standard_with_writers(stdout.clone(), stderr.clone()).for_evaluation(),
     };
     Program::file_then(load, sources, path, |loaded| finish(loaded, stdout, stderr))
 }

@@ -2689,7 +2689,9 @@ impl<'p> Machine<'p> {
             return;
         }
         let mut state = lazy.lock();
-        self.graph.identities.remember(lazy, &state);
+        if self.graph.keep_made_identities {
+            self.graph.identities.remember(lazy, &state);
+        }
         match &mut *state {
             State::Entry => {
                 let fragment = self.program.entry();

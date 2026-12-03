@@ -217,6 +217,17 @@ fn callables_compare_by_body_and_by_how_their_captures_were_made() {
     assert!(matches!(items[1].view(), Some(View::Bool(false))));
 }
 
+#[test]
+fn a_one_shot_run_keeps_callable_equality() {
+    let outcome = gcsl2::run(
+        &mut SourceMap::new(),
+        "one-shot.gcsls",
+        "fn make(n: Int): (): Int { () => n }\n[make(2) == make(2), make(2) == make(1 + 1)]",
+    );
+    assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+    assert_eq!(outcome.value.unwrap().to_string(), "[true, false]");
+}
+
 struct Count {
     need: [Need; 1],
     calls: Arc<AtomicUsize>,

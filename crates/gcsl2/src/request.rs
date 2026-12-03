@@ -613,12 +613,22 @@ impl Handle {
 
     /// How the value was made, from its code and inputs. This is available
     /// without computing it and stays the same after computation.
+    ///
+    /// # Panics
+    ///
+    /// If the program was loaded with [`crate::Bindings::standard_for_evaluation`]
+    /// and only uses the default callbacks.
     pub fn identity(&self) -> Identity {
         self.program.0.graph.identity(&self.value)
     }
 
     /// The computed outer contents, with parts identified by how they were
     /// made. Returns `None` until the outer value has been computed.
+    ///
+    /// # Panics
+    ///
+    /// If the program was loaded with [`crate::Bindings::standard_for_evaluation`]
+    /// and only uses the default callbacks.
     pub fn contents_identity(&self) -> Option<Identity> {
         self.program.0.graph.contents_identity(&self.value)
     }

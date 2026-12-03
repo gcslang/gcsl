@@ -76,7 +76,7 @@
 //! lazy.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use gcsl2_diagnostics::Span;
 
@@ -1569,6 +1569,7 @@ pub struct Program {
     root: NodeId,
     /// A specialization whose instance belongs to another fragment.
     specialization_fragments: HashMap<(FragmentId, NodeId), FragmentId>,
+    compares_callables: OnceLock<bool>,
     globals: Vec<Global>,
     coercions: Vec<Coercion>,
     types: Vec<crate::types::TypeDef>,
@@ -1593,6 +1594,25 @@ impl Program {
 
     pub(crate) fn operation_needs_host(&self, op: OpId) -> bool {
         self.pure_operation != Some(op)
+    }
+
+    /// Whether the evaluator can compare arbitrary values, including
+    /// callables in a container. Such comparisons use made identities.
+    pub(crate) fn can_compare_callables(&self) -> bool {
+        *self.compares_callables.get_or_init(|| {
+            self.fragments.iter().any(|fragment| {
+                fragment.nodes.iter().any(|node| {
+                    matches!(
+                        node.kind,
+                        NodeKind::Compare(_, CmpKind::Deep, ..)
+                            | NodeKind::Contains {
+                                kind: ContainsKind::Item,
+                                ..
+                            }
+                    )
+                })
+            })
+        })
     }
 
     /// The fragment whose root node gives the program's value.
@@ -2856,6 +2876,7 @@ impl ProgramBuilder {
             entry: fragment_of(root_body),
             root,
             specialization_fragments,
+            compares_callables: OnceLock::new(),
             globals,
             coercions: self.coercions,
             types: self.types,
