@@ -1105,6 +1105,8 @@ pub enum NodeKind {
     /// there is one, as its cause. An error that was caught keeps the
     /// trace it was first thrown with.
     Throw(NodeId, Option<NodeId>),
+    /// An abort whose reason is computed in full.
+    Abort(NodeId),
     /// An operation on a value that never comes: the operands are
     /// evaluated in order, and one of them never gives a value, because it
     /// fails or is in code that never runs. So this never gives one
@@ -1161,6 +1163,7 @@ impl NodeKind {
             | NodeKind::IntToFloat(operand)
             | NodeKind::SpreadItems(operand)
             | NodeKind::DebugString(operand)
+            | NodeKind::Abort(operand)
             | NodeKind::Not(operand)
             | NodeKind::Is(_, operand)
             | NodeKind::CheckLength { list: operand, .. }
@@ -1271,6 +1274,7 @@ impl NodeKind {
             | NodeKind::Report(_)
             | NodeKind::Guarded(_)
             | NodeKind::Throw(..)
+            | NodeKind::Abort(_)
             | NodeKind::Diverge(_) => {}
             // An operation is numbered in its builder's table: see
             // [`Part::operations`].
@@ -1303,6 +1307,7 @@ impl NodeKind {
             | NodeKind::Mark(a, _)
             | NodeKind::Bind(a, _)
             | NodeKind::DebugString(a)
+            | NodeKind::Abort(a)
             | NodeKind::CheckLength { list: a, .. }
             | NodeKind::HasLength { list: a, .. }
             | NodeKind::FieldNamed { object: a, .. }

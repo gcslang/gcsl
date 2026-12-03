@@ -558,6 +558,7 @@ impl Checker<'_> {
         let diverging_before = self.diverging;
         let mut unreachable_reported = false;
         let mut exprs = Vec::new();
+        let mut never_guards = crate::NeverGuards::default();
         // The guards that run before the block gives its value, unless the
         // control plan runs them.
         let mut guards: Vec<SlotAt> = Vec::new();
@@ -669,6 +670,7 @@ impl Checker<'_> {
                     self.control = control;
                     self.begin_errors();
                     self.guard_facts = None;
+                    self.never_guards = Default::default();
                     let typed = stmt.expr().map_or(Typed::ERROR, |expr| self.expr(&expr));
                     // Only an `if` or an `assert` that is the statement
                     // itself teaches what holds after it: one inside
@@ -696,7 +698,8 @@ impl Checker<'_> {
                             .iter()
                             .any(|(id, _)| id.0 < bindings_before);
                     // So is a guard: a statement, not the block's value,
-                    // that can throw, and gives `{}` or is a branch or loop.
+                    // that gives `Never`, or can throw and gives `{}` or
+                    // is a branch or loop with a guard.
                     let scope = self.scopes.current();
                     let exports = !scope.fields.is_empty() || !scope.spreads.is_empty();
                     let is_value = match files {
@@ -711,8 +714,19 @@ impl Checker<'_> {
                     );
                     // An ordered statement is a step, which is never "never
                     // used": it ran.
-                    let guard =
-                        !is_value && throws && (branching || typed.ty.fits(&Ty::empty_object()));
+                    let never =
+                        !self.diverging && typed.node.is_some() && typed.ty.unfold() == &Ty::Never;
+                    let mut inner_guards = self.never_guards;
+                    inner_guards.result |= never;
+                    let guard = !is_value
+                        && (never
+                            || ((throws || inner_guards.any())
+                                && (branching || typed.ty.fits(&Ty::empty_object()))));
+                    if is_value {
+                        never_guards.merge(inner_guards);
+                    } else if guard {
+                        never_guards.statements |= inner_guards.any();
+                    }
                     if let Some(node) = typed.node
                         && !is_value
                         && (ordered || guard)
@@ -742,7 +756,13 @@ impl Checker<'_> {
                     if ordered {
                         purposeful = true;
                     }
-                    exprs.push((index, stmt.clone(), typed, purposeful));
+                    let abort_hint = !is_value
+                        && !purposeful
+                        && typed.node.is_some()
+                        && stmt
+                            .expr()
+                            .is_some_and(|expr| self.calls_direct_abort(&expr));
+                    exprs.push((index, stmt.clone(), typed, purposeful, abort_hint));
                 }
             }
             let taken = self.take_steps(gathered);
@@ -761,7 +781,7 @@ impl Checker<'_> {
 
         let mut value = None;
         let mut file_values: Vec<(gcsl2_diagnostics::FileId, Typed)> = Vec::new();
-        for (index, stmt, typed, purposeful) in exprs {
+        for (index, stmt, typed, purposeful, abort_hint) in exprs {
             let file = files.map(|files| files[index]);
             if let Some(file) = file {
                 self.switch_file(file);
@@ -784,10 +804,11 @@ impl Checker<'_> {
                     }
                     _ => index + 1 == statements.len(),
                 };
-                self.unused_value(&stmt, previous_end, last);
+                self.unused_value(&stmt, previous_end, last, abort_hint);
             }
         }
 
+        self.never_guards = never_guards;
         if files.is_some() {
             // Each file whose top level does something ordered has a main
             // line, which runs before the effects of the files that
@@ -1111,10 +1132,15 @@ impl Checker<'_> {
         stmt: &ExprStmt,
         previous_end: Option<gcsl2_diagnostics::TextSize>,
         last: bool,
+        abort_hint: bool,
     ) {
         let span = self.span(stmt.syntax());
         let mut diagnostic = Diagnostic::error("this value is never used", span)
             .with_note("it has no effect, so it would never be computed");
+        if abort_hint {
+            diagnostic = diagnostic
+                .with_note("to run this for its abort, declare it to return `Never`, or throw");
+        }
         if last {
             diagnostic = diagnostic.with_note(
                 "a block that has fields gives an object of them, not its last expression",
@@ -1140,6 +1166,38 @@ impl Checker<'_> {
             }
         }
         self.report(diagnostic);
+    }
+
+    /// Whether an unused call names a definition whose body visibly
+    /// ends in an abort without a return. Used only for the diagnostic.
+    fn calls_direct_abort(&self, expr: &Expr) -> bool {
+        use crate::function::unparenthesized;
+        let Expr::Call(call) = unparenthesized(expr) else {
+            return false;
+        };
+        let Some(Expr::Name(name)) = call.callee().as_ref().map(unparenthesized) else {
+            return false;
+        };
+        let Some(def) = name
+            .text()
+            .and_then(|text| self.scopes.lookup(&text))
+            .and_then(|(binding, _)| self.scopes.bindings[binding.0].def)
+        else {
+            return false;
+        };
+        let Some(body) = self.def_syntax(def).body() else {
+            return false;
+        };
+        let Some(Stmt::Expr(last)) = body.statements().last() else {
+            return false;
+        };
+        matches!(
+            last.expr().as_ref().map(unparenthesized),
+            Some(Expr::Abort(_))
+        ) && !body
+            .syntax()
+            .descendants()
+            .any(|node| node.kind() == SyntaxKind::ReturnExpr)
     }
 
     /// Ends the current block's scope, reporting bindings declared in it

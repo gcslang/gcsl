@@ -61,6 +61,31 @@ print("unreachable")
 }
 
 #[test]
+fn run_reports_an_ordered_abort_and_keeps_earlier_output() {
+    let output = gcsl2(&[
+        "run",
+        "--color=never",
+        "-e",
+        r#"print("before")
+try {
+    eprint("inside")
+    abort "cannot continue"
+} catch eprint("caught")
+print("after")"#,
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stdout(&output), "before\n");
+    let text = stderr(&output);
+    let inside = text.find("inside\n").expect("the step before abort ran");
+    let abort = text
+        .find("error: cannot continue")
+        .expect("the abort is shown");
+    assert!(inside < abort, "{text}");
+    assert!(text.contains("this aborted the evaluation"), "{text}");
+    assert!(!text.lines().any(|line| line == "caught"), "{text}");
+}
+
+#[test]
 fn run_binds_print_in_eval_and_on_standard_input() {
     let text = "print(\"stream\")\n21\n";
     let eval = gcsl2(&["run", "-e", text]);

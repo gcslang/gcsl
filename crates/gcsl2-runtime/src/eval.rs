@@ -146,7 +146,7 @@ pub(crate) fn same_outcome(a: &Result<Value, EvalError>, b: &Result<Value, EvalE
     }
 }
 
-/// The message of `error`, an error that was thrown and not caught, as its
+/// The message of a thrown error or an error given to `abort`, as its
 /// `message()` method gives it, reading `graph`'s values: `None` if the
 /// program has no way to give it, or giving it fails.
 pub(crate) fn message(graph: &Graph, error: &EvalError) -> Option<String> {
@@ -2130,7 +2130,7 @@ impl<'p> Machine<'p> {
         record(&mut failure, TraceStep::Call(place));
         // The error remembers the failure, as one caught does, so that each
         // call that needs the answer throws it with its trace.
-        let remembered = match failure.error.as_deref() {
+        let remembered = match failure.error.as_deref().filter(|_| !failure.is_abort()) {
             Some(Value::Marked(marked)) => Some(Value::Marked(Arc::new(Marked {
                 mark: marked.mark.clone(),
                 value: marked.value.clone(),
@@ -2149,9 +2149,8 @@ impl<'p> Machine<'p> {
     /// [`Task::Answered`] says: a value against the type it gives, and an
     /// error, or the error of a failure, against the errors it throws, as a
     /// host that answers at once or later must keep to its declaration
-    /// either way (the reviewer's ruling 2 on step 6). A failure with no
-    /// error in it is an abort, or a failure of a program with no `Error`,
-    /// which nothing declares or catches: the call fails with it as it is.
+    /// either way (the reviewer's ruling 2 on step 6). An abort or a
+    /// failure of a program with no `Error` passes through as it is.
     fn test_answer(&mut self, op: OpId, place: Span, answer: Given) -> Result<(), EvalError> {
         let operation = self.program.operation(op);
         let throws = || RtType::union(operation.throws.clone());
@@ -2165,6 +2164,9 @@ impl<'p> Machine<'p> {
                 return Ok(());
             }
             Given::Error(error) => (error, throws(), true, None),
+            Given::Failure(failure) if failure.is_abort() => {
+                return Err(self.failed(place, failure));
+            }
             Given::Failure(failure) => match failure.error.as_deref().cloned() {
                 Some(error) => (error, throws(), true, Some(Box::new(failure))),
                 None => return Err(self.failed(place, failure)),
@@ -2723,7 +2725,7 @@ impl<'p> Machine<'p> {
             // A call answered with an error throws it here, where this call
             // is written, as the first call that needed the answer did.
             State::Refused(error) => {
-                let error = match &error.error {
+                let error = match error.error.as_ref().filter(|_| !error.is_abort()) {
                     Some(value) => thrown((**value).clone(), need.unwrap_or(error.span)),
                     None => (**error).clone(),
                 };
@@ -3212,8 +3214,9 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::Complete);
                 self.tasks.push(Task::Eval(error));
             }
-            // The value is computed in full, then shown.
-            &NodeKind::DebugString(value) => {
+            // The value is computed in full before it is shown or used as
+            // the reason for an abort.
+            &NodeKind::DebugString(value) | &NodeKind::Abort(value) => {
                 self.tasks.push(Task::Apply(id));
                 self.tasks.push(Task::Complete);
                 self.tasks.push(Task::Eval(value));
@@ -3774,6 +3777,20 @@ impl<'p> Machine<'p> {
                 if cause.is_some() {
                     error.cause = cause;
                 }
+                Err(error)
+            }
+            NodeKind::Abort(_) => {
+                let reason = self.pop();
+                let error = match reason {
+                    Value::String(text) => {
+                        EvalError::new(ErrorKind::Aborted(Some(text)), node.span)
+                    }
+                    reason => {
+                        let mut error = EvalError::new(ErrorKind::Aborted(None), node.span);
+                        error.error = Some(Box::new(reason));
+                        error
+                    }
+                };
                 Err(error)
             }
             NodeKind::Specialize { body, .. } => {

@@ -437,6 +437,14 @@ fn a_definition_changes_its_identity_with_what_it_does() {
     assert_eq!(identity(&renamed, "f", 0), first, "a parameter renamed");
 }
 
+#[test]
+fn a_definitions_identity_includes_the_abort_and_its_reason() {
+    let of = |body| identity(&format!("fn f(): Int {{ {body} }}\nf"), "f", 0);
+    let first = of(r#"abort Error::Message{ "one" }"#);
+    assert_ne!(first, of(r#"abort Error::Message{ "two" }"#));
+    assert_ne!(first, of(r#"throw Error::Message{ "one" }"#));
+}
+
 const NESTED: &str = "\
 fn h(xs: List<Int>): Int {
     let doubled = for x in xs { x * 2 }

@@ -381,6 +381,7 @@ impl Lexer<'_> {
             "try" => K::TryKw,
             "catch" => K::CatchKw,
             "throw" => K::ThrowKw,
+            "abort" => K::AbortKw,
             "assert" => K::AssertKw,
             _ => K::Ident,
         };

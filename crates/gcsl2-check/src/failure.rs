@@ -41,13 +41,13 @@ use gcsl2_runtime::ir::{
     ArithOp, BodyId, Coercion, Dynamic, ListSource, NodeKind, NumKind, SlotRef, TryNode,
 };
 use gcsl2_runtime::{ErrorKind, Value};
-use gcsl2_syntax::ast::{ThrowExpr, ThrowsClause, TryExpr};
+use gcsl2_syntax::ast::{AbortExpr, ThrowExpr, ThrowsClause, TryExpr};
 
 use crate::block::BindingId;
 use crate::ty::{NamedTy, Throws};
 use crate::{Checker, Ty, Typed};
 
-/// The errors code being checked can throw, gathered as it is checked.
+/// The errors and steps of code, gathered as it is checked.
 #[derive(Clone, Debug)]
 pub(crate) struct Errors {
     /// The members of `Error` it can throw, as a union: `Never` if none.
@@ -238,10 +238,9 @@ impl Checker<'_> {
         }
     }
 
-    /// Adds what `errors`, gathered apart, say is ordered to the code
-    /// being checked: where it first does something ordered, and its
-    /// steps.
-    pub(crate) fn merge_ordered(&mut self, errors: &Errors) {
+    /// Carries ordered steps out of code checked apart, including across
+    /// a `try`.
+    fn merge_ordered(&mut self, errors: &Errors) {
         if let Some(outer) = self.throwing.last_mut() {
             if let Some(at) = errors.ordered {
                 outer.ordered.get_or_insert(at);
@@ -870,6 +869,43 @@ impl Checker<'_> {
         None
     }
 
+    /// `abort reason`, stopping the evaluation with a string or an error.
+    pub(crate) fn abort_expr(&mut self, expr: &AbortExpr) -> Typed {
+        let Some(reason) = expr.reason() else {
+            return Typed::ERROR;
+        };
+        let span = self.span(expr.syntax());
+        let at = self.span(reason.syntax());
+        let reason_ty = Ty::union([Ty::String, self.error_ty().unwrap_or(Ty::Never)]);
+        let reason = self.expr_expecting(&reason, &reason_ty);
+        if reason.ty != Ty::Error && !reason.ty.fits(&reason_ty) {
+            self.report(
+                Diagnostic::error(
+                    format!(
+                        "`abort` needs a string or an error, not {}",
+                        reason.ty.with_article()
+                    ),
+                    at,
+                )
+                .with_primary_label(format!("this is {}", reason.ty.with_article()))
+                .with_help(
+                    "write a message, as in `abort \"no targets set\"`, or a member of `Error`",
+                ),
+            );
+            return Typed {
+                node: None,
+                ty: Ty::Never,
+            };
+        }
+        self.report_implicit_conflicts(&reason.ty, at);
+        Typed {
+            node: reason
+                .node
+                .map(|node| self.add(NodeKind::Abort(node), span)),
+            ty: Ty::Never,
+        }
+    }
+
     // `try` and `catch`.
 
     /// `try value`, with a `catch` or without.
@@ -897,7 +933,15 @@ impl Checker<'_> {
             error.clone()
         };
         self.report_implicit_conflicts(&caught, span);
-        if caught == Ty::Never && value.ty != Ty::Error && value.ty != Ty::Never {
+        // A call that gives `Never` can still forward the failure of an
+        // escaping callable it was given. Keep the existing exemption
+        // for `Never`, except where the checked body ends in an explicit
+        // abort rather than relying on a callee.
+        if caught == Ty::Never
+            && value.ty != Ty::Error
+            && (value.ty.unfold() != &Ty::Never
+                || value.node.is_some_and(|node| self.ends_in_abort(node)))
+        {
             let at = expr
                 .try_token()
                 .map_or(span, |token| Span::new(self.file, token.text_range()));
@@ -945,6 +989,20 @@ impl Checker<'_> {
         let node = self.add(NodeKind::Try(Box::new(TryNode { body, catch })), span);
         // A `try` with ordered code in it runs where it is written.
         self.step_if_stepped(mark, Typed::new(node, ty), span)
+    }
+
+    /// Whether the body's result explicitly aborts along every branch.
+    /// Used only to refine the warning about an unnecessary `try`.
+    fn ends_in_abort(&self, node: gcsl2_runtime::ir::NodeId) -> bool {
+        match self.builder.kind(node) {
+            NodeKind::Abort(_) => true,
+            NodeKind::Guarded(nodes) => nodes.last().is_some_and(|node| self.ends_in_abort(*node)),
+            NodeKind::If { branches, .. } => branches.iter().all(|node| self.ends_in_abort(*node)),
+            NodeKind::Match { arms, .. } => {
+                !arms.is_empty() && arms.iter().all(|node| self.ends_in_abort(*node))
+            }
+            _ => false,
+        }
     }
 
     /// Checks `check` as the entry of a body of its own of `kind`, with

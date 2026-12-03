@@ -347,6 +347,21 @@ cases! {
 }
 
 #[test]
+fn abort_parses_and_recovers_at_the_closing_brace() {
+    let text = "fn stop() { abort }\nfn choose() { if test { abort \"why\" } else { 1 } }";
+    let parsed = parse(SourceMap::new().add("input", text), text);
+    assert_eq!(parsed.syntax().text().to_string(), text);
+    assert_eq!(parsed.diagnostics().len(), 1);
+    let aborts: Vec<_> = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == gcsl2_syntax::SyntaxKind::AbortExpr)
+        .map(|node| node.text().to_string())
+        .collect();
+    assert_eq!(aborts, ["abort ", "abort \"why\""]);
+}
+
+#[test]
 fn a_dot_ending_a_line_is_a_field_access_without_a_name() {
     // An editor completing after `obj.`, typed above existing code, finds
     // a field access with its name missing, and the next line a statement

@@ -111,6 +111,25 @@ fn offers(completions: &Completions, name: &str) -> bool {
         .any(|candidate| &*candidate.name == name)
 }
 
+#[test]
+fn abort_and_throw_are_offered_in_expressions() {
+    let found = one("let value = ab‸").completions();
+    for keyword in ["abort", "throw"] {
+        assert_eq!(named(&found, keyword).origin, Origin::Keyword);
+        assert!(!offers(&one("let value: Ab‸ = 1").completions(), keyword));
+    }
+}
+
+#[test]
+fn an_abort_has_the_type_never_in_analysis() {
+    let asked = one(r#"fn stop() { abo‸rt "stop" }"#);
+    let (_, ty) = asked
+        .analysis
+        .type_at_offset(asked.file, asked.offset)
+        .expect("the abort has a recorded type");
+    assert_eq!(ty.full.as_ref(), "Never");
+}
+
 /// The text of the part of a name typed at the place.
 fn typed(asked: &Asked, completions: &Completions) -> String {
     let text = asked.sources.file(asked.file).text();

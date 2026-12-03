@@ -244,7 +244,7 @@ impl Demand {
 /// A failed request, with a diagnostic and source locations.
 #[derive(Clone, Debug)]
 pub struct Failure {
-    /// The error that was thrown, when the failure has a value.
+    /// The error that was thrown or given as the reason for an abort.
     pub error: Option<Handle>,
     /// The places that needed the failing value, innermost first.
     pub trace: Vec<Span>,
@@ -255,6 +255,12 @@ pub struct Failure {
 }
 
 impl Failure {
+    /// Whether the evaluation aborted and could never have caught this
+    /// failure.
+    pub fn is_abort(&self) -> bool {
+        self.runtime.is_abort()
+    }
+
     fn new(program: &Program, runtime: EvalError) -> Self {
         let diagnostic = runtime.to_diagnostic_with(&|error| {
             program.0.graph.message(error).unwrap_or_else(|| {

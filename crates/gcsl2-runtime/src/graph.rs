@@ -500,7 +500,7 @@ impl Graph {
         Machine::new(self, false).run()
     }
 
-    /// The message of `error`, an error that was thrown and not caught, as
+    /// The message of a thrown error or an error given to `abort`, as
     /// its `message()` method gives it, reading the graph's values: `None`
     /// if the program has no way to give it, or giving it fails.
     pub fn message(&self, error: &EvalError) -> Option<String> {

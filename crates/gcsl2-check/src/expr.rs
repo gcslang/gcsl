@@ -34,6 +34,7 @@ impl Checker<'_> {
     /// Checks `expr`. Checking recurses on the thread's stack, as deeply as
     /// the expression nests: see [`Checker::nest`], which bounds it.
     pub(crate) fn expr(&mut self, expr: &Expr) -> Typed {
+        self.never_guards = Default::default();
         // What each kind of expression takes of the stack, per level, in
         // units of about a kibibyte of a build without optimizations. A
         // lambda's cost is taken where its body is checked.
@@ -48,6 +49,21 @@ impl Checker<'_> {
             return Typed::ERROR;
         }
         let typed = self.expr_nested(expr);
+        // Only blocks and branches pass their guards on. An expression
+        // used as an operand or a call argument need never be evaluated.
+        if self.never_guards.any()
+            && !matches!(
+                expr,
+                Expr::Paren(_)
+                    | Expr::Block(_)
+                    | Expr::If(_)
+                    | Expr::Match(_)
+                    | Expr::For(_)
+                    | Expr::While(_)
+            )
+        {
+            self.never_guards = Default::default();
+        }
         self.depth -= cost;
         if self.recorder.is_some() {
             self.note_expr(expr, &typed);
@@ -125,6 +141,7 @@ impl Checker<'_> {
             Expr::Typeof(expr) => self.typeof_expr(expr),
             Expr::Ascribe(expr) => self.ascribe(expr),
             Expr::Throw(expr) => self.throw_expr(expr),
+            Expr::Abort(expr) => self.abort_expr(expr),
             Expr::Try(expr) => self.try_expr(expr),
             Expr::Assert(expr) => self.assert_expr(expr),
         }

@@ -99,7 +99,11 @@ Building… done
 ```
 
 Use `eprint` to write a message to standard error. Both functions run
-in the order you call them. To inspect a value in unordered code, use
+in the order you call them. If formatting or writing throws an error,
+they [abort](~gcsl2/language/errors#aborts) with that error. The command
+reports it, keeps any output already written, and exits with status 1.
+
+To inspect a value in unordered code, use
 `debug(value, label = "name")`. When the program computes that call,
 it writes the label and the value's debug form to standard error and
 passes the value through. You can omit the label.

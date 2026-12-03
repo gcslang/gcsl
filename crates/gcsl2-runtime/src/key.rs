@@ -115,9 +115,9 @@ impl From<Arc<str>> for Key {
 
 /// The words a name cannot be without backticks, as the lexer reads them.
 /// They must be the lexer's keywords.
-pub const KEYWORDS: [&str; 21] = [
+pub const KEYWORDS: [&str; 22] = [
     "true", "false", "and", "or", "not", "let", "mut", "if", "else", "for", "in", "while", "match",
-    "break", "continue", "is", "none", "fn", "return", "this", "typeof",
+    "break", "continue", "is", "none", "fn", "return", "this", "typeof", "abort",
 ];
 
 /// `name` as a key is written: plainly if it reads as one name, in
