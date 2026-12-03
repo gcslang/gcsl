@@ -2534,7 +2534,9 @@ impl Checker<'_> {
         if let Some(binding) = self.scopes.bindings[id.0].ty_binding.clone() {
             self.scopes.bindings[id.0].read = true;
             // Calling a type calls the definition of its name beside it.
-            if self.generic_ok == Some(span.range) {
+            if self.generic_ok == Some(span.range)
+                && !matches!(binding, crate::named::TypeBinding::StaticParameter)
+            {
                 return match self.scopes.bindings[id.0].attached {
                     Some(def) => self.def_ref(def, span),
                     None => {

@@ -353,6 +353,20 @@ impl Checker<'_> {
         names.dedup();
         for name in names {
             let member = match self.member_kind(ty, &name, span) {
+                MemberKind::StaticValue(index, value) => {
+                    let info = &self.impls[index];
+                    MemberFact {
+                        name,
+                        role: Role::StaticValue,
+                        symbols: vec![self.binding_key(value.binding)],
+                        ty: None,
+                        signature: None,
+                        from: MemberFrom::Method {
+                            span: info.span,
+                            extension: !info.global,
+                        },
+                    }
+                }
                 MemberKind::Static(def, map) => {
                     let binding = self.defs[def.0].binding();
                     let span = match &self.defs[def.0].owner {

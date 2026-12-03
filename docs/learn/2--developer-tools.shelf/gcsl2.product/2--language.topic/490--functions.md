@@ -84,12 +84,18 @@ greet("Ada")    # "Hello, Ada"
 Arguments are given by position or by name:
 
 - A parameter without a default can be given either way.
-- A parameter with a default can only be given by name.
+- The first parameter can be given either way, even with a default.
+- A later parameter with a default can only be given by name.
 - Arguments given by name come after those given by position.
 
 ```gcsl
 fn box(width: Int, height: Int, depth = 1) { width * height * depth }
 [box(2, 3), box(height = 3, width = 2), box(2, 3, depth = 4)]    # [6, 6, 24]
+```
+
+```gcsl
+fn width(count: Int = 2): Int { count }
+[width(), width(3), width(count = 4)]    # [2, 3, 4]
 ```
 
 A default is computed each time it is needed, and can read the parameters

@@ -417,13 +417,20 @@ impl Checker<'_> {
                 } else {
                     format!("this is {}", object.ty.with_article())
                 };
-                let diagnostic = Diagnostic::error(
-                    format!(
-                        "`.` reads a field of an object, not of {}",
-                        member.with_article()
-                    ),
-                    name_span,
-                )
+                let diagnostic = if self.method_callee == Some(span) {
+                    self.unknown_method(&object.ty, name, span, name_span)
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| {
+                    Diagnostic::error(
+                        format!(
+                            "`.` reads a field of an object, not of {}",
+                            member.with_article()
+                        ),
+                        name_span,
+                    )
+                })
                 .with_label(object.span, what);
                 if *member == Ty::Any {
                     diagnostic.with_help(

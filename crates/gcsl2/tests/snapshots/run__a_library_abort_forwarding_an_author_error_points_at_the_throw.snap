@@ -1,0 +1,20 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(r#\"type Report = { code: Int }\nimpl ToString for Report {\n    fn toString(): String {\n        let fail = (code: Int) => throw \"bad code {code}\"\n        fail(this.code)\n    }\n}\nprint(Report{ code = 7 })\"#)"
+---
+error: bad code 7
+  ╭▸ input:4:35
+  │
+4 │         let fail = (code: Int) => throw "bad code {code}"
+  │                                   ━━━━━━━━━━━━━━━━━━━━━━━ this was thrown, and nothing caught it
+  ╰╴
+note: in this call
+  ╭▸ input:5:9
+  │
+5 │         fail(this.code)
+  ╰╴        ───────────────
+note: in this call
+  ╭▸ input:8:1
+  │
+8 │ print(Report{ code = 7 })
+  ╰╴─────────────────────────

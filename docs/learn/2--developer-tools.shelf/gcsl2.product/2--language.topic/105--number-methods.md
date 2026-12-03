@@ -33,6 +33,13 @@ These methods take angles in radians and give `Float` results.
 finite result. For `log`, the base must be positive and different from
 one.
 
+Use `Float.pi` for π and `Float.e` for the base of the natural logarithm.
+
+| Value | Example | Gives |
+| --- | --- | --- |
+| `Float.e` | `Float.e` | `2.718281828459045` |
+| `Float.pi` | `Float.pi` | `3.141592653589793` |
+
 | Method | Result | Example | Gives |
 | --- | --- | --- | --- |
 | `acos()` | Arc cosine, defined from `-1` to `1`. | `1.acos()` | `0.0` |

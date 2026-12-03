@@ -39,7 +39,7 @@ Root@0..43
       Whitespace@41..42 "\n"
       RBrace@42..43 "}"
 
-error: an `impl` block holds only definitions, written with `fn`
+error: an `impl` block holds functions and static values
   ╭▸ input:2:5
   │
 2 │     x = 1

@@ -61,6 +61,19 @@ fn value(files: &[(&str, &str)], path: &str) -> String {
     }
 }
 
+#[test]
+fn a_static_initializer_can_read_a_field_in_another_file_of_its_unit() {
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        (
+            "/proj/a.gcsl",
+            "let type Scale = distinct Int\nimpl Scale { static factor = base + 1 }\nresult = Scale.factor",
+        ),
+        ("/proj/z.gcsl", "base = 6"),
+    ];
+    assert_eq!(value(&files, "/proj/a.gcsl"), "{ result = 7 }");
+}
+
 /// The rendered diagnostics for running the file at `path` of `files`,
 /// which must fail.
 fn failure(files: &[(&str, &str)], path: &str) -> String {

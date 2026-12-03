@@ -2592,32 +2592,36 @@ impl Parser<'_> {
                         _ => {}
                     }
                     let before = parser.index;
-                    let is_static = parser.current() == K::Ident
-                        && parser.current_text() == "static"
-                        && parser.nth(1) == K::FnKw;
+                    let is_static =
+                        parser.current() == K::Ident && parser.current_text() == "static";
                     let extern_kind = parser.extern_at(0);
                     if matches!(extern_kind, Some(Extern::Fn | Extern::Incomplete)) {
                         deepest = deepest.max(parser.extern_declaration(0));
-                    } else if parser.current() == K::FnKw || is_static {
+                    } else if parser.current() == K::FnKw || (is_static && parser.nth(1) == K::FnKw)
+                    {
                         let mode = if in_trait {
                             FnMode::TraitMember
                         } else {
                             FnMode::Definition
                         };
                         deepest = deepest.max(parser.fn_def(mode));
+                    } else if is_static {
+                        let at = parser.current_span();
+                        if in_trait {
+                            parser.report_with(|_| {
+                                Diagnostic::error("a trait cannot declare a static value", at)
+                            });
+                        }
+                        deepest = deepest.max(parser.static_value());
                     } else {
                         let span = parser.current_span();
-                        let holder = if in_trait {
-                            "a trait"
+                        let message = if in_trait {
+                            "a trait holds only definitions, written with `fn`"
                         } else {
-                            "an `impl` block"
+                            "an `impl` block holds functions and static values"
                         };
                         parser.report_with(|p| {
-                            Diagnostic::error(
-                                format!("{holder} holds only definitions, written with `fn`"),
-                                span,
-                            )
-                            .with_note(format!(
+                            Diagnostic::error(message, span).with_note(format!(
                                 "found {}, where a definition belongs",
                                 p.current().describe()
                             ))
@@ -2637,6 +2641,50 @@ impl Parser<'_> {
         }
         self.finish();
         inner.unwrap_or(0) + 1
+    }
+
+    /// `static name = value` in an `impl`.
+    fn static_value(&mut self) -> u32 {
+        use SyntaxKind as K;
+        self.start(K::StaticValue);
+        self.bump();
+        if !self.current().is_name() {
+            let at = self.current_span();
+            self.report_with(|_| Diagnostic::error("expected a name after `static`", at));
+            self.finish();
+            return 1;
+        }
+        self.start(K::Name);
+        self.name_token();
+        self.finish();
+        let equals = self.current_span();
+        let depth = if self.current() == K::Eq {
+            self.bump();
+            let next_member = self.line_break_before()
+                && (self.current() == K::FnKw
+                    || (self.current() == K::Ident
+                        && self.current_text() == "static"
+                        && (self.nth(1) == K::FnKw || self.nth(1).is_name())));
+            let value = if next_member {
+                None
+            } else {
+                self.expression(0)
+            };
+            match value {
+                Some(depth) => depth,
+                None => {
+                    self.expected_operand(equals.range);
+                    0
+                }
+            }
+        } else {
+            self.report_with(|_| {
+                Diagnostic::error("expected `=` before a static value's initializer", equals)
+            });
+            0
+        };
+        self.finish();
+        depth + 1
     }
 
     /// `fn name(params): Type { … }`, with `-> Type` or `->` for a callable

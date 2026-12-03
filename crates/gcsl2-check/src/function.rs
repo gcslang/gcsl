@@ -3425,8 +3425,8 @@ impl Checker<'_> {
     }
 
     /// Matches a call's arguments to `function`'s parameters: positional
-    /// ones in order to the parameters without defaults, named ones by
-    /// name, the trailing block to the last parameter without a default,
+    /// ones in order to the parameters that allow them, named ones by
+    /// name, the trailing block to the last positional parameter,
     /// and those left to a rest parameter. `None`, having reported it, if
     /// they do not match. Diagnostics show the callable as `shown`.
     pub(crate) fn match_args(
@@ -3441,7 +3441,7 @@ impl Checker<'_> {
         let params = &function.params;
         let mut given: Vec<Option<Given>> = params.iter().map(|_| None).collect();
         let positional: Vec<usize> = (0..params.len())
-            .filter(|index| !params[*index].default && !params[*index].rest)
+            .filter(|&index| params[index].allows_position(index))
             .collect();
         let rest = params.iter().position(|param| param.rest);
         let mut ok = true;
@@ -3598,7 +3598,7 @@ impl Checker<'_> {
                             arg_span,
                         )
                         .with_note(format!("it is `{shown}`"));
-                        if params.iter().any(|param| param.default) {
+                        if params.iter().skip(1).any(|param| param.default) {
                             diagnostic = diagnostic
                                 .with_note("a parameter with a default can only be given by name");
                         }

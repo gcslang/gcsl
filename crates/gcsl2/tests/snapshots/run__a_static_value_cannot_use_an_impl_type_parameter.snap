@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(\"impl<T> List<T> { static itemType = type T }\\n(type List<Int>).itemType\")"
+---
+error: a static value cannot use its `impl`'s type parameter `T`
+  ╭▸ input:1:42
+  │
+1 │ impl<T> List<T> { static itemType = type T }
+  │                                          ━
+  │
+  ╰ note: a static value belongs to the type, not to one use of it

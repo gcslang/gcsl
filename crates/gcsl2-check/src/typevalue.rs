@@ -223,6 +223,10 @@ impl Checker<'_> {
     ) -> Typed {
         match binding {
             TypeBinding::Plain(ty) => self.type_value(&ty.clone(), span),
+            TypeBinding::StaticParameter => {
+                self.static_parameter_used(name, span);
+                Typed::ERROR
+            }
             TypeBinding::Type => self.type_value(&Ty::Type(Arc::new(Ty::Any)), span),
             TypeBinding::List => {
                 self.report(

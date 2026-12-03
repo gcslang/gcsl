@@ -160,6 +160,8 @@ pub enum Role {
     Method,
     /// A `static fn` of an `impl`.
     StaticFunction,
+    /// A value declared with `static` in an `impl`.
+    StaticValue,
     /// A type declared as an alias or a distinct type.
     Type,
     /// A type parameter, or `This`.
@@ -324,7 +326,7 @@ pub struct Param {
     pub name: Option<Arc<str>>,
     /// Its type: for a rest parameter, each item's.
     pub ty: TypeText,
-    /// Whether it has a default, and so can only be passed by name.
+    /// Whether it has a default and may be left out.
     pub has_default: bool,
     /// Its default, as written, if it has one and it is known.
     pub default: Option<Arc<str>>,
@@ -333,6 +335,14 @@ pub struct Param {
     /// Whether it is a callable that can be stored, `escaping`, rather
     /// than only called.
     pub escaping: bool,
+}
+
+impl Param {
+    /// Whether the parameter at zero-based `index` can be filled by
+    /// position before the rest parameter takes the arguments left.
+    pub fn allows_position(&self, index: usize) -> bool {
+        crate::ty::parameter_allows_position(index, self.has_default, self.rest)
+    }
 }
 
 /// A place in a file where a symbol is named.
@@ -2569,7 +2579,7 @@ impl Checker<'_> {
                 Vec::new(),
             )))),
             Some(TypeBinding::Plain(ty)) => Some(ty.clone()),
-            Some(TypeBinding::List | TypeBinding::Type) => None,
+            Some(TypeBinding::List | TypeBinding::Type | TypeBinding::StaticParameter) => None,
             None => match &binding.written {
                 Some((written, _)) => Some(written.clone()),
                 None if binding.declared == Ty::Error => None,
@@ -2806,8 +2816,8 @@ impl Checker<'_> {
 /// call being written is mapped as far as it goes. `spread` gives the type
 /// of a spread list, if it was checked.
 ///
-/// Positional arguments fill the parameters with no default that are not
-/// `...rest`, in order, except the last, which the block fills if there
+/// Positional arguments fill the parameters that allow them,
+/// in order, except the last, which the block fills if there
 /// is one; a spread list of known length fills one for each item; those
 /// left go to the rest parameter. Named ones fill the parameter of their
 /// name, unless it is filled already or is the rest parameter, and come
@@ -2819,7 +2829,7 @@ pub(crate) fn fill_params<'a>(
     spread: impl Fn(&'a gcsl2_syntax::ast::Spread) -> Option<&'a Ty>,
 ) -> (Vec<Vec<usize>>, Option<usize>) {
     let positional: Vec<usize> = (0..params.len())
-        .filter(|index| !params[*index].default && !params[*index].rest)
+        .filter(|&index| params[index].allows_position(index))
         .collect();
     let rest = params.iter().position(|param| param.rest);
     let block = positional.last().copied().filter(|_| trailing);

@@ -942,7 +942,7 @@ pub struct ParamTy {
     pub name: Option<Arc<str>>,
     /// Its type: for a rest parameter, each item's.
     pub ty: Ty,
-    /// Whether it has a default, and so can only be passed by name.
+    /// Whether it can be left out and supplied by the definition.
     pub default: bool,
     /// Whether it is `...rest`, which takes the arguments left.
     pub rest: bool,
@@ -952,6 +952,10 @@ pub struct ParamTy {
 }
 
 impl ParamTy {
+    pub(crate) fn allows_position(&self, index: usize) -> bool {
+        parameter_allows_position(index, self.default, self.rest)
+    }
+
     /// A parameter of a written callable type: no name, no default.
     pub fn positional(ty: Ty) -> Self {
         Self {
@@ -962,6 +966,10 @@ impl ParamTy {
             escaping: false,
         }
     }
+}
+
+pub(crate) fn parameter_allows_position(index: usize, default: bool, rest: bool) -> bool {
+    !rest && (index == 0 || !default)
 }
 
 impl FnTy {
@@ -1024,6 +1032,7 @@ fn function_fits(mine: &FnTy, theirs: &FnTy, fits: &mut dyn FnMut(&Ty, &Ty) -> b
                         && mine.escaping == theirs.escaping
                         && (theirs.name.is_none() || theirs.name == mine.name)
                         && (!theirs.default || mine.default)
+                        && (!theirs.allows_position(index) || mine.allows_position(index))
                         && fits(&theirs.ty, &mine.ty)
                 }
                 // An extra parameter must have a default, and must not take a
@@ -2852,6 +2861,24 @@ mod tests {
             Ty::union([unordered, Ty::None]).to_string(),
             "((Int): Int) | None"
         );
+    }
+
+    #[test]
+    fn only_a_first_default_can_still_fit_a_positional_parameter() {
+        let with_default = |params: &[Ty], index: usize| {
+            let Ty::Function(mut function) = function(params, Ty::Int, false) else {
+                unreachable!()
+            };
+            Arc::make_mut(&mut function).params[index].default = true;
+            Ty::Function(function)
+        };
+        let required = function(&[Ty::Int], Ty::Int, false);
+        let optional = with_default(&[Ty::Int], 0);
+        assert!(optional.fits(&required));
+        assert!(!required.fits(&optional));
+        let required = function(&[Ty::Int, Ty::Int], Ty::Int, false);
+        let named_only = with_default(&[Ty::Int, Ty::Int], 1);
+        assert!(!named_only.fits(&required));
     }
 
     #[test]

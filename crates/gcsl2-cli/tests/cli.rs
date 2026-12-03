@@ -28,6 +28,23 @@ fn run_prints_the_value() {
 }
 
 #[test]
+fn run_hides_library_locations_unless_requested() {
+    let source = r#"let read = Int.parse
+read("zz")"#;
+    let output = gcsl2(&["run", "--color=never", "-e", source]);
+    let hidden = stderr(&output);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(hidden.contains("<program>:2:1"), "{hidden}");
+    assert!(hidden.contains("`Int.parse` threw this"), "{hidden}");
+    assert!(!hidden.contains("<prelude>"), "{hidden}");
+    let output = gcsl2(&["run", "--color=never", "--library-trace", "-e", source]);
+    let full = stderr(&output);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(full.contains("<prelude>"), "{full}");
+    assert!(full.contains("<program>:2:1"), "{full}");
+}
+
+#[test]
 fn run_prints_before_a_failure_on_the_process_streams() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("run_prints_before_failure");
     write_tree(

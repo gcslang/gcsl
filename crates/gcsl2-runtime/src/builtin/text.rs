@@ -99,6 +99,23 @@ pub(super) fn transform(args: &[Value]) -> Answer {
     Ok(Value::from(output))
 }
 
+pub(super) fn trim(args: &[Value]) -> Answer {
+    let text = string(&args[0]);
+    let chars = match args[1].plain_ref() {
+        Value::None => None,
+        Value::String(chars) => Some(chars.as_ref()),
+        _ => unreachable!("an optional string"),
+    };
+    let matches = |ch: char| chars.map_or_else(|| ch.is_whitespace(), |set| set.contains(ch));
+    let trimmed = match string(&args[2]) {
+        "both" => text.trim_matches(matches),
+        "start" => text.trim_start_matches(matches),
+        "end" => text.trim_end_matches(matches),
+        _ => unreachable!("a trimming direction"),
+    };
+    Ok(Value::from(trimmed))
+}
+
 fn nonnegative(number: &crate::Int) -> Option<usize> {
     usize::try_from(number.to_i64()?).ok()
 }

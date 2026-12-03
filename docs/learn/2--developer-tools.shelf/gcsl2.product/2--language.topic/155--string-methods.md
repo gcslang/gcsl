@@ -46,6 +46,9 @@ end. For example, `indexOf` returns zero for an empty substring, and
 | `repeat(count)` | The string repeated `count` times. | `"é".repeat(3)` | `"ééé"` |
 | `replace(old, new, limit = none)` | All nonoverlapping matches replaced, or the first `limit`. | `"été".replace("é", "e", limit = 1)` | `"eté"` |
 | `reverse()` | The code points in reverse order. | `"aé🙂".reverse()` | `"🙂éa"` |
+| `trim(chars = none)` | Removes whitespace or the given set of code points from both ends. | `"é🙂xé".trim("é🙂")` | `"x"` |
+| `trimEnd(chars = none)` | Removes whitespace or the given set of code points from the end. | `"x 🙂".trimEnd("🙂")` | `"x "` |
+| `trimStart(chars = none)` | Removes whitespace or the given set of code points from the start. | `"\u{2003}x ".trimStart()` | `"x "` |
 | `upper()` | Unicode uppercase text. | `"Straße".upper()` | `"STRASSE"` |
 
 Padding repeats `fill` and takes as much of the last repetition as fits.

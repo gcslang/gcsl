@@ -64,6 +64,126 @@ fn int(value: i64) -> Value {
 }
 
 #[test]
+fn a_static_value_is_computed_once_across_requests() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let mut bindings = Bindings::nothing();
+    bindings.function("test:read", move || {
+        count.fetch_add(1, Ordering::Relaxed);
+        7_i64
+    });
+    let program = program(Program::load_text(
+        load(bindings),
+        "input.gcsls",
+        r#"
+extern fn read(): Int
+type Scale = distinct Int
+impl Scale { static factor = read() }
+fn first(): Int { Scale.factor }
+fn second(): Int { Scale.factor }
+{ first = first(); second = second() }
+"#,
+    ));
+    let values = fields(&program);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    for (_, value) in values {
+        let value = finished(&mut program.test_request(Want::Complete(value))).unwrap();
+        assert_eq!(integer(&value), 7);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
+fn a_library_failure_keeps_its_original_diagnostic_for_the_host() {
+    for show_library in [false, true] {
+        let mut settings = load(Bindings::nothing());
+        if show_library {
+            settings.options = settings.options.with_library_trace();
+        }
+        let program = program(Program::load_text(
+            settings,
+            "input.gcsls",
+            r#"Int.parse("bad")"#,
+        ));
+        let failure =
+            finished(&mut program.test_request(Want::Complete(program.root()))).unwrap_err();
+        let file = |span: gcsl2::Span| program.sources().file(span.file).name();
+        assert_eq!(file(failure.runtime_error().span), "<prelude>");
+        assert_eq!(file(failure.full_diagnostic().primary.span), "<prelude>");
+        assert_eq!(
+            file(failure.diagnostic.primary.span),
+            if show_library {
+                "<prelude>"
+            } else {
+                "input.gcsls"
+            }
+        );
+        assert_eq!(
+            failure.diagnostic.message,
+            failure.full_diagnostic().message
+        );
+        if !show_library {
+            assert!(failure.trace.is_empty());
+            assert!(!failure.runtime_error().trace.is_empty());
+        }
+    }
+}
+
+#[test]
+fn an_author_callback_remains_in_a_library_aborts_trace() {
+    let program = program(Program::load_text(
+        load(Bindings::standard_with_writers(io::sink(), io::sink())),
+        "input.gcsls",
+        r#"type Report = { code: Int }
+fn broken(): String { throw "cannot format report" }
+impl ToString for Report {
+    fn toString(): String { broken() }
+}
+eprint(Report{ code = 7 })"#,
+    ));
+    let failure = finished(&mut program.test_request(Want::Complete(program.root()))).unwrap_err();
+    assert!(failure.is_abort());
+    assert_eq!(
+        failure.diagnostic.primary.message,
+        "this was thrown, and nothing caught it"
+    );
+    let source = |span: gcsl2::Span| &program.sources().file(span.file).text()[span.range];
+    assert!(source(failure.diagnostic.primary.span).starts_with("throw "));
+    assert!(!failure.trace.contains(&failure.diagnostic.primary.span));
+    assert!(failure.trace.iter().any(|&span| source(span) == "broken()"));
+    assert!(
+        failure
+            .trace
+            .iter()
+            .any(|&span| source(span).starts_with("eprint("))
+    );
+    assert!(
+        failure
+            .trace
+            .iter()
+            .all(|span| program.sources().file(span.file).name() == "input.gcsls")
+    );
+}
+
+#[test]
+fn a_hosts_replacement_module_keeps_its_own_failure_location() {
+    let replacement = format!("{REPLACEMENT_IO}\nfn fail(): Int {{ throw \"closed\" }}");
+    let files = MemoryHost::new()
+        .with_file("/replacement/mod.gcsl", replacement)
+        .with_standard_replacement("io", "/replacement")
+        .with_file("/input.gcsls", "import \"io\"\nio.fail()");
+    let mut settings = load(Bindings::standard_with_writers(io::sink(), io::sink()));
+    settings.files = Arc::new(files);
+    let program = program(Program::load_file(settings, Path::new("/input.gcsls")).unwrap());
+    let failure = finished(&mut program.test_request(Want::Complete(program.root()))).unwrap_err();
+    let place = failure.diagnostic.primary.span;
+    assert_eq!(
+        program.sources().file(place.file).name(),
+        "/replacement/mod.gcsl"
+    );
+}
+
+#[test]
 fn debug_without_a_host_leaves_the_argument_lazy() {
     let mut deferred = Bindings::new();
     deferred.defer_all();

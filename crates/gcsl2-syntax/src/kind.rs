@@ -254,6 +254,7 @@ kinds! {
     ComputedName,
     /// `{ fn … }`: the members of a trait or of an `impl` block.
     MemberList,
+    StaticValue,
     /// `impl Trait for Type { … }` or `impl Type { … }`.
     ImplDecl,
     /// `throw error`, perhaps `from` a cause.
@@ -443,6 +444,7 @@ impl SyntaxKind {
             | K::ObjectTypeSpread => "a type",
             K::TypeDecl => "a type declaration",
             K::MemberList => "members",
+            K::StaticValue => "static value",
             K::ImplDecl => "an `impl` block",
             K::ThrowExpr => "a `throw`",
             K::AbortExpr => "an `abort`",

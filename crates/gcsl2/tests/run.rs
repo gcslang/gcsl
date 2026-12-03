@@ -1,7 +1,10 @@
 //! Running programs from source text to a value or diagnostics.
 
+use std::path::Path;
+use std::sync::Arc;
+
 use gcsl2::diagnostics::{Color, render};
-use gcsl2::{MAX_CHECK_DEPTH, MAX_NESTING, SourceMap, run};
+use gcsl2::{MAX_CHECK_DEPTH, MAX_NESTING, MemoryHost, Options, SourceMap, run, run_file};
 
 /// The value of `text`, as it is shown. The program must run without any
 /// diagnostic, not even a warning.
@@ -44,6 +47,130 @@ fn values(cases: &[(&str, &str)]) {
     for (text, expected) in cases {
         assert_eq!(value(text), *expected, "`{text}`");
     }
+}
+
+#[test]
+fn a_first_default_can_be_given_by_position_or_left_out() {
+    values(&[
+        (
+            "fn f(x: Int = 2, y: Int = 3): Int { x * 10 + y }\n[f(), f(1), f(y = 4), f(x = 1), f(...[1])]",
+            "[23, 13, 24, 13, 13]",
+        ),
+        (
+            "fn f(x: Int = 2, y: Int): Int { x * 10 + y }\n[f(1, 3), f(y = 4)]",
+            "[13, 24]",
+        ),
+        ("let f = (x: Int = 2) => x + 1\n[f(), f(5)]", "[3, 6]"),
+        (
+            "fn f(x: Int = 2): Int { x }\nfn apply(g: (Int): Int): Int { g(7) }\napply(f)",
+            "7",
+        ),
+    ]);
+}
+
+#[test]
+fn a_first_default_given_by_position_cannot_also_be_named() {
+    insta::assert_snapshot!(failure("fn f(x: Int = 2): Int { x }\nf(1, x = 3)"));
+}
+
+#[test]
+fn a_callable_type_test_distinguishes_first_and_later_defaults() {
+    assert_eq!(
+        value(
+            r#"
+fn first(x: Int = 2): Int { x }
+fn later(x: Int, y: Int = 3): Int { x + y }
+fn first_fits(f: Any): Bool { f is (Never): Any }
+fn later_fits(f: Any): Bool { f is (Never, Never): Any }
+[first_fits(first), later_fits(later)]
+"#
+        ),
+        "[true, false]"
+    );
+}
+
+#[test]
+fn an_unknown_method_suggests_a_visible_method_of_similar_spelling() {
+    insta::assert_snapshot!(failure(r#""abc".startsWth("a")"#));
+    let diagnostic = failure(r#""x".toInt()"#);
+    assert!(
+        diagnostic.contains("`String` has no method `toInt`"),
+        "{diagnostic}"
+    );
+}
+
+#[test]
+fn static_values_are_lazy_and_read_through_the_type() {
+    values(&[(
+        r#"
+type Scale = distinct Int
+let base = 20
+impl Scale {
+    static offset = base + 1
+    static unused = abort "unneeded static value"
+    static fn next(): Int { Scale.offset + 1 }
+}
+fn from_prelude(): Float { Float.pi }
+let ty = Scale
+[ty.offset, Scale.next(), from_prelude(), Float.e]
+"#,
+        "[21, 22, 3.141592653589793, 2.718281828459045]",
+    )]);
+}
+
+#[test]
+fn a_static_value_and_a_method_share_one_name() {
+    insta::assert_snapshot!(failure(
+        "type Sample = distinct Int\nimpl Sample { static code = 7 }\nimpl Sample { fn code(): Int { 7 } }\n1"
+    ));
+}
+
+#[test]
+fn static_values_in_generic_impls_do_not_need_type_arguments() {
+    assert_eq!(
+        value(
+            r#"
+let base = 6
+impl<T> List<T> {
+    static size = base + 1
+    static fn one(item: T): List<T> { [item] }
+}
+[(type List<Int>).size, (type List<String>).size, (type List<Int>).one(2)]
+"#,
+        ),
+        "[7, 7, [2]]"
+    );
+}
+
+#[test]
+fn a_static_value_cannot_use_an_impl_type_parameter() {
+    insta::assert_snapshot!(failure(
+        "impl<T> List<T> { static itemType = type T }\n(type List<Int>).itemType"
+    ));
+    for initializer in ["T", "(1: T)", "type This"] {
+        let diagnostic = failure(&format!(
+            "impl<T> List<T> {{ static bad = {initializer} }}\n(type List<Int>).bad"
+        ));
+        assert!(
+            diagnostic.contains("a static value belongs to the type, not to one use of it"),
+            "{diagnostic}"
+        );
+    }
+}
+
+#[test]
+fn a_static_declaration_recovers_at_the_next_member() {
+    let diagnostic =
+        failure("impl Int {\n    static bad =\n    static fn good(): Int { 2 }\n}\nInt.good()");
+    assert!(
+        diagnostic.contains("expected an expression"),
+        "{diagnostic}"
+    );
+    assert!(!diagnostic.contains("has no method `good`"), "{diagnostic}");
+    assert_eq!(
+        value("let static = 2\nimpl Int {\n    static n =\n        static\n}\nInt.n"),
+        "2"
+    );
 }
 
 /// The program's streams and value, as separate parts of the result.
@@ -122,6 +249,58 @@ announce(false)"#,
     );
     assert_eq!(outcome.stdout, "building\n");
     assert!(outcome.succeeded());
+}
+
+const LAZY_LIBRARY_FAILURE: &str =
+    "fn parse(s: String): Int { Int.parse(s) }\nprint(parse(\"zz\"))";
+
+#[test]
+fn a_lazy_library_failure_points_at_the_call_that_failed() {
+    insta::assert_snapshot!(failure(LAZY_LIBRARY_FAILURE));
+}
+
+#[test]
+fn an_inline_library_argument_failure_points_at_the_inner_call() {
+    insta::assert_snapshot!(failure(r#"print(Int.parse("zz"))"#));
+}
+
+#[test]
+fn an_author_call_needing_a_value_uses_the_same_trace_wording() {
+    insta::assert_snapshot!(failure(
+        r#"fn need(n: Int) -> Int { n + 1 }
+fn parse(s: String): Int { Int.parse(s) }
+need(parse("zz"))"#
+    ));
+}
+
+#[test]
+fn a_library_abort_forwarding_an_author_error_points_at_the_throw() {
+    insta::assert_snapshot!(failure(
+        r#"type Report = { code: Int }
+impl ToString for Report {
+    fn toString(): String {
+        let fail = (code: Int) => throw "bad code {code}"
+        fail(this.code)
+    }
+}
+print(Report{ code = 7 })"#
+    ));
+}
+
+#[test]
+fn a_full_library_trace_keeps_its_original_failure_and_steps() {
+    let mut sources = SourceMap::new();
+    let path = Path::new("/input.gcsls");
+    let host = MemoryHost::new().with_file(path, LAZY_LIBRARY_FAILURE);
+    let outcome = run_file(
+        &mut sources,
+        Arc::new(host),
+        &Options::new().with_library_trace(),
+        path,
+    )
+    .unwrap();
+    assert!(!outcome.succeeded());
+    insta::assert_snapshot!(render(&outcome.diagnostics, &sources, Color::Never));
 }
 
 #[test]

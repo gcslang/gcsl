@@ -1,0 +1,40 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "render(&outcome.diagnostics, &sources, Color::Never)"
+---
+error: expected an Int in radix 10, got "zz"
+    ╭▸ <prelude>:437:35
+    │
+437 │         parseInt(text, radix) ?? (throw Error::Parse{ text = text; expected = "an Int in radix {radix}" })
+    │                                   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ this was thrown, and nothing caught it
+    ╰╴
+note: in this call
+    ╭▸ /input.gcsls:1:28
+    │
+  1 │ fn parse(s: String): Int { Int.parse(s) }
+    ╰╴                           ────────────
+note: in this call
+    ╭▸ /input.gcsls:2:7
+    │
+  2 │ print(parse("zz"))
+    ╰╴      ───────────
+note: needed by this
+    ╭▸ <printing prelude>:4:10
+    │
+  4 │ fn print(value: Any, end = "\n", to: Writer = io.stdout) -> {} {
+    ╰╴         ──────────
+note: needed by this
+    ╭▸ <printing prelude>:6:23
+    │
+  6 │         let text = if value is ToString { value.toString() } else { value.debugString() }
+    ╰╴                      ─────
+note: needed by this
+    ╭▸ <printing prelude>:7:18
+    │
+  7 │         to.write(text + end)
+    ╰╴                 ────
+note: in this call
+    ╭▸ /input.gcsls:2:1
+    │
+  2 │ print(parse("zz"))
+    ╰╴──────────────────
