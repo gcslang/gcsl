@@ -199,8 +199,6 @@ pub enum Role {
     ImplThis,
     /// The `This` of the `impl` an enum's bound by a trait makes.
     BoundThis,
-    /// The `This` of the language's `impl` of `Debug`.
-    NativeThis,
 }
 
 /// A type declaration: its name, its type parameters, what kind of type

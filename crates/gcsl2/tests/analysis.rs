@@ -285,6 +285,24 @@ fn outer(): Int { x + 1 }
 }
 
 #[test]
+fn a_primitive_has_the_facts_of_a_function() {
+    let a = one(r#"# Counts code points in text.
+extern "builtin" fn stringLength(text: String): Int
+size = stringLength("hello")"#);
+    let declared = a.symbol(MOD, "fn stringLength", "stringLength");
+    let (used, access) = a.at(MOD, "size = stringLength", "stringLength");
+    assert_eq!(access, Access::Call);
+    assert_eq!(a.analysis.definition(used), declared);
+    let symbol = a.analysis.symbol(declared);
+    assert_eq!(symbol.role, Role::Function);
+    assert_eq!(
+        symbol.documentation.as_deref(),
+        Some("Counts code points in text.")
+    );
+    assert!(symbol.signature.is_some());
+}
+
+#[test]
 fn definitions_and_their_signatures() {
     let a = one("# Bumps a version.
 # By one, unless told otherwise.

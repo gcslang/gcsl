@@ -50,6 +50,88 @@ fn failure(text: &str) -> String {
     }
 }
 
+#[test]
+fn primitive_declarations_and_gcsls_methods_leave_list_items_lazy() {
+    assert_eq!(
+        value(
+            r#"import "builtins"
+let extern "host" fn missing(): Int
+let extern "host" type Ticket
+let extern "builtin" fn listLength(xs: List<Any>): Int throws Error
+[listLength([missing(), missing()]), builtins.listLength([missing()]),
+    [missing()].len(), "aé🙂".len(), builtins.debugString({ x = 1 })]"#
+        ),
+        r#"[2, 1, 1, 3, "{{ x = 1 }}"]"#
+    );
+}
+
+#[test]
+fn primitive_declarations_are_checked_even_when_unreferenced() {
+    for (declaration, diagnostic) in [
+        (
+            r#"extern "other" fn f(): Int"#,
+            r#"an extern provider must be "host" or "builtin""#,
+        ),
+        (
+            r#"extern "other" type Handle"#,
+            r#"an extern provider must be "host" or "builtin""#,
+        ),
+        (
+            r#"extern "builtin" type Handle"#,
+            "the runtime provides no external types",
+        ),
+        (
+            r#"extern "builtin" fn missing(): Int"#,
+            "there is no runtime primitive `missing`",
+        ),
+        (
+            r#"extern "builtin" fn stringLength(text: String) -> Int"#,
+            "a runtime primitive cannot be ordered",
+        ),
+        (
+            r#"extern "builtin" fn stringLength(text: Int): Int"#,
+            "does not fit the primitive",
+        ),
+        (
+            r#"extern "builtin" fn stringLength(text: String): Bool"#,
+            "does not fit the primitive",
+        ),
+        (
+            r#"extern "builtin" fn listLength<T>(xs: List<T>): Int"#,
+            "does not fit the primitive",
+        ),
+    ] {
+        let shown = failure(&format!("{declaration}\n1"));
+        assert!(shown.contains(diagnostic), "{shown}");
+    }
+}
+
+#[test]
+fn a_host_binding_cannot_name_an_unused_primitive() {
+    let mut bindings = Bindings::nothing();
+    bindings.function("test:stringLength", |_: String| 10_i64);
+    let loaded = gcsl2::Program::load_text(
+        Load {
+            files: Arc::new(MemoryHost::new()),
+            options: Options::new(),
+            module_name: Some("test"),
+            jobs: &Sequential,
+            bindings,
+        },
+        "input.gcsls",
+        "let extern \"builtin\" fn stringLength(text: String): Int\n1",
+    );
+    assert!(loaded.program.is_none());
+    assert!(
+        loaded
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("names a runtime primitive")),
+        "{:?}",
+        loaded.diagnostics
+    );
+}
+
 macro_rules! failures {
     ($($name:ident: $text:expr,)*) => {
         $(

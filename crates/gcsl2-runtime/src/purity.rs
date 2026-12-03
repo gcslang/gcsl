@@ -16,7 +16,14 @@ type Input = (Body, Slot);
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct Demand {
     input: Input,
-    invoke: bool,
+    usage: Usage,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum Usage {
+    Look,
+    Complete,
+    Invoke,
 }
 
 #[derive(Clone, Default)]
@@ -59,8 +66,8 @@ struct Args {
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Need {
     Value(Node),
-    Object(Node),
-    Slot(Input, bool),
+    Outer(Node),
+    Slot(Input, Usage),
     Invoke(Node, Args),
 }
 
@@ -96,9 +103,7 @@ impl Purities {
                     }
                 }
                 Query::Callable(body) => walk.apply(body, Args::default()),
-                Query::Default(default) => {
-                    walk.todo.push(Need::Slot(default.input, default.invoke))
-                }
+                Query::Default(default) => walk.todo.push(Need::Slot(default.input, default.usage)),
             }
             walk.collect();
             let effect = walk.effect;
@@ -116,7 +121,7 @@ impl Purities {
         !summary.host
             && summary.demands.iter().all(|demand| {
                 let (body, slot) = demand.input;
-                body == root && !demand.invoke && !(bound && slot.index() == 0)
+                body == root && demand.usage != Usage::Invoke && !(bound && slot.index() == 0)
             })
     }
 }
@@ -164,30 +169,32 @@ impl Walk<'_> {
             }
             match need {
                 Need::Value(at) => self.value(at),
-                Need::Object(at) => self.object(at),
-                Need::Slot(slot, invoke) => self.use_slot(slot, invoke),
+                Need::Outer(at) => self.outer(at),
+                Need::Slot(slot, usage) => self.use_slot(slot, usage),
                 Need::Invoke(at, args) => self.invoke(at, args),
             }
         }
     }
 
-    /// The shape of an object can be needed without reading its fields.
-    fn object(&mut self, (body, node): Node) {
+    /// The outside of a list or an object can be needed without its parts.
+    fn outer(&mut self, (body, node): Node) {
         let code = self.program.fragment(body.0);
         match &code.node(node).kind {
             NodeKind::Object(object) => {
-                self.todo.extend(
-                    object
-                        .spreads
-                        .iter()
-                        .map(|&node| Need::Object((body, node))),
-                );
+                self.todo
+                    .extend(object.spreads.iter().map(|&node| Need::Outer((body, node))));
                 self.todo
                     .extend(object.keys.iter().map(|&node| Need::Value((body, node))));
             }
+            NodeKind::List(list) => self
+                .todo
+                .extend(list.spreads.iter().map(|&node| Need::Outer((body, node)))),
+            NodeKind::Join(crate::ir::JoinKind::List, left, right) => self
+                .todo
+                .extend([Need::Outer((body, *left)), Need::Outer((body, *right))]),
             NodeKind::Guarded(nodes) => {
                 if let Some((&last, guards)) = nodes.split_last() {
-                    self.todo.push(Need::Object((body, last)));
+                    self.todo.push(Need::Outer((body, last)));
                     self.todo
                         .extend(guards.iter().map(|&node| Need::Value((body, node))));
                 }
@@ -195,18 +202,18 @@ impl Walk<'_> {
             NodeKind::Load(slot) => {
                 let input = self.slot(body, *slot);
                 if let Some(node) = self.program.body(input.0).initializer(input.1) {
-                    self.todo.push(Need::Object((input.0, node)));
+                    self.todo.push(Need::Outer((input.0, node)));
                 } else {
-                    self.use_slot(input, false);
+                    self.use_slot(input, Usage::Look);
                 }
             }
             NodeKind::Global(global) => {
                 let input = self.global(body.0, *global);
                 if let Some(node) = self.program.body(input.0).initializer(input.1) {
-                    self.todo.push(Need::Object((input.0, node)));
+                    self.todo.push(Need::Outer((input.0, node)));
                 }
             }
-            NodeKind::Mark(value, _) => self.todo.push(Need::Object((body, *value))),
+            NodeKind::Mark(value, _) => self.todo.push(Need::Outer((body, *value))),
             _ => self.todo.push(Need::Value((body, node))),
         }
     }
@@ -246,26 +253,26 @@ impl Walk<'_> {
         None
     }
 
-    fn use_slot(&mut self, input: Input, invoke: bool) {
+    fn use_slot(&mut self, input: Input, usage: Usage) {
         let (body, slot) = input;
         if slot.index() >= self.program.body(body).slot_count() {
             self.effect.host = true;
             return;
         }
         if let Some(node) = self.program.body(body).initializer(slot) {
-            self.todo.push(if invoke {
-                Need::Invoke((body, node), Args::default())
-            } else {
-                Need::Value((body, node))
+            self.todo.push(match usage {
+                Usage::Look => Need::Outer((body, node)),
+                Usage::Complete => Need::Value((body, node)),
+                Usage::Invoke => Need::Invoke((body, node), Args::default()),
             });
         } else {
-            self.demand(Demand { input, invoke });
+            self.demand(Demand { input, usage });
         }
     }
 
     fn demand(&mut self, demand: Demand) {
         if self.auxiliary.contains(&demand.input.0) {
-            self.effect.host |= demand.invoke;
+            self.effect.host |= demand.usage == Usage::Invoke;
         } else {
             self.effect.demands.insert(demand);
         }
@@ -281,8 +288,14 @@ impl Walk<'_> {
         if let Some((object, key)) = projection
             && let Some(field) = self.field((body, object), key)
         {
-            self.todo.push(Need::Object((body, object)));
-            self.todo.push(Need::Slot(field, false));
+            self.todo.push(Need::Outer((body, object)));
+            self.todo.push(Need::Slot(field, Usage::Complete));
+            return;
+        }
+        if let NodeKind::Builtin(builtin, input) = kind
+            && builtin.need() == crate::Need::Look
+        {
+            self.todo.push(Need::Outer((body, *input)));
             return;
         }
         self.todo
@@ -290,9 +303,11 @@ impl Walk<'_> {
         match kind {
             NodeKind::Load(slot) => {
                 let input = self.slot(body, *slot);
-                self.use_slot(input, false);
+                self.use_slot(input, Usage::Complete);
             }
-            NodeKind::Global(global) => self.use_slot(self.global(body.0, *global), false),
+            NodeKind::Global(global) => {
+                self.use_slot(self.global(body.0, *global), Usage::Complete)
+            }
             NodeKind::Call { callee, args } | NodeKind::CallInPlace { callee, args, .. } => {
                 let supplied = args
                     .iter()
@@ -315,14 +330,14 @@ impl Walk<'_> {
                 self.effect.host |= self.program.operation_needs_host(*op);
                 for slot in inputs {
                     let input = self.slot(body, *slot);
-                    self.todo.push(Need::Slot(input, false));
+                    self.todo.push(Need::Slot(input, Usage::Complete));
                 }
             }
             NodeKind::List(list) => {
                 for item in &list.items {
                     if let ListSource::Slot(slot) = item {
                         let input = self.slot(body, *slot);
-                        self.todo.push(Need::Slot(input, false));
+                        self.todo.push(Need::Slot(input, Usage::Complete));
                     }
                 }
             }
@@ -340,7 +355,7 @@ impl Walk<'_> {
                     }));
                 for slot in slots {
                     let input = self.slot(body, slot);
-                    self.todo.push(Need::Slot(input, false));
+                    self.todo.push(Need::Slot(input, Usage::Complete));
                 }
             }
             NodeKind::Loop(looping) => {
@@ -352,11 +367,11 @@ impl Walk<'_> {
                         .exits
                         .iter()
                         .flat_map(|exit| exit.carried.iter().copied().chain(exit.value))
-                        .map(|slot| Need::Slot((inner, slot), false)),
+                        .map(|slot| Need::Slot((inner, slot), Usage::Complete)),
                 );
                 for slot in &looping.initial {
                     let input = self.slot(body, *slot);
-                    self.todo.push(Need::Slot(input, false));
+                    self.todo.push(Need::Slot(input, Usage::Complete));
                 }
             }
             NodeKind::Try(trying) => {
@@ -446,11 +461,11 @@ impl Walk<'_> {
                     .flatten()
                     .chain(args.receiver)
                     .chain(args.state)
-                    .map(|slot| Need::Slot(slot, false)),
+                    .map(|slot| Need::Slot(slot, Usage::Complete)),
             );
             self.demand(Demand {
                 input,
-                invoke: true,
+                usage: Usage::Invoke,
             });
         }
     }
@@ -497,11 +512,11 @@ impl Walk<'_> {
                     .flatten()
             };
             if let Some(given) = given {
-                self.todo.push(Need::Slot(given, demand.invoke));
+                self.todo.push(Need::Slot(given, demand.usage));
             } else if let Some(slot) = code.default_for(index) {
                 let default = Demand {
                     input: (callee, slot),
-                    invoke: demand.invoke,
+                    usage: demand.usage,
                 };
                 if defaults.insert(default) {
                     let effect = self.require(Query::Default(default));
@@ -510,7 +525,9 @@ impl Walk<'_> {
                 }
             } else if matches!(self.owner, Query::Callable(_)) && args.supplied.is_none() {
                 self.demand(demand);
-            } else if demand.invoke || args.supplied.is_some() && code.is_method() && index == 0 {
+            } else if demand.usage == Usage::Invoke
+                || args.supplied.is_some() && code.is_method() && index == 0
+            {
                 self.effect.host = true;
             }
         }

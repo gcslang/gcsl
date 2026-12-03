@@ -192,6 +192,23 @@ mod tests {
     use crate::{Need, RawAnswer, RawCall};
 
     #[test]
+    fn a_primitive_computes_its_argument_when_work_is_cut_and_taken_up() {
+        let mut builder = ProgramBuilder::new();
+        let first = string(&mut builder, "a");
+        let second = string(&mut builder, "é🙂");
+        let joined = builder.add(
+            NodeKind::Join(crate::ir::JoinKind::String, first, second),
+            place(7),
+        );
+        let value = builder.add(
+            NodeKind::Builtin(crate::Builtin::StringLength, joined),
+            place(9),
+        );
+        let graph = Graph::new(Arc::new(builder.finish(value)));
+        assert!(matches!(graph.evaluate().unwrap(), Value::Int(value) if value == Int::from(3)));
+    }
+
+    #[test]
     fn an_abort_bypasses_a_catch_when_work_is_cut_and_taken_up() {
         let mut builder = ProgramBuilder::new();
         builder.set_error_family(ERROR);

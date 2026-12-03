@@ -220,6 +220,7 @@ kinds! {
     Param,
     /// `fn name(params): Type { … }`.
     FnDef,
+    ExternProvider,
     /// `return value`.
     ReturnExpr,
     /// `this`.
@@ -454,6 +455,7 @@ impl SyntaxKind {
             K::ArgList | K::NamedArg => "arguments",
             K::ParamList | K::Param => "parameters",
             K::FnDef => "a definition",
+            K::ExternProvider => "an extern provider",
             K::Import | K::ImportItem => "an `import`",
             K::ImportPath => "a path",
             K::DottedPrefix => "a name",

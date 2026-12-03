@@ -1083,9 +1083,8 @@ pub enum NodeKind {
     /// always leaves its loop. The checker guarantees that nothing needs
     /// it.
     Unreachable,
-    /// The debug form of a value, as a string: the value is computed in
-    /// full first, and shown as `gcsl2 run` shows it.
-    DebugString(NodeId),
+    /// A primitive applied to its argument, computed as far as it needs.
+    Builtin(crate::Builtin, NodeId),
     /// A failure, raised when the node is evaluated.
     Fail(crate::error::ErrorKind),
     /// The value of a `try`: its body's value, computed when it is first
@@ -1162,7 +1161,7 @@ impl NodeKind {
             NodeKind::Neg(_, operand)
             | NodeKind::IntToFloat(operand)
             | NodeKind::SpreadItems(operand)
-            | NodeKind::DebugString(operand)
+            | NodeKind::Builtin(_, operand)
             | NodeKind::Abort(operand)
             | NodeKind::Not(operand)
             | NodeKind::Is(_, operand)
@@ -1268,7 +1267,7 @@ impl NodeKind {
             | NodeKind::Call { .. }
             | NodeKind::HasLength { .. }
             | NodeKind::Unreachable
-            | NodeKind::DebugString(_)
+            | NodeKind::Builtin(..)
             | NodeKind::Fail(_)
             | NodeKind::Try(_)
             | NodeKind::Report(_)
@@ -1306,7 +1305,7 @@ impl NodeKind {
             | NodeKind::Coerce(a, _)
             | NodeKind::Mark(a, _)
             | NodeKind::Bind(a, _)
-            | NodeKind::DebugString(a)
+            | NodeKind::Builtin(_, a)
             | NodeKind::Abort(a)
             | NodeKind::CheckLength { list: a, .. }
             | NodeKind::HasLength { list: a, .. }

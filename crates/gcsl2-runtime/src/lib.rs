@@ -7,6 +7,7 @@
 //! Numbers follow Python's semantics, with one difference: a [`Float`] is
 //! always finite. See [`Int`] and [`Float`].
 
+mod builtin;
 mod error;
 mod eval;
 mod float;
@@ -25,6 +26,7 @@ pub mod types;
 mod value;
 mod value_identity;
 
+pub use builtin::Builtin;
 pub use error::{ArithError, ErrorKind, EvalError, Sequence, TraceStep};
 pub use eval::{MAX_CALL_DEPTH, evaluate};
 pub use float::Float;

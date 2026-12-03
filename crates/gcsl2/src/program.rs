@@ -552,6 +552,10 @@ fn bind_operations(
                 format!("the host's binding `{name}` names no declaration"),
                 entry,
             )),
+            [declaration] if declaration.builtin => checked.diagnostics.push(Diagnostic::error(
+                format!("the host's binding `{name}` names a runtime primitive"),
+                declaration.span,
+            )),
             [declaration] if declaration.kind == Some(binding.kind()) => {
                 if let Binding::Type(ty) = binding
                     && !rust_types.insert(*ty)

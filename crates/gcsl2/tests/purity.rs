@@ -137,6 +137,27 @@ fn an_ordinary_operation_called_debug_still_needs_a_host() {
 }
 
 #[test]
+fn a_primitive_and_its_prelude_method_are_pure() {
+    let loaded = Program::load_text(
+        Load {
+            files: Arc::new(MemoryHost::new()),
+            options: Options::new(),
+            module_name: None,
+            jobs: &Sequential,
+            bindings: Bindings::nothing(),
+        },
+        "builtin.gcsls",
+        r#"let extern "builtin" fn stringLength(text: String): Int
+let extern "host" fn missing(): Int
+fn count(text: String): Int { text.len() }
+fn countWithoutReadingItems(): Int { [missing()].len() }
+[stringLength, count, countWithoutReadingItems]"#,
+    );
+    assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+    assert_eq!(flags(&loaded.program.unwrap()), [true, true, true]);
+}
+
+#[test]
 fn abort_only_needs_a_host_if_its_reason_does() {
     let loaded = Program::load_text(
         Load {

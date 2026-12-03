@@ -278,7 +278,10 @@ impl Checker<'_> {
             .iter()
             .map(|(_, slot)| {
                 let load = self.load(*slot, span);
-                self.add(NodeKind::DebugString(load), span)
+                self.add(
+                    NodeKind::Builtin(gcsl2_runtime::Builtin::DebugString, load),
+                    span,
+                )
             })
             .collect();
         let detail_slot = detail.map(|node| self.slot(node));

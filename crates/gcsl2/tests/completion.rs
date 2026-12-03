@@ -121,6 +121,29 @@ fn abort_and_throw_are_offered_in_expressions() {
 }
 
 #[test]
+fn an_extern_provider_can_be_completed_inside_its_quotes() {
+    for text in [
+        r#"extern "‸" fn fix(): Int"#,
+        r#"extern "bu‸" type T"#,
+        r#"extern "bu‸"#,
+    ] {
+        let asked = one(text);
+        let found = asked.completions();
+        assert_eq!(
+            found.place,
+            Place::ExternProvider,
+            "{}",
+            asked.diagnostics()
+        );
+        assert_eq!(names(&found.candidates), ["builtin", "host"]);
+        assert_eq!(
+            typed(&asked, &found),
+            if text.contains("bu") { "bu" } else { "" }
+        );
+    }
+}
+
+#[test]
 fn an_abort_has_the_type_never_in_analysis() {
     let asked = one(r#"fn stop() { abo‸rt "stop" }"#);
     let (_, ty) = asked

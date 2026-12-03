@@ -3214,9 +3214,15 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::Complete);
                 self.tasks.push(Task::Eval(error));
             }
-            // The value is computed in full before it is shown or used as
-            // the reason for an abort.
-            &NodeKind::DebugString(value) | &NodeKind::Abort(value) => {
+            &NodeKind::Builtin(builtin, value) => {
+                self.tasks.push(Task::Apply(id));
+                if builtin.need() == Need::Complete {
+                    self.tasks.push(Task::Complete);
+                }
+                self.tasks.push(Task::Eval(value));
+            }
+            // The reason for an abort is computed in full.
+            &NodeKind::Abort(value) => {
                 self.tasks.push(Task::Apply(id));
                 self.tasks.push(Task::Complete);
                 self.tasks.push(Task::Eval(value));
@@ -3800,7 +3806,7 @@ impl<'p> Machine<'p> {
                 Ok(Value::Function(function.with_body(*body)))
             }
             NodeKind::Not(_) => Ok(Value::Bool(!boolean(self.pop()))),
-            NodeKind::DebugString(_) => Ok(Value::String(self.pop().to_string().into())),
+            NodeKind::Builtin(builtin, _) => Ok(builtin.run(self.pop())),
             // An `Int | Float` is negated as whichever it is.
             NodeKind::Neg(_, _) => Ok(match self.pop().plain() {
                 Value::Int(value) => Value::Int(value.neg()),

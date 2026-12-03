@@ -183,8 +183,6 @@ pub struct Declared {
     prelude: layered::Fixed<traits::Prelude>,
     file_scope: usize,
     root_depth: usize,
-    native_bodies:
-        Arc<HashMap<(gcsl2_runtime::ir::BodyId, traits::Native), gcsl2_runtime::ir::BodyId>>,
     prelude_span: Span,
     body_kinds: Vec<Option<failure::BodyKind>>,
     body_fails: Vec<failure::BodyFails>,
@@ -915,7 +913,6 @@ impl Checker<'_> {
             in_prelude: false,
             file_scope: 0,
             root_depth: 0,
-            native_bodies: layered::Layered::default(),
             dispatches: std::collections::HashMap::new(),
             prelude_span: Span::new(file, gcsl2_diagnostics::TextRange::default()),
             method_callee: None,
@@ -1031,7 +1028,6 @@ impl Checker<'_> {
             prelude: self.prelude,
             file_scope: self.file_scope,
             root_depth: self.root_depth,
-            native_bodies: self.native_bodies.into_shared(),
             prelude_span: self.prelude_span,
             body_kinds: self.body_kinds,
             body_fails: self.body_fails,
@@ -1148,11 +1144,6 @@ impl Checker<'_> {
             in_prelude: false,
             file_scope: declared.file_scope,
             root_depth: declared.root_depth,
-            native_bodies: if answering {
-                layered::Layered::default()
-            } else {
-                layered::Layered::over(declared.native_bodies.clone())
-            },
             dispatches: HashMap::new(),
             prelude_span: declared.prelude_span,
             method_callee: None,
@@ -1564,8 +1555,6 @@ pub(crate) struct Checker<'a> {
     root_depth: usize,
     /// The bodies of the methods the language provides, once made, by the
     /// root of the fragment each is made in.
-    native_bodies:
-        layered::Layered<(gcsl2_runtime::ir::BodyId, traits::Native), gcsl2_runtime::ir::BodyId>,
     /// The methods found while the program runs whose calls must check
     /// their arguments, by where each is read.
     dispatches: std::collections::HashMap<Span, traits::Dispatch>,
@@ -1723,10 +1712,9 @@ impl Checker<'_> {
             self.builder.set_error_family(error.mark_number());
         }
         if let Some(debug) = self.prelude.debug.clone() {
-            let span = self.traits[debug.id()].span;
-            self.prelude_span = span;
-            self.declare_native_debug(debug, span);
+            self.prelude_span = self.traits[debug.id()].span;
         }
+        self.declare_definitions(&statements);
         self.collect_impls(&statements);
         self.in_prelude = false;
         self.switch_file(file);

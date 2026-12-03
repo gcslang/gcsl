@@ -744,6 +744,19 @@ impl BinaryExpr {
     }
 }
 
+/// The string of an extern provider.
+fn extern_provider(declaration: &SyntaxNode) -> Option<StringExpr> {
+    let provider = declaration
+        .children()
+        .find(|node| node.kind() == SyntaxKind::ExternProvider)?;
+    provider
+        .children()
+        .find_map(|node| match Expr::cast(node)? {
+            Expr::String(string) => Some(string),
+            _ => None,
+        })
+}
+
 /// A string: `"…"`, perhaps tagged, as in `r"…"`.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct StringExpr(SyntaxNode);
@@ -1221,6 +1234,11 @@ impl FnDef {
     /// provides what it does, which has no body.
     pub fn extern_token(&self) -> Option<SyntaxToken> {
         tokens(&self.0).find(|token| token.kind() == SyntaxKind::Ident && token.text() == "extern")
+    }
+
+    /// The quoted provider, if written after `extern`.
+    pub fn extern_provider(&self) -> Option<StringExpr> {
+        extern_provider(&self.0)
     }
 
     /// The `fn` that starts it.
@@ -1927,6 +1945,11 @@ impl TypeDecl {
         tokens(&self.0)
             .take_while(|token| token.text_range().start() < name)
             .find(|token| token.kind() == SyntaxKind::Ident && token.text() == "extern")
+    }
+
+    /// The quoted provider, if written after `extern`.
+    pub fn extern_provider(&self) -> Option<StringExpr> {
+        extern_provider(&self.0)
     }
 
     /// The name declared: one name, or an enum's and a member's, as in

@@ -216,6 +216,8 @@ enum Extern {
     Fn,
     /// `extern type`.
     Type,
+    /// A quoted provider with no declaration after it yet.
+    Incomplete,
 }
 
 struct Parser<'t> {
@@ -2220,11 +2222,26 @@ impl Parser<'_> {
         if at == 0 && self.gap_after_next().1 {
             return None;
         }
-        match self.nth(at + 1) {
+        let mut next = at + 1;
+        let quoted = self.nth(next) == K::StringOpen;
+        if quoted {
+            next += 1;
+            if self.nth(next) == K::StringContent {
+                next += 1;
+            }
+            if self.nth(next) != K::StringClose {
+                return Some(Extern::Incomplete);
+            }
+            next += 1;
+        }
+        match self.nth(next) {
             K::FnKw => Some(Extern::Fn),
-            K::Ident if self.nth_text(at + 1) == "type" && self.nth(at + 2).is_name() => {
+            K::Ident
+                if self.nth_text(next) == "type" && (quoted || self.nth(next + 1).is_name()) =>
+            {
                 Some(Extern::Type)
             }
+            _ if quoted => Some(Extern::Incomplete),
             _ => None,
         }
     }
@@ -2235,6 +2252,20 @@ impl Parser<'_> {
         match self.extern_at(at) {
             Some(Extern::Fn) => self.fn_def(FnMode::Extern),
             Some(Extern::Type) => self.extern_type(),
+            Some(Extern::Incomplete) => {
+                self.start(SyntaxKind::Error);
+                if at != 0 {
+                    self.bump();
+                }
+                self.bump();
+                let depth = self.extern_provider();
+                let span = self.current_span();
+                self.report_with(|_| {
+                    Diagnostic::error("expected `fn` or `type` after the extern provider", span)
+                });
+                self.finish();
+                depth
+            }
             None => unreachable!("an `extern` declaration follows"),
         }
     }
@@ -2247,13 +2278,14 @@ impl Parser<'_> {
         if self.current() == K::LetKw {
             self.bump();
         }
-        // The words `extern` and `type`.
+        // The words `extern` and `type`, with an optional provider.
         self.bump();
+        let mut depth = self.extern_provider();
         self.bump();
         self.start(K::Name);
         self.name_token();
         self.finish();
-        let mut depth = 1;
+        depth = depth.max(1);
         if self.current() == K::Lt {
             depth = depth.max(self.type_param_list());
         }
@@ -2269,6 +2301,17 @@ impl Parser<'_> {
         }
         self.finish();
         depth
+    }
+
+    /// Parses the optional quoted provider after `extern`.
+    fn extern_provider(&mut self) -> u32 {
+        if self.current() != SyntaxKind::StringOpen {
+            return 0;
+        }
+        self.start(SyntaxKind::ExternProvider);
+        let depth = self.string();
+        self.finish();
+        depth + 1
     }
 
     /// Whether the next token is the word `import` or `export` starting an
@@ -2552,11 +2595,9 @@ impl Parser<'_> {
                     let is_static = parser.current() == K::Ident
                         && parser.current_text() == "static"
                         && parser.nth(1) == K::FnKw;
-                    let is_extern = parser.current() == K::Ident
-                        && parser.current_text() == "extern"
-                        && parser.nth(1) == K::FnKw;
-                    if is_extern {
-                        deepest = deepest.max(parser.fn_def(FnMode::Extern));
+                    let extern_kind = parser.extern_at(0);
+                    if matches!(extern_kind, Some(Extern::Fn | Extern::Incomplete)) {
+                        deepest = deepest.max(parser.extern_declaration(0));
                     } else if parser.current() == K::FnKw || is_static {
                         let mode = if in_trait {
                             FnMode::TraitMember
@@ -2616,6 +2657,11 @@ impl Parser<'_> {
             // The word `static` or `extern`.
             self.bump();
         }
+        let mut depth = if mode == FnMode::Extern {
+            self.extern_provider()
+        } else {
+            0
+        };
         let keyword = self.current_range();
         self.bump();
         if self.dotted_name_follows(0, &[K::LParen, K::Lt]) {
@@ -2635,9 +2681,8 @@ impl Parser<'_> {
                     .with_label(p.span(keyword), "`fn` names the function it defines")
             });
         }
-        let mut depth = 0;
         if self.current() == K::Lt {
-            depth = self.type_param_list();
+            depth = depth.max(self.type_param_list());
         }
         if self.current() == K::LParen {
             depth = depth.max(self.param_list());

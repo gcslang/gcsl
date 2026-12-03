@@ -1,0 +1,8 @@
+# The debug form of a value, computed in full.
+extern "builtin" fn debugString(value: Any): String
+
+# The length of a list, without computing its items.
+extern "builtin" fn listLength(list: List<Any>): Int
+
+# The number of code points in a string.
+extern "builtin" fn stringLength(text: String): Int

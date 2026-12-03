@@ -55,12 +55,32 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gcsl2_diagnostics::{Diagnostic, Span};
+use gcsl2_runtime::Builtin;
 use gcsl2_runtime::ir::{NodeId, NodeKind, Operation, SlotRef};
 use gcsl2_runtime::types::RtType;
 use gcsl2_syntax::SyntaxNode;
+use gcsl2_syntax::ast::{StringExpr, StringPart};
 
 use crate::ty::{FnTy, TypeVar};
 use crate::{Checker, Ty, UnitId};
+
+/// Who supplies an extern declaration.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Provider {
+    Host,
+    Builtin,
+    Invalid,
+}
+
+fn primitive_type(ty: &RtType) -> Ty {
+    match ty {
+        RtType::Any => Ty::Any,
+        RtType::Int => Ty::Int,
+        RtType::String => Ty::String,
+        RtType::List(item) => Ty::List(Arc::new(primitive_type(item))),
+        _ => unreachable!("the primitive table uses only known types"),
+    }
+}
 
 /// What an `extern` declaration declares.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -97,6 +117,8 @@ pub struct HostDeclaration {
     pub span: Span,
     /// What the host can supply, if this is an `extern` declaration.
     pub kind: Option<ExternKind>,
+    /// Whether the runtime supplies this declaration.
+    pub builtin: bool,
     /// The mark of an extern type.
     pub mark: Option<gcsl2_runtime::MarkId>,
     /// A named type that can be described to the runtime.
@@ -112,6 +134,25 @@ pub struct HostDeclaration {
 }
 
 impl Checker<'_> {
+    pub(crate) fn extern_provider(&mut self, provider: Option<StringExpr>) -> Provider {
+        let Some(provider) = provider else {
+            return Provider::Host;
+        };
+        let mut parts = provider.parts();
+        if let (Some(StringPart::Text(word)), None) = (parts.next(), parts.next()) {
+            match word.text() {
+                "host" => return Provider::Host,
+                "builtin" => return Provider::Builtin,
+                _ => {}
+            }
+        }
+        self.report(Diagnostic::error(
+            "an extern provider must be \"host\" or \"builtin\"",
+            self.span(provider.syntax()),
+        ));
+        Provider::Invalid
+    }
+
     /// Each function and type declared at the top level, including
     /// declarations whose bodies or types the runtime will never need.
     pub(crate) fn host_declarations(&mut self, lower: bool) -> Vec<HostDeclaration> {
@@ -132,7 +173,8 @@ impl Checker<'_> {
             let standard_module = def
                 .unit()
                 .is_some_and(|unit| self.modules.is_standard_module(unit));
-            if standard_host_only && !def.operation && !standard_prelude && !standard_module {
+            if standard_host_only && def.provider.is_none() && !standard_prelude && !standard_module
+            {
                 continue;
             }
             let span = self.scopes.bindings[def.binding().0].name_span;
@@ -143,7 +185,8 @@ impl Checker<'_> {
                         &self.operation_name(crate::function::DefId(index)),
                     ),
                     span,
-                    kind: def.operation.then_some(ExternKind::Fn),
+                    kind: (def.provider == Some(Provider::Host)).then_some(ExternKind::Fn),
+                    builtin: def.provider == Some(Provider::Builtin),
                     mark: None,
                     ty: None,
                     sealed: false,
@@ -194,6 +237,7 @@ impl Checker<'_> {
                 name: self.host_name(unit, &def.name),
                 span,
                 kind: external.then_some(ExternKind::Type),
+                builtin: false,
                 mark,
                 ty,
                 sealed: self.sealed.get(def.id()).is_some(),
@@ -306,6 +350,58 @@ impl Checker<'_> {
             .is_some_and(|throws| throws.errors != Ty::Never);
         self.mark_fails(node, fails);
         node
+    }
+
+    /// Checks and lowers the body supplied by the primitive's table entry.
+    pub(crate) fn builtin_node(
+        &mut self,
+        id: crate::function::DefId,
+        ty: &FnTy,
+        receiver: Option<&Ty>,
+        span: Span,
+    ) -> Option<NodeId> {
+        let name = self.def_name(id);
+        let at = self.scopes.bindings[self.defs[id.0].binding().0].name_span;
+        let Some(builtin) = Builtin::named(&name) else {
+            self.report(Diagnostic::error(
+                format!("there is no runtime primitive `{name}`"),
+                at,
+            ));
+            return None;
+        };
+        if ty.ordered {
+            self.report(
+                Diagnostic::error("a runtime primitive cannot be ordered", at)
+                    .with_help("write its result type after `:`"),
+            );
+            return None;
+        }
+        let (param, result) = builtin.signature();
+        let receiver = receiver.map(|receiver| match receiver {
+            Ty::Var(this) => this.bound(),
+            receiver => receiver.clone(),
+        });
+        let input = match (receiver.as_ref(), ty.params.as_slice()) {
+            (Some(receiver), []) => Some(receiver),
+            (None, [param]) if !param.rest && !param.escaping => Some(&param.ty),
+            _ => None,
+        };
+        if !ty.type_params.is_empty()
+            || !input.is_some_and(|input| input.same_as(&primitive_type(&param)))
+            || !ty.result.same_as(&primitive_type(&result))
+        {
+            self.report(
+                Diagnostic::error(
+                    format!("this declaration does not fit the primitive `{name}`"),
+                    at,
+                )
+                .with_note(format!("the primitive has signature `({param}): {result}`")),
+            );
+            return None;
+        }
+        let slot = self.builder.input(0);
+        let input = self.add(NodeKind::Load(SlotRef::local(slot)), span);
+        Some(self.add(NodeKind::Builtin(builtin, input), span))
     }
 
     /// The operation of definition `id`, an `extern fn` of type `ty`, as

@@ -362,6 +362,17 @@ fn abort_parses_and_recovers_at_the_closing_brace() {
 }
 
 #[test]
+fn an_extern_provider_recovers_before_the_next_declaration() {
+    use gcsl2_syntax::SyntaxKind as K;
+    let text = "extern \"builtin\"\nlet x = 7\nextern \"host\" type Handle\nextern \"builtin\" fn stringLength(s: String): Int";
+    let parsed = parse(SourceMap::new().add("input", text), text);
+    assert_eq!(parsed.syntax().text().to_string(), text);
+    assert_eq!(parsed.diagnostics().len(), 1);
+    let kinds: Vec<_> = parsed.syntax().children().map(|node| node.kind()).collect();
+    assert_eq!(kinds, [K::Error, K::Binding, K::TypeDecl, K::FnDef]);
+}
+
+#[test]
 fn a_dot_ending_a_line_is_a_field_access_without_a_name() {
     // An editor completing after `obj.`, typed above existing code, finds
     // a field access with its name missing, and the next line a statement

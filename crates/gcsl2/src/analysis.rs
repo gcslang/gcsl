@@ -1153,10 +1153,16 @@ fn documentation(sources: &SourceMap, span: Span, name: &str) -> Option<String> 
     }
     let start = usize::from(span.range.start()).min(text.len());
     let line_start = text[..start].rfind('\n').map_or(0, |at| at + 1);
-    if !text[line_start..start]
-        .chars()
-        .all(|c| c.is_alphabetic() || c.is_whitespace())
-    {
+    let prefix = &text[line_start..start];
+    let words = |text: &str| text.chars().all(|c| c.is_alphabetic() || c.is_whitespace());
+    let provider = prefix.split_once('"').is_some_and(|(before, quoted)| {
+        before.split_whitespace().last() == Some("extern")
+            && words(before)
+            && quoted.split_once('"').is_some_and(|(provider, after)| {
+                matches!(provider, "host" | "builtin") && words(after)
+            })
+    });
+    if !words(prefix) && !provider {
         return None;
     }
     let mut lines = Vec::new();

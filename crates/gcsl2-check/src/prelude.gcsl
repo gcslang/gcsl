@@ -135,3 +135,18 @@ type Error::Assertion = {
 impl Error for Error::Assertion {
     fn message(): String { this.report }
 }
+
+impl Debug for Any {
+    extern "builtin" fn debugString(): String
+}
+
+let extern "builtin" fn listLength(list: List<Any>): Int
+let extern "builtin" fn stringLength(text: String): Int
+
+impl<T> List<T> {
+    fn len(): Int { listLength(this) }
+}
+
+impl String {
+    fn len(): Int { stringLength(this) }
+}
