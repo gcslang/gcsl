@@ -127,6 +127,19 @@ o = { a = 1; if a == 1 { throw "a must not be 1" }; b = 2 }
 x = o.a
 ```
 
+A loop can guard a result even when the loop's body gives `{}`.
+`checkPorts` checks every port before its caller can read the first one.
+This call fails when the loop reaches `0`.
+
+```gcsl
+fn checkPorts(ports: List<Int>): List<Int> {
+    for port in ports { assert port > 0 }
+    ports
+}
+
+checkPorts([80, 0])[0]
+```
+
 **A guard is as lazy as the call it is in.** Writing a call runs nothing.
 When its result is first needed, its guards run, and then the result is
 given. Fields stay lazy. This program gives `1`, because nothing needs the
