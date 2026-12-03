@@ -47,13 +47,11 @@ use crate::block::BindingId;
 use crate::ty::{NamedTy, Throws};
 use crate::{Checker, Ty, Typed};
 
-/// The failures and steps of code, gathered as it is checked.
+/// The errors and steps of code, gathered as it is checked.
 #[derive(Clone, Debug)]
 pub(crate) struct Errors {
     /// The members of `Error` it can throw, as a union: `Never` if none.
     pub(crate) ty: Ty,
-    /// Whether it contains an abort.
-    pub(crate) aborts: bool,
     /// The callable parameters whose calls it makes, by their bindings:
     /// what their arguments throw, it throws too.
     pub(crate) params: Vec<BindingId>,
@@ -69,7 +67,6 @@ impl Errors {
     pub(crate) fn none() -> Self {
         Self {
             ty: Ty::Never,
-            aborts: false,
             params: Vec::new(),
             ordered: None,
             steps: 0,
@@ -235,17 +232,16 @@ impl Checker<'_> {
     /// Adds `errors`, gathered apart, to those of the code being checked.
     pub(crate) fn merge_errors(&mut self, errors: Errors) {
         self.throws(&errors.ty);
-        self.merge_control(&errors);
+        self.merge_ordered(&errors);
         for param in errors.params {
             self.throws_param(param);
         }
     }
 
-    /// Carries aborts and ordered steps out of code checked apart,
-    /// including across a `try`.
-    fn merge_control(&mut self, errors: &Errors) {
+    /// Carries ordered steps out of code checked apart, including across
+    /// a `try`.
+    fn merge_ordered(&mut self, errors: &Errors) {
         if let Some(outer) = self.throwing.last_mut() {
-            outer.aborts |= errors.aborts;
             if let Some(at) = errors.ordered {
                 outer.ordered.get_or_insert(at);
             }
@@ -902,9 +898,6 @@ impl Checker<'_> {
             };
         }
         self.report_implicit_conflicts(&reason.ty, at);
-        if let Some(errors) = self.throwing.last_mut() {
-            errors.aborts = true;
-        }
         Typed {
             node: reason
                 .node
@@ -940,7 +933,14 @@ impl Checker<'_> {
             error.clone()
         };
         self.report_implicit_conflicts(&caught, span);
-        if caught == Ty::Never && value.ty != Ty::Error && (value.ty != Ty::Never || errors.aborts)
+        // A call that gives `Never` can still forward the failure of an
+        // escaping callable it was given. Keep the existing exemption
+        // for `Never`, except where the checked body ends in an explicit
+        // abort rather than relying on a callee.
+        if caught == Ty::Never
+            && value.ty != Ty::Error
+            && (value.ty.unfold() != &Ty::Never
+                || value.node.is_some_and(|node| self.ends_in_abort(node)))
         {
             let at = expr
                 .try_token()
@@ -991,6 +991,20 @@ impl Checker<'_> {
         self.step_if_stepped(mark, Typed::new(node, ty), span)
     }
 
+    /// Whether the body's result explicitly aborts along every branch.
+    /// Used only to refine the warning about an unnecessary `try`.
+    fn ends_in_abort(&self, node: gcsl2_runtime::ir::NodeId) -> bool {
+        match self.builder.kind(node) {
+            NodeKind::Abort(_) => true,
+            NodeKind::Guarded(nodes) => nodes.last().is_some_and(|node| self.ends_in_abort(*node)),
+            NodeKind::If { branches, .. } => branches.iter().all(|node| self.ends_in_abort(*node)),
+            NodeKind::Match { arms, .. } => {
+                !arms.is_empty() && arms.iter().all(|node| self.ends_in_abort(*node))
+            }
+            _ => false,
+        }
+    }
+
     /// Checks `check` as the entry of a body of its own of `kind`, with
     /// `inputs` inputs, in a scope of its own: it can read the bindings
     /// around it, but not change them, and cannot leave the code around it
@@ -1017,7 +1031,7 @@ impl Checker<'_> {
         let typed = check(self);
         let errors = self.end_errors();
         // It runs where it is written, as part of the code around it.
-        self.merge_control(&errors);
+        self.merge_ordered(&errors);
         self.narrowings.truncate(narrowings);
         self.control = control;
         self.diverging = diverging;

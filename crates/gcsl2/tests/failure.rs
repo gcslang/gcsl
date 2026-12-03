@@ -150,6 +150,73 @@ fn an_abort_can_guard_an_unordered_function() {
 }
 
 #[test]
+fn a_call_that_gives_never_is_a_guard() {
+    let declarations = r#"fn stop(): Never { abort "stopped" }
+fn invoke(stop: (): Never throws Never): Int { stop(); 7 }
+"#;
+    for call in [
+        "stop(); 7",
+        "invoke(stop)",
+        "if test { stop() }; 7",
+        "for item in [test] { if item { stop() } }; 7",
+        "while test { if test { stop() } }; 7",
+        "match test { true => stop(); else => {} }; 7",
+    ] {
+        let text = format!("{declarations}fn run(test: Bool): Int {{ {call} }}\nrun(true)");
+        let shown = failure(&text);
+        assert!(shown.contains("error: stopped"), "{shown}");
+    }
+}
+
+#[test]
+fn a_call_that_gives_never_narrows_the_other_branch() {
+    let text = r#"fn stop(): Never { abort "stopped" }
+fn get(value: Int?): Int {
+    if value == none { stop() }
+    value + 1
+}
+get(6)"#;
+    assert_eq!(value(text), "7");
+}
+
+#[test]
+fn a_function_that_returns_cannot_declare_never() {
+    let shown = failure("fn wrong(): Never { 7 }\nwrong()");
+    assert!(
+        shown.contains("the result is declared as `Never`"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn an_unordered_call_needs_a_visible_reason_to_be_a_guard() {
+    for body in [
+        r#"abort "stopped""#,
+        r#"let reason = "stopped"; abort reason"#,
+    ] {
+        let shown = failure(&format!(
+            "fn stop(): {{}} {{ {body} }}\nfn run(): Int {{ stop(); 7 }}\nrun()"
+        ));
+        assert!(shown.contains("this value is never used"), "{shown}");
+        assert!(
+            shown.contains("to run this for its abort, declare it to return `Never`, or throw"),
+            "{shown}"
+        );
+    }
+}
+
+#[test]
+fn a_never_guard_in_an_unused_binding_does_not_escape_it() {
+    let text = r#"fn stop(): Never { abort "only if needed" }
+fn run(test: Bool): Int {
+    let _unused = if test { stop() }
+    7
+}
+run(true)"#;
+    assert_eq!(value(text), "7");
+}
+
+#[test]
 fn an_abort_needs_a_string_or_an_error() {
     for reason in ["42", "true", "none", "{}", "[\"reason\"]"] {
         let shown = failure(&format!("abort {reason}"));
@@ -168,10 +235,18 @@ fn abort_can_be_a_quoted_field_name() {
 
 #[test]
 fn an_abort_alone_does_not_make_a_try_catch_anything() {
-    let shown = failure(r#"try (abort "stopped") catch 7"#);
-    assert!(shown.contains("nothing in it can throw"), "{shown}");
-    assert!(shown.contains("error: stopped"), "{shown}");
-    assert!(shown.contains("this aborted the evaluation"), "{shown}");
+    for text in [
+        r#"try (abort "stopped") catch 7"#,
+        r#"fn test(flag: Bool): Int {
+    try { if flag { abort "stopped" } else { abort "also stopped" } } catch 7
+}
+test(true)"#,
+    ] {
+        let shown = failure(text);
+        assert!(shown.contains("nothing in it can throw"), "{shown}");
+        assert!(shown.contains("error: stopped"), "{shown}");
+        assert!(shown.contains("this aborted the evaluation"), "{shown}");
+    }
 }
 
 #[test]

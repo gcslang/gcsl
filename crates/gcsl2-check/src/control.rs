@@ -103,6 +103,7 @@ impl Checker<'_> {
         let mut branches: Vec<Branch<Typed>> = Vec::new();
         let mut ok = true;
         let mut has_else = false;
+        let mut never_guards = crate::NeverGuards::default();
         let mut plans = Vec::new();
         for arm in arms {
             let is_else = arm.else_token().is_some();
@@ -199,6 +200,7 @@ impl Checker<'_> {
                 .collect();
             self.plan_open(control);
             let branch = self.branch(&facts, |this| arm_value(this, arm, control));
+            never_guards.merge(self.branch_never_guards(&branch));
             plans.push(self.plan_close(control));
             branches.push(branch);
             tests.push(test);
@@ -263,6 +265,7 @@ impl Checker<'_> {
                 .filter(|branch| !branch.diverges)
                 .map(|branch| branch.value.ty.clone()),
         );
+        self.never_guards = never_guards;
         self.report_implicit_conflicts(&ty, span);
         let arms: Option<Vec<_>> = branches.iter().map(|branch| branch.value.node).collect();
         let (true, Some(slot), Some(mut arms)) = (ok, slot, arms) else {
@@ -310,6 +313,7 @@ pub(crate) struct Subject {
 /// been reported, but is checked, so that the binding counts as changed.
 fn arm_value(checker: &mut Checker, arm: &MatchArm, control: bool) -> Typed {
     // Its steps run only if it is chosen.
+    checker.never_guards = Default::default();
     let span = checker.span(arm.syntax());
     checker.lazily(control, span, |checker| {
         if let Some(assignment) = arm.assignment() {
@@ -417,6 +421,7 @@ struct Round {
     value: Typed,
     collect: bool,
     guarded: bool,
+    never_guard: bool,
 }
 
 /// What [`Checker::checkpoint`] records.
@@ -875,7 +880,12 @@ impl Checker<'_> {
             value,
             collect,
             guarded,
+            never_guard,
         } = round;
+        self.never_guards = crate::NeverGuards {
+            result: never_guard,
+            ..Default::default()
+        };
 
         let node = self.loop_node(&spec, body_id, &initial, &context, control, collect, span);
         let loop_slot = node.map(|node| self.slot(node));
@@ -1131,6 +1141,7 @@ impl Checker<'_> {
                 this.plan_open(true);
             }
 
+            this.never_guards = Default::default();
             let value = body.map_or(Typed::ERROR, |body| {
                 this.control = true;
                 this.expr(&Expr::Block(body.clone()))
@@ -1138,12 +1149,14 @@ impl Checker<'_> {
             // A `for` whose body gives `{}` is there for what it changes,
             // and gives `{}` too.
             let collect = collect && value.ty != Ty::empty_object();
+            let never_guards = this.never_guards;
             if !this.diverging {
                 // The body's last expression is its value, so the block
-                // did not put it in the plan as a guard. An empty result
-                // can still fail, as when that expression is `assert`.
-                if value.ty == Ty::empty_object()
-                    && let Some(node) = value.node.filter(|node| this.builder.fails(*node))
+                // did not put it in the plan. Force a result with a
+                // `Never` guard or an empty result that can throw.
+                if let Some(node) = value.node
+                    && (never_guards.result
+                        || (value.ty == Ty::empty_object() && this.builder.fails(node)))
                 {
                     let slot = this.slot(node);
                     this.plan_guard(true, slot);
@@ -1193,6 +1206,7 @@ impl Checker<'_> {
                 value,
                 collect,
                 guarded,
+                never_guard: never_guards.any(),
             }
         });
         self.builder.end_body();

@@ -929,6 +929,7 @@ impl Checker<'_> {
             next_call: 0,
             changed_defs: Vec::new(),
             guard_facts: None,
+            never_guards: NeverGuards::default(),
             callee_binding: None,
             operation_used: None,
             callee_operation: false,
@@ -1165,6 +1166,7 @@ impl Checker<'_> {
             next_call: 0,
             changed_defs: Vec::new(),
             guard_facts: None,
+            never_guards: NeverGuards::default(),
             callee_binding: None,
             operation_used: None,
             callee_operation: false,
@@ -1259,6 +1261,25 @@ impl Typed {
             node: Some(node),
             ty,
         }
+    }
+}
+
+/// Guards of type `Never` in a block or choice of branches. A loop can
+/// already have the statements in its plan while the result is still lazy.
+#[derive(Clone, Copy, Default)]
+struct NeverGuards {
+    statements: bool,
+    result: bool,
+}
+
+impl NeverGuards {
+    fn any(self) -> bool {
+        self.statements || self.result
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.statements |= other.statements;
+        self.result |= other.result;
     }
 }
 
@@ -1580,6 +1601,8 @@ pub(crate) struct Checker<'a> {
     /// What the statement just checked tells about types after it, once it
     /// has run: so, if it is a guard.
     guard_facts: Option<Vec<flow::Fact>>,
+    /// The `Never` guards of the block or branch just checked.
+    never_guards: NeverGuards,
     /// The binding a call's callee names, if it is a name.
     callee_binding: Option<block::BindingId>,
     /// Where an `extern fn` was last used, as a call's callee is checked.
