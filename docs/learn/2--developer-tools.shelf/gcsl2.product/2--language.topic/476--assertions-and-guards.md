@@ -111,11 +111,22 @@ guard when all of these hold:
 
 1. It is not a declaration: not a field, a `let`, or a definition.
 2. It is not its block's value.
-3. It can throw or abort.
-4. It gives `{}`, or is an `if`, `for`, `while`, or `match` statement.
+3. It can throw, has type `Never`, or contains a guard in a branch or loop.
+4. It gives `{}`, has type `Never`, or is an `if`, `for`, `while`, or
+   `match` statement.
 
-Guards include `assert`, an `if` with a branch that throws or aborts, and
-a call of a function that checks something and gives `{}`.
+Guards include `assert`, a call of a function that returns `{}` and can
+throw, and a call whose result type is `Never`. The call to `stop()`
+ensures that the addition only runs when there's a port.
+
+```gcsl
+fn stop(): Never { abort "no port configured" }
+
+fn next(port: Int?): Int {
+    if port == none { stop() }
+    port + 1
+}
+```
 
 **Every guard in a block runs before the block gives its value**, in the
 order written. A guard protects the whole block: reading a field declared
