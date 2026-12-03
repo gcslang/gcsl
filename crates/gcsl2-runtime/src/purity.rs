@@ -434,6 +434,17 @@ impl Walk<'_> {
         if let Some(node) = self.program.body(input.0).initializer(input.1) {
             self.todo.push(Need::Invoke((input.0, node), args));
         } else {
+            // A symbolic invocation does not retain argument bindings. Its
+            // eventual target may read any argument supplied at this site.
+            self.todo.extend(
+                args.supplied
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .chain(args.receiver)
+                    .chain(args.state)
+                    .map(|slot| Need::Slot(slot, false)),
+            );
             self.demand(Demand {
                 input,
                 invoke: true,

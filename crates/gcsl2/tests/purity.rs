@@ -1,8 +1,8 @@
 //! Purity is inferred from checked code and its linked dependencies.
 
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
 
 use gcsl2::{
     Bindings, Handle, Jobs, Load, MemoryHost, Options, Program, Sequential, Stop, View, Want,
@@ -43,6 +43,9 @@ fn tracedImpure(): Int { debug(fromHost) }
 fn invoke(f: (): Int): Int { f() }
 fn usesPure(): Int { invoke(() => pure(4)) }
 fn usesImpure(): Int { invoke(() => read(4)) }
+fn apply(f: (Int): Int, n: Int): Int { f(n) }
+fn appliesPure(): Int { apply(n => n + 1, 4) }
+fn appliesImpure(): Int { apply(n => n + 1, read(4)) }
 fn ignores(_n: Int): Int { 3 }
 fn keepsLaziness(): Int { ignores(read(5)) }
 fn defaulted(n: Int = read(6)): Int { n }
@@ -77,6 +80,8 @@ fn follows_linked_calls_parameters_defaults_and_trait_dispatch() {
         ("invoke", false),
         ("usesPure", true),
         ("usesImpure", false),
+        ("appliesPure", true),
+        ("appliesImpure", false),
         ("keepsLaziness", true),
         ("defaulted", false),
         ("suppliesDefault", true),
@@ -135,10 +140,13 @@ struct Twelve;
 
 impl Jobs for Twelve {
     fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
-        let next = AtomicUsize::new(0);
+        let workers = count.min(12);
+        let next = AtomicUsize::new(workers);
         std::thread::scope(|scope| {
-            for _ in 0..count.min(12) {
-                scope.spawn(|| {
+            for first in 0..workers {
+                let next = &next;
+                scope.spawn(move || {
+                    job(first);
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
                         if index >= count {
@@ -154,12 +162,16 @@ impl Jobs for Twelve {
 
 #[test]
 fn recursion_across_files_agrees_from_two_entries_and_on_twelve_threads() {
+    let independent: String = (0..12)
+        .map(|n| format!("fn independent{n}(): Int {{ {n} }}\n"))
+        .collect();
     let host = Arc::new(MemoryHost::new().with_module("lib", "/lib")
         .with_file("/lib/mod.gcsl", "extern fn read(): Int\nfn a(n: Int): Int { if n == 0 { 0 } else { b(n - 1) } }\nfn x(n: Int): Int { if n == 0 { 0 } else { y(n - 1) } }")
         .with_file("/lib/other.gcsl", "fn b(n: Int): Int { if n == 0 { 0 } else { a(n - 1) } }\nfn y(n: Int): Int { if n == 0 { read() } else { x(n - 1) } }\nfn recursive(n: Int): Int { if n == 0 { 0 } else { recursive(n - 1) } }")
+        .with_file("/lib/independent.gcsl", independent)
         .with_file("/a.gcsls", "import \"lib\"\n[lib.a, lib.b, lib.x, lib.y, lib.recursive]")
         .with_file("/b.gcsls", "import \"lib\"\n[lib.b, lib.a, lib.y, lib.x, lib.recursive]"));
-    for jobs in [&Sequential as &dyn Jobs, &Twelve] {
+    for (jobs, threads) in [(&Sequential as &dyn Jobs, 1), (&Twelve, 12)] {
         for path in ["/a.gcsls", "/b.gcsls"] {
             let loaded = Program::load_file(
                 Load {
@@ -177,11 +189,16 @@ fn recursion_across_files_agrees_from_two_entries_and_on_twelve_threads() {
                 "{path}: {:?}",
                 loaded.diagnostics
             );
-            assert_eq!(
-                flags(&loaded.program.unwrap()),
-                [true, true, false, false, true],
-                "{path}"
-            );
+            let program = loaded.program.unwrap();
+            let start = Barrier::new(threads);
+            std::thread::scope(|scope| {
+                for _ in 0..threads {
+                    scope.spawn(|| {
+                        start.wait();
+                        assert_eq!(flags(&program), [true, true, false, false, true], "{path}");
+                    });
+                }
+            });
         }
     }
 }
