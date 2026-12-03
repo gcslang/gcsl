@@ -1,10 +1,8 @@
 ---
 title: Extern Declarations
 type: concept
-description: How a host declares the operations and types it provides to
-  GCSL 2 programs with extern fn and extern type, what the checker requires
-  of each, and what a program that uses them does when no host provides
-  them.
+description: How extern declarations name GCSL 2 host operations, opaque
+  types, and the runtime primitives that the standard library uses.
 related:
   - gcsl2/language/functions
   - gcsl2/language/declaring-types
@@ -25,10 +23,26 @@ extern fn boot(image: String) -> Vm throws Error::BootFailed
 extern fn compile(source: String): String
 ```
 
-The checker checks code that uses these as it checks any other code. Only
-a host can run them. GCSL 2 can't yet be embedded in a program, so no host
-provides an operation, and a program that needs the result of one stops
-with an error. See [What runs](#what-runs).
+The checker checks code that uses these as it checks any other code.
+Plain `extern` names the host. You can also write `extern "host"`
+explicitly.
+
+## Runtime primitives
+
+The standard library uses `extern "builtin"` to declare functions that
+the runtime supplies. A primitive runs without a host, is always
+unordered, and computes its arguments only as far as it needs them.
+The checker checks the declaration against the runtime's signature.
+
+```gcsl
+import "builtins"
+builtins.listLength([10, 20, 30])
+```
+
+You can import `"builtins"` or write a primitive's declaration in your
+own file. These are the library's own tools and carry no promise of
+stability. Use the library's ordinary methods, such as `items.len()`,
+when you want its public interface.
 
 ## Extern functions
 
@@ -122,24 +136,23 @@ for an `extern fn`, in an `impl` block there. A host provides what it
 declares to the whole program, so it can't be declared inside a function
 or a block.
 
-`extern` is a word only before `fn`, or before `type` and a name, on the
-same line. Anywhere else it is an ordinary name, so `extern = 1` declares
-a field named `extern`.
+`extern` introduces a function or type declaration, with an optional
+provider in quotes before `fn` or `type`. It can still be an ordinary
+name. For example, `extern = 1` declares a field named `extern`.
 
 ## What runs
 
-An `extern fn` is checked, and its calls are checked, as for any function.
-When a program runs, a call of one is handed to the host that provides it.
-GCSL 2 has no host yet: the `gcsl2` command provides no operation. A
-program that never needs an operation's result runs as usual, and one that
-needs it stops with an error that names the operation and the call:
+When a program reaches an operation, it hands the call to the host.
+`gcsl2 run` supplies the standard operations. If the program uses a
+host operation with no binding, the command reports it while loading
+the program.
 
 ```text
-error: no host performs `compile`
+error: no host performs `:compile`
   ╭▸ build.gcsl:3:8
   │
 3 │ main = compile("main.c")
-  ╰╴       ━━━━━━━━━━━━━━━━━ this calls it
+  ╰╴       ━━━━━━━ this uses it
 ```
 
 An `extern fn` declared with `->` is ordered, and can be called only from
