@@ -96,6 +96,14 @@ gives the fields as handles. Request only the fields you need.
 `Want::Complete` computes the entire value and all its parts. Calling
 `Handle::view` reads what a request already computed.
 
+`Handle::identity()` gives a fingerprint of how a value was made. It
+works before a request and gives the same answer after evaluation.
+`Handle::contents_identity()` gives a fingerprint once the outer value
+has been computed. It uses the made identities of any parts, so those
+parts can be requested later without changing the fingerprint. For
+example, a compiler callback can request a source string and use its
+contents identity to reuse a compilation when the text is unchanged.
+
 ## Answer an operation
 
 A typed callback can give a value, return a declared error through
