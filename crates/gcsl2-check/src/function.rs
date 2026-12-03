@@ -3182,7 +3182,7 @@ impl Checker<'_> {
         self.mark_fails(node, throws);
         let call = self.slot(node);
         if stepped {
-            self.step_slot(call);
+            self.step_slot(call, span);
         }
         for (index, state) in states.iter().enumerate() {
             let index = u32::try_from(index + 1).expect("fewer than 2 ** 32 parameters");
@@ -3267,7 +3267,7 @@ impl Checker<'_> {
         }
         let value = self.slot(value);
         if stepped {
-            self.step_slot(value);
+            self.step_slot(value, span);
         }
         for (index, state) in states.iter().enumerate() {
             let index = u32::try_from(index + 1).expect("fewer than 2 ** 32 parameters");

@@ -379,6 +379,16 @@ pub(crate) enum PlanItem {
     Branch(Selector, Vec<Vec<PlanItem>>),
 }
 
+impl PlanItem {
+    fn has_guard(&self) -> bool {
+        match self {
+            Self::Guard(_) => true,
+            Self::Branch(_, branches) => branches.iter().flatten().any(Self::has_guard),
+            Self::Exit(_) => false,
+        }
+    }
+}
+
 /// What chooses among a branch's sequences.
 pub(crate) enum Selector {
     /// A condition in a slot: the first sequence if it is `true`.
@@ -406,6 +416,7 @@ struct Round {
     control: Option<NodeId>,
     value: Typed,
     collect: bool,
+    guarded: bool,
 }
 
 /// What [`Checker::checkpoint`] records.
@@ -863,6 +874,7 @@ impl Checker<'_> {
             control,
             value,
             collect,
+            guarded,
         } = round;
 
         let node = self.loop_node(&spec, body_id, &initial, &context, control, collect, span);
@@ -871,7 +883,7 @@ impl Checker<'_> {
         if let Some(slot) = loop_slot
             && self.stepped_since(mark)
         {
-            self.step_slot(slot);
+            self.step_slot(slot, span);
         }
 
         // Each carried binding the loop changes takes its value from the
@@ -905,7 +917,11 @@ impl Checker<'_> {
         self.after_returns(&context, loop_slot, collect, statement, span);
 
         if !collect {
-            return self.empty_object(span);
+            let unit = self.empty_object(span);
+            if guarded && let Some(slot) = loop_slot {
+                return self.guarded(unit, &[slot], span);
+            }
+            return unit;
         }
         let ty = Ty::List(Arc::new(value.ty.widen()));
         let Some(loop_slot) = loop_slot else {
@@ -1123,6 +1139,15 @@ impl Checker<'_> {
             // and gives `{}` too.
             let collect = collect && value.ty != Ty::empty_object();
             if !this.diverging {
+                // The body's last expression is its value, so the block
+                // did not put it in the plan as a guard. An empty result
+                // can still fail, as when that expression is `assert`.
+                if value.ty == Ty::empty_object()
+                    && let Some(node) = value.node.filter(|node| this.builder.fails(*node))
+                {
+                    let slot = this.slot(node);
+                    this.plan_guard(true, slot);
+                }
                 let collected = collect.then(|| value.node.map(|node| this.slot(node)));
                 this.exit(ExitKind::Next, collected, value.ty.clone(), span);
             }
@@ -1158,6 +1183,7 @@ impl Checker<'_> {
                 .pop()
                 .expect("the loop's own sequence");
             let control = this.control_node(&plan, span);
+            let guarded = !collect && plan.iter().any(PlanItem::has_guard);
             this.pop_scope();
             let context = this.loops.pop().expect("this loop");
             Round {
@@ -1166,6 +1192,7 @@ impl Checker<'_> {
                 control,
                 value,
                 collect,
+                guarded,
             }
         });
         self.builder.end_body();

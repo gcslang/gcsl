@@ -132,40 +132,37 @@ impl Checker<'_> {
         let Some(node) = typed.node else {
             return typed;
         };
-        if self.last_step == Some(node) || !self.can_step() {
+        if self.last_step == Some(node) {
             return typed;
         }
         let slot = self.slot(node);
-        self.step_slot(slot);
+        if !self.step_slot(slot, span) {
+            return Typed::ERROR;
+        }
         let load = self.load(slot, span);
         self.last_step = Some(load);
         Typed::new(load, typed.ty)
     }
 
-    /// Whether a step made now would be made in the code being checked.
-    fn can_step(&self) -> bool {
-        self.steps
-            .last()
-            .is_some_and(|scope| scope.body == self.builder.current_body())
-    }
-
     /// Makes `slot`, of the current body, a step of the code being
-    /// checked.
-    pub(crate) fn step_slot(&mut self, slot: SlotAt) {
-        let Some(scope) = self.steps.last() else {
-            return;
+    /// checked. Returns false after reporting a step with no scope.
+    pub(crate) fn step_slot(&mut self, slot: SlotAt, span: Span) -> bool {
+        let Some(scope) = self.steps.last().filter(|scope| scope.body == slot.body) else {
+            self.report(Diagnostic::error(
+                "this ordered step has no enclosing sequence",
+                span,
+            ));
+            return false;
         };
-        if scope.discard || scope.body != slot.body {
-            return;
-        }
-        if scope.planned && self.plan_guard(true, slot) {
-            return;
+        if scope.discard || (scope.planned && self.plan_guard(true, slot)) {
+            return true;
         }
         self.steps
             .last_mut()
             .expect("checked above")
             .slots
             .push(slot);
+        true
     }
 
     /// The steps made in the code being checked since it had `from`,
@@ -283,20 +280,25 @@ impl Checker<'_> {
             return Vec::new();
         }
         // Who mentions whom, among the files of units.
-        let mut mentions: Vec<((FileId, FileId), Span)> = self
-            .mentions
-            .iter()
-            .filter(|((from, to), _)| from != to && self.modules.unit_of(*to).is_some())
-            .map(|(mention, at)| (*mention, *at))
-            .collect();
-        mentions.sort_by_key(|((from, to), _)| (from.index(), to.index()));
+        let mut mentions: HashMap<FileId, Vec<FileId>> = HashMap::new();
+        let mut first_mention: HashMap<FileId, (FileId, Span)> = HashMap::new();
+        for (&(from, to), &at) in self.mentions.iter() {
+            if from == to || self.modules.unit_of(to).is_none() {
+                continue;
+            }
+            mentions.entry(from).or_default().push(to);
+            let first = first_mention.entry(to).or_insert((from, at));
+            if from.index() < first.0.index() {
+                *first = (from, at);
+            }
+        }
         let reached = |start: FileId| -> HashSet<FileId> {
-            let mut reached = HashSet::new();
+            let mut reached = HashSet::from([start]);
             let mut next = vec![start];
             while let Some(file) = next.pop() {
-                for ((_, to), _) in mentions.iter().filter(|((from, _), _)| *from == file) {
-                    if reached.insert(*to) {
-                        next.push(*to);
+                for &to in mentions.get(&file).into_iter().flatten() {
+                    if reached.insert(to) {
+                        next.push(to);
                     }
                 }
             }
@@ -341,7 +343,7 @@ impl Checker<'_> {
             if cyclic.contains(file) {
                 continue;
             }
-            let Some((_, at)) = mentions.iter().find(|((_, to), _)| to == file) else {
+            let Some((_, at)) = first_mention.get(file) else {
                 continue;
             };
             let first = self.file_lines[file].first.expect("a main line");
@@ -360,8 +362,7 @@ impl Checker<'_> {
         };
         // What runs: what the file run reaches, and it, each after what it
         // reaches.
-        let mut running = reached(entry);
-        running.insert(entry);
+        let running = reached(entry);
         let running: Vec<FileId> = effects
             .iter()
             .copied()
