@@ -158,8 +158,12 @@ pub(crate) fn message(graph: &Graph, error: &EvalError) -> Option<String> {
             calls: 0,
             context: None,
         };
-        match Machine::resume(graph, strand, Line::new(), cutting).run() {
-            Ok(Value::String(text)) => Some(text.to_string()),
+        match Machine::resume(graph, strand, Line::new(), cutting).run_until_stopped() {
+            Stopped::Finished(Ok(Value::String(text))) => Some(text.to_string()),
+            Stopped::Waiting(strand, ..) => {
+                strand.abandon();
+                None
+            }
             _ => None,
         }
     };
