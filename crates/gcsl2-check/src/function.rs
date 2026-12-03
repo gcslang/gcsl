@@ -2261,6 +2261,12 @@ impl Checker<'_> {
         if let Some(entry) = entry {
             self.builder.set_entry(body, entry);
             self.builder.set_shape(body, Arc::new(ty.shape()));
+            if let Some(def) = spec.def {
+                self.builder.set_definition(
+                    body,
+                    self.scopes.bindings[self.defs[def.0].binding().0].name_span,
+                );
+            }
         }
         self.pop_scope();
         if spec.type_params.is_some() {

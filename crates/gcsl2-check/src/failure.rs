@@ -849,7 +849,10 @@ impl Checker<'_> {
         if value.ty.fits(&Ty::String)
             && let Some(Ty::Named(message)) = self.prelude_member("Message")
         {
-            let node = self.add(NodeKind::Mark(value.node?, Arc::new(message.mark())), span);
+            let node = self.add(
+                NodeKind::Mark(value.node?, Arc::new(self.runtime_mark(&message))),
+                span,
+            );
             self.throws(&Ty::Named(message));
             return Some(node);
         }

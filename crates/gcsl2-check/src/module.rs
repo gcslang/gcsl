@@ -177,6 +177,8 @@ pub struct Unit {
 #[derive(Clone, Debug, Default)]
 pub struct Modules {
     units: Vec<Unit>,
+    /// The module's name, separately from the directory's display name.
+    names: HashMap<UnitId, Arc<str>>,
     /// The unit each import's path leads to, by where the path is written.
     /// A path that leads nowhere has been reported, and is not here.
     targets: HashMap<Span, UnitId>,
@@ -190,6 +192,16 @@ pub struct Modules {
 }
 
 impl Modules {
+    /// Records the name of the module containing `unit`.
+    pub fn set_module_name(&mut self, unit: UnitId, name: Arc<str>) {
+        self.names.insert(unit, name);
+    }
+
+    /// The import name of the module containing `unit`, if it has one.
+    pub fn module_name(&self, unit: UnitId) -> Option<&str> {
+        self.names.get(&unit).map(AsRef::as_ref)
+    }
+
     /// A program with no units yet.
     pub fn new() -> Self {
         Self::default()

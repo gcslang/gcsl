@@ -311,7 +311,10 @@ impl Checker<'_> {
             ],
             span,
         );
-        Some(self.add(NodeKind::Mark(payload, Arc::new(member.mark())), span))
+        Some(self.add(
+            NodeKind::Mark(payload, Arc::new(self.runtime_mark(&member))),
+            span,
+        ))
     }
 
     /// An object of `fields`, each named and held in a slot, in order.

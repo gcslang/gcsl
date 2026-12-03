@@ -1412,7 +1412,7 @@ impl Checker<'_> {
                 );
                 return Typed { node: None, ty };
             }
-            Ty::Named(named) => (named.payload().clone(), Some(named.mark())),
+            Ty::Named(named) => (named.payload().clone(), Some(self.runtime_mark(named))),
             _ => (ty.clone(), None),
         };
         if typed.ty == Ty::Error {
@@ -1598,7 +1598,7 @@ impl Checker<'_> {
             }
         }
         let named = NamedTy::implicit(def, typed.ty.clone(), Some(span));
-        let mark = named.mark();
+        let mark = self.runtime_mark(&named);
         let node = typed
             .node
             .map(|node| self.add(NodeKind::Mark(node, Arc::new(mark)), span));

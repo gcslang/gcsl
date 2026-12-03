@@ -87,7 +87,7 @@ use gcsl2_runtime::ir::{NodeId, NodeKind, Program, ProgramBuilder, Slot, SlotRef
 use gcsl2_syntax::{Parse, SyntaxNode};
 
 pub use module::{Declarations, Modules, Unit, UnitFile, UnitId, declarations};
-pub use operation::{ExternKind, ExternUse};
+pub use operation::{ExternKind, ExternUse, HostDeclaration};
 pub use shared::{Export, Member, Shared, export_of, exports_of, share};
 pub use ty::{
     DeclId, DefKind, FnTy, Literal, NamedTy, ObjectTy, ParamTy, Role, Ty, TypeDef, TypeVar,
@@ -113,6 +113,10 @@ pub struct Checked {
     pub program: Option<Program>,
     /// The type of the program's value.
     pub ty: Ty,
+    /// The root's type as the runtime keeps it.
+    pub root_type: gcsl2_runtime::types::RtType,
+    /// The declarations that the host can refer to by name.
+    pub host_declarations: Vec<HostDeclaration>,
     /// The problems found.
     pub diagnostics: Vec<Diagnostic>,
     /// Each use of an `extern` declaration written in the code checked,
@@ -636,6 +640,8 @@ impl Checker<'_> {
         }
         let facts = self.program_facts();
         let externs = self.extern_uses_of(None);
+        let host_declarations = self.host_declarations();
+        let mut root_type = gcsl2_runtime::types::RtType::Any;
         let mut operations = Vec::new();
         let has_errors = self.diagnostics.iter().any(Diagnostic::is_error);
         let program = match typed.node {
@@ -669,6 +675,9 @@ impl Checker<'_> {
                         links,
                     });
                 }
+                if let Some(ty) = self.rt_type(&typed.ty, &HashMap::new()) {
+                    root_type = ty;
+                }
                 operations = self.operation_places();
                 Some(self.builder.finish_linked(node, linked))
             }
@@ -677,6 +686,8 @@ impl Checker<'_> {
         Checked {
             program,
             ty: typed.ty,
+            root_type,
+            host_declarations,
             diagnostics: std::mem::take(&mut self.diagnostics),
             externs,
             operations,

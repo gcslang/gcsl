@@ -88,7 +88,67 @@ pub struct ExternUse {
     pub unit: Option<UnitId>,
 }
 
+/// A function or type a host might name in its bindings.
+#[derive(Clone, Debug)]
+pub struct HostDeclaration {
+    /// The name the host uses, including the module.
+    pub name: Arc<str>,
+    /// Where the name is declared.
+    pub span: Span,
+    /// What the host can supply, if this is an `extern` declaration.
+    pub kind: Option<ExternKind>,
+    /// The mark of an extern type.
+    pub mark: Option<gcsl2_runtime::MarkId>,
+}
+
 impl Checker<'_> {
+    /// Each function and type declared at the top level, including
+    /// declarations whose bodies or types the runtime will never need.
+    pub(crate) fn host_declarations(&self) -> Vec<HostDeclaration> {
+        let mut declarations = Vec::new();
+        let prelude = self._declared.as_ref().map(|declared| declared.file);
+        for index in 0..self.defs.len() {
+            let def = &self.defs[index];
+            let span = self.scopes.bindings[def.binding().0].name_span;
+            if def.unit().is_some() || Some(span.file) == prelude {
+                declarations.push(HostDeclaration {
+                    name: self.host_name(
+                        def.unit(),
+                        &self.operation_name(crate::function::DefId(index)),
+                    ),
+                    span,
+                    kind: def.operation.then_some(ExternKind::Fn),
+                    mark: None,
+                });
+            }
+        }
+        for index in 0..self.scopes.bindings.len() {
+            let info = &self.scopes.bindings[index];
+            let Some(crate::named::TypeBinding::Decl(def)) = &info.ty_binding else {
+                continue;
+            };
+            let unit = self.type_units.get(def.id()).copied();
+            if (unit.is_some() || Some(info.name_span.file) == prelude)
+                && matches!(def.id(), crate::DeclId::At(span, _) if *span == info.name_span)
+            {
+                let mark = matches!(def.kind, crate::DefKind::Extern)
+                    .then(|| crate::NamedTy::new(def.clone(), Vec::new()).mark().id);
+                declarations.push(HostDeclaration {
+                    name: self.host_name(unit, &def.name),
+                    span: info.name_span,
+                    kind: mark.as_ref().map(|_| ExternKind::Type),
+                    mark,
+                });
+            }
+        }
+        declarations
+    }
+
+    fn host_name(&self, unit: Option<UnitId>, name: &str) -> Arc<str> {
+        let module = unit.map_or(Some("prelude"), |unit| self.modules.module_name(unit));
+        format!("{}:{name}", module.unwrap_or_default()).into()
+    }
+
     /// Reports `syntax`, `what`, an `extern` declaration, if it is not
     /// declared at the top level of a file, or in the language's prelude.
     pub(crate) fn check_extern_placed(&mut self, syntax: &SyntaxNode, what: &str) {
@@ -235,8 +295,18 @@ impl Checker<'_> {
             .iter()
             .map(|error| rt(self, error))
             .collect();
+        let name = self.operation_name(id);
+        let unit = self.defs[id.0].unit();
+        let name = if unit
+            .and_then(|unit| self.modules.module_name(unit))
+            .is_some()
+        {
+            self.host_name(unit, &name)
+        } else {
+            name
+        };
         Operation {
-            name: self.operation_name(id),
+            name,
             ordered: ty.ordered,
             params,
             result,
