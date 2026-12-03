@@ -1,5 +1,10 @@
 //! Requests made by hosts through the public interface.
 
+#[path = "support/replay.rs"]
+mod replay;
+
+use replay::{RequestForTest, TestRequest as Request};
+
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -7,7 +12,7 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use gcsl2::{
     Answer, Bindings, Demand, Failure, Fulfil, Handle, Int, Load, Loaded, Marked, MemoryHost,
-    OperationCall, Options, Program, Request, Sequential, SourceMap, Stop, Value, View, Want, run,
+    OperationCall, Options, Program, Sequential, SourceMap, Stop, Value, View, Want, run,
 };
 
 fn load(bindings: Bindings) -> Load<'static> {
@@ -47,7 +52,7 @@ fn integer(value: &Handle) -> i64 {
 }
 
 fn fields(program: &Program) -> Vec<(gcsl2::Key, Handle)> {
-    let object = finished(&mut program.request(Want::Look(program.root()))).unwrap();
+    let object = finished(&mut program.test_request(Want::Look(program.root()))).unwrap();
     let Some(View::Object(fields)) = object.view() else {
         panic!("expected an object")
     };
@@ -69,10 +74,10 @@ fn debug_without_a_host_leaves_the_argument_lazy() {
             "extern fn expensive(): Int\ndebug({ first = 7; later = expensive() })",
         ));
         let values = fields(&program);
-        let first = finished(&mut program.request(Want::Look(values[0].1.clone()))).unwrap();
+        let first = finished(&mut program.test_request(Want::Look(values[0].1.clone()))).unwrap();
         assert_eq!(integer(&first), 7);
         assert_eq!(
-            waiting(&mut program.request(Want::Complete(program.root()))).len(),
+            waiting(&mut program.test_request(Want::Complete(program.root()))).len(),
             1
         );
     }
@@ -82,7 +87,7 @@ fn debug_without_a_host_leaves_the_argument_lazy() {
         "debug(7)",
     ));
     assert_eq!(
-        integer(&finished(&mut program.request(Want::Complete(program.root()))).unwrap()),
+        integer(&finished(&mut program.test_request(Want::Complete(program.root()))).unwrap()),
         7
     );
 }
@@ -137,7 +142,7 @@ fn a_standard_replacement_may_strengthen_an_operation() {
         "import \"io\"\nfn log(): {} { io.stdout.write(\"message\") }\nlog()",
     );
     let program = program(loaded);
-    finished(&mut program.request(Want::Complete(program.root()))).unwrap();
+    finished(&mut program.test_request(Want::Complete(program.root()))).unwrap();
 }
 
 #[test]
@@ -198,7 +203,7 @@ fn a_standard_writer_failure_is_caught_as_an_io_error() {
         "input.gcsls",
         "try print(\"hello\") catch err { else => err }",
     ));
-    let value = finished(&mut program.request(Want::Complete(program.root()))).unwrap();
+    let value = finished(&mut program.test_request(Want::Complete(program.root()))).unwrap();
     let Some(View::Marked { ty, .. }) = value.view() else {
         panic!("expected Error::Io");
     };
@@ -239,7 +244,7 @@ fn a_host_answers_with_a_value() {
     let program = program(Program::load_text(load(bindings), "input.gcsls", READ));
     assert!(program.root().view().is_none());
     assert_eq!(
-        integer(&finished(&mut program.request(Want::Complete(program.root()))).unwrap()),
+        integer(&finished(&mut program.test_request(Want::Complete(program.root()))).unwrap()),
         3
     );
 }
@@ -252,7 +257,7 @@ fn a_host_answers_with_a_declared_error() {
     });
     let program = program(Program::load_text(load(bindings), "input.gcsls", READ));
     assert_eq!(
-        integer(&finished(&mut program.request(Want::Look(program.root()))).unwrap()),
+        integer(&finished(&mut program.test_request(Want::Look(program.root()))).unwrap()),
         7
     );
 }
@@ -267,7 +272,7 @@ fn a_pending_result_settles_on_another_thread() {
         Answer::Pending(pending)
     });
     let program = program(Program::load_text(load(bindings), "input.gcsls", READ));
-    let mut request = program.request(Want::Look(program.root()));
+    let mut request = program.test_request(Want::Look(program.root()));
     let demands = waiting(&mut request);
     let (id, fulfil) = received.recv().unwrap();
     assert_eq!(demands.len(), 1);
@@ -318,7 +323,8 @@ fn answers_that_break_the_declaration_abort() {
                 "extern fn read(): Int\nread()",
             );
             let program = program(loaded);
-            let failure = finished(&mut program.request(Want::Look(program.root()))).unwrap_err();
+            let failure =
+                finished(&mut program.test_request(Want::Look(program.root()))).unwrap_err();
             assert!(failure.error.is_none());
             assert!(
                 failure
@@ -406,7 +412,7 @@ fn an_import_uses_the_first_module_name_the_loader_found() {
         )
         .unwrap(),
     );
-    let value = finished(&mut program.request(Want::Complete(program.root()))).unwrap();
+    let value = finished(&mut program.test_request(Want::Complete(program.root()))).unwrap();
     let Some(View::List(items)) = value.view() else {
         panic!("expected a list")
     };
@@ -426,7 +432,7 @@ fn a_try_catches_an_ordered_calls_late_failure() {
     });
     let text = "extern fn read() -> Int throws Error::Message\ntry { let _a = read(); 1 } catch 7";
     let program = program(Program::load_text(load(bindings), "input.gcsls", text));
-    let mut request = program.request(Want::Look(program.root()));
+    let mut request = program.test_request(Want::Look(program.root()));
     assert_eq!(waiting(&mut request).len(), 1);
     pending
         .lock()
@@ -452,13 +458,13 @@ fn ordered_work_stays_with_the_file_after_a_request_is_abandoned() {
     });
     let text = "extern fn write() -> {}\nwrite()\nwrite()\n1";
     let program = program(Program::load_text(load(bindings), "input.gcsls", text));
-    let mut first = program.request(Want::Look(program.root()));
+    let mut first = program.test_request(Want::Look(program.root()));
     let demands = waiting(&mut first);
     let mut pending = std::mem::take(&mut *pending.lock().unwrap());
     assert_eq!(pending.len(), 2);
     assert_eq!(pending[0].1.line, pending[1].1.line);
     assert_eq!((pending[0].1.number, pending[1].1.number), (0, 1));
-    let mut second = program.request(Want::Look(program.root()));
+    let mut second = program.test_request(Want::Look(program.root()));
     assert_eq!(waiting(&mut second)[0].call, demands[0].call);
     drop(first);
     let unit = run(&mut SourceMap::new(), "unit", "{}").value.unwrap();
@@ -480,7 +486,7 @@ fn a_late_error_reports_overtaken_calls_to_the_original_request() {
     });
     let text = "extern fn write() -> {} throws Error::Message\nwrite()\nwrite()\n1";
     let program = program(Program::load_text(load(bindings), "input.gcsls", text));
-    let mut first = program.request(Want::Look(program.root()));
+    let mut first = program.test_request(Want::Look(program.root()));
     let demands = waiting(&mut first);
     let mut pending = pending
         .lock()
@@ -491,7 +497,7 @@ fn a_late_error_reports_overtaken_calls_to_the_original_request() {
     let (earlier, fulfil) = pending.next().expect("the first call");
     let (later, _) = pending.next().expect("the call issued after it");
     assert_eq!(demands[0].call, earlier);
-    let mut second = program.request(Want::Look(program.root()));
+    let mut second = program.test_request(Want::Look(program.root()));
     assert_eq!(waiting(&mut second)[0].call, earlier);
     fulfil.error(message_error());
     assert!(finished(&mut second).is_err());
@@ -512,7 +518,7 @@ fn a_host_can_give_a_handle_after_a_stop() {
     });
     let text = "extern fn relay(n: Int): Int\nrelay(20 * 2)";
     let program = program(Program::load_text(load(bindings), "input.gcsls", text));
-    let mut request = program.request(Want::Look(program.root()));
+    let mut request = program.test_request(Want::Look(program.root()));
     assert_eq!(waiting(&mut request).len(), 1);
     let (fulfil, handle) = pending.lock().unwrap().take().unwrap();
     fulfil.handle(handle);
@@ -524,7 +530,7 @@ fn a_reentrant_request_can_detect_a_cycle_through_its_callback() {
     let mut bindings = Bindings::new();
     bindings.operation("test:read", |call: &OperationCall<'_>| {
         let program = call.program();
-        let failure = finished(&mut program.request(Want::Look(program.root()))).unwrap_err();
+        let failure = finished(&mut program.test_request(Want::Look(program.root()))).unwrap_err();
         assert!(failure.diagnostic.message.contains("depends on itself"));
         Answer::Value(int(13))
     });
@@ -534,7 +540,7 @@ fn a_reentrant_request_can_detect_a_cycle_through_its_callback() {
         "extern fn read(): Int\nread()",
     ));
     assert_eq!(
-        integer(&finished(&mut program.request(Want::Look(program.root()))).unwrap()),
+        integer(&finished(&mut program.test_request(Want::Look(program.root()))).unwrap()),
         13
     );
 }
@@ -550,7 +556,7 @@ fn a_failure_has_a_diagnostic_when_its_message_needs_a_host() {
         "input.gcsls",
         text,
     ));
-    let failure = finished(&mut program.request(Want::Look(program.root()))).unwrap_err();
+    let failure = finished(&mut program.test_request(Want::Look(program.root()))).unwrap_err();
     assert!(failure.error.is_some());
     assert!(failure.diagnostic.message.contains("Error::Broken"));
 }
@@ -576,15 +582,15 @@ fn a_host_that_answers_nothing_can_look_at_pure_fields() {
     let unknown = field("unknown");
     // An already computed constant and a lazy field both remain usable
     // after an abandoned attempt to compute the whole object.
-    let mut whole = program.request(Want::Complete(program.root()));
+    let mut whole = program.test_request(Want::Complete(program.root()));
     let demands = waiting(&mut whole);
     drop(whole);
     assert_eq!(
-        integer(&finished(&mut program.request(Want::Look(known))).unwrap()),
+        integer(&finished(&mut program.test_request(Want::Look(known))).unwrap()),
         3
     );
     assert!(unknown.view().is_none());
-    let mut again = program.request(Want::Look(unknown.clone()));
+    let mut again = program.test_request(Want::Look(unknown.clone()));
     assert_eq!(waiting(&mut again)[0].call, demands[0].call);
     assert_eq!(unknown.depends_on(), [demands[0].call]);
 }
@@ -595,7 +601,7 @@ fn defer_all_reports_the_calls_found_by_a_complete_request() {
     bindings.defer_all();
     let text = "extern fn read(n: Int): Int\n[read(1), read(2)]";
     let program = program(Program::load_text(load(bindings), "input.gcsls", text));
-    let mut request = program.request(Want::Complete(program.root()));
+    let mut request = program.test_request(Want::Complete(program.root()));
     let demands = waiting(&mut request);
     assert_eq!(demands.len(), 2);
     for (index, demand) in demands.iter().enumerate() {
@@ -623,7 +629,7 @@ fn a_resumed_entry_keeps_a_step_it_issues_after_waiting() {
     let text =
         "extern fn first() -> Int\nextern fn write(n: Int) -> {}\nwrite(first())\nwrite(9)\n8";
     let program = program(Program::load_text(load(bindings), "input.gcsls", text));
-    let mut first = program.request(Want::Look(program.root()));
+    let mut first = program.test_request(Want::Look(program.root()));
     let first_call = waiting(&mut first).remove(0);
     assert_eq!(
         first_call
@@ -636,7 +642,7 @@ fn a_resumed_entry_keeps_a_step_it_issues_after_waiting() {
     );
     drop(first);
     first_call.take_fulfil().unwrap().value(int(5));
-    let mut second = program.request(Want::Look(program.root()));
+    let mut second = program.test_request(Want::Look(program.root()));
     let demands = waiting(&mut second);
     assert_eq!(demands.len(), 2);
     assert!(program.root().view().is_none());
@@ -646,7 +652,7 @@ fn a_resumed_entry_keeps_a_step_it_issues_after_waiting() {
         demand.take_fulfil().unwrap().value(unit.clone());
     }
     assert_eq!(
-        integer(&finished(&mut program.request(Want::Look(program.root()))).unwrap()),
+        integer(&finished(&mut program.test_request(Want::Look(program.root()))).unwrap()),
         8
     );
 }
@@ -667,7 +673,7 @@ fn a_host_can_return_a_lazy_argument_as_a_handle() {
     let text = "extern fn read(): Int\nextern fn relay(n: Int): Int\nrelay(read())";
     let program = program(Program::load_text(load(bindings), "input.gcsls", text));
     assert_eq!(
-        integer(&finished(&mut program.request(Want::Look(program.root()))).unwrap()),
+        integer(&finished(&mut program.test_request(Want::Look(program.root()))).unwrap()),
         12
     );
     assert_eq!(issued.load(Ordering::Relaxed), 1);
@@ -681,7 +687,7 @@ fn a_loaded_definition_has_a_code_identity_and_place() {
             "/src/input.gcsls",
             text,
         ));
-        let handle = finished(&mut program.request(Want::Look(program.root()))).unwrap();
+        let handle = finished(&mut program.test_request(Want::Look(program.root()))).unwrap();
         let Some(View::Callable(callable)) = handle.view() else {
             panic!("expected a callable")
         };
@@ -707,7 +713,7 @@ fn a_view_keeps_the_module_in_a_type_mark() {
         "input.gcsls",
         text,
     ));
-    let value = finished(&mut program.request(Want::Look(program.root()))).unwrap();
+    let value = finished(&mut program.test_request(Want::Look(program.root()))).unwrap();
     let Some(View::Marked { ty, payload }) = value.view() else {
         panic!("expected the declared type's mark");
     };
@@ -725,6 +731,116 @@ fn the_public_types_can_cross_threads() {
     shared::<Bindings>();
     shared::<gcsl2::Pending>();
     shared::<Demand>();
-    send::<Request>();
+    send::<gcsl2::Request>();
     send::<Fulfil>();
+}
+
+#[test]
+fn earlier_host_cases_agree_across_eight_request_threads() {
+    replay::compare(&[
+        (
+            stringify!(debug_without_a_host_leaves_the_argument_lazy),
+            debug_without_a_host_leaves_the_argument_lazy,
+        ),
+        (
+            stringify!(a_host_can_replace_io_for_the_program_and_the_prelude),
+            a_host_can_replace_io_for_the_program_and_the_prelude,
+        ),
+        (
+            stringify!(a_standard_replacement_may_strengthen_an_operation),
+            a_standard_replacement_may_strengthen_an_operation,
+        ),
+        (
+            stringify!(a_standard_replacement_must_keep_the_standard_signatures),
+            a_standard_replacement_must_keep_the_standard_signatures,
+        ),
+        (
+            stringify!(a_host_module_named_io_must_be_declared_a_replacement),
+            a_host_module_named_io_must_be_declared_a_replacement,
+        ),
+        (
+            stringify!(a_standard_writer_failure_is_caught_as_an_io_error),
+            a_standard_writer_failure_is_caught_as_an_io_error,
+        ),
+        (
+            stringify!(a_host_answers_with_a_value),
+            a_host_answers_with_a_value,
+        ),
+        (
+            stringify!(a_host_answers_with_a_declared_error),
+            a_host_answers_with_a_declared_error,
+        ),
+        (
+            stringify!(a_pending_result_settles_on_another_thread),
+            a_pending_result_settles_on_another_thread,
+        ),
+        (
+            stringify!(answers_that_break_the_declaration_abort),
+            answers_that_break_the_declaration_abort,
+        ),
+        (
+            stringify!(a_missing_binding_is_reported_where_it_is_used),
+            a_missing_binding_is_reported_where_it_is_used,
+        ),
+        (
+            stringify!(load_checks_names_and_declaration_kinds_even_when_unused),
+            load_checks_names_and_declaration_kinds_even_when_unused,
+        ),
+        (
+            stringify!(an_import_uses_the_first_module_name_the_loader_found),
+            an_import_uses_the_first_module_name_the_loader_found,
+        ),
+        (
+            stringify!(a_try_catches_an_ordered_calls_late_failure),
+            a_try_catches_an_ordered_calls_late_failure,
+        ),
+        (
+            stringify!(ordered_work_stays_with_the_file_after_a_request_is_abandoned),
+            ordered_work_stays_with_the_file_after_a_request_is_abandoned,
+        ),
+        (
+            stringify!(a_late_error_reports_overtaken_calls_to_the_original_request),
+            a_late_error_reports_overtaken_calls_to_the_original_request,
+        ),
+        (
+            stringify!(a_host_can_give_a_handle_after_a_stop),
+            a_host_can_give_a_handle_after_a_stop,
+        ),
+        (
+            stringify!(a_reentrant_request_can_detect_a_cycle_through_its_callback),
+            a_reentrant_request_can_detect_a_cycle_through_its_callback,
+        ),
+        (
+            stringify!(a_failure_has_a_diagnostic_when_its_message_needs_a_host),
+            a_failure_has_a_diagnostic_when_its_message_needs_a_host,
+        ),
+        (
+            stringify!(a_host_that_answers_nothing_can_look_at_pure_fields),
+            a_host_that_answers_nothing_can_look_at_pure_fields,
+        ),
+        (
+            stringify!(defer_all_reports_the_calls_found_by_a_complete_request),
+            defer_all_reports_the_calls_found_by_a_complete_request,
+        ),
+        (
+            stringify!(a_resumed_entry_keeps_a_step_it_issues_after_waiting),
+            a_resumed_entry_keeps_a_step_it_issues_after_waiting,
+        ),
+        (
+            stringify!(a_host_can_return_a_lazy_argument_as_a_handle),
+            a_host_can_return_a_lazy_argument_as_a_handle,
+        ),
+        (
+            stringify!(a_loaded_definition_has_a_code_identity_and_place),
+            a_loaded_definition_has_a_code_identity_and_place,
+        ),
+        (
+            stringify!(a_view_keeps_the_module_in_a_type_mark),
+            a_view_keeps_the_module_in_a_type_mark,
+        ),
+        (
+            stringify!(the_public_types_can_cross_threads),
+            the_public_types_can_cross_threads,
+        ),
+    ]);
 }

@@ -1,13 +1,18 @@
 //! Typed host operations and calls back into a program.
 
-use std::collections::BTreeMap;
+#[path = "support/replay.rs"]
+mod replay;
+
+use replay::{RequestForTest, TestRequest as Request};
+
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use gcsl2::{
     Answer, Bindings, Callable, FromGcsl, HostData, Identity, IntoError, Load, Loaded, MakeError,
-    MemoryHost, Mismatch, Need, Operation, OperationCall, Options, Pending, Program, Request,
-    Sequential, Stop, Value, View, Want,
+    MemoryHost, Mismatch, Need, Operation, OperationCall, Options, Pending, Program, Sequential,
+    Stop, Value, View, Want,
 };
 
 fn load(bindings: Bindings, text: &str) -> Loaded {
@@ -108,7 +113,7 @@ fn typed_and_raw_operations_agree_on_scalar_and_structural_conversions() {
                 calculate(true, 2, 3.5, \"d\", \"e\", [6, 7], none, { m = 8 })";
     let result = |binding| {
         let program = program(load(binding, text));
-        show(&drive(program.request(Want::Complete(program.root()))).unwrap())
+        show(&drive(program.test_request(Want::Complete(program.root()))).unwrap())
     };
     let mut raw = Bindings::new();
     raw.operation("test:calculate", Raw);
@@ -145,7 +150,7 @@ fn a_typed_operation_reports_all_argument_demands_before_it_runs() {
             bindings.operation("test:sum", RawSum);
         }
         let program = program(load(bindings, text));
-        let mut request = program.request(Want::Look(program.root()));
+        let mut request = program.test_request(Want::Look(program.root()));
         let Stop::Waiting(demands) = request.run() else {
             panic!("the arguments must wait");
         };
@@ -154,7 +159,7 @@ fn a_typed_operation_reports_all_argument_demands_before_it_runs() {
         for demand in demands {
             let call = demand.deferred_call().unwrap();
             assert_eq!(call.operation().name.as_ref(), "test:read");
-            let arg = drive(program.request(Want::Look(call.args()[0].clone()))).unwrap();
+            let arg = drive(program.test_request(Want::Look(call.args()[0].clone()))).unwrap();
             let number = i64::from_gcsl(&arg).unwrap();
             values.push(number);
             demand.take_fulfil().unwrap().value(number);
@@ -178,7 +183,7 @@ fn a_vector_of_handles_keeps_its_items_lazy() {
         "extern fn read(): Int\nextern fn count(values: List<Int>): Int\ncount([read(), read()])",
     ));
     assert_eq!(
-        show(&drive(program.request(Want::Look(program.root()))).unwrap()),
+        show(&drive(program.test_request(Want::Look(program.root()))).unwrap()),
         "2"
     );
 }
@@ -254,7 +259,7 @@ fn a_host_can_call_a_callable_with_arguments_including_rest_arguments() {
         Bindings::new(),
         "fn sum(first: Int, ...rest: Int): Int { first + rest[0] + rest[1] }\nsum",
     ));
-    let result = drive(program.request(Want::Look(program.root()))).unwrap();
+    let result = drive(program.test_request(Want::Look(program.root()))).unwrap();
     let Some(View::Callable(callable)) = result.view() else {
         panic!("expected a callable")
     };
@@ -264,7 +269,7 @@ fn a_host_can_call_a_callable_with_arguments_including_rest_arguments() {
         .collect();
     assert_eq!(
         show(
-            &drive(program.request(Want::Call {
+            &drive(program.test_request(Want::Call {
                 callable: callable.clone(),
                 args
             }))
@@ -272,7 +277,7 @@ fn a_host_can_call_a_callable_with_arguments_including_rest_arguments() {
         ),
         "24"
     );
-    let failure = drive(program.request(Want::Call {
+    let failure = drive(program.test_request(Want::Call {
         callable,
         args: vec![program.handle("not an integer".into()).unwrap()],
     }))
@@ -286,16 +291,16 @@ fn a_method_read_from_an_object_keeps_its_receiver_when_called() {
         Bindings::new(),
         "let o = { x = 8; fn get(): Int { this.x } }\no",
     ));
-    let result = drive(program.request(Want::Look(program.root()))).unwrap();
+    let result = drive(program.test_request(Want::Look(program.root()))).unwrap();
     let Some(View::Object(fields)) = result.view() else {
         panic!("expected an object")
     };
     let method = fields.into_iter().find(|(key, _)| key.is("get")).unwrap().1;
-    let value = drive(program.request(Want::Look(method))).unwrap();
+    let value = drive(program.test_request(Want::Look(method))).unwrap();
     let Some(View::Callable(callable)) = value.view() else {
         panic!("expected a callable")
     };
-    let result = drive(program.request(Want::Call {
+    let result = drive(program.test_request(Want::Call {
         callable,
         args: vec![],
     }))
@@ -312,7 +317,7 @@ fn a_call_only_callable_can_be_invoked_only_during_its_callback() {
         "test:invoke",
         move |call: &OperationCall<'_>, body: Callable| -> i64 {
             assert!(call.keep(0).is_err());
-            let result = drive(call.program().request(Want::Call {
+            let result = drive(call.program().test_request(Want::Call {
                 callable: body.clone(),
                 args: vec![],
             }))
@@ -326,11 +331,11 @@ fn a_call_only_callable_can_be_invoked_only_during_its_callback() {
         "extern fn invoke(body: (): Int): Int\ninvoke(() => 3)",
     ));
     assert_eq!(
-        show(&drive(program.request(Want::Look(program.root()))).unwrap()),
+        show(&drive(program.test_request(Want::Look(program.root()))).unwrap()),
         "3"
     );
     let callable = saved.lock().unwrap().take().unwrap();
-    let error = drive(program.request(Want::Call {
+    let error = drive(program.test_request(Want::Call {
         callable,
         args: vec![],
     }))
@@ -367,6 +372,28 @@ impl IntoError for BootFailed {
     }
 }
 
+type VmJobs = Arc<Mutex<HashMap<gcsl2::CallId, replay::Job>>>;
+
+fn drive_vm(mut request: Request, jobs: &VmJobs) -> Result<gcsl2::Handle, gcsl2::Failure> {
+    loop {
+        match request.run() {
+            Stop::Finished(result) => return result,
+            Stop::Waiting(demands) => {
+                // The host starts work after seeing the demand, making the
+                // pending stops independent of how fast a worker runs.
+                for demand in demands {
+                    let job = jobs
+                        .lock()
+                        .unwrap()
+                        .remove(&demand.call)
+                        .expect("a job for the demand");
+                    std::thread::spawn(job).join().unwrap();
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn the_vm_host_runs_escaping_bodies_and_forwards_their_values_and_failures() {
     let files = MemoryHost::new().with_module("vm", "/vm").with_file(
@@ -386,24 +413,32 @@ fn the_vm_host_runs_escaping_bodies_and_forwards_their_values_and_failures() {
                 .map(|id| Arc::new(Vm(id)))
                 .map_err(|_| BootFailed(image))
         };
-        let compile = |call: &OperationCall<'_>, source: String| -> Pending {
+        let jobs = VmJobs::default();
+        let compile_jobs = jobs.clone();
+        let compile = move |call: &OperationCall<'_>, source: String| -> Pending {
             let (pending, fulfil) = call.pending();
-            std::thread::spawn(move || fulfil.value(format!("{source}.img")));
+            compile_jobs.lock().unwrap().insert(
+                call.id(),
+                Box::new(move || fulfil.value(format!("{source}.img"))),
+            );
             pending
         };
-        let sealed = |call: &OperationCall<'_>, body: Callable| -> Pending {
+        let sealed_jobs = jobs.clone();
+        let sealed = move |call: &OperationCall<'_>, body: Callable| -> Pending {
             assert!(call.keep(0).is_ok());
             let (pending, fulfil) = call.pending();
-            let program = call.program().clone();
-            std::thread::spawn(move || {
-                match drive(program.request(Want::Call {
-                    callable: body,
-                    args: vec![],
-                })) {
+            let request = call.program().test_request(Want::Call {
+                callable: body,
+                args: vec![],
+            });
+            let jobs = Arc::downgrade(&sealed_jobs);
+            sealed_jobs.lock().unwrap().insert(
+                call.id(),
+                Box::new(move || match drive_vm(request, &jobs.upgrade().unwrap()) {
                     Ok(value) => fulfil.handle(value),
                     Err(failure) => fulfil.failure(failure),
-                }
-            });
+                }),
+            );
             pending
         };
         if typed {
@@ -463,10 +498,57 @@ fn the_vm_host_runs_escaping_bodies_and_forwards_their_values_and_failures() {
             "build.gcsls",
             text,
         ));
-        let value = show(&drive(program.request(Want::Complete(program.root()))).unwrap());
+        let value =
+            show(&drive_vm(program.test_request(Want::Complete(program.root())), &jobs).unwrap());
         assert_eq!(
             value,
             "{ known = \"kernel.img\"; machine = 12; broken = \"could not boot\"; failure = \"caught\" }"
         );
     }
+}
+
+#[test]
+fn earlier_typed_cases_agree_across_eight_request_threads() {
+    replay::compare(&[
+        (
+            stringify!(typed_and_raw_operations_agree_on_scalar_and_structural_conversions),
+            typed_and_raw_operations_agree_on_scalar_and_structural_conversions,
+        ),
+        (
+            stringify!(a_typed_operation_reports_all_argument_demands_before_it_runs),
+            a_typed_operation_reports_all_argument_demands_before_it_runs,
+        ),
+        (
+            stringify!(a_vector_of_handles_keeps_its_items_lazy),
+            a_vector_of_handles_keeps_its_items_lazy,
+        ),
+        (
+            stringify!(a_typed_binding_mismatch_is_a_load_error_at_its_declaration),
+            a_typed_binding_mismatch_is_a_load_error_at_its_declaration,
+        ),
+        (
+            stringify!(a_typed_map_rejects_declared_fields_of_the_wrong_type_or_key),
+            a_typed_map_rejects_declared_fields_of_the_wrong_type_or_key,
+        ),
+        (
+            stringify!(constructing_distinct_and_error_values_checks_the_payload_and_seal),
+            constructing_distinct_and_error_values_checks_the_payload_and_seal,
+        ),
+        (
+            stringify!(a_host_can_call_a_callable_with_arguments_including_rest_arguments),
+            a_host_can_call_a_callable_with_arguments_including_rest_arguments,
+        ),
+        (
+            stringify!(a_method_read_from_an_object_keeps_its_receiver_when_called),
+            a_method_read_from_an_object_keeps_its_receiver_when_called,
+        ),
+        (
+            stringify!(a_call_only_callable_can_be_invoked_only_during_its_callback),
+            a_call_only_callable_can_be_invoked_only_during_its_callback,
+        ),
+        (
+            stringify!(the_vm_host_runs_escaping_bodies_and_forwards_their_values_and_failures),
+            the_vm_host_runs_escaping_bodies_and_forwards_their_values_and_failures,
+        ),
+    ]);
 }
