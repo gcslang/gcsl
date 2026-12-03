@@ -819,6 +819,7 @@ fn bundled_methods_offer_signatures_and_documentation_without_a_call() {
         "padEnd",
         "indent",
         "reverse",
+        "split",
         "lines",
         "codePoints",
         "compare",
@@ -834,6 +835,16 @@ fn bundled_methods_offer_signatures_and_documentation_without_a_call() {
     assert_eq!(replace.params[2].default.as_deref(), Some("none"));
     assert_eq!(
         &*replace.throws.as_ref().unwrap().errors,
+        "Error::InvalidArgument"
+    );
+    let split = named(&strings, "split").signature.as_ref().unwrap();
+    assert_eq!(&*split.result.full, "List<String>");
+    assert_eq!(split.params[0].name.as_deref(), Some("separator"));
+    assert_eq!(split.params[0].default.as_deref(), Some("none"));
+    assert_eq!(split.params[1].name.as_deref(), Some("limit"));
+    assert_eq!(split.params[1].default.as_deref(), Some("none"));
+    assert_eq!(
+        &*split.throws.as_ref().unwrap().errors,
         "Error::InvalidArgument"
     );
 
@@ -898,6 +909,20 @@ fn bundled_methods_offer_signatures_and_documentation_without_a_call() {
         assert_eq!(method.role, Some(Role::StaticFunction));
         assert_eq!(&*method.signature.as_ref().unwrap().result.full, result);
         assert!(method.documentation.is_some(), "{name}");
+    }
+}
+
+#[test]
+fn range_methods_offer_signatures_and_documentation() {
+    let methods = one("value = (1..3).‸").completions();
+    for (name, result) in [("start", "Int"), ("end", "Int"), ("includesEnd", "Bool")] {
+        let method = named(&methods, name);
+        assert_eq!(method.role, Some(Role::Method));
+        assert!(method.documentation.is_some(), "{name}");
+        let signature = method.signature.as_ref().unwrap();
+        assert!(signature.params.is_empty());
+        assert_eq!(&*signature.result.full, result);
+        assert!(signature.throws.is_none());
     }
 }
 

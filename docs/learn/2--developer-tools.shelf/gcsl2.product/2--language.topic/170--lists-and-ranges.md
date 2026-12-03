@@ -171,3 +171,14 @@ let count = 3
 A range's ends are integers. A range is iterated by
 [`for`](~gcsl2/language/loops) and used to slice. Ranges can't be compared
 with `==`, and `in` doesn't look in them.
+
+### Reading the bounds
+
+The methods read the range as written, even when iterating it gives no
+items. Parenthesize a range literal to call a method on the whole range.
+
+| Method | Result | Example | Gives |
+| --- | --- | --- | --- |
+| `start()` | The start of the range. | `(-3..=2).start()` | `-3` |
+| `end()` | The written end, whether it is included or excluded. | `(1..5).end()` | `5` |
+| `includesEnd()` | Whether the range was written with `..=`. | `(1..=5).includesEnd()` | `true` |

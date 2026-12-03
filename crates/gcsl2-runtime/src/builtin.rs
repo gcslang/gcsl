@@ -41,7 +41,7 @@ macro_rules! primitives {
     };
 }
 
-use RtType::{Any, Bool, Float as FloatType, Int as IntType, String as StringType};
+use RtType::{Any, Bool, Float as FloatType, Int as IntType, Range, String as StringType};
 
 primitives! {
     /// The debug form of a complete value.
@@ -82,6 +82,9 @@ primitives! {
     StringIndent: "stringIndent"(StringType, StringType) -> StringType, &[], text::indent;
     /// Lines separated by LF or CRLF.
     StringLines: "stringLines"(StringType) -> list(StringType), &[], text::lines;
+    /// The pieces separated by a literal separator or runs of Unicode whitespace.
+    StringSplit: "stringSplit"(StringType, optional(StringType), optional(IntType)) -> list(StringType),
+        &[], text::split;
     /// The Unicode scalar values of the characters.
     StringCodePoints: "stringCodePoints"(StringType) -> list(IntType), &[], text::code_points;
     /// Text made of valid Unicode scalar values.
@@ -108,6 +111,16 @@ primitives! {
     /// A bitwise operation on integers.
     IntBits: "intBits"(IntType, IntType, words(&["and", "or", "xor", "left", "right"])) -> optional(IntType),
         &[], number::bits;
+    /// An endpoint of a range as written, if present.
+    RangeEndpoint: "rangeEndpoint"(Range, Bool) -> optional(IntType), &[], |args| {
+        let range = range(&args[0]);
+        let end = if flag(&args[1]) { &range.end } else { &range.start };
+        Ok(end.clone().map_or(Value::None, Value::from))
+    };
+    /// Whether a range includes its end.
+    RangeIncludesEnd: "rangeIncludesEnd"(Range) -> Bool, &[], |args| {
+        Ok(Value::from(range(&args[0]).inclusive))
+    };
 }
 
 impl Builtin {
@@ -159,6 +172,13 @@ fn string(value: &Value) -> &str {
         unreachable!("a string")
     };
     text
+}
+
+fn range(value: &Value) -> &crate::Range {
+    let Value::Range(range) = value.plain_ref() else {
+        unreachable!("a range")
+    };
+    range
 }
 
 fn integer(value: &Value) -> &Int {
