@@ -410,7 +410,7 @@ impl Checker<'_> {
     /// parameter's type and the result's must be written, since a trait is
     /// an interface. `None` if one is not, or is wrong, having reported
     /// it.
-    fn written_signature(&mut self, syntax: &FnDef) -> Option<FnTy> {
+    pub(crate) fn written_signature(&mut self, syntax: &FnDef) -> Option<FnTy> {
         let type_vars = self.type_vars(syntax.type_params().as_ref());
         if syntax.type_params().is_some() {
             self.scopes.push();
@@ -1775,6 +1775,17 @@ impl Checker<'_> {
         span: Span,
     ) -> Option<Arc<FnTy>> {
         let function = self.method_type(candidate.source, span)?;
+        self.specialize_method(candidate, receiver, span, &function)
+    }
+
+    /// Substitutes the receiver's type in a method's signature.
+    pub(crate) fn specialize_method(
+        &self,
+        candidate: Candidate,
+        receiver: &Ty,
+        span: Span,
+        function: &Arc<FnTy>,
+    ) -> Option<Arc<FnTy>> {
         let info = &self.impls[candidate.index];
         let mut map = type_args(info, receiver, span);
         let this = this_type(receiver);
@@ -1784,7 +1795,7 @@ impl Checker<'_> {
         {
             map.insert(trait_info.this.id().clone(), this);
         }
-        let function = substitute_fn(&function, &map);
+        let function = substitute_fn(function, &map);
         match function {
             Ty::Function(function) => Some(function),
             _ => None,

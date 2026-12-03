@@ -1370,6 +1370,35 @@ impl Checker<'_> {
         self.ensure_checked(id, Some(span)).map(|(_, ty)| ty)
     }
 
+    /// Reads a bundled method's written signature for completion without
+    /// checking its body or evaluating any defaults.
+    pub(crate) fn prelude_signature(&mut self, id: DefId) -> Option<Arc<FnTy>> {
+        let def = &self.defs[id.0];
+        let owner @ Owner::Impl { index, .. } = def.owner.clone()? else {
+            return None;
+        };
+        if !self.impls[index].prelude {
+            return None;
+        }
+        let scope = def.scope;
+        let file = def.file;
+        let syntax = self.def_syntax(id);
+        let file = self.switch_file(file);
+        let scopes = self.scopes.scopes.split_off(scope + 1);
+        let units = std::mem::take(&mut self.unit_stack);
+        let recorder = self.recorder.take();
+        let bindings = self.scopes.bindings.len();
+        self.enter_owner(owner);
+        let signature = self.written_signature(&syntax);
+        self.scopes.scopes.pop();
+        self.scopes.bindings.truncate(bindings);
+        self.recorder = recorder;
+        self.unit_stack = units;
+        self.scopes.scopes.extend(scopes);
+        self.switch_file(file);
+        signature.map(Arc::new)
+    }
+
     /// A reference, at `span`, to method `id`: a new function value, bound
     /// to the value in `this` unless it is a `static fn`. `None` if it is
     /// wrong, having reported it.

@@ -28,9 +28,9 @@ use gcsl2_syntax::ast::Expr;
 use crate::facts::{
     CaseFact, CasesFact, MemberFact, MemberFrom, Receiver, Role, SpanKey, SymbolKey, Texts,
 };
-use crate::function::Owner;
+use crate::function::{DefId, Owner};
 use crate::traits::{Lookup, MemberKind};
-use crate::ty::DefKind;
+use crate::ty::{DefKind, FnTy};
 use crate::{Checker, Ty};
 
 /// Which type `ty` is, and where its parts are, for the types whose
@@ -353,7 +353,7 @@ impl Checker<'_> {
         names.dedup();
         for name in names {
             let member = match self.member_kind(ty, &name, span) {
-                MemberKind::Static(def, _) => {
+                MemberKind::Static(def, map) => {
                     let binding = self.defs[def.0].binding();
                     let span = match &self.defs[def.0].owner {
                         Some(Owner::Impl { index, .. }) => self.impls[*index].span,
@@ -363,12 +363,19 @@ impl Checker<'_> {
                         Some(Owner::Impl { index, .. }) => !self.impls[*index].global,
                         _ => false,
                     };
+                    let signature = self.prelude_signature(def).and_then(|function| {
+                        match Ty::Function(function).substitute(&map) {
+                            Ty::Function(function) => Some(function),
+                            _ => None,
+                        }
+                    });
+                    let (ty, signature) = self.completion_signature(def, signature, &mut texts);
                     MemberFact {
                         name,
                         role: Role::StaticFunction,
                         symbols: vec![self.binding_key(binding)],
-                        ty: None,
-                        signature: None,
+                        ty,
+                        signature,
                         from: MemberFrom::Method { span, extension },
                     }
                 }
@@ -404,12 +411,17 @@ impl Checker<'_> {
                         span: info.span,
                         extension: !info.global,
                     };
+                    let signature = self
+                        .prelude_signature(first.source)
+                        .and_then(|function| self.specialize_method(*first, ty, span, &function));
+                    let (ty, signature) =
+                        self.completion_signature(first.source, signature, &mut texts);
                     MemberFact {
                         name,
                         role: Role::Method,
                         symbols: vec![self.binding_key(self.defs[first.source.0].binding())],
-                        ty: None,
-                        signature: None,
+                        ty,
+                        signature,
                         from,
                     }
                 }
@@ -421,5 +433,35 @@ impl Checker<'_> {
             recorder.texts = texts;
         }
         found
+    }
+
+    fn completion_signature(
+        &self,
+        def: DefId,
+        function: Option<Arc<FnTy>>,
+        texts: &mut Texts,
+    ) -> (
+        Option<crate::facts::TypeText>,
+        Option<Box<crate::facts::Signature>>,
+    ) {
+        let Some(function) = function else {
+            return (None, None);
+        };
+        let syntax = self.def_syntax(def);
+        let defaults = syntax
+            .params()
+            .iter()
+            .flat_map(|list| list.params())
+            .map(|param| {
+                param
+                    .default()
+                    .map(|default| default.syntax().text().to_string().into())
+            })
+            .collect();
+        let signature = texts.signature(&function, Some(&defaults));
+        (
+            Some(texts.text(&Ty::Function(function))),
+            Some(Box::new(signature)),
+        )
     }
 }
