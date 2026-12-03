@@ -107,6 +107,48 @@ pub const MAX_CHECK_DEPTH: usize = 1100;
 /// The prelude: GCSL that every file sees, around its own scope.
 pub const PRELUDE: &str = include_str!("prelude.gcsl");
 
+#[cfg(test)]
+#[test]
+fn unused_bundled_methods_are_declared_without_checking_their_bodies() {
+    let file = FileId::from_index(0);
+    let prelude_file = FileId::from_index(1);
+    let prelude = gcsl2_syntax::parse(prelude_file, PRELUDE);
+    assert!(
+        prelude.diagnostics().is_empty(),
+        "{:?}",
+        prelude.diagnostics()
+    );
+    for (source, expected, recording) in [
+        (r#""é""#, 0, false),
+        (r#""é".len()"#, 1, false),
+        (r#""é"."#, 0, true),
+    ] {
+        let mut modules = Modules::new();
+        let unit = modules.add(Unit {
+            name: "test".into(),
+            files: vec![UnitFile {
+                file,
+                parse: gcsl2_syntax::parse(file, source),
+                prelude: None,
+            }],
+            parent: None,
+            directory: false,
+            declarations: None,
+            shared: None,
+        });
+        let declared = if recording {
+            Declared::recording
+        } else {
+            Declared::new
+        };
+        let declared = Arc::new(declared(modules, (prelude_file, &prelude)));
+        assert!(declared.definitions().is_empty());
+        let checked = declared.check_program(unit, file, None);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        assert_eq!(checked.checked_prelude_methods, expected, "{source}");
+    }
+}
+
 /// The result of checking.
 #[derive(Debug)]
 pub struct Checked {
@@ -132,6 +174,8 @@ pub struct Checked {
     /// What checking learned, if what the program declares was made
     /// [`recording`](Declared::recording).
     pub facts: Option<facts::ProgramFacts>,
+    #[cfg(test)]
+    checked_prelude_methods: usize,
 }
 
 /// What a program declares: the language's prelude, and every unit's
@@ -719,6 +763,19 @@ impl Checker<'_> {
             externs,
             operations,
             facts,
+            #[cfg(test)]
+            checked_prelude_methods: self
+                .impls
+                .iter()
+                .filter(|info| info.prelude && info.trait_def.is_none())
+                .flat_map(|info| &info.methods)
+                .filter(|method| {
+                    !matches!(
+                        self.defs[method.source.0].state,
+                        function::DefState::Unchecked
+                    )
+                })
+                .count(),
         }
     }
 

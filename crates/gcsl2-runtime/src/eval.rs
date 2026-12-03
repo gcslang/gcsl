@@ -3216,10 +3216,19 @@ impl<'p> Machine<'p> {
             }
             &NodeKind::Builtin(builtin, value) => {
                 self.tasks.push(Task::Apply(id));
-                if builtin.need() == Need::Complete {
+                if builtin.need(0) == Need::Complete {
                     self.tasks.push(Task::Complete);
                 }
                 self.tasks.push(Task::Eval(value));
+            }
+            NodeKind::BuiltinMany(builtin, arguments) => {
+                self.tasks.push(Task::Apply(id));
+                for (index, argument) in arguments.iter().enumerate().rev() {
+                    if builtin.need(index) == Need::Complete {
+                        self.tasks.push(Task::Complete);
+                    }
+                    self.tasks.push(Task::Eval(*argument));
+                }
             }
             // The reason for an abort is computed in full.
             &NodeKind::Abort(value) => {
@@ -3806,7 +3815,15 @@ impl<'p> Machine<'p> {
                 Ok(Value::Function(function.with_body(*body)))
             }
             NodeKind::Not(_) => Ok(Value::Bool(!boolean(self.pop()))),
-            NodeKind::Builtin(builtin, _) => Ok(builtin.run(self.pop())),
+            NodeKind::Builtin(builtin, _) => builtin
+                .run(&[self.pop()])
+                .map_err(|kind| EvalError::new(kind, node.span)),
+            NodeKind::BuiltinMany(builtin, arguments) => {
+                let first = self.values.len() - arguments.len();
+                let result = builtin.run(&self.values[first..]);
+                self.values.truncate(first);
+                result.map_err(|kind| EvalError::new(kind, node.span))
+            }
             // An `Int | Float` is negated as whichever it is.
             NodeKind::Neg(_, _) => Ok(match self.pop().plain() {
                 Value::Int(value) => Value::Int(value.neg()),

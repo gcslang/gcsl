@@ -148,5 +148,296 @@ impl<T> List<T> {
 }
 
 impl String {
+    # Gives the length in code points.
     fn len(): Int { stringLength(this) }
+
+    # Asks whether the string is empty.
+    fn isEmpty(): Bool { this == "" }
+
+    # Asks whether the string is empty or only whitespace.
+    fn isBlank(): Bool { this.isEmpty() or this.isWhitespace() }
+
+    # Asks whether the string contains a substring.
+    fn contains(part: String): Bool { part in this }
+
+    # Asks whether the string starts with a prefix.
+    fn startsWith(prefix: String): Bool { stringEdge(this, prefix, false) }
+
+    # Asks whether the string ends with a suffix.
+    fn endsWith(suffix: String): Bool { stringEdge(this, suffix, true) }
+
+    # Gives the first position of a substring, in code points.
+    fn indexOf(part: String): Int? { stringFind(this, part, false) }
+
+    # Gives the last position of a substring, in code points.
+    fn lastIndexOf(part: String): Int? { stringFind(this, part, true) }
+
+    # Asks whether every code point is whitespace. False when empty.
+    fn isWhitespace(): Bool { stringClass(this, "whitespace") }
+
+    # Asks whether every code point is alphabetic.
+    fn isAlphabetic(): Bool { stringClass(this, "alphabetic") }
+
+    # Asks whether every code point is numeric.
+    fn isNumeric(): Bool { stringClass(this, "numeric") }
+
+    # Asks whether every code point is ASCII. True when empty.
+    fn isAscii(): Bool { stringClass(this, "ascii") }
+
+    # Removes the prefix if present.
+    fn removePrefix(prefix: String): String { stringRemoveEdge(this, prefix, false) }
+
+    # Removes the suffix if present.
+    fn removeSuffix(suffix: String): String { stringRemoveEdge(this, suffix, true) }
+
+    # Replaces every occurrence, or the first limit occurrences.
+    fn replace(old: String, new: String, limit: Int? = none): String throws Error::InvalidArgument {
+        if limit is Int and limit < 0 {
+            throw Error::InvalidArgument{ parameter = "limit"; reason = "must be non-negative" }
+        }
+        stringReplace(this, old, new, limit)
+    }
+
+    # Gives the string in upper case.
+    fn upper(): String { stringTransform(this, "upper") }
+
+    # Gives the string in lower case.
+    fn lower(): String { stringTransform(this, "lower") }
+
+    # Repeats the string count times.
+    fn repeat(count: Int): String throws Error::InvalidArgument {
+        if count < 0 {
+            throw Error::InvalidArgument{ parameter = "count"; reason = "must be non-negative" }
+        }
+        stringRepeat(this, count) ?? (throw Error::InvalidArgument{
+            parameter = "count"; reason = "the result is too large"
+        })
+    }
+
+    # Fills the start of the string up to width code points.
+    fn padStart(width: Int, fill: String = " "): String throws Error::InvalidArgument {
+        padString(this, width, fill, false)
+    }
+
+    # Fills the end of the string up to width code points.
+    fn padEnd(width: Int, fill: String = " "): String throws Error::InvalidArgument {
+        padString(this, width, fill, true)
+    }
+
+    # Adds prefix to every line that is not blank.
+    fn indent(prefix: String): String { stringIndent(this, prefix) }
+
+    # Reverses the string by code point.
+    fn reverse(): String { stringTransform(this, "reverse") }
+
+    # Splits on LF and CRLF without an extra part for a final line break.
+    fn lines(): List<String> { stringLines(this) }
+
+    # Gives the string's code points.
+    fn codePoints(): List<Int> { stringCodePoints(this) }
+
+    # Makes a string from a list of code points.
+    static fn fromCodePoints(points: List<Int>): String throws Error::InvalidArgument {
+        stringFromCodePoints(points) ?? (throw Error::InvalidArgument{
+            parameter = "points"; reason = "expected Unicode code points"
+        })
+    }
+
+    # Compares two strings by code point.
+    fn compare(other: String): Int { if this < other { -1 } else if this > other { 1 } else { 0 } }
+}
+
+# An argument outside the range a method accepts.
+type Error::InvalidArgument = { parameter: String; reason: String }
+
+impl Error for Error::InvalidArgument {
+    fn message(): String { "invalid argument {this.parameter}: {this.reason}" }
+}
+
+# Text that does not describe a value of the expected type.
+type Error::Parse = { text: String; expected: String }
+
+impl Error for Error::Parse {
+    fn message(): String { "expected {this.expected}, got {this.text.debugString()}" }
+}
+
+# A number for which an operation has no finite result.
+type Error::Domain = { operation: String; value: Int | Float }
+
+impl Error for Error::Domain {
+    fn message(): String { "{this.operation} has no finite result for {this.value}" }
+}
+
+let extern "builtin" fn stringEdge(text: String, part: String, end: Bool): Bool
+let extern "builtin" fn stringFind(text: String, part: String, end: Bool): Int?
+let extern "builtin" fn stringClass(text: String, kind: "whitespace" | "alphabetic" | "numeric" | "ascii"): Bool
+let extern "builtin" fn stringRemoveEdge(text: String, part: String, end: Bool): String
+let extern "builtin" fn stringReplace(text: String, old: String, new: String, limit: Int?): String
+let extern "builtin" fn stringTransform(text: String, kind: "upper" | "lower" | "reverse"): String
+let extern "builtin" fn stringRepeat(text: String, count: Int): String?
+let extern "builtin" fn stringPad(text: String, width: Int, fill: String, end: Bool): String?
+let extern "builtin" fn stringIndent(text: String, prefix: String): String
+let extern "builtin" fn stringLines(text: String): List<String>
+let extern "builtin" fn stringCodePoints(text: String): List<Int>
+let extern "builtin" fn stringFromCodePoints(points: List<Int>): String?
+
+let fn padString(text: String, width: Int, fill: String, end: Bool): String throws Error::InvalidArgument {
+    if width < 0 { throw Error::InvalidArgument{ parameter = "width"; reason = "must be non-negative" } }
+    if width <= text.len() { return text }
+    if fill == "" { throw Error::InvalidArgument{ parameter = "fill"; reason = "must not be empty" } }
+    stringPad(text, width, fill, end) ?? (throw Error::InvalidArgument{
+        parameter = "width"; reason = "the result is too large"
+    })
+}
+
+let extern "builtin" fn parseInt(text: String, radix: Int): Int?
+let extern "builtin" fn parseFloat(text: String): Float?
+let extern "builtin" fn numberToFloat(value: Int | Float): Float?
+let extern "builtin" fn floatMath(value: Float, kind: "sqrt" | "exp" | "ln" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan"): Float?
+let extern "builtin" fn floatMathPair(value: Float, right: Float, kind: "log" | "atan2"): Float?
+let extern "builtin" fn floatToIntegral(value: Float, kind: "floor" | "ceil" | "round" | "truncate"): Int
+let extern "builtin" fn floatRoundTo(value: Float, places: Int): Float?
+let extern "builtin" fn intBits(value: Int, other: Int, kind: "and" | "or" | "xor" | "left" | "right"): Int?
+
+let fn math(value: Int | Float, operation: "sqrt" | "exp" | "ln" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan"): Float throws Error::Domain {
+    let number = numberToFloat(value) ?? (throw Error::Domain{ operation = operation; value = value })
+    floatMath(number, operation) ?? (throw Error::Domain{ operation = operation; value = value })
+}
+
+let fn mathPair(value: Int | Float, right: Int | Float, operation: "log" | "atan2"): Float throws Error::Domain {
+    let number = numberToFloat(value) ?? (throw Error::Domain{ operation = operation; value = value })
+    let operand = numberToFloat(right) ?? (throw Error::Domain{ operation = operation; value = right })
+    floatMathPair(number, operand, operation) ?? (throw Error::Domain{ operation = operation; value = value })
+}
+
+impl Int | Float {
+    # Gives -1, 0 or 1 according to the sign of the number.
+    fn sign(): Int { if this < 0 { -1 } else if this > 0 { 1 } else { 0 } }
+
+    # Gives the smaller of two numbers.
+    fn min(other: This): This { if this <= other { this } else { other } }
+
+    # Gives the larger of two numbers.
+    fn max(other: This): This { if this >= other { this } else { other } }
+
+    # Keeps the value between low and high.
+    fn clamp(low: This, high: This): This throws Error::InvalidArgument {
+        if low > high { throw Error::InvalidArgument{ parameter = "high"; reason = "must be at least low" } }
+        if this < low { low } else if this > high { high } else { this }
+    }
+
+    # Gives the number as a Float.
+    fn toFloat(): Float throws Error::Domain {
+        numberToFloat(this) ?? (throw Error::Domain{ operation = "toFloat"; value = this })
+    }
+
+    # Gives the square root of the number.
+    fn sqrt(): Float throws Error::Domain { math(this, "sqrt") }
+
+    # Raises e to the power of the number.
+    fn exp(): Float throws Error::Domain { math(this, "exp") }
+
+    # Gives the natural logarithm of the number.
+    fn ln(): Float throws Error::Domain { math(this, "ln") }
+
+    # Gives the logarithm of the number in the given base.
+    fn log(base: Int | Float): Float throws Error::Domain {
+        if base <= 0 or base == 1 { throw Error::Domain{ operation = "log"; value = base } }
+        mathPair(this, base, "log")
+    }
+
+    # Gives the sine of an angle in radians.
+    fn sin(): Float throws Error::Domain { math(this, "sin") }
+
+    # Gives the cosine of an angle in radians.
+    fn cos(): Float throws Error::Domain { math(this, "cos") }
+
+    # Gives the tangent of an angle in radians.
+    fn tan(): Float throws Error::Domain { math(this, "tan") }
+
+    # Gives the arc sine in radians.
+    fn asin(): Float throws Error::Domain { math(this, "asin") }
+
+    # Gives the arc cosine in radians.
+    fn acos(): Float throws Error::Domain { math(this, "acos") }
+
+    # Gives the arc tangent in radians.
+    fn atan(): Float throws Error::Domain { math(this, "atan") }
+
+    # Gives the angle in radians for this y coordinate and x.
+    fn atan2(x: Int | Float): Float throws Error::Domain { mathPair(this, x, "atan2") }
+
+    # Compares this number with another number.
+    fn compare(other: Int | Float): Int { if this < other { -1 } else if this > other { 1 } else { 0 } }
+}
+
+impl Float {
+    # Gives the absolute value of the number.
+    fn abs(): Float { if this == 0.0 { 0.0 } else if this < 0.0 { -this } else { this } }
+
+    # Rounds down to an integer.
+    fn floor(): Int { floatToIntegral(this, "floor") }
+
+    # Rounds up to an integer.
+    fn ceil(): Int { floatToIntegral(this, "ceil") }
+
+    # Rounds to an integer, with halves going away from zero.
+    fn round(): Int { floatToIntegral(this, "round") }
+
+    # Rounds towards zero to an integer.
+    fn truncate(): Int { floatToIntegral(this, "truncate") }
+
+    # Rounds to a given number of decimal places.
+    fn roundTo(places: Int): Float throws Error::Domain {
+        floatRoundTo(this, places) ?? (throw Error::Domain{ operation = "roundTo"; value = this })
+    }
+
+    # Asks whether the number has no fractional part.
+    fn isWhole(): Bool { this == this.truncate() }
+
+    # Reads a Float from text.
+    static fn parse(text: String): Float throws Error::Parse {
+        parseFloat(text) ?? (throw Error::Parse{ text = text; expected = "a finite Float" })
+    }
+}
+
+impl Int {
+    # Gives the absolute value of the number.
+    fn abs(): Int { if this < 0 { -this } else { this } }
+
+    # Asks whether the integer is even.
+    fn isEven(): Bool { this % 2 == 0 }
+
+    # Asks whether the integer is odd.
+    fn isOdd(): Bool { not this.isEven() }
+
+    # Gives the bitwise AND of the two integers.
+    fn bitAnd(other: Int): Int throws Error::Domain { bits(this, other, "and") }
+
+    # Gives the bitwise OR of the two integers.
+    fn bitOr(other: Int): Int throws Error::Domain { bits(this, other, "or") }
+
+    # Gives the bitwise exclusive OR of the two integers.
+    fn bitXor(other: Int): Int throws Error::Domain { bits(this, other, "xor") }
+
+    # Shifts the integer left by count bits.
+    fn shiftLeft(count: Int): Int throws Error::InvalidArgument | Error::Domain {
+        if count < 0 { throw Error::InvalidArgument{ parameter = "count"; reason = "must be non-negative" } }
+        bits(this, count, "left")
+    }
+
+    # Shifts the integer right by count bits.
+    fn shiftRight(count: Int): Int throws Error::InvalidArgument | Error::Domain {
+        if count < 0 { throw Error::InvalidArgument{ parameter = "count"; reason = "must be non-negative" } }
+        bits(this, count, "right")
+    }
+
+    # Reads an Int from text in the given radix.
+    static fn parse(text: String, radix: Int = 10): Int throws Error::Parse {
+        parseInt(text, radix) ?? (throw Error::Parse{ text = text; expected = "an Int in radix {radix}" })
+    }
+}
+
+let fn bits(value: Int, other: Int, kind: "and" | "or" | "xor" | "left" | "right"): Int throws Error::Domain {
+    intBits(value, other, kind) ?? (throw Error::Domain{ operation = kind; value = value })
 }

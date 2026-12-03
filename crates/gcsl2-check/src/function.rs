@@ -1813,6 +1813,10 @@ impl Checker<'_> {
         let trying = std::mem::replace(&mut self.trying, false);
         self.begin_errors();
 
+        let builtin = spec.def.is_some_and(|id| {
+            self.defs[id.0].provider == Some(crate::operation::Provider::Builtin)
+        });
+
         let branch = self.branch(&[], |this| {
             let mut ok = true;
             let mut param_tys: Vec<ParamTy> = Vec::with_capacity(params.len());
@@ -1929,7 +1933,10 @@ impl Checker<'_> {
                 };
                 // The argument becomes exactly the parameter's type.
                 let value = this.load(input, span);
-                let value = match this.full_coercion(&value_ty) {
+                // A primitive reads the checked inputs directly. A
+                // coercion of its local binding would never be used.
+                let coercion = (!builtin).then(|| this.full_coercion(&value_ty)).flatten();
+                let value = match coercion {
                     Some(coercion) => this.add(NodeKind::Coerce(value, Arc::new(coercion)), span),
                     None => value,
                 };

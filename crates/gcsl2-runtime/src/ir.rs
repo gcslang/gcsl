@@ -1085,6 +1085,8 @@ pub enum NodeKind {
     Unreachable,
     /// A primitive applied to its argument, computed as far as it needs.
     Builtin(crate::Builtin, NodeId),
+    /// A primitive applied to two or more arguments.
+    BuiltinMany(crate::Builtin, Box<[NodeId]>),
     /// A failure, raised when the node is evaluated.
     Fail(crate::error::ErrorKind),
     /// The value of a `try`: its body's value, computed when it is first
@@ -1199,6 +1201,7 @@ impl NodeKind {
             NodeKind::Chain(operands, _)
             | NodeKind::Diverge(operands)
             | NodeKind::Guarded(operands) => (None, None, operands),
+            NodeKind::BuiltinMany(_, operands) => (None, None, operands),
             NodeKind::Report(report) => (None, report.message, &report.shown),
             NodeKind::Interpolate { values, .. } => (None, None, values),
         };
@@ -1268,6 +1271,7 @@ impl NodeKind {
             | NodeKind::HasLength { .. }
             | NodeKind::Unreachable
             | NodeKind::Builtin(..)
+            | NodeKind::BuiltinMany(..)
             | NodeKind::Fail(_)
             | NodeKind::Try(_)
             | NodeKind::Report(_)
@@ -1338,6 +1342,11 @@ impl NodeKind {
             | NodeKind::Interpolate {
                 values: operands, ..
             } => each(operands),
+            NodeKind::BuiltinMany(_, operands) => {
+                for operand in operands {
+                    *operand = node(*operand);
+                }
+            }
             NodeKind::Object(object) => {
                 each(&mut object.spreads);
                 each(&mut object.keys);

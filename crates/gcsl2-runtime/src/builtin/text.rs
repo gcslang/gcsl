@@ -1,0 +1,214 @@
+use super::{Answer, ErrorKind, Value, flag, integer, length, string};
+
+// A count or a short pattern can ask for a string many times larger than
+// the inputs. Refuse the request before reserving that amount of memory.
+const MAX_EXPANDED_BYTES: usize = 64 * 1024 * 1024;
+
+fn strip<'text>(text: &'text str, part: &str, end: bool) -> Option<&'text str> {
+    if end {
+        text.strip_suffix(part)
+    } else {
+        text.strip_prefix(part)
+    }
+}
+
+pub(super) fn edge(args: &[Value]) -> Answer {
+    Ok(Value::from(
+        strip(string(&args[0]), string(&args[1]), flag(&args[2])).is_some(),
+    ))
+}
+
+pub(super) fn remove_edge(args: &[Value]) -> Answer {
+    let text = string(&args[0]);
+    let rest = strip(text, string(&args[1]), flag(&args[2]));
+    Ok(rest.map_or_else(|| args[0].plain_ref().clone(), Value::from))
+}
+
+pub(super) fn find(args: &[Value]) -> Answer {
+    let text = string(&args[0]);
+    let part = string(&args[1]);
+    let byte = if flag(&args[2]) {
+        text.rfind(part)
+    } else {
+        text.find(part)
+    };
+    Ok(byte.map_or(Value::None, |byte| length(text[..byte].chars().count())))
+}
+
+pub(super) fn class(args: &[Value]) -> Answer {
+    let text = string(&args[0]);
+    let predicate = match string(&args[1]) {
+        "whitespace" => char::is_whitespace,
+        "alphabetic" => char::is_alphabetic,
+        "numeric" => char::is_numeric,
+        "ascii" => return Ok(Value::from(text.is_ascii())),
+        _ => unreachable!("a character class"),
+    };
+    Ok(Value::from(!text.is_empty() && text.chars().all(predicate)))
+}
+
+fn expansion_limit() -> ErrorKind {
+    ErrorKind::Aborted(Some("the resulting string is too large".into()))
+}
+
+fn append(output: &mut String, text: &str) -> Result<(), ErrorKind> {
+    if text.len() > MAX_EXPANDED_BYTES.saturating_sub(output.len()) {
+        return Err(expansion_limit());
+    }
+    output
+        .try_reserve(text.len())
+        .map_err(|_| expansion_limit())?;
+    output.push_str(text);
+    Ok(())
+}
+
+pub(super) fn replace(args: &[Value]) -> Answer {
+    let text = string(&args[0]);
+    let old = string(&args[1]);
+    let new = string(&args[2]);
+    let limit = match args[3].plain_ref() {
+        Value::None => usize::MAX,
+        Value::Int(limit) => {
+            nonnegative(limit).unwrap_or_else(|| if limit < &0.into() { 0 } else { usize::MAX })
+        }
+        _ => unreachable!("an optional integer"),
+    };
+    let mut matches = text.match_indices(old).take(limit).peekable();
+    if old == new || matches.peek().is_none() {
+        return Ok(args[0].plain_ref().clone());
+    }
+    let mut output = String::new();
+    let mut from = 0;
+    for (start, matched) in matches {
+        append(&mut output, &text[from..start])?;
+        append(&mut output, new)?;
+        from = start + matched.len();
+    }
+    append(&mut output, &text[from..])?;
+    Ok(Value::from(output))
+}
+
+pub(super) fn transform(args: &[Value]) -> Answer {
+    let text = string(&args[0]);
+    let output = match string(&args[1]) {
+        "upper" => text.to_uppercase(),
+        "lower" => text.to_lowercase(),
+        "reverse" => text.chars().rev().collect(),
+        _ => unreachable!("a text transformation"),
+    };
+    Ok(Value::from(output))
+}
+
+fn nonnegative(number: &crate::Int) -> Option<usize> {
+    usize::try_from(number.to_i64()?).ok()
+}
+
+fn reserve(size: usize) -> Option<String> {
+    if size > MAX_EXPANDED_BYTES {
+        return None;
+    }
+    let mut output = String::new();
+    output.try_reserve_exact(size).ok()?;
+    Some(output)
+}
+
+pub(super) fn repeat(args: &[Value]) -> Answer {
+    let text = string(&args[0]);
+    let count = integer(&args[1]);
+    let repeated = || {
+        if text.is_empty() && count >= &0.into() {
+            return Some(String::new());
+        }
+        let count = nonnegative(count)?;
+        let mut output = reserve(text.len().checked_mul(count)?)?;
+        for _ in 0..count {
+            output.push_str(text);
+        }
+        Some(output)
+    };
+    Ok(repeated().map_or(Value::None, Value::from))
+}
+
+pub(super) fn pad(args: &[Value]) -> Answer {
+    let padded = || {
+        let text = string(&args[0]);
+        let width = nonnegative(integer(&args[1]))?;
+        let add = width.saturating_sub(text.chars().count());
+        if add == 0 {
+            return Some(args[0].plain_ref().clone());
+        }
+        let fill = string(&args[2]);
+        let chars = fill.chars().count();
+        let repeats = add.checked_div(chars)?;
+        let tail = fill
+            .char_indices()
+            .nth(add % chars)
+            .map_or(fill.len(), |(byte, _)| byte);
+        let size = repeats
+            .checked_mul(fill.len())?
+            .checked_add(tail)?
+            .checked_add(text.len())?;
+        let mut output = reserve(size)?;
+        let at_end = flag(&args[3]);
+        if at_end {
+            output.push_str(text);
+        }
+        for _ in 0..repeats {
+            output.push_str(fill);
+        }
+        output.push_str(&fill[..tail]);
+        if !at_end {
+            output.push_str(text);
+        }
+        Some(Value::from(output))
+    };
+    Ok(padded().unwrap_or(Value::None))
+}
+
+pub(super) fn indent(args: &[Value]) -> Answer {
+    let text = string(&args[0]);
+    let prefix = string(&args[1]);
+    if prefix.is_empty() || text.chars().all(char::is_whitespace) {
+        return Ok(args[0].plain_ref().clone());
+    }
+    let mut output = String::new();
+    for line in text.split_inclusive('\n') {
+        if !line.chars().all(char::is_whitespace) {
+            append(&mut output, prefix)?;
+        }
+        append(&mut output, line)?;
+    }
+    Ok(Value::from(output))
+}
+
+pub(super) fn lines(args: &[Value]) -> Answer {
+    Ok(Value::list(string(&args[0]).lines().map(Value::from)))
+}
+
+pub(super) fn code_points(args: &[Value]) -> Answer {
+    Ok(Value::list(
+        string(&args[0])
+            .chars()
+            .map(|ch| Value::from(i64::from(ch as u32))),
+    ))
+}
+
+pub(super) fn from_code_points(args: &[Value]) -> Answer {
+    let Value::List(points) = args[0].plain_ref() else {
+        unreachable!("a list")
+    };
+    let mut text = String::new();
+    let mut bytes = [0; 4];
+    for point in points.items() {
+        let point = point.value().expect("the list is complete");
+        let Some(ch) = integer(&point)
+            .to_i64()
+            .and_then(|point| u32::try_from(point).ok())
+            .and_then(char::from_u32)
+        else {
+            return Ok(Value::None);
+        };
+        append(&mut text, ch.encode_utf8(&mut bytes))?;
+    }
+    Ok(Value::from(text))
+}

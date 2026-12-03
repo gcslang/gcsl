@@ -88,7 +88,7 @@ impl Int {
         Int::from_big(big)
     }
 
-    fn from_big(big: BigInt) -> Result<Int, ArithError> {
+    pub(crate) fn from_big(big: BigInt) -> Result<Int, ArithError> {
         if let Some(small) = big.to_i64() {
             return Ok(Int(Repr::Small(small)));
         }
@@ -98,7 +98,7 @@ impl Int {
         Ok(Int(Repr::Big(Arc::new(big))))
     }
 
-    fn to_big(&self) -> BigInt {
+    pub(crate) fn to_big(&self) -> BigInt {
         match &self.0 {
             Repr::Small(value) => BigInt::from(*value),
             Repr::Big(big) => (**big).clone(),
@@ -106,7 +106,7 @@ impl Int {
     }
 
     /// How many bits the value needs, sign aside.
-    fn bits(&self) -> u64 {
+    pub(crate) fn bits(&self) -> u64 {
         match &self.0 {
             Repr::Small(value) => u64::from(64 - value.unsigned_abs().leading_zeros()),
             Repr::Big(big) => big.bits(),

@@ -1029,6 +1029,11 @@ impl CodeIdentities {
                 text(out, builtin.name());
                 next.push(Work::Node(*operand));
             }
+            NodeKind::BuiltinMany(builtin, operands) => {
+                out.push(49);
+                text(out, builtin.name());
+                next.extend(operands.iter().copied().map(Work::Node));
+            }
             NodeKind::Fail(kind) => {
                 out.push(41);
                 self.error_kind(frame, kind);
