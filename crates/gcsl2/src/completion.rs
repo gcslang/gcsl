@@ -111,7 +111,7 @@ pub enum Place {
 /// Something that could be written at a place.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Candidate {
-    /// What is written: a name, or, for a case of a `match`, a type.
+    /// What is written: a name, a keyword, or a type in a `match` case.
     pub name: Arc<str>,
     /// What it is, if it is a symbol, a field or a method.
     pub role: Option<Role>,
@@ -152,6 +152,8 @@ pub enum Origin {
     Prelude,
     /// A built-in type.
     BuiltIn,
+    /// A keyword that can start an expression.
+    Keyword,
     /// A field of the value's type.
     Field,
     /// A method from the `impl` at `span`, which is written where the
@@ -970,7 +972,7 @@ impl Analysis {
                     })
                     .collect();
                 if !declaring {
-                    candidates.extend(self.names_at(file, offset, |_| true));
+                    self.add_expression_candidates(&mut candidates, file, offset);
                 }
                 return Some((Place::Field { block: span }, candidates));
             }
@@ -978,7 +980,36 @@ impl Analysis {
         if declaring {
             return None;
         }
-        Some((Place::Name, self.names_at(file, offset, |_| true)))
+        let mut candidates = Vec::new();
+        self.add_expression_candidates(&mut candidates, file, offset);
+        Some((Place::Name, candidates))
+    }
+
+    /// Names and keywords usable where an expression can begin.
+    fn add_expression_candidates(
+        &self,
+        candidates: &mut Vec<Candidate>,
+        file: FileId,
+        offset: TextSize,
+    ) {
+        candidates.extend(self.names_at(file, offset, |_| true));
+        for name in ["abort", "throw"] {
+            if !candidates
+                .iter()
+                .any(|candidate| candidate.name.as_ref() == name)
+            {
+                candidates.push(Candidate {
+                    name: name.into(),
+                    role: None,
+                    ty: None,
+                    signature: None,
+                    documentation: None,
+                    symbol: None,
+                    more: Vec::new(),
+                    origin: Origin::Keyword,
+                });
+            }
+        }
     }
 
     /// Whether `symbol` names a type, or can lead to one, as a directory's
@@ -1065,7 +1096,7 @@ impl Analysis {
             })
             .collect();
         if !named {
-            candidates.extend(self.names_at(file, offset, |_| true));
+            self.add_expression_candidates(&mut candidates, file, offset);
         }
         Some((Place::Argument { call: call.span }, candidates))
     }
