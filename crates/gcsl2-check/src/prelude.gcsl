@@ -441,3 +441,16 @@ impl Int {
 let fn bits(value: Int, other: Int, kind: "and" | "or" | "xor" | "left" | "right"): Int throws Error::Domain {
     intBits(value, other, kind) ?? (throw Error::Domain{ operation = kind; value = value })
 }
+
+let extern "builtin" fn stringTrim(text: String, chars: String?, direction: "both" | "start" | "end"): String
+
+impl String {
+    # Removes whitespace or the given set of code points from both ends.
+    fn trim(chars: String? = none): String { stringTrim(this, chars, "both") }
+
+    # Removes whitespace or the given set of code points from the start.
+    fn trimStart(chars: String? = none): String { stringTrim(this, chars, "start") }
+
+    # Removes whitespace or the given set of code points from the end.
+    fn trimEnd(chars: String? = none): String { stringTrim(this, chars, "end") }
+}

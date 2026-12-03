@@ -71,6 +71,9 @@ primitives! {
     /// Case conversion or reversal by code point.
     StringTransform: "stringTransform"(StringType, words(&["upper", "lower", "reverse"])) -> StringType,
         &[], text::transform;
+    /// Trims Unicode whitespace or a set of code points from either edge.
+    StringTrim: "stringTrim"(StringType, optional(StringType), words(&["both", "start", "end"])) -> StringType,
+        &[], text::trim;
     /// The repeated text, if its count and size are in range.
     StringRepeat: "stringRepeat"(StringType, IntType) -> optional(StringType), &[], text::repeat;
     /// Text padded to a given width if the padding can be made.

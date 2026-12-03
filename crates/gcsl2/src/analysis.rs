@@ -539,7 +539,7 @@ impl Analysis {
 fn next_parameter(call: &Call, offset: TextSize) -> Option<usize> {
     let params = &call.signature.params;
     let positional: Vec<usize> = (0..params.len())
-        .filter(|index| !params[*index].has_default && !params[*index].rest)
+        .filter(|&index| params[index].allows_position(index))
         .collect();
     // The block after the arguments, if there is one, fills the last.
     let block = positional.last().copied().filter(|_| {

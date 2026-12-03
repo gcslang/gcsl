@@ -87,6 +87,20 @@ fn strings_can_be_changed_and_taken_apart() {
 }
 
 #[test]
+fn trimming_uses_a_set_of_code_points_or_unicode_whitespace() {
+    cases(&[
+        (
+            r#"["\u{2003}a\r\n".trim(), "\u{2003}a\r\n".trimStart(), "\u{2003}a\r\n".trimEnd()]"#,
+            r#"["a", "a\r\n", " a"]"#,
+        ),
+        (
+            r#"["é🙂été🙂".trim("é🙂"), "é🙂été🙂".trimStart("é🙂"), "é🙂été🙂".trimEnd("é🙂"), "é🙂".trim(chars = "é🙂"), " é ".trim(""), "  ".trim()]"#,
+            r#"["t", "té🙂", "é🙂ét", "", " é ", ""]"#,
+        ),
+    ]);
+}
+
+#[test]
 fn numbers_keep_their_types_and_round_at_the_documented_boundaries() {
     cases(&[
         (

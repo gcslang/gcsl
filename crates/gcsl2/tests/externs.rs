@@ -17,6 +17,29 @@ use gcsl2::{
 use gcsl2_check::{Checked, Declared, ExternKind, Modules, Unit, UnitFile};
 use gcsl2_runtime::ir::Program;
 
+#[test]
+fn an_operation_takes_its_first_default_by_position_or_uses_the_default() {
+    let mut bindings = Bindings::nothing();
+    bindings.function("test:echo", |value: i64| value);
+    let loaded = gcsl2::Program::load_text(
+        Load {
+            files: Arc::new(MemoryHost::new()),
+            options: Options::new(),
+            module_name: Some("test"),
+            jobs: &Sequential,
+            bindings,
+        },
+        "input.gcsls",
+        "extern fn echo(value: Int = 7): Int\n[echo(2), echo(), echo(value = 4)]",
+    );
+    assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+    let program = loaded.program.unwrap();
+    let Stop::Finished(Ok(value)) = program.request(Want::Complete(program.root())).run() else {
+        panic!("the bound operation produces values");
+    };
+    assert_eq!(Value::from_gcsl(&value).unwrap().to_string(), "[2, 7, 4]");
+}
+
 /// The value of `text`, as it is shown. The program must run without any
 /// diagnostic, not even a warning.
 fn value(text: &str) -> String {
