@@ -12,8 +12,8 @@ use gcsl2_runtime::{CodeIdentities, Graph, HostData, Issue, LazyValue, RawAnswer
 use crate::request::{Answer, Call, Fulfil, Handle, Pending, Request, Want};
 use crate::session::FileChecked;
 use crate::{
-    CallId, Diagnostic, FileId, Files, Jobs, MarkId, Need, Options, Order, RtType, Session,
-    SourceMap, Span, Value,
+    Diagnostic, FileId, Files, Jobs, MarkId, Need, Options, Order, RtType, Session, SourceMap,
+    Span, Value,
 };
 
 /// The files, checker jobs and operation bindings used to load a program.
@@ -136,7 +136,6 @@ pub(crate) struct ProgramData {
     pub(crate) paths: HashMap<FileId, PathBuf>,
     pub(crate) root_type: RtType,
     pub(crate) identities: Mutex<CodeIdentities>,
-    pub(crate) deferred: Option<Mutex<HashMap<CallId, DeferredCall>>>,
     extern_types: HashMap<MarkId, TypeId>,
 }
 
@@ -209,6 +208,7 @@ impl Program {
                             Arc::new(Issuer {
                                 program: this.clone(),
                                 operations,
+                                record: bindings.record,
                             }),
                         ),
                         None => Graph::new(ir.clone()),
@@ -230,7 +230,6 @@ impl Program {
                         paths,
                         sources: sources.clone(),
                         identities: Mutex::new(CodeIdentities::new(ir)),
-                        deferred: bindings.record.then(Default::default),
                         extern_types,
                     }
                 })));
@@ -307,11 +306,11 @@ fn bind_operations(
             .is_some_and(|(_, declaration)| !declaration.is_empty());
         match by_name.get(name.as_str()).map(Vec::as_slice) {
             _ if !valid => checked.diagnostics.push(Diagnostic::error(
-                format!("binding `{name}` needs a name of the form `module:name`"),
+                format!("the host's binding `{name}` needs a name of the form `module:name`"),
                 entry,
             )),
             None => checked.diagnostics.push(Diagnostic::warning(
-                format!("binding `{name}` names no declaration"),
+                format!("the host's binding `{name}` names no declaration"),
                 entry,
             )),
             Some([declaration]) if declaration.kind == Some(binding.kind()) => {}
@@ -389,6 +388,7 @@ struct Issuer {
     // calling the host, so the graph and bindings can be dropped together.
     program: Weak<ProgramData>,
     operations: Vec<BoundOperation>,
+    record: bool,
 }
 
 pub(crate) struct DeferredCall {
@@ -396,6 +396,7 @@ pub(crate) struct DeferredCall {
     pub(crate) args: Vec<LazyValue>,
     pub(crate) order: Option<Order>,
     pub(crate) place: Span,
+    pub(crate) fulfil: Mutex<Option<Fulfil>>,
 }
 
 impl Issue for Issuer {
@@ -410,19 +411,16 @@ impl Issue for Issuer {
                 .expect("a running request owns its program"),
         );
         let Some(operation) = &self.operations[raw.op().index()].implementation else {
-            if let Some(deferred) = &program.0.deferred {
-                deferred
-                    .lock()
-                    .expect("the deferred call table did not panic")
-                    .insert(
-                        raw.id(),
-                        DeferredCall {
-                            op: raw.op(),
-                            args: raw.args().to_vec(),
-                            order: raw.order(),
-                            place: raw.place(),
-                        },
-                    );
+            if self.record {
+                let (pending, fulfil) = Pending::at(&program, raw.place());
+                pending.raw.attach(Arc::new(DeferredCall {
+                    op: raw.op(),
+                    args: raw.args().to_vec(),
+                    order: raw.order(),
+                    place: raw.place(),
+                    fulfil: Mutex::new(Some(fulfil)),
+                }));
+                return RawAnswer::Pending(pending.raw);
             }
             return RawAnswer::Pending(gcsl2_runtime::Pending::new().0);
         };

@@ -157,6 +157,7 @@ pub(crate) fn message(graph: &Graph, error: &EvalError) -> Option<String> {
             envs: vec![env],
             calls: 0,
             context: None,
+            entry: Weak::new(),
         };
         match Machine::resume(graph, strand, Line::new(), cutting).run_until_stopped() {
             Stopped::Finished(Ok(Value::String(text))) => Some(text.to_string()),
@@ -262,7 +263,9 @@ enum Task {
     /// in another.
     Restore(Context),
     /// Wait for the file's ordered steps before publishing its result.
-    EndEntry(Box<crate::lazy::Steps>),
+    EndEntry(Arc<crate::lazy::Steps>),
+    /// Restore the entry's steps after taking up a piece of another strand.
+    RestoreEntry(Weak<crate::lazy::Steps>),
     /// Finish a `try` whose result is on the top of the value stack, and
     /// which has settled it, once the steps it waits for have finished. A
     /// failure that unwinds to this is caught here if it is this `try`'s.
@@ -605,6 +608,7 @@ pub(crate) struct Strand {
     /// Where the code being run runs: the `try` whose body made it, if
     /// any.
     context: Context,
+    entry: Weak<crate::lazy::Steps>,
 }
 
 impl Strand {
@@ -682,6 +686,7 @@ impl Strand {
             envs: Vec::new(),
             calls: 0,
             context: None,
+            entry: Weak::new(),
         }
     }
 
@@ -694,6 +699,7 @@ impl Strand {
             envs: vec![graph.root(program.entry())],
             calls: 0,
             context: None,
+            entry: Weak::new(),
         }
     }
 
@@ -706,6 +712,7 @@ impl Strand {
             envs: Vec::new(),
             calls: 0,
             context: None,
+            entry: Weak::new(),
         }
     }
 
@@ -863,6 +870,7 @@ pub(crate) struct Machine<'p> {
     /// Where the code being run runs: the `try` whose body made it, if
     /// any.
     context: Context,
+    entry: Weak<crate::lazy::Steps>,
     /// The main line the ordered calls it issues are numbered on: the
     /// request's that runs it.
     line: Arc<Line>,
@@ -930,6 +938,7 @@ impl<'p> Machine<'p> {
             envs,
             calls,
             context,
+            entry,
         } = strand;
         #[cfg(not(feature = "cut-check"))]
         let _ = cutting;
@@ -942,6 +951,7 @@ impl<'p> Machine<'p> {
             envs,
             calls,
             context,
+            entry,
             line,
             stopping: None,
             ahead: false,
@@ -1027,6 +1037,7 @@ impl<'p> Machine<'p> {
                     envs: std::mem::take(&mut self.envs),
                     calls: self.calls,
                     context: self.context.take(),
+                    entry: std::mem::take(&mut self.entry),
                 };
                 return Stopped::Waiting(strand, demand, found);
             }
@@ -1101,14 +1112,19 @@ impl<'p> Machine<'p> {
                     record(&mut error, TraceStep::Call(span));
                 }
                 Task::Restore(context) => self.context = context,
-                Task::EndEntry(steps) if !error.is_abort() => {
-                    let steps = steps.take();
-                    if !steps.is_empty() {
+                Task::RestoreEntry(entry) => self.entry = entry,
+                Task::EndEntry(entry) => {
+                    if !error.is_abort()
+                        && let steps = entry.take()
+                        && !steps.is_empty()
+                    {
+                        self.tasks.push(Task::EndEntry(entry));
                         self.tasks
                             .push(Task::Rethrow(Arc::new(error), context.clone()));
                         self.await_steps(steps);
                         return Ok(());
                     }
+                    self.entry = Weak::new();
                 }
                 // A step set aside that a `try` waited for failed: the
                 // failure the `try` was reached by first is let go, since
@@ -1458,7 +1474,16 @@ impl<'p> Machine<'p> {
                 }
             }
             Task::Force(lazy) => self.force(&lazy),
-            Task::EndEntry(steps) => self.await_steps(steps.take()),
+            Task::EndEntry(entry) => {
+                let steps = entry.take();
+                if steps.is_empty() {
+                    self.entry = Weak::new();
+                } else {
+                    self.tasks.push(Task::EndEntry(entry));
+                    self.await_steps(steps);
+                }
+            }
+            Task::RestoreEntry(entry) => self.entry = entry,
             Task::TestHandleAnswer(op, place) => {
                 let value = self.pop();
                 self.test_answer(op, place, Given::Value(value))?;
@@ -1945,7 +1970,7 @@ impl<'p> Machine<'p> {
             Given::Value(value) => (value, operation.result.clone(), false, None),
             Given::Handle(value) => {
                 let value = value
-                    .upgrade()
+                    .take()
                     .ok_or_else(|| EvalError::new(ErrorKind::ForeignValue, place))?;
                 self.test_handle_answer(op, place, &value);
                 return Ok(());
@@ -2461,7 +2486,9 @@ impl<'p> Machine<'p> {
                 *state = State::running(span, self.run);
                 drop(state);
                 self.begin_computing(lazy, need);
-                self.tasks.push(Task::EndEntry(Box::default()));
+                let entry = Arc::default();
+                self.entry = Arc::downgrade(&entry);
+                self.tasks.push(Task::EndEntry(entry));
                 self.tasks.push(Task::Leave);
                 self.tasks.push(Task::Eval(root));
                 self.envs.push(self.graph.root(fragment));
@@ -2741,6 +2768,9 @@ impl<'p> Machine<'p> {
         drop(state);
         // A run that set the work aside waits for it to be taken up.
         self.finished(waited);
+        if !Weak::ptr_eq(&self.entry, &work.entry) {
+            self.tasks.push(Task::RestoreEntry(self.entry.clone()));
+        }
         self.begin_computing(lazy, began);
         // Taking work up is not a computation beginning.
         #[cfg(feature = "cut-check")]
@@ -3833,6 +3863,7 @@ impl Machine<'_> {
         // and where the piece above it runs.
         let mut above: Option<Cut> = None;
         let mut context = self.context.clone();
+        let mut entry = self.entry.clone();
         for at in fills.into_iter().rev() {
             let mut tasks = self.tasks.split_off(at + 1);
             let Some(Task::Fill {
@@ -3858,12 +3889,14 @@ impl Machine<'_> {
             if let Some((next, need, step)) = above.take() {
                 tasks.push(Task::Resume(next, need, step));
             }
+            let ends_entry = tasks.iter().any(|task| matches!(task, Task::EndEntry(_)));
             let work = Strand {
                 tasks,
                 values,
                 envs,
                 calls,
                 context,
+                entry: entry.clone(),
             };
             let waited = lazy.suspend(work, need);
             self.finished(waited);
@@ -3880,10 +3913,20 @@ impl Machine<'_> {
                 }
                 _ => lazy.context().clone(),
             };
+            if ends_entry {
+                entry = Weak::new();
+            }
+            if matches!(self.tasks.last(), Some(Task::RestoreEntry(_))) {
+                let Some(Task::RestoreEntry(outer)) = self.tasks.pop() else {
+                    unreachable!("looked at above");
+                };
+                entry = outer;
+            }
             cut.push((lazy.clone(), need, step));
             above = Some((lazy, need, step));
         }
         self.context = context;
+        self.entry = entry;
         cut.reverse();
         cut
     }
@@ -3901,7 +3944,10 @@ impl Machine<'_> {
         for (at, task) in self.tasks.iter().enumerate().rev() {
             match task {
                 Task::Fill { step: true, .. } => return Some(at),
-                Task::Receive { .. } | Task::Restore(_) | Task::Fill { .. } => {}
+                Task::Receive { .. }
+                | Task::Restore(_)
+                | Task::RestoreEntry(_)
+                | Task::Fill { .. } => {}
                 Task::Leave | Task::Return(_) => envs = envs.checked_sub(1)?,
                 // A block whose steps have run, giving its value.
                 Task::Apply(id) => {
@@ -3924,17 +3970,18 @@ impl Machine<'_> {
     /// the step to those the `try` that catches its failures waits for, or
     /// the run, if none does.
     fn run_ahead(&mut self, at: usize) {
+        let entry = self.entry.upgrade();
         let cut = self.set_aside(at);
         let (step, need, _) = cut.into_iter().next().expect("the step was cut");
         self.values.push(Value::None);
         match catcher(step.context()).cloned() {
             Some(activation) => activation.steps().push(step, need),
             None => {
-                let steps = self.tasks.iter().rev().find_map(|task| match task {
-                    Task::EndEntry(steps) => Some(steps.as_ref()),
-                    _ => None,
-                });
-                steps.unwrap_or_else(|| self.line.steps()).push(step, need);
+                if let Some(entry) = entry {
+                    entry.push(step, need);
+                } else {
+                    self.line.steps().push(step, need);
+                }
             }
         }
     }
@@ -3949,6 +3996,7 @@ impl Machine<'_> {
             envs,
             calls,
             context,
+            entry,
         } = work;
         rebase(
             &mut tasks,
@@ -3960,6 +4008,7 @@ impl Machine<'_> {
         self.envs.extend(envs);
         self.calls += calls;
         self.context = context;
+        self.entry = entry;
     }
 }
 

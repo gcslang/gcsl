@@ -47,16 +47,16 @@
 //!
 //! [`NodeKind::Operation`]: crate::ir::NodeKind::Operation
 
-use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+use std::{any::Any, fmt};
 
 use gcsl2_diagnostics::Span;
 
 use crate::error::{EvalError, TraceStep};
 use crate::ir::{OpId, Operation};
 use crate::key::Key;
-use crate::lazy::{Lazy, Steps, WeakLazy};
+use crate::lazy::{Lazy, Steps};
 use crate::value::{MarkId, Value};
 
 /// What answers a program's operations: the host, as the runtime sees it.
@@ -121,13 +121,23 @@ pub struct Pending(Arc<Settle>);
 
 /// The one way to give a [`Pending`] result, from any thread, once.
 /// Dropping it without giving one leaves the result pending for ever.
-pub struct Fulfil(Arc<Settle>);
+pub struct Fulfil(Weak<Settle>);
 
 impl Pending {
     /// A result to be given later, and the way to give it.
     pub fn new() -> (Pending, Fulfil) {
         let settle = Arc::new(Settle::new());
-        (Pending(settle.clone()), Fulfil(settle))
+        let fulfil = Fulfil(Arc::downgrade(&settle));
+        (Pending(settle), fulfil)
+    }
+
+    /// Associates host metadata with an unfulfilled result. Demands can
+    /// read it until the result is given.
+    pub fn attach(&self, data: Arc<dyn Any + Send + Sync>) {
+        let mut state = self.0.lock();
+        if let Settling::Waiting { attachment, .. } = &mut *state {
+            *attachment = Some(data);
+        }
     }
 
     /// Whether it has been given.
@@ -157,19 +167,24 @@ impl fmt::Debug for Pending {
 }
 
 impl Fulfil {
+    fn give(self, answer: impl FnOnce() -> Given) {
+        if let Some(settle) = self.0.upgrade() {
+            settle.settle(Some(answer()));
+        }
+    }
+
     /// Gives a lazy result of the same graph.
     pub fn handle(self, graph: &crate::Graph, value: LazyValue) {
-        self.0
-            .settle(Some(Given::Handle(graph.retain_returned(value.0))));
+        self.give(|| Given::Handle(graph.retain_returned(value.0)));
     }
     /// Gives the result: the call's value.
     pub fn value(self, value: Value) {
-        self.0.settle(Some(Given::Value(value)));
+        self.give(|| Given::Value(value));
     }
 
     /// Gives the result: a member of `Error`, which the call throws.
     pub fn error(self, error: Value) {
-        self.0.settle(Some(Given::Error(error)));
+        self.give(|| Given::Error(error));
     }
 
     /// Gives the result: a failure of this program, as
@@ -178,7 +193,7 @@ impl Fulfil {
     /// operation's declaration, which aborts, as for an answer given at
     /// once.
     pub fn failure(self, failure: EvalError) {
-        self.0.settle(Some(Given::Failure(failure)));
+        self.give(|| Given::Failure(failure));
     }
 }
 
@@ -188,7 +203,7 @@ pub(crate) enum Given {
     /// The call's value.
     Value(Value),
     /// A lazy result already in the graph.
-    Handle(WeakLazy),
+    Handle(Arc<crate::graph::RetainedAnswer>),
     /// A member of `Error`, which the call throws.
     Error(Value),
     /// A failure, which the call fails with.
@@ -203,7 +218,10 @@ pub(crate) struct Settle {
 
 enum Settling {
     /// Not settled: what to call when it is.
-    Waiting(Vec<Box<dyn FnOnce() + Send>>),
+    Waiting {
+        wakes: Vec<Box<dyn FnOnce() + Send>>,
+        attachment: Option<Arc<dyn Any + Send + Sync>>,
+    },
     /// Settled, with the result given, if it is a result.
     Settled(Option<Given>),
 }
@@ -211,7 +229,10 @@ enum Settling {
 impl Settle {
     pub(crate) fn new() -> Self {
         Self {
-            state: Mutex::new(Settling::Waiting(Vec::new())),
+            state: Mutex::new(Settling::Waiting {
+                wakes: Vec::new(),
+                attachment: None,
+            }),
         }
     }
 
@@ -230,7 +251,7 @@ impl Settle {
     fn answer(&self) -> Option<Given> {
         match &*self.lock() {
             Settling::Settled(answer) => answer.clone(),
-            Settling::Waiting(_) => None,
+            Settling::Waiting { .. } => None,
         }
     }
 
@@ -239,17 +260,16 @@ impl Settle {
     pub(crate) fn settle(&self, answer: Option<Given>) {
         let waiting = {
             let mut state = self.lock();
-            match &mut *state {
-                Settling::Settled(_) => return,
-                Settling::Waiting(waiting) => {
-                    let waiting = std::mem::take(waiting);
-                    *state = Settling::Settled(answer);
-                    waiting
-                }
+            if matches!(*state, Settling::Settled(_)) {
+                return;
             }
+            std::mem::replace(&mut *state, Settling::Settled(answer))
         };
-        for wake in waiting {
-            wake();
+        if let Settling::Waiting { wakes, attachment } = waiting {
+            drop(attachment);
+            for wake in wakes {
+                wake();
+            }
         }
     }
 
@@ -257,8 +277,8 @@ impl Settle {
     pub(crate) fn on_settled(&self, wake: Box<dyn FnOnce() + Send>) {
         {
             let mut state = self.lock();
-            if let Settling::Waiting(waiting) = &mut *state {
-                waiting.push(wake);
+            if let Settling::Waiting { wakes, .. } = &mut *state {
+                wakes.push(wake);
                 return;
             }
         }
@@ -280,6 +300,13 @@ pub struct RawDemand {
 }
 
 impl RawDemand {
+    /// Host metadata attached to this pending result, if still unfulfilled.
+    pub fn attachment<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        let Settling::Waiting { attachment, .. } = &*self.settle.lock() else {
+            return None;
+        };
+        attachment.as_ref()?.clone().downcast().ok()
+    }
     /// Whether the call is settled, so that stepping the run again can go
     /// on past it.
     pub fn is_settled(&self) -> bool {

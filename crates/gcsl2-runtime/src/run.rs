@@ -61,6 +61,8 @@ pub struct Run {
     line: Arc<Line>,
     /// What is left to do, until it has finished.
     strand: Option<Strand>,
+    #[cfg(all(test, feature = "cut-check"))]
+    cutting: bool,
 }
 
 /// Dropping a run abandons it: the work of each value it was computing
@@ -97,6 +99,8 @@ impl Run {
                 calls: 0,
                 below: Default::default(),
             })),
+            #[cfg(all(test, feature = "cut-check"))]
+            cutting: false,
             graph,
         }
     }
@@ -106,6 +110,8 @@ impl Run {
         Self {
             line: Line::new(),
             strand: Some(Strand::root(&graph)),
+            #[cfg(all(test, feature = "cut-check"))]
+            cutting: false,
             graph,
         }
     }
@@ -120,7 +126,11 @@ impl Run {
             .strand
             .take()
             .expect("a run that has finished is not stepped again");
-        let machine = Machine::resume(&self.graph, strand, self.line.clone(), false);
+        #[cfg(all(test, feature = "cut-check"))]
+        let cutting = self.cutting;
+        #[cfg(not(all(test, feature = "cut-check")))]
+        let cutting = false;
+        let machine = Machine::resume(&self.graph, strand, self.line.clone(), cutting);
         match machine.run_until_stopped() {
             Stopped::Finished(outcome) => RunStop::Finished(outcome),
             Stopped::Waiting(strand, demand, needed) => {
@@ -178,6 +188,51 @@ mod tests {
     };
     use crate::types::RtType;
     use crate::{Need, RawAnswer, RawCall};
+
+    #[cfg(feature = "cut-check")]
+    #[test]
+    fn cutting_an_entry_look_that_receives_a_lazy_handle_keeps_its_result() {
+        struct Relay;
+        impl crate::Issue for Relay {
+            fn needs(&self, _: crate::ir::OpId) -> Vec<Need> {
+                vec![Need::Lazy]
+            }
+            fn issue(&self, call: &RawCall<'_>) -> RawAnswer {
+                RawAnswer::Handle(call.args()[0].clone())
+            }
+        }
+        let mut builder = ProgramBuilder::new();
+        let relay = declare(
+            &mut builder,
+            "relay",
+            true,
+            vec![RtType::Int],
+            RtType::Int,
+            vec![],
+        );
+        let one = int(&mut builder, 1);
+        let sum = builder.add(
+            NodeKind::Arith(ArithOp::Add, NumKind::Int, one, one),
+            place(1),
+        );
+        let effect = call(&mut builder, SlotRef::local(relay), &[sum], 2);
+        let root = ordered(&mut builder, &[effect], one);
+        let ir = Arc::new(builder.finish(root));
+        crate::eval::cut::compare(
+            |cutting| {
+                let graph = Arc::new(Graph::with_operations(ir.clone(), Arc::new(Relay)));
+                let mut run = Run::for_value(graph.clone(), graph.entry(), false);
+                run.cutting = cutting;
+                let RunStop::Finished(result) = run.step() else {
+                    panic!("relay answers at once")
+                };
+                result
+            },
+            crate::eval::same_outcome,
+            |answer| format!("{answer:?}"),
+        )
+        .unwrap();
+    }
 
     /// A host whose one operation answers `1`.
     fn answering_one() -> Arc<Host> {

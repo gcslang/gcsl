@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::fmt;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
@@ -9,7 +10,7 @@ use gcsl2_runtime::{
     ErrorKind, EvalError, LazyValue, RawAnswer, RawCall, RawDemand, Run, RunStop, TraceStep,
 };
 
-use crate::program::ProgramData;
+use crate::program::{DeferredCall, ProgramData};
 use crate::{
     CallId, Diagnostic, ExternValue, Float, Identity, Int, Key, Mark, OperationInfo, Order,
     Program, Range, RtType, Span, Value,
@@ -30,7 +31,7 @@ pub struct Request {
     run: Option<Run>,
     finished: Option<Result<Handle, Failure>>,
     overtaken: Vec<CallId>,
-    _one_thread: Cell<()>,
+    _one_thread: PhantomData<Cell<()>>,
 }
 
 /// What a request reports when it stops.
@@ -67,7 +68,7 @@ impl Request {
             run,
             finished,
             overtaken: Vec::new(),
-            _one_thread: Cell::new(()),
+            _one_thread: PhantomData,
         }
     }
 
@@ -132,14 +133,7 @@ impl Demand {
     /// The operation and arguments for a call recorded by
     /// [`Bindings::defer_all`](crate::Bindings::defer_all).
     pub fn deferred_call(&self) -> Option<Call<'_>> {
-        let deferred = self
-            .program
-            .0
-            .deferred
-            .as_ref()?
-            .lock()
-            .expect("the deferred call table did not panic");
-        let call = deferred.get(&self.call)?;
+        let call = self.raw.attachment::<DeferredCall>()?;
         let operation = self.program.0.graph.program().operation(call.op);
         Some(Call {
             program: &self.program,
@@ -150,6 +144,17 @@ impl Demand {
             place: call.place,
             chain: self.chain.clone(),
         })
+    }
+
+    /// Takes the one way to answer a call deferred by the fallback
+    /// binding. Other demands for the same call share this token.
+    pub fn take_fulfil(&self) -> Option<Fulfil> {
+        self.raw
+            .attachment::<DeferredCall>()?
+            .fulfil
+            .lock()
+            .expect("taking a fulfilment did not panic")
+            .take()
     }
 
     /// Whether the call's answer is ready.
@@ -313,7 +318,7 @@ impl Answer {
 /// An answer that a host can give later. Clones refer to the same result.
 #[derive(Clone, Debug)]
 pub struct Pending {
-    raw: gcsl2_runtime::Pending,
+    pub(crate) raw: gcsl2_runtime::Pending,
     program: Weak<ProgramData>,
 }
 
@@ -329,7 +334,7 @@ impl Pending {
         Self::at(program, program.entry_place())
     }
 
-    fn at(program: &Program, place: Span) -> (Self, Fulfil) {
+    pub(crate) fn at(program: &Program, place: Span) -> (Self, Fulfil) {
         let (pending, fulfil) = gcsl2_runtime::Pending::new();
         let origin = Arc::downgrade(&program.0);
         (
@@ -640,7 +645,7 @@ pub struct Definition {
     /// Where its name is written.
     pub place: Span,
     /// The identity of its code.
-    pub identity: Identity,
+    identity: Identity,
 }
 
 impl Definition {

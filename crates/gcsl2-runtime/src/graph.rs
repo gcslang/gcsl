@@ -55,7 +55,7 @@
 //! that one already blocked finds that out.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::thread::ThreadId;
 
 use gcsl2_diagnostics::Span;
@@ -77,7 +77,7 @@ pub struct Graph {
     entry: OnceLock<Lazy>,
     /// Values given back by deferred answers. The answer keeps a weak
     /// reference in case the value depends on the answer itself.
-    returned: Mutex<Vec<Lazy>>,
+    returned: Arc<Mutex<HashMap<CallId, Lazy>>>,
     /// What answers the program's operations, if anything does.
     issue: Option<Arc<dyn Issue>>,
     /// For each operation, how far each of its arguments is computed
@@ -114,6 +114,40 @@ struct Issued {
     /// The arguments it was issued with, kept so that the addresses its
     /// key holds stay theirs.
     _args: Box<[LazyValue]>,
+}
+
+/// Retains a lazy host answer until it is taken up or dropped. The table
+/// owns the value so a pending answer can refer back to its own work
+/// without creating a strong cycle that outlives the graph.
+#[derive(Debug)]
+pub(crate) struct RetainedAnswer {
+    key: CallId,
+    target: crate::lazy::WeakLazy,
+    table: Weak<Mutex<HashMap<CallId, Lazy>>>,
+}
+
+impl RetainedAnswer {
+    fn remove(&self) -> Option<Lazy> {
+        self.table
+            .upgrade()?
+            .lock()
+            .expect("returned values did not panic")
+            .remove(&self.key)
+    }
+
+    pub(crate) fn take(&self) -> Option<Lazy> {
+        self.remove().or_else(|| self.upgrade())
+    }
+
+    pub(crate) fn upgrade(&self) -> Option<Lazy> {
+        self.target.upgrade()
+    }
+}
+
+impl Drop for RetainedAnswer {
+    fn drop(&mut self) {
+        drop(self.remove());
+    }
 }
 
 /// A run of the evaluator under way, as the graph knows it.
@@ -202,7 +236,7 @@ impl Graph {
         Self {
             issue,
             entry: OnceLock::new(),
-            returned: Mutex::new(Vec::new()),
+            returned: Arc::default(),
             needs,
             calls: Mutex::new(HashMap::new()),
             roots: (0..program.fragment_count())
@@ -240,13 +274,18 @@ impl Graph {
         crate::LazyValue(self.entry.get_or_init(Lazy::entry).clone())
     }
 
-    pub(crate) fn retain_returned(&self, value: Lazy) -> crate::lazy::WeakLazy {
-        let weak = value.downgrade();
+    pub(crate) fn retain_returned(&self, value: Lazy) -> Arc<RetainedAnswer> {
+        let key = CallId::new();
+        let target = value.downgrade();
         self.returned
             .lock()
             .expect("the table of returned values did not panic")
-            .push(value);
-        weak
+            .insert(key, value);
+        Arc::new(RetainedAnswer {
+            key,
+            target,
+            table: Arc::downgrade(&self.returned),
+        })
     }
 
     /// The issued calls a value of this graph can reach without forcing it.
@@ -568,6 +607,28 @@ mod tests {
     use crate::int::Int;
     use crate::ir::{ArithOp, NodeId, NodeKind, NumKind, ProgramBuilder};
     use crate::lazy::count;
+
+    #[test]
+    fn a_returned_handle_is_released_when_received_or_when_the_pending_answer_drops() {
+        let graph = Graph::new(chain(1));
+        let (pending, fulfil) = crate::Pending::new();
+        fulfil.handle(&graph, crate::LazyValue::computed(Value::Bool(true)));
+        assert_eq!(graph.returned.lock().unwrap().len(), 1);
+        let Some(crate::operation::Given::Handle(answer)) = pending.answer() else {
+            panic!("expected the given handle");
+        };
+        assert!(matches!(
+            answer.take().unwrap().computed(),
+            Some(Value::Bool(true))
+        ));
+        assert!(graph.returned.lock().unwrap().is_empty());
+
+        let (pending, fulfil) = crate::Pending::new();
+        fulfil.handle(&graph, crate::LazyValue::computed(Value::Bool(false)));
+        assert_eq!(graph.returned.lock().unwrap().len(), 1);
+        drop(pending);
+        assert!(graph.returned.lock().unwrap().is_empty());
+    }
 
     pub(super) fn span() -> Span {
         Span::new(

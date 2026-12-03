@@ -447,15 +447,60 @@ fn defer_all_reports_the_calls_found_by_a_complete_request() {
     bindings.defer_all();
     let text = "extern fn read(n: Int): Int\n[read(1), read(2)]";
     let program = program(Program::load_text(load(bindings), "input.gcsls", text));
-    let demands = waiting(&mut program.request(Want::Complete(program.root())));
+    let mut request = program.request(Want::Complete(program.root()));
+    let demands = waiting(&mut request);
     assert_eq!(demands.len(), 2);
-    for demand in demands {
+    for (index, demand) in demands.iter().enumerate() {
         let call = demand.deferred_call().unwrap();
         assert_eq!(call.id(), demand.call);
         assert_eq!(call.operation().name.as_ref(), "test:read");
         assert_eq!(call.args().len(), 1);
         assert_eq!(call.place(), demand.place);
+        let fulfil = demand.take_fulfil().expect("a deferred call has a token");
+        assert!(demand.take_fulfil().is_none());
+        fulfil.value(int(index as i64 + 10));
+        assert!(demand.deferred_call().is_none());
     }
+    let root = finished(&mut request).unwrap();
+    let Some(View::List(items)) = root.view() else {
+        panic!("expected a list")
+    };
+    assert_eq!(items.iter().map(integer).collect::<Vec<_>>(), [10, 11]);
+}
+
+#[test]
+fn a_resumed_entry_keeps_a_step_it_issues_after_waiting() {
+    let mut bindings = Bindings::new();
+    bindings.defer_all();
+    let text =
+        "extern fn first() -> Int\nextern fn write(n: Int) -> {}\nwrite(first())\nwrite(9)\n8";
+    let program = program(Program::load_text(load(bindings), "input.gcsls", text));
+    let mut first = program.request(Want::Look(program.root()));
+    let first_call = waiting(&mut first).remove(0);
+    assert_eq!(
+        first_call
+            .deferred_call()
+            .unwrap()
+            .operation()
+            .name
+            .as_ref(),
+        "test:first"
+    );
+    drop(first);
+    first_call.take_fulfil().unwrap().value(int(5));
+    let mut second = program.request(Want::Look(program.root()));
+    let demands = waiting(&mut second);
+    assert_eq!(demands.len(), 2);
+    assert!(program.root().view().is_none());
+    drop(second);
+    let unit = run(&mut SourceMap::new(), "unit", "{}").value.unwrap();
+    for demand in demands {
+        demand.take_fulfil().unwrap().value(unit.clone());
+    }
+    assert_eq!(
+        integer(&finished(&mut program.request(Want::Look(program.root()))).unwrap()),
+        8
+    );
 }
 
 #[test]
