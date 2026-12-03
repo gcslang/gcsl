@@ -479,6 +479,11 @@ impl Session {
     }
 }
 
+type CheckedRequest = (
+    Arc<gcsl2_check::Declared>,
+    std::collections::HashMap<gcsl2_check::Definition, Arc<gcsl2_check::CheckedDefinition>>,
+);
+
 /// A file's program, loaded and checked: what
 /// [`Session::file_checked`] gives.
 pub(crate) struct FileChecked {
@@ -503,10 +508,7 @@ pub(crate) struct FileChecked {
     /// made a run of 3,000 directories 2.5% slower, though it does no more
     /// work, most likely because the program then ran in memory just freed
     /// rather than in new.
-    pub(crate) _request: Option<(
-        Arc<gcsl2_check::Declared>,
-        std::collections::HashMap<gcsl2_check::Definition, Arc<gcsl2_check::CheckedDefinition>>,
-    )>,
+    pub(crate) _request: Option<CheckedRequest>,
 }
 
 /// The sizes of the strongly connected components of the graph whose
