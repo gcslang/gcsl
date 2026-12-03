@@ -41,6 +41,34 @@ pub enum Value {
     Extern(ExternValue),
 }
 
+macro_rules! from_scalar {
+    ($from:ty, $variant:ident) => {
+        impl From<$from> for Value {
+            fn from(value: $from) -> Self {
+                Self::$variant(value.into())
+            }
+        }
+    };
+}
+
+from_scalar!(i64, Int);
+from_scalar!(Int, Int);
+from_scalar!(Float, Float);
+from_scalar!(bool, Bool);
+from_scalar!(&str, String);
+from_scalar!(String, String);
+from_scalar!(Arc<str>, String);
+
+impl TryFrom<f64> for Value {
+    type Error = &'static str;
+
+    fn try_from(value: f64) -> Result<Self, Self::Error> {
+        Float::new(value)
+            .map(Self::Float)
+            .ok_or("expected a finite float")
+    }
+}
+
 /// A value of a distinct type or an enum's member.
 #[derive(Clone, Debug)]
 pub struct Marked {
@@ -96,6 +124,31 @@ pub enum MarkId {
 }
 
 impl Value {
+    /// Makes a list of values supplied by a host.
+    pub fn list(items: impl IntoIterator<Item = Value>) -> Self {
+        Self::List(List::new(
+            items.into_iter().map(Lazy::done).collect::<Vec<_>>(),
+        ))
+    }
+
+    /// Makes an object. If a key is repeated, its last value wins and the
+    /// field retains its first position.
+    pub fn object<K: Into<Key>>(fields: impl IntoIterator<Item = (K, Value)>) -> Self {
+        let mut names: Vec<FieldName> = Vec::new();
+        let mut values = Vec::new();
+        for (key, value) in fields {
+            let key = key.into();
+            let value = Lazy::done(value);
+            if let Some(index) = names.iter().position(|field| field.key.same(&key)) {
+                values[index] = value;
+            } else {
+                names.push(FieldName::keyed(key));
+                values.push(value);
+            }
+        }
+        Self::Object(Object::new(Arc::new(Shape::new(names)), values.into()))
+    }
+
     /// Whether a raw value can cross from a host into a graph. Executable
     /// values and lazy parts travel as graph-owned handles instead.
     pub fn is_host_value(&self, extern_type: impl Fn(&ExternValue) -> bool) -> bool {

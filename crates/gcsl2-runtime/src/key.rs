@@ -101,6 +101,12 @@ impl From<&str> for Key {
     }
 }
 
+impl From<String> for Key {
+    fn from(name: String) -> Self {
+        Key::Name(name.into())
+    }
+}
+
 impl From<Arc<str>> for Key {
     fn from(name: Arc<str>) -> Self {
         Key::Name(name)

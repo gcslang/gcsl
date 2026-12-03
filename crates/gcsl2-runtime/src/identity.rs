@@ -1188,6 +1188,11 @@ impl CodeIdentities {
                 text(&mut frame.out, &program.type_def(member.family).name);
                 self.rt_type(frame, &member.payload);
             }
+            RtType::AnyCallable => frame.out.push(19),
+            RtType::StringMap(values) => {
+                frame.out.push(20);
+                self.rt_type(frame, values);
+            }
             RtType::Type(bound) => {
                 frame.out.push(16);
                 self.rt_type(frame, bound);
@@ -1370,6 +1375,10 @@ impl CodeIdentities {
                 text(out, operation);
             }
             ErrorKind::ForeignValue => out.push(11),
+            ErrorKind::HostCall(detail) => {
+                out.push(12);
+                text(out, detail);
+            }
         }
     }
 }

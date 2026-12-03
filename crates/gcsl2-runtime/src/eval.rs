@@ -123,6 +123,18 @@ pub fn evaluate(program: impl Into<Arc<Program>>) -> Result<Value, EvalError> {
     Graph::new(program).evaluate()
 }
 
+pub(crate) fn check_value(graph: &Graph, value: Value, ty: RtType) -> bool {
+    let strand = Strand {
+        tasks: vec![Task::TestType],
+        values: vec![value, Value::Type(Arc::new(ty))],
+        ..Strand::empty()
+    };
+    matches!(
+        Machine::resume(graph, strand, Line::new(), false).run_until_stopped(),
+        Stopped::Finished(Ok(Value::Bool(true)))
+    )
+}
+
 /// Whether two evaluations had the same outcome: the same value, as its
 /// debug form shows it, or the same failure, with the same trace.
 #[cfg(feature = "cut-check")]
@@ -229,6 +241,10 @@ enum Task {
     CompleteValue(Value),
     /// Compute a lazy value in full.
     CompleteLazy(Lazy),
+    /// Prepare a list or object, and its parts to the requested depth.
+    Prepare(Lazy, &'static Need),
+    /// Prepare the container's parts, leaving the container on the stack.
+    PrepareParts(&'static Need),
     /// Compute a lazy value one level, for what computing it does, and
     /// take it off again: an argument its host needs looked at, or a step
     /// of ordered code set aside, which a `try` or a run waits for. The
@@ -293,6 +309,10 @@ enum Task {
     Force(Lazy),
     /// Check an answer given as a handle after its own value is known.
     TestHandleAnswer(OpId, Span),
+    /// Calls the callable on the value stack with arguments from a host.
+    CallFromHost(Vec<(Lazy, RtType)>, Span),
+    /// Starts a host call after checking its argument types.
+    StartHostCall(Box<HostCall>),
     /// Push a lazy value whose work was set aside, after taking the work
     /// up: the top task of a piece of work cut from a strand, which needs
     /// the value above it. The code at the span, if one is given, needed
@@ -375,7 +395,7 @@ enum Task {
     /// reporting a failure at the span.
     Convert(Arc<Coercion>, Span),
     /// Fail with this error.
-    Fail(EvalError),
+    Fail(Box<EvalError>),
     /// Take the value on the top of the value stack and push it, bound to
     /// the object if it is a function in an object that is not bound.
     Bind(Lazy),
@@ -400,6 +420,12 @@ struct TryFrame {
     /// The values of the slots around it that its `catch` reads, as the
     /// `catch`'s body's outer captures list them.
     catch_outer: Box<[Lazy]>,
+}
+
+struct HostCall {
+    function: Function,
+    inputs: Vec<Option<Lazy>>,
+    place: Span,
 }
 
 /// A value whose work was cut from a strand, with the code that needed it
@@ -630,12 +656,17 @@ impl Strand {
                 Task::Force(value)
                 | Task::Resume(value, ..)
                 | Task::Look(value, _)
-                | Task::CompleteLazy(value) => values.push(value.clone()),
+                | Task::CompleteLazy(value)
+                | Task::Prepare(value, _) => values.push(value.clone()),
                 Task::EndEntry(steps) => steps.dependencies(values),
                 Task::TryEnd(frame) => frame.activation.steps().dependencies(values),
                 Task::Unwinding(unwinding) => {
                     unwinding.frame.activation.steps().dependencies(values)
                 }
+                Task::CallFromHost(args, _) => {
+                    values.extend(args.iter().map(|(arg, _)| arg.clone()))
+                }
+                Task::StartHostCall(call) => values.extend(call.inputs.iter().flatten().cloned()),
                 _ => {}
             }
         }
@@ -720,10 +751,10 @@ impl Strand {
     /// far as that strand needs it: see [`Needed`].
     pub(crate) fn needing(needed: Needed) -> Self {
         let force = Task::Resume(needed.lazy, needed.need, false);
-        let tasks = if needed.complete {
-            vec![Task::Complete, force]
-        } else {
-            vec![force]
+        let tasks = match needed.prepare {
+            Need::Complete => vec![Task::Complete, force],
+            Need::Parts(parts) => vec![Task::PrepareParts(parts), force],
+            Need::Look | Need::Lazy => vec![force],
         };
         Strand {
             tasks,
@@ -752,7 +783,7 @@ pub(crate) enum Stopped {
 pub(crate) struct Needed {
     pub(crate) lazy: Lazy,
     /// Whether it is needed in full, or only its own value.
-    pub(crate) complete: bool,
+    pub(crate) prepare: Need,
     /// The code that needs it, if a trace would say.
     pub(crate) need: Option<Span>,
     /// How many calls are under way where it was found, so that a strand
@@ -786,7 +817,7 @@ enum Mark {
     Step(TraceStep),
     /// A value it will certainly need, in full or only its own value, and
     /// the code that needs it.
-    Needed(Lazy, bool, Option<Span>),
+    Needed(Lazy, Need, Option<Span>),
 }
 
 impl Mark {
@@ -809,10 +840,20 @@ fn marks(tasks: &[Task]) -> impl Iterator<Item = Mark> + '_ {
         }
         | Task::Resume(_, Some(span), _) => Some(Mark::Step(TraceStep::Value(*span))),
         Task::Return(span) => Some(Mark::Step(TraceStep::Call(*span))),
-        Task::CompleteLazy(lazy) => Some(Mark::Needed(lazy.clone(), true, None)),
-        Task::Look(lazy, need) => Some(Mark::Needed(lazy.clone(), false, *need)),
+        Task::CompleteLazy(lazy) => Some(Mark::Needed(lazy.clone(), Need::Complete, None)),
+        Task::Look(lazy, need) => Some(Mark::Needed(lazy.clone(), Need::Look, *need)),
+        Task::Prepare(lazy, parts) => Some(Mark::Needed(lazy.clone(), Need::Parts(parts), None)),
         _ => None,
     })
+}
+
+fn prepare(lazy: Lazy, need: Need) -> Option<Task> {
+    match need {
+        Need::Lazy => None,
+        Need::Look => Some(Task::Look(lazy, None)),
+        Need::Complete => Some(Task::CompleteLazy(lazy)),
+        Need::Parts(parts) => Some(Task::Prepare(lazy, parts)),
+    }
 }
 
 /// The values `marks`, a stopped strand's from the top, say it will need,
@@ -829,8 +870,8 @@ fn needed(marks: impl IntoIterator<Item = Mark>, below: &Below, calls: usize) ->
                 calls_above += usize::from(matches!(step, TraceStep::Call(_)));
                 steps.push(step);
             }
-            Mark::Needed(lazy, complete, need) => {
-                found.push((lazy, complete, need, steps.len(), calls_above));
+            Mark::Needed(lazy, prepare, need) => {
+                found.push((lazy, prepare, need, steps.len(), calls_above));
             }
         }
     }
@@ -841,9 +882,9 @@ fn needed(marks: impl IntoIterator<Item = Mark>, below: &Below, calls: usize) ->
     let steps: Arc<[TraceStep]> = steps.into();
     found
         .into_iter()
-        .map(|(lazy, complete, need, start, above)| Needed {
+        .map(|(lazy, prepare, need, start, above)| Needed {
             lazy,
-            complete,
+            prepare,
             need,
             calls: calls + calls_above - above,
             below: Below {
@@ -1345,7 +1386,7 @@ impl<'p> Machine<'p> {
                 self.values.push(value);
             }
             Task::MatchFrom(id, from, value) => self.match_from(id, from, value),
-            Task::Fail(error) => return Err(error),
+            Task::Fail(error) => return Err(*error),
             Task::Call(id) => self.call(id)?,
             Task::Return(_) => {
                 self.envs.pop();
@@ -1488,6 +1529,16 @@ impl<'p> Machine<'p> {
                 let value = self.pop();
                 self.test_answer(op, place, Given::Value(value))?;
             }
+            Task::CallFromHost(args, place) => self.call_from_host(args, place)?,
+            Task::StartHostCall(call) => {
+                if !boolean(self.pop()) {
+                    return Err(host_call_error(
+                        call.place,
+                        "an argument does not fit its parameter",
+                    ));
+                }
+                self.start_call(&call.function, call.inputs, call.place)?;
+            }
             Task::Discard => {
                 self.pop();
             }
@@ -1514,7 +1565,7 @@ impl<'p> Machine<'p> {
                         let failed = !matches!(given, Given::Value(_) | Given::Handle(_));
                         line.received(number, failed);
                     }
-                    self.test_answer(op, place, given)?;
+                    self.received_answer(call, op, place, given)?;
                 }
                 // Work is taken up once what it waits for is given, so this
                 // is only when another run took it up and set it aside
@@ -1593,6 +1644,30 @@ impl<'p> Machine<'p> {
             Task::CompleteLazy(lazy) => {
                 self.tasks.push(Task::CompletePopped);
                 self.force(&lazy);
+            }
+            Task::Prepare(lazy, parts) => {
+                self.tasks.push(Task::Discard);
+                self.tasks.push(Task::PrepareParts(parts));
+                self.force(&lazy);
+            }
+            Task::PrepareParts(need) => {
+                let value = self
+                    .values
+                    .last()
+                    .expect("the container was computed")
+                    .plain_ref();
+                let parts = match value {
+                    Value::List(list) => list.items(),
+                    Value::Object(object) => object.fields(),
+                    _ => &[],
+                };
+                self.tasks.extend(
+                    parts
+                        .iter()
+                        .rev()
+                        .cloned()
+                        .filter_map(|part| prepare(part, *need)),
+                );
             }
             Task::Look(lazy, need) => {
                 self.tasks.push(Task::Discard);
@@ -1832,6 +1907,88 @@ impl<'p> Machine<'p> {
         Ok(())
     }
 
+    fn call_from_host(&mut self, args: Vec<(Lazy, RtType)>, place: Span) -> Result<(), EvalError> {
+        let Value::Function(function) = self.pop().plain() else {
+            return Err(host_call_error(place, "expected a callable"));
+        };
+        let body = self.program.body(function.body());
+        let Some(shape) = body.shape() else {
+            return Err(host_call_error(place, "this callable needs a signature"));
+        };
+        if body.is_stateful() {
+            return Err(host_call_error(
+                place,
+                "this callable needs its caller's bindings",
+            ));
+        }
+        let rest = shape.params.last().is_some_and(|param| param.rest);
+        let fixed = shape.params.len() - usize::from(rest);
+        if (!rest && args.len() > fixed)
+            || shape
+                .params
+                .iter()
+                .take(fixed)
+                .skip(args.len())
+                .any(|param| !param.default)
+        {
+            return Err(host_call_error(
+                place,
+                "the number of arguments does not fit the callable",
+            ));
+        }
+        let mut inputs = Vec::with_capacity(body.input_count());
+        if body.is_method() {
+            let receiver = function
+                .this()
+                .cloned()
+                .ok_or_else(|| host_call_error(place, "the method needs a receiver"))?;
+            inputs.push(Some(receiver));
+        }
+        let mut goals = Vec::new();
+        let mut tail = Vec::new();
+        for (index, (value, ty)) in args.into_iter().enumerate() {
+            if let Some(expected) = body.host_params().get(index.min(fixed))
+                && !self.program.type_fits(&ty, expected)
+            {
+                goals.push(Goal::Is(value.clone(), expected.clone()));
+            }
+            if index < fixed {
+                inputs.push(Some(value));
+            } else {
+                tail.push(value);
+            }
+        }
+        inputs.resize(fixed + usize::from(body.is_method()), None);
+        if rest {
+            inputs.push(Some(Lazy::done(Value::List(List::new(tail)))));
+        }
+        for param in &shape.params {
+            if param.call_only {
+                inputs.push(Some(Lazy::done(Value::object(std::iter::empty::<(
+                    &str,
+                    Value,
+                )>()))));
+            }
+        }
+        if inputs.len() != body.input_count() {
+            return Err(host_call_error(
+                place,
+                "the arguments do not supply the callable's inputs",
+            ));
+        }
+        goals.reverse();
+        self.tasks.push(Task::StartHostCall(Box::new(HostCall {
+            function,
+            inputs,
+            place,
+        })));
+        self.test_type(Box::new(TypeTesting {
+            frames: vec![TestFrame::All(goals)],
+            answer: Some(true),
+        }));
+        Ok(())
+    }
+
     /// Issues the call of operation node `id`, written at `place`, whose
     /// arguments are computed as far as its host needs them, and pushes
     /// its answer: the answer of an identical unordered call if one was
@@ -1867,7 +2024,8 @@ impl<'p> Machine<'p> {
             let kind = ErrorKind::NoHost {
                 operation: operation.name.clone(),
             };
-            self.tasks.push(Task::Fail(EvalError::new(kind, place)));
+            self.tasks
+                .push(Task::Fail(Box::new(EvalError::new(kind, place))));
             return;
         };
         let call = CallId::new();
@@ -1928,8 +2086,23 @@ impl<'p> Machine<'p> {
                 return;
             }
         };
-        if let Err(error) = self.test_answer(op, place, answer) {
-            self.tasks.push(Task::Fail(error));
+        if let Err(error) = self.received_answer(call, op, place, answer) {
+            self.tasks.push(Task::Fail(Box::new(error)));
+        }
+    }
+
+    fn received_answer(
+        &mut self,
+        call: CallId,
+        op: OpId,
+        place: Span,
+        answer: Given,
+    ) -> Result<(), EvalError> {
+        match answer {
+            Given::Failure(failure) if failure.argument_of == Some(call) => {
+                Err(self.failed(place, failure))
+            }
+            answer => self.test_answer(op, place, answer),
         }
     }
 
@@ -2135,6 +2308,28 @@ impl<'p> Machine<'p> {
         let answer = |testing: &mut TypeTesting, answer: bool| testing.answer = Some(answer);
         match ty {
             RtType::Any | RtType::Param(_) => answer(testing, true),
+            RtType::AnyCallable => answer(testing, matches!(value.plain_ref(), Value::Function(_))),
+            RtType::StringMap(ty) => {
+                let Value::Object(object) = value.plain_ref() else {
+                    return answer(testing, false);
+                };
+                if object
+                    .shape()
+                    .fields()
+                    .iter()
+                    .any(|field| field.key.as_name().is_none())
+                {
+                    return answer(testing, false);
+                }
+                let goals = object
+                    .fields()
+                    .iter()
+                    .rev()
+                    .map(|part| Goal::Is(part.clone(), (*ty).clone()))
+                    .collect();
+                testing.frames.push(TestFrame::All(goals));
+                answer(testing, true);
+            }
             RtType::Never => answer(testing, false),
             RtType::Int => answer(testing, matches!(value.plain_ref(), Value::Int(_))),
             RtType::Float => answer(testing, matches!(value.plain_ref(), Value::Float(_))),
@@ -2514,7 +2709,7 @@ impl<'p> Machine<'p> {
                     None => (**error).clone(),
                 };
                 drop(state);
-                self.tasks.push(Task::Fail(error));
+                self.tasks.push(Task::Fail(Box::new(error)));
             }
             State::Operation { op, args, place } => {
                 let (op, args, place) = (*op, std::mem::take(args), *place);
@@ -2522,6 +2717,22 @@ impl<'p> Machine<'p> {
                 drop(state);
                 self.begin_computing(lazy, need);
                 self.perform(op, &args, place);
+            }
+            State::HostCall {
+                callable,
+                args,
+                span,
+            } => {
+                let (callable, args, span) = (
+                    callable.take().expect("the call has a target"),
+                    std::mem::take(args),
+                    *span,
+                );
+                *state = State::running(span, self.run);
+                drop(state);
+                self.begin_computing(lazy, need);
+                self.tasks.push(Task::CallFromHost(args, span));
+                self.force(&callable);
             }
             State::Pending {
                 fragment,
@@ -2595,7 +2806,7 @@ impl<'p> Machine<'p> {
                 drop(state);
                 self.begin_computing(lazy, need);
                 if let Err(error) = self.start_call(&function, inputs, span) {
-                    self.tasks.push(Task::Fail(error));
+                    self.tasks.push(Task::Fail(Box::new(error)));
                 }
             }
             // Work set aside, taken up here, on top of this strand's own, in
@@ -2663,9 +2874,9 @@ impl<'p> Machine<'p> {
                     // The run computing it runs on this thread, below this
                     // one: this is a request made inside a host's callback,
                     // which cannot wait for the request that called.
-                    Waited::DependsOnItself => self
-                        .tasks
-                        .push(Task::Fail(EvalError::new(ErrorKind::DependsOnItself, span))),
+                    Waited::DependsOnItself => self.tasks.push(Task::Fail(Box::new(
+                        EvalError::new(ErrorKind::DependsOnItself, span),
+                    ))),
                     // It needs, through the values other runs compute, a
                     // value this run computes: a cycle, part of it on this
                     // run's stack and part on others'. The part here is set
@@ -2963,17 +3174,14 @@ impl<'p> Machine<'p> {
                 let mut computing = Vec::new();
                 for (slot, need) in inputs.iter().zip(self.graph.needs(*op)).rev() {
                     let lazy = env.slot(self.program, *slot).clone();
-                    match need {
-                        Need::Lazy => {}
-                        Need::Look => computing.push(Task::Look(lazy, None)),
-                        Need::Complete => computing.push(Task::CompleteLazy(lazy)),
-                    }
+                    computing.extend(prepare(lazy, *need));
                 }
                 self.tasks.extend(computing);
             }
-            NodeKind::Fail(kind) => self
-                .tasks
-                .push(Task::Fail(EvalError::new(kind.clone(), code.node(id).span))),
+            NodeKind::Fail(kind) => self.tasks.push(Task::Fail(Box::new(EvalError::new(
+                kind.clone(),
+                code.node(id).span,
+            )))),
             NodeKind::Try(node) => self.start_try(id, node),
             // The error is computed in full, then thrown.
             &NodeKind::Throw(error, cause) => {
@@ -3803,7 +4011,9 @@ impl Machine<'_> {
     fn help(&self, needed: Vec<Needed>) {
         let mut begun = std::collections::HashSet::new();
         for wanted in needed {
-            if wanted.lazy.computed().is_some() || !begun.insert(wanted.lazy.address()) {
+            if (wanted.prepare == Need::Look && wanted.lazy.computed().is_some())
+                || !begun.insert((wanted.lazy.address(), wanted.prepare))
+            {
                 continue;
             }
             // It cuts as this one does, but hands nothing on and helps no
@@ -4362,7 +4572,12 @@ fn thrown(error: Value, span: Span) -> EvalError {
         error: Some(Box::new(error)),
         trace: Vec::new(),
         cause: None,
+        argument_of: None,
     }
+}
+
+fn host_call_error(place: Span, detail: &str) -> EvalError {
+    EvalError::new(ErrorKind::HostCall(detail.into()), place)
 }
 
 /// What needed the code at `place`, on a strand whose tasks are `tasks`

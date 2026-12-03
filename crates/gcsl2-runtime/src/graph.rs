@@ -274,6 +274,11 @@ impl Graph {
         crate::LazyValue(self.entry.get_or_init(Lazy::entry).clone())
     }
 
+    /// Tests a fully computed host value against a type of this graph.
+    pub fn check_value(&self, value: Value, ty: crate::types::RtType) -> bool {
+        eval::check_value(self, value, ty)
+    }
+
     pub(crate) fn retain_returned(&self, value: Lazy) -> Arc<RetainedAnswer> {
         let key = CallId::new();
         let target = value.downgrade();
@@ -319,6 +324,10 @@ impl Graph {
                         values.extend(function.outer().iter().cloned());
                         values.extend(function.this().cloned());
                         values.extend(inputs.iter().flatten().cloned());
+                    }
+                    crate::lazy::State::HostCall { callable, args, .. } => {
+                        values.extend(callable.iter().cloned());
+                        values.extend(args.iter().map(|(arg, _)| arg.clone()));
                     }
                     crate::lazy::State::Operation { args, .. } => {
                         values.extend(args.iter().map(|arg| arg.0.clone()));

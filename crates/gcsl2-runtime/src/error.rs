@@ -133,6 +133,8 @@ pub enum ErrorKind {
     },
     /// A host tried to use a value or failure from another program.
     ForeignValue,
+    /// A host could not call a value with the arguments it supplied.
+    HostCall(Arc<str>),
 }
 
 impl ErrorKind {
@@ -147,6 +149,7 @@ impl ErrorKind {
                 | ErrorKind::BrokeDeclaration { .. }
                 | ErrorKind::NoHost { .. }
                 | ErrorKind::ForeignValue
+                | ErrorKind::HostCall(_)
         )
     }
 
@@ -165,7 +168,8 @@ impl ErrorKind {
             | ErrorKind::Thrown
             | ErrorKind::BrokeDeclaration { .. }
             | ErrorKind::NoHost { .. }
-            | ErrorKind::ForeignValue => return None,
+            | ErrorKind::ForeignValue
+            | ErrorKind::HostCall(_) => return None,
             ErrorKind::Arith(ArithError::IntTooLarge) => return None,
             ErrorKind::DependsOnItself => ("DependsOnItself", Vec::new()),
             ErrorKind::Arith(ArithError::DivisionByZero) => ("DivisionByZero", Vec::new()),
@@ -294,6 +298,8 @@ pub struct EvalError {
     pub trace: Vec<TraceStep>,
     /// The error this one was thrown from, with `from`.
     pub cause: Option<Arc<EvalError>>,
+    /// The call whose callable argument produced this failure.
+    pub argument_of: Option<crate::CallId>,
 }
 
 impl PartialEq for EvalError {
@@ -312,6 +318,7 @@ impl EvalError {
             error: None,
             trace: Vec::new(),
             cause: None,
+            argument_of: None,
         }
     }
 
@@ -480,6 +487,9 @@ impl EvalError {
                     "a host used a value from another program",
                     "while evaluating this",
                 );
+            }
+            ErrorKind::HostCall(detail) => {
+                return error("the host could not call this value", detail);
             }
         };
         match arith {

@@ -51,7 +51,7 @@ use std::sync::Arc;
 use crate::error::EvalError;
 use crate::eval::{Machine, Needed, Stopped, Strand};
 use crate::graph::Graph;
-use crate::operation::{CallId, LazyValue, Line, RawDemand};
+use crate::operation::{CallId, LazyValue, Line, Need, RawDemand};
 use crate::value::Value;
 
 /// A request into a program's graph: what it computes, and the main line
@@ -94,7 +94,7 @@ impl Run {
             line: Line::new(),
             strand: Some(Strand::needing(Needed {
                 lazy: value.0,
-                complete,
+                prepare: if complete { Need::Complete } else { Need::Look },
                 need: None,
                 calls: 0,
                 below: Default::default(),
@@ -160,7 +160,9 @@ impl Run {
         let mut next = 0;
         while let Some(wanted) = needed.get(next) {
             next += 1;
-            if wanted.lazy.computed().is_some() || !begun.insert(wanted.lazy.address()) {
+            if (wanted.prepare == Need::Look && wanted.lazy.computed().is_some())
+                || !begun.insert((wanted.lazy.address(), wanted.prepare))
+            {
                 continue;
             }
             let machine = Machine::needing(&self.graph, wanted.clone(), self.line.clone());
@@ -192,13 +194,23 @@ mod tests {
     #[cfg(feature = "cut-check")]
     #[test]
     fn cutting_an_entry_look_that_receives_a_lazy_handle_keeps_its_result() {
-        struct Relay;
+        struct Relay {
+            graph: std::sync::Weak<Graph>,
+            deferred: bool,
+        }
         impl crate::Issue for Relay {
             fn needs(&self, _: crate::ir::OpId) -> Vec<Need> {
                 vec![Need::Lazy]
             }
             fn issue(&self, call: &RawCall<'_>) -> RawAnswer {
-                RawAnswer::Handle(call.args()[0].clone())
+                let handle = call.args()[0].clone();
+                if self.deferred {
+                    let (pending, fulfil) = crate::Pending::new();
+                    fulfil.handle(&self.graph.upgrade().unwrap(), handle);
+                    RawAnswer::Pending(pending)
+                } else {
+                    RawAnswer::Handle(handle)
+                }
             }
         }
         let mut builder = ProgramBuilder::new();
@@ -218,20 +230,30 @@ mod tests {
         let effect = call(&mut builder, SlotRef::local(relay), &[sum], 2);
         let root = ordered(&mut builder, &[effect], one);
         let ir = Arc::new(builder.finish(root));
-        crate::eval::cut::compare(
-            |cutting| {
-                let graph = Arc::new(Graph::with_operations(ir.clone(), Arc::new(Relay)));
-                let mut run = Run::for_value(graph.clone(), graph.entry(), false);
-                run.cutting = cutting;
-                let RunStop::Finished(result) = run.step() else {
-                    panic!("relay answers at once")
-                };
-                result
-            },
-            crate::eval::same_outcome,
-            |answer| format!("{answer:?}"),
-        )
-        .unwrap();
+        for deferred in [false, true] {
+            crate::eval::cut::compare(
+                |cutting| {
+                    let graph = Arc::new_cyclic(|graph| {
+                        Graph::with_operations(
+                            ir.clone(),
+                            Arc::new(Relay {
+                                graph: graph.clone(),
+                                deferred,
+                            }),
+                        )
+                    });
+                    let mut run = Run::for_value(graph.clone(), graph.entry(), false);
+                    run.cutting = cutting;
+                    let RunStop::Finished(result) = run.step() else {
+                        panic!("relay answers at once")
+                    };
+                    result
+                },
+                crate::eval::same_outcome,
+                |answer| format!("{answer:?}"),
+            )
+            .unwrap();
+        }
     }
 
     /// A host whose one operation answers `1`.

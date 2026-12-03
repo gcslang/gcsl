@@ -640,7 +640,8 @@ impl Checker<'_> {
         }
         let facts = self.program_facts();
         let externs = self.extern_uses_of(None);
-        let host_declarations = self.host_declarations();
+        let host_declarations =
+            self.host_declarations(!self.diagnostics.iter().any(Diagnostic::is_error));
         let mut root_type = gcsl2_runtime::types::RtType::Any;
         let mut operations = Vec::new();
         let has_errors = self.diagnostics.iter().any(Diagnostic::is_error);

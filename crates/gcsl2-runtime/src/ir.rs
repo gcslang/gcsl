@@ -264,6 +264,8 @@ pub struct Body {
     stateful: bool,
     /// For a function's body, how the function is called.
     shape: Option<Arc<CallShape>>,
+    /// The types of positional arguments supplied by a host.
+    host_params: Vec<crate::types::RtType>,
     /// For an instance of a lambda checked at each call, the body that
     /// stands for the lambda, whose captures it shares.
     instance_of: Option<BodyId>,
@@ -287,6 +289,10 @@ pub struct Body {
 }
 
 impl Body {
+    /// The positional parameter types used for host calls.
+    pub fn host_params(&self) -> &[crate::types::RtType] {
+        &self.host_params
+    }
     /// The name of the definition with this body, if it has one.
     pub fn definition(&self) -> Option<Span> {
         self.definition
@@ -1430,9 +1436,15 @@ impl Fragment {
         for node in &mut nodes {
             node.kind.retable(types, coercions, operations);
         }
+        let mut bodies = self.bodies.clone();
+        for body in &mut bodies {
+            for ty in &mut body.host_params {
+                *ty = ty.retabled(types);
+            }
+        }
         Fragment {
             nodes,
-            bodies: self.bodies.clone(),
+            bodies,
             fails: self.fails.clone(),
         }
     }
@@ -2522,6 +2534,11 @@ impl ProgramBuilder {
     /// of its type.
     pub fn set_shape(&mut self, body: BodyId, shape: Arc<CallShape>) {
         self.bodies[body.index()].shape = Some(shape);
+    }
+
+    /// Records the types of positional arguments for a host call.
+    pub fn set_host_params(&mut self, body: BodyId, params: Vec<crate::types::RtType>) {
+        self.bodies[body.index()].host_params = params;
     }
 
     /// Makes the current body a lambda that changes its caller's

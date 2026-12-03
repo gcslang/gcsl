@@ -99,12 +99,18 @@ pub struct HostDeclaration {
     pub kind: Option<ExternKind>,
     /// The mark of an extern type.
     pub mark: Option<gcsl2_runtime::MarkId>,
+    /// A named type that can be described to the runtime.
+    pub ty: Option<RtType>,
+    /// Whether only the declaration's own directory can make values.
+    pub sealed: bool,
+    /// The parameters declared `escaping`, excluding a method receiver.
+    pub escaping: Vec<bool>,
 }
 
 impl Checker<'_> {
     /// Each function and type declared at the top level, including
     /// declarations whose bodies or types the runtime will never need.
-    pub(crate) fn host_declarations(&self) -> Vec<HostDeclaration> {
+    pub(crate) fn host_declarations(&mut self, lower: bool) -> Vec<HostDeclaration> {
         let mut declarations = Vec::new();
         let prelude = self._declared.as_ref().map(|declared| declared.file);
         for index in 0..self.defs.len() {
@@ -119,9 +125,15 @@ impl Checker<'_> {
                     span,
                     kind: def.operation.then_some(ExternKind::Fn),
                     mark: None,
+                    ty: None,
+                    sealed: false,
+                    escaping: def.checked_type().map_or_else(Vec::new, |ty| {
+                        ty.params.iter().map(|param| param.escaping).collect()
+                    }),
                 });
             }
         }
+        let mut types = Vec::new();
         for index in 0..self.scopes.bindings.len() {
             let info = &self.scopes.bindings[index];
             let Some(crate::named::TypeBinding::Decl(def)) = &info.ty_binding else {
@@ -131,15 +143,31 @@ impl Checker<'_> {
             if (unit.is_some() || Some(info.name_span.file) == prelude)
                 && matches!(def.id(), crate::DeclId::At(span, _) if *span == info.name_span)
             {
-                let mark = matches!(def.kind, crate::DefKind::Extern)
-                    .then(|| crate::NamedTy::new(def.clone(), Vec::new()).mark().id);
-                declarations.push(HostDeclaration {
-                    name: self.host_name(unit, &def.name),
-                    span: info.name_span,
-                    kind: mark.as_ref().map(|_| ExternKind::Type),
-                    mark,
-                });
+                types.push((def.clone(), unit, info.name_span));
             }
+        }
+        for (def, unit, span) in types {
+            let external = matches!(def.kind, crate::DefKind::Extern);
+            let named = crate::NamedTy::new(def.clone(), Vec::new());
+            let mark = matches!(
+                def.kind,
+                crate::DefKind::Extern | crate::DefKind::Distinct | crate::DefKind::Member { .. }
+            )
+            .then(|| named.mark().id);
+            let ty = if lower && def.params.is_empty() && mark.is_some() {
+                self.rt_type(&Ty::Named(Arc::new(named)), &HashMap::new())
+            } else {
+                None
+            };
+            declarations.push(HostDeclaration {
+                name: self.host_name(unit, &def.name),
+                span,
+                kind: external.then_some(ExternKind::Type),
+                mark,
+                ty,
+                sealed: self.sealed.get(def.id()).is_some(),
+                escaping: Vec::new(),
+            });
         }
         declarations
     }

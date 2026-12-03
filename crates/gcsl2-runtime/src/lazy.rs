@@ -240,6 +240,12 @@ pub(crate) enum State {
         inputs: Vec<Option<Lazy>>,
         span: Span,
     },
+    /// A call a host requests, with arguments still lazy.
+    HostCall {
+        callable: Option<Lazy>,
+        args: Vec<(Lazy, crate::types::RtType)>,
+        span: Span,
+    },
     /// Not computed: `source`, and if that is a function in an object that
     /// is not bound, bound to `object`. Reported at `span`.
     Bind {
@@ -307,6 +313,15 @@ impl Drop for State {
             State::Call { inputs, .. } => {
                 dismantle(std::mem::take(inputs).into_iter().flatten().collect());
             }
+            State::HostCall { callable, args, .. } => {
+                dismantle(
+                    callable
+                        .take()
+                        .into_iter()
+                        .chain(std::mem::take(args).into_iter().map(|(arg, _)| arg))
+                        .collect(),
+                );
+            }
             State::Bind { source, .. } => dismantle(source.take().into_iter().collect()),
             State::Operation { args, .. } => {
                 dismantle(std::mem::take(args).into_iter().map(|arg| arg.0).collect());
@@ -348,6 +363,21 @@ impl RunId {
 }
 
 impl Lazy {
+    pub(crate) fn host_call(
+        callable: Lazy,
+        args: Vec<(Lazy, crate::types::RtType)>,
+        span: Span,
+    ) -> Self {
+        Self::new(
+            State::HostCall {
+                callable: Some(callable),
+                args,
+                span,
+            },
+            None,
+            true,
+        )
+    }
     /// A reference that does not keep this value alive.
     pub(crate) fn downgrade(&self) -> WeakLazy {
         WeakLazy(Arc::downgrade(&self.0))
@@ -681,6 +711,7 @@ impl fmt::Debug for Lazy {
             Ok(State::Pending { slot, .. }) => write!(f, "Lazy(pending {slot:?})"),
             Ok(State::Coerce { .. }) => f.write_str("Lazy(converting)"),
             Ok(State::Call { .. }) => f.write_str("Lazy(call)"),
+            Ok(State::HostCall { .. }) => f.write_str("Lazy(host call)"),
             Ok(State::Bind { .. }) => f.write_str("Lazy(binding)"),
             Ok(State::Operation { .. }) => f.write_str("Lazy(not issued)"),
             Ok(State::Running { .. }) => f.write_str("Lazy(running)"),
@@ -717,6 +748,10 @@ pub(crate) fn dismantle(mut values: Vec<Lazy>) {
             State::Coerce { source, .. } => values.extend(source.take()),
             State::Call { inputs, .. } => {
                 values.extend(std::mem::take(inputs).into_iter().flatten())
+            }
+            State::HostCall { callable, args, .. } => {
+                values.extend(callable.take());
+                values.extend(std::mem::take(args).into_iter().map(|(arg, _)| arg));
             }
             State::Bind { source, .. } => values.extend(source.take()),
             State::Operation { args, .. } => {

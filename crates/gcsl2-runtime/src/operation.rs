@@ -49,7 +49,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::{any::Any, fmt};
+use std::{any::Any, fmt, num::NonZeroU64};
 
 use gcsl2_diagnostics::Span;
 
@@ -72,7 +72,7 @@ pub trait Issue: Send + Sync {
 }
 
 /// How far an argument is computed before its call is issued.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Need {
     /// Not at all: the host is given it as it is.
     Lazy,
@@ -80,6 +80,8 @@ pub enum Need {
     Look,
     /// In full, with every part of it.
     Complete,
+    /// The container and each list item or object field as indicated.
+    Parts(&'static Need),
 }
 
 /// A host's answer to a call.
@@ -104,13 +106,16 @@ pub enum RawAnswer {
 
 /// Identifies a call issued to the host.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct CallId(u64);
+pub struct CallId(NonZeroU64);
 
 impl CallId {
     /// A call no other has been or will be.
     pub(crate) fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(
+            NonZeroU64::new(NEXT.fetch_add(1, Ordering::Relaxed))
+                .expect("fewer than 2 ** 64 calls"),
+        )
     }
 }
 
@@ -387,6 +392,19 @@ impl RawCall<'_> {
 pub struct LazyValue(pub(crate) Lazy);
 
 impl LazyValue {
+    /// Binds a method value to its receiver when the value is needed.
+    pub fn bind_to(self, receiver: Self, span: Span) -> Self {
+        Self(Lazy::bind(self.0, receiver.0, span, None))
+    }
+
+    /// Makes a requestable call of a callable and arguments of the same graph.
+    pub fn call(self, args: Vec<(Self, crate::types::RtType)>, span: Span) -> Self {
+        Self(Lazy::host_call(
+            self.0,
+            args.into_iter().map(|(arg, ty)| (arg.0, ty)).collect(),
+            span,
+        ))
+    }
     /// Wraps a value already computed.
     pub fn computed(value: Value) -> Self {
         Self(Lazy::done(value))
@@ -548,7 +566,7 @@ impl CallKey {
             .map(|(arg, need)| {
                 let contents = match need {
                     Need::Complete => arg.0.computed().and_then(contents),
-                    Need::Lazy | Need::Look => None,
+                    Need::Lazy | Need::Look | Need::Parts(_) => None,
                 };
                 match contents {
                     Some(bytes) => ArgKey::Contents(bytes.into()),
