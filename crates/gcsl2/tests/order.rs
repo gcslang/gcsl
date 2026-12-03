@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use gcsl2::diagnostics::{Color, render};
-use gcsl2::{SourceMap, Value, run};
+use gcsl2::{Bindings, Load, MemoryHost, Options, Program, Sequential, SourceMap, Value, run};
 use gcsl2_check::{Declared, Modules, Unit, UnitFile};
 use gcsl2_runtime::{
     EvalError, Fulfil, Graph, Issue, Need, Pending, RawAnswer, RawCall, Run, RunStop,
@@ -286,15 +286,22 @@ fn two_files_with_effects_that_mention_each_other() {
 /// that cannot fail, with a note that it still waits for the call.
 #[test]
 fn a_try_around_ordered_code_that_cannot_fail() {
-    let mut sources = SourceMap::new();
-    let outcome = run(
-        &mut sources,
+    let load = Load {
+        files: Arc::new(MemoryHost::new()),
+        options: Options::new(),
+        module_name: None,
+        jobs: &Sequential,
+        bindings: Bindings::nothing(),
+    };
+    let loaded = Program::load_text(
+        load,
         "input",
         &format!(
             "{OPS}fn main() -> {{}} {{\n    let _r = try write(\"a\") catch {{}}\n    write(\"b\")\n}}\nx = 1"
         ),
     );
-    insta::assert_snapshot!(render(&outcome.diagnostics, &sources, Color::Never));
+    assert!(loaded.program.is_some());
+    insta::assert_snapshot!(render(&loaded.diagnostics, &loaded.sources, Color::Never));
 }
 
 /// The operations the programs here call.

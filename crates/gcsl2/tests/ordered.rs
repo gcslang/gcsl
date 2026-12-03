@@ -7,21 +7,35 @@
 //! parameter is stored, not run by the call. A lambda is ordered if its
 //! body is. How ordered code runs is tested in `order.rs`.
 
+use std::sync::Arc;
+
 use gcsl2::diagnostics::{Color, render};
-use gcsl2::{SourceMap, run};
+use gcsl2::{
+    Bindings, FromGcsl, Load, MemoryHost, Options, Program, Sequential, SourceMap, Stop, Value,
+    Want, run,
+};
 
 /// The value of `text`, as it is shown. The program must run without any
 /// diagnostic, not even a warning.
 fn value(text: &str) -> String {
-    let mut sources = SourceMap::new();
-    let outcome = run(&mut sources, "input", text);
-    match outcome.value {
-        Some(value) if outcome.diagnostics.is_empty() => value.to_string(),
-        _ => panic!(
-            "`{text}` failed or warned:\n{}",
-            render(&outcome.diagnostics, &sources, Color::Never)
-        ),
-    }
+    let load = Load {
+        files: Arc::new(MemoryHost::new()),
+        options: Options::new(),
+        module_name: None,
+        jobs: &Sequential,
+        bindings: Bindings::nothing(),
+    };
+    let loaded = Program::load_text(load, "input", text);
+    assert!(
+        loaded.diagnostics.is_empty(),
+        "{}",
+        render(&loaded.diagnostics, &loaded.sources, Color::Never)
+    );
+    let program = loaded.program.expect("a program");
+    let Stop::Finished(Ok(value)) = program.request(Want::Complete(program.root())).run() else {
+        panic!("`{text}` should run without using an operation");
+    };
+    Value::from_gcsl(&value).unwrap().to_string()
 }
 
 /// The rendered diagnostics for `text`, which must fail.

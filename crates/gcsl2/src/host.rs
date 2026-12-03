@@ -56,6 +56,12 @@ pub trait Files: Send + Sync {
     /// `None`; `None` if the host has no such module.
     fn find_module(&self, name: &str, importer: Option<&Path>) -> Option<PathBuf>;
 
+    /// The top directory of this host's replacement for the standard
+    /// module `name`. The replacement applies throughout the program.
+    fn replace_standard(&self, _name: &str) -> Option<PathBuf> {
+        None
+    }
+
     /// How diagnostics name the file at `path`.
     fn display(&self, path: &Path) -> String {
         path.display().to_string()
@@ -147,6 +153,7 @@ pub(crate) struct FileKind {
 pub struct MemoryHost {
     files: BTreeMap<PathBuf, String>,
     modules: BTreeMap<String, PathBuf>,
+    replacements: BTreeMap<String, PathBuf>,
 }
 
 impl MemoryHost {
@@ -167,6 +174,18 @@ impl MemoryHost {
     #[must_use]
     pub fn with_module(mut self, name: impl Into<String>, path: impl Into<PathBuf>) -> Self {
         self.modules.insert(name.into(), normalize(&path.into()));
+        self
+    }
+
+    /// Uses the module at `path` in place of the standard module `name`.
+    #[must_use]
+    pub fn with_standard_replacement(
+        mut self,
+        name: impl Into<String>,
+        path: impl Into<PathBuf>,
+    ) -> Self {
+        self.replacements
+            .insert(name.into(), normalize(&path.into()));
         self
     }
 }
@@ -213,6 +232,10 @@ impl Files for MemoryHost {
 
     fn find_module(&self, name: &str, _importer: Option<&Path>) -> Option<PathBuf> {
         self.modules.get(name).cloned()
+    }
+
+    fn replace_standard(&self, name: &str) -> Option<PathBuf> {
+        self.replacements.get(name).cloned()
     }
 }
 

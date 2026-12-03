@@ -302,7 +302,17 @@ impl Checker<'_> {
             }
             reached
         };
-        let mut effects: Vec<FileId> = self.file_lines.keys().copied().collect();
+        let mut effects: Vec<FileId> = self
+            .file_lines
+            .keys()
+            .copied()
+            .filter(|&file| {
+                !self
+                    .modules
+                    .unit_of(file)
+                    .is_some_and(|unit| self.modules.is_standard_contract(unit))
+            })
+            .collect();
         effects.sort_by_key(|file| file.index());
         let reaches: HashMap<FileId, HashSet<FileId>> =
             effects.iter().map(|file| (*file, reached(*file))).collect();

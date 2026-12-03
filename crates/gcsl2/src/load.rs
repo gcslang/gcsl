@@ -22,10 +22,11 @@
 //! - **A quoted path that starts with `./` or `../`** is a place on disk,
 //!   relative to the importing file's directory: a directory of a module,
 //!   or a file, which then stands alone.
-//! - **Any other quoted path** names another module, which the host finds,
+//! - **Any other quoted path** names a standard module or a module the host finds,
 //!   and can go on to name a directory inside it:
 //!   `"github.com/gcslib/cargo/output"`. The longest start of the path the
-//!   host knows as a module's name is the module.
+//!   host knows as a module's name is the module after standard names have
+//!   been considered.
 //!
 //! Paths that lead to one directory, however they are written, give one
 //! unit.
@@ -44,7 +45,7 @@
 //! records the order in which it found the files, which is the order
 //! diagnostics are shown in.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -52,11 +53,13 @@ use gcsl2_check::{Declarations, Modules, Unit, UnitFile, UnitId};
 use gcsl2_diagnostics::{Diagnostic, FileId, Span, TextRange};
 use gcsl2_engine::Jobs;
 use gcsl2_syntax::ast::{Import, ImportPath};
+use gcsl2_syntax::{SyntaxKind, name};
 
 use crate::Target;
 use crate::declared::{Declared, Shared};
 use crate::files::{Front, Parsed, Source, Text, io_error};
 use crate::host::{FileKind, Files, Options, normalize};
+use crate::standard::Prelude;
 use crate::units::{DirUnit, ImportError, ImportSpec, ImportTarget, UnitKey, file_name};
 
 /// A program, loaded: its units, where its imports lead, the file run and
@@ -100,6 +103,8 @@ struct Loader<'a> {
     /// The unit of each added extension's prelude, by the extension's
     /// place in the options.
     preludes: HashMap<usize, UnitId>,
+    standard: HashMap<&'static str, UnitId>,
+    standard_preludes: BTreeSet<Prelude>,
     /// What is kept about each unit, by its identifier's order.
     info: Vec<UnitInfo>,
     /// The units whose imports are still to be followed.
@@ -180,6 +185,7 @@ fn load_entry(
     while let Some(unit) = loader.pending.pop() {
         loader.follow_imports(unit);
     }
+    loader.load_standard_prelude();
     loader.name_units();
     loader.share();
     loader.modules.set_order(loader.order.clone());
@@ -271,6 +277,7 @@ pub(crate) fn load_module(front: &Front, jobs: &dyn Jobs, top: &Path) -> LoadedM
     while let Some(unit) = loader.pending.pop() {
         loader.follow_imports(unit);
     }
+    loader.load_standard_prelude();
     loader.name_units();
     loader.share();
     loader.modules.set_order(loader.order.clone());
@@ -297,6 +304,8 @@ impl<'a> Loader<'a> {
             dir_units: HashMap::new(),
             file_units: HashMap::new(),
             preludes: HashMap::new(),
+            standard: HashMap::new(),
+            standard_preludes: BTreeSet::new(),
             info: Vec::new(),
             pending: Vec::new(),
             order: Vec::new(),
@@ -394,6 +403,59 @@ impl<'a> Loader<'a> {
         for (id, name) in names {
             self.modules.set_module_name(id, name);
         }
+    }
+
+    fn load_standard_prelude(&mut self) {
+        let mut loaded = BTreeSet::new();
+        while let Some(prelude) = self.standard_preludes.pop_first() {
+            if loaded.insert(prelude) {
+                let unit = self.load_builtin(
+                    UnitKey::StandardPrelude(prelude),
+                    Source::StandardPrelude(prelude),
+                    "prelude",
+                );
+                self.modules.add_standard_prelude(unit);
+                while let Some(unit) = self.pending.pop() {
+                    self.follow_imports(unit);
+                }
+            }
+        }
+    }
+
+    fn load_standard(&mut self, name: &'static str) -> UnitId {
+        if let Some(&unit) = self.standard.get(name) {
+            return unit;
+        }
+        let unit = self.load_builtin(UnitKey::Standard(name), Source::Standard(name), name);
+        self.modules.add_standard_module(unit);
+        self.standard.insert(name, unit);
+        unit
+    }
+
+    fn load_builtin(&mut self, key: UnitKey, source: Source, name: &str) -> UnitId {
+        let file = self.front.env().file(&source);
+        let parse = self.front.ask(&Parsed(file));
+        let files = vec![UnitFile {
+            file,
+            parse: (*parse).clone(),
+            prelude: None,
+        }];
+        let unit = self.modules.add(Unit {
+            name: name.to_owned(),
+            declarations: Some(self.declared(&files)),
+            files,
+            parent: None,
+            directory: key.is_dir(),
+            shared: None,
+        });
+        self.modules.set_module_name(unit, Arc::from(name));
+        self.info.push(UnitInfo {
+            key,
+            top: None,
+            paths: vec![PathBuf::new()],
+        });
+        self.pending.push(unit);
+        unit
     }
 
     /// The unit holding the prelude of the extension at `index` of the
@@ -527,6 +589,17 @@ impl<'a> Loader<'a> {
                 .parse
                 .syntax()
                 .descendants()
+                .inspect(|node| {
+                    // The library prelude's imports are needed only by
+                    // programs that can refer to one of its definitions.
+                    if node.kind() == SyntaxKind::NameRef
+                        && let Some(token) = node.first_token().filter(|t| t.kind().is_name())
+                        && let Ok(name) = name::text(token.kind(), token.text())
+                        && let Some(prelude) = Prelude::for_name(name)
+                    {
+                        self.standard_preludes.insert(prelude);
+                    }
+                })
                 .filter_map(Import::cast)
                 .collect();
             for import in imports {
@@ -592,6 +665,15 @@ impl<'a> Loader<'a> {
                 .entry(key)
                 .or_insert_with(|| Some(name.as_str().into()));
         }
+        if let Some(name) = target.replacement {
+            let (top, _) = target
+                .module
+                .as_ref()
+                .expect("a replacement is a named module");
+            let actual = self.load_dir(top);
+            let standard = self.load_standard(name);
+            self.modules.set_standard_replacement(standard, actual);
+        }
         match target.key {
             UnitKey::Dir(dir) => Some(self.load_dir(&dir)),
             UnitKey::Alone(path) => {
@@ -599,7 +681,10 @@ impl<'a> Loader<'a> {
                 let top = self.find_top(&dir);
                 Some(self.load_alone(&path, top))
             }
-            UnitKey::Prelude(_) => unreachable!("an import's path leads to no prelude"),
+            UnitKey::Standard(name) => Some(self.load_standard(name)),
+            UnitKey::Prelude(_) | UnitKey::StandardPrelude(_) => {
+                unreachable!("an import's path leads to no prelude")
+            }
         }
     }
 }
@@ -607,6 +692,10 @@ impl<'a> Loader<'a> {
 /// The report of `error`, for the import path `text` written at `span`.
 fn import_error(error: &ImportError, text: &str, span: Span) -> Diagnostic {
     match error {
+        ImportError::StandardCollision { name, found } => Diagnostic::error(
+            format!("the host's module `{name}` conflicts with a standard module"), span,
+        ).with_note(format!("the host maps `{name}` to `{found}`"))
+            .with_help("declare a standard module replacement to use that module"),
         ImportError::NoModule => Diagnostic::error("this file is in no module, so it cannot name one of its directories", span)
             .with_note("an unquoted path starts at the top of the importing file's module, the directory with its `mod.gcsl`")
             .with_help("to name a place relative to this file, quote it, as in `\"./util.gcsl\"`"),

@@ -7,7 +7,10 @@ use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use gcsl2::diagnostics::{Color, render};
-use gcsl2::{DirEntry, Files, Options, SourceMap, run, run_file};
+use gcsl2::{
+    Bindings, DirEntry, Files, FromGcsl, Load, MemoryHost, Options, Program, Sequential, Stop,
+    Value, Want,
+};
 
 /// GCSL 2.
 #[derive(Parser)]
@@ -82,13 +85,21 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let mut sources = SourceMap::new();
-            let outcome = match program {
-                Program::Text { name, text } => run(&mut sources, &name, &text),
-                Program::File(path) => {
+            let load = |files: Arc<dyn Files>| Load {
+                files,
+                options: Options::new(),
+                module_name: None,
+                jobs: &Sequential,
+                bindings: Bindings::standard(),
+            };
+            let loaded = match program {
+                Input::Text { name, text } => {
+                    Program::load_text(load(Arc::new(MemoryHost::new())), &name, &text)
+                }
+                Input::File(path) => {
                     let host = Arc::new(DiskHost::new());
-                    match run_file(&mut sources, host.clone(), &Options::new(), &path) {
-                        Ok(outcome) => outcome,
+                    match Program::load_file(load(host.clone()), &path) {
+                        Ok(loaded) => loaded,
                         Err(error) => {
                             eprintln!("error: cannot read `{}`: {error}", host.display(&path));
                             return ExitCode::FAILURE;
@@ -96,22 +107,41 @@ fn main() -> ExitCode {
                     }
                 }
             };
-            eprint!("{}", render(&outcome.diagnostics, &sources, color));
-            match outcome.value {
-                Some(value) => {
+            eprint!("{}", render(&loaded.diagnostics, &loaded.sources, color));
+            let Some(program) = loaded.program else {
+                return ExitCode::FAILURE;
+            };
+            match program.request(Want::Complete(program.root())).run() {
+                Stop::Finished(Ok(handle)) => {
+                    let value =
+                        Value::from_gcsl(&handle).expect("a complete request gives a value");
                     if !value.is_empty_object() {
                         println!("{value}");
                     }
                     ExitCode::SUCCESS
                 }
-                None => ExitCode::FAILURE,
+                Stop::Finished(Err(failure)) => {
+                    eprint!(
+                        "{}",
+                        render(
+                            &[Arc::unwrap_or_clone(failure.diagnostic)],
+                            &loaded.sources,
+                            color
+                        )
+                    );
+                    ExitCode::FAILURE
+                }
+                Stop::Waiting(_) => {
+                    eprintln!("internal error: a one-shot run is waiting for a host");
+                    ExitCode::FAILURE
+                }
             }
         }
     }
 }
 
 /// What to run.
-enum Program {
+enum Input {
     /// Text that stands alone, and the name to show it by.
     Text { name: String, text: String },
     /// A file, with the module it is in and what it imports.
@@ -119,9 +149,9 @@ enum Program {
 }
 
 /// The program `args` names.
-fn program(args: RunArgs) -> Result<Program, String> {
+fn program(args: RunArgs) -> Result<Input, String> {
     if let Some(text) = args.text {
-        return Ok(Program::Text {
+        return Ok(Input::Text {
             name: "<program>".to_owned(),
             text,
         });
@@ -132,7 +162,7 @@ fn program(args: RunArgs) -> Result<Program, String> {
         std::io::stdin()
             .read_to_string(&mut text)
             .map_err(|error| format!("cannot read standard input: {error}"))?;
-        return Ok(Program::Text {
+        return Ok(Input::Text {
             name: "<stdin>".to_owned(),
             text,
         });
@@ -140,7 +170,7 @@ fn program(args: RunArgs) -> Result<Program, String> {
     // Absolute, so that the module the file is in can be found above the
     // current directory.
     std::path::absolute(&path)
-        .map(Program::File)
+        .map(Input::File)
         .map_err(|error| format!("cannot read `{}`: {error}", path.display()))
 }
 

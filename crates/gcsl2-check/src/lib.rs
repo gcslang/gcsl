@@ -70,6 +70,7 @@ mod list;
 mod module;
 mod named;
 mod operation;
+mod replacement;
 mod shared;
 mod steps;
 mod string;
@@ -622,6 +623,7 @@ impl Checker<'_> {
     fn check_program(mut self, entry: UnitId, file: FileId) -> Checked {
         self.check_unit(entry);
         let typed = self.file_values.get(&file).cloned().unwrap_or(Typed::ERROR);
+        self.check_standard_replacements();
         self.finish_units();
         // The main lines of the files whose effects run, before the value,
         // in the fragment of the file run's unit.
@@ -757,6 +759,7 @@ impl Checker<'_> {
         for unit in units {
             self.check_unit(*unit);
         }
+        self.check_standard_replacements();
         self.finish_units();
         self.main_lines(None);
         let facts = self.program_facts();

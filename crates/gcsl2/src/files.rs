@@ -53,6 +53,8 @@ pub(crate) enum Source {
     /// The language's prelude, [`gcsl2_check::PRELUDE`], which every file
     /// sees: parsed once for each engine, however many requests it serves.
     Language,
+    StandardPrelude(crate::standard::Prelude),
+    Standard(&'static str),
 }
 
 /// What the front end's questions are asked in: the host, the options,
@@ -148,6 +150,8 @@ impl Env {
                     format!("<prelude of .{}>", self.options.extensions[*index].name)
                 }
                 Source::Language => "<prelude>".to_owned(),
+                Source::StandardPrelude(prelude) => prelude.name().to_owned(),
+                Source::Standard(name) => format!("<standard module {name}>"),
             },
             str::to_owned,
         );
@@ -296,6 +300,8 @@ impl Question<Env> for Text {
                 .unwrap_or_default()
                 .into()),
             Source::Language => Ok(gcsl2_check::PRELUDE.into()),
+            Source::StandardPrelude(prelude) => Ok(prelude.text().into()),
+            Source::Standard(name) => Ok(crate::standard::module(name).unwrap().1.into()),
         })
     }
 

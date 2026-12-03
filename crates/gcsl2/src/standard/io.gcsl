@@ -1,0 +1,16 @@
+type Writer = trait {
+    fn write(text: String) -> {}
+}
+
+extern type Handle
+
+impl Writer for Handle {
+    extern fn write(text: String) -> {} throws Error::Io
+}
+
+stdout: Handle = standardHandle(1)
+stderr: Handle = standardHandle(2)
+
+let extern fn standardHandle(descriptor: Int): Handle
+
+type Error::Io = { path: String; reason: String }

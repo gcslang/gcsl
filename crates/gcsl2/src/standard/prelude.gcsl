@@ -1,0 +1,9 @@
+import "io"
+import Writer from "io"
+
+fn print(value: Any, end = "\n", to: Writer = io.stdout) -> {} {
+    let text = if value is ToString { value.toString() } else { value.debugString() }
+    to.write(text + end)
+}
+
+fn eprint(value: Any, end = "\n") -> {} { print(value, end = end, to = io.stderr) }

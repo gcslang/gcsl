@@ -1,7 +1,7 @@
 //! Loading a program and binding its operations.
 
 use std::any::TypeId;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -44,6 +44,7 @@ pub struct Loaded {
 #[derive(Default)]
 pub struct Bindings {
     entries: BTreeMap<String, Binding>,
+    standard: BTreeSet<String>,
     defer: bool,
     record: bool,
 }
@@ -68,7 +69,38 @@ impl Bindings {
         Self::default()
     }
 
-    /// Leaves every operation waiting for an answer that never arrives.
+    /// Starts with the standard operations, writing to process stdout and stderr.
+    pub fn standard() -> Self {
+        Self::standard_with_writers(std::io::stdout(), std::io::stderr())
+    }
+
+    /// Starts with the standard operations, writing to the supplied streams.
+    /// Each operation flushes its stream before it returns.
+    pub fn standard_with_writers(
+        stdout: impl std::io::Write + Send + 'static,
+        stderr: impl std::io::Write + Send + 'static,
+    ) -> Self {
+        crate::standard::bindings(stdout, stderr)
+    }
+
+    pub(crate) fn mark_standard(&mut self) {
+        self.standard.extend(self.entries.keys().cloned());
+    }
+
+    fn binding(&self, declaration: &HostDeclaration) -> Option<&Binding> {
+        let name = declaration.name.as_ref();
+        let binding = self.entries.get(name)?;
+        if self.standard.contains(name)
+            && (!(declaration.standard_module || declaration.standard_prelude)
+                || declaration.kind != Some(binding.kind()))
+        {
+            return None;
+        }
+        Some(binding)
+    }
+
+    /// Leaves unbound operations waiting, with the prelude's `debug` passing
+    /// its argument through silently.
     pub fn nothing() -> Self {
         Self {
             defer: true,
@@ -78,6 +110,7 @@ impl Bindings {
 
     /// Binds an operation by its `module:name`, replacing any earlier binding.
     pub fn operation(&mut self, name: &str, operation: impl Operation) -> &mut Self {
+        self.standard.remove(name);
         self.entries
             .insert(name.to_owned(), Binding::Operation(Arc::new(operation)));
         self
@@ -90,6 +123,7 @@ impl Bindings {
 
     /// Associates an extern declaration with the Rust type of its data.
     pub fn extern_type<T: HostData>(&mut self, name: &str) -> &mut Self {
+        self.standard.remove(name);
         self.entries
             .insert(name.to_owned(), Binding::Type(TypeId::of::<T>()));
         self
@@ -206,44 +240,36 @@ impl Program {
     ///
     /// If the entry file cannot be read.
     pub fn load_file(load: Load<'_>, path: &Path) -> std::io::Result<Loaded> {
-        let (result, _) = Self::file(load, &mut SourceMap::new(), path, true)?;
-        Ok(result)
+        Self::file(load, &mut SourceMap::new(), path)
     }
 
     /// Loads a standalone file from text. Relative imports start at the
     /// directory in `name`.
     pub fn load_text(load: Load<'_>, name: &str, text: &str) -> Loaded {
-        Self::text(load, &mut SourceMap::new(), name, text, true)
+        Self::text(load, &mut SourceMap::new(), name, text)
     }
 
     pub(crate) fn file(
         load: Load<'_>,
         sources: &mut SourceMap,
         path: &Path,
-        bind: bool,
-    ) -> std::io::Result<(Loaded, PathBuf)> {
+    ) -> std::io::Result<Loaded> {
         let mut session = Session::once(load.files, &load.options, sources);
         let checked = session.file_checked(load.jobs, path, false, load.module_name);
         session.add_files(sources);
-        let checked = checked?;
-        let path = checked.path.clone();
-        Ok((
-            Self::from_checked(checked, sources, session.paths(), load.bindings, bind),
-            path,
+        Ok(Self::from_checked(
+            checked?,
+            sources,
+            session.paths(),
+            load.bindings,
         ))
     }
 
-    pub(crate) fn text(
-        load: Load<'_>,
-        sources: &mut SourceMap,
-        name: &str,
-        text: &str,
-        bind: bool,
-    ) -> Loaded {
+    pub(crate) fn text(load: Load<'_>, sources: &mut SourceMap, name: &str, text: &str) -> Loaded {
         let mut session = Session::once(load.files, &load.options, sources);
         let checked = session.text_checked(load.jobs, name, text, load.module_name);
         session.add_files(sources);
-        Self::from_checked(checked, sources, session.paths(), load.bindings, bind)
+        Self::from_checked(checked, sources, session.paths(), load.bindings)
     }
 
     fn from_checked(
@@ -251,7 +277,6 @@ impl Program {
         sources: &SourceMap,
         paths: HashMap<FileId, PathBuf>,
         bindings: Bindings,
-        bind: bool,
     ) -> Loaded {
         let sources = Arc::new(sources.clone());
         let mut program = None;
@@ -259,28 +284,23 @@ impl Program {
             && !checked.diagnostics.iter().any(Diagnostic::is_error)
         {
             let types = host_types(&checked, &bindings);
-            let operations =
-                bind.then(|| bind_operations(&mut checked, &bindings, &mut ir, &types));
+            let operations = bind_operations(&mut checked, &bindings, &mut ir, &types);
             let ir = Arc::new(ir);
             if !checked.diagnostics.iter().any(Diagnostic::is_error) {
                 program = Some(Self(Arc::new_cyclic(|this| {
-                    let graph = match operations {
-                        Some(operations) => Graph::with_operations(
-                            ir.clone(),
-                            Arc::new(Issuer {
-                                program: this.clone(),
-                                operations,
-                                record: bindings.record,
-                            }),
-                        ),
-                        None => Graph::new(ir.clone()),
-                    };
+                    let graph = Graph::with_operations(
+                        ir.clone(),
+                        Arc::new(Issuer {
+                            program: this.clone(),
+                            operations,
+                            record: bindings.record,
+                        }),
+                    );
                     let extern_types = checked
                         .host_declarations
                         .into_iter()
                         .filter_map(|decl| {
-                            let Binding::Type(ty) = bindings.entries.get(decl.name.as_ref())?
-                            else {
+                            let Binding::Type(ty) = bindings.binding(&decl)? else {
                                 return None;
                             };
                             Some((decl.mark?, *ty))
@@ -441,7 +461,7 @@ fn host_types(checked: &FileChecked, bindings: &Bindings) -> HostTypes {
             .declared
             .insert(declaration.name.clone(), declaration.clone());
         if declaration.kind == Some(ExternKind::Type)
-            && let Some(Binding::Type(ty)) = bindings.entries.get(declaration.name.as_ref())
+            && let Some(Binding::Type(ty)) = bindings.binding(declaration)
         {
             types.external.insert(*ty, declaration.name.clone());
         }
@@ -451,6 +471,7 @@ fn host_types(checked: &FileChecked, bindings: &Bindings) -> HostTypes {
 
 struct BoundOperation {
     implementation: Option<Arc<dyn Operation>>,
+    silent_debug: bool,
     needs: Vec<Need>,
     escaping: Vec<bool>,
 }
@@ -476,16 +497,24 @@ fn bind_operations(
         let valid = name
             .split_once(':')
             .is_some_and(|(_, declaration)| !declaration.is_empty());
-        match by_name.get(name.as_str()).map(Vec::as_slice) {
+        let declarations: Vec<_> = by_name
+            .get(name.as_str())
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|declaration| bindings.binding(declaration).is_some())
+            .collect();
+        match declarations.as_slice() {
             _ if !valid => checked.diagnostics.push(Diagnostic::error(
                 format!("the host's binding `{name}` needs a name of the form `module:name`"),
                 entry,
             )),
-            None => checked.diagnostics.push(Diagnostic::warning(
+            [] if bindings.standard.contains(name) => {}
+            [] => checked.diagnostics.push(Diagnostic::warning(
                 format!("the host's binding `{name}` names no declaration"),
                 entry,
             )),
-            Some([declaration]) if declaration.kind == Some(binding.kind()) => {
+            [declaration] if declaration.kind == Some(binding.kind()) => {
                 if let Binding::Type(ty) = binding
                     && !rust_types.insert(*ty)
                 {
@@ -495,11 +524,11 @@ fn bind_operations(
                     ));
                 }
             }
-            Some([declaration]) => checked.diagnostics.push(Diagnostic::error(
+            [declaration] => checked.diagnostics.push(Diagnostic::error(
                 format!("binding `{name}` has the wrong declaration kind"),
                 declaration.span,
             )),
-            Some(declarations) => checked.diagnostics.push(Diagnostic::error(
+            declarations => checked.diagnostics.push(Diagnostic::error(
                 format!("binding `{name}` names more than one declaration"),
                 declarations[0].span,
             )),
@@ -507,12 +536,20 @@ fn bind_operations(
     }
     let binding_for = |span| {
         let declaration = by_span.get(&span)?;
-        bindings.entries.get(declaration.name.as_ref())
+        bindings.binding(declaration)
+    };
+    let silent_debug = |span| {
+        by_span.get(&span).is_some_and(|declaration| {
+            declaration.standard_prelude && declaration.name.as_ref() == crate::standard::DEBUG
+        })
     };
     let mut diagnostics = Vec::new();
     if !bindings.defer {
         for used in &checked.externs {
-            if used.kind == ExternKind::Fn && binding_for(used.declared).is_none() {
+            if used.kind == ExternKind::Fn
+                && binding_for(used.declared).is_none()
+                && !silent_debug(used.declared)
+            {
                 let name = by_span
                     .get(&used.declared)
                     .map_or(used.name.as_ref(), |declaration| &declaration.name);
@@ -601,6 +638,7 @@ fn bind_operations(
             };
             BoundOperation {
                 implementation,
+                silent_debug: silent_debug(span),
                 needs,
                 escaping: by_span.get(&span).map_or_else(Vec::new, |declaration| {
                     let receivers = operation
@@ -648,6 +686,9 @@ impl Issue for Issuer {
         );
         let bound = &self.operations[raw.op().index()];
         let Some(operation) = &bound.implementation else {
+            if bound.silent_debug {
+                return RawAnswer::Handle(raw.args()[0].clone());
+            }
             if self.record {
                 let (pending, fulfil) = Pending::at(&program, raw.place());
                 pending.raw.attach(Arc::new(DeferredCall {

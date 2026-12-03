@@ -105,6 +105,10 @@ pub struct HostDeclaration {
     pub sealed: bool,
     /// The parameters declared `escaping`, excluding a method receiver.
     pub escaping: Vec<bool>,
+    /// Whether the declaration belongs to the bundled library prelude.
+    pub standard_prelude: bool,
+    /// Whether this declaration is part of a standard module or its replacement.
+    pub standard_module: bool,
 }
 
 impl Checker<'_> {
@@ -115,6 +119,12 @@ impl Checker<'_> {
         let prelude = self._declared.as_ref().map(|declared| declared.file);
         for index in 0..self.defs.len() {
             let def = &self.defs[index];
+            if def
+                .unit()
+                .is_some_and(|unit| self.modules.is_standard_contract(unit))
+            {
+                continue;
+            }
             let span = self.scopes.bindings[def.binding().0].name_span;
             if def.unit().is_some() || Some(span.file) == prelude {
                 declarations.push(HostDeclaration {
@@ -130,6 +140,12 @@ impl Checker<'_> {
                     escaping: def.checked_type().map_or_else(Vec::new, |ty| {
                         ty.params.iter().map(|param| param.escaping).collect()
                     }),
+                    standard_prelude: def
+                        .unit()
+                        .is_some_and(|unit| self.modules.standard_preludes.contains(&unit)),
+                    standard_module: def
+                        .unit()
+                        .is_some_and(|unit| self.modules.is_standard_module(unit)),
                 });
             }
         }
@@ -140,6 +156,9 @@ impl Checker<'_> {
                 continue;
             };
             let unit = self.type_units.get(def.id()).copied();
+            if unit.is_some_and(|unit| self.modules.is_standard_contract(unit)) {
+                continue;
+            }
             if (unit.is_some() || Some(info.name_span.file) == prelude)
                 && matches!(def.id(), crate::DeclId::At(span, _) if *span == info.name_span)
             {
@@ -167,6 +186,9 @@ impl Checker<'_> {
                 ty,
                 sealed: self.sealed.get(def.id()).is_some(),
                 escaping: Vec::new(),
+                standard_prelude: unit
+                    .is_some_and(|unit| self.modules.standard_preludes.contains(&unit)),
+                standard_module: unit.is_some_and(|unit| self.modules.is_standard_module(unit)),
             });
         }
         declarations
@@ -381,6 +403,12 @@ impl Checker<'_> {
             .extern_uses
             .iter()
             .filter(|(definition, _)| id.is_none() || *definition == id)
+            .filter(|(_, found)| {
+                !self
+                    .modules
+                    .unit_of(found.at.file)
+                    .is_some_and(|unit| self.modules.is_standard_contract(unit))
+            })
             .map(|(_, found)| found.clone())
             .collect();
         uses.sort_by_key(|found| {

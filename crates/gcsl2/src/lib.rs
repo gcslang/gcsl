@@ -42,6 +42,7 @@ mod memory;
 mod program;
 mod request;
 mod session;
+mod standard;
 mod units;
 
 use std::path::{Path, PathBuf};
@@ -83,6 +84,10 @@ pub struct Outcome {
     /// Every problem found: errors, which stop the program running or
     /// mean it failed, and warnings, which do not.
     pub diagnostics: Vec<Diagnostic>,
+    /// Text written to standard output as the program ran.
+    pub stdout: String,
+    /// Text written to standard error as the program ran.
+    pub stderr: String,
 }
 
 impl Outcome {
@@ -101,14 +106,16 @@ impl Outcome {
 /// top-level definition alone, as an answer of a request's engine, and
 /// the rest of the program from those answers. See [`run_file_with`].
 pub fn run(sources: &mut SourceMap, name: &str, text: &str) -> Outcome {
+    let stdout = standard::Capture::default();
+    let stderr = standard::Capture::default();
     let load = Load {
         files: Arc::new(MemoryHost::new()),
         options: Options::new(),
         module_name: None,
         jobs: &Sequential,
-        bindings: Bindings::new(),
+        bindings: Bindings::standard_with_writers(stdout.clone(), stderr.clone()),
     };
-    finish(Program::text(load, sources, name, text, false))
+    finish(Program::text(load, sources, name, text), stdout, stderr)
 }
 
 #[cfg(test)]
@@ -160,15 +167,16 @@ pub fn run_file_with(
     jobs: &dyn Jobs,
     path: &Path,
 ) -> std::io::Result<Outcome> {
+    let stdout = standard::Capture::default();
+    let stderr = standard::Capture::default();
     let load = Load {
         files: host,
         options: options.clone(),
         module_name: None,
         jobs,
-        bindings: Bindings::new(),
+        bindings: Bindings::standard_with_writers(stdout.clone(), stderr.clone()),
     };
-    let (loaded, _) = Program::file(load, sources, path, false)?;
-    Ok(finish(loaded))
+    Ok(finish(Program::file(load, sources, path)?, stdout, stderr))
 }
 
 /// What a path is, for a tool deciding how to check it: what
@@ -237,17 +245,13 @@ pub fn check_file(
     jobs: &dyn Jobs,
     path: &Path,
 ) -> std::io::Result<CheckedFile> {
-    let load = Load {
-        files: host,
-        options: options.clone(),
-        module_name: None,
-        jobs,
-        bindings: Bindings::new(),
-    };
-    let (loaded, path) = Program::file(load, sources, path, false)?;
+    let mut session = Session::once(host, options, sources);
+    let checked = session.file_checked(jobs, path, false, None);
+    session.add_files(sources);
+    let checked = checked?;
     Ok(CheckedFile {
-        path,
-        diagnostics: loaded.diagnostics,
+        path: checked.path,
+        diagnostics: checked.diagnostics,
     })
 }
 
@@ -286,7 +290,7 @@ pub fn analyze_file(
 }
 
 /// Runs the checked program and gives the one-shot API its value.
-fn finish(loaded: Loaded) -> Outcome {
+fn finish(loaded: Loaded, stdout: standard::Capture, stderr: standard::Capture) -> Outcome {
     let Loaded {
         program,
         mut diagnostics,
@@ -306,14 +310,19 @@ fn finish(loaded: Loaded) -> Outcome {
                     .map(|demand| demand.place)
                     .unwrap_or_else(|| program.entry_place());
                 diagnostics.push(Diagnostic::error(
-                    "a one-shot run is waiting for a host",
+                    "internal error: a one-shot run is waiting for a host",
                     place,
                 ));
                 None
             }
         }
     });
-    Outcome { value, diagnostics }
+    Outcome {
+        value,
+        diagnostics,
+        stdout: stdout.text(),
+        stderr: stderr.text(),
+    }
 }
 
 /// Every file of a module, parsed: what [`parse_module`] gives.

@@ -31,7 +31,7 @@ use gcsl2_engine::Jobs;
 
 use crate::files::{self, Entries, Env, Front, Phases, Source, Text};
 use crate::host::{DirEntry, Files, Options, normalize};
-use crate::units::FindModule;
+use crate::units::{FindModule, ReplaceStandard};
 use crate::{Analysis, CheckedFile, CheckedModule, Target, checked, load};
 
 /// A module, or a file, kept open by a tool: an engine of questions that
@@ -147,6 +147,7 @@ impl Session {
         }
         self.invalidate_dirs_above(&path);
         self.front.invalidate_all::<FindModule>();
+        self.front.invalidate_all::<ReplaceStandard>();
     }
 
     /// Invalidates the listing of each directory above `path` that has
@@ -678,6 +679,10 @@ impl Files for Overlay {
 
     fn find_module(&self, name: &str, importer: Option<&Path>) -> Option<PathBuf> {
         self.host.find_module(name, importer)
+    }
+
+    fn replace_standard(&self, name: &str) -> Option<PathBuf> {
+        self.host.replace_standard(name)
     }
 
     fn display(&self, path: &Path) -> String {
