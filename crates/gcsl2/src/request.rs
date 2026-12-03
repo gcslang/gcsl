@@ -193,13 +193,18 @@ impl Demand {
     pub fn deferred_call(&self) -> Option<Call<'_>> {
         let call = self.raw.attachment::<DeferredCall>()?;
         let operation = self.program.0.graph.program().operation(call.op);
+        let args = call
+            .args
+            .iter()
+            .map(|arg| arg.handle())
+            .collect::<Option<Vec<_>>>()?;
         Some(Call {
             program: &self.program,
             operation,
             args: Call::handles(
                 &self.program,
                 operation,
-                &call.args,
+                &args,
                 &call.escaping,
                 self.call,
                 call.place,

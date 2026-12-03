@@ -180,7 +180,7 @@ impl Fulfil {
 
     /// Gives a lazy result of the same graph.
     pub fn handle(self, graph: &crate::Graph, value: LazyValue) {
-        self.give(|| Given::Handle(graph.retain_returned(value.0)));
+        self.give(|| Given::Handle(graph.retain_value(value.0)));
     }
     /// Gives the result: the call's value.
     pub fn value(self, value: Value) {

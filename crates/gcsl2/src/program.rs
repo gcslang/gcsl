@@ -628,7 +628,7 @@ struct Issuer {
 
 pub(crate) struct DeferredCall {
     pub(crate) op: OpId,
-    pub(crate) args: Vec<LazyValue>,
+    pub(crate) args: Vec<gcsl2_runtime::RetainedValue>,
     pub(crate) order: Option<Order>,
     pub(crate) place: Span,
     pub(crate) fulfil: Mutex<Option<Fulfil>>,
@@ -652,7 +652,12 @@ impl Issue for Issuer {
                 let (pending, fulfil) = Pending::at(&program, raw.place());
                 pending.raw.attach(Arc::new(DeferredCall {
                     op: raw.op(),
-                    args: raw.args().to_vec(),
+                    args: raw
+                        .args()
+                        .iter()
+                        .cloned()
+                        .map(|arg| program.0.graph.retain(arg))
+                        .collect(),
                     order: raw.order(),
                     place: raw.place(),
                     fulfil: Mutex::new(Some(fulfil)),

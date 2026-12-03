@@ -75,9 +75,9 @@ use crate::value::Value;
 pub struct Graph {
     program: Arc<Program>,
     entry: OnceLock<Lazy>,
-    /// Values given back by deferred answers. The answer keeps a weak
-    /// reference in case the value depends on the answer itself.
-    returned: Arc<Mutex<HashMap<CallId, Lazy>>>,
+    /// Values held by pending results and their records. The leases
+    /// refer back weakly in case a value needs its own pending result.
+    retained: Arc<Mutex<HashMap<CallId, Lazy>>>,
     /// What answers the program's operations, if anything does.
     issue: Option<Arc<dyn Issue>>,
     /// For each operation, how far each of its arguments is computed
@@ -150,6 +150,16 @@ impl Drop for RetainedAnswer {
     }
 }
 
+/// A graph-owned value kept alive by a host's pending record.
+pub struct RetainedValue(Arc<RetainedAnswer>);
+
+impl RetainedValue {
+    /// Gives the value while its graph is still alive.
+    pub fn handle(&self) -> Option<LazyValue> {
+        self.0.upgrade().map(LazyValue)
+    }
+}
+
 /// A run of the evaluator under way, as the graph knows it.
 struct Running {
     /// The thread running it.
@@ -190,6 +200,12 @@ pub(crate) enum Waited {
 }
 
 impl Graph {
+    /// Retains a value until this lease is dropped or the graph goes away.
+    /// A pending record can keep the lease without owning the graph.
+    pub fn retain(&self, value: LazyValue) -> RetainedValue {
+        RetainedValue(self.retain_value(value.0))
+    }
+
     /// A graph of `program`'s values, none of them made yet. Nothing
     /// answers its operations: a call of one aborts.
     pub fn new(program: impl Into<Arc<Program>>) -> Self {
@@ -236,7 +252,7 @@ impl Graph {
         Self {
             issue,
             entry: OnceLock::new(),
-            returned: Arc::default(),
+            retained: Arc::default(),
             needs,
             calls: Mutex::new(HashMap::new()),
             roots: (0..program.fragment_count())
@@ -279,17 +295,17 @@ impl Graph {
         eval::check_value(self, value, ty)
     }
 
-    pub(crate) fn retain_returned(&self, value: Lazy) -> Arc<RetainedAnswer> {
+    pub(crate) fn retain_value(&self, value: Lazy) -> Arc<RetainedAnswer> {
         let key = CallId::new();
         let target = value.downgrade();
-        self.returned
+        self.retained
             .lock()
             .expect("the table of returned values did not panic")
             .insert(key, value);
         Arc::new(RetainedAnswer {
             key,
             target,
-            table: Arc::downgrade(&self.returned),
+            table: Arc::downgrade(&self.retained),
         })
     }
 
@@ -622,7 +638,7 @@ mod tests {
         let graph = Graph::new(chain(1));
         let (pending, fulfil) = crate::Pending::new();
         fulfil.handle(&graph, crate::LazyValue::computed(Value::Bool(true)));
-        assert_eq!(graph.returned.lock().unwrap().len(), 1);
+        assert_eq!(graph.retained.lock().unwrap().len(), 1);
         let Some(crate::operation::Given::Handle(answer)) = pending.answer() else {
             panic!("expected the given handle");
         };
@@ -630,13 +646,13 @@ mod tests {
             answer.take().unwrap().computed(),
             Some(Value::Bool(true))
         ));
-        assert!(graph.returned.lock().unwrap().is_empty());
+        assert!(graph.retained.lock().unwrap().is_empty());
 
         let (pending, fulfil) = crate::Pending::new();
         fulfil.handle(&graph, crate::LazyValue::computed(Value::Bool(false)));
-        assert_eq!(graph.returned.lock().unwrap().len(), 1);
+        assert_eq!(graph.retained.lock().unwrap().len(), 1);
         drop(pending);
-        assert!(graph.returned.lock().unwrap().is_empty());
+        assert!(graph.retained.lock().unwrap().is_empty());
     }
 
     pub(super) fn span() -> Span {

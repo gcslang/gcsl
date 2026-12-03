@@ -26,7 +26,7 @@ mod value;
 pub use error::{ArithError, ErrorKind, EvalError, Sequence, TraceStep};
 pub use eval::{MAX_CALL_DEPTH, evaluate};
 pub use float::Float;
-pub use graph::Graph;
+pub use graph::{Graph, RetainedValue};
 pub use host::{ExternValue, HostData, Identity};
 pub use identity::CodeIdentities;
 pub use int::{Int, MAX_INT_BITS};
