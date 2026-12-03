@@ -60,7 +60,7 @@ impl Int {
             return Int(Repr::Small(value as i64));
         }
         let big = BigInt::from_f64(value).expect("a finite float is an integer");
-        Int(Repr::Big(Arc::new(big)))
+        Int::from_big(big).expect("a finite float fits the integer size limit")
     }
 
     /// The integer, if it fits in an `i64`.
@@ -534,6 +534,14 @@ mod tests {
                 .unwrap()
                 .to_string(),
             "123456789012345678901234567890"
+        );
+    }
+
+    #[test]
+    fn integral_float_uses_the_same_representation_as_an_integer_literal() {
+        assert_eq!(
+            Int::from_integral_f64(-9_223_372_036_854_775_808.0),
+            Int::from(i64::MIN)
         );
     }
 }
