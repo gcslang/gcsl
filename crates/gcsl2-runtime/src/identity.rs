@@ -83,7 +83,7 @@ use crate::value::{MarkId, Value};
 /// The version of the encoding, its first byte: a change to the encoding
 /// changes it, so that no identity of the old encoding is taken for one of
 /// the new.
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 /// FNV-1a, of 128 bits, of `bytes`, big-endian.
 fn fnv1a_128(bytes: &[u8]) -> [u8; 16] {
@@ -339,7 +339,12 @@ impl CodeIdentities {
                     }
                     None => out.push(b'n'),
                 }
-                for input in 0..code.input_count() {
+                // A method's synthetic receiver default belongs to the
+                // environment in which it was made. Checking a definition
+                // apart builds it without that environment. Its explicitly
+                // declared defaults are part of its code in either case.
+                let receiver = code.is_method().then(|| code.default_for(0)).flatten();
+                for input in usize::from(code.is_method())..code.input_count() {
                     match code.default_for(input) {
                         Some(slot) => {
                             out.push(b'd');
@@ -348,14 +353,21 @@ impl CodeIdentities {
                         None => out.push(b'n'),
                     }
                 }
-                number(&mut out, code.slot_count() - code.input_count());
+                number(
+                    &mut out,
+                    code.slot_count() - code.input_count() - usize::from(receiver.is_some()),
+                );
                 number(&mut out, usize::from(entry.is_some()));
                 // Each slot's initializer, in order, then the entry: pushed
                 // in reverse.
                 work.extend(entry.map(Work::Node));
                 for slot in (code.input_count()..code.slot_count()).rev() {
+                    let slot = Slot::new(slot);
+                    if Some(slot) == receiver {
+                        continue;
+                    }
                     let initializer = code
-                        .initializer(Slot::new(slot))
+                        .initializer(slot)
                         .expect("a slot past the inputs has an initializer");
                     work.push(Work::Node(initializer));
                 }
@@ -447,6 +459,38 @@ impl CodeIdentities {
         frame
             .work
             .push(Work::Item(Item::Slot(fragment, body, slot)));
+    }
+
+    /// The declaration behind a closure which is statically unbound.
+    /// A linked method is bound by a separate node at its use.
+    fn unbound_method(
+        &self,
+        mut fragment: FragmentId,
+        mut node: NodeId,
+    ) -> Option<(FragmentId, BodyId, Arc<str>)> {
+        let mut seen = std::collections::HashSet::new();
+        while seen.insert((fragment, node)) {
+            match &self.program.fragment(fragment).node(node).kind {
+                NodeKind::Global(global) => {
+                    let global = self.program.global(self.program.linked(fragment, *global));
+                    fragment = global.fragment;
+                    node = self
+                        .program
+                        .body((fragment, BodyId::ROOT))
+                        .initializer(global.slot)?;
+                }
+                NodeKind::Closure {
+                    body,
+                    name,
+                    this: None,
+                    ..
+                } if self.program.body((fragment, *body)).is_method() => {
+                    return Some((fragment, *body, name.clone()));
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// The names of the types marks are of, and of the enums, by the
@@ -570,8 +614,13 @@ impl CodeIdentities {
                 self.read(frame, global.fragment, BodyId::ROOT, global.slot);
             }
             NodeKind::Bind(function, this) => {
-                out.push(13);
-                next.push(Work::Node(*function));
+                if let Some((fragment, body, name)) = self.unbound_method(fragment, *function) {
+                    closure(out, &name, true);
+                    next.push(Work::Item(Item::Body(fragment, body)));
+                } else {
+                    out.push(13);
+                    next.push(Work::Node(*function));
+                }
                 next.push(Work::Slot(*this));
             }
             NodeKind::Object(object) => {

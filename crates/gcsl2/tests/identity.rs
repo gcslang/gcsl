@@ -2,13 +2,14 @@
 //! same however its file is formatted, commented or ordered, and for each
 //! build of it, and different when anything it does changes.
 //!
-//! The program is checked as one unit, by `Declared::check_program` with no
-//! answers, so each definition is lowered in place in the file's program,
-//! not apart as a request's engine checks it: the engine's program has no
-//! public way out of the `gcsl2` crate.
+//! Check identities both through the public loader and with definitions
+//! lowered in place by `Declared::check_program`.
 
+use std::path::Path;
+use std::process::Command;
 use std::sync::Arc;
 
+use gcsl2::{Bindings, Load, MemoryHost, Options, Sequential, Stop, View, Want};
 use gcsl2_diagnostics::SourceMap;
 use gcsl2_runtime::ir::Program;
 use gcsl2_runtime::{CodeIdentities, Identity};
@@ -17,6 +18,10 @@ use gcsl2_runtime::{CodeIdentities, Identity};
 /// files are added to the sources first, so that the file's number differs
 /// from one build to another.
 fn program(text: &str, before: usize) -> Arc<Program> {
+    program_of(text, before, false)
+}
+
+fn program_of(text: &str, before: usize, directory: bool) -> Arc<Program> {
     let mut sources = SourceMap::new();
     for index in 0..before {
         sources.add(format!("other{index}.gcsl"), "1");
@@ -34,7 +39,7 @@ fn program(text: &str, before: usize) -> Arc<Program> {
             prelude: None,
         }],
         parent: None,
-        directory: false,
+        directory,
         declarations: None,
         shared: None,
     });
@@ -71,6 +76,87 @@ fn definition(identities: &mut CodeIdentities, name: &str) -> Identity {
 /// other files.
 fn identity(text: &str, name: &str, before: usize) -> Identity {
     definition(&mut CodeIdentities::new(program(text, before)), name)
+}
+
+const LINKED: &str =
+    "fn double(n: Int): Int { n * 2 }\nfn total(n: Int): Int { double(n) + 3 }\ntotal";
+
+fn loaded_identity(text: &str) -> Identity {
+    let files = Arc::new(MemoryHost::new().with_file("/project/mod.gcsl", text));
+    let loaded = gcsl2::Program::load_file(
+        Load {
+            files,
+            options: Options::new(),
+            module_name: None,
+            jobs: &Sequential,
+            bindings: Bindings::new(),
+        },
+        Path::new("/project/mod.gcsl"),
+    )
+    .unwrap();
+    assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+    let program = loaded.program.unwrap();
+    let Stop::Finished(Ok(handle)) = program.request(Want::Look(program.root())).run() else {
+        panic!("the program gives a callable");
+    };
+    let Some(View::Callable(callable)) = handle.view() else {
+        panic!("the program gives a callable")
+    };
+    callable.definition().unwrap().identity().clone()
+}
+
+#[test]
+fn a_definition_checked_by_the_engine_has_its_in_place_identity() {
+    let checked = gcsl2::check_definitions(
+        &mut SourceMap::new(),
+        Arc::new(MemoryHost::new().with_file("/project/mod.gcsl", LINKED)),
+        &Options::new(),
+        &Sequential,
+        Path::new("/project"),
+    )
+    .unwrap();
+    assert_eq!((checked.checked, checked.not_alone), (2, 0));
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let direct = program_of(LINKED, 5, true);
+    assert_eq!(
+        loaded_identity(LINKED),
+        definition(&mut CodeIdentities::new(direct), "total")
+    );
+    let changed = LINKED.replace("double(n) + 3", "double(n) + 4");
+    assert_ne!(loaded_identity(LINKED), loaded_identity(&changed));
+}
+
+#[test]
+fn a_definition_has_one_identity_in_independent_processes() {
+    const PROBE: &str = "GCSL2_TEST_CODE_IDENTITY";
+    if let Some(variant) = std::env::var_os(PROBE) {
+        let text = if variant == "edited" {
+            format!("# A comment\nfn unrelated(): String {{ \"new\" }}\n{LINKED}")
+        } else {
+            LINKED.to_owned()
+        };
+        println!("definition identity {:?}", loaded_identity(&text));
+        return;
+    }
+    let run = |variant: &str| {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_definition_has_one_identity_in_independent_processes",
+                "--nocapture",
+            ])
+            .env(PROBE, variant)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("definition identity "))
+            .expect("the child reports the definition's identity")
+            .to_owned()
+    };
+    assert_eq!(run("original"), run("edited"));
 }
 
 const BASE: &str = "\
