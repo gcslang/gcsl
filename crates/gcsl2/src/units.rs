@@ -366,14 +366,14 @@ pub(crate) enum ImportError {
 }
 
 impl Question<Env> for ImportTarget {
-    type Answer = Result<UnitKey, ImportError>;
+    type Answer = Result<ResolvedImport, ImportError>;
 
     fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
         computing::<Self>(cx);
         match &self.spec {
-            ImportSpec::Unquoted(text) => self.unquoted(cx, text),
+            ImportSpec::Unquoted(text) => self.unquoted(cx, text).map(unnamed),
             ImportSpec::Quoted(text) if is_relative(text) => {
-                relative(cx, &normalize(&self.dir.join(text)))
+                relative(cx, &normalize(&self.dir.join(text))).map(unnamed)
             }
             ImportSpec::Quoted(text) => self.module(cx, text),
         }
@@ -389,11 +389,23 @@ impl Question<Env> for ImportTarget {
 }
 
 /// Where an import leads, or [`CutShort`].
-type Target = Result<Result<UnitKey, ImportError>, CutShort>;
+type Target = Result<UnitKey, ImportError>;
+
+/// The unit an import reaches and, for a named import, the module that
+/// supplied it. A path inside that module uses the module's prefix.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct ResolvedImport {
+    pub(crate) key: UnitKey,
+    pub(crate) module: Option<(PathBuf, String)>,
+}
+
+fn unnamed(target: Target) -> Result<ResolvedImport, ImportError> {
+    target.map(|key| ResolvedImport { key, module: None })
+}
 
 impl ImportTarget {
     /// Where an unquoted path leads, from the top of the module.
-    fn unquoted(&self, cx: &Cx<'_, Env>, text: &str) -> Target {
+    fn unquoted(&self, cx: &Cx<'_, Env>, text: &str) -> Result<Target, CutShort> {
         let Some(top) = &self.top else {
             return Ok(Err(ImportError::NoModule));
         };
@@ -422,7 +434,11 @@ impl ImportTarget {
     }
 
     /// Where a quoted path naming another module leads.
-    fn module(&self, cx: &Cx<'_, Env>, text: &str) -> Target {
+    fn module(
+        &self,
+        cx: &Cx<'_, Env>,
+        text: &str,
+    ) -> Result<Result<ResolvedImport, ImportError>, CutShort> {
         let segments: Vec<&str> = text.split('/').collect();
         for length in (1..=segments.len()).rev() {
             let name = segments[..length].join("/");
@@ -440,7 +456,10 @@ impl ImportTarget {
                 }));
             }
             return Ok(match walk(cx, &top, segments[length..].iter().copied())? {
-                Ok(dir) => Ok(UnitKey::Dir(dir)),
+                Ok(dir) => Ok(ResolvedImport {
+                    key: UnitKey::Dir(dir),
+                    module: Some((top, name)),
+                }),
                 Err(reached) => Err(ImportError::ModuleNoDir {
                     name,
                     missing: segments[length..length + reached + 1].join("/"),
@@ -453,7 +472,7 @@ impl ImportTarget {
 
 /// Where a quoted path relative to the importing file leads, to `path`: a
 /// directory of a module, or a file, which stands alone.
-fn relative(cx: &Cx<'_, Env>, path: &Path) -> Target {
+fn relative(cx: &Cx<'_, Env>, path: &Path) -> Result<Target, CutShort> {
     if cx.ask(&Text(Source::Path(path.to_path_buf())))?.is_ok() {
         return Ok(Ok(UnitKey::Alone(path.to_path_buf())));
     }

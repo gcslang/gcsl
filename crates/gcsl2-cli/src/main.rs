@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use gcsl2::diagnostics::{Color, render};
-use gcsl2::{DirEntry, Host, Options, SourceMap, run, run_file};
+use gcsl2::{DirEntry, Files, Options, SourceMap, run, run_file};
 
 /// GCSL 2.
 #[derive(Parser)]
@@ -148,7 +148,7 @@ fn program(args: RunArgs) -> Result<Program, String> {
 /// in for a module that a quoted path names. Provisional.
 const LIBRARIES: &str = "GCSL_LIBRARIES";
 
-/// The disk, as the command's host: see [`gcsl2::Host`].
+/// The disk, as the command's source of files.
 ///
 /// A module that a quoted path names, such as `"github.com/gcslib/ppk"`, is
 /// looked for, as a directory of that path, in each directory that
@@ -168,7 +168,7 @@ impl DiskHost {
     }
 }
 
-impl Host for DiskHost {
+impl Files for DiskHost {
     fn read_dir(&self, path: &Path) -> std::io::Result<Vec<DirEntry>> {
         std::fs::read_dir(path)?
             .map(|entry| {

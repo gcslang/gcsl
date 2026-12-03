@@ -5,7 +5,7 @@
 //! designed yet. It is the least that running a module needs, and will
 //! change.
 //!
-//! A [`Host`] reads files and directories, and finds a module that a
+//! A [`Files`] implementation reads files and directories, and finds a module that a
 //! quoted path names, such as `"github.com/gcslib/ppk"`. The language
 //! never touches the disk itself: the `gcsl2` command gives it a host that
 //! reads the disk, and tests give it a [`MemoryHost`]. Paths are a host's
@@ -35,7 +35,7 @@ pub struct DirEntry {
 /// Files can be read on several threads at once, those of the host's jobs,
 /// so a host is shared between threads. Each method answers at once from
 /// what the host has: see [`gcsl2_engine`] on waiting for the host.
-pub trait Host: Send + Sync {
+pub trait Files: Send + Sync {
     /// The entries of the directory at `path`.
     ///
     /// # Errors
@@ -171,7 +171,7 @@ impl MemoryHost {
     }
 }
 
-impl Host for MemoryHost {
+impl Files for MemoryHost {
     fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
         let path = normalize(path);
         let mut files = BTreeSet::new();

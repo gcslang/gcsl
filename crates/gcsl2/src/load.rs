@@ -56,7 +56,7 @@ use gcsl2_syntax::ast::{Import, ImportPath};
 use crate::Target;
 use crate::declared::{Declared, Shared};
 use crate::files::{Front, Parsed, Source, Text, io_error};
-use crate::host::{FileKind, Host, Options, normalize};
+use crate::host::{FileKind, Files, Options, normalize};
 use crate::units::{DirUnit, ImportError, ImportSpec, ImportTarget, UnitKey, file_name};
 
 /// A program, loaded: its units, where its imports lead, the file run and
@@ -86,9 +86,12 @@ struct UnitInfo {
 struct Loader<'a> {
     front: &'a Front,
     jobs: &'a dyn Jobs,
-    host: &'a dyn Host,
+    host: &'a dyn Files,
     options: &'a Options,
     modules: Modules,
+    /// The first name that led to each module or standalone file. The
+    /// entry has the name the host gave it, which can be absent.
+    module_names: HashMap<UnitKey, Option<Arc<str>>>,
     diagnostics: Vec<Diagnostic>,
     /// The unit of each directory loaded, by its path.
     dir_units: HashMap<PathBuf, UnitId>,
@@ -111,9 +114,59 @@ struct Loader<'a> {
 /// # Errors
 ///
 /// If the file at `path` cannot be read.
-pub(crate) fn load(front: &Front, jobs: &dyn Jobs, path: &Path) -> std::io::Result<Loaded> {
-    let (path, target) = classify(front, path)?;
+pub(crate) fn load(
+    front: &Front,
+    jobs: &dyn Jobs,
+    path: &Path,
+    module_name: Option<&str>,
+) -> std::io::Result<Loaded> {
+    load_entry(front, jobs, path, false, module_name)
+}
+
+/// Loads a file supplied as text, with a path for its relative imports.
+pub(crate) fn load_text(
+    front: &mut Front,
+    jobs: &dyn Jobs,
+    name: &str,
+    text: &str,
+    module_name: Option<&str>,
+) -> Loaded {
+    let path = normalize(Path::new(name));
+    let source = Source::Path(path.clone());
+    front.env().file_named(&source, Some(name));
+    front.set(&Text(source), Ok(Arc::from(text)));
+    load_entry(front, jobs, &path, true, module_name).expect("the entry's text was supplied")
+}
+
+fn load_entry(
+    front: &Front,
+    jobs: &dyn Jobs,
+    path: &Path,
+    text: bool,
+    module_name: Option<&str>,
+) -> std::io::Result<Loaded> {
+    let (path, target) = if text {
+        (path.to_path_buf(), Target::Alone { module: None })
+    } else {
+        classify(front, path)?
+    };
     let mut loader = Loader::new(front, jobs);
+    let name = module_name.map(Arc::from);
+    match &target {
+        Target::Member { top, .. } => {
+            loader.module_names.insert(UnitKey::Dir(top.clone()), name);
+        }
+        Target::Alone { module } => {
+            if let Some(top) = module {
+                loader
+                    .module_names
+                    .insert(UnitKey::Dir(top.clone()), name.clone());
+            }
+            loader
+                .module_names
+                .insert(UnitKey::Alone(path.clone()), name);
+        }
+    }
     let entry = match target {
         Target::Member { directory, .. } => loader.load_dir(&directory),
         Target::Alone { module } => loader.load_alone(&path, module),
@@ -127,6 +180,7 @@ pub(crate) fn load(front: &Front, jobs: &dyn Jobs, path: &Path) -> std::io::Resu
     while let Some(unit) = loader.pending.pop() {
         loader.follow_imports(unit);
     }
+    loader.name_units();
     loader.share();
     loader.modules.set_order(loader.order.clone());
     Ok(Loaded {
@@ -217,6 +271,7 @@ pub(crate) fn load_module(front: &Front, jobs: &dyn Jobs, top: &Path) -> LoadedM
     while let Some(unit) = loader.pending.pop() {
         loader.follow_imports(unit);
     }
+    loader.name_units();
     loader.share();
     loader.modules.set_order(loader.order.clone());
     LoadedModule {
@@ -237,6 +292,7 @@ impl<'a> Loader<'a> {
             host: &*env.host,
             options: &env.options,
             modules: Modules::new(),
+            module_names: HashMap::new(),
             diagnostics: Vec::new(),
             dir_units: HashMap::new(),
             file_units: HashMap::new(),
@@ -313,6 +369,30 @@ impl<'a> Loader<'a> {
             {
                 unit.shared = Some(self.front.ask(&Shared(info.key.clone())));
             }
+        }
+    }
+
+    fn name_units(&mut self) {
+        let names: Vec<_> = self
+            .modules
+            .units()
+            .zip(&self.info)
+            .filter_map(|((id, _), info)| {
+                let key = match &info.key {
+                    UnitKey::Dir(_) => UnitKey::Dir(info.top.clone()?),
+                    UnitKey::Prelude(index) => {
+                        return Some((
+                            id,
+                            Arc::from(format!("prelude.{}", self.options.extensions[*index].name)),
+                        ));
+                    }
+                    key => key.clone(),
+                };
+                Some((id, self.module_names.get(&key)?.as_ref()?.clone()))
+            })
+            .collect();
+        for (id, name) in names {
+            self.modules.set_module_name(id, name);
         }
     }
 
@@ -489,19 +569,37 @@ impl<'a> Loader<'a> {
             file_path,
             spec.clone(),
         ));
-        match target {
-            Ok(UnitKey::Dir(dir)) => Some(self.load_dir(&dir)),
-            Ok(UnitKey::Alone(path)) => {
+        let target = match target {
+            Ok(target) => target,
+            Err(error) => {
+                self.diagnostics
+                    .push(import_error(&error, spec.text(), span));
+                return None;
+            }
+        };
+        if let ImportSpec::Quoted(name) = &spec {
+            let (key, name) = match &target.module {
+                Some((top, name)) => (UnitKey::Dir(top.clone()), name),
+                None => {
+                    let key = match &target.key {
+                        UnitKey::Dir(dir) => UnitKey::Dir(self.find_top(dir)?),
+                        key => key.clone(),
+                    };
+                    (key, name)
+                }
+            };
+            self.module_names
+                .entry(key)
+                .or_insert_with(|| Some(name.as_str().into()));
+        }
+        match target.key {
+            UnitKey::Dir(dir) => Some(self.load_dir(&dir)),
+            UnitKey::Alone(path) => {
                 let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
                 let top = self.find_top(&dir);
                 Some(self.load_alone(&path, top))
             }
-            Ok(UnitKey::Prelude(_)) => unreachable!("an import's path leads to no prelude"),
-            Err(error) => {
-                self.diagnostics
-                    .push(import_error(&error, spec.text(), span));
-                None
-            }
+            UnitKey::Prelude(_) => unreachable!("an import's path leads to no prelude"),
         }
     }
 }
