@@ -64,6 +64,33 @@ fn int(value: i64) -> Value {
 }
 
 #[test]
+fn a_range_method_aborts_if_a_host_omits_its_bound() {
+    for (method, start, end, message) in [
+        ("start", None, Some(2.into()), "the range has no start"),
+        ("end", Some(1.into()), None, "the range has no end"),
+    ] {
+        let range = gcsl2::Range {
+            start,
+            end,
+            inclusive: false,
+        };
+        let mut bindings = Bindings::nothing();
+        bindings.operation("test:read", move |_: &OperationCall<'_>| {
+            Answer::Value(Value::Range(range.clone()))
+        });
+        let program = program(Program::load_text(
+            load(bindings),
+            "input.gcsls",
+            &format!("extern fn read(): Range\nread().{method}()"),
+        ));
+        let failure =
+            finished(&mut program.test_request(Want::Complete(program.root()))).unwrap_err();
+        assert_eq!(failure.diagnostic.message, message);
+        assert!(failure.is_abort());
+    }
+}
+
+#[test]
 fn a_static_value_is_computed_once_across_requests() {
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();

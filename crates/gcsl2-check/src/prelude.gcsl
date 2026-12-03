@@ -475,3 +475,17 @@ impl Float {
 }
 
 let extern "builtin" fn stringSplit(text: String, separator: String?, limit: Int?): List<String>
+
+let extern "builtin" fn rangeEndpoint(range: Range, end: Bool): Int?
+let extern "builtin" fn rangeIncludesEnd(range: Range): Bool
+
+impl Range {
+    # Gives the start of the range as written.
+    fn start(): Int { rangeEndpoint(this, false) ?? (abort "the range has no start") }
+
+    # Gives the end of the range as written.
+    fn end(): Int { rangeEndpoint(this, true) ?? (abort "the range has no end") }
+
+    # Says whether the range includes its end.
+    fn includesEnd(): Bool { rangeIncludesEnd(this) }
+}

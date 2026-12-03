@@ -1,4 +1,4 @@
-//! The bundled string and number methods, through the public interface.
+//! The bundled methods through the public interface.
 
 use std::sync::Arc;
 
@@ -139,6 +139,37 @@ fn problem(separator: String?, limit: Int?): String {
 [problem("", 1), problem(",", 0), problem(none, -1)]
 "#,
         r#"["separator", "limit", "limit"]"#,
+    )]);
+}
+
+#[test]
+fn ranges_report_their_written_bounds_and_inclusion() {
+    cases(&[
+        (
+            "let r = -3..=2\n[r.start(), r.end(), r.includesEnd()]",
+            "[-3, 2, true]",
+        ),
+        (
+            "let r = 8..3\n[r.start(), r.end(), r.includesEnd(), (2..2).includesEnd(), (2..=2).includesEnd()]",
+            "[8, 3, false, false, true]",
+        ),
+        (
+            "let bound = 10 ** 50\nlet r = -bound..bound\n[r.start() == -bound, r.end() == bound]",
+            "[true, true]",
+        ),
+    ]);
+}
+
+#[test]
+fn unneeded_range_calls_and_list_items_stay_lazy() {
+    cases(&[(
+        r#"
+fn stop(): Int { abort "this value is not used" }
+let r = 1..(2 + 3)
+let items: List<Int> = [r.start(), (stop()..3).end()]
+[items.len(), items[0], r.end()]
+"#,
+        "[2, 1, 5]",
     )]);
 }
 
@@ -305,6 +336,7 @@ fn every_method_is_pure() {
     (s: String) => s.indent("a"), (s: String) => s.reverse(), (s: String) => s.lines(),
     (s: String) => s.codePoints(), String.fromCodePoints, (s: String) => s.compare("a"),
     Int.parse, Float.parse, (s: String) => s.split(),
+    (r: Range) => r.start(), (r: Range) => r.end(), (r: Range) => r.includesEnd(),
     (n: Int) => n.abs(), (n: Float) => n.abs(), (n: Int) => n.sign(), (n: Int) => n.min(3),
     (n: Int) => n.max(3), (n: Int) => n.clamp(1, 3), (n: Int) => n.toFloat(), (n: Int) => n.sqrt(),
     (n: Int) => n.exp(), (n: Int) => n.ln(), (n: Int) => n.log(2), (n: Int) => n.sin(),
@@ -324,7 +356,7 @@ fn every_method_is_pure() {
     let Some(View::List(items)) = root.view() else {
         panic!("a list of callables")
     };
-    assert_eq!(items.len(), 61);
+    assert_eq!(items.len(), 64);
     for (index, handle) in items.into_iter().enumerate() {
         let Stop::Finished(Ok(handle)) = program.request(Want::Look(handle)).run() else {
             panic!("callable {index} is pure");

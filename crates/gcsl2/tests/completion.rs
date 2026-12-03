@@ -913,6 +913,20 @@ fn bundled_methods_offer_signatures_and_documentation_without_a_call() {
 }
 
 #[test]
+fn range_methods_offer_signatures_and_documentation() {
+    let methods = one("value = (1..3).‸").completions();
+    for (name, result) in [("start", "Int"), ("end", "Int"), ("includesEnd", "Bool")] {
+        let method = named(&methods, name);
+        assert_eq!(method.role, Some(Role::Method));
+        assert!(method.documentation.is_some(), "{name}");
+        let signature = method.signature.as_ref().unwrap();
+        assert!(signature.params.is_empty());
+        assert_eq!(&*signature.result.full, result);
+        assert!(signature.throws.is_none());
+    }
+}
+
+#[test]
 fn static_functions_after_a_type() {
     let asked = one("type Version = distinct String
 impl Version {
