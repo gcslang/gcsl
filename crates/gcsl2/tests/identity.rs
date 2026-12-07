@@ -538,6 +538,51 @@ fn values_made_by_ordered_code_alike_are_not_the_same() {
     );
 }
 
+#[test]
+fn a_lambda_or_definition_checked_at_each_call_is_ordered_as_its_instance_is() {
+    // The value of such a lambda, or of a definition with type parameters,
+    // has a body that never runs; a call runs the instance for its types,
+    // which must say it is ordered, or the unordered `relay` would take
+    // one result for the other.
+    for (text, expected) in [
+        (
+            "extern fn tick() -> Int\nextern fn relay(n: Int): Int\n\
+            let add = (x) => x + tick()\n\
+            let a = add(1)\nlet b = add(1)\n[relay(a), relay(b), a == b]",
+            vec!["Int(1) false", "Int(2) false", "Bool(false) false"],
+        ),
+        (
+            "extern fn tick() -> Int\nextern fn relay(n: Int): Int\n\
+            let add = (x) => x + tick()\n\
+            fn twice(f: (Int) -> Int): List<Int> { [f(1), f(1)] }\n\
+            let both = twice(add)\n[relay(both[0]), relay(both[1])]",
+            vec!["Int(1) false", "Int(2) false"],
+        ),
+        (
+            "extern fn tick() -> Int\nextern fn relay(n: Int): Int\n\
+            fn first<T>(_x: T, n: Int) -> Int { n + tick() }\n\
+            let a = first(\"a\", 1)\nlet b = first(\"a\", 1)\n\
+            let g = first<String>\nlet c = g(\"a\", 1)\n\
+            [relay(a), relay(b), relay(c)]",
+            vec!["Int(1) false", "Int(2) false", "Int(3) false"],
+        ),
+    ] {
+        let program = load_values(text, ticking());
+        let root = request(&program, Want::Complete(program.root()));
+        let View::List(items) = root.view().unwrap() else {
+            panic!("a list")
+        };
+        let shown: Vec<String> = items
+            .iter()
+            .map(|item| {
+                let portable = item.identity().is_portable();
+                format!("{:?} {portable}", item.view().unwrap())
+            })
+            .collect();
+        assert_eq!(shown, expected, "{text}");
+    }
+}
+
 /// Each field of the root of a file, and the root, by its identity in hex
 /// and whether it is portable, after computing it in full.
 fn value_identities(text: &str) -> Vec<String> {
