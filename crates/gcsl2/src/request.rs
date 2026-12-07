@@ -174,7 +174,11 @@ pub struct Demand {
     pub call: CallId,
     /// Where the call is written.
     pub place: Span,
-    /// The source locations in the trace, innermost first.
+    /// The source locations in the trace, innermost first. If the request
+    /// waits for a value that another request computes, while that
+    /// request's callback answers this call on another thread, the chain
+    /// goes from the call to this request's own places: the other
+    /// request's, from the value to the call, are left out.
     pub chain: Vec<Span>,
     raw: RawDemand,
     program: Program,

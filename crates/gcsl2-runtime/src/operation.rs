@@ -344,7 +344,11 @@ pub struct RawDemand {
     /// Where the operation was called.
     pub place: Span,
     /// What needed its result, innermost first: the steps a failure there
-    /// would have in its trace.
+    /// would have in its trace. If the run waits for a value that another
+    /// run computes, while that run's callback answers this call on
+    /// another thread, the chain goes from the call to this run's own
+    /// steps: the other run's steps, from the value to the call, are on
+    /// its thread, and are left out.
     pub chain: Vec<TraceStep>,
     pub(crate) settle: Arc<Settle>,
 }
