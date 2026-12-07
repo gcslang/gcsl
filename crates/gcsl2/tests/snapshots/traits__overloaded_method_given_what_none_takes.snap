@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"type Sink<Item> = trait { fn put(item: Item): Int }\\ntype Box = distinct Int\\nimpl Sink<Int> for Box { fn put(item: Int): Int { item } }\\nimpl Sink<String> for Box { fn put(_item: String): Int { 0 } }\\nBox{ 1 }.put(true)\")"
+---
+error: no `impl` of `Sink.put` here takes a `Bool`
+  ╭▸ input:5:14
+  │
+3 │ impl Sink<Int> for Box { fn put(item: Int): Int { item } }
+  │ ────────────────────── this one does not
+4 │ impl Sink<String> for Box { fn put(_item: String): Int { 0 } }
+  │ ───────────────────────── this one does not
+5 │ Box{ 1 }.put(true)
+  ╰╴             ━━━━ this is a `Bool`

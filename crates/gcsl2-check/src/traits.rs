@@ -61,7 +61,9 @@ use std::sync::Arc;
 
 use gcsl2_diagnostics::{Diagnostic, Span, TextRange};
 use gcsl2_runtime::ir::{ArmTest, BodyId, NodeId, NodeKind};
-use gcsl2_syntax::ast::{FnDef, ImplDecl, MemberList, NameRef, Pattern, StaticValue, Stmt};
+use gcsl2_syntax::ast::{
+    FnDef, ImplDecl, MemberList, NameRef, Pattern, StaticValue, Stmt, TypeParamList,
+};
 use gcsl2_syntax::name;
 
 use crate::block::{BindingId, BindingInfo};
@@ -69,7 +71,9 @@ use crate::expr::{Operand, quoted};
 use crate::function::{DefId, Owner};
 use crate::named::{TypeBinding, shown_name};
 use crate::test::Test;
-use crate::ty::{DeclId, DefKind, FnTy, NamedTy, ParamTy, Role, TypeDef, TypeVar};
+use crate::ty::{
+    DeclId, DefKind, FnTy, Head, NamedTy, ParamTy, Role, TraitShape, TypeDef, TypeVar, Variance,
+};
 use crate::{Checker, SlotAt, Ty, Typed};
 
 /// A trait.
@@ -114,6 +118,10 @@ pub(crate) enum ImplKind {
 pub(crate) struct ImplInfo {
     /// The trait it implements, if it implements one.
     pub(crate) trait_def: Option<Arc<TypeDef>>,
+    /// The arguments it gives that trait, as in `impl<T> Iterable<T> for
+    /// List<T>`, with its type parameters in them: one for each of the
+    /// trait's type parameters.
+    pub(crate) trait_args: Vec<Ty>,
     /// The type it gives methods to, as written, with its type parameters
     /// in it.
     pub(crate) ty: Ty,
@@ -325,6 +333,26 @@ pub(crate) struct Dispatch {
     shown: Arc<str>,
 }
 
+/// A method read as what a call calls, whose `impl`s are an overload set,
+/// as `d.multiply` with `Multiply<Int, Duration>` and `Multiply<Duration,
+/// Duration>` for `Duration`: the call chooses among them by its
+/// arguments. See [`Checker::call_overload`].
+pub(crate) struct Overload {
+    object: Operand,
+    name: Arc<str>,
+    candidates: Vec<Candidate>,
+}
+
+/// An overload set at its call: the method's object and name, its
+/// candidates, and each one's type on the object.
+#[derive(Clone, Copy)]
+struct OverloadSet<'a> {
+    object: &'a Operand,
+    name: &'a str,
+    candidates: &'a [Candidate],
+    types: &'a [Arc<FnTy>],
+}
+
 /// A trait's member, as an `impl` is checked against it: its name, its
 /// type, whether it has a default, and its signature as written.
 type MemberSummary = (Arc<str>, Option<Arc<FnTy>>, bool, String);
@@ -352,7 +380,13 @@ impl Checker<'_> {
     /// block is declared.
     pub(crate) fn declare_trait(&mut self, def: &Arc<TypeDef>, list: &MemberList, span: Span) {
         let this = self.type_var_at(span, Role::TraitThis, "This");
-        this.set_bound(Ty::Named(Arc::new(NamedTy::new(def.clone(), Vec::new()))));
+        // The trait given its own parameters: `Iterable<Item>`.
+        let args = def
+            .params
+            .iter()
+            .map(|param| Ty::Var(param.clone()))
+            .collect();
+        this.set_bound(Ty::Named(Arc::new(NamedTy::new(def.clone(), args))));
         let mut members: Vec<TraitMember> = Vec::new();
         for syntax in list.members() {
             if let Some(word) = syntax.static_token() {
@@ -417,8 +451,9 @@ impl Checker<'_> {
     }
 
     /// Works out the types of the members of the trait declared by `def`,
-    /// which [`declare_trait`](Self::declare_trait) declared.
-    pub(crate) fn resolve_trait(&mut self, def: &TypeDef) {
+    /// which [`declare_trait`](Self::declare_trait) declared, and the
+    /// bounds of its type parameters, which `params` declares.
+    pub(crate) fn resolve_trait(&mut self, def: &TypeDef, params: Option<&TypeParamList>) {
         let Some(info) = self.traits.get(def.id()) else {
             return;
         };
@@ -430,6 +465,7 @@ impl Checker<'_> {
             .map(|member| self.fn_def(&member.syntax))
             .collect();
         self.scopes.push();
+        self.declare_type_params(&def.params, params);
         self.declare_type_binding("This".into(), span, TypeBinding::Plain(Ty::Var(this)));
         let types: Vec<Option<Arc<FnTy>>> = syntaxes
             .iter()
@@ -545,6 +581,7 @@ impl Checker<'_> {
         this.set_bound(ty.clone());
         self.impls.push(ImplInfo {
             trait_def: Some(trait_def),
+            trait_args: Vec::new(),
             bounded: ty.clone(),
             ty,
             vars: Vec::new(),
@@ -607,10 +644,14 @@ impl Checker<'_> {
                 receiver
             }
             Owner::Trait(id) => {
-                let (this, span) = {
+                let (this, span, params) = {
                     let info = &self.traits[&id];
-                    (info.this.clone(), info.span)
+                    (info.this.clone(), info.span, info.def.params.clone())
                 };
+                for param in params {
+                    let name = param.name.clone();
+                    self.declare_type_binding(name, span, TypeBinding::Plain(Ty::Var(param)));
+                }
                 self.declare_type_binding(
                     "This".into(),
                     span,
@@ -665,6 +706,7 @@ impl Checker<'_> {
         let vars = self.type_vars(decl.type_params().as_ref());
         self.scopes.push();
         self.declare_type_params(&vars, decl.type_params().as_ref());
+        let mut trait_args = Vec::new();
         let trait_def = match decl.trait_ty() {
             Some(written) => {
                 let Some(ty) = self.type_expr(&written, true) else {
@@ -672,7 +714,14 @@ impl Checker<'_> {
                     return;
                 };
                 match self.trait_of(&ty) {
-                    Some(def) => Some(def),
+                    Some(def) => {
+                        if let Ty::Named(named) = &ty
+                            && named.def.id() == def.id()
+                        {
+                            trait_args = named.args.clone();
+                        }
+                        Some(def)
+                    }
                     None => {
                         let at = self.span(written.syntax());
                         self.report(
@@ -720,12 +769,19 @@ impl Checker<'_> {
             Ty::Named(named) => declared_here(&named.def),
             _ => false,
         };
+        // Or where a type named in its trait's arguments is, as `impl
+        // Multiply<Duration, Duration> for Int` beside `Duration`.
+        let own_argument = trait_args
+            .iter()
+            .any(|arg| matches!(arg, Ty::Named(named) if declared_here(&named.def)));
         let global = self.in_prelude
             || unit.is_none()
             || own_type
+            || own_argument
             || trait_def.as_ref().is_some_and(declared_here);
         self.impls.push(ImplInfo {
             trait_def,
+            trait_args,
             ty,
             bounded,
             vars,
@@ -854,6 +910,7 @@ impl Checker<'_> {
             let def = self.traits[id].def.clone();
             def.set_target(Ty::written_union(types));
         }
+        self.shape_generic_traits(&ids);
         for id in &ids {
             let def = self.traits[id].def.clone();
             if crate::named::unguarded(&def.target(), &mut vec![id.clone()]) {
@@ -893,6 +950,78 @@ impl Checker<'_> {
             }
         } else {
             self.index_methods();
+        }
+    }
+
+    /// Gives each trait among `ids` that has type parameters its shape:
+    /// how its members use each parameter, and its `impl`s, from which the
+    /// meaning of each use of it is worked out. A trait's members can name
+    /// another trait with type parameters, or itself, so how each is used
+    /// is found for every trait together, by a fixed point: each use only
+    /// grows, and there are two ways to use each parameter.
+    fn shape_generic_traits(&mut self, ids: &[DeclId]) {
+        let generic: Vec<DeclId> = ids
+            .iter()
+            .filter(|id| !self.traits[*id].def.params.is_empty())
+            .cloned()
+            .collect();
+        if generic.is_empty() {
+            return;
+        }
+        let mut table: HashMap<DeclId, Vec<Variance>> = generic
+            .iter()
+            .map(|id| {
+                let count = self.traits[id].def.params.len();
+                (id.clone(), vec![Variance::default(); count])
+            })
+            .collect();
+        loop {
+            let mut changed = false;
+            for id in &generic {
+                let info = &self.traits[id];
+                let mut found = vec![Variance::default(); info.def.params.len()];
+                for member in &info.members {
+                    let Some(function) = &member.ty else { continue };
+                    for param in &function.params {
+                        uses_in(&param.ty, &info.def.params, TAKEN, &table, &mut found, 0);
+                    }
+                    uses_in(
+                        &function.result,
+                        &info.def.params,
+                        GIVEN,
+                        &table,
+                        &mut found,
+                        0,
+                    );
+                }
+                if table[id] != found {
+                    changed = true;
+                    table.insert(id.clone(), found);
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for id in &generic {
+            let def = self.traits[id].def.clone();
+            let heads = self
+                .impls
+                .iter()
+                .filter(|info| {
+                    info.trait_def
+                        .as_ref()
+                        .is_some_and(|trait_def| trait_def.id() == id)
+                        && info.trait_args.len() == def.params.len()
+                })
+                .map(|info| Head {
+                    vars: info.vars.clone(),
+                    args: info.trait_args.clone(),
+                    ty: info.ty.clone(),
+                })
+                .collect();
+            let variance = table.remove(id).expect("each is in the table");
+            def.set_shape(TraitShape { heads, variance });
         }
     }
 
@@ -1056,12 +1185,34 @@ impl Checker<'_> {
                     more_specific(&a.bounded, &b.bounded) || more_specific(&b.bounded, &a.bounded);
                 let (a_span, b_span) = (a.span, b.span);
                 match (&a.trait_def, &b.trait_def) {
-                    (Some(x), Some(y)) if x.id() == y.id() && !nested => {
+                    (Some(x), Some(y))
+                        if x.id() == y.id() && !nested && inputs_overlap(a, b, &x.variance()) =>
+                    {
                         let name = shown_name(&x.name);
-                        let diagnostic = Diagnostic::error(
+                        // Arguments that differ only where the trait gives
+                        // them out: no use chooses by those.
+                        let outputs: Vec<String> = x
+                            .params
+                            .iter()
+                            .zip(x.variance())
+                            .zip(a.trait_args.iter().zip(&b.trait_args))
+                            .filter(|((_, variance), (mine, theirs))| {
+                                !variance.is_input() && !mine.same_as(theirs)
+                            })
+                            .map(|((param, _), _)| quoted(&param.name))
+                            .collect();
+                        let mut diagnostic = Diagnostic::error(
                             format!("two `impl`s of `{name}` apply to some of the same values"),
                             b_span,
-                        )
+                        );
+                        if !outputs.is_empty() {
+                            diagnostic = diagnostic.with_note(format!(
+                                "`{name}`'s members only give {} out, so no use of `{name}` chooses by {}: a type has one `impl` of it",
+                                join_names(&outputs),
+                                if outputs.len() == 1 { "it" } else { "them" },
+                            ));
+                        }
+                        let diagnostic = diagnostic
                         .with_label(a_span, "the other `impl`")
                         .with_note(if a.bounded.same_as(&b.bounded) {
                             format!(
@@ -1319,7 +1470,61 @@ impl Checker<'_> {
         let Some(trait_def) = self.impls[index].trait_def.clone() else {
             return;
         };
+        self.check_fixed_params(index, &trait_def, decl);
         self.check_conformance(index, &trait_def, &methods);
+    }
+
+    /// Reports each type parameter of `impl` block `index`, of
+    /// `trait_def`, written as `decl`, that neither its type nor an
+    /// argument a use of the trait chooses fixes: in `impl<T> Iterable<T>
+    /// for Foo`, nothing says what `T` is, since `Iterable` gives its
+    /// argument out.
+    fn check_fixed_params(&mut self, index: usize, trait_def: &Arc<TypeDef>, decl: &ImplDecl) {
+        if trait_def.params.is_empty() {
+            return;
+        }
+        let variance = trait_def.variance();
+        let info = &self.impls[index];
+        let inputs: Vec<&Ty> = info
+            .trait_args
+            .iter()
+            .zip(&variance)
+            .filter(|(_, variance)| variance.is_input())
+            .map(|(arg, _)| arg)
+            .collect();
+        let loose: Vec<Arc<TypeVar>> = info
+            .vars
+            .iter()
+            .filter(|var| {
+                let one = std::slice::from_ref(*var);
+                !crate::infer::mentions(&info.ty, one)
+                    && !inputs.iter().any(|arg| crate::infer::mentions(arg, one))
+            })
+            .cloned()
+            .collect();
+        let trait_name = shown_name(&trait_def.name);
+        for var in loose {
+            let span = decl
+                .type_params()
+                .iter()
+                .flat_map(|list| list.params())
+                .find(|param| {
+                    param.name().and_then(|name| name.text()).as_deref() == Some(&*var.name)
+                })
+                .map_or(self.impls[index].span, |param| self.span(param.syntax()));
+            self.report(
+                Diagnostic::error(
+                    format!(
+                        "nothing fixes the `impl`'s type parameter {}",
+                        quoted(&var.name)
+                    ),
+                    span,
+                )
+                .with_note(format!(
+                    "a type parameter of an `impl` of `{trait_name}` must be in the type it is for, or in an argument of `{trait_name}` that its members take in, which a use chooses"
+                )),
+            );
+        }
     }
 
     /// Reports what `impl` block `index` of `trait_def` lacks, and the
@@ -1383,9 +1588,13 @@ impl Checker<'_> {
             let Some(given) = self.method_type(*source, *at) else {
                 continue;
             };
-            // The trait's `This` is this `impl`'s.
+            // The trait's `This` is this `impl`'s, and its parameters are
+            // what this `impl` gives them.
             let mut map: HashMap<DeclId, Ty> = HashMap::new();
             map.insert(trait_this.id().clone(), Ty::Var(impl_this.clone()));
+            for (param, arg) in trait_def.params.iter().zip(&self.impls[index].trait_args) {
+                map.insert(param.id().clone(), arg.clone());
+            }
             if wanted.type_params.len() == given.type_params.len() {
                 for (theirs, mine) in wanted.type_params.iter().zip(&given.type_params) {
                     map.insert(theirs.id().clone(), Ty::Var(mine.clone()));
@@ -1576,11 +1785,11 @@ impl Checker<'_> {
             };
             match self.most_specific(&covering) {
                 Err((a, b)) => return Lookup::Ambiguous(member, a, b),
-                Ok(Some(best)) => {
+                Ok(best) if !best.is_empty() => {
                     any = true;
-                    chosen.push(best);
+                    chosen.extend(best);
                 }
-                Ok(None) => {
+                Ok(_) => {
                     if inside.is_empty() || !self.enum_has_method(&member, name) {
                         lacking.push(member.clone());
                     } else {
@@ -1662,12 +1871,14 @@ impl Checker<'_> {
     }
 
     /// The most specific of `candidates`, which all apply to one value:
-    /// `Ok(None)` if there are none, and the two that are equally specific
-    /// if there is not one.
+    /// none if there are none, and the two that are equally specific if
+    /// there is not one. Several are the most specific when they are an
+    /// overload set, which a call chooses among by its arguments: see
+    /// [`is_overload`](Self::is_overload).
     fn most_specific(
         &self,
         candidates: &[Candidate],
-    ) -> Result<Option<Candidate>, (Candidate, Candidate)> {
+    ) -> Result<Vec<Candidate>, (Candidate, Candidate)> {
         let best: Vec<Candidate> = candidates
             .iter()
             .copied()
@@ -1677,9 +1888,12 @@ impl Checker<'_> {
                     .any(|other| self.more_specific(*other, *candidate))
             })
             .collect();
+        if self.is_overload(&best) {
+            return Ok(best);
+        }
         match &best[..] {
-            [] => Ok(None),
-            [one] => Ok(Some(*one)),
+            [] => Ok(Vec::new()),
+            [one] => Ok(vec![*one]),
             [first, rest @ ..] => {
                 let first_ty = &self.impls[first.index].bounded;
                 if let Some(other) = rest
@@ -1696,11 +1910,32 @@ impl Checker<'_> {
                     .iter()
                     .find(|candidate| self.impls[candidate.index].global);
                 match own {
-                    Some(own) => Ok(Some(*own)),
+                    Some(own) => Ok(vec![*own]),
                     None => Err((*first, rest[0])),
                 }
             }
         }
+    }
+
+    /// Whether `candidates`, more than one, are an overload set: methods of
+    /// `impl`s of one trait with type parameters, no two of which a use of
+    /// the trait could choose alike, since their inputs differ, as
+    /// `Multiply<Int, Duration>` and `Multiply<Duration, Duration>` for
+    /// `Duration`. A call chooses among them by its arguments.
+    pub(crate) fn is_overload(&self, candidates: &[Candidate]) -> bool {
+        let Some(trait_def) = self.common_trait(candidates) else {
+            return false;
+        };
+        if candidates.len() < 2 || trait_def.params.is_empty() {
+            return false;
+        }
+        let variance = trait_def.variance();
+        candidates.iter().enumerate().all(|(at, a)| {
+            candidates[at + 1..].iter().all(|b| {
+                a.index != b.index
+                    && !inputs_overlap(&self.impls[a.index], &self.impls[b.index], &variance)
+            })
+        })
     }
 
     /// Whether candidate `a` is more specific than `b`: its `impl`'s type
@@ -1778,6 +2013,9 @@ impl Checker<'_> {
         };
         match lookup {
             Lookup::None => self.read_field(object, name, name_ref, span),
+            Lookup::Found(candidates) if self.is_overload(&candidates) => {
+                self.overloaded(object, name, candidates, span)
+            }
             Lookup::Found(candidates) => {
                 // One method found while checking, not while running.
                 if let [Candidate { source: def, .. }] = candidates[..] {
@@ -1809,12 +2047,26 @@ impl Checker<'_> {
     /// The trait whose members a value of type `ty` has, if it has one's:
     /// `ty` is the trait, or a type parameter or an enum bounded by it.
     pub(crate) fn receiver_trait(&self, ty: &Ty) -> Option<Arc<TypeDef>> {
+        self.receiver_trait_use(ty).map(|(def, _)| def)
+    }
+
+    /// The trait whose members a value of type `ty` has, as
+    /// [`receiver_trait`](Self::receiver_trait) finds it, with the
+    /// arguments it is given: `Iterable<Int>` for a `T: Iterable<Int>`.
+    pub(crate) fn receiver_trait_use(&self, ty: &Ty) -> Option<(Arc<TypeDef>, Vec<Ty>)> {
         let mut bound = ty.clone();
         loop {
             match &bound {
                 Ty::Var(var) => bound = var.bound(),
-                Ty::Named(named) if named.def.is_trait() => return Some(named.def.clone()),
-                Ty::Named(named) => return self.enum_traits.get(named.def.id()).cloned(),
+                Ty::Named(named) if named.def.is_trait() => {
+                    return Some((named.def.clone(), named.args.clone()));
+                }
+                Ty::Named(named) => {
+                    return self
+                        .enum_traits
+                        .get(named.def.id())
+                        .map(|def| (def.clone(), Vec::new()));
+                }
                 _ => return None,
             }
         }
@@ -1824,12 +2076,15 @@ impl Checker<'_> {
     /// `ty` is the trait, or a type parameter or an enum bounded by it, and
     /// that member's type, called on such a value.
     pub(crate) fn trait_member(&self, ty: &Ty, name: &str) -> Option<(Arc<TypeDef>, Arc<FnTy>)> {
-        let trait_def = self.receiver_trait(ty)?;
+        let (trait_def, args) = self.receiver_trait_use(ty)?;
         let info = self.traits.get(trait_def.id())?;
         let member = info.members.iter().find(|member| &*member.name == name)?;
         let member_ty = member.ty.clone()?;
         let mut map = HashMap::new();
         map.insert(info.this.id().clone(), this_type(ty));
+        for (param, arg) in trait_def.params.iter().zip(args) {
+            map.insert(param.id().clone(), arg);
+        }
         match substitute_fn(&member_ty, &map) {
             Ty::Function(function) => Some((trait_def, function)),
             _ => None,
@@ -1849,10 +2104,19 @@ impl Checker<'_> {
         span: Span,
     ) -> Option<Typed> {
         let id = trait_def.id();
+        let args = self
+            .receiver_trait_use(&object.ty)
+            .map(|(_, args)| args)
+            .unwrap_or_default();
+        let variance = trait_def.variance();
         let lookup = self.find_methods(&object.ty, name, &|info| {
             info.trait_def.as_ref().is_some_and(|def| def.id() == id)
+                && applies_to_use(info, &args, &variance)
         });
         match lookup {
+            Lookup::Found(candidates) if self.is_overload(&candidates) => {
+                self.overloaded(object, name, candidates, span)
+            }
             Lookup::Found(candidates) => {
                 self.method_value_typed(object, name, &candidates, Some(ty), span)
             }
@@ -2142,6 +2406,16 @@ impl Checker<'_> {
             && let Some(trait_info) = self.traits.get(trait_def.id())
         {
             map.insert(trait_info.this.id().clone(), this);
+            // A default method of a trait with type parameters sees them as
+            // this `impl` gives them.
+            let args: Vec<Ty> = info
+                .trait_args
+                .iter()
+                .map(|arg| arg.substitute(&map))
+                .collect();
+            for (param, arg) in trait_def.params.iter().zip(args) {
+                map.insert(param.id().clone(), arg);
+            }
         }
         let function = substitute_fn(function, &map);
         match function {
@@ -2311,7 +2585,9 @@ impl Checker<'_> {
         name: &str,
         span: Span,
     ) -> Option<Arc<FnTy>> {
-        if let Some(trait_def) = self.common_trait(candidates) {
+        if let Some(trait_def) = self.common_trait(candidates)
+            && let Some(args) = self.dispatched_args(&trait_def, candidates, receiver, span)
+        {
             let info = &self.traits[trait_def.id()];
             if let Some(ty) = info
                 .members
@@ -2321,6 +2597,9 @@ impl Checker<'_> {
             {
                 let mut map = HashMap::new();
                 map.insert(info.this.id().clone(), this_type(receiver));
+                for (param, arg) in trait_def.params.iter().zip(args) {
+                    map.insert(param.id().clone(), arg);
+                }
                 return match substitute_fn(&ty, &map) {
                     Ty::Function(function) => Some(function),
                     _ => None,
@@ -2351,6 +2630,58 @@ impl Checker<'_> {
         }
         self.report(diagnostic);
         None
+    }
+
+    /// The arguments of `trait_def`, which every one of `candidates`
+    /// implements, as a method found among them while the program runs,
+    /// called on a value of type `receiver`, sees them: none for a trait
+    /// without type parameters; the receiver's own, if it is a use of the
+    /// trait; otherwise, for each parameter the `impl`s give out, the union
+    /// of what each gives, and for each other, what they all give, if they
+    /// give one type. `None` if they give different types for one that is
+    /// not given out, when the methods' own types must agree.
+    fn dispatched_args(
+        &self,
+        trait_def: &Arc<TypeDef>,
+        candidates: &[Candidate],
+        receiver: &Ty,
+        span: Span,
+    ) -> Option<Vec<Ty>> {
+        if trait_def.params.is_empty() {
+            return Some(Vec::new());
+        }
+        if let Some((def, args)) = self.receiver_trait_use(receiver)
+            && def.id() == trait_def.id()
+        {
+            return Some(args);
+        }
+        let given: Vec<Vec<Ty>> = candidates
+            .iter()
+            .map(|candidate| {
+                let info = &self.impls[candidate.index];
+                let map = type_args(info, receiver, span);
+                info.trait_args
+                    .iter()
+                    .map(|arg| arg.substitute(&map))
+                    .collect()
+            })
+            .collect();
+        trait_def
+            .variance()
+            .iter()
+            .enumerate()
+            .map(|(index, variance)| {
+                let each = given.iter().filter_map(|args| args.get(index).cloned());
+                if variance.is_input() {
+                    let first = given.first()?.get(index)?.clone();
+                    each.into_iter()
+                        .all(|arg| arg.same_as(&first))
+                        .then_some(first)
+                } else {
+                    Some(Ty::union(each))
+                }
+            })
+            .collect()
     }
 
     /// The value of `candidate`'s method, bound to the value in `receiver`.
@@ -2484,6 +2815,396 @@ impl Checker<'_> {
         )
     }
 
+    /// The method `name` of `object`, read at `span`, whose `candidates`
+    /// are an overload set: kept for the call that reads it, which chooses
+    /// among them. Read without a call, it is an error, since nothing
+    /// chooses.
+    fn overloaded(
+        &mut self,
+        object: &Operand,
+        name: &str,
+        candidates: Vec<Candidate>,
+        span: Span,
+    ) -> Option<Typed> {
+        if self.method_callee != Some(span) {
+            let trait_name = self
+                .common_trait(&candidates)
+                .map_or_else(String::new, |def| shown_name(&def.name).to_string());
+            let mut diagnostic = Diagnostic::error(
+                format!("{} can only be called here", quoted(name)),
+                span,
+            )
+            .with_note(format!(
+                "this has several `impl`s of `{trait_name}`, and a call chooses among them by what it is given"
+            ));
+            for candidate in &candidates {
+                let info = &self.impls[candidate.index];
+                diagnostic = diagnostic.with_label(info.span, "one is here");
+            }
+            self.report(diagnostic);
+            return None;
+        }
+        self.overloads.insert(
+            span,
+            Overload {
+                object: object.clone(),
+                name: name.into(),
+                candidates,
+            },
+        );
+        Some(Typed::new(self.add(NodeKind::Unreachable, span), Ty::Error))
+    }
+
+    /// The overload set read at `span` as what a call calls, if there is
+    /// one.
+    pub(crate) fn take_overload(&mut self, span: Span) -> Option<Overload> {
+        self.overloads.remove(&span)
+    }
+
+    /// The call at `span`, with `args` and `trailing`, of the method that
+    /// `overload` holds, read at `callee_span`: the arguments for the
+    /// parameters whose types differ among the methods are checked first,
+    /// and choose. A method each argument's type fits is called. An
+    /// argument whose type spans several, as `Int | Duration` does, chooses
+    /// while the program runs, by a test of its value, and the call gives
+    /// the union of their results.
+    pub(crate) fn call_overload(
+        &mut self,
+        overload: Overload,
+        callee_span: Span,
+        args: &[gcsl2_syntax::ast::Arg],
+        trailing: Option<&gcsl2_syntax::ast::BlockExpr>,
+        span: Span,
+    ) -> Typed {
+        use gcsl2_syntax::ast::Arg;
+        let Overload {
+            object,
+            name,
+            candidates,
+        } = overload;
+        let mut types: Vec<Arc<FnTy>> = Vec::with_capacity(candidates.len());
+        for candidate in &candidates {
+            let Some(ty) = self.candidate_type(*candidate, &object.ty, span) else {
+                return self.call_value(
+                    Typed::ERROR,
+                    callee_span,
+                    args,
+                    trailing,
+                    None,
+                    None,
+                    span,
+                );
+            };
+            types.push(ty);
+        }
+        // The parameters that choose: those whose types differ.
+        let first = types[0].clone();
+        let choosing: Vec<usize> = (0..first.params.len())
+            .filter(|&at| {
+                types.iter().any(|ty| {
+                    ty.params
+                        .get(at)
+                        .is_none_or(|param| !param.ty.same_as(&first.params[at].ty))
+                })
+            })
+            .collect();
+        let positional: Vec<&gcsl2_syntax::ast::Expr> = args
+            .iter()
+            .filter_map(|arg| match arg {
+                Arg::Positional(expr) => Some(expr),
+                _ => None,
+            })
+            .collect();
+        // Each choosing argument, checked: its parameter, its type and the
+        // slot that holds it.
+        let mut given: Vec<(usize, Ty, SlotAt, Span)> = Vec::new();
+        for at in choosing {
+            let wanted = first.params[at].name.clone();
+            let named = args.iter().find_map(|arg| match arg {
+                Arg::Named(named)
+                    if named.name().and_then(|name| name.text()).as_deref()
+                        == wanted.as_deref() =>
+                {
+                    named.value()
+                }
+                _ => None,
+            });
+            let Some(expr) = positional.get(at).map(|expr| (*expr).clone()).or(named) else {
+                continue;
+            };
+            let arg_span = self.span(expr.syntax());
+            let typed = self.expr(&expr);
+            let Some(node) = typed.node else {
+                return self.call_value(
+                    Typed::ERROR,
+                    callee_span,
+                    args,
+                    trailing,
+                    None,
+                    None,
+                    span,
+                );
+            };
+            let slot = self.slot(node);
+            let load = self.load(slot, arg_span);
+            self.prechecked.push((
+                expr.syntax().text_range(),
+                Typed::new(load, typed.ty.clone()),
+            ));
+            given.push((at, typed.ty, slot, arg_span));
+        }
+        let takes = |index: usize, at: usize, ty: &Ty| {
+            types[index]
+                .params
+                .get(at)
+                .is_some_and(|param| ty.fits(&param.ty))
+        };
+        // Those every argument fits, less those another for the same type
+        // takes more specifically, as a parameter of a distinct type is
+        // more specific than one of its payload's.
+        let fitting: Vec<usize> = (0..candidates.len())
+            .filter(|&index| given.iter().all(|(at, ty, ..)| takes(index, *at, ty)))
+            .collect();
+        let narrower = |a: usize, b: usize| {
+            self.impls[candidates[a].index]
+                .bounded
+                .same_as(&self.impls[candidates[b].index].bounded)
+                && given.iter().all(|(at, ..)| {
+                    let (mine, theirs) = (&types[a].params[*at].ty, &types[b].params[*at].ty);
+                    mine.fits(theirs) && !theirs.fits(mine)
+                })
+        };
+        let fitting: Vec<usize> = fitting
+            .iter()
+            .copied()
+            .filter(|&index| !fitting.iter().any(|&other| narrower(other, index)))
+            .collect();
+        // A narrower method that takes some of an argument's values takes
+        // those: `Int | Duration` fits a parameter of type `Int`, but its
+        // `Duration`s go to the method that takes a `Duration`. Then the
+        // values choose.
+        let narrower_takes_some = fitting.iter().any(|&index| {
+            (0..candidates.len()).any(|other| {
+                other != index
+                    && narrower(other, index)
+                    && given
+                        .iter()
+                        .all(|(at, ty, ..)| may_overlap(ty, &types[other].params[*at].ty))
+            })
+        });
+        let fitting = if narrower_takes_some && given.len() == 1 {
+            Vec::new()
+        } else {
+            fitting
+        };
+        let shown = format!(
+            "{}.{}",
+            self.common_trait(&candidates)
+                .map_or_else(String::new, |def| shown_name(&def.name).to_string()),
+            name::display(&name)
+        );
+        let set = OverloadSet {
+            object: &object,
+            name: &name,
+            candidates: &candidates,
+            types: &types,
+        };
+        let callee = if !fitting.is_empty() {
+            self.overload_callee(&set, &fitting, None, span)
+        } else if let [(at, ty, slot, arg_span)] = &given[..] {
+            // One argument whose type spans several: each of its members
+            // must fit one.
+            let members: Vec<Ty> = ty.members().to_vec();
+            let lacking: Vec<Ty> = members
+                .iter()
+                .filter(|member| (0..candidates.len()).all(|index| !takes(index, *at, member)))
+                .cloned()
+                .collect();
+            if members.is_empty() || !lacking.is_empty() {
+                self.report_no_overload(&shown, &candidates, ty, *arg_span);
+                None
+            } else {
+                self.overload_choice(&set, (*at, ty, *slot), span)
+            }
+        } else {
+            if let Some((_, ty, _, arg_span)) = given.first() {
+                self.report_no_overload(&shown, &candidates, ty, *arg_span);
+            }
+            None
+        };
+        let callee = callee.unwrap_or(Typed::ERROR);
+        self.call_value(callee, callee_span, args, trailing, None, None, span)
+    }
+
+    /// The value of the method of `set` that `chosen`, places among its
+    /// candidates, give: the one for the object's type, found while the
+    /// program runs if its type has several members. Its type takes
+    /// `argument` for the parameter at its place, if it is given, and
+    /// gives the union of their results. `None`, having reported it, if a
+    /// member of the object's type has none of them.
+    fn overload_callee(
+        &mut self,
+        set: &OverloadSet,
+        chosen: &[usize],
+        argument: Option<(usize, &Ty)>,
+        span: Span,
+    ) -> Option<Typed> {
+        let OverloadSet {
+            object,
+            name,
+            candidates,
+            types,
+        } = *set;
+        let picked: Vec<Candidate> = chosen.iter().map(|index| candidates[*index]).collect();
+        let lacking: Vec<Ty> = receiver_members(&object.ty)
+            .into_iter()
+            .filter(|member| {
+                !picked
+                    .iter()
+                    .any(|candidate| member.fits(&self.impls[candidate.index].bounded))
+            })
+            .collect();
+        if !lacking.is_empty() {
+            let diagnostic = Diagnostic::error(
+                format!(
+                    "not every value this can be has a method {} that takes this",
+                    quoted(name)
+                ),
+                object.span,
+            )
+            .with_primary_label(format!("this can be {}", Ty::union(lacking).with_article()))
+            .with_help("narrow the value first, with `is` or `match`");
+            self.report(self.blame(diagnostic, &[object.span]));
+            return None;
+        }
+        let first = &types[chosen[0]];
+        let mut params = first.params.clone();
+        if let Some((at, ty)) = argument
+            && let Some(param) = params.get_mut(at)
+        {
+            param.ty = ty.clone();
+        }
+        let ty = Arc::new(FnTy {
+            params,
+            result: Ty::union(chosen.iter().map(|index| types[*index].result.clone())),
+            ..(**first).clone()
+        });
+        let ty = if chosen.len() == 1 {
+            types[chosen[0]].clone()
+        } else {
+            ty
+        };
+        self.method_value_typed(object, name, &picked, Some(ty), span)
+    }
+
+    /// The value of the method of `set`, chosen while the program runs
+    /// among its candidates by the value of the argument for the parameter
+    /// at `at`, of type `ty`, in `slot`: a test of it against each method's
+    /// parameter in turn, the most specific first, the last taking every
+    /// value left.
+    fn overload_choice(
+        &mut self,
+        set: &OverloadSet,
+        (at, ty, slot): (usize, &Ty, SlotAt),
+        span: Span,
+    ) -> Option<Typed> {
+        let types = set.types;
+        // Those that take some of the argument's values, in order.
+        let mut arms: Vec<(Ty, Vec<usize>)> = Vec::new();
+        for (index, function) in types.iter().enumerate() {
+            let Some(param) = function.params.get(at) else {
+                continue;
+            };
+            if !may_overlap(ty, &param.ty) {
+                continue;
+            }
+            match arms.iter_mut().find(|(taken, _)| taken.same_as(&param.ty)) {
+                Some((_, chosen)) => chosen.push(index),
+                None => arms.push((param.ty.clone(), vec![index])),
+            }
+        }
+        // The most specific first: an arm comes before every one whose
+        // type its own fits inside.
+        let mut ordered = Vec::with_capacity(arms.len());
+        while !arms.is_empty() {
+            let next = arms
+                .iter()
+                .position(|(mine, _)| {
+                    !arms
+                        .iter()
+                        .any(|(theirs, _)| theirs.fits(mine) && !mine.fits(theirs))
+                })
+                .unwrap_or(0);
+            ordered.push(arms.remove(next));
+        }
+        let arms = ordered;
+        let mut tests = Vec::with_capacity(arms.len());
+        let mut nodes = Vec::with_capacity(arms.len());
+        let mut guards = Vec::new();
+        let mut results = Vec::with_capacity(arms.len());
+        let count = arms.len();
+        for (position, (taken, chosen)) in arms.iter().enumerate() {
+            let test = if position + 1 == count {
+                ArmTest::Any
+            } else {
+                if self.report_indistinct(ty, taken, span) {
+                    return None;
+                }
+                match self.type_test(slot, taken, span) {
+                    Test::Any => ArmTest::Any,
+                    Test::Kind(tests) => ArmTest::Kind(tests),
+                    Test::Node(node) => {
+                        let index =
+                            u32::try_from(guards.len()).expect("fewer than 2 ** 32 methods");
+                        guards.push(node);
+                        ArmTest::Guard(index)
+                    }
+                }
+            };
+            let value = self.overload_callee(set, chosen, Some((at, taken)), span)?;
+            let Ty::Function(function) = &value.ty else {
+                return None;
+            };
+            results.push(function.result.clone());
+            tests.push(test);
+            nodes.push(value.node?);
+        }
+        let scrutinee = self.load(slot, span);
+        let node = self.add(
+            NodeKind::Match {
+                scrutinee,
+                tests,
+                arms: nodes,
+                guards,
+            },
+            span,
+        );
+        let first = &types[arms[0].1[0]];
+        let mut params = first.params.clone();
+        params[at].ty = ty.clone();
+        let function = FnTy {
+            params,
+            result: Ty::union(results),
+            ..(**first).clone()
+        };
+        Some(Typed::new(node, Ty::Function(Arc::new(function))))
+    }
+
+    /// Reports that no method of the overload set `candidates`, shown as
+    /// `shown`, takes the argument at `span`, of type `ty`.
+    fn report_no_overload(&mut self, shown: &str, candidates: &[Candidate], ty: &Ty, span: Span) {
+        let mut diagnostic = Diagnostic::error(
+            format!("no `impl` of `{shown}` here takes {}", ty.with_article()),
+            span,
+        )
+        .with_primary_label(format!("this is {}", ty.with_article()));
+        for candidate in candidates {
+            let info = &self.impls[candidate.index];
+            diagnostic = diagnostic.with_label(info.span, "this one does not");
+        }
+        self.report(self.blame(diagnostic, &[span]));
+    }
+
     /// The method found while the program runs that a read of a method at
     /// `span` made, if its call must check its arguments.
     pub(crate) fn take_dispatch(&mut self, span: Span) -> Option<Dispatch> {
@@ -2608,6 +3329,142 @@ impl Checker<'_> {
             span,
         ))
     }
+}
+
+/// A place whose values are given out, as a result is.
+const GIVEN: Variance = Variance {
+    given: true,
+    taken: false,
+};
+
+/// A place whose values are taken in, as a parameter is.
+const TAKEN: Variance = Variance {
+    given: false,
+    taken: true,
+};
+
+/// Adds to `found` how `ty`, used `at`, uses each of `params`: a
+/// parameter's parameter is given out, and an argument of a trait with
+/// type parameters is used as `table` says that trait uses its own. A
+/// generic alias is read through what it names, to a depth that a type
+/// that refers to itself cannot pass; any other named type is given its
+/// arguments as it is given itself, as fitting compares them.
+fn uses_in(
+    ty: &Ty,
+    params: &[Arc<TypeVar>],
+    at: Variance,
+    table: &HashMap<DeclId, Vec<Variance>>,
+    found: &mut [Variance],
+    depth: usize,
+) {
+    let mut each = |ty: &Ty, at: Variance| uses_in(ty, params, at, table, found, depth);
+    match ty {
+        Ty::Var(var) => {
+            if let Some(index) = params.iter().position(|param| param.id() == var.id()) {
+                found[index].given |= at.given;
+                found[index].taken |= at.taken;
+            }
+        }
+        Ty::Function(function) => {
+            for param in &function.params {
+                each(&param.ty, TAKEN.within(at));
+            }
+            each(&function.result, at);
+        }
+        Ty::List(inner) | Ty::Type(inner) | Ty::Exact(inner) => each(inner, at),
+        Ty::Tuple(items) | Ty::Union(items) => {
+            for item in items.iter() {
+                each(item, at);
+            }
+        }
+        Ty::Object(object) => {
+            for (_, field) in object.fields() {
+                each(field, at);
+            }
+            for spread in object.spreads() {
+                each(spread, at);
+            }
+            for (key, value) in object.keyed_fields().iter().chain(object.rests()) {
+                each(key, at);
+                each(value, at);
+            }
+        }
+        Ty::Named(named) => match table.get(named.def.id()) {
+            Some(uses) => {
+                for (arg, used) in named.args.iter().zip(uses) {
+                    each(arg, used.within(at));
+                }
+            }
+            None if named.def.is_alias() && !named.args.is_empty() => {
+                if depth < 16 {
+                    uses_in(named.payload(), params, at, table, found, depth + 1);
+                }
+            }
+            None => {
+                for arg in &named.args {
+                    each(arg, at);
+                }
+            }
+        },
+        _ => {}
+    }
+}
+
+/// Whether `a` and `b`, two `impl`s of one trait whose parameters are used
+/// as `variance` says, can be chosen by the same use with neither the
+/// more specific: whether every argument a use chooses, each input, may be
+/// the same for both, and no input of one is a distinct type or a member
+/// inside the other's, which would make it the more specific, as `impl
+/// Multiply<Duration, Duration>` is beside `impl Multiply<Int, Duration>`
+/// for a `Duration` that is a distinct `Int`. An output, which an `impl`
+/// gives, is not compared: two `impl`s for one type that give it
+/// differently are two meanings for one use.
+fn inputs_overlap(a: &ImplInfo, b: &ImplInfo, variance: &[Variance]) -> bool {
+    let bounded = |info: &ImplInfo, arg: &Ty| {
+        let bounds: HashMap<DeclId, Ty> = info
+            .vars
+            .iter()
+            .map(|var| (var.id().clone(), var.bound()))
+            .collect();
+        arg.substitute(&bounds)
+    };
+    let inputs: Vec<(Ty, Ty)> = a
+        .trait_args
+        .iter()
+        .zip(&b.trait_args)
+        .zip(variance)
+        .filter(|(_, variance)| variance.is_input())
+        .map(|((mine, theirs), _)| (bounded(a, mine), bounded(b, theirs)))
+        .collect();
+    inputs
+        .iter()
+        .all(|(mine, theirs)| may_overlap(mine, theirs))
+        && !inputs
+            .iter()
+            .any(|(mine, theirs)| inside_nominal(mine, theirs) || inside_nominal(theirs, mine))
+}
+
+/// Whether `inner` is made of distinct types, enums and members, and fits
+/// inside `outer` but not the other way round: whether it is the more
+/// specific, as an `impl` for it is.
+fn inside_nominal(inner: &Ty, outer: &Ty) -> bool {
+    nominal(inner) && inner.fits(outer) && !outer.fits(inner)
+}
+
+/// Whether `info`, an `impl` of a trait, is one of those a use of the
+/// trait given `args`, used as `variance` says, means: always, for a trait
+/// without type parameters.
+fn applies_to_use(info: &ImplInfo, args: &[Ty], variance: &[Variance]) -> bool {
+    if args.is_empty() || info.trait_args.len() != args.len() {
+        return true;
+    }
+    Head {
+        vars: info.vars.clone(),
+        args: info.trait_args.clone(),
+        ty: info.ty.clone(),
+    }
+    .kept(args, variance)
+    .is_some()
 }
 
 /// The types `info`'s type parameters take when it is given a value of

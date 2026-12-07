@@ -444,6 +444,137 @@ biggest(1, Version{{ \"x\" }})"
     );
 }
 
+/// A trait whose parameter its members only give out, and one whose
+/// parameter they take in, with `impl`s for distinct types.
+const GENERIC: &str = "type Source<Item> = trait {
+    fn first(): Item
+    fn both(): [Item, Item] { [this.first(), this.first()] }
+}
+type Sink<Item> = trait { fn put(item: Item): String }
+type Box = distinct { value: Int }
+type Words = distinct { words: List<String> }
+type Pair<T> = distinct { a: T; b: T }
+impl Source<Int> for Box { fn first(): Int { this.value } }
+impl Source<String> for Words { fn first(): String { this.words[0] } }
+impl<T> Source<T> for Pair<T> { fn first(): T { this.a } }
+impl Sink<Int> for Box { fn put(item: Int): String { \"an Int, {item}\" } }
+impl Sink<String> for Box { fn put(item: String): String { \"a String, {item}\" } }
+fn box(): Box { Box{ value = 3 } }
+fn words(): Words { Words{ words = [\"w\"] } }
+";
+
+#[test]
+fn a_trait_with_type_parameters() {
+    values(&[
+        // A member's type, and a default method's, with the argument an
+        // `impl` gives.
+        (&format!("{GENERIC}box().first() + 1"), "4"),
+        (&format!("{GENERIC}box().both()"), "[3, 3]"),
+        (&format!("{GENERIC}words().both()"), "[\"w\", \"w\"]"),
+        // An `impl` whose type parameter its type fixes.
+        (
+            &format!("{GENERIC}let p = Pair<Bool>{{ a = true; b = false }}\np.both()"),
+            "[true, true]",
+        ),
+        // Through a bound, and through the trait as a type.
+        (
+            &format!(
+                "{GENERIC}fn twice<T: Source<Int>>(s: T): Int {{ s.first() * 2 }}\ntwice(box())"
+            ),
+            "6",
+        ),
+        (
+            &format!(
+                "{GENERIC}fn f(s: Source<Int>): Int {{ s.first() }}\nf(Pair<Int>{{ a = 7; b = 8 }})"
+            ),
+            "7",
+        ),
+    ]);
+}
+
+#[test]
+fn a_trait_parameter_only_given_out_takes_a_wider_type() {
+    values(&[
+        // `Item` is given out, so a `Source<Int>` is a `Source<Int | String>`,
+        // found while the program runs among both `impl`s.
+        (
+            &format!(
+                "{GENERIC}fn f(s: Source<Int | String>): Int | String {{ s.first() }}\n[f(box()), f(words())]"
+            ),
+            "[3, \"w\"]",
+        ),
+        // And one trait's use fits another's with a wider argument.
+        (
+            &format!(
+                "{GENERIC}fn g<T>(s: Source<T>): Source<T | None> {{ s }}\nfn h(s: Source<Int?>): Int? {{ s.first() }}\nh(g(box()))"
+            ),
+            "3",
+        ),
+    ]);
+}
+
+#[test]
+fn a_call_infers_a_trait_argument_through_an_impl() {
+    values(&[
+        (
+            &format!(
+                "{GENERIC}fn take<T>(s: Source<T>): T {{ s.first() }}\nlet n: Int = take(box())\nn"
+            ),
+            "3",
+        ),
+        (
+            &format!(
+                "{GENERIC}fn take<T>(s: Source<T>): T {{ s.first() }}\nlet s: String = take(words())\ns"
+            ),
+            "\"w\"",
+        ),
+        (
+            &format!(
+                "{GENERIC}fn take<T>(s: Source<T>): T {{ s.first() }}\nlet b: Bool = take(Pair<Bool>{{ a = true; b = true }})\nb"
+            ),
+            "true",
+        ),
+    ]);
+}
+
+#[test]
+fn impls_that_differ_in_an_input_are_chosen_by_the_argument() {
+    values(&[
+        (&format!("{GENERIC}box().put(1)"), "\"an Int, 1\""),
+        (&format!("{GENERIC}box().put(\"x\")"), "\"a String, x\""),
+        (&format!("{GENERIC}box().put(item = 2)"), "\"an Int, 2\""),
+        // An argument that can be either is chosen while the program runs.
+        (
+            &format!(
+                "{GENERIC}fn pick(flag: Bool): Int | String {{ if flag {{ 1 }} else {{ \"s\" }} }}\n[box().put(pick(true)), box().put(pick(false))]"
+            ),
+            "[\"an Int, 1\", \"a String, s\"]",
+        ),
+        // A `Sink<Int>` has only the one that takes an `Int`.
+        (
+            &format!("{GENERIC}fn f(s: Sink<Int>): String {{ s.put(5) }}\nf(box())"),
+            "\"an Int, 5\"",
+        ),
+    ]);
+}
+
+#[test]
+fn an_input_of_a_distinct_type_is_more_specific_than_its_payloads() {
+    let scale = "type Scale<Other, Result> = trait { fn scale(other: Other): Result }
+type Duration = distinct Int
+impl Scale<Int, Duration> for Duration { fn scale(other: Int): Duration { Duration{ this * other } } }
+impl Scale<Duration, Int> for Duration { fn scale(other: Duration): Int { this * other } }
+fn either(flag: Bool): Int | Duration { if flag { 2 } else { Duration{ 5 } } }
+let d = Duration{ 3 }
+";
+    values(&[
+        (&format!("{scale}d.scale(2)"), "Duration{ 6 }"),
+        (&format!("{scale}d.scale(d)"), "9"),
+        (&format!("{scale}d.scale(either(true))"), "Duration{ 6 }"),
+        (&format!("{scale}d.scale(either(false))"), "15"),
+    ]);
+}
+
 #[test]
 fn this_in_an_impl_for_a_distinct_type_fits_the_type() {
     values(&[(
@@ -489,5 +620,15 @@ failures! {
     constructing_a_trait: "ToString{ 3 }",
     type_given_in_a_declaration_that_does_not_implement_a_bound: "type Box<T: ToString> = { v: T }\ntype B = Box<{ a: Int }>\ntype C = Box<Int>\nlet c: C = { v = 1 }\nc",
     trait_whose_impls_are_for_itself: "type A = trait { fn a(): Int }\ntype B = trait { fn b(): Int }\nimpl A for B { fn a(): Int { 1 } }\nimpl B for A { fn b(): Int { 2 } }\n1",
-    method_that_takes_this_read_without_a_call: "type Ordered = trait { fn compare(other: This): Int }\nimpl Ordered for Int { fn compare(_other: This): Int { 0 } }\nimpl Ordered for String { fn compare(_other: This): Int { 0 } }\nfn f<T: Ordered>(a: T) { a.compare }\nf(1)",
+    impls_that_differ_only_in_an_output: "type Source<Item> = trait { fn first(): Item }\ntype Box = distinct Int\nimpl Source<Int> for Box { fn first(): Int { 1 } }\nimpl Source<String> for Box { fn first(): String { \"\" } }\n1",
+    impls_whose_inputs_overlap: "type Sink<Item> = trait { fn put(item: Item): Int }\ntype Box = distinct Int\nimpl Sink<Int> for Box { fn put(_item: Int): Int { 1 } }\nimpl Sink<Int | Bool> for Box { fn put(_item: Int | Bool): Int { 2 } }\n1",
+    impl_type_parameter_nothing_fixes: "type Source<Item> = trait { fn first(): Item }\ntype Box = distinct Int\nimpl<T> Source<T> for Box { fn first(): T { this.first() } }\n1",
+    trait_argument_that_does_not_fit: "type Source<Item> = trait { fn first(): Item }\ntype Box = distinct Int\nimpl Source<Int> for Box { fn first(): Int { 1 } }\nfn f(s: Source<String>): String { s.first() }\nf(Box{ 1 })",
+    trait_argument_taken_in_does_not_widen: "type Sink<Item> = trait { fn put(item: Item): Int }\ntype Box = distinct Int\nimpl Sink<Int> for Box { fn put(item: Int): Int { item } }\nfn f(s: Sink<Int | String>): Int { s.put(1) }\nf(Box{ 1 })",
+    trait_used_without_its_arguments: "type Source<Item> = trait { fn first(): Item }\nfn f(s: Source): Int { 1 }\n1",
+    overloaded_method_read_without_a_call: "type Sink<Item> = trait { fn put(item: Item): Int }\ntype Box = distinct Int\nimpl Sink<Int> for Box { fn put(item: Int): Int { item } }\nimpl Sink<String> for Box { fn put(_item: String): Int { 0 } }\nlet f = Box{ 1 }.put\n1",
+    overloaded_method_given_what_none_takes: "type Sink<Item> = trait { fn put(item: Item): Int }\ntype Box = distinct Int\nimpl Sink<Int> for Box { fn put(item: Int): Int { item } }\nimpl Sink<String> for Box { fn put(_item: String): Int { 0 } }\nBox{ 1 }.put(true)",
+    enum_bounded_by_a_trait_with_type_parameters: "type Source<Item> = trait { fn first(): Item }\ntype E = enum Source<Int>\n1",
+    trait_member_of_the_wrong_type_given_the_impls_arguments: "type Source<Item> = trait { fn first(): Item }\nimpl Source<Int> for Bool { fn first(): String { \"\" } }\n1",
+    method_that_takes_this_read_without_a_call:"type Ordered = trait { fn compare(other: This): Int }\nimpl Ordered for Int { fn compare(_other: This): Int { 0 } }\nimpl Ordered for String { fn compare(_other: This): Int { 0 } }\nfn f<T: Ordered>(a: T) { a.compare }\nf(1)",
 }

@@ -1,0 +1,15 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"type Sink<Item> = trait { fn put(item: Item): Int }\\ntype Box = distinct Int\\nimpl Sink<Int> for Box { fn put(item: Int): Int { item } }\\nimpl Sink<String> for Box { fn put(_item: String): Int { 0 } }\\nlet f = Box{ 1 }.put\\n1\")"
+---
+error: `put` can only be called here
+  ╭▸ input:5:9
+  │
+3 │ impl Sink<Int> for Box { fn put(item: Int): Int { item } }
+  │ ────────────────────── one is here
+4 │ impl Sink<String> for Box { fn put(_item: String): Int { 0 } }
+  │ ───────────────────────── one is here
+5 │ let f = Box{ 1 }.put
+  │         ━━━━━━━━━━━━
+  │
+  ╰ note: this has several `impl`s of `Sink`, and a call chooses among them by what it is given

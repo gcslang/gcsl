@@ -974,6 +974,7 @@ impl Checker<'_> {
             file_scope: 0,
             root_depth: 0,
             dispatches: std::collections::HashMap::new(),
+            overloads: std::collections::HashMap::new(),
             prelude_span: Span::new(file, gcsl2_diagnostics::TextRange::default()),
             method_callee: None,
             pending_bounds: Vec::new(),
@@ -1041,6 +1042,7 @@ impl Checker<'_> {
                 && self.def_calls.is_empty()
                 && self.changed_defs.is_empty()
                 && self.dispatches.is_empty()
+                && self.overloads.is_empty()
                 && self.recursive_coercions.is_empty()
                 && self.excused.is_empty()
                 && self.reported_clashes.is_empty()
@@ -1207,6 +1209,7 @@ impl Checker<'_> {
             file_scope: declared.file_scope,
             root_depth: declared.root_depth,
             dispatches: HashMap::new(),
+            overloads: HashMap::new(),
             prelude_span: declared.prelude_span,
             method_callee: None,
             pending_bounds: Vec::new(),
@@ -1624,6 +1627,9 @@ pub(crate) struct Checker<'a> {
     /// The methods found while the program runs whose calls must check
     /// their arguments, by where each is read.
     dispatches: std::collections::HashMap<Span, traits::Dispatch>,
+    /// The overload sets read as what a call calls, by where each is read,
+    /// until the call chooses among them.
+    overloads: std::collections::HashMap<Span, traits::Overload>,
     /// Where the prelude declares `Debug`, which its native method is
     /// shown at.
     prelude_span: Span,

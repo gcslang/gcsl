@@ -2899,9 +2899,13 @@ impl Checker<'_> {
             _ => None,
         };
         let dispatch = method_callee.and_then(|span| self.take_dispatch(span));
+        let overload = method_callee.and_then(|span| self.take_overload(span));
         self.call_only_ok = None;
         self.generic_ok = None;
         self.note_calling(call);
+        if let Some(overload) = overload {
+            return self.call_overload(overload, callee_span, &args, trailing.as_ref(), span);
+        }
         self.call_value(
             callee,
             callee_span,
@@ -2968,6 +2972,9 @@ impl Checker<'_> {
                 self.note_callee(&Expr::Field(field.clone()));
                 self.note_calling(call);
             }
+            if let Some(overload) = self.take_overload(callee_span) {
+                return Some(self.call_overload(overload, callee_span, args, trailing, span));
+            }
             return Some(self.call_value(
                 callee,
                 callee_span,
@@ -2997,8 +3004,10 @@ impl Checker<'_> {
         }
         // The call, and its arguments, run only if the object is not `none`.
         let mark = self.steps_mark();
-        let call = self.lazily(false, span, |this| {
-            this.call_value(callee, callee_span, args, trailing, None, dispatch, span)
+        let overload = self.take_overload(callee_span);
+        let call = self.lazily(false, span, |this| match overload {
+            Some(overload) => this.call_overload(overload, callee_span, args, trailing, span),
+            None => this.call_value(callee, callee_span, args, trailing, None, dispatch, span),
         });
         let Some(call_node) = call.node else {
             return Some(Typed {

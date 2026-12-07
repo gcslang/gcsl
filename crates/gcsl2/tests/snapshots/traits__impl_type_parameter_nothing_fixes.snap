@@ -1,0 +1,19 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"type Source<Item> = trait { fn first(): Item }\\ntype Box = distinct Int\\nimpl<T> Source<T> for Box { fn first(): T { this.first() } }\\n1\")"
+---
+error: nothing fixes the `impl`'s type parameter `T`
+  ╭▸ input:3:6
+  │
+3 │ impl<T> Source<T> for Box { fn first(): T { this.first() } }
+  │      ━
+  │
+  ╰ note: a type parameter of an `impl` of `Source` must be in the type it is for, or in an argument of `Source` that its members take in, which a use chooses
+
+error: this is `Any`, but the result is declared as `T`
+  ╭▸ input:3:43
+  │
+3 │ impl<T> Source<T> for Box { fn first(): T { this.first() } }
+  │                                         ┬ ━━━━━━━━━━━━━━━━
+  │                                         │
+  ╰╴                                        the result's type is written here

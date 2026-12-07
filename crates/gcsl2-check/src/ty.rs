@@ -214,8 +214,142 @@ pub struct TypeDef {
     pub kind: DefKind,
     /// Its meaning, once it is known.
     target: Mutex<Option<Ty>>,
+    /// For a trait with type parameters, its `impl`s and how its members
+    /// use each parameter, from which each use's meaning is worked out:
+    /// see [`TraitShape`].
+    shape: Mutex<Option<Arc<TraitShape>>>,
     /// Whether its meaning refers to itself.
     recursive: AtomicBool,
+}
+
+/// How a trait's members use one of its type parameters: whether they
+/// give values of it out, in a result, and whether they take them in, in a
+/// parameter. A parameter only given out is covariant, and is an output
+/// of the trait's `impl`s; any other is an input. A parameter no member
+/// uses counts as both.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Variance {
+    /// Whether a member gives values of it out.
+    pub given: bool,
+    /// Whether a member takes values of it in.
+    pub taken: bool,
+}
+
+impl Variance {
+    /// Both ways, as a parameter that is given out and taken in is used.
+    pub const BOTH: Variance = Variance {
+        given: true,
+        taken: true,
+    };
+
+    /// Whether a use of the trait chooses it, rather than an `impl`
+    /// giving it: whether it is taken in, or not used.
+    pub fn is_input(self) -> bool {
+        self.taken || !self.given
+    }
+
+    /// How it is used inside a place that is used `outer`: a parameter's
+    /// parameter is given out, as a result is.
+    pub(crate) fn within(self, outer: Variance) -> Variance {
+        Variance {
+            given: (self.given && outer.given) || (self.taken && outer.taken),
+            taken: (self.given && outer.taken) || (self.taken && outer.given),
+        }
+    }
+
+    /// Whether `mine`, a type given for a parameter used this way, fits
+    /// where `theirs` is given: as a result's type fits, as a parameter's
+    /// does, or both.
+    pub(crate) fn fits(self, mine: &Ty, theirs: &Ty) -> bool {
+        let both = !self.given && !self.taken;
+        (!(self.given || both) || mine.fits(theirs)) && (!(self.taken || both) || theirs.fits(mine))
+    }
+}
+
+/// An `impl` of a trait with type parameters, as the trait's meaning reads
+/// it: `<T> Iterable<T> for List<T>`.
+pub(crate) struct Head {
+    /// The `impl`'s type parameters.
+    pub(crate) vars: Vec<Arc<TypeVar>>,
+    /// The arguments it gives the trait, with its type parameters in them.
+    pub(crate) args: Vec<Ty>,
+    /// The type it is for, with its type parameters in it.
+    pub(crate) ty: Ty,
+}
+
+impl Head {
+    /// The types this head's type parameters take when the trait is given
+    /// `args`: what a parameter written as an argument is given, and their
+    /// bounds for the rest.
+    pub(crate) fn instance(&self, args: &[Ty]) -> HashMap<DeclId, Ty> {
+        let mut map = HashMap::new();
+        for (pattern, arg) in self.args.iter().zip(args) {
+            bind(pattern, arg, &self.vars, &mut map);
+        }
+        for var in &self.vars {
+            map.entry(var.id.clone()).or_insert_with(|| var.bound());
+        }
+        map
+    }
+
+    /// The type this head adds to the meaning of its trait given `args`,
+    /// used as `variance` says, if it adds one: the type it is for, with
+    /// its type parameters given what `args` says.
+    ///
+    /// An argument asked for that holds a type parameter, as inside a
+    /// generic function, keeps a head whose argument may share values
+    /// with it, the parameter taken as its bound: a value of the head's
+    /// type can be given there.
+    pub(crate) fn kept(&self, args: &[Ty], variance: &[Variance]) -> Option<Ty> {
+        let map = self.instance(args);
+        for ((pattern, arg), variance) in self.args.iter().zip(args).zip(variance) {
+            let mine = pattern.substitute(&map);
+            let kept = if arg.holds_var() {
+                crate::traits::may_overlap(&mine, arg)
+            } else {
+                variance.fits(&mine, arg)
+            };
+            if !kept {
+                return None;
+            }
+        }
+        Some(self.ty.substitute(&map))
+    }
+}
+
+/// What [`TypeDef::shape`] holds for a trait with type parameters.
+pub(crate) struct TraitShape {
+    /// Its `impl`s.
+    pub(crate) heads: Vec<Head>,
+    /// How its members use each of its parameters.
+    pub(crate) variance: Vec<Variance>,
+}
+
+/// Finds in `arg` the types the parameters among `vars` that `pattern`
+/// holds are given, where `pattern` names them directly or inside a list,
+/// a tuple or a named type's arguments; the first found for each is kept.
+fn bind(pattern: &Ty, arg: &Ty, vars: &[Arc<TypeVar>], map: &mut HashMap<DeclId, Ty>) {
+    match (pattern, arg) {
+        (Ty::Var(var), _) if vars.iter().any(|known| known.id == var.id) => {
+            map.entry(var.id.clone()).or_insert_with(|| arg.clone());
+        }
+        (Ty::List(mine), _) => {
+            if let Some(theirs) = arg.as_list() {
+                bind(mine, &theirs, vars, map);
+            }
+        }
+        (Ty::Tuple(mine), Ty::Tuple(theirs)) if mine.len() == theirs.len() => {
+            for (mine, theirs) in mine.iter().zip(theirs.iter()) {
+                bind(mine, theirs, vars, map);
+            }
+        }
+        (Ty::Named(mine), Ty::Named(theirs)) if mine.def.id == theirs.def.id => {
+            for (mine, theirs) in mine.args.iter().zip(&theirs.args) {
+                bind(mine, theirs, vars, map);
+            }
+        }
+        _ => {}
+    }
 }
 
 impl TypeDef {
@@ -233,8 +367,49 @@ impl TypeDef {
             params,
             kind,
             target: Mutex::new(None),
+            shape: Mutex::new(None),
             recursive: AtomicBool::new(false),
         }
+    }
+
+    /// For a trait with type parameters, its `impl`s and how its members
+    /// use each parameter, once every `impl` is known.
+    pub(crate) fn shape(&self) -> Option<Arc<TraitShape>> {
+        self.shape
+            .lock()
+            .expect("a type's meaning is never poisoned")
+            .clone()
+    }
+
+    /// Sets what [`shape`](Self::shape) gives.
+    pub(crate) fn set_shape(&self, shape: TraitShape) {
+        *self
+            .shape
+            .lock()
+            .expect("a type's meaning is never poisoned") = Some(Arc::new(shape));
+    }
+
+    /// How the members of this trait use each of its type parameters:
+    /// each both ways until that is worked out.
+    pub(crate) fn variance(&self) -> Vec<Variance> {
+        match self.shape() {
+            Some(shape) => shape.variance.clone(),
+            None => vec![Variance::BOTH; self.params.len()],
+        }
+    }
+
+    /// The meaning of this trait, which has type parameters, given `args`:
+    /// the written union of the types its `impl`s that apply are for.
+    fn trait_meaning(&self, args: &[Ty]) -> Ty {
+        let Some(shape) = self.shape() else {
+            return self.target();
+        };
+        Ty::written_union(
+            shape
+                .heads
+                .iter()
+                .filter_map(|head| head.kept(args, &shape.variance)),
+        )
     }
 
     /// The member `name` of the implicit enum `family`, which has no
@@ -322,6 +497,20 @@ impl TypeDef {
             .expect("a type's meaning is never poisoned") = None;
         for param in &self.params {
             param.clear_bound();
+        }
+        // A trait's `impl`s can name it, and their type parameters'
+        // bounds can too.
+        if let Some(shape) = self
+            .shape
+            .lock()
+            .expect("a type's meaning is never poisoned")
+            .take()
+        {
+            for head in &shape.heads {
+                for var in &head.vars {
+                    var.clear_bound();
+                }
+            }
         }
     }
 
@@ -464,6 +653,9 @@ impl NamedTy {
             return UNKNOWN;
         }
         self.expanded.get_or_init(|| {
+            if self.def.is_trait() && !self.def.params.is_empty() {
+                return self.def.trait_meaning(&self.args).with_fresh_uses();
+            }
             let target = self.def.target();
             if self.def.params.is_empty() {
                 return target.with_fresh_uses();
@@ -1422,6 +1614,31 @@ impl Ty {
         }
     }
 
+    /// Whether this type holds a type parameter, anywhere in it but a
+    /// declared type's meaning.
+    pub(crate) fn holds_var(&self) -> bool {
+        match self {
+            Ty::Var(_) => true,
+            Ty::Named(named) => named.args.iter().any(Ty::holds_var),
+            Ty::List(inner) | Ty::Type(inner) | Ty::Exact(inner) => inner.holds_var(),
+            Ty::Tuple(items) | Ty::Union(items) => items.iter().any(Ty::holds_var),
+            Ty::Object(object) => {
+                object.fields.iter().any(|(_, ty)| ty.holds_var())
+                    || object.spreads.iter().any(Ty::holds_var)
+                    || object
+                        .keyed
+                        .iter()
+                        .chain(&object.rests)
+                        .any(|(key, ty)| key.holds_var() || ty.holds_var())
+            }
+            Ty::Function(function) => {
+                function.params.iter().any(|param| param.ty.holds_var())
+                    || function.result.holds_var()
+            }
+            _ => false,
+        }
+    }
+
     /// Whether this type names a lambda checked at each call, anywhere in
     /// it but a declared type's meaning.
     pub(crate) fn mentions_lambda(&self) -> bool {
@@ -1995,6 +2212,28 @@ impl Fitting {
         if let (Ty::Var(var), Ty::Named(_)) = (a, b) {
             let bound = var.bound();
             if self.fits(&bound, b) {
+                return true;
+            }
+        }
+        // Two uses of one trait with type parameters, whose arguments fit
+        // as its members use them: `Iterable<Int>` fits `Iterable<Int |
+        // String>`. This holds before either is unfolded, which a type
+        // parameter in the arguments, as inside a generic function, needs.
+        // Arguments that do not fit say nothing: the meanings are compared.
+        if let (Ty::Named(mine), Ty::Named(theirs)) = (a, b)
+            && mine.def.id == theirs.def.id
+            && mine.def.is_trait()
+            && !mine.args.is_empty()
+        {
+            let variance = mine.def.variance();
+            let fits = mine.args.iter().zip(&theirs.args).zip(&variance).all(
+                |((mine, theirs), variance)| {
+                    let both = !variance.given && !variance.taken;
+                    (!(variance.given || both) || self.fits(mine, theirs))
+                        && (!(variance.taken || both) || self.fits(theirs, mine))
+                },
+            );
+            if fits {
                 return true;
             }
         }

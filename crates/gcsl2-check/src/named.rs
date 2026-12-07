@@ -356,7 +356,6 @@ impl Checker<'_> {
             seen.insert(key, span);
             let unparameterized = match kind {
                 DefKind::Enum { .. } => Some("an enum"),
-                DefKind::Trait => Some("a trait"),
                 DefKind::Extern => Some("an `extern type`"),
                 _ => None,
             };
@@ -495,7 +494,7 @@ impl Checker<'_> {
             if def.is_trait() {
                 // A trait means the union of its `impl`s' types, which is
                 // known once they are.
-                self.resolve_trait(def);
+                self.resolve_trait(def, decl.type_params().as_ref());
                 traits_declared.push(def.clone());
                 continue;
             }
@@ -524,9 +523,21 @@ impl Checker<'_> {
                 .map_or_else(|| self.span(decl.syntax()), |name| self.span(name.syntax()));
             let bound_trait = match (inline_traits.get(def.id()), &target) {
                 (Some(bound), _) => {
-                    self.resolve_trait(bound);
+                    self.resolve_trait(bound, None);
                     traits_declared.push(bound.clone());
                     Some(bound.clone())
+                }
+                (None, Ty::Named(named))
+                    if named.def.is_trait()
+                        && !named.args.is_empty()
+                        && matches!(def.kind, DefKind::Enum { .. }) =>
+                {
+                    self.report(Diagnostic::error(
+                        "an enum cannot be bounded by a trait with type parameters yet",
+                        span,
+                    ));
+                    def.set_target(Ty::Error);
+                    continue;
                 }
                 (None, Ty::Named(named)) if named.def.is_trait() => Some(named.def.clone()),
                 _ => None,

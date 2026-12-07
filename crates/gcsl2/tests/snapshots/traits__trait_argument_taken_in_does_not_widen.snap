@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"type Sink<Item> = trait { fn put(item: Item): Int }\\ntype Box = distinct Int\\nimpl Sink<Int> for Box { fn put(item: Int): Int { item } }\\nfn f(s: Sink<Int | String>): Int { s.put(1) }\\nf(Box{ 1 })\")"
+---
+error: this is a `Box`, but the parameter `s` is `Sink<Int | String>`
+  ╭▸ input:5:3
+  │
+5 │ f(Box{ 1 })
+  ╰╴  ━━━━━━━━ this is a `Box`

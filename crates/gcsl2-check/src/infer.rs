@@ -30,7 +30,7 @@ use gcsl2_syntax::ast::{Arg, Expr, TypeExpr};
 
 use crate::expr::quoted;
 use crate::function::{BodySyntax, Given, Spreading, is_call_only, lambda_body, unparenthesized};
-use crate::ty::{DeclId, FnTy, ObjectTy, TypeVar, spread_into};
+use crate::ty::{DeclId, FnTy, NamedTy, ObjectTy, TypeVar, spread_into};
 use crate::{Checker, Ty, Typed};
 
 /// What a call's arguments say about a type parameter: each type found,
@@ -384,6 +384,10 @@ pub(crate) fn unify(param: &Ty, arg: &Ty, vars: &[Arc<TypeVar>], found: &mut Fou
                 .or_default()
                 .push((arg.clone(), at));
         }
+        Ty::Named(named)
+            if named.def.is_trait()
+                && !named.def.params.is_empty()
+                && unify_through_impls(named, arg, vars, found, at) => {}
         Ty::Named(named) if named.def.is_alias() => {
             let payload = named.payload().clone();
             unify(&payload, arg, vars, found, at);
@@ -461,6 +465,70 @@ pub(crate) fn unify(param: &Ty, arg: &Ty, vars: &[Arc<TypeVar>], found: &mut Fou
         }
         _ => {}
     }
+}
+
+/// Unifies `trait_use`, a use of a trait with type parameters whose
+/// arguments hold some of `vars`, with `arg`, through the `impl`s that
+/// make `arg`'s values the trait's: for `fn sum<T>(xs: Iterable<T>)` given
+/// a `List<Int>`, the `impl<T> Iterable<T> for List<T>` gives `Iterable<Int>`,
+/// so `T` is `Int`. Each member of `arg` is taken alone: a use of the same
+/// trait gives its arguments, a type parameter its bound, and any other
+/// the arguments of each `impl` whose type it fits. Whether any member
+/// gave arguments; if none did, the trait's meaning is unified instead.
+fn unify_through_impls(
+    trait_use: &NamedTy,
+    arg: &Ty,
+    vars: &[Arc<TypeVar>],
+    found: &mut Found,
+    at: Span,
+) -> bool {
+    let Some(shape) = trait_use.def.shape() else {
+        return false;
+    };
+    let mut any = false;
+    let mut pending: Vec<Ty> = arg.members().to_vec();
+    let mut seen = 0;
+    while let Some(member) = pending.pop() {
+        seen += 1;
+        if seen > 64 {
+            break;
+        }
+        match &member {
+            Ty::Var(var) => pending.push(var.bound()),
+            Ty::Named(given) if given.def.id() == trait_use.def.id() => {
+                for (mine, theirs) in trait_use.args.iter().zip(&given.args) {
+                    unify(mine, theirs, vars, found, at);
+                }
+                any = true;
+            }
+            Ty::Error | Ty::Never => {}
+            _ => {
+                for head in &shape.heads {
+                    let mut own: Found = HashMap::new();
+                    unify(&head.ty, &member, &head.vars, &mut own, at);
+                    let map: HashMap<DeclId, Ty> = head
+                        .vars
+                        .iter()
+                        .map(|var| {
+                            let ty = own.get(var.id()).map_or_else(
+                                || var.bound(),
+                                |candidates| Ty::union(candidates.iter().map(|(ty, _)| ty.clone())),
+                            );
+                            (var.id().clone(), ty)
+                        })
+                        .collect();
+                    if !member.fits(&head.ty.substitute(&map)) {
+                        continue;
+                    }
+                    for (mine, theirs) in trait_use.args.iter().zip(&head.args) {
+                        unify(mine, &theirs.substitute(&map), vars, found, at);
+                    }
+                    any = true;
+                }
+            }
+        }
+    }
+    any
 }
 
 /// `arg`, an object's type, without the fields `object` lists: what a
