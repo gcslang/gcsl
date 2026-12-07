@@ -633,12 +633,13 @@ impl Checker<'_> {
                 let dependent_this = static_value && crate::infer::mentions(&ty, &vars);
                 for var in vars {
                     let name = var.name.clone();
+                    let at = param_name_span(&var, span);
                     let binding = if static_value {
                         TypeBinding::StaticParameter
                     } else {
                         TypeBinding::Plain(Ty::Var(var))
                     };
-                    self.declare_type_binding(name, span, binding);
+                    self.declare_type_binding(name, at, binding);
                 }
                 let (binding, receiver) = if is_static {
                     (ty, None)
@@ -660,7 +661,8 @@ impl Checker<'_> {
                 };
                 for param in params {
                     let name = param.name.clone();
-                    self.declare_type_binding(name, span, TypeBinding::Plain(Ty::Var(param)));
+                    let at = param_name_span(&param, span);
+                    self.declare_type_binding(name, at, TypeBinding::Plain(Ty::Var(param)));
                 }
                 self.declare_type_binding(
                     "This".into(),
@@ -3436,6 +3438,22 @@ impl Checker<'_> {
             },
             span,
         ))
+    }
+}
+
+/// Where the name of `param`, a type parameter of a trait or an `impl`, is
+/// written, so that a method's scope declares it where its own list does,
+/// and tools see one declaration: `fallback` if it was not written in one.
+fn param_name_span(param: &TypeVar, fallback: Span) -> Span {
+    match param.id() {
+        DeclId::At(at, Role::Param) => Span::new(
+            at.file,
+            TextRange::at(
+                at.range.start(),
+                gcsl2_diagnostics::TextSize::of(&*param.name),
+            ),
+        ),
+        _ => fallback,
     }
 }
 

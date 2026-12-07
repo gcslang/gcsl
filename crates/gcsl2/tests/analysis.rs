@@ -537,6 +537,50 @@ d = Circle{ { r = 1 } }.describe()
 }
 
 #[test]
+fn a_trait_with_type_parameters_and_its_impls() {
+    let a = one("type Source<Item> = trait {
+    fn first(): Item
+    fn both(): [Item, Item] { [this.first(), this.first()] }
+}
+type Counter = distinct Int
+type Pair<T> = distinct { a: T; b: T }
+impl Source<Int> for Counter { fn first(): Int { this + 1 } }
+impl<T> Source<T> for Pair<T> { fn first(): T { this.a } }
+fn take<V>(s: Source<V>): V { s.first() }
+n = take(Counter{ 1 })
+");
+    let item = a.symbol(MOD, "Source<Item>", "Item");
+    assert_eq!(a.analysis.symbol(item).role, Role::TypeParameter);
+    assert_eq!(a.at(MOD, "fn first(): Item", "Item"), (item, Access::Read));
+    assert_eq!(a.at(MOD, "[Item, Item]", "Item"), (item, Access::Read));
+    // An `impl`'s type parameter, in its trait's arguments and its methods.
+    let t = a.symbol(MOD, "impl<T>", "T");
+    assert_eq!(a.at(MOD, "Source<T> for", "T"), (t, Access::Read));
+    assert_eq!(a.at(MOD, "fn first(): T", "T"), (t, Access::Read));
+    let source = a.symbol(MOD, "type Source", "Source");
+    assert_eq!(a.analysis.symbol(source).role, Role::Trait);
+    assert_eq!(
+        a.at(MOD, "impl Source<Int>", "Source"),
+        (source, Access::Read)
+    );
+    let shown: Vec<String> = a
+        .analysis
+        .implementations(source)
+        .iter()
+        .map(|found| a.shown(found.span))
+        .collect();
+    assert_eq!(shown, ["/proj/mod.gcsl:7:1", "/proj/mod.gcsl:8:1"]);
+    // A member called through a use of the trait, and its argument
+    // inferred through an `impl`.
+    let member = a.symbol(MOD, "    fn first(): Item", "first");
+    assert_eq!(a.at(MOD, "s.first()", "first"), (member, Access::Call));
+    assert_eq!(
+        a.ty(MOD, "n = take(Counter{ 1 })", "take(Counter{ 1 })"),
+        "Int"
+    );
+}
+
+#[test]
 fn generics_and_type_parameters() {
     let a = one("fn first<T>(xs: List<T>): T { xs[0] }
 type Box<V> = { value: V }

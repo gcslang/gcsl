@@ -153,6 +153,25 @@ fn an_abort_has_the_type_never_in_analysis() {
     assert_eq!(ty.full.as_ref(), "Never");
 }
 
+/// A member of a trait with type parameters is offered with the type its
+/// use gives it: through a bound, `T: Source<Int>`, `first` gives an `Int`.
+#[test]
+fn a_member_of_a_trait_with_type_parameters_has_its_arguments() {
+    let asked = one("type Source<Item> = trait {
+    fn first(): Item
+    fn both(): [Item, Item] { [this.first(), this.first()] }
+}
+fn f<T: Source<Int>>(s: T): Int {
+    let n = s.‸
+    1
+}");
+    let found = asked.completions();
+    let first = named(&found, "first");
+    assert_eq!(first.ty.as_ref().map(|ty| &*ty.full), Some("(): Int"));
+    let both = named(&found, "both");
+    assert_eq!(both.ty.as_ref().map(|ty| &*ty.full), Some("(): [Int, Int]"));
+}
+
 /// The text of the part of a name typed at the place.
 fn typed(asked: &Asked, completions: &Completions) -> String {
     let text = asked.sources.file(asked.file).text();
