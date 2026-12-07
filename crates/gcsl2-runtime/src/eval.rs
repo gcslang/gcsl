@@ -452,6 +452,9 @@ struct TypeTesting {
     frames: Vec<TestFrame>,
     /// The answer to the last test made, if one was.
     answer: Option<bool>,
+    /// Whether an integer passes where a float is expected, as a value
+    /// that is to be converted to the type does.
+    ints_as_floats: bool,
 }
 
 enum TestFrame {
@@ -1374,6 +1377,7 @@ impl<'p> Machine<'p> {
                 let testing = TypeTesting {
                     frames: vec![TestFrame::Test(Lazy::done(value), (*ty).clone())],
                     answer: None,
+                    ints_as_floats: false,
                 };
                 self.test_type(Box::new(testing));
             }
@@ -1981,11 +1985,18 @@ impl<'p> Machine<'p> {
         let mut goals = Vec::new();
         let mut tail = Vec::new();
         for (index, (value, ty)) in args.into_iter().enumerate() {
-            if let Some(expected) = body.host_params().get(index.min(fixed))
+            let param = index.min(fixed);
+            if let Some(expected) = body.host_params().get(param)
                 && !self.program.type_fits(&ty, expected)
             {
                 goals.push(Goal::Is(value.clone(), expected.clone()));
             }
+            // Converted as a call written in GCSL converts it, once the
+            // test has found that it fits.
+            let value = match body.host_coercions().get(param).cloned().flatten() {
+                Some(coercion) => coerce(self.program, value, &coercion, place, &self.context),
+                None => value,
+            };
             if index < fixed {
                 inputs.push(Some(value));
             } else {
@@ -2019,6 +2030,7 @@ impl<'p> Machine<'p> {
         self.test_type(Box::new(TypeTesting {
             frames: vec![TestFrame::All(goals)],
             answer: Some(true),
+            ints_as_floats: true,
         }));
         Ok(())
     }
@@ -2212,6 +2224,7 @@ impl<'p> Machine<'p> {
         let testing = TypeTesting {
             frames: vec![TestFrame::Test(Lazy::done(value), ty)],
             answer: None,
+            ints_as_floats: false,
         };
         self.test_type(Box::new(testing));
         Ok(())
@@ -2380,7 +2393,14 @@ impl<'p> Machine<'p> {
             }
             RtType::Never => answer(testing, false),
             RtType::Int => answer(testing, matches!(value.plain_ref(), Value::Int(_))),
-            RtType::Float => answer(testing, matches!(value.plain_ref(), Value::Float(_))),
+            RtType::Float => {
+                let fits = match value.plain_ref() {
+                    Value::Float(_) => true,
+                    Value::Int(_) => testing.ints_as_floats,
+                    _ => false,
+                };
+                answer(testing, fits);
+            }
             RtType::Bool => answer(testing, matches!(value.plain_ref(), Value::Bool(_))),
             RtType::String => answer(testing, matches!(value.plain_ref(), Value::String(_))),
             RtType::None => answer(testing, matches!(value.plain_ref(), Value::None)),
