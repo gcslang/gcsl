@@ -166,13 +166,33 @@ fn invoke(stop: (): Never throws Never): Int { stop(); 7 }
         "stop(); 7",
         "invoke(stop)",
         "if test { stop() }; 7",
-        "for item in [test] { if item { stop() } }; 7",
+        // Without `else`, the body gives `none`, and the loop collects a
+        // list: see the test below.
+        "for item in [test] { if item { stop() } else {} }; 7",
         "while test { if test { stop() } }; 7",
         "match test { true => stop(); else => {} }; 7",
     ] {
         let text = format!("{declarations}fn run(test: Bool): Int {{ {call} }}\nrun(true)");
         let shown = failure(&text);
         assert!(shown.contains("error: stopped"), "{shown}");
+    }
+}
+
+#[test]
+fn a_loop_that_collects_written_as_a_statement_is_never_used() {
+    // Computing the list would compute none of its items, so nothing in
+    // the loop would run: the language design, section 8.
+    for statement in [
+        "for x in xs { check(x) }",
+        "for x in xs { if x < 0 { stop() } }",
+    ] {
+        let text = format!(
+            "fn stop(): Never {{ abort \"stopped\" }}\n\
+            fn check(n: Int): Int {{ if n < 0 {{ throw \"negative\" }}; n }}\n\
+            fn run(xs: List<Int>): Int {{ {statement}; 1 }}\nrun([-1])"
+        );
+        let shown = failure(&text);
+        assert!(shown.contains("this value is never used"), "{shown}");
     }
 }
 

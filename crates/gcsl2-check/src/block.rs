@@ -708,10 +708,17 @@ impl Checker<'_> {
                         Some(files) => file_ends.get(&files[index]) == Some(&(index, false)),
                         None => index + 1 == statements.len() && !exports,
                     };
-                    let branching = matches!(
-                        stmt.expr(),
-                        Some(Expr::If(_) | Expr::For(_) | Expr::While(_) | Expr::Match(_))
-                    );
+                    // A loop that collects a list is a value like any
+                    // other, and an error if it is not used, even if it can
+                    // throw (the language design, section 8): computing the
+                    // list computes none of its items.
+                    let collecting = matches!(stmt.expr(), Some(Expr::For(_) | Expr::While(_)))
+                        && !typed.ty.fits(&Ty::empty_object());
+                    let branching = !collecting
+                        && matches!(
+                            stmt.expr(),
+                            Some(Expr::If(_) | Expr::For(_) | Expr::While(_) | Expr::Match(_))
+                        );
                     // An ordered statement is a step, which is never "never
                     // used": it ran.
                     let never =
