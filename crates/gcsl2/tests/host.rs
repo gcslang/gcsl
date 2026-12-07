@@ -766,6 +766,29 @@ fn a_late_error_reports_overtaken_calls_to_the_original_request() {
 }
 
 #[test]
+fn a_late_handle_that_fails_reports_overtaken_calls() {
+    let pending = Arc::new(Mutex::new(None));
+    let answer = pending.clone();
+    let mut bindings = Bindings::new();
+    bindings.operation("test:read", move |call: &OperationCall<'_>| {
+        let (pending, fulfil) = call.pending();
+        *answer.lock().unwrap() = Some((fulfil, call.args()[0].clone()));
+        Answer::Pending(pending)
+    });
+    bindings.operation("test:write", |_: &OperationCall<'_>| Answer::Value(int(0)));
+    let text = "fn boom(n: Int): Int { [n][n] }\nextern fn read(n: Int) -> Int\n\
+        extern fn write() -> Int\nread(boom(3))\nwrite()\n1";
+    let program = program(Program::load_text(load(bindings), "input.gcsls", text));
+    let mut request = program.test_request(Want::Look(program.root()));
+    waiting(&mut request);
+    let (fulfil, failing) = pending.lock().unwrap().take().unwrap();
+    // The call's result is its argument, whose computation fails.
+    fulfil.handle(failing);
+    assert!(finished(&mut request).is_err());
+    assert_eq!(request.overtaken().len(), 1);
+}
+
+#[test]
 fn a_host_can_give_a_handle_after_a_stop() {
     let pending = Arc::new(Mutex::new(None));
     let answer = pending.clone();
