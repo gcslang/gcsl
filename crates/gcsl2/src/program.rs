@@ -47,7 +47,6 @@ pub struct Bindings {
     standard: BTreeSet<String>,
     defer: bool,
     record: bool,
-    evaluation_only: bool,
 }
 
 enum Binding {
@@ -75,13 +74,6 @@ impl Bindings {
         Self::standard_with_writers(std::io::stdout(), std::io::stderr())
     }
 
-    /// Supplies standard operations to a caller that only evaluates values.
-    /// The program does not retain identities for host inspection unless
-    /// a custom binding or deferred calls are added to these bindings.
-    pub fn standard_for_evaluation() -> Self {
-        Self::standard().for_evaluation()
-    }
-
     /// Starts with the standard operations, writing to the supplied streams.
     /// Each operation flushes its stream before it returns.
     pub fn standard_with_writers(
@@ -93,11 +85,6 @@ impl Bindings {
 
     pub(crate) fn mark_standard(&mut self) {
         self.standard.extend(self.entries.keys().cloned());
-    }
-
-    pub(crate) fn for_evaluation(mut self) -> Self {
-        self.evaluation_only = true;
-        self
     }
 
     fn binding(&self, declaration: &HostDeclaration) -> Option<&Binding> {
@@ -123,7 +110,6 @@ impl Bindings {
 
     /// Binds an operation by its `module:name`, replacing any earlier binding.
     pub fn operation(&mut self, name: &str, operation: impl Operation) -> &mut Self {
-        self.evaluation_only = false;
         self.standard.remove(name);
         self.entries
             .insert(name.to_owned(), Binding::Operation(Arc::new(operation)));
@@ -137,7 +123,6 @@ impl Bindings {
 
     /// Associates an extern declaration with the Rust type of its data.
     pub fn extern_type<T: HostData>(&mut self, name: &str) -> &mut Self {
-        self.evaluation_only = false;
         self.standard.remove(name);
         self.entries
             .insert(name.to_owned(), Binding::Type(TypeId::of::<T>()));
@@ -147,7 +132,6 @@ impl Bindings {
     /// Gives unbound operations pending answers. A demand names each call
     /// whose answer a request needs.
     pub fn defer_all(&mut self) -> &mut Self {
-        self.evaluation_only = false;
         self.defer = true;
         self.record = true;
         self
@@ -346,11 +330,7 @@ impl Program {
                         operations,
                         record: bindings.record,
                     });
-                    let graph = if bindings.evaluation_only {
-                        Graph::with_operations_for_evaluation(ir.clone(), issue)
-                    } else {
-                        Graph::with_operations(ir.clone(), issue)
-                    };
+                    let graph = Graph::with_operations(ir.clone(), issue);
                     let extern_types = checked
                         .host_declarations
                         .into_iter()

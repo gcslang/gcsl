@@ -27,6 +27,11 @@ fn measure(text: &str) -> (usize, usize) {
     (peak, count::live() - before)
 }
 
+/// How many more values a loop can keep at once in a steady cycle of
+/// hashing its chain of kept recipes than before the first: see
+/// `a_loop_keeps_only_what_is_still_needed`.
+const KEPT: usize = 16;
+
 /// A module whose directory `lib` declares values, definitions, a method,
 /// a lambda checked at each call and an object, which a file of another
 /// directory reads, each directory a fragment of the program and each read
@@ -98,8 +103,11 @@ fn a_loop_keeps_only_what_is_still_needed() {
     let program = |n: usize| format!("let mut n = 0\nwhile n < {n} {{ n += 1 }}\nn");
     let (small, _) = measure(&program(100));
     let (large, _) = measure(&program(100_000));
+    // Each value keeps its recipe, and so the one before, until the chain
+    // is hashed as it passes the depth kept recipes go to: a few more are
+    // kept in a steady cycle of that than in the first, but no more.
     assert!(
-        large <= small,
+        large <= small + KEPT,
         "100 iterations kept {small} values at once, but 100,000 kept {large}"
     );
 }
@@ -253,8 +261,9 @@ fn a_try_in_a_loop_keeps_only_what_is_still_needed() {
     };
     let (small, _) = measure(&program(100));
     let (large, _) = measure(&program(100_000));
+    // As in `a_loop_keeps_only_what_is_still_needed`.
     assert!(
-        large <= small,
+        large <= small + KEPT,
         "100 iterations kept {small} values at once, but 100,000 kept {large}"
     );
 }
@@ -309,7 +318,7 @@ fn kept_recipes_keep_a_bounded_chain_of_values() {
         let small = measure_kept(&program(1_000));
         let large = measure_kept(&program(100_000));
         assert!(
-            large <= small + 16,
+            large <= small + KEPT,
             "1,000 iterations kept {small} values at once, but 100,000 kept {large}: `{}`",
             program(1)
         );
