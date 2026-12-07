@@ -444,6 +444,14 @@ biggest(1, Version{{ \"x\" }})"
     );
 }
 
+#[test]
+fn this_in_an_impl_for_a_distinct_type_fits_the_type() {
+    values(&[(
+        "type Same = trait { fn same(): Version }\ntype Version = distinct String\nimpl Same for Version { fn same(): Version { this } }\nVersion{ \"1\" }.same()",
+        "Version{ \"1\" }",
+    )]);
+}
+
 macro_rules! failures {
     ($($name:ident: $text:expr,)*) => {
         $(

@@ -1990,10 +1990,9 @@ impl Fitting {
     /// names.
     fn unfold(&mut self, a: &Ty, b: &Ty) -> bool {
         // A type parameter fits its bound as written, before the bound is
-        // taken as what it stands for: `T: ToString` fits `ToString`.
-        if let (Ty::Var(var), Ty::Named(named)) = (a, b)
-            && named.def.is_alias()
-        {
+        // taken as what it stands for: `T: ToString` fits `ToString`, and
+        // `This` in an `impl` for a distinct type fits that type.
+        if let (Ty::Var(var), Ty::Named(_)) = (a, b) {
             let bound = var.bound();
             if self.fits(&bound, b) {
                 return true;
