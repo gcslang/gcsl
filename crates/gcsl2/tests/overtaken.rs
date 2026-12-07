@@ -21,39 +21,46 @@ enum First {
     Aborts,
 }
 
-/// A call of `write`, issued and answered later.
+/// A call issued and answered later: of `write`, with its argument and its
+/// place on its main line, or of `read`, unordered, with what it reads.
 struct Issued {
     call: CallId,
-    order: Order,
+    order: Option<Order>,
     n: i64,
     fulfil: Option<Fulfil>,
 }
 
 type Calls = Arc<Mutex<Vec<Issued>>>;
 
-const DECLARE: &str = "extern fn write(n: Int) -> Int throws Error::Message\n";
+const DECLARE: &str = "extern fn write(n: Int) -> Int throws Error::Message\n\
+    extern fn read(): Int\n";
 
-/// `text`, after the declaration of the ordered `write`, whose calls are
-/// answered at once if `later` is not given, and otherwise later, through
-/// the calls kept there.
+/// What `read()` gives.
+const READ: i64 = 5;
+
+/// `text`, after the declarations of the ordered `write` and the
+/// unordered `read`, whose calls are answered at once if `later` is not
+/// given, and otherwise later, through the calls kept there.
 fn load(text: &str, first: First, later: Option<Calls>) -> Program {
     let mut bindings = Bindings::new();
-    bindings.function(
-        "test:write",
-        move |call: &OperationCall<'_>, n: i64| -> Answer {
-            let Some(calls) = &later else {
-                return answer(call.program(), first, n);
-            };
-            let (pending, fulfil) = call.pending();
-            calls.lock().unwrap().push(Issued {
-                call: call.id(),
-                order: call.order().expect("`write` is ordered"),
-                n,
-                fulfil: Some(fulfil),
-            });
-            Answer::Pending(pending)
-        },
-    );
+    let issue = move |call: &OperationCall<'_>, n: i64| -> Answer {
+        let Some(calls) = &later else {
+            return answer(call.program(), first, n);
+        };
+        let (pending, fulfil) = call.pending();
+        calls.lock().unwrap().push(Issued {
+            call: call.id(),
+            order: call.order(),
+            n,
+            fulfil: Some(fulfil),
+        });
+        Answer::Pending(pending)
+    };
+    let read = issue.clone();
+    bindings.function("test:write", issue);
+    bindings.function("test:read", move |call: &OperationCall<'_>| -> Answer {
+        read(call, READ)
+    });
     let loaded = Program::load_text(
         Load {
             files: Arc::new(MemoryHost::new()),
@@ -187,24 +194,31 @@ fn keep_order_of(program: &Program, first: First, calls: &Calls, request: &mut R
                 outcome: shown(stop),
             };
         }
+        // Unordered calls are performed whenever they are issued.
+        let mut next: Vec<usize> = Vec::new();
         let mut lowest: HashMap<_, usize> = HashMap::new();
         for (at, issued) in calls.iter().enumerate() {
             if issued.fulfil.is_none() || overtaken.contains(&issued.call) {
                 continue;
             }
-            let line = issued.order.line;
+            let Some(order) = issued.order else {
+                next.push(at);
+                continue;
+            };
+            let number = |at: usize| calls[at].order.map(|order| order.number);
             if lowest
-                .get(&line)
-                .is_none_or(|known| calls[*known].order.number > issued.order.number)
+                .get(&order.line)
+                .is_none_or(|known| number(*known) > Some(order.number))
             {
-                lowest.insert(line, at);
+                lowest.insert(order.line, at);
             }
         }
+        next.extend(lowest.into_values());
         assert!(
-            !lowest.is_empty(),
+            !next.is_empty(),
             "a host that keeps the order was left waiting with nothing to perform"
         );
-        for at in lowest.into_values() {
+        for at in next {
             performed.push(calls[at].n);
             perform(program, first, &mut calls[at]);
         }
@@ -275,4 +289,53 @@ fn a_failure_a_try_catches_overtakes_only_the_calls_inside_the_try() {
     assert_eq!(kept.performed, [0]);
     assert_eq!(kept.outcome, at_once(text, First::Fails));
     assert_eq!(kept.outcome, "value Some(Int(7))");
+}
+
+#[test]
+fn a_request_that_takes_up_the_files_work_numbers_its_calls_on_the_files_line() {
+    // The first request issues `write(0)`, whose result is pending, and
+    // stops for `read()`. Once `read()` is answered, a second request takes
+    // the file's work up and issues `write(1)`: after `write(0)` on the
+    // file's main line, so that `write(0)`'s failure overtakes it, whichever
+    // request is told, and whether or not the first is still there.
+    let text = "write(0)\nif read() > 0 { write(1) }\n1";
+    for abandoned in [false, true] {
+        let calls = Calls::default();
+        let program = load(text, First::Fails, Some(calls.clone()));
+        let mut first = Some(program.request(Want::Look(program.root())));
+        let Stop::Waiting(demands) = first.as_mut().unwrap().run() else {
+            panic!("`read()` is pending")
+        };
+        names_every_call(&demands, &calls.lock().unwrap(), &HashSet::new());
+        for issued in calls.lock().unwrap().iter_mut() {
+            if issued.order.is_none() {
+                perform(&program, First::Fails, issued);
+            }
+        }
+        if abandoned {
+            first = None;
+        }
+        let mut second = program.request(Want::Look(program.root()));
+        let kept = keep_order_of(&program, First::Fails, &calls, &mut second);
+        let orders: Vec<_> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|issued| issued.order)
+            .collect();
+        if !cutting() {
+            assert_eq!(kept.issued, [0, 1, READ], "abandoned {abandoned}");
+            assert_eq!(orders[0].line, orders[1].line, "abandoned {abandoned}");
+            assert_eq!(orders[1].number, 1, "abandoned {abandoned}");
+        }
+        let later: Vec<i64> = kept.issued.iter().copied().filter(|n| *n == 1).collect();
+        assert_eq!(kept.overtaken, later, "abandoned {abandoned}");
+        assert_eq!(kept.performed, [0], "abandoned {abandoned}");
+        let outcome = at_once(text, First::Fails);
+        assert_eq!(kept.outcome, outcome, "abandoned {abandoned}");
+        if let Some(mut first) = first {
+            assert_eq!(shown(first.run()), outcome);
+            assert!(first.overtaken().is_empty());
+        }
+    }
 }

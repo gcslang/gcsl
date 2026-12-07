@@ -2148,7 +2148,8 @@ impl<'p> Machine<'p> {
             return;
         };
         let call = CallId::new();
-        let order = operation.ordered.then(|| self.line.next(call));
+        let line = self.order_line().clone();
+        let order = operation.ordered.then(|| line.next(call));
         // While the callback answers, a run that needs what this one is
         // computing reports the call rather than waiting for the host.
         let returned = Arc::new(Settle::new());
@@ -2184,10 +2185,8 @@ impl<'p> Machine<'p> {
             // ordered, it can run ahead of it.
             RawAnswer::Pending(pending) => {
                 if let Some(order) = order {
-                    self.line.pending(order.number);
-                    pending
-                        .settle()
-                        .watch(Arc::downgrade(&self.line), order.number);
+                    line.pending(order.number);
+                    pending.settle().watch(Arc::downgrade(&line), order.number);
                 }
                 if !pending.is_settled() {
                     self.stopping = Some(RawDemand {
@@ -2203,7 +2202,7 @@ impl<'p> Machine<'p> {
                     place,
                     call,
                     pending,
-                    order: order.map(|order| (Arc::downgrade(&self.line), order.number)),
+                    order: order.map(|order| (Arc::downgrade(&line), order.number)),
                 });
                 return;
             }
@@ -2977,7 +2976,7 @@ impl<'p> Machine<'p> {
                         // is taken up, so that what waits for the failed
                         // call's step is on this strand when it stops for
                         // the call (see [`Machine::overtaken`]).
-                        Err((call, ..)) if self.line.overtook(call) => {
+                        Err((call, ..)) if self.overtaken_on(call).is_some() => {
                             self.take_up_value(lazy, need);
                         }
                         Err((call, settle, place, pieces)) => {
@@ -4375,6 +4374,25 @@ impl Machine<'_> {
         }
     }
 
+    /// The main line the ordered calls the strand issues now are numbered
+    /// on: the entry's, while it computes the entry's work, whichever run
+    /// it is a strand of; otherwise its run's.
+    fn order_line(&self) -> &Arc<Line> {
+        if self.entry.strong_count() > 0 {
+            self.graph.entry_line()
+        } else {
+            &self.line
+        }
+    }
+
+    /// The line on which `call` was found overtaken, if it was: its run's,
+    /// or the entry's.
+    fn overtaken_on(&self, call: CallId) -> Option<&Arc<Line>> {
+        [&self.line, self.graph.entry_line()]
+            .into_iter()
+            .find(|line| line.overtook(call))
+    }
+
     /// The steps set aside that the strand waits for, each with what waits
     /// for it: the run's, if the strand waits for its line, then those of
     /// the entry and of each `try` on its task stack, from the bottom; and,
@@ -4424,10 +4442,7 @@ impl Machine<'_> {
     /// strand then waits, and the strand it was cut from, once it takes
     /// this work up again, finds it.
     fn overtaken(&self, demand: &RawDemand) -> Option<Awaited> {
-        let line = &self.line;
-        if !line.overtook(demand.call) {
-            return None;
-        }
+        let line = self.overtaken_on(demand.call)?;
         self.awaited(false)
             .into_iter()
             .find(|(step, ..)| self.fails(step, line))
@@ -4466,7 +4481,7 @@ impl Machine<'_> {
     /// Adds to `demands` the call that each step set aside that the strand
     /// waits for waits for, if it is not given yet, and not there already.
     fn steps_waiting(&self, demands: &mut Vec<RawDemand>) {
-        if !self.line.has_pending() {
+        if !self.line.has_pending() && !self.graph.entry_line().has_pending() {
             return;
         }
         for (step, need, _) in self.awaited(true) {

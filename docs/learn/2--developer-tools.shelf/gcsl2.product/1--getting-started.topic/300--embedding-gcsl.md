@@ -152,9 +152,14 @@ so the binding, alive for good. Keep such a handle outside the bindings,
 or let it go once the requests that need it are done.
 
 For ordered operations, use the call's main line and sequence number to
-perform the work in order. After a stop, `Request::overtaken` gives the
-calls that an earlier failure overtook on that request's line. Skip
-those calls. Once you give a call an error or a failure, run the request
+perform the work in order. The program's top-level work has a main line
+of its own, which every request that runs part of it shares, so its
+calls stay in order when a second request takes up the work of one that
+stopped. Each request's own work, such as a `Want::Call`, has the
+request's line. After a stop, `Request::overtaken` gives the calls that
+an earlier failure overtook. A call of the top-level work is given to
+the first request that stops after the failure is known. Skip those
+calls. Once you give a call an error or a failure, run the request
 again. If it was waiting for a call that the failure overtook, it goes
 on from the failed call instead, as the program would have, so it never
 waits for a call you skip.

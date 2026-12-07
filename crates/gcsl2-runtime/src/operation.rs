@@ -21,7 +21,8 @@
 //!   at the boundary. The key is independent of any earlier evaluation
 //!   beyond the depth the binding needs.
 //! - **An ordered call** is never shared, and is numbered on its main line:
-//!   the request running it.
+//!   the program's top-level line, for the entry's work, whichever request
+//!   runs it; otherwise the line of the request running it.
 //!
 //! The answer of a call is a lazy value of its own, which every identical
 //! call shares.
@@ -476,7 +477,11 @@ pub struct Order {
     pub number: u64,
 }
 
-/// Identifies a main line: a sequence of ordered calls.
+/// Identifies a main line: a sequence of ordered calls. Each request has
+/// one, for the ordered work it runs of its own; and each load of a
+/// program has one for its top-level work, the file run's main line with
+/// those of the files it reaches, which every request that runs part of
+/// that work numbers its calls on.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct LineId(u64);
 

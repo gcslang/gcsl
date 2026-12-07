@@ -159,7 +159,9 @@ impl Request {
     }
 
     /// Takes the ordered calls overtaken by an earlier failure since
-    /// this was last called. Ask after each stop.
+    /// this was last called. Ask after each stop. A call of the program's
+    /// top-level work is told to the first request that stops after its
+    /// line found it overtaken, whichever request issued it.
     pub fn overtaken(&mut self) -> Vec<CallId> {
         std::mem::take(&mut self.overtaken)
     }

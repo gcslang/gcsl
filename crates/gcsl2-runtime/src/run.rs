@@ -155,8 +155,14 @@ impl Run {
     /// run went on ahead of an earlier call's pending result, which was
     /// then found to have failed. A host that keeps the order performs none
     /// of them. Ask after each stop.
+    ///
+    /// The entry's ordered calls are numbered on a line of the graph's own,
+    /// whichever run computes them, and the calls found overtaken on it are
+    /// told to the first run that asks.
     pub fn overtaken(&mut self) -> Vec<CallId> {
-        self.line.overtaken()
+        let mut overtaken = self.line.overtaken();
+        overtaken.extend(self.graph.entry_line().overtaken());
+        overtaken
     }
 
     /// Computes each value of `needed`, the values the run's strand will
