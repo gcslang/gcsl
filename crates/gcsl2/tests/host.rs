@@ -313,6 +313,38 @@ fn a_standard_replacement_must_keep_the_standard_signatures() {
 }
 
 #[test]
+fn a_standard_replacement_must_keep_its_traits_members_as_they_are() {
+    // An unordered `write` would refuse the ordered methods that code
+    // written for the standard `io` implements it with.
+    let source = REPLACEMENT_IO
+        .replace(
+            "fn write(text: String) -> {} }",
+            "fn write(text: String): {} }",
+        )
+        .replace("-> {} throws Error::Io", ": {} throws Error::Io");
+    let files = MemoryHost::new()
+        .with_file("/replacement/mod.gcsl", source)
+        .with_standard_replacement("io", "/replacement");
+    let loaded = Program::load_text(
+        Load {
+            files: Arc::new(files),
+            ..load(Bindings::nothing())
+        },
+        "input.gcsls",
+        "import \"io\"\nio",
+    );
+    assert!(loaded.program.is_none());
+    assert!(
+        loaded
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("replacement") && d.message.contains("Writer")),
+        "{:?}",
+        loaded.diagnostics
+    );
+}
+
+#[test]
 fn a_host_module_named_io_must_be_declared_a_replacement() {
     let files = MemoryHost::new()
         .with_file("/local/mod.gcsl", "n = 7")
