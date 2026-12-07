@@ -4081,16 +4081,16 @@ impl Machine<'_> {
             ..Strand::empty()
         };
         let graph = self.graph;
+        let line = self.line.clone();
         let other = move || {
             // It cuts as this one does, but hands nothing on, which would
-            // nest the strands on this thread's stack.
-            let mut machine = Machine::resume(graph, strand, Line::new(), true);
+            // nest the strands on this thread's stack. Its ordered calls are
+            // this run's, so it numbers them on this run's line. One that
+            // stops, waiting for a host, leaves its work in the values, as
+            // a run's helpers do, for this strand to take up.
+            let mut machine = Machine::resume(graph, strand, line, true);
             machine.hands = false;
-            let stopped = machine.run_until_stopped();
-            assert!(
-                matches!(stopped, Stopped::Finished(_)),
-                "the cut check's programs answer every call at once"
-            );
+            drop(machine.run_until_stopped());
         };
         if self.handed.is_multiple_of(48) {
             // Lazy values made and freed on the other thread are counted
@@ -4127,14 +4127,12 @@ impl Machine<'_> {
             }
             // It cuts as this one does, but hands nothing on and helps no
             // further, which would nest the strands on this thread's stack.
+            // One that stops, waiting for a host, leaves its work in the
+            // values, as a run's helpers do.
             let mut machine = Machine::needing(self.graph, wanted, self.line.clone());
             machine.cutting = true;
             machine.hands = false;
-            let stopped = machine.run_until_stopped();
-            assert!(
-                matches!(stopped, Stopped::Finished(_)),
-                "the cut check's programs answer every call at once"
-            );
+            drop(machine.run_until_stopped());
             cut::count(&cut::HELPED, 1);
         }
     }
