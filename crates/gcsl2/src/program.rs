@@ -416,7 +416,19 @@ impl Program {
         value.is_host_value(|value| {
             let data: &dyn std::any::Any = value.data().as_ref();
             self.0.extern_types.get(&value.mark().id) == Some(&data.type_id())
-        })
+        }) && self.0.graph.marks_fit(value)
+    }
+
+    /// The type declared for values that carry `mark`: by the mark itself,
+    /// not the name it shows, which a value made by hand can get wrong.
+    fn marked_type(&self, mark: &crate::MarkId) -> RtType {
+        self.0
+            .types
+            .declared
+            .values()
+            .find(|declaration| declaration.mark.as_ref() == Some(mark))
+            .and_then(|declaration| declaration.ty.clone())
+            .unwrap_or(RtType::Any)
     }
 
     /// Makes a value of an unsealed distinct type or enum member.
@@ -489,18 +501,8 @@ impl Program {
             Value::String(_) => RtType::String,
             Value::None => RtType::None,
             Value::Range(_) => RtType::Range,
-            Value::Marked(marked) => self
-                .0
-                .types
-                .declared(&marked.mark.shown)
-                .cloned()
-                .unwrap_or(RtType::Any),
-            Value::Extern(value) => self
-                .0
-                .types
-                .declared(&value.mark().shown)
-                .cloned()
-                .unwrap_or(RtType::Any),
+            Value::Marked(marked) => self.marked_type(&marked.mark.id),
+            Value::Extern(value) => self.marked_type(&value.mark().id),
             _ => RtType::Any,
         };
         Ok(self.wrap_value(value, ty))

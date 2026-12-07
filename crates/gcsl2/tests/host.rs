@@ -789,6 +789,36 @@ fn a_late_handle_that_fails_reports_overtaken_calls() {
 }
 
 #[test]
+fn a_marked_value_whose_payload_is_not_its_types_is_refused() {
+    // Two programs number their types alike, so a value of one's `Box`
+    // carries the mark of the other's, whose payload is a string.
+    let kept = Arc::new(Mutex::new(None));
+    let keep = kept.clone();
+    let mut bindings = Bindings::new();
+    bindings.function("test:give", move |value: Value| -> i64 {
+        *keep.lock().unwrap() = Some(value);
+        0
+    });
+    let declare = "extern fn give(b: Box): Int\n";
+    let first = program(Program::load_text(
+        load(bindings),
+        "input.gcsls",
+        &format!("type Box = distinct {{ v: Int }}\n{declare}give(Box{{ v = 80 }})"),
+    ));
+    finished(&mut first.test_request(Want::Complete(first.root()))).unwrap();
+    let boxed = kept.lock().unwrap().take().unwrap();
+    let second = program(Program::load_text(
+        load(Bindings::nothing()),
+        "input.gcsls",
+        &format!(
+            "type Box = distinct {{ v: String }}\n{declare}fn shout(b: Box): Int {{ b.v.len() }}\nshout"
+        ),
+    ));
+    assert!(second.handle(boxed.clone()).is_err());
+    assert!(first.handle(boxed).is_ok());
+}
+
+#[test]
 fn a_host_can_give_a_handle_after_a_stop() {
     let pending = Arc::new(Mutex::new(None));
     let answer = pending.clone();
