@@ -61,8 +61,17 @@ pub struct Run {
     line: Arc<Line>,
     /// What is left to do, until it has finished.
     strand: Option<Strand>,
-    #[cfg(all(test, feature = "cut-check"))]
+    /// Whether to cut its strand at every value, as the runtime's own
+    /// cut-check tests do, and, outside them, as `GCSL2_CUT_CHECK` asks,
+    /// so that a crate's tests can run every request through cuts.
+    #[cfg(feature = "cut-check")]
     cutting: bool,
+}
+
+/// Whether runs outside the runtime's own tests cut: see [`Run`].
+#[cfg(feature = "cut-check")]
+fn cutting() -> bool {
+    std::env::var_os("GCSL2_CUT_CHECK").is_some()
 }
 
 /// Dropping a run abandons it: the work of each value it was computing
@@ -99,8 +108,8 @@ impl Run {
                 calls: 0,
                 below: Default::default(),
             })),
-            #[cfg(all(test, feature = "cut-check"))]
-            cutting: false,
+            #[cfg(feature = "cut-check")]
+            cutting: cutting(),
             graph,
         }
     }
@@ -110,8 +119,8 @@ impl Run {
         Self {
             line: Line::new(),
             strand: Some(Strand::root(&graph)),
-            #[cfg(all(test, feature = "cut-check"))]
-            cutting: false,
+            #[cfg(feature = "cut-check")]
+            cutting: cutting(),
             graph,
         }
     }
@@ -126,9 +135,9 @@ impl Run {
             .strand
             .take()
             .expect("a run that has finished is not stepped again");
-        #[cfg(all(test, feature = "cut-check"))]
+        #[cfg(feature = "cut-check")]
         let cutting = self.cutting;
-        #[cfg(not(all(test, feature = "cut-check")))]
+        #[cfg(not(feature = "cut-check"))]
         let cutting = false;
         let machine = Machine::resume(&self.graph, strand, self.line.clone(), cutting);
         match machine.run_until_stopped() {
