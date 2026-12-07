@@ -1656,8 +1656,11 @@ impl<'p> Machine<'p> {
                     "a value's work leaves the environments it found"
                 );
                 let value = self.values.last().expect("a value was computed");
-                let waited = lazy.fill(value.clone());
+                let (waited, deep) = lazy.fill(value.clone());
                 self.finished(waited);
+                if deep {
+                    self.graph.identities.collapse(&lazy);
+                }
             }
             Task::Leave => {
                 self.envs.pop();

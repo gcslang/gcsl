@@ -212,8 +212,108 @@ struct Locked {
 pub(crate) enum Made {
     /// Nothing yet: it is found from the state when it is asked for.
     Unknown,
+    /// Made by ordered code: the `u64`th value of its graph to be so, with
+    /// an identity of its own, which is found when it is asked for.
+    Unique(u64),
+    /// Its recipe, kept from when it was computed, until its fingerprint
+    /// is asked for.
+    Kept(Kept),
     /// Its fingerprint.
     Hash(Hash),
+}
+
+/// The recipe of a value being computed or computed, kept so that its
+/// fingerprint can be found when it is asked for: what its state held
+/// before computing it took it.
+pub(crate) enum Kept {
+    /// The loaded file's result.
+    Entry,
+    /// A slot's value, from its initializer and the values it reads.
+    Slot {
+        fragment: FragmentId,
+        body: BodyId,
+        slot: Slot,
+        env: Captured,
+    },
+    /// A value converted: common in typed code, so kept without a box.
+    Coerce {
+        source: Option<Lazy>,
+        coercion: Arc<Coercion>,
+    },
+    /// Another recipe, as its state held it: a call, a binding or an
+    /// operation's answer.
+    Other(Box<State>),
+}
+
+/// The deepest of `inputs`' depths: see [`Lazy::depth`].
+fn deepest<'a>(inputs: impl Iterator<Item = &'a Lazy>) -> u32 {
+    inputs.map(Lazy::depth).max().unwrap_or(0)
+}
+
+impl Kept {
+    /// How many recipes deep it is: one more than the deepest of its
+    /// inputs.
+    fn depth(&self) -> u32 {
+        1 + match self {
+            Kept::Entry => 0,
+            Kept::Slot { env, .. } => deepest(env.iter()),
+            Kept::Coerce { source, .. } => deepest(source.iter()),
+            Kept::Other(state) => state.inputs_depth(),
+        }
+    }
+}
+
+impl State {
+    /// The deepest of the depths of the inputs its recipe holds, if it
+    /// is pending: what holding it holds.
+    fn inputs_depth(&self) -> u32 {
+        match self {
+            State::Pending { env, .. } => deepest(env.iter()),
+            State::Coerce { source, .. } => deepest(source.iter()),
+            State::Call {
+                function, inputs, ..
+            } => deepest(
+                inputs
+                    .iter()
+                    .flatten()
+                    .chain(function.outer())
+                    .chain(function.this()),
+            ),
+            State::HostCall { callable, args, .. } => {
+                deepest(callable.iter().chain(args.iter().map(|(arg, _)| arg)))
+            }
+            State::Bind { source, object, .. } => {
+                deepest(source.iter().chain(std::iter::once(object)))
+            }
+            State::Operation { args, .. } => deepest(args.iter().map(|arg| &arg.0)),
+            State::Entry
+            | State::Running { .. }
+            | State::Suspended { .. }
+            | State::Done
+            | State::Failed(_)
+            | State::Refused(_) => 0,
+        }
+    }
+}
+
+impl Made {
+    /// The lazy values it holds, taken out, for [`dismantle`].
+    fn take_inputs(&mut self) -> Vec<Lazy> {
+        match self {
+            Made::Kept(Kept::Slot { env, .. }) => env.take(),
+            Made::Kept(Kept::Coerce { source, .. }) => source.take().into_iter().collect(),
+            Made::Kept(Kept::Other(state)) => state.take_inputs(),
+            Made::Unknown | Made::Unique(_) | Made::Kept(Kept::Entry) | Made::Hash(_) => Vec::new(),
+        }
+    }
+}
+
+impl Drop for Made {
+    fn drop(&mut self) {
+        if let Made::Kept(_) = self {
+            dismantle(self.take_inputs());
+        }
+    }
 }
 
 /// A cell's lock, held: it gives the state, and [`StateGuard::made`].
@@ -256,6 +356,10 @@ struct Cell {
     /// Whether computing it in full can fail, as far as the checker knows:
     /// whether a `try` that made it must compute it before choosing a side.
     fails: bool,
+    /// How many recipes deep its kept recipe is: one more than the deepest
+    /// of its inputs', or none if it keeps none. See
+    /// [`crate::value_identity`].
+    depth: std::sync::atomic::AtomicU32,
 }
 
 pub(crate) enum State {
@@ -350,6 +454,35 @@ pub(crate) enum State {
     Refused(Arc<EvalError>),
 }
 
+impl State {
+    /// The lazy values its recipe holds, taken out, for [`dismantle`].
+    fn take_inputs(&mut self) -> Vec<Lazy> {
+        let mut taken = Vec::new();
+        match self {
+            State::Pending { env, .. } => taken.extend(env.take()),
+            State::Coerce { source, .. } => taken.extend(source.take()),
+            State::Call { inputs, .. } => {
+                taken.extend(std::mem::take(inputs).into_iter().flatten());
+            }
+            State::HostCall { callable, args, .. } => {
+                taken.extend(callable.take());
+                taken.extend(std::mem::take(args).into_iter().map(|(arg, _)| arg));
+            }
+            State::Bind { source, .. } => taken.extend(source.take()),
+            State::Operation { args, .. } => {
+                taken.extend(std::mem::take(args).into_iter().map(|arg| arg.0));
+            }
+            State::Suspended { work, .. } => taken.extend(work.take_next()),
+            State::Entry
+            | State::Running { .. }
+            | State::Done
+            | State::Failed(_)
+            | State::Refused(_) => {}
+        }
+        taken
+    }
+}
+
 impl Drop for State {
     fn drop(&mut self) {
         match self {
@@ -428,7 +561,12 @@ impl Lazy {
         WeakLazy(Arc::downgrade(&self.0))
     }
     fn new(state: State, context: Context, fails: bool) -> Self {
-        Self::made(state, OnceLock::new(), context, fails)
+        // A value waiting to be computed holds its recipe's inputs, and so
+        // what they hold.
+        let depth = 1 + state.inputs_depth();
+        let made = Self::made(state, OnceLock::new(), context, fails);
+        made.set_depth(depth);
+        made
     }
 
     fn made(state: State, done: OnceLock<Value>, context: Context, fails: bool) -> Self {
@@ -443,7 +581,18 @@ impl Lazy {
             contents: OnceLock::new(),
             context,
             fails,
+            depth: std::sync::atomic::AtomicU32::new(0),
         }))
+    }
+
+    /// How many recipes deep its kept recipe is.
+    pub(crate) fn depth(&self) -> u32 {
+        self.0.depth.load(Ordering::Relaxed)
+    }
+
+    /// Records how many recipes deep its kept recipe is.
+    pub(crate) fn set_depth(&self, depth: u32) {
+        self.0.depth.store(depth, Ordering::Relaxed);
     }
 
     /// A value that slot `slot` of a run of `body` of `fragment` computes,
@@ -482,7 +631,12 @@ impl Lazy {
 
     /// A value already computed.
     pub(crate) fn done(value: Value) -> Self {
-        Self::made(State::Done, OnceLock::from(value), None, false)
+        let held = held_depth(&value);
+        let made = Self::made(State::Done, OnceLock::from(value), None, false);
+        if held > 0 {
+            made.set_depth(held);
+        }
+        made
     }
 
     /// A call of `function` with `inputs`, made at `span` in `context`, run
@@ -630,7 +784,7 @@ impl Lazy {
     pub(crate) fn origin(&self) -> Option<Hash> {
         match self.lock().made() {
             Made::Hash(hash) => Some(*hash),
-            Made::Unknown => None,
+            Made::Unknown | Made::Unique(_) | Made::Kept(_) => None,
         }
     }
 
@@ -641,7 +795,9 @@ impl Lazy {
         match state.made() {
             Made::Hash(kept) => *kept,
             made => {
+                // A kept recipe, and the values it holds, go.
                 *made = Made::Hash(hash);
+                self.set_depth(0);
                 hash
             }
         }
@@ -735,11 +891,30 @@ impl Lazy {
         }
     }
 
-    /// Records the computed value. Returns whether a run waits for it.
-    pub(crate) fn fill(&self, value: Value) -> bool {
+    /// Records the computed value. Returns whether a run waits for it,
+    /// and whether its kept recipe is now more than
+    /// [`crate::value_identity::DEPTH`] recipes deep, so that its
+    /// fingerprint is to be found now and the recipes below it let go.
+    pub(crate) fn fill(&self, value: Value) -> (bool, bool) {
+        let held = held_depth(&value);
         let set = self.0.done.set(value);
         debug_assert!(set.is_ok(), "a value is computed once");
-        self.finish(State::Done)
+        let mut old = self.lock();
+        let State::Running { waited, .. } = *old else {
+            unreachable!("only a value being computed is finished");
+        };
+        *old = State::Done;
+        // Its inputs that it needed are computed now, so their depths are
+        // known: when it was forced, they might not have been.
+        let (kept, deep) = match old.made() {
+            Made::Kept(kept) => {
+                let depth = kept.depth();
+                (depth, depth > crate::value_identity::DEPTH)
+            }
+            _ => (0, false),
+        };
+        self.set_depth(kept.max(held));
+        (waited, deep)
     }
 
     /// Records that computing it failed with `error`, after `needed` adds
@@ -783,6 +958,17 @@ impl Lazy {
         *old = state;
         waited
     }
+}
+
+/// How many recipes deep the kept recipes of `value`'s parts are: what a
+/// value keeps, a value that keeps it keeps too.
+fn held_depth(value: &Value) -> u32 {
+    let parts = match value.plain_ref() {
+        Value::Object(object) => object.fields(),
+        Value::List(list) => list.items(),
+        _ => &[],
+    };
+    parts.iter().map(Lazy::depth).max().unwrap_or(0)
 }
 
 /// A reference to a graph-owned value that a pending answer can hold
@@ -848,11 +1034,12 @@ pub(crate) fn dismantle(mut values: Vec<Lazy>) {
         if let Some(value) = cell.done.take() {
             values.extend(value.into_parts());
         }
-        let state = &mut cell
+        let locked = cell
             .state
             .get_mut()
-            .expect("a lazy value's lock is never poisoned")
-            .state;
+            .expect("a lazy value's lock is never poisoned");
+        values.extend(locked.made.take_inputs());
+        let state = &mut locked.state;
         match state {
             State::Pending { env, .. } => values.extend(env.take()),
             State::Coerce { source, .. } => values.extend(source.take()),

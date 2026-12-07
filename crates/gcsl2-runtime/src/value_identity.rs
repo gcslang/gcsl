@@ -1,11 +1,25 @@
 //! Fingerprints of recipes and of the contents a request has prepared.
 //!
-//! Every value computed keeps the fingerprint of how it was made, found
-//! just before its recipe is taken to compute it: from the identity of its
-//! code and the fingerprints of its inputs, which were kept the same way
-//! before it. So finding one is a hash of a few fingerprints, and the code's
-//! identity, which is found once for each piece of code and kept where any
-//! thread can read it without a lock.
+//! A value's identity is the fingerprint of how it was made: of its code's
+//! identity and of its inputs' identities. Nothing is hashed until an
+//! identity is asked for, by a host, a cache key or a comparison of
+//! callables. Until then each value computed keeps its recipe, taken from
+//! its state when its computation begins, holding the values it reads
+//! (`Made::Kept`); asked, its fingerprint is found from the recipe and the
+//! recipes below it, and kept in place of the recipe, which lets them go.
+//!
+//! A recipe holds its inputs alive, and so the values they hold. So that
+//! a long loop does not hold every value it made, a value counts how many
+//! recipes deep what it holds goes ([`crate::lazy::Lazy::depth`]): one more
+//! than its inputs, which a value waiting to be computed counts when it is
+//! made and a computed one when it is finished, and the deepest of a
+//! computed value's parts. A value finished more than [`DEPTH`] deep has
+//! its fingerprint found at once. A code's identity is found once for each
+//! piece of code and kept where any thread can read it without a lock.
+//!
+//! An answer a host gives is hashed when its computation begins: the
+//! identities of its arguments were found for the call's key, and a
+//! cached answer should not keep its arguments.
 //!
 //! A fingerprint is portable unless it is local to its graph (see
 //! [`crate::identity::is_local`]): the same program loaded again, in this
@@ -22,13 +36,19 @@ use crate::identity::{CodeIdentities, Fingerprint, Hash};
 use crate::int::Int;
 use crate::ir::{BodyId, FragmentId, NodeKind, Program, Slot};
 use crate::key::Key;
-use crate::lazy::{Lazy, Made, State, StateGuard};
+use crate::lazy::{Kept, Lazy, Made, State, StateGuard};
 use crate::operation::Need;
 use crate::value::{Function, Mark, Value};
 
 /// The version of the encoding of values, after the tag `v`: see
 /// [`Recipe::new`].
 const VERSION: u8 = 2;
+
+/// How many recipes deep a value's kept recipe can be before its
+/// fingerprint is found at once, and the recipes below it let go: a bound
+/// on what kept recipes keep alive, which a long loop would otherwise
+/// grow without end.
+pub(crate) const DEPTH: u32 = 64;
 
 /// For each body, once a slot of it has been needed, the identity of each
 /// slot's recipe: see [`ValueIdentities::recipe_code`].
@@ -201,42 +221,130 @@ impl ValueIdentities {
             .is_none_or(|shape| shape.ordered)
     }
 
-    /// An identity no other value has, local to the graph: of one made by
-    /// ordered code.
-    fn unique(&self) -> Hash {
+    /// The number of the next value made by ordered code.
+    fn next_unique(&self) -> u64 {
+        self.unique.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// The identity of the `made`th value of the graph made by ordered
+    /// code: one no other value has, local to the graph.
+    fn unique(&self, made: u64) -> Hash {
         let mut hash = Fingerprint::new();
         hash.write(&[b'v', VERSION, b'u']);
         hash.write_hash(&self.token);
-        let made = self.unique.fetch_add(1, Ordering::Relaxed);
         hash.write(&made.to_le_bytes());
         hash.finish()
     }
 
-    /// Keeps a value's fingerprint before running work takes the recipe
-    /// away.
+    /// Keeps how a value was made before running work takes its recipe
+    /// away: the recipe itself, holding the values it reads, so that
+    /// nothing is hashed until an identity is asked for. The value's lock
+    /// is held, and no other is taken.
     pub(crate) fn remember(&self, value: &Lazy, state: &mut StateGuard<'_>) {
-        if let Made::Hash(_) = state.made() {
+        if !matches!(state.made(), Made::Unknown) {
             return;
         }
-        let hash = if self.ordered(state) {
-            self.unique()
-        } else if let State::Pending {
-            fragment,
-            body,
-            slot,
-            env,
-        } = &**state
-        {
-            let mut recipe = self.slot_prefix(*fragment, *body, *slot, env.len());
-            for input in env.iter() {
-                let hash = self.of(input, Need::Lazy).expect("an input has an origin");
-                recipe.hash.write_hash(&hash);
+        if self.ordered(state) {
+            *state.made() = Made::Unique(self.next_unique());
+            return;
+        }
+        let kept = match &**state {
+            State::Entry => Kept::Entry,
+            State::Pending {
+                fragment,
+                body,
+                slot,
+                env,
+            } => Kept::Slot {
+                fragment: *fragment,
+                body: *body,
+                slot: *slot,
+                env: env.clone(),
+            },
+            State::Coerce {
+                source: Some(source),
+                coercion,
+                ..
+            } => Kept::Coerce {
+                source: Some(source.clone()),
+                coercion: coercion.clone(),
+            },
+            State::Call {
+                function,
+                inputs,
+                span,
+            } => Kept::Other(Box::new(State::Call {
+                function: function.clone(),
+                inputs: inputs.clone(),
+                span: *span,
+            })),
+            State::HostCall {
+                callable: Some(callable),
+                args,
+                span,
+            } => Kept::Other(Box::new(State::HostCall {
+                callable: Some(callable.clone()),
+                args: args.clone(),
+                span: *span,
+            })),
+            State::Bind {
+                source: Some(source),
+                object,
+                span,
+            } => Kept::Other(Box::new(State::Bind {
+                source: Some(source.clone()),
+                object: object.clone(),
+                span: *span,
+            })),
+            // An answer a host gives is hashed now: there are few, the
+            // identities of their arguments were found for the call's key,
+            // and the answer, cached, should not keep its arguments.
+            State::Operation { .. } => {
+                let hash = self.walk(self.origin(value, state));
+                *state.made() = Made::Hash(hash);
+                return;
             }
-            self.walk(recipe)
-        } else {
-            self.walk(self.origin(value, state))
+            // A value made computed is identified by its contents, found
+            // when it is asked for. Nothing else reaches here: a value
+            // being computed, or one that failed, kept its recipe first.
+            _ => return,
         };
-        *state.made() = Made::Hash(hash);
+        *state.made() = Made::Kept(kept);
+    }
+
+    /// Finds the fingerprint of `value`, whose kept recipe is more than
+    /// [`DEPTH`] recipes deep, so that it and the recipes below it let go
+    /// of what they hold. Each is found once: below, they are kept as
+    /// fingerprints.
+    pub(crate) fn collapse(&self, value: &Lazy) {
+        self.of(value, Need::Lazy)
+            .expect("a computed value has an origin");
+    }
+
+    /// The recipe a kept record holds.
+    fn kept_recipe(&self, value: &Lazy, kept: &Kept) -> Recipe {
+        match kept {
+            Kept::Entry => self.entry(),
+            Kept::Slot {
+                fragment,
+                body,
+                slot,
+                env,
+            } => {
+                let mut recipe = self.slot_prefix(*fragment, *body, *slot, env.len());
+                recipe
+                    .inputs
+                    .extend(env.iter().cloned().map(|input| (input, Need::Lazy)));
+                recipe
+            }
+            Kept::Coerce { source, coercion } => {
+                let mut recipe = Recipe::new(b'C');
+                recipe.hash.write_hash(&self.code().coercion_hash(coercion));
+                recipe.input(source.as_ref().expect("a conversion keeps its source"));
+                recipe
+            }
+            Kept::Other(state) => self.origin(value, state),
+        }
     }
 
     pub(crate) fn of(&self, value: &Lazy, need: Need) -> Option<Hash> {
@@ -284,15 +392,26 @@ impl ValueIdentities {
     fn source(&self, value: &Lazy, need: Need) -> Option<Source> {
         if need == Need::Lazy {
             let mut state = value.lock();
-            if let Made::Hash(hash) = state.made() {
-                return Some(Source::Known(*hash));
-            }
-            if self.ordered(&state) {
-                let hash = self.unique();
-                *state.made() = Made::Hash(hash);
-                return Some(Source::Known(hash));
-            }
-            return Some(Source::Read(self.origin(value, &state)));
+            let recipe = match state.made() {
+                Made::Hash(hash) => return Some(Source::Known(*hash)),
+                Made::Unique(made) => {
+                    let hash = self.unique(*made);
+                    *state.made() = Made::Hash(hash);
+                    return Some(Source::Known(hash));
+                }
+                // Read here, and hashed once the lock is let go: see
+                // [`ValueIdentities::walk`].
+                Made::Kept(kept) => self.kept_recipe(value, kept),
+                Made::Unknown => {
+                    if self.ordered(&state) {
+                        let hash = self.unique(self.next_unique());
+                        *state.made() = Made::Hash(hash);
+                        return Some(Source::Known(hash));
+                    }
+                    self.origin(value, &state)
+                }
+            };
+            return Some(Source::Read(recipe));
         }
         if let Some(hash) = value.fingerprint(need) {
             return Some(Source::Known(hash));

@@ -258,3 +258,60 @@ fn a_try_in_a_loop_keeps_only_what_is_still_needed() {
         "100 iterations kept {small} values at once, but 100,000 kept {large}"
     );
 }
+
+/// The most lazy values alive at once while `text` ran, loaded as a host
+/// that keeps identities loads it.
+fn measure_kept(text: &str) -> usize {
+    use gcsl2::{Bindings, Load, Program, Sequential, Stop, Want};
+
+    let before = count::live();
+    count::reset_peak();
+    let loaded = Program::load_text(
+        Load {
+            files: Arc::new(MemoryHost::new()),
+            options: Options::new(),
+            module_name: Some("kept"),
+            jobs: &Sequential,
+            bindings: Bindings::new(),
+        },
+        "input.gcsls",
+        text,
+    );
+    let program = loaded.program.expect("the program checks");
+    let Stop::Finished(Ok(_)) = program.request(Want::Complete(program.root())).run() else {
+        panic!("`{text}` fails")
+    };
+    let peak = count::peak() - before;
+    drop(program);
+    assert_eq!(count::live(), before, "`{text}` left values alive");
+    peak
+}
+
+#[test]
+fn kept_recipes_keep_a_bounded_chain_of_values() {
+    // Each value keeps how it was made, which holds the value before it,
+    // until the chain is deeper than the kept recipes go and is hashed.
+    // So the values kept at once do not grow with the loop.
+    for program in [
+        |n: usize| format!("let mut n = 0\nwhile n < {n} {{ n += 1 }}\nn"),
+        |n: usize| {
+            format!(
+                "fn step(x: Int) {{ x + 1 }}\nlet mut n = 0\nwhile n < {n} {{ n := step(n) }}\nn"
+            )
+        },
+        |n: usize| format!("let mut t = \"\"\nfor i in 0..{n} {{ t := \"{{i % 10}}\" }}\nt"),
+        |n: usize| {
+            format!(
+                "fn apply(g: ((Int): Int): Int) {{ let mut n = 0\nwhile n < {n} {{ n := g(x => x + 1) }}\nn }}\nlet mut t = 0\nlet r = apply(f => {{ t := f(t)\nt }})\n[r, t]"
+            )
+        },
+    ] {
+        let small = measure_kept(&program(1_000));
+        let large = measure_kept(&program(100_000));
+        assert!(
+            large <= small + 16,
+            "1,000 iterations kept {small} values at once, but 100,000 kept {large}: `{}`",
+            program(1)
+        );
+    }
+}
