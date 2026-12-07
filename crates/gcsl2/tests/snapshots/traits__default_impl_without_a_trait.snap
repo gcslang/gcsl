@@ -1,0 +1,16 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"default impl Int { fn twice(): Int { this * 2 } }\\n1\")"
+---
+error: a `default impl` implements a trait
+  ╭▸ input:1:1
+  │
+1 │ default impl Int { fn twice(): Int { this * 2 } }
+  │ ━━━━━━━
+  │
+  ╰ note: it gives way to an ordinary `impl` of its trait; methods of a type alone go in `impl Type { … }`
+help: remove `default`
+  ╭╴
+1 - default impl Int { fn twice(): Int { this * 2 } }
+1 + impl Int { fn twice(): Int { this * 2 } }
+  ╰╴

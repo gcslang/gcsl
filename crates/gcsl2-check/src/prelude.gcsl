@@ -11,8 +11,8 @@ type ToString = trait {
 }
 
 # The debug form every value has, such as `{ name = "zlib"; jobs = 4 }`,
-# which `gcsl2 run` prints. The language gives it to every value, so it
-# cannot be implemented.
+# which `gcsl2 run` prints. The language gives it to every value, and a
+# distinct type or an enum's member can give its own.
 type Debug = trait {
     fn debugString(): String
 }
@@ -136,7 +136,7 @@ impl Error for Error::Assertion {
     fn message(): String { this.report }
 }
 
-impl Debug for Any {
+default impl Debug for Any {
     extern "builtin" fn debugString(): String
 }
 

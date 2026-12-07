@@ -1,0 +1,14 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"type Describe = trait { fn describe(): String }\\ndefault impl Describe for Any { fn describe(): String { \\\"a value\\\" } }\\ndefault impl Describe for List<Any> { fn describe(): String { \\\"a list\\\" } }\\n1\")"
+---
+error: two `default impl`s of `Describe` apply to some of the same values
+  ╭▸ input:3:1
+  │
+2 │ default impl Describe for Any { fn describe(): String { "a value" } }
+  │ ───────────────────────────── the other `default impl`
+3 │ default impl Describe for List<Any> { fn describe(): String { "a list" } }
+  │ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  │
+  ├ note: both apply to `List<Any>`, and no ordinary `impl` of `Describe` covers it
+  ╰ note: an ordinary `impl` wins over a default one, so two default ones can overlap only where an ordinary one covers every value both apply to

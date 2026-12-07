@@ -106,11 +106,21 @@ pub(crate) struct TraitMember {
 pub(crate) enum ImplKind {
     /// An `impl` block.
     Written,
+    /// A `default impl` block, which gives way: an ordinary `impl` is more
+    /// specific wherever both apply.
+    Default,
     /// The trait an enum is bounded by, for the whole enum: each member
     /// that has no `impl` of its own takes the trait's default methods
     /// from it. It is the least specific of the trait's `impl`s, and does
     /// not conflict with them.
     Defaults,
+}
+
+impl ImplKind {
+    /// Whether it is written as a block, ordinary or `default`.
+    pub(crate) fn is_written(self) -> bool {
+        matches!(self, ImplKind::Written | ImplKind::Default)
+    }
 }
 
 /// An `impl` block.
@@ -693,13 +703,28 @@ impl Checker<'_> {
         let Some(self_ty_syntax) = decl.self_ty() else {
             return;
         };
-        if let Some(word) = decl.default_token() {
-            self.report(Diagnostic::error(
-                "a `default impl` cannot be written yet",
-                Span::new(self.file, word.text_range()),
-            ));
-            return;
-        }
+        let kind = match decl.default_token() {
+            Some(word) if decl.trait_ty().is_none() => {
+                // The word and the space after it, up to `impl`.
+                let keyword = std::iter::successors(word.next_token(), |token| token.next_token())
+                    .find(|token| token.text() == "impl")
+                    .map_or(word.text_range().end(), |token| token.text_range().start());
+                let removed = TextRange::new(word.text_range().start(), keyword);
+                self.report(
+                    Diagnostic::error(
+                        "a `default impl` implements a trait",
+                        Span::new(self.file, word.text_range()),
+                    )
+                    .with_note(
+                        "it gives way to an ordinary `impl` of its trait; methods of a type alone go in `impl Type { … }`",
+                    )
+                    .with_suggestion("remove `default`", Span::new(self.file, removed), ""),
+                );
+                return;
+            }
+            Some(_) => ImplKind::Default,
+            None => ImplKind::Written,
+        };
         let start = decl.syntax().text_range().start();
         let header = TextRange::new(start, self_ty_syntax.syntax().text_range().end());
         let span = Span::new(self.file, header);
@@ -741,14 +766,23 @@ impl Checker<'_> {
         let Some(ty) = ty else {
             return;
         };
+        // A value's debug form is found by its type while the program
+        // runs, wherever it is shown, so only a type its values carry has
+        // one of its own.
         if !self.in_prelude
             && let (Some(trait_def), Some(debug)) = (&trait_def, &self.prelude.debug)
             && trait_def.id() == debug.id()
+            && !nominal(&ty)
         {
             self.report(
-                Diagnostic::error("`Debug` cannot be implemented", span).with_note(
-                    "the language gives every value its debug form, which `debugString()` gives",
-                ),
+                Diagnostic::error(
+                    "`Debug` is for a distinct type or an enum's member",
+                    span,
+                )
+                .with_note(format!(
+                    "a value's debug form is chosen by the type it carries while the program runs, and the values of `{ty}` carry no type of their own"
+                ))
+                .with_help("make the type distinct, as in `type Size = distinct { … }`"),
             );
             return;
         }
@@ -790,7 +824,7 @@ impl Checker<'_> {
             statics: Vec::new(),
             span,
             syntax: Some(crate::Place::new(self.file, decl.syntax())),
-            kind: ImplKind::Written,
+            kind,
             broken: false,
             prelude: self.in_prelude,
             global,
@@ -1149,10 +1183,20 @@ impl Checker<'_> {
             };
             for earlier in earlier_ones {
                 let (a, b) = (&self.impls[earlier], &self.impls[later]);
-                if a.kind != ImplKind::Written || b.kind != ImplKind::Written {
+                if !a.kind.is_written() || !b.kind.is_written() {
                     continue;
                 }
                 if !may_overlap(&a.bounded, &b.bounded) {
+                    continue;
+                }
+                // An ordinary `impl` and a default one never conflict: the
+                // ordinary one wins where both apply. Two default ones
+                // must have an ordinary one wherever both apply.
+                if a.kind != b.kind {
+                    continue;
+                }
+                if a.kind == ImplKind::Default {
+                    self.report_overlapping_defaults(earlier, later);
                     continue;
                 }
                 if (a.global || b.global || a.unit == b.unit)
@@ -1296,6 +1340,65 @@ impl Checker<'_> {
         }
     }
 
+    /// Reports `later`, a `default impl`, if it and `earlier`, another, are
+    /// of one trait, can be chosen by the same use, and apply to values no
+    /// ordinary `impl` of the trait covers: such a value would have two
+    /// methods for each member, neither more specific. The values both
+    /// apply to are worked out by [`meet`]; where it cannot say what they
+    /// are, no ordinary `impl` is taken to cover them.
+    fn report_overlapping_defaults(&mut self, earlier: usize, later: usize) {
+        let (a, b) = (&self.impls[earlier], &self.impls[later]);
+        let (Some(x), Some(y)) = (&a.trait_def, &b.trait_def) else {
+            return;
+        };
+        if x.id() != y.id() || !inputs_overlap_at_all(a, b, &x.variance()) {
+            return;
+        }
+        let both = meet(&a.bounded, &b.bounded);
+        let covering: Vec<Ty> = self
+            .impls
+            .iter()
+            .filter(|info| {
+                info.kind == ImplKind::Written
+                    && !info.broken
+                    && info
+                        .trait_def
+                        .as_ref()
+                        .is_some_and(|def| def.id() == x.id())
+                    && inputs_overlap_at_all(info, a, &x.variance())
+                    && inputs_overlap_at_all(info, b, &x.variance())
+            })
+            .map(|info| info.bounded.clone())
+            .collect();
+        if let Some(both) = &both
+            && !covering.is_empty()
+            && both.fits(&Ty::union(covering))
+        {
+            return;
+        }
+        let name = shown_name(&x.name);
+        let note = match &both {
+            Some(both) => {
+                format!("both apply to `{both}`, and no ordinary `impl` of `{name}` covers it")
+            }
+            None => format!(
+                "`{}` and `{}` share values, and no ordinary `impl` of `{name}` is known to cover them",
+                a.ty, b.ty
+            ),
+        };
+        let diagnostic = Diagnostic::error(
+            format!("two `default impl`s of `{name}` apply to some of the same values"),
+            b.span,
+        )
+        .with_label(a.span, "the other `default impl`")
+        .with_note(note)
+        .with_note(
+            "an ordinary `impl` wins over a default one, so two default ones can overlap only where an ordinary one covers every value both apply to",
+        );
+        self.report(diagnostic);
+        self.impls[later].broken = true;
+    }
+
     /// The first method, if any, of the trait `family`, an enum, is bounded
     /// by, that has no default.
     pub(crate) fn required_without_default(&self, family: &TypeDef) -> Option<Arc<str>> {
@@ -1373,7 +1476,7 @@ impl Checker<'_> {
         }
         let ty = Ty::Named(Arc::new(NamedTy::new(member.clone(), Vec::new())));
         let implemented = self.impls.iter().any(|info| {
-            info.kind == ImplKind::Written
+            info.kind.is_written()
                 && info
                     .trait_def
                     .as_ref()
@@ -1940,7 +2043,8 @@ impl Checker<'_> {
 
     /// Whether candidate `a` is more specific than `b`: its `impl`'s type
     /// fits inside `b`'s, and not the other way round. An enum's `impl`
-    /// of its trait's defaults is the least specific.
+    /// of its trait's defaults is the least specific. An ordinary `impl`
+    /// is more specific than a `default impl` wherever both apply.
     fn more_specific(&self, a: Candidate, b: Candidate) -> bool {
         let (a, b) = (&self.impls[a.index], &self.impls[b.index]);
         if a.kind == ImplKind::Defaults || b.kind == ImplKind::Defaults {
@@ -1948,7 +2052,11 @@ impl Checker<'_> {
                 && a.kind != ImplKind::Defaults
                 && a.bounded.fits(&b.bounded);
         }
-        a.bounded.fits(&b.bounded) && !b.bounded.fits(&a.bounded)
+        match (a.kind, b.kind) {
+            (ImplKind::Written, ImplKind::Default) => may_overlap(&a.bounded, &b.bounded),
+            (ImplKind::Default, ImplKind::Written) => false,
+            _ => a.bounded.fits(&b.bounded) && !b.bounded.fits(&a.bounded),
+        }
     }
 
     /// `candidates`, the most specific first: each comes before every one
@@ -3420,6 +3528,28 @@ fn uses_in(
 /// gives, is not compared: two `impl`s for one type that give it
 /// differently are two meanings for one use.
 fn inputs_overlap(a: &ImplInfo, b: &ImplInfo, variance: &[Variance]) -> bool {
+    let inputs = input_pairs(a, b, variance);
+    inputs
+        .iter()
+        .all(|(mine, theirs)| may_overlap(mine, theirs))
+        && !inputs
+            .iter()
+            .any(|(mine, theirs)| inside_nominal(mine, theirs) || inside_nominal(theirs, mine))
+}
+
+/// Whether every input `a` and `b`, two `impl`s of one trait whose
+/// parameters are used as `variance` says, give may be the same, whether
+/// or not one is the more specific.
+fn inputs_overlap_at_all(a: &ImplInfo, b: &ImplInfo, variance: &[Variance]) -> bool {
+    input_pairs(a, b, variance)
+        .iter()
+        .all(|(mine, theirs)| may_overlap(mine, theirs))
+}
+
+/// The arguments `a` and `b`, two `impl`s of one trait whose parameters are
+/// used as `variance` says, give each input, with their type parameters
+/// taken as their bounds.
+fn input_pairs(a: &ImplInfo, b: &ImplInfo, variance: &[Variance]) -> Vec<(Ty, Ty)> {
     let bounded = |info: &ImplInfo, arg: &Ty| {
         let bounds: HashMap<DeclId, Ty> = info
             .vars
@@ -3428,20 +3558,85 @@ fn inputs_overlap(a: &ImplInfo, b: &ImplInfo, variance: &[Variance]) -> bool {
             .collect();
         arg.substitute(&bounds)
     };
-    let inputs: Vec<(Ty, Ty)> = a
-        .trait_args
+    a.trait_args
         .iter()
         .zip(&b.trait_args)
         .zip(variance)
         .filter(|(_, variance)| variance.is_input())
         .map(|((mine, theirs), _)| (bounded(a, mine), bounded(b, theirs)))
-        .collect();
-    inputs
-        .iter()
-        .all(|(mine, theirs)| may_overlap(mine, theirs))
-        && !inputs
-            .iter()
-            .any(|(mine, theirs)| inside_nominal(mine, theirs) || inside_nominal(theirs, mine))
+        .collect()
+}
+
+/// The type of the values both `a` and `b` have, where it can be said:
+/// the narrower, if one fits the other; for two object types, one with
+/// both's fields; and so on through unions, lists, tuples and type
+/// parameters' bounds, as [`may_overlap`] follows them. `None` where it
+/// cannot be said.
+fn meet(a: &Ty, b: &Ty) -> Option<Ty> {
+    meet_in(a, b, 0)
+}
+
+fn meet_in(a: &Ty, b: &Ty, depth: usize) -> Option<Ty> {
+    if depth > 16 {
+        return None;
+    }
+    if a.fits(b) {
+        return Some(a.clone());
+    }
+    if b.fits(a) {
+        return Some(b.clone());
+    }
+    let each = |a: &Ty, b: &Ty| meet_in(a, b, depth + 1);
+    match (a.unfold(), b.unfold()) {
+        (Ty::Var(var), _) => each(&var.bound(), b),
+        (_, Ty::Var(var)) => each(a, &var.bound()),
+        (Ty::Union(members), _) => {
+            let parts: Option<Vec<Ty>> = members
+                .iter()
+                .filter(|member| may_overlap(member, b))
+                .map(|member| each(member, b))
+                .collect();
+            Some(Ty::union(parts?))
+        }
+        (_, Ty::Union(members)) => {
+            let parts: Option<Vec<Ty>> = members
+                .iter()
+                .filter(|member| may_overlap(a, member))
+                .map(|member| each(a, member))
+                .collect();
+            Some(Ty::union(parts?))
+        }
+        (Ty::Object(x), Ty::Object(y)) => {
+            let plain = |object: &crate::ty::ObjectTy| {
+                object.spreads().is_empty()
+                    && object.keyed_fields().is_empty()
+                    && object.rests().is_empty()
+            };
+            if !plain(x) || !plain(y) {
+                return None;
+            }
+            let mut fields: Vec<(Arc<str>, Ty)> = Vec::new();
+            for (name, mine) in x.fields() {
+                let field = match y.lookup(name) {
+                    Some(theirs) => each(mine, &theirs)?,
+                    None => mine.clone(),
+                };
+                fields.push((name.clone(), field));
+            }
+            for (name, theirs) in y.fields() {
+                if x.lookup(name).is_none() {
+                    fields.push((name.clone(), theirs.clone()));
+                }
+            }
+            Some(Ty::Object(Arc::new(crate::ty::ObjectTy::new(fields))))
+        }
+        (Ty::Tuple(x), Ty::Tuple(y)) if x.len() == y.len() => {
+            let items: Option<Vec<Ty>> = x.iter().zip(y.iter()).map(|(a, b)| each(a, b)).collect();
+            Some(Ty::Tuple(items?.into()))
+        }
+        (Ty::List(x), Ty::List(y)) => Some(Ty::List(Arc::new(each(x, y)?))),
+        _ => None,
+    }
 }
 
 /// Whether `inner` is made of distinct types, enums and members, and fits

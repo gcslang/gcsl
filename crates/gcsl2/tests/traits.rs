@@ -583,6 +583,76 @@ fn this_in_an_impl_for_a_distinct_type_fits_the_type() {
     )]);
 }
 
+const DESCRIBE: &str = "type Describe = trait { fn describe(): String }
+default impl Describe for Any { fn describe(): String { \"a value\" } }
+impl Describe for Int { fn describe(): String { \"an Int\" } }
+fn either(flag: Bool): Int | String { if flag { 1 } else { \"s\" } }
+";
+
+#[test]
+fn an_ordinary_impl_wins_over_a_default_one() {
+    values(&[
+        (&format!("{DESCRIBE}1.describe()"), "\"an Int\""),
+        (&format!("{DESCRIBE}\"s\".describe()"), "\"a value\""),
+        // Found while the program runs: the ordinary one first.
+        (
+            &format!("{DESCRIBE}[either(true).describe(), either(false).describe()]"),
+            "[\"an Int\", \"a value\"]",
+        ),
+        (
+            &format!("{DESCRIBE}fn f(x: Describe): String {{ x.describe() }}\n[f(1), f([1])]"),
+            "[\"an Int\", \"a value\"]",
+        ),
+    ]);
+}
+
+#[test]
+fn two_default_impls_can_overlap_where_an_ordinary_one_covers_them() {
+    values(&[
+        (
+            "type Describe = trait { fn describe(): String }
+default impl Describe for Any { fn describe(): String { \"a value\" } }
+default impl Describe for List<Any> { fn describe(): String { \"a list\" } }
+impl Describe for List<Any> { fn describe(): String { \"mine\" } }
+[1].describe()",
+            "\"mine\"",
+        ),
+        (
+            "type Describe = trait { fn describe(): String }
+default impl Describe for { a: Int } { fn describe(): String { \"a\" } }
+default impl Describe for { b: Int } { fn describe(): String { \"b\" } }
+impl Describe for { a: Int; b: Int } { fn describe(): String { \"both\" } }
+[{ a = 1 }.describe(), { b = 1 }.describe(), { a = 1; b = 2 }.describe()]",
+            "[\"a\", \"b\", \"both\"]",
+        ),
+    ]);
+}
+
+#[test]
+fn a_distinct_type_can_give_its_own_debug_form() {
+    let version = "type Version = distinct String
+impl Debug for Version { fn debugString(): String { \"v{this}\" } }
+fn either(flag: Bool): Int | Version { if flag { 1 } else { Version{ \"2\" } } }
+";
+    values(&[
+        (
+            &format!("{version}Version{{ \"1\" }}.debugString()"),
+            "\"v1\"",
+        ),
+        // Every other value keeps the language's form.
+        (&format!("{version}3.debugString()"), "\"3\""),
+        (
+            &format!("{version}[either(false).debugString(), either(true).debugString()]"),
+            "[\"v2\", \"1\"]",
+        ),
+        // So does a member of an enum.
+        (
+            "type Shape = enum {}\ntype Shape::Dot = {}\nimpl Debug for Shape::Dot { fn debugString(): String { \"•\" } }\nShape::Dot{}.debugString()",
+            "\"•\"",
+        ),
+    ]);
+}
+
 macro_rules! failures {
     ($($name:ident: $text:expr,)*) => {
         $(
@@ -630,5 +700,9 @@ failures! {
     overloaded_method_given_what_none_takes: "type Sink<Item> = trait { fn put(item: Item): Int }\ntype Box = distinct Int\nimpl Sink<Int> for Box { fn put(item: Int): Int { item } }\nimpl Sink<String> for Box { fn put(_item: String): Int { 0 } }\nBox{ 1 }.put(true)",
     enum_bounded_by_a_trait_with_type_parameters: "type Source<Item> = trait { fn first(): Item }\ntype E = enum Source<Int>\n1",
     trait_member_of_the_wrong_type_given_the_impls_arguments: "type Source<Item> = trait { fn first(): Item }\nimpl Source<Int> for Bool { fn first(): String { \"\" } }\n1",
-    method_that_takes_this_read_without_a_call:"type Ordered = trait { fn compare(other: This): Int }\nimpl Ordered for Int { fn compare(_other: This): Int { 0 } }\nimpl Ordered for String { fn compare(_other: This): Int { 0 } }\nfn f<T: Ordered>(a: T) { a.compare }\nf(1)",
+    two_default_impls_that_overlap: "type Describe = trait { fn describe(): String }\ndefault impl Describe for Any { fn describe(): String { \"a value\" } }\ndefault impl Describe for List<Any> { fn describe(): String { \"a list\" } }\n1",
+    two_default_impls_whose_overlap_cannot_be_said: "type Describe = trait { fn describe(): String }\ndefault impl Describe for { a: Int; [String]: Int } { fn describe(): String { \"a\" } }\ndefault impl Describe for { b: Int } { fn describe(): String { \"b\" } }\nimpl Describe for { a: Int; b: Int } { fn describe(): String { \"both\" } }\n1",
+    default_impl_without_a_trait: "default impl Int { fn twice(): Int { this * 2 } }\n1",
+    implementing_debug_for_an_object_type: "impl Debug for { x: Int } { fn debugString(): String { \"\" } }\n1",
+    method_that_takes_this_read_without_a_call: "type Ordered = trait { fn compare(other: This): Int }\nimpl Ordered for Int { fn compare(_other: This): Int { 0 } }\nimpl Ordered for String { fn compare(_other: This): Int { 0 } }\nfn f<T: Ordered>(a: T) { a.compare }\nf(1)",
 }

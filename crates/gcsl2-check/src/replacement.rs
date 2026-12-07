@@ -7,7 +7,6 @@ use gcsl2_diagnostics::{Diagnostic, Span};
 
 use crate::module::UnitId;
 use crate::named::TypeBinding;
-use crate::traits::ImplKind;
 use crate::ty::{DeclId, DefKind, FnTy, Role, TypeDef, TypeVar};
 use crate::{Checker, Ty};
 
@@ -118,14 +117,14 @@ impl Checker<'_> {
         for expected in self
             .impls
             .iter()
-            .filter(|imp| imp.unit == Some(standard) && imp.kind == ImplKind::Written)
+            .filter(|imp| imp.unit == Some(standard) && imp.kind.is_written())
         {
             let corresponding = self
                 .impls
                 .iter()
                 .filter_map(|given| {
                     if given.unit != Some(replacement)
-                        || given.kind != ImplKind::Written
+                        || given.kind != expected.kind
                         || given.broken
                     {
                         return None;
