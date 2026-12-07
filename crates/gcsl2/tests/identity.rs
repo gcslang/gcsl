@@ -643,3 +643,54 @@ fn a_value_made_by_code_a_host_answers_is_local_to_its_load() {
         1
     );
 }
+
+/// The identity of each value of a list of 200 values that each read the
+/// one before: deeper than the kept recipes go before they are hashed.
+fn chain_identities(compute: impl Fn(&gcsl2::Program, &Handle)) -> Vec<Identity> {
+    let program = load_values(
+        "fn build(n: Int): List<Int> { let mut acc = 0\nlet mut xs = []\n\
+        for i in 0..n { acc += i\nxs += [acc] }\nxs }\nvalues = build(200)",
+        Bindings::new(),
+    );
+    let root = request(&program, Want::Look(program.root()));
+    let View::Object(fields) = root.view().unwrap() else {
+        panic!("an object")
+    };
+    let values = request(&program, Want::Look(fields[1].1.clone()));
+    compute(&program, &values);
+    let View::List(items) = values.view().unwrap() else {
+        panic!("a list")
+    };
+    items.iter().map(Handle::identity).collect()
+}
+
+#[test]
+fn a_values_identity_is_the_same_however_and_whenever_it_is_found() {
+    // Asked before anything is computed, from the recipes waiting to be.
+    let before = chain_identities(|_, _| {});
+    // Asked after everything is computed, from kept recipes, and from
+    // fingerprints found as chains grew too deep.
+    let after = chain_identities(|program, values| {
+        request(program, Want::Complete(values.clone()));
+    });
+    // Computed, and asked, on eight threads at once.
+    let threads = chain_identities(|program, values| {
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    request(program, Want::Complete(values.clone()));
+                    let View::List(items) = values.view().unwrap() else {
+                        panic!("a list")
+                    };
+                    for item in items.iter().rev() {
+                        item.identity();
+                    }
+                });
+            }
+        });
+    });
+    assert_eq!(before.len(), 200);
+    assert!(before.iter().all(Identity::is_portable));
+    assert_eq!(before, after);
+    assert_eq!(before, threads);
+}

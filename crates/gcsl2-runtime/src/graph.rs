@@ -64,7 +64,7 @@ use crate::Identity;
 use crate::error::EvalError;
 use crate::eval::{self, Machine};
 use crate::ir::{BodyId, FragmentId, GlobalId, OpId, Program};
-use crate::lazy::{Code, Env, Lazy, RunId};
+use crate::lazy::{Captured, Code, Env, Lazy, RunId};
 use crate::operation::{CallId, CallKey, Issue, LazyValue, Need, Settle};
 use crate::value::Value;
 use crate::value_identity::ValueIdentities;
@@ -77,11 +77,6 @@ use crate::value_identity::ValueIdentities;
 pub struct Graph {
     program: Arc<Program>,
     pub(crate) identities: ValueIdentities,
-    /// The caller may ask for an identity after any request has run.
-    expose_identities: bool,
-    /// The caller, an unordered operation, or callable comparison can
-    /// observe how values were made.
-    pub(crate) keep_made_identities: bool,
     purities: OnceLock<Box<Mutex<crate::purity::Purities>>>,
     entry: OnceLock<Lazy>,
     /// Values held by pending results and their records. The leases
@@ -96,7 +91,7 @@ pub struct Graph {
     unordered: Mutex<HashMap<CallKey, Lazy>>,
     /// For each fragment, once its root body has run, the lazy values of
     /// the slots its entry node reads, if it has one.
-    roots: Box<[OnceLock<Box<[Lazy]>>]>,
+    roots: Box<[OnceLock<Captured>]>,
     /// The lazy value of each global, once its fragment's root body has
     /// run.
     globals: Box<[OnceLock<Lazy>]>,
@@ -207,24 +202,15 @@ impl Graph {
     }
 
     /// A graph of `program`'s values, none of them made yet. Nothing
-    /// answers its operations: a call of one aborts. Use
-    /// [`Self::with_value_identities`] for host identity queries.
+    /// answers its operations: a call of one aborts.
     pub fn new(program: impl Into<Arc<Program>>) -> Self {
-        Self::unbound(program.into(), false)
-    }
-
-    /// A graph without operation bindings that supports value identity queries.
-    pub fn with_value_identities(program: impl Into<Arc<Program>>) -> Self {
-        Self::unbound(program.into(), true)
-    }
-
-    fn unbound(program: Arc<Program>, expose_identities: bool) -> Self {
+        let program = program.into();
         let needs = program
             .operations()
             .iter()
             .map(|operation| vec![Need::Lazy; operation.params.len()].into())
             .collect();
-        Self::made(program, None, needs, expose_identities)
+        Self::made(program, None, needs)
     }
 
     /// A graph of `program`'s values, none of them made yet, whose
@@ -234,23 +220,7 @@ impl Graph {
     ///
     /// If `issue` does not give a need for each parameter of an operation.
     pub fn with_operations(program: impl Into<Arc<Program>>, issue: Arc<dyn Issue>) -> Self {
-        Self::with_issuer(program.into(), issue, true)
-    }
-
-    /// A graph whose caller and callbacks only evaluate values. Language
-    /// comparison and the unordered call cache still use identities.
-    ///
-    /// # Panics
-    ///
-    /// If `issue` does not give a need for each parameter of an operation.
-    pub fn with_operations_for_evaluation(
-        program: impl Into<Arc<Program>>,
-        issue: Arc<dyn Issue>,
-    ) -> Self {
-        Self::with_issuer(program.into(), issue, false)
-    }
-
-    fn with_issuer(program: Arc<Program>, issue: Arc<dyn Issue>, expose_identities: bool) -> Self {
+        let program = program.into();
         let needs = program
             .operations()
             .iter()
@@ -266,21 +236,15 @@ impl Graph {
                 needs.into()
             })
             .collect();
-        Self::made(program, Some(issue), needs, expose_identities)
+        Self::made(program, Some(issue), needs)
     }
 
     fn made(
         program: Arc<Program>,
         issue: Option<Arc<dyn Issue>>,
         needs: Box<[Box<[Need]>]>,
-        expose_identities: bool,
     ) -> Self {
-        let keep_made_identities = expose_identities
-            || issue.is_some() && program.operations().iter().any(|op| !op.ordered)
-            || program.can_compare_callables();
         Self {
-            expose_identities,
-            keep_made_identities,
             issue,
             entry: OnceLock::new(),
             purities: OnceLock::new(),
@@ -334,16 +298,7 @@ impl Graph {
     }
 
     /// How a value from this graph was made, without computing it.
-    ///
-    /// # Panics
-    ///
-    /// If this graph was made with [`Self::new`] or
-    /// [`Self::with_operations_for_evaluation`].
     pub fn identity(&self, value: &LazyValue) -> Identity {
-        assert!(
-            self.expose_identities,
-            "this graph was loaded only for evaluation"
-        );
         let hash = self
             .identities
             .of(&value.0, Need::Lazy)
@@ -353,16 +308,7 @@ impl Graph {
 
     /// The value's outer contents, with its parts by how they were made.
     /// Returns `None` until the outer value has been computed.
-    ///
-    /// # Panics
-    ///
-    /// If this graph was made with [`Self::new`] or
-    /// [`Self::with_operations_for_evaluation`].
     pub fn contents_identity(&self, value: &LazyValue) -> Option<Identity> {
-        assert!(
-            self.expose_identities,
-            "this graph was loaded only for evaluation"
-        );
         self.identities
             .of(&value.0, Need::Look)
             .map(|hash| Identity::of_hash(&hash))
@@ -559,14 +505,14 @@ impl Graph {
             fragment,
             body: BodyId::ROOT,
             code: Code::Entry,
-            values: self.run_root(fragment).into(),
+            values: self.run_root(fragment).clone(),
         }
     }
 
     /// Runs `fragment`'s root body, unless it has been run, which makes
     /// its globals. Returns the lazy values of the slots its entry node
     /// reads.
-    fn run_root(&self, fragment: FragmentId) -> &[Lazy] {
+    fn run_root(&self, fragment: FragmentId) -> &Captured {
         self.roots[fragment.index()].get_or_init(|| {
             let program = &*self.program;
             let (slots, env) = eval::run(program, fragment, BodyId::ROOT, Vec::new(), &[], &None);

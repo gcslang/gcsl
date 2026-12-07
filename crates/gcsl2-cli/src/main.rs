@@ -98,7 +98,7 @@ fn main() -> ExitCode {
                 },
                 module_name: None,
                 jobs: &Sequential,
-                bindings: Bindings::standard_for_evaluation(),
+                bindings: Bindings::standard(),
             };
             let loaded = match program {
                 Input::Text { name, text } => {
