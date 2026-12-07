@@ -8,10 +8,12 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
-# The fingerprint of code and values: a collision-resistant hash. Its own
-# SIMD code hashes a short input about a quarter faster than its Rust-only
-# build (`features = ["pure"]`), which needs no C compiler.
-blake3 = "1.8.7"
+# The fingerprint of code and values: a collision-resistant hash, in Rust
+# alone (`pure`), so that building needs no C compiler. Its own SIMD code
+# hashes a short input about a quarter faster, but identities are found
+# only when asked for, and a build-shaped program that asks for many runs
+# about 1% slower without it (`docs/design/sol-review.md`).
+blake3 = { version = "1.8.7", features = ["pure"] }
 gcsl2-diagnostics = { path = "../gcsl2-diagnostics" }
 num-bigint = "0.4.6"
 num-integer = "0.1.46"
