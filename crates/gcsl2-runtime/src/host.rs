@@ -65,7 +65,9 @@ impl Identity {
     /// can keep it between runs. An identity that is not portable is never
     /// equal to one another load gives: it is of a value made by ordered
     /// code, or by code that calls an operation a host answers, which
-    /// another load can answer differently.
+    /// another load can answer differently. An identity made again from
+    /// its bytes, as one kept between runs is, is portable, so it is never
+    /// equal to a local one.
     pub fn is_portable(&self) -> bool {
         self.portable
     }

@@ -117,6 +117,16 @@ parts can be requested later without changing the fingerprint. For
 example, a compiler callback can request a source string and use its
 contents identity to reuse a compilation when the text is unchanged.
 
+Another load of the same program, in this process or another, gives
+the same identity to the same value, so a host can keep identities
+between runs. `Identity::is_portable()` says whether an identity is one
+of these. An identity isn't portable if the value was made by ordered
+code, or by code that calls an operation a host answers, since another
+load can answer differently. Such an identity is never equal to one
+that another load gives. A value a host gave is identified by its
+contents, so the contents identity of a source string that a host read
+is portable, even though the read was answered by a host.
+
 ## Answer an operation
 
 A typed callback can give a value, return a declared error through
