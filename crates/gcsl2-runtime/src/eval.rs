@@ -4358,9 +4358,17 @@ impl Machine<'_> {
     /// the step to those the `try` that catches its failures waits for, or
     /// the run, if none does.
     fn run_ahead(&mut self, at: usize) {
-        let entry = self.entry.upgrade();
+        let top = self.entry.upgrade();
         let cut = self.set_aside(at);
         let (step, need, _) = cut.into_iter().next().expect("the step was cut");
+        // The entry the step's own work is in, which differs from the
+        // strand's at its top if a value between them was taken up from
+        // work of another entry; unless another strand has taken the step
+        // up since.
+        let entry = match &*step.lock() {
+            State::Suspended { work, .. } => work.entry.upgrade(),
+            _ => top,
+        };
         self.values.push(Value::None);
         match catcher(step.context()).cloned() {
             Some(activation) => activation.steps().push(step, need),
