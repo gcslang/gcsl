@@ -482,6 +482,12 @@ impl Graph {
     /// # Errors
     ///
     /// The first error raised while evaluating.
+    ///
+    /// # Panics
+    ///
+    /// If the program waits for a result its host gives later, or for a
+    /// host's callback answering on another thread: only a [`crate::Run`]
+    /// can wait.
     pub fn evaluate(&self) -> Result<Value, EvalError> {
         #[cfg(feature = "cut-check")]
         return eval::cut::compare(
