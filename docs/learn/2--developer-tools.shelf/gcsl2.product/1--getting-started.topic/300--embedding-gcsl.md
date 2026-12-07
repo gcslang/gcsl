@@ -69,6 +69,13 @@ and `Option<T>` for an optional value. The request prepares only what
 each conversion needs. For example, a `Vec<Handle>` gives you the list's
 items so you can request individual ones later.
 
+A Rust type can be narrower than the declared one: an `i64` can't hold
+every `Int`. If an argument doesn't convert, the call throws
+`Error::InvalidArgument`, with the parameter's name and the reason, when
+the `extern fn` declares that it throws it. Otherwise the request
+aborts, naming the argument. Declare the error if programs should be
+able to catch it.
+
 Bind a raw `Operation` with `Bindings::operation` when the callback
 needs direct control over handles and answer conversion.
 
@@ -139,7 +146,9 @@ create a pending answer. Keep the `Fulfil` from
 once, from any thread.
 
 A request that needs a pending result returns `Stop::Waiting`. Each
-demand gives the call's identifier and its place in the source.
+demand gives the call's identifier and its place in the source. The
+demands include the ordered calls the program went on ahead of, since
+their answers can still fail the request.
 `Demand::on_settled` lets the host schedule another run when an answer
 arrives. Dropping the request leaves shared work available to other
 requests.
@@ -150,9 +159,17 @@ so the binding, alive for good. Keep such a handle outside the bindings,
 or let it go once the requests that need it are done.
 
 For ordered operations, use the call's main line and sequence number to
-perform the work in order. After a stop, `Request::overtaken` gives the
-calls that an earlier failure overtook on that request's line. Skip
-those calls.
+perform the work in order. The program's top-level work has a main line
+of its own, which every request that runs part of it shares, so its
+calls stay in order when a second request takes up the work of one that
+stopped. Each request's own work, such as a `Want::Call`, has the
+request's line. After a stop, `Request::overtaken` gives the calls that
+an earlier failure overtook. A call of the top-level work is given to
+the first request that stops after the failure is known. Skip those
+calls. Once you give a call an error or a failure, run the request
+again. If it was waiting for a call that the failure overtook, it goes
+on from the failed call instead, as the program would have, so it never
+waits for a call you skip.
 
 ## Run a callable from the host
 

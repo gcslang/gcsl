@@ -65,7 +65,7 @@ use crate::error::EvalError;
 use crate::eval::{self, Machine};
 use crate::ir::{BodyId, FragmentId, GlobalId, OpId, Program};
 use crate::lazy::{Captured, Code, Env, Lazy, RunId};
-use crate::operation::{CallId, CallKey, Issue, LazyValue, Need, Settle};
+use crate::operation::{CallId, CallKey, Issue, LazyValue, Line, Need, Settle};
 use crate::value::Value;
 use crate::value_identity::ValueIdentities;
 
@@ -79,6 +79,10 @@ pub struct Graph {
     pub(crate) identities: ValueIdentities,
     purities: OnceLock<Box<Mutex<crate::purity::Purities>>>,
     entry: OnceLock<Lazy>,
+    /// The entry's main line: its file's top-level ordered calls, with
+    /// those of the files whose main lines come before its value, are
+    /// numbered on it, whichever run computes them.
+    entry_line: Arc<Line>,
     /// Values held by pending results and their records. The leases
     /// refer back weakly in case a value needs its own pending result.
     retained: Arc<Mutex<HashMap<CallId, Lazy>>>,
@@ -247,6 +251,7 @@ impl Graph {
         Self {
             issue,
             entry: OnceLock::new(),
+            entry_line: Line::new(),
             purities: OnceLock::new(),
             retained: Arc::default(),
             needs,
@@ -295,6 +300,11 @@ impl Graph {
     /// The loaded file's result, which requests into this graph share.
     pub fn entry(&self) -> crate::LazyValue {
         crate::LazyValue(self.entry.get_or_init(Lazy::entry).clone())
+    }
+
+    /// The main line the entry's ordered calls are numbered on.
+    pub(crate) fn entry_line(&self) -> &Arc<Line> {
+        &self.entry_line
     }
 
     /// How a value from this graph was made, without computing it.
@@ -472,6 +482,12 @@ impl Graph {
     /// # Errors
     ///
     /// The first error raised while evaluating.
+    ///
+    /// # Panics
+    ///
+    /// If the program waits for a result its host gives later, or for a
+    /// host's callback answering on another thread: only a [`crate::Run`]
+    /// can wait.
     pub fn evaluate(&self) -> Result<Value, EvalError> {
         #[cfg(feature = "cut-check")]
         return eval::cut::compare(

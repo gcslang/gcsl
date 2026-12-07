@@ -142,9 +142,8 @@ impl Run {
         let machine = Machine::resume(&self.graph, strand, self.line.clone(), cutting);
         match machine.run_until_stopped() {
             Stopped::Finished(outcome) => RunStop::Finished(outcome),
-            Stopped::Waiting(strand, demand, needed) => {
+            Stopped::Waiting(strand, mut demands, needed) => {
                 self.strand = Some(strand);
-                let mut demands = vec![demand];
                 self.help(needed, &mut demands);
                 RunStop::Waiting(demands)
             }
@@ -156,8 +155,14 @@ impl Run {
     /// run went on ahead of an earlier call's pending result, which was
     /// then found to have failed. A host that keeps the order performs none
     /// of them. Ask after each stop.
+    ///
+    /// The entry's ordered calls are numbered on a line of the graph's own,
+    /// whichever run computes them, and the calls found overtaken on it are
+    /// told to the first run that asks.
     pub fn overtaken(&mut self) -> Vec<CallId> {
-        self.line.overtaken()
+        let mut overtaken = self.line.overtaken();
+        overtaken.extend(self.graph.entry_line().overtaken());
+        overtaken
     }
 
     /// Computes each value of `needed`, the values the run's strand will
@@ -177,9 +182,11 @@ impl Run {
             let machine = Machine::needing(&self.graph, wanted.clone(), self.line.clone());
             // A strand that finishes, or fails, leaves what it computed in
             // the values; one that stops leaves its work in them.
-            if let Stopped::Waiting(_, demand, more) = machine.run_until_stopped() {
-                if demands.iter().all(|known| known.call != demand.call) {
-                    demands.push(demand);
+            if let Stopped::Waiting(_, found, more) = machine.run_until_stopped() {
+                for demand in found {
+                    if demands.iter().all(|known| known.call != demand.call) {
+                        demands.push(demand);
+                    }
                 }
                 needed.extend(more);
             }

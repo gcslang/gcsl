@@ -785,7 +785,7 @@ fn ordered_work_stays_with_the_file_after_a_request_is_abandoned() {
 }
 
 #[test]
-fn a_late_error_reports_overtaken_calls_to_the_original_request() {
+fn a_late_error_reports_the_files_overtaken_calls_once() {
     let pending = Arc::new(Mutex::new(Vec::new()));
     let answer = pending.clone();
     let mut bindings = Bindings::new();
@@ -812,7 +812,9 @@ fn a_late_error_reports_overtaken_calls_to_the_original_request() {
     fulfil.error(message_error(&program));
     assert!(finished(&mut second).is_err());
     assert!(finished(&mut first).is_err());
-    assert_eq!(first.overtaken(), [later]);
+    // The calls are the file's, on its own main line: the request that
+    // steps first after the failure is told.
+    assert_eq!(second.overtaken(), [later]);
     assert!(first.overtaken().is_empty());
 }
 
@@ -1178,8 +1180,8 @@ fn earlier_host_cases_agree_across_eight_request_threads() {
             ordered_work_stays_with_the_file_after_a_request_is_abandoned,
         ),
         (
-            stringify!(a_late_error_reports_overtaken_calls_to_the_original_request),
-            a_late_error_reports_overtaken_calls_to_the_original_request,
+            stringify!(a_late_error_reports_the_files_overtaken_calls_once),
+            a_late_error_reports_the_files_overtaken_calls_once,
         ),
         (
             stringify!(a_host_can_give_a_handle_after_a_stop),

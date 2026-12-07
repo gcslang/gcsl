@@ -159,7 +159,9 @@ impl Request {
     }
 
     /// Takes the ordered calls overtaken by an earlier failure since
-    /// this was last called. Ask after each stop.
+    /// this was last called. Ask after each stop. A call of the program's
+    /// top-level work is told to the first request that stops after its
+    /// line found it overtaken, whichever request issued it.
     pub fn overtaken(&mut self) -> Vec<CallId> {
         std::mem::take(&mut self.overtaken)
     }
@@ -172,7 +174,11 @@ pub struct Demand {
     pub call: CallId,
     /// Where the call is written.
     pub place: Span,
-    /// The source locations in the trace, innermost first.
+    /// The source locations in the trace, innermost first. If the request
+    /// waits for a value that another request computes, while that
+    /// request's callback answers this call on another thread, the chain
+    /// goes from the call to this request's own places: the other
+    /// request's, from the value to the call, are left out.
     pub chain: Vec<Span>,
     raw: RawDemand,
     program: Program,
@@ -531,6 +537,42 @@ impl<'a> Call<'a> {
             allowed: None,
             error: false,
         };
+        Answer::Failure(Failure::new(self.program, EvalError::new(kind, self.place)))
+    }
+
+    /// The answer to a call whose argument at `index` a typed binding could
+    /// not convert, though it is of the parameter's declared type: the
+    /// program gave a value the host cannot take. The call throws
+    /// `Error::InvalidArgument` if the operation declares that it does, and
+    /// otherwise aborts, naming the argument, since a `try` must not catch
+    /// an error the declaration does not allow.
+    pub(crate) fn argument_not_taken(&self, index: usize, mismatch: Mismatch) -> Answer {
+        let parameter: Arc<str> = self
+            .operation
+            .param_names
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| (index + 1).to_string().into());
+        let reason = mismatch.to_string();
+        let error = self.program.make(
+            "prelude:Error::InvalidArgument",
+            Value::object([
+                ("parameter", Value::String(parameter.clone())),
+                ("reason", Value::String(reason.as_str().into())),
+            ]),
+        );
+        let graph = &self.program.0.graph;
+        if let Ok(error) = error
+            && graph.check_value(error.clone(), RtType::union(self.operation.throws.clone()))
+        {
+            return Answer::Error(error);
+        }
+        let kind = ErrorKind::ArgumentNotTaken(Box::new(gcsl2_runtime::ArgumentNotTaken {
+            operation: self.operation.name.clone(),
+            parameter,
+            position: index + 1,
+            reason: reason.into(),
+        }));
         Answer::Failure(Failure::new(self.program, EvalError::new(kind, self.place)))
     }
 

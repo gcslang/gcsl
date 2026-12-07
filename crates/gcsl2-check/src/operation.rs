@@ -459,10 +459,20 @@ impl Checker<'_> {
                 .unwrap_or(RtType::Any)
         };
         let mut params = Vec::with_capacity(ty.params.len() + 1);
+        let mut param_names = Vec::with_capacity(ty.params.len() + 1);
         if let Some(receiver) = receiver {
             params.push(rt(self, receiver));
+            param_names.push("this".into());
         }
-        for param in &ty.params {
+        for (index, param) in ty.params.iter().enumerate() {
+            // An `extern fn`'s parameters are named: the position stands
+            // in, in case one is not.
+            param_names.push(
+                param
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| (index + 1).to_string().into()),
+            );
             let declared = if param.rest {
                 Ty::List(Arc::new(param.ty.clone()))
             } else {
@@ -492,6 +502,7 @@ impl Checker<'_> {
             name,
             ordered: ty.ordered,
             params,
+            param_names,
             result,
             throws,
         }

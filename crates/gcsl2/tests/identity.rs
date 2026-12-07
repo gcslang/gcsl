@@ -539,6 +539,20 @@ fn values_made_by_ordered_code_alike_are_not_the_same() {
 }
 
 #[test]
+fn an_operations_parameter_names_do_not_change_identity() {
+    // The names are kept for what a host is told about a call, as the
+    // parameter of `Error::InvalidArgument`, and not encoded.
+    let with = |name: &str| {
+        identity(
+            &format!("extern fn read({name}: Int): Int\nfn f(): Int {{ read(1) }}\nf"),
+            "f",
+            0,
+        )
+    };
+    assert_eq!(with("n"), with("count"));
+}
+
+#[test]
 fn a_lambda_or_definition_checked_at_each_call_is_ordered_as_its_instance_is() {
     // The value of such a lambda, or of a definition with type parameters,
     // has a body that never runs; a call runs the instance for its types,

@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/typed.rs
+expression: "gcsl2::diagnostics::render(&[(*failure.diagnostic).clone()], &loaded.sources,\ngcsl2::diagnostics::Color::Never,)"
+---
+error: the host cannot take argument 1 of `test:take`
+  ╭▸ input.gcsls:2:1
+  │
+2 │ take(2 ** 70)
+  │ ━━━━━━━━━━━━━ `n` is given a value the host cannot convert: expected a value representable as i64
+  │
+  ├ note: the value is of the declared type, but the host's binding takes a narrower one
+  ╰ help: declare `test:take` with `throws Error::InvalidArgument` to throw an error a `try` can catch

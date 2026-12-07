@@ -21,7 +21,8 @@
 //!   at the boundary. The key is independent of any earlier evaluation
 //!   beyond the depth the binding needs.
 //! - **An ordered call** is never shared, and is numbered on its main line:
-//!   the request running it.
+//!   the program's top-level line, for the entry's work, whichever request
+//!   runs it; otherwise the line of the request running it.
 //!
 //! The answer of a call is a lazy value of its own, which every identical
 //! call shares.
@@ -43,6 +44,7 @@
 //!
 //! [`NodeKind::Operation`]: crate::ir::NodeKind::Operation
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::{any::Any, fmt, num::NonZeroU64};
@@ -217,10 +219,12 @@ pub(crate) struct Settle {
 }
 
 enum Settling {
-    /// Not settled: what to call when it is.
+    /// Not settled: what to call when it is, and the ordered call it is
+    /// the result of, if it is one, by its line and number.
     Waiting {
         wakes: Vec<Box<dyn FnOnce() + Send>>,
         attachment: Option<Arc<dyn Any + Send + Sync>>,
+        order: Option<(Weak<Line>, u64)>,
     },
     /// Settled, with the result given, if it is a result.
     Settled(Option<Given>),
@@ -232,6 +236,7 @@ impl Settle {
             state: Mutex::new(Settling::Waiting {
                 wakes: Vec::new(),
                 attachment: None,
+                order: None,
             }),
         }
     }
@@ -256,8 +261,11 @@ impl Settle {
     }
 
     /// Settles it, with `answer`, and calls what waits for it, outside the
-    /// lock. Settling it again does nothing.
+    /// lock. Settling it again does nothing. A failure given for an ordered
+    /// call is told to its line first, so that a run it wakes finds the
+    /// calls after it overtaken.
     pub(crate) fn settle(&self, answer: Option<Given>) {
+        let failed = is_failure(answer.as_ref());
         let waiting = {
             let mut state = self.lock();
             if matches!(*state, Settling::Settled(_)) {
@@ -265,11 +273,38 @@ impl Settle {
             }
             std::mem::replace(&mut *state, Settling::Settled(answer))
         };
-        if let Settling::Waiting { wakes, attachment } = waiting {
+        if let Settling::Waiting {
+            wakes,
+            attachment,
+            order,
+        } = waiting
+        {
             drop(attachment);
+            if failed && let Some((line, number)) = order {
+                given_failure(&line, number);
+            }
             for wake in wakes {
                 wake();
             }
+        }
+    }
+
+    /// Records that it is the result of the ordered call `number` on
+    /// `line`, so that a failure given for it is told to the line when it
+    /// is given, or now, if it has been.
+    pub(crate) fn watch(&self, line: Weak<Line>, number: u64) {
+        let failed = {
+            let mut state = self.lock();
+            match &mut *state {
+                Settling::Waiting { order, .. } => {
+                    *order = Some((line, number));
+                    return;
+                }
+                Settling::Settled(answer) => is_failure(answer.as_ref()),
+            }
+        };
+        if failed {
+            given_failure(&line, number);
         }
     }
 
@@ -286,6 +321,21 @@ impl Settle {
     }
 }
 
+/// Whether `answer` is a failure a host gave: an error, or a failure. A
+/// value that breaks the declaration, or a handle whose value fails, is
+/// found to fail only when the step that receives it is taken up.
+pub(crate) fn is_failure(answer: Option<&Given>) -> bool {
+    matches!(answer, Some(Given::Error(_) | Given::Failure(_)))
+}
+
+/// Tells `line`, if it is still in use, that the call `number` on it was
+/// given a failure.
+fn given_failure(line: &Weak<Line>, number: u64) {
+    if let Some(line) = line.upgrade() {
+        line.given_failure(number);
+    }
+}
+
 /// What a run that stopped waits for: a call whose result is not given, or
 /// whose callback is still answering it, and what needed it.
 pub struct RawDemand {
@@ -294,7 +344,11 @@ pub struct RawDemand {
     /// Where the operation was called.
     pub place: Span,
     /// What needed its result, innermost first: the steps a failure there
-    /// would have in its trace.
+    /// would have in its trace. If the run waits for a value that another
+    /// run computes, while that run's callback answers this call on
+    /// another thread, the chain goes from the call to this run's own
+    /// steps: the other run's steps, from the value to the call, are on
+    /// its thread, and are left out.
     pub chain: Vec<TraceStep>,
     pub(crate) settle: Arc<Settle>,
 }
@@ -427,7 +481,11 @@ pub struct Order {
     pub number: u64,
 }
 
-/// Identifies a main line: a sequence of ordered calls.
+/// Identifies a main line: a sequence of ordered calls. Each request has
+/// one, for the ordered work it runs of its own; and each load of a
+/// program has one for its top-level work, the file run's main line with
+/// those of the files it reaches, which every request that runs part of
+/// that work numbers its calls on.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct LineId(u64);
 
@@ -440,6 +498,14 @@ pub struct LineId(u64);
 /// any call on it is pending, the calls issued after it, so that when one
 /// is found to have failed, the calls issued after it, which a host that
 /// keeps the order does not perform, are known: those it overtook.
+///
+/// A call is found to have failed when a host gives it an error or a
+/// failure, through the result's [`Settle`], which knows the call's line
+/// and number: before the program reaches the step that holds it. A run
+/// that would then wait for a call that failure overtook fails as if it
+/// had reached the step in order instead (`Machine::overtaken`). A value
+/// that breaks the call's declaration, or a handle whose value fails, is
+/// found when the step is reached, as a host does not know it failed.
 #[derive(Debug)]
 pub(crate) struct Line {
     id: LineId,
@@ -454,10 +520,40 @@ struct Record {
     /// The numbers of the calls answered with a pending result that was
     /// not yet received.
     pending: Vec<u64>,
+    /// Those of them that a host gave a failure, an error or a
+    /// [`Given::Failure`], which overtakes every call issued after it
+    /// until it is received.
+    failed: Vec<u64>,
     /// The calls issued while one was pending, by number.
     issued: Vec<(u64, CallId)>,
     /// The calls found overtaken and not yet told.
     overtaken: Vec<CallId>,
+    /// Every call found overtaken, told or not.
+    overtook: HashSet<CallId>,
+}
+
+impl Record {
+    /// Records that the calls issued after the call `number` were
+    /// overtaken: none of them will be answered by a host that keeps the
+    /// order, so none is still pending.
+    fn overtake_after(&mut self, number: u64) {
+        let Record {
+            pending,
+            issued,
+            overtaken,
+            overtook,
+            ..
+        } = self;
+        issued.retain(|&(after, call)| {
+            if after <= number {
+                return true;
+            }
+            overtaken.push(call);
+            overtook.insert(call);
+            pending.retain(|pending| *pending != after);
+            false
+        });
+    }
 }
 
 impl Line {
@@ -472,11 +568,16 @@ impl Line {
         })
     }
 
-    /// The place of the next call issued on it, which is `call`.
+    /// The place of the next call issued on it, which is `call`: overtaken
+    /// at once if a call before it was given a failure that is not yet
+    /// received.
     pub(crate) fn next(&self, call: CallId) -> Order {
         let number = self.next.fetch_add(1, Ordering::Relaxed);
         let mut record = self.record();
-        if !record.pending.is_empty() {
+        if !record.failed.is_empty() {
+            record.overtaken.push(call);
+            record.overtook.insert(call);
+        } else if !record.pending.is_empty() {
             record.issued.push((number, call));
         }
         Order {
@@ -490,6 +591,25 @@ impl Line {
         self.record().pending.push(number);
     }
 
+    /// Whether a call on it is answered with a pending result that was not
+    /// yet received.
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.record().pending.is_empty()
+    }
+
+    /// Records that a host gave the pending call `number` a failure: every
+    /// call issued after it was overtaken, as are those issued until it is
+    /// received, though the program has not reached the failure yet. A
+    /// host that keeps the order knows it now, and performs none of them.
+    pub(crate) fn given_failure(&self, number: u64) {
+        let mut record = self.record();
+        if !record.pending.contains(&number) || record.failed.contains(&number) {
+            return;
+        }
+        record.failed.push(number);
+        record.overtake_after(number);
+    }
+
     /// Records that the pending result of the call `number` was received,
     /// and whether it failed: if it did, every call issued after it until
     /// now was overtaken.
@@ -499,17 +619,9 @@ impl Line {
             return;
         };
         record.pending.remove(at);
+        record.failed.retain(|given| *given != number);
         if failed {
-            let Record {
-                issued, overtaken, ..
-            } = &mut *record;
-            overtaken.extend(
-                issued
-                    .iter()
-                    .filter(|(after, _)| *after > number)
-                    .map(|(_, call)| *call),
-            );
-            issued.retain(|(after, _)| *after <= number);
+            record.overtake_after(number);
         }
         if record.pending.is_empty() {
             record.issued.clear();
@@ -519,6 +631,11 @@ impl Line {
     /// The calls found overtaken since this was last asked.
     pub(crate) fn overtaken(&self) -> Vec<CallId> {
         std::mem::take(&mut self.record().overtaken)
+    }
+
+    /// Whether `call`, issued on it, was found overtaken.
+    pub(crate) fn overtook(&self, call: CallId) -> bool {
+        self.record().overtook.contains(&call)
     }
 
     /// The steps it waits for before its run finishes.
@@ -613,6 +730,9 @@ pub(crate) mod tests {
         let op = builder.add_operation(Operation {
             name: format!("test:{name}").into(),
             ordered,
+            param_names: (1..=params.len())
+                .map(|index| index.to_string().into())
+                .collect(),
             params,
             result,
             throws,

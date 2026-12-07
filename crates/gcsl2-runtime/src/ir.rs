@@ -174,6 +174,10 @@ pub struct Operation {
     pub ordered: bool,
     /// The types of its parameters, in order, a method's `this` first.
     pub params: Vec<crate::types::RtType>,
+    /// The names of its parameters, as declared, in the same order: `this`
+    /// for a method's receiver. Only what a host is told about a call: a
+    /// value's identity does not depend on them.
+    pub param_names: Vec<Arc<str>>,
     /// The type of its result.
     pub result: crate::types::RtType,
     /// The members of `Error` it can throw, as written with `throws`: none
@@ -189,6 +193,7 @@ impl Operation {
             name: self.name.clone(),
             ordered: self.ordered,
             params: self.params.iter().map(|ty| ty.retabled(types)).collect(),
+            param_names: self.param_names.clone(),
             result: self.result.retabled(types),
             throws: self.throws.iter().map(|ty| ty.retabled(types)).collect(),
         }

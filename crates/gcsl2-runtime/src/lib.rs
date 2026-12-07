@@ -27,7 +27,7 @@ mod value;
 mod value_identity;
 
 pub use builtin::Builtin;
-pub use error::{ArithError, ErrorKind, EvalError, Sequence, TraceStep};
+pub use error::{ArgumentNotTaken, ArithError, ErrorKind, EvalError, Sequence, TraceStep};
 pub use eval::{MAX_CALL_DEPTH, evaluate};
 pub use float::Float;
 pub use graph::{Graph, RetainedValue};
@@ -735,6 +735,7 @@ mod tests {
             name: "test:write".into(),
             ordered: true,
             params: vec![RtType::String],
+            param_names: vec!["text".into()],
             result: RtType::Object(std::sync::Arc::new(crate::types::RtObject {
                 fields: Vec::new(),
                 rests: Vec::new(),
@@ -745,6 +746,7 @@ mod tests {
             name: "test:read".into(),
             ordered: true,
             params: Vec::new(),
+            param_names: Vec::new(),
             result: RtType::Int,
             throws: Vec::new(),
         });

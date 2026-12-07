@@ -282,6 +282,13 @@ enum Task {
     EndEntry(Arc<crate::lazy::Steps>),
     /// Restore the entry's steps after taking up a piece of another strand.
     RestoreEntry(Weak<crate::lazy::Steps>),
+    /// Below a step set aside whose call was given a failure, which the
+    /// strand computes before it would wait for a call that failure
+    /// overtook: see [`Machine::overtaken`]. Nothing, if the step does not
+    /// fail; if it does, the strand gives up the work above `awaiter`, which
+    /// waits for the step, and fails there, as if it had waited for the
+    /// step in order. `values` is how many values there were below it.
+    Overtaking { awaiter: Awaiter, values: usize },
     /// Finish a `try` whose result is on the top of the value stack, and
     /// which has settled it, once the steps it waits for have finished. A
     /// failure that unwinds to this is caught here if it is this `try`'s.
@@ -435,6 +442,18 @@ struct HostCall {
 /// A value whose work was cut from a strand, with the code that needed it
 /// and whether as a step, as its [`Task::Fill`] recorded them.
 type Cut = (Lazy, Option<Span>, bool);
+
+/// What waits for a step of ordered code set aside, before it finishes:
+/// the `try` whose failures the step's are, the entry, or the run.
+#[derive(Clone)]
+enum Awaiter {
+    Try(Arc<Activation>),
+    Entry(Arc<crate::lazy::Steps>),
+    Run,
+}
+
+/// A step set aside, the code that needed it, and what waits for it.
+type Awaited = (Lazy, Option<Span>, Awaiter);
 
 /// A failure that reached a `try` while it had steps set aside, which it
 /// waits for first: see [`Task::Unwinding`].
@@ -775,11 +794,12 @@ impl Strand {
 pub(crate) enum Stopped {
     /// The strand finished, with its value or its failure.
     Finished(Result<Value, EvalError>),
-    /// The strand must wait for what the demand names: what is left of it,
-    /// below the values it was computing, which hold their own work; and
-    /// the values it will certainly need once it goes on, which other
-    /// strands can compute meanwhile.
-    Waiting(Strand, RawDemand, Vec<Needed>),
+    /// The strand must wait for what the first demand names: what is left
+    /// of it, below the values it was computing, which hold their own work;
+    /// the calls of the steps set aside that it waits for, in the demands
+    /// after the first; and the values it will certainly need once it goes
+    /// on, which other strands can compute meanwhile.
+    Waiting(Strand, Vec<RawDemand>, Vec<Needed>),
 }
 
 /// A value a strand that stopped will certainly need when it goes on,
@@ -825,13 +845,16 @@ enum Mark {
     /// A value it will certainly need, in full or only its own value, and
     /// the code that needs it.
     Needed(Lazy, Need, Option<Span>),
+    /// What waits for steps of ordered code set aside: see
+    /// [`Machine::steps_waiting`].
+    Awaits(Awaiter),
 }
 
 impl Mark {
     fn step(&self) -> Option<TraceStep> {
         match self {
             Mark::Step(step) => Some(*step),
-            Mark::Needed(..) => None,
+            Mark::Needed(..) | Mark::Awaits(_) => None,
         }
     }
 }
@@ -850,6 +873,11 @@ fn marks(tasks: &[Task]) -> impl Iterator<Item = Mark> + '_ {
         Task::CompleteLazy(lazy) => Some(Mark::Needed(lazy.clone(), Need::Complete, None)),
         Task::Look(lazy, need) => Some(Mark::Needed(lazy.clone(), Need::Look, *need)),
         Task::Prepare(lazy, parts) => Some(Mark::Needed(lazy.clone(), Need::Parts(parts), None)),
+        Task::EndEntry(entry) => Some(Mark::Awaits(Awaiter::Entry(entry.clone()))),
+        Task::TryEnd(frame) => Some(Mark::Awaits(Awaiter::Try(frame.activation.clone()))),
+        Task::Unwinding(unwinding) => Some(Mark::Awaits(Awaiter::Try(
+            unwinding.frame.activation.clone(),
+        ))),
         _ => None,
     })
 }
@@ -883,6 +911,7 @@ fn needed(marks: impl IntoIterator<Item = Mark>, below: &Below, calls: usize) ->
             Mark::Needed(lazy, prepare, need) => {
                 found.push((lazy, prepare, need, steps.len(), calls_above));
             }
+            Mark::Awaits(_) => {}
         }
     }
     if found.is_empty() {
@@ -1078,8 +1107,22 @@ impl<'p> Machine<'p> {
                     self.run_ahead(at);
                     continue;
                 }
+                // A call that an earlier one's failure overtook is never
+                // answered by a host that keeps the order: the step that
+                // failed is computed instead, and fails where it is waited
+                // for. Its own top task waits for the call again if not.
+                if let Some((step, need, awaiter)) = self.overtaken(&demand) {
+                    let values = self.values.len();
+                    self.tasks.push(Task::Overtaking { awaiter, values });
+                    self.tasks.push(Task::Look(step, need));
+                    continue;
+                }
                 // Found before cutting, which puts the tasks of each value's
-                // work in the value.
+                // work in the value; and so are the calls of the steps set
+                // aside that the strand waits for, so that a host's answer
+                // to one, which may be a failure, wakes the run.
+                let mut demands = vec![demand];
+                self.steps_waiting(&mut demands);
                 let found = self.needed();
                 self.cut();
                 let strand = Strand {
@@ -1090,7 +1133,7 @@ impl<'p> Machine<'p> {
                     context: self.context.take(),
                     entry: std::mem::take(&mut self.entry),
                 };
-                return Stopped::Waiting(strand, demand, found);
+                return Stopped::Waiting(strand, demands, found);
             }
             #[cfg(feature = "cut-check")]
             if std::mem::take(&mut self.cut_due) && self.cutting {
@@ -1173,6 +1216,19 @@ impl<'p> Machine<'p> {
                 }
                 Task::Restore(context) => self.context = context,
                 Task::RestoreEntry(entry) => self.entry = entry,
+                // A step whose call failed, computed before a call that
+                // failure overtook, failed: the work above what waits for
+                // the step is given up, and the failure goes on from there,
+                // as if the strand had waited for the step in order.
+                // Otherwise the strand waits for the call, as it was about
+                // to.
+                Task::Overtaking { awaiter, values } => match self.awaiter_at(&awaiter) {
+                    Some(at) => self.give_up(at, &error),
+                    None => {
+                        self.values.truncate(values);
+                        return Ok(());
+                    }
+                },
                 // The handle given as the call's result failed, and so did
                 // the call: it overtook the calls issued after it.
                 Task::Received(line, number) => {
@@ -1552,6 +1608,8 @@ impl<'p> Machine<'p> {
                 }
             }
             Task::RestoreEntry(entry) => self.entry = entry,
+            // The step it is below did not fail.
+            Task::Overtaking { .. } => {}
             Task::TestHandleAnswer(op, place) => {
                 let value = self.pop();
                 self.test_answer(op, place, Given::Value(value))?;
@@ -2090,7 +2148,8 @@ impl<'p> Machine<'p> {
             return;
         };
         let call = CallId::new();
-        let order = operation.ordered.then(|| self.line.next(call));
+        let line = self.order_line().clone();
+        let order = operation.ordered.then(|| line.next(call));
         // While the callback answers, a run that needs what this one is
         // computing reports the call rather than waiting for the host.
         let returned = Arc::new(Settle::new());
@@ -2126,7 +2185,8 @@ impl<'p> Machine<'p> {
             // ordered, it can run ahead of it.
             RawAnswer::Pending(pending) => {
                 if let Some(order) = order {
-                    self.line.pending(order.number);
+                    line.pending(order.number);
+                    pending.settle().watch(Arc::downgrade(&line), order.number);
                 }
                 if !pending.is_settled() {
                     self.stopping = Some(RawDemand {
@@ -2142,7 +2202,7 @@ impl<'p> Machine<'p> {
                     place,
                     call,
                     pending,
-                    order: order.map(|order| (Arc::downgrade(&self.line), order.number)),
+                    order: order.map(|order| (Arc::downgrade(&line), order.number)),
                 });
                 return;
             }
@@ -2911,6 +2971,14 @@ impl<'p> Machine<'p> {
                             }
                             self.take_up_value(lazy, need);
                         }
+                        // A call an earlier one's failure overtook is never
+                        // answered by a host that keeps the order: the work
+                        // is taken up, so that what waits for the failed
+                        // call's step is on this strand when it stops for
+                        // the call (see [`Machine::overtaken`]).
+                        Err((call, ..)) if self.overtaken_on(call).is_some() => {
+                            self.take_up_value(lazy, need);
+                        }
                         Err((call, settle, place, pieces)) => {
                             self.tasks.push(Task::Resume(lazy.clone(), need, self.step));
                             // The piece followed last is the top of the work.
@@ -2992,6 +3060,7 @@ impl<'p> Machine<'p> {
                     call,
                     pending,
                     place,
+                    ..
                 } => {
                     if pending.is_settled() {
                         return Ok(passed);
@@ -4289,9 +4358,17 @@ impl Machine<'_> {
     /// the step to those the `try` that catches its failures waits for, or
     /// the run, if none does.
     fn run_ahead(&mut self, at: usize) {
-        let entry = self.entry.upgrade();
+        let top = self.entry.upgrade();
         let cut = self.set_aside(at);
         let (step, need, _) = cut.into_iter().next().expect("the step was cut");
+        // The entry the step's own work is in, which differs from the
+        // strand's at its top if a value between them was taken up from
+        // work of another entry; unless another strand has taken the step
+        // up since.
+        let entry = match &*step.lock() {
+            State::Suspended { work, .. } => work.entry.upgrade(),
+            _ => top,
+        };
         self.values.push(Value::None);
         match catcher(step.context()).cloned() {
             Some(activation) => activation.steps().push(step, need),
@@ -4301,6 +4378,201 @@ impl Machine<'_> {
                 } else {
                     self.line.steps().push(step, need);
                 }
+            }
+        }
+    }
+
+    /// The main line the ordered calls the strand issues now are numbered
+    /// on: the entry's, while it computes the entry's work, whichever run
+    /// it is a strand of; otherwise its run's.
+    fn order_line(&self) -> &Arc<Line> {
+        if self.entry.strong_count() > 0 {
+            self.graph.entry_line()
+        } else {
+            &self.line
+        }
+    }
+
+    /// The line on which `call` was found overtaken, if it was: its run's,
+    /// or the entry's.
+    fn overtaken_on(&self, call: CallId) -> Option<&Arc<Line>> {
+        [&self.line, self.graph.entry_line()]
+            .into_iter()
+            .find(|line| line.overtook(call))
+    }
+
+    /// The steps set aside that the strand waits for, each with what waits
+    /// for it: the run's, if the strand waits for its line, then those of
+    /// the entry and of each `try` on its task stack, from the bottom; and,
+    /// if `followed`, those of the work set aside that the strand found it
+    /// waits for, as it stopped. The steps a `try` or the entry has taken
+    /// to wait for are tasks of the strand by then, not listed here.
+    fn awaited(&self, followed: bool) -> Vec<Awaited> {
+        let mut awaiters = Vec::new();
+        if self.awaits_line {
+            awaiters.push(Awaiter::Run);
+        }
+        let mut on_strand: Vec<Awaiter> = marks(&self.tasks)
+            .filter_map(|mark| match mark {
+                Mark::Awaits(awaiter) => Some(awaiter),
+                _ => None,
+            })
+            .collect();
+        on_strand.reverse();
+        awaiters.extend(on_strand);
+        if followed {
+            awaiters.extend(self.found.iter().filter_map(|mark| match mark {
+                Mark::Awaits(awaiter) => Some(awaiter.clone()),
+                _ => None,
+            }));
+        }
+        let mut awaited = Vec::new();
+        for awaiter in awaiters {
+            let steps = match &awaiter {
+                Awaiter::Run => self.line.steps(),
+                Awaiter::Entry(steps) => steps,
+                Awaiter::Try(activation) => activation.steps(),
+            };
+            awaited.extend(
+                steps
+                    .peek()
+                    .into_iter()
+                    .map(|(step, need)| (step, need, awaiter.clone())),
+            );
+        }
+        awaited
+    }
+
+    /// If the call `demand` waits for was overtaken by an earlier call's
+    /// failure, the step set aside that holds the earlier call, the first
+    /// that fails, as the strand waits for its steps, with what waits for
+    /// it. Not found if the step is waited for on another strand: this
+    /// strand then waits, and the strand it was cut from, once it takes
+    /// this work up again, finds it.
+    fn overtaken(&self, demand: &RawDemand) -> Option<Awaited> {
+        let line = self.overtaken_on(demand.call)?;
+        self.awaited(false)
+            .into_iter()
+            .find(|(step, ..)| self.fails(step, line))
+    }
+
+    /// Whether `step`, a step set aside, failed, or will fail once taken
+    /// up: the end of what its work waits for is a failure a host gave for
+    /// a call on `line`.
+    fn fails(&self, step: &Lazy, line: &Arc<Line>) -> bool {
+        let mut wait = Wait::Value(step.clone());
+        loop {
+            let lazy = match wait {
+                Wait::Result {
+                    pending,
+                    line: Some(on),
+                    ..
+                } => {
+                    return std::ptr::eq(on.as_ptr(), Arc::as_ptr(line))
+                        && crate::operation::is_failure(pending.answer().as_ref());
+                }
+                Wait::Result { line: None, .. } => return false,
+                Wait::Value(lazy) => lazy,
+            };
+            let state = lazy.lock();
+            wait = match &*state {
+                State::Failed(_) | State::Refused(_) => return true,
+                State::Suspended { work, .. } => match waits_for(work) {
+                    Some(next) => next,
+                    None => return false,
+                },
+                _ => return false,
+            };
+        }
+    }
+
+    /// Adds to `demands` the call that each step set aside that the strand
+    /// waits for waits for, if it is not given yet, and not there already.
+    fn steps_waiting(&self, demands: &mut Vec<RawDemand>) {
+        if !self.line.has_pending() && !self.graph.entry_line().has_pending() {
+            return;
+        }
+        for (step, need, _) in self.awaited(true) {
+            let Err((call, settle, place, pieces)) = self.follow(Wait::Value(step)) else {
+                continue;
+            };
+            if demands.iter().any(|known| known.call == call) {
+                continue;
+            }
+            // The piece followed last is the top of the work.
+            let steps = pieces
+                .into_iter()
+                .rev()
+                .flatten()
+                .filter_map(|mark| mark.step());
+            let chain = chain_of(place, steps.chain(need.map(TraceStep::Value)));
+            demands.push(RawDemand {
+                call,
+                place,
+                chain,
+                settle,
+            });
+        }
+    }
+
+    /// Where `awaiter` is on the strand's task stack: how many tasks there
+    /// are up to it, the work above which waits for its steps. `None` if it
+    /// is not on this strand.
+    fn awaiter_at(&self, awaiter: &Awaiter) -> Option<usize> {
+        let at = match awaiter {
+            Awaiter::Run => return self.awaits_line.then_some(0),
+            Awaiter::Entry(steps) => self.tasks.iter().rposition(
+                |task| matches!(task, Task::EndEntry(entry) if Arc::ptr_eq(entry, steps)),
+            ),
+            Awaiter::Try(activation) => self.tasks.iter().rposition(|task| match task {
+                Task::TryEnd(frame) => Arc::ptr_eq(&frame.activation, activation),
+                Task::Unwinding(unwinding) => Arc::ptr_eq(&unwinding.frame.activation, activation),
+                _ => false,
+            }),
+        };
+        at.map(|at| at + 1)
+    }
+
+    /// Gives up the work above the first `at` tasks, which waits for a call
+    /// that `error`, a step's failure, overtook. Each value it was computing
+    /// fails with the error, as it is, since none of them can be computed:
+    /// a host that keeps the order never answers the call. Each `try` in
+    /// the work finishes without waiting for its steps, whose calls were
+    /// issued after the step's, and were overtaken too.
+    fn give_up(&mut self, at: usize, error: &EvalError) {
+        while self.tasks.len() > at {
+            match self.tasks.pop().expect("there are more than `at`") {
+                Task::Fill { lazy, .. } => {
+                    let waited = lazy.fail(&mut error.clone(), |_| {});
+                    self.finished(waited);
+                }
+                Task::Leave => {
+                    self.envs.pop();
+                }
+                Task::Return(_) => {
+                    self.envs.pop();
+                    self.calls -= 1;
+                }
+                Task::Restore(context) => self.context = context,
+                Task::RestoreEntry(entry) => self.entry = entry,
+                Task::Received(line, number) => {
+                    if let Some(line) = line.upgrade() {
+                        line.received(number, true);
+                    }
+                }
+                Task::TryEnd(frame) => {
+                    frame.activation.finish();
+                    drop(frame.activation.steps().take());
+                }
+                Task::Unwinding(unwinding) => {
+                    unwinding.frame.activation.finish();
+                    drop(unwinding.frame.activation.steps().take());
+                }
+                Task::EndEntry(entry) => {
+                    drop(entry.take());
+                    self.entry = Weak::new();
+                }
+                _ => {}
             }
         }
     }
@@ -4358,6 +4630,9 @@ fn rebase(tasks: &mut [Task], (values, envs, calls): (usize, usize, usize), up: 
                 frame.envs = shift(frame.envs, envs);
                 frame.calls = shift(frame.calls, calls);
             }
+            Task::Overtaking {
+                values: at_values, ..
+            } => *at_values = shift(*at_values, values),
             _ => {}
         }
     }
@@ -4732,11 +5007,13 @@ fn waits_for(work: &Strand) -> Option<Wait> {
             call,
             pending,
             place,
+            order,
             ..
         } => Some(Wait::Result {
             call: *call,
             pending: pending.clone(),
             place: *place,
+            line: order.as_ref().map(|(line, _)| line.clone()),
         }),
         _ => None,
     }
@@ -4750,11 +5027,13 @@ type FollowedTo = (CallId, Arc<Settle>, Span, Vec<Vec<Mark>>);
 enum Wait {
     /// A value, which may itself wait.
     Value(Lazy),
-    /// The result a host gives later for a call, written at `place`.
+    /// The result a host gives later for a call, written at `place`, and
+    /// the line the call is issued on, if it is ordered.
     Result {
         call: CallId,
         pending: Pending,
         place: Span,
+        line: Option<Weak<Line>>,
     },
 }
 

@@ -241,7 +241,8 @@ impl ValueIdentities {
     /// Keeps how a value was made before running work takes its recipe
     /// away: the recipe itself, holding the values it reads, so that
     /// nothing is hashed until an identity is asked for. The value's lock
-    /// is held, and no other is taken.
+    /// is held, and no other is taken, but for a host's answer, which is
+    /// hashed at once: see the lock order below.
     pub(crate) fn remember(&self, value: &Lazy, state: &mut StateGuard<'_>) {
         if !matches!(state.made(), Made::Unknown) {
             return;
@@ -301,8 +302,24 @@ impl ValueIdentities {
             // An answer a host gives is hashed now: there are few, the
             // identities of their arguments were found for the call's key,
             // and the answer, cached, should not keep its arguments.
+            //
+            // Hashing takes the lock of each argument, and of what each
+            // was made from, one at a time, while this value's is held.
+            // That cannot deadlock only because every value it reads was
+            // made before it, and so locks are taken from newer values to
+            // older ones, here and wherever a lock is held while another
+            // is taken. A value given an input made after it, as a
+            // recursive binding might be, would break that.
             State::Operation { .. } => {
-                let hash = self.walk(self.origin(value, state));
+                let recipe = self.origin(value, state);
+                #[cfg(debug_assertions)]
+                for (input, _) in &recipe.inputs {
+                    debug_assert!(
+                        input.born() < value.born(),
+                        "a value's inputs are made before it, so locks go from newer to older"
+                    );
+                }
+                let hash = self.walk(recipe);
                 *state.made() = Made::Hash(hash);
                 return;
             }

@@ -117,6 +117,14 @@ impl Steps {
         self.any.store(true, Ordering::Release);
     }
 
+    /// Every step, the first set aside first, without taking them.
+    pub(crate) fn peek(&self) -> Vec<(Lazy, Option<Span>)> {
+        if !self.any.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        self.lock().clone()
+    }
+
     /// Takes every step, the first set aside first.
     pub(crate) fn take(&self) -> Vec<(Lazy, Option<Span>)> {
         if !self.any.load(Ordering::Acquire) {
@@ -360,6 +368,9 @@ struct Cell {
     /// of its inputs', or none if it keeps none. See
     /// [`crate::value_identity`].
     depth: std::sync::atomic::AtomicU32,
+    /// See [`Lazy::born`].
+    #[cfg(debug_assertions)]
+    born: u64,
 }
 
 pub(crate) enum State {
@@ -582,7 +593,20 @@ impl Lazy {
             context,
             fails,
             depth: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(debug_assertions)]
+            born: {
+                static NEXT: AtomicU64 = AtomicU64::new(0);
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            },
         }))
+    }
+
+    /// When it was made, among the values of every graph: a value made
+    /// later has a larger number. Kept in debug builds only, to check that
+    /// locks are taken from newer values to older ones.
+    #[cfg(debug_assertions)]
+    pub(crate) fn born(&self) -> u64 {
+        self.0.born
     }
 
     /// How many recipes deep its kept recipe is.
