@@ -499,10 +499,7 @@ impl NamedTy {
             Some(family) => self.def.member_mark(family),
             None => MarkId::Distinct(self.def.mark_number()),
         };
-        Mark {
-            id,
-            shown: crate::named::shown_name(&self.def.name).into(),
-        }
+        Mark::new_checked_elsewhere(id, crate::named::shown_name(&self.def.name).into())
     }
 }
 

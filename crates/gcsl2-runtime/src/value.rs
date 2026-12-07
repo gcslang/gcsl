@@ -70,29 +70,94 @@ impl TryFrom<f64> for Value {
 }
 
 /// A value of a distinct type or an enum's member.
+///
+/// A host cannot make one: a program makes it, or a host asks the
+/// program to, with `Program::make`, which checks the declaration, its
+/// seal and the payload. A host reads one with [`Marked::mark`] and
+/// [`Marked::value`]. Its parts cannot be written:
+///
+/// ```compile_fail
+/// # fn forge(marked: &gcsl2_runtime::Marked) -> gcsl2_runtime::Marked {
+/// gcsl2_runtime::Marked {
+///     mark: marked.mark().clone(),
+///     value: gcsl2_runtime::Value::Int(0.into()),
+///     thrown: None,
+/// }
+/// # }
+/// ```
 #[derive(Clone, Debug)]
 pub struct Marked {
     /// Which type it is of.
-    pub mark: Mark,
+    pub(crate) mark: Mark,
     /// Its payload, which may be marked itself, for a distinct type of a
     /// distinct type.
-    pub value: Value,
+    pub(crate) value: Value,
     /// For an error that was thrown and caught, the failure it was thrown
     /// as, whose trace throwing it again keeps. Equality and the debug
     /// form ignore it.
-    pub thrown: Option<Arc<crate::EvalError>>,
+    pub(crate) thrown: Option<Arc<crate::EvalError>>,
+}
+
+impl Marked {
+    /// A marked value, made by the crates of GCSL that check what they
+    /// make. Not for hosts: use `Program::make`.
+    #[doc(hidden)]
+    pub fn new_checked_elsewhere(mark: Mark, value: Value) -> Self {
+        Self {
+            mark,
+            value,
+            thrown: None,
+        }
+    }
+
+    /// Which type it is of.
+    pub fn mark(&self) -> &Mark {
+        &self.mark
+    }
+
+    /// Its payload, which may be marked itself, for a distinct type of a
+    /// distinct type.
+    pub fn value(&self) -> &Value {
+        &self.value
+    }
+
+    /// Whether it is an error that was thrown and caught, which keeps the
+    /// failure it was thrown as.
+    pub fn was_thrown(&self) -> bool {
+        self.thrown.is_some()
+    }
 }
 
 /// The mark of a distinct type or an enum's member, with its name.
+///
+/// A host reads one, with [`Mark::id`] and [`Mark::shown`], and cannot
+/// make one.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Mark {
     /// Which type it is.
-    pub id: MarkId,
+    pub(crate) id: MarkId,
     /// The type's name, including the name of its module when known.
-    pub shown: Arc<str>,
+    pub(crate) shown: Arc<str>,
 }
 
 impl Mark {
+    /// A mark, made by the crates of GCSL that know the declaration it
+    /// stands for. Not for hosts.
+    #[doc(hidden)]
+    pub fn new_checked_elsewhere(id: MarkId, shown: Arc<str>) -> Self {
+        Self { id, shown }
+    }
+
+    /// Which type it is.
+    pub fn id(&self) -> &MarkId {
+        &self.id
+    }
+
+    /// The type's name, including the name of its module when known.
+    pub fn shown(&self) -> &Arc<str> {
+        &self.shown
+    }
+
     /// The type's name as the value's debug form shows it.
     pub fn display_name(&self) -> &str {
         local_type_name(&self.shown)

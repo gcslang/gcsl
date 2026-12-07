@@ -125,7 +125,14 @@ is portable, even though the read was answered by a host.
 ## Answer an operation
 
 A typed callback can give a value, return a declared error through
-`Result<T, E>` and `IntoError`, or return a pending result. Add
+`Result<T, E>` and `IntoError`, or return a pending result. When the
+program loads, the loader checks each typed binding against its `extern
+fn` declaration. Each parameter and result type says what it accepts or
+gives with a `HostType`, such as `HostType::Int` or
+`HostType::List(Box::new(HostType::String))`. To take a type of your
+own, implement `FromGcsl` and describe it the same way. A result of
+`Value` is `HostType::Unchecked`: it's checked when it's given, not
+when the program loads. Add
 `&OperationCall` as its first parameter to read the source location or
 create a pending answer. Keep the `Fulfil` from
 `OperationCall::pending` until the work is ready. It can give the answer
@@ -164,7 +171,9 @@ purity to be known at the call site.
 
 Declare a callable parameter `escaping` if the host needs to keep it.
 `OperationCall::keep` gives the host a callable it can run later. For a
-call-only parameter, run the request while its callback is active.
+call-only parameter, run the request while its callback is active, or,
+for a call that `Bindings::defer_all` recorded, until the call is
+answered.
 
 Use `Program::make` with the declaration's name and payload to make an
 unsealed distinct type or error member. For an `extern type`, bind its
@@ -181,5 +190,7 @@ needs a host answer gives a demand that locates the call in the source.
 Use `Bindings::defer_all` to combine callbacks for operations you can
 answer with pending answers for the others. `Demand::deferred_call`
 gives the arguments and operation of an unbound call for inspection.
+A callable among them that the call can only call can be run, with
+`Want::Call`, until the call is answered.
 Use `Demand::take_fulfil` to take the once-only answer token when you
 are ready to perform the call.

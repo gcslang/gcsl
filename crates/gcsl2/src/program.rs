@@ -12,8 +12,8 @@ use gcsl2_runtime::{CodeIdentities, Graph, HostData, Issue, LazyValue, RawAnswer
 use crate::request::{Answer, Call, Fulfil, Handle, Pending, Request, Want};
 use crate::session::FileChecked;
 use crate::{
-    Diagnostic, FileId, Files, IntoOperation, Jobs, MarkId, Mismatch, Need, OperationSignature,
-    Options, Order, RtType, Session, SourceMap, Span, Value,
+    Diagnostic, FileId, Files, HostType, IntoOperation, Jobs, MarkId, Mismatch, Need,
+    OperationSignature, Options, Order, RtType, Session, SourceMap, Span, Value,
 };
 
 /// The files, checker jobs and operation bindings used to load a program.
@@ -151,8 +151,8 @@ pub trait Operation: Send + Sync + 'static {
 
     /// A signature to verify when the program loads. Raw operations
     /// can leave this to the runtime's answer checks.
-    fn signature(&self, _: &HostTypes) -> Result<Option<OperationSignature>, Mismatch> {
-        Ok(None)
+    fn signature(&self) -> Option<OperationSignature> {
+        None
     }
 }
 
@@ -187,22 +187,69 @@ pub(crate) struct ProgramData {
     types: HostTypes,
 }
 
-/// The types available to a host conversion when a program loads.
+/// The program's types that a host's [`HostType`] names, when it loads.
 #[derive(Default)]
-pub struct HostTypes {
+pub(crate) struct HostTypes {
     declared: HashMap<Arc<str>, HostDeclaration>,
     external: HashMap<TypeId, Arc<str>>,
 }
 
 impl HostTypes {
     /// The runtime type of a named declaration.
-    pub fn declared(&self, name: &str) -> Option<&RtType> {
+    pub(crate) fn declared(&self, name: &str) -> Option<&RtType> {
         self.declared.get(name)?.ty.as_ref()
     }
 
-    /// The extern type bound to the Rust data type `T`.
-    pub fn external<T: HostData>(&self) -> Option<&RtType> {
-        self.declared(self.external.get(&TypeId::of::<T>())?)
+    /// The runtime type `ty` stands for in this program: `None` if it is
+    /// not to be checked when the program loads. As a result, `giving`,
+    /// a type that holds [`HostType::Unchecked`] is not checked; as an
+    /// argument, that part accepts anything.
+    pub(crate) fn resolve(&self, ty: &HostType, giving: bool) -> Result<Option<RtType>, Mismatch> {
+        if giving && ty.unchecked() {
+            return Ok(None);
+        }
+        let part = |ty: &HostType| -> Result<Arc<RtType>, Mismatch> {
+            Ok(Arc::new(self.resolve(ty, giving)?.unwrap_or(RtType::Any)))
+        };
+        Ok(Some(match ty {
+            HostType::Unchecked | HostType::Any => RtType::Any,
+            HostType::None => RtType::None,
+            HostType::Bool => RtType::Bool,
+            HostType::Int => RtType::Int,
+            HostType::Float => RtType::Float,
+            HostType::String => RtType::String,
+            HostType::Callable => RtType::AnyCallable,
+            HostType::Never => RtType::Never,
+            HostType::Empty => RtType::Object(Arc::new(gcsl2_runtime::types::RtObject {
+                fields: Vec::new(),
+                rests: Vec::new(),
+            })),
+            HostType::List(item) => RtType::List(part(item)?),
+            HostType::Optional(item) => RtType::union([(*part(item)?).clone(), RtType::None]),
+            // A map a binding accepts takes string keys; one it gives is an
+            // object whose fields are each of the type.
+            HostType::StringMap(item) if giving => {
+                RtType::Object(Arc::new(gcsl2_runtime::types::RtObject {
+                    fields: Vec::new(),
+                    rests: vec![(RtType::String, (*part(item)?).clone())],
+                }))
+            }
+            HostType::StringMap(item) => RtType::StringMap(part(item)?),
+            HostType::Extern { rust, name } => self
+                .external
+                .get(rust)
+                .and_then(|declared| self.declared(declared))
+                .cloned()
+                .ok_or_else(|| {
+                    Mismatch::new(format!(
+                        "no extern type is bound for the Rust type `{name}`"
+                    ))
+                })?,
+            HostType::Declared(name) => self
+                .declared(name)
+                .cloned()
+                .ok_or_else(|| Mismatch::new(format!("unknown type `{name}`")))?,
+        }))
     }
 }
 
@@ -395,7 +442,7 @@ impl Program {
     pub(crate) fn accepts_raw(&self, value: &Value) -> bool {
         value.is_host_value(|value| {
             let data: &dyn std::any::Any = value.data().as_ref();
-            self.0.extern_types.get(&value.mark().id) == Some(&data.type_id())
+            self.0.extern_types.get(value.mark().id()) == Some(&data.type_id())
         }) && self.0.graph.marks_fit(value)
     }
 
@@ -436,14 +483,10 @@ impl Program {
         {
             return Err(MakeError::Payload(name.to_owned()));
         }
-        Ok(Value::Marked(Arc::new(crate::Marked {
-            mark: crate::Mark {
-                id: mark.clone(),
-                shown: declaration.name.clone(),
-            },
-            value: payload,
-            thrown: None,
-        })))
+        let mark = crate::Mark::new_checked_elsewhere(mark.clone(), declaration.name.clone());
+        Ok(Value::Marked(Arc::new(
+            crate::Marked::new_checked_elsewhere(mark, payload),
+        )))
     }
 
     /// Wraps host data in the extern type bound to its Rust type.
@@ -458,11 +501,13 @@ impl Program {
             .get(&TypeId::of::<T>())
             .ok_or(MakeError::UnboundExtern)?;
         let declaration = &types.declared[name];
-        let mark = crate::Mark {
-            id: declaration.mark.clone().ok_or(MakeError::UnboundExtern)?,
-            shown: name.clone(),
-        };
-        Ok(Value::Extern(crate::ExternValue::new(mark, data)))
+        let mark = crate::Mark::new_checked_elsewhere(
+            declaration.mark.clone().ok_or(MakeError::UnboundExtern)?,
+            name.clone(),
+        );
+        Ok(Value::Extern(crate::ExternValue::new_checked_elsewhere(
+            mark, data,
+        )))
     }
 
     /// Gives a host value a handle for use as a request argument.
@@ -481,8 +526,8 @@ impl Program {
             Value::String(_) => RtType::String,
             Value::None => RtType::None,
             Value::Range(_) => RtType::Range,
-            Value::Marked(marked) => self.marked_type(&marked.mark.id),
-            Value::Extern(value) => self.marked_type(&value.mark().id),
+            Value::Marked(marked) => self.marked_type(marked.mark().id()),
+            Value::Extern(value) => self.marked_type(value.mark().id()),
             _ => RtType::Any,
         };
         Ok(self.wrap_value(value, ty))
@@ -621,19 +666,32 @@ fn bind_operations(
                 .as_ref()
                 .map_or(&[][..], |operation| operation.needs());
             if let Some(implementation) = &implementation {
-                match implementation.signature(types) {
-                    Ok(Some(signature)) => {
-                        let fits = signature.params.len() == operation.params.len()
+                let resolved = implementation.signature().map(|signature| {
+                    let params = signature
+                        .params
+                        .iter()
+                        .map(|ty| types.resolve(ty, false))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let result = types.resolve(&signature.result, true)?;
+                    let throws = types.resolve(&signature.throws, true)?;
+                    Ok::<_, Mismatch>((signature, params, result, throws))
+                });
+                match resolved.transpose() {
+                    Ok(Some((signature, params, result, throws))) => {
+                        let fits = params.len() == operation.params.len()
                             && operation
                                 .params
                                 .iter()
-                                .zip(&signature.params)
-                                .all(|(given, accepted)| ir.type_fits(given, accepted))
-                            && signature
-                                .result
+                                .zip(&params)
+                                .all(|(given, accepted)| {
+                                    accepted
+                                        .as_ref()
+                                        .is_none_or(|accepted| ir.type_fits(given, accepted))
+                                })
+                            && result
                                 .as_ref()
                                 .is_none_or(|given| ir.type_fits(given, &operation.result))
-                            && signature.throws.as_ref().is_none_or(|given| {
+                            && throws.as_ref().is_none_or(|given| {
                                 ir.type_fits(given, &RtType::union(operation.throws.clone()))
                             });
                         if !fits {
@@ -714,6 +772,10 @@ pub(crate) struct DeferredCall {
     pub(crate) place: Span,
     pub(crate) fulfil: Mutex<Option<Fulfil>>,
     pub(crate) escaping: Vec<bool>,
+    /// The lifetime of the call-only callables among its arguments: the
+    /// record's, which goes when the call is answered or its pending
+    /// result dropped (Jack's decision 3 on the review).
+    pub(crate) scope: Arc<()>,
 }
 
 impl Issue for Issuer {
@@ -746,6 +808,7 @@ impl Issue for Issuer {
                     place: raw.place(),
                     fulfil: Mutex::new(Some(fulfil)),
                     escaping: bound.escaping.clone(),
+                    scope: Arc::new(()),
                 }));
                 return RawAnswer::Pending(pending.raw);
             }

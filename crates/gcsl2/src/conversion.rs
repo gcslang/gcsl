@@ -1,15 +1,81 @@
 //! Typed host operations and conversions at the host boundary.
 
+use std::any::TypeId;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use gcsl2_runtime::types::RtObject;
-
 use crate::{
-    Answer, Callable, Failure, Float, Handle, HostData, HostTypes, Int, Need, Operation,
-    OperationCall, Pending, Program, RtType, Value, View,
+    Answer, Callable, Failure, Float, Handle, HostData, Int, Need, Operation, OperationCall,
+    Pending, Program, Value, View,
 };
+
+/// A type a typed binding accepts or gives, which the loader checks
+/// against the operation's declaration when the program loads: see
+/// [`OperationSignature`]. A declared type must fit what a binding
+/// accepts, and what it gives must fit the declared result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HostType {
+    /// Whatever comes: not checked when the program loads, only when a
+    /// value arrives. As a result or an error, anywhere in it.
+    Unchecked,
+    /// Any value.
+    Any,
+    /// `none`.
+    None,
+    /// A `Bool`.
+    Bool,
+    /// An `Int`.
+    Int,
+    /// A `Float`.
+    Float,
+    /// A `String`.
+    String,
+    /// Any callable.
+    Callable,
+    /// The empty object, `{}`.
+    Empty,
+    /// A list of this.
+    List(Box<HostType>),
+    /// This, or `none`.
+    Optional(Box<HostType>),
+    /// An object whose fields, keyed by strings, are each this.
+    StringMap(Box<HostType>),
+    /// The `extern type` the Rust data type `rust` is bound to with
+    /// [`crate::Bindings::extern_type`]; `name` is the Rust type's, for
+    /// messages.
+    Extern {
+        /// The Rust data type.
+        rust: TypeId,
+        /// Its name.
+        name: &'static str,
+    },
+    /// A type the program declares, by its `module:name`, as in
+    /// `"io:Error::Io"`.
+    Declared(&'static str),
+    /// Nothing: what an operation that cannot throw throws.
+    Never,
+}
+
+impl HostType {
+    /// The extern type bound to the Rust data type `T`.
+    pub fn of_extern<T: HostData>() -> Self {
+        Self::Extern {
+            rust: TypeId::of::<T>(),
+            name: std::any::type_name::<T>(),
+        }
+    }
+
+    /// Whether it is, or holds, [`HostType::Unchecked`].
+    pub(crate) fn unchecked(&self) -> bool {
+        match self {
+            Self::Unchecked => true,
+            Self::List(item) | Self::Optional(item) | Self::StringMap(item) => item.unchecked(),
+            _ => false,
+        }
+    }
+}
 
 /// A value cannot be converted at the host boundary.
 #[derive(Clone, Debug)]
@@ -36,7 +102,7 @@ pub trait FromGcsl: Sized {
     const NEED: Need;
 
     /// The argument type this conversion accepts.
-    fn accepts(types: &HostTypes) -> Result<RtType, Mismatch>;
+    fn accepts() -> HostType;
 
     /// Converts an argument prepared according to [`Self::NEED`].
     fn from_gcsl(handle: &Handle) -> Result<Self, Mismatch>;
@@ -45,7 +111,7 @@ pub trait FromGcsl: Sized {
 /// A result that a host function can supply.
 pub trait IntoGcsl {
     /// The result type this conversion supplies.
-    fn gives(types: &HostTypes) -> Result<RtType, Mismatch>;
+    fn gives() -> HostType;
 
     /// Converts this result in the calling program.
     fn into_gcsl(self, program: &Program) -> Result<Value, Mismatch>;
@@ -78,11 +144,13 @@ impl IntoError for Failure {
 #[derive(Debug)]
 pub struct OperationSignature {
     /// The host's parameter types.
-    pub params: Vec<RtType>,
-    /// The host's result type, if known at load.
-    pub result: Option<RtType>,
-    /// The host's error type, if known at load. `Never` means no error.
-    pub throws: Option<RtType>,
+    pub params: Vec<HostType>,
+    /// The host's result type: [`HostType::Unchecked`] if it is known only
+    /// when the binding answers.
+    pub result: HostType,
+    /// The host's error type: [`HostType::Never`] if it throws none, and
+    /// [`HostType::Unchecked`] if it is known only when it does.
+    pub throws: HostType,
 }
 
 /// A Rust function that can be bound as an operation. `Args` identifies
@@ -93,17 +161,17 @@ pub trait IntoOperation<Args> {
 }
 
 trait Reply {
-    fn result(types: &HostTypes) -> Result<Option<RtType>, Mismatch>;
-    fn throws(types: &HostTypes) -> Result<Option<RtType>, Mismatch>;
+    fn result() -> HostType;
+    fn throws() -> HostType;
     fn answer(self, program: &Program) -> Result<Answer, Mismatch>;
 }
 
 impl<T: IntoGcsl> Reply for T {
-    fn result(types: &HostTypes) -> Result<Option<RtType>, Mismatch> {
-        T::gives(types).map(Some)
+    fn result() -> HostType {
+        T::gives()
     }
-    fn throws(_: &HostTypes) -> Result<Option<RtType>, Mismatch> {
-        Ok(Some(RtType::Never))
+    fn throws() -> HostType {
+        HostType::Never
     }
     fn answer(self, program: &Program) -> Result<Answer, Mismatch> {
         self.into_gcsl(program).map(Answer::Value)
@@ -111,18 +179,11 @@ impl<T: IntoGcsl> Reply for T {
 }
 
 impl<T: IntoGcsl, E: IntoError> Reply for Result<T, E> {
-    fn result(types: &HostTypes) -> Result<Option<RtType>, Mismatch> {
-        T::gives(types).map(Some)
+    fn result() -> HostType {
+        T::gives()
     }
-    fn throws(types: &HostTypes) -> Result<Option<RtType>, Mismatch> {
-        E::error_type()
-            .map(|name| {
-                types
-                    .declared(name)
-                    .cloned()
-                    .ok_or_else(|| Mismatch::new(format!("unknown error type `{name}`")))
-            })
-            .transpose()
+    fn throws() -> HostType {
+        E::error_type().map_or(HostType::Unchecked, HostType::Declared)
     }
     fn answer(self, program: &Program) -> Result<Answer, Mismatch> {
         match self {
@@ -135,11 +196,11 @@ impl<T: IntoGcsl, E: IntoError> Reply for Result<T, E> {
 macro_rules! dynamic_reply {
     ($ty:ty, $answer:expr) => {
         impl Reply for $ty {
-            fn result(_: &HostTypes) -> Result<Option<RtType>, Mismatch> {
-                Ok(None)
+            fn result() -> HostType {
+                HostType::Unchecked
             }
-            fn throws(_: &HostTypes) -> Result<Option<RtType>, Mismatch> {
-                Ok(None)
+            fn throws() -> HostType {
+                HostType::Unchecked
             }
             fn answer(self, _: &Program) -> Result<Answer, Mismatch> {
                 Ok($answer(self))
@@ -154,7 +215,7 @@ dynamic_reply!(Answer, std::convert::identity);
 struct TypedOperation<F> {
     call: F,
     needs: &'static [Need],
-    signature: fn(&HostTypes) -> Result<OperationSignature, Mismatch>,
+    signature: fn() -> OperationSignature,
 }
 
 impl<F> Operation for TypedOperation<F>
@@ -169,8 +230,8 @@ where
         self.needs
     }
 
-    fn signature(&self, types: &HostTypes) -> Result<Option<OperationSignature>, Mismatch> {
-        (self.signature)(types).map(Some)
+    fn signature(&self) -> Option<OperationSignature> {
+        Some((self.signature)())
     }
 }
 
@@ -185,14 +246,14 @@ macro_rules! operations {
             fn into_operation(self) -> impl Operation {
                 TypedOperation {
                     call: move |call: &OperationCall<'_>| {
-                        self($($param::from_gcsl(&call.args()[$index])?),*).answer(call.program())
+                        self($($param::from_gcsl(&call.args()[$index].trusted())?),*).answer(call.program())
                     },
                     needs: &[$($param::NEED),*],
-                    signature: |types| Ok(OperationSignature {
-                        params: vec![$($param::accepts(types)?),*],
-                        result: R::result(types)?,
-                        throws: R::throws(types)?,
-                    }),
+                    signature: || OperationSignature {
+                        params: vec![$($param::accepts()),*],
+                        result: R::result(),
+                        throws: R::throws(),
+                    },
                 }
             }
         }
@@ -206,14 +267,14 @@ macro_rules! operations {
             fn into_operation(self) -> impl Operation {
                 TypedOperation {
                     call: move |call: &OperationCall<'_>| {
-                        self(call, $($param::from_gcsl(&call.args()[$index])?),*).answer(call.program())
+                        self(call, $($param::from_gcsl(&call.args()[$index].trusted())?),*).answer(call.program())
                     },
                     needs: &[$($param::NEED),*],
-                    signature: |types| Ok(OperationSignature {
-                        params: vec![$($param::accepts(types)?),*],
-                        result: R::result(types)?,
-                        throws: R::throws(types)?,
-                    }),
+                    signature: || OperationSignature {
+                        params: vec![$($param::accepts()),*],
+                        result: R::result(),
+                        throws: R::throws(),
+                    },
                 }
             }
         }
@@ -234,8 +295,8 @@ macro_rules! scalar {
     ($rust:ty, $ty:ident, $from:expr, $into:expr) => {
         impl FromGcsl for $rust {
             const NEED: Need = Need::Look;
-            fn accepts(_: &HostTypes) -> Result<RtType, Mismatch> {
-                Ok(RtType::$ty)
+            fn accepts() -> HostType {
+                HostType::$ty
             }
             fn from_gcsl(handle: &Handle) -> Result<Self, Mismatch> {
                 handle
@@ -251,8 +312,8 @@ macro_rules! scalar {
             }
         }
         impl IntoGcsl for $rust {
-            fn gives(_: &HostTypes) -> Result<RtType, Mismatch> {
-                Ok(RtType::$ty)
+            fn gives() -> HostType {
+                HostType::$ty
             }
             fn into_gcsl(self, _: &Program) -> Result<Value, Mismatch> {
                 $into(self)
@@ -328,8 +389,8 @@ scalar!(
 );
 
 impl IntoGcsl for &str {
-    fn gives(_: &HostTypes) -> Result<RtType, Mismatch> {
-        Ok(RtType::String)
+    fn gives() -> HostType {
+        HostType::String
     }
     fn into_gcsl(self, _: &Program) -> Result<Value, Mismatch> {
         Ok(Value::String(self.into()))
@@ -337,11 +398,8 @@ impl IntoGcsl for &str {
 }
 
 impl IntoGcsl for () {
-    fn gives(_: &HostTypes) -> Result<RtType, Mismatch> {
-        Ok(RtType::Object(Arc::new(RtObject {
-            fields: Vec::new(),
-            rests: Vec::new(),
-        })))
+    fn gives() -> HostType {
+        HostType::Empty
     }
     fn into_gcsl(self, _: &Program) -> Result<Value, Mismatch> {
         Ok(Value::object(std::iter::empty::<(&str, Value)>()))
@@ -350,8 +408,8 @@ impl IntoGcsl for () {
 
 impl FromGcsl for Handle {
     const NEED: Need = Need::Lazy;
-    fn accepts(_: &HostTypes) -> Result<RtType, Mismatch> {
-        Ok(RtType::Any)
+    fn accepts() -> HostType {
+        HostType::Any
     }
     fn from_gcsl(handle: &Handle) -> Result<Self, Mismatch> {
         Ok(handle.clone())
@@ -360,8 +418,8 @@ impl FromGcsl for Handle {
 
 impl FromGcsl for Callable {
     const NEED: Need = Need::Lazy;
-    fn accepts(_: &HostTypes) -> Result<RtType, Mismatch> {
-        Ok(RtType::AnyCallable)
+    fn accepts() -> HostType {
+        HostType::Callable
     }
     fn from_gcsl(handle: &Handle) -> Result<Self, Mismatch> {
         handle.callable()
@@ -370,8 +428,8 @@ impl FromGcsl for Callable {
 
 impl FromGcsl for Value {
     const NEED: Need = Need::Complete;
-    fn accepts(_: &HostTypes) -> Result<RtType, Mismatch> {
-        Ok(RtType::Any)
+    fn accepts() -> HostType {
+        HostType::Any
     }
     fn from_gcsl(handle: &Handle) -> Result<Self, Mismatch> {
         handle
@@ -381,8 +439,10 @@ impl FromGcsl for Value {
 }
 
 impl IntoGcsl for Value {
-    fn gives(_: &HostTypes) -> Result<RtType, Mismatch> {
-        Ok(RtType::Any)
+    /// Any value fits only a declared `Any`, so a `Value` is checked when
+    /// it is given, not when the program loads.
+    fn gives() -> HostType {
+        HostType::Unchecked
     }
     fn into_gcsl(self, _: &Program) -> Result<Value, Mismatch> {
         Ok(self)
@@ -391,8 +451,8 @@ impl IntoGcsl for Value {
 
 impl<T: FromGcsl> FromGcsl for Vec<T> {
     const NEED: Need = Need::Parts(&T::NEED);
-    fn accepts(types: &HostTypes) -> Result<RtType, Mismatch> {
-        Ok(RtType::List(Arc::new(T::accepts(types)?)))
+    fn accepts() -> HostType {
+        HostType::List(Box::new(T::accepts()))
     }
     fn from_gcsl(handle: &Handle) -> Result<Self, Mismatch> {
         let Some(View::List(items)) = handle.plain_view() else {
@@ -403,8 +463,8 @@ impl<T: FromGcsl> FromGcsl for Vec<T> {
 }
 
 impl<T: IntoGcsl> IntoGcsl for Vec<T> {
-    fn gives(types: &HostTypes) -> Result<RtType, Mismatch> {
-        Ok(RtType::List(Arc::new(T::gives(types)?)))
+    fn gives() -> HostType {
+        HostType::List(Box::new(T::gives()))
     }
     fn into_gcsl(self, program: &Program) -> Result<Value, Mismatch> {
         self.into_iter()
@@ -419,8 +479,8 @@ impl<T: FromGcsl> FromGcsl for Option<T> {
         Need::Lazy => Need::Look,
         need => need,
     };
-    fn accepts(types: &HostTypes) -> Result<RtType, Mismatch> {
-        Ok(RtType::union([T::accepts(types)?, RtType::None]))
+    fn accepts() -> HostType {
+        HostType::Optional(Box::new(T::accepts()))
     }
     fn from_gcsl(handle: &Handle) -> Result<Self, Mismatch> {
         if matches!(handle.value(), Some(Value::None)) {
@@ -432,25 +492,18 @@ impl<T: FromGcsl> FromGcsl for Option<T> {
 }
 
 impl<T: IntoGcsl> IntoGcsl for Option<T> {
-    fn gives(types: &HostTypes) -> Result<RtType, Mismatch> {
-        Ok(RtType::union([T::gives(types)?, RtType::None]))
+    fn gives() -> HostType {
+        HostType::Optional(Box::new(T::gives()))
     }
     fn into_gcsl(self, program: &Program) -> Result<Value, Mismatch> {
         self.map_or(Ok(Value::None), |value| value.into_gcsl(program))
     }
 }
 
-fn dictionary(ty: RtType) -> RtType {
-    RtType::Object(Arc::new(RtObject {
-        fields: Vec::new(),
-        rests: vec![(RtType::String, ty)],
-    }))
-}
-
 impl<T: FromGcsl> FromGcsl for BTreeMap<String, T> {
     const NEED: Need = Need::Parts(&T::NEED);
-    fn accepts(types: &HostTypes) -> Result<RtType, Mismatch> {
-        Ok(RtType::StringMap(Arc::new(T::accepts(types)?)))
+    fn accepts() -> HostType {
+        HostType::StringMap(Box::new(T::accepts()))
     }
     fn from_gcsl(handle: &Handle) -> Result<Self, Mismatch> {
         let Some(View::Object(fields)) = handle.plain_view() else {
@@ -469,8 +522,8 @@ impl<T: FromGcsl> FromGcsl for BTreeMap<String, T> {
 }
 
 impl<T: IntoGcsl> IntoGcsl for BTreeMap<String, T> {
-    fn gives(types: &HostTypes) -> Result<RtType, Mismatch> {
-        Ok(dictionary(T::gives(types)?))
+    fn gives() -> HostType {
+        HostType::StringMap(Box::new(T::gives()))
     }
     fn into_gcsl(self, program: &Program) -> Result<Value, Mismatch> {
         self.into_iter()
@@ -482,11 +535,8 @@ impl<T: IntoGcsl> IntoGcsl for BTreeMap<String, T> {
 
 impl<T: HostData> FromGcsl for Arc<T> {
     const NEED: Need = Need::Look;
-    fn accepts(types: &HostTypes) -> Result<RtType, Mismatch> {
-        types
-            .external::<T>()
-            .cloned()
-            .ok_or_else(|| Mismatch::new("no extern type is bound for this Rust data type"))
+    fn accepts() -> HostType {
+        HostType::of_extern::<T>()
     }
     fn from_gcsl(handle: &Handle) -> Result<Self, Mismatch> {
         let Some(View::Extern(value)) = handle.plain_view() else {
@@ -499,8 +549,8 @@ impl<T: HostData> FromGcsl for Arc<T> {
 }
 
 impl<T: HostData> IntoGcsl for Arc<T> {
-    fn gives(types: &HostTypes) -> Result<RtType, Mismatch> {
-        <Self as FromGcsl>::accepts(types)
+    fn gives() -> HostType {
+        HostType::of_extern::<T>()
     }
     fn into_gcsl(self, program: &Program) -> Result<Value, Mismatch> {
         program
