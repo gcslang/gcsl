@@ -32,17 +32,44 @@ pub trait HostData: Send + Sync + std::any::Any {
 /// It is bytes: those a host gives for its data, or a stable fingerprint
 /// of checked code or a value in a graph.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub struct Identity(Arc<[u8]>);
+pub struct Identity {
+    bytes: Arc<[u8]>,
+    portable: bool,
+}
 
 impl Identity {
-    /// The identity these bytes stand for.
+    /// The identity these bytes stand for, which is as portable as the
+    /// host that gives them makes it.
     pub fn from_bytes(bytes: &[u8]) -> Self {
-        Self(bytes.into())
+        Self {
+            bytes: bytes.into(),
+            portable: true,
+        }
+    }
+
+    /// The identity a fingerprint of code or a value stands for.
+    pub(crate) fn of_hash(hash: &crate::identity::Hash) -> Self {
+        Self {
+            bytes: hash.as_slice().into(),
+            portable: !crate::identity::is_local(hash),
+        }
     }
 
     /// The bytes it stands for.
     pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+        &self.bytes
+    }
+
+    /// Whether another load of the same program, in this process or
+    /// another, gives the same identity to the same value, so that a host
+    /// can keep it between runs. An identity that is not portable is never
+    /// equal to one another load gives: it is of a value made by ordered
+    /// code, or by code that calls an operation a host answers, which
+    /// another load can answer differently. An identity made again from
+    /// its bytes, as one kept between runs is, is portable, so it is never
+    /// equal to a local one.
+    pub fn is_portable(&self) -> bool {
+        self.portable
     }
 }
 

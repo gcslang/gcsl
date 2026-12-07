@@ -112,8 +112,8 @@ guard when all of these hold:
 1. It is not a declaration: not a field, a `let`, or a definition.
 2. It is not its block's value.
 3. It can throw, has type `Never`, or contains a guard in a branch or loop.
-4. It gives `{}`, has type `Never`, or is an `if`, `for`, `while`, or
-   `match` statement.
+4. It gives `{}`, has type `Never`, or is an `if`, `while`, or `match`
+   statement, or a `for` statement that doesn't collect a list.
 
 Guards include `assert`, a call of a function that returns `{}` and can
 throw, and a call whose result type is `Never`. The call to `stop()`
@@ -176,6 +176,21 @@ runs.
 still an error**, even if it can throw: see
 [Statements and Lines](~gcsl2/language/statements-and-lines). To check that
 an expression doesn't fail, assert something about its value.
+
+This includes a `for` that collects a list. Computing the list wouldn't run
+any of its items, so `for x in xs { check(x) }` written as a statement is
+an error. A body that gives `{}` collects nothing. An `if` without `else`
+whose branch only throws, asserts, assigns or never finishes gives `{}`,
+so this loop is a guard:
+
+```gcsl
+fn stop(): Never { abort "negative" }
+
+fn checkAll(xs: List<Int>): Int {
+    for x in xs { if x < 0 { stop() } }
+    xs.len()
+}
+```
 
 An `if` that changes a binding and can throw is a guard too, so it runs
 whether or not the binding is used after it.

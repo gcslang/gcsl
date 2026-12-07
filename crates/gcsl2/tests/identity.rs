@@ -537,3 +537,109 @@ fn values_made_by_ordered_code_alike_are_not_the_same() {
         ["Int(0)", "Int(1)", "Bool(false)", "Int(2)", "Int(3)"]
     );
 }
+
+/// Each field of the root of a file, and the root, by its identity in hex
+/// and whether it is portable, after computing it in full.
+fn value_identities(text: &str) -> Vec<String> {
+    let mut bindings = Bindings::new();
+    bindings.operation("identity:read", |call: &OperationCall<'_>| {
+        Answer::Handle(call.args()[0].clone())
+    });
+    let next = Arc::new(AtomicUsize::new(0));
+    bindings.operation("identity:tick", move |_: &OperationCall<'_>| {
+        let next = next.fetch_add(1, Ordering::Relaxed);
+        Answer::Value(Value::Int(i64::try_from(next).unwrap().into()))
+    });
+    let hosted = text.contains("extern");
+    let program = load_values(text, if hosted { bindings } else { Bindings::new() });
+    let root = request(&program, Want::Complete(program.root()));
+    let View::Object(fields) = root.view().unwrap() else {
+        panic!("an object")
+    };
+    let show = |name: &str, identity: Identity| {
+        let hex: String = identity
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        format!("{name} {hex} {}", identity.is_portable())
+    };
+    fields
+        .iter()
+        .map(|(key, value)| show(key.as_name().unwrap(), value.identity()))
+        .chain([show("root", root.identity())])
+        .collect()
+}
+
+const PURE: &str = "fn double(n: Int): Int { n * 2 }\n\
+    { doubled = double(21); list = [1 + 2, double(4)]; text = \"a{double(2)}\" }";
+
+const HOSTED: &str = "extern fn read(n: Int): Int\nextern fn tick() -> Int\n\
+    fn double(n: Int): Int { n * 2 }\nfn later(): Int { read(1) }\n\
+    let ticked = tick()\n\
+    { doubled = double(21); answered = read(5); through = later(); ordered = ticked }";
+
+#[test]
+fn a_values_identity_is_the_same_in_another_process_unless_a_host_or_order_made_it() {
+    const PROBE: &str = "GCSL2_TEST_VALUE_IDENTITY";
+    if std::env::var_os(PROBE).is_some() {
+        for line in value_identities(PURE)
+            .iter()
+            .chain(&value_identities(HOSTED))
+        {
+            println!("value identity {line}");
+        }
+        return;
+    }
+    let run = || {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_values_identity_is_the_same_in_another_process_unless_a_host_or_order_made_it",
+                "--nocapture",
+            ])
+            .env(PROBE, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("value identity "))
+            .map(|line| {
+                let mut parts = line.split(' ');
+                let name = parts.next().unwrap().to_owned();
+                let hex = parts.next().unwrap().to_owned();
+                (name, hex, parts.next() == Some("true"))
+            })
+            .collect::<Vec<_>>()
+    };
+    let (first, second) = (run(), run());
+    // The pure file's three fields and its root, then the hosted file's
+    // four and its root. Of the hosted file's, only `doubled` is portable:
+    // a value made by code a host answers, or by ordered code, is local,
+    // and so is the root of a file with either.
+    assert_eq!(first.len(), 9);
+    assert_eq!(first[4].0, "doubled");
+    for (index, (a, b)) in first.iter().zip(&second).enumerate() {
+        let expected = index < 5;
+        assert_eq!(a.2, expected, "{a:?}");
+        assert_eq!(a.0, b.0);
+        assert_eq!(a.1 == b.1, expected, "{a:?} against {b:?}");
+    }
+}
+
+#[test]
+fn a_value_made_by_code_a_host_answers_is_local_to_its_load() {
+    // Two loads in one process: the same portable identities, and local
+    // ones of their own.
+    let (first, second) = (value_identities(HOSTED), value_identities(HOSTED));
+    for (a, b) in first.iter().zip(&second) {
+        let portable = a.ends_with("true");
+        assert_eq!(a == b, portable, "{a} against {b}");
+    }
+    assert_eq!(
+        first.iter().filter(|line| line.ends_with("true")).count(),
+        1
+    );
+}

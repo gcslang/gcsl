@@ -177,6 +177,64 @@ fn invoke(stop: (): Never throws Never): Int { stop(); 7 }
 }
 
 #[test]
+fn a_loop_that_collects_written_as_a_statement_is_never_used() {
+    // Computing the list would compute none of its items, so nothing in
+    // the loop would run: the language design, section 8. The body can
+    // throw, so the message says what the loop collects, not that it has
+    // no effect.
+    let shown = failure(
+        "fn check(n: Int): Int { if n < 0 { throw \"negative\" }; n }\n\
+        fn run(xs: List<Int>): Int { for x in xs { check(x) }; 1 }\nrun([-1])",
+    );
+    assert!(
+        shown.contains("this loop collects a list that is never used"),
+        "{shown}"
+    );
+    assert!(shown.contains("`List<Int>`"), "{shown}");
+    assert!(!shown.contains("no effect"), "{shown}");
+}
+
+#[test]
+fn an_if_without_else_whose_branch_gives_nothing_makes_a_guard_loop() {
+    // An `if` without `else` gives `{}` when its branch gives `{}` or
+    // `Never` (the language design, section 7), so each loop is a guard.
+    let declarations = "fn stop(): Never { abort \"negative\" }\n";
+    for (body, error) in [
+        ("if p < 0 { throw \"negative\" }", "error: negative"),
+        ("if p < 0 { assert p >= 0 }", "assertion failed"),
+        ("if p < 0 { stop() }", "error: negative"),
+        (
+            "if p < 0 { throw \"negative\" } else if p > 9 { throw \"large\" }",
+            "error: negative",
+        ),
+    ] {
+        let text = format!(
+            "{declarations}fn check(ports: List<Int>): Int {{ for p in ports {{ {body} }}; 1 }}\n\
+            check([1, -2])"
+        );
+        let shown = failure(&text);
+        assert!(shown.contains(error), "{body}: {shown}");
+        let fine = text.replace("check([1, -2])", "check([1, 2])");
+        assert_eq!(value(&fine), "1", "{body}");
+    }
+    // A loop that only assigns in its `if` changes what it assigns.
+    assert_eq!(
+        value(
+            "fn bad(ports: List<Int>): Int { let mut n = 0; for p in ports { if p < 0 { n += 1 } }; n }\n\
+            bad([1, -2, -3])"
+        ),
+        "2"
+    );
+}
+
+#[test]
+fn an_if_without_else_whose_branch_gives_a_value_gives_it_or_none() {
+    assert_eq!(value("[if true { 1 }, if false { 1 }]"), "[1, none]");
+    let shown = failure("let x: Int = if true { 1 }\nx");
+    assert!(shown.contains("`Int | None`"), "{shown}");
+}
+
+#[test]
 fn a_call_that_gives_never_narrows_the_other_branch() {
     let text = r#"fn stop(): Never { abort "stopped" }
 fn get(value: Int?): Int {

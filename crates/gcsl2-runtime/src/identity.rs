@@ -52,9 +52,23 @@
 //! a map is walked goes into it. Every variable-length part is preceded by
 //! its length, every choice by a tag, and integers are written in a fixed
 //! width, little-endian, so that two different encodings never read the
-//! same. The first byte is the encoding's version. The hash is FNV-1a of
-//! 128 bits, written out here, so that it does not change with the Rust
-//! standard library's hashers, whose output is not promised to stay.
+//! same. The first byte is the encoding's version. The hash is BLAKE3, of
+//! 256 bits, which no one is known to be able to make collide: equal
+//! identities decide which unordered calls are shared and whether two
+//! callables are equal, so that a program or its inputs, which can choose
+//! the code and strings hashed, cannot make two things one. Its first bit
+//! is not the hash's but says whether the identity is local to one graph
+//! (see [`is_local`]), which leaves 255 bits, and collisions at about one
+//! in 2 ** 127 tries.
+//!
+//! # Code that a host answers
+//!
+//! The code identities a graph's values use (see
+//! [`CodeIdentities::for_values`]) encode each operation a host answers
+//! with a token of that graph, and are local to it: what such code gives
+//! depends on the host, which another load can answer differently. The
+//! identity of a definition (see [`CodeIdentities::new`]) is of its code
+//! alone, and never local.
 //!
 //! # What it does not yet do
 //!
@@ -83,33 +97,119 @@ use crate::value::{MarkId, Value};
 /// The version of the encoding, its first byte: a change to the encoding
 /// changes it, so that no identity of the old encoding is taken for one of
 /// the new.
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 
-/// FNV-1a, of 128 bits, of `bytes`, big-endian.
-fn fnv1a_128(bytes: &[u8]) -> [u8; 16] {
-    let mut hash = Fingerprint::new();
-    hash.write(bytes);
-    hash.finish()
+/// A fingerprint: BLAKE3, of 256 bits, whose first bit says whether it is
+/// local to the graph that made it.
+pub(crate) type Hash = [u8; 32];
+
+/// Whether `hash` is local to the graph that made it: of a value made by
+/// ordered code, or by code a host answers, which another load of the
+/// program can make differently. Such an identity is never equal to one
+/// another graph gives.
+pub(crate) fn is_local(hash: &Hash) -> bool {
+    hash[0] & 0x80 != 0
 }
 
-pub(crate) type Hash = [u8; 16];
+/// The fingerprint of `bytes`, local if `local`.
+fn hash_bytes(bytes: &[u8], local: bool) -> Hash {
+    mark(*blake3::hash(bytes).as_bytes(), local)
+}
 
-pub(crate) struct Fingerprint(u128);
+/// `hash`, with its first bit saying whether it is local.
+fn mark(mut hash: Hash, local: bool) -> Hash {
+    hash[0] = (hash[0] & 0x7f) | (u8::from(local) << 7);
+    hash
+}
+
+/// How many bytes a [`Fingerprint`] gathers before it needs a buffer on
+/// the heap: enough for a recipe with a few inputs.
+const INLINE: usize = 192;
+
+/// A fingerprint being made, written to a part at a time. The bytes are
+/// gathered and hashed at once: most are short, and a hasher that takes
+/// them as they come is two kilobytes to move about.
+pub(crate) struct Fingerprint {
+    inline: [u8; INLINE],
+    len: usize,
+    /// All the bytes, once there are more than fit inline.
+    spilled: Vec<u8>,
+    local: bool,
+}
 
 impl Fingerprint {
     pub(crate) fn new() -> Self {
-        Self(0x6c62_272e_07bb_0142_62b8_2175_6295_c58d)
-    }
-
-    pub(crate) fn write(&mut self, bytes: &[u8]) {
-        const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
-        for byte in bytes {
-            self.0 = (self.0 ^ u128::from(*byte)).wrapping_mul(PRIME);
+        Self {
+            inline: [0; INLINE],
+            len: 0,
+            spilled: Vec::new(),
+            local: false,
         }
     }
 
+    pub(crate) fn write(&mut self, bytes: &[u8]) {
+        if !self.spilled.is_empty() {
+            self.spilled.extend_from_slice(bytes);
+        } else if let Some(room) = self.inline.get_mut(self.len..self.len + bytes.len()) {
+            room.copy_from_slice(bytes);
+            self.len += bytes.len();
+        } else {
+            self.spilled.reserve(self.len + bytes.len());
+            self.spilled.extend_from_slice(&self.inline[..self.len]);
+            self.spilled.extend_from_slice(bytes);
+        }
+    }
+
+    /// Makes it local: see [`is_local`].
+    pub(crate) fn make_local(&mut self) {
+        self.local = true;
+    }
+
+    /// Writes the fingerprint of a part: local if the part's is.
+    pub(crate) fn write_hash(&mut self, hash: &Hash) {
+        self.local |= is_local(hash);
+        self.write(hash);
+    }
+
     pub(crate) fn finish(self) -> Hash {
-        self.0.to_be_bytes()
+        let bytes = if self.spilled.is_empty() {
+            &self.inline[..self.len]
+        } else {
+            &self.spilled
+        };
+        hash_bytes(bytes, self.local)
+    }
+}
+
+/// A hasher for the maps of [`Item`]s, which are a few small numbers: the
+/// standard one, built to resist chosen keys, costs more than the rest of
+/// a lookup, and these keys are the program's own.
+type Fast = std::hash::BuildHasherDefault<FastHasher>;
+
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl std::hash::Hasher for FastHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.write_u64(u64::from(*byte));
+        }
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.write_u64(u64::from(value));
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
     }
 }
 
@@ -157,7 +257,10 @@ pub struct CodeIdentities {
     /// The name of each enum, by the number its members' marks carry.
     families: HashMap<u64, Arc<str>>,
     /// The identities found that do not depend on where a search began.
-    found: HashMap<Item, [u8; 16]>,
+    found: HashMap<Item, Hash, Fast>,
+    /// For the code of a graph's values, the graph's token: see
+    /// [`CodeIdentities::for_values`].
+    token: Option<Hash>,
 }
 
 /// What is left to encode of a thing whose identity is being found, last
@@ -182,6 +285,8 @@ struct Frame {
     /// The type declarations whose meanings its encoding holds, so that a
     /// type that refers to itself is encoded once.
     types: Vec<u32>,
+    /// Whether it is local to a graph: see [`is_local`].
+    local: bool,
     /// The conversions of the program's table its encoding holds, so that
     /// a conversion that refers to itself is encoded once.
     coercions: Vec<u32>,
@@ -196,14 +301,26 @@ impl CodeIdentities {
             parents,
             marks: None,
             families: HashMap::new(),
-            found: HashMap::new(),
+            found: HashMap::default(),
+            token: None,
+        }
+    }
+
+    /// The identities of `program`'s code as a graph's values use them:
+    /// each operation a host answers is encoded with `token`, the graph's,
+    /// so that code that calls one, however deep, has an identity local to
+    /// the graph.
+    pub(crate) fn for_values(program: Arc<Program>, token: Hash) -> Self {
+        Self {
+            token: Some(token),
+            ..Self::new(program)
         }
     }
 
     /// The identity of body `body` of `fragment`, all of its code: that of
     /// a definition, if it is a function's body.
     pub fn body(&mut self, fragment: FragmentId, body: BodyId) -> Identity {
-        Identity::from_bytes(&self.body_hash(fragment, body))
+        Identity::of_hash(&self.body_hash(fragment, body))
     }
 
     pub(crate) fn body_hash(&mut self, fragment: FragmentId, body: BodyId) -> Hash {
@@ -238,9 +355,10 @@ impl CodeIdentities {
             lowest: usize::MAX,
             types: Vec::new(),
             coercions: Vec::new(),
+            local: false,
         };
         encode(self, &mut frame);
-        fnv1a_128(&frame.out)
+        hash_bytes(&frame.out, frame.local)
     }
 
     /// Each function of the program, with its name and its identity: the
@@ -316,7 +434,7 @@ impl CodeIdentities {
     /// input, which whatever runs the body gives.
     pub fn slot(&mut self, fragment: FragmentId, body: BodyId, slot: Slot) -> Option<Identity> {
         self.program.body((fragment, body)).initializer(slot)?;
-        Some(Identity::from_bytes(
+        Some(Identity::of_hash(
             &self.find(Item::Slot(fragment, body, slot)),
         ))
     }
@@ -325,17 +443,17 @@ impl CodeIdentities {
     /// has none found yet, on an explicit stack, so that code nested however
     /// deeply, or a chain of values however long, is found without
     /// recursing.
-    fn find(&mut self, item: Item) -> [u8; 16] {
+    fn find(&mut self, item: Item) -> Hash {
         if let Some(found) = self.found.get(&item) {
             return *found;
         }
         let mut stack = vec![self.frame(item)];
         // Most recipes do not descend into another item. Use an index
         // for deep searches so checking back edges stays linear.
-        let mut active: Option<HashMap<Item, usize>> = None;
+        let mut active: Option<HashMap<Item, usize, Fast>> = None;
         // The identity of a thing just found, which the frame below refers
         // to, if it was not kept.
-        let mut done: Option<(Item, [u8; 16])> = None;
+        let mut done: Option<(Item, Hash)> = None;
         loop {
             let top = stack.len() - 1;
             let Some(work) = stack[top].work.pop() else {
@@ -343,7 +461,7 @@ impl CodeIdentities {
                 if let Some(active) = &mut active {
                     active.remove(&frame.item);
                 }
-                let hash = fnv1a_128(&frame.out);
+                let hash = hash_bytes(&frame.out, frame.local);
                 // It refers to nothing found before it, so it is the same
                 // wherever a search for it begins.
                 if frame.lowest >= top {
@@ -365,9 +483,10 @@ impl CodeIdentities {
                             .filter(|(just, _)| *just == item)
                             .map(|(_, hash)| hash)
                     }) {
-                        let out = &mut stack[top].out;
-                        out.push(b'r');
-                        out.extend_from_slice(&hash);
+                        let frame = &mut stack[top];
+                        frame.local |= is_local(&hash);
+                        frame.out.push(b'r');
+                        frame.out.extend_from_slice(&hash);
                     } else if let Some(at) = match &active {
                         Some(active) => active.get(&item).copied(),
                         None => stack.iter().position(|frame| frame.item == item),
@@ -480,6 +599,7 @@ impl CodeIdentities {
             lowest: usize::MAX,
             types: Vec::new(),
             coercions: Vec::new(),
+            local: false,
         }
     }
 
@@ -1080,6 +1200,10 @@ impl CodeIdentities {
             NodeKind::Operation { op, inputs } => {
                 out.push(47);
                 self.operation(frame, program.operation(*op));
+                if let Some(token) = self.token.filter(|_| program.operation_needs_host(*op)) {
+                    frame.out.extend_from_slice(&token);
+                    frame.local = true;
+                }
                 number(&mut frame.out, inputs.len());
                 next.extend(inputs.iter().copied().map(Work::Slot));
             }
@@ -1748,15 +1872,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_hash_is_fnv_1a_of_128_bits() {
-        // The test vectors published with the algorithm.
-        assert_eq!(
-            u128::from_be_bytes(fnv1a_128(b"")),
-            0x6c62_272e_07bb_0142_62b8_2175_6295_c58d
-        );
-        assert_eq!(
-            u128::from_be_bytes(fnv1a_128(b"a")),
-            0xd228_cb69_6f1a_8caf_7891_2b70_4e4a_8964
-        );
+    fn the_hash_is_blake3_of_256_bits_with_its_first_bit_for_locality() {
+        // BLAKE3 of the empty input, as its specification gives it:
+        // af1349b9 f5f9a1a6 a0404dea 36dcc949 9bcb25c9 adc112b7 cc9a93ca
+        // e41f3262, whose first bit is set, and so cleared.
+        let empty = [
+            0xaf, 0x13, 0x49, 0xb9, 0xf5, 0xf9, 0xa1, 0xa6, 0xa0, 0x40, 0x4d, 0xea, 0x36, 0xdc,
+            0xc9, 0x49, 0x9b, 0xcb, 0x25, 0xc9, 0xad, 0xc1, 0x12, 0xb7, 0xcc, 0x9a, 0x93, 0xca,
+            0xe4, 0x1f, 0x32, 0x62,
+        ];
+        let portable = hash_bytes(b"", false);
+        assert_eq!(portable[0], 0x2f);
+        assert_eq!(portable[1..], empty[1..]);
+        assert!(!is_local(&portable));
+        let local = hash_bytes(b"", true);
+        assert_eq!(local, empty);
+        assert!(is_local(&local));
+        let mut parts = Fingerprint::new();
+        parts.write(b"");
+        assert_eq!(parts.finish(), portable);
+        let mut parts = Fingerprint::new();
+        parts.write_hash(&local);
+        assert!(is_local(&parts.finish()));
     }
 }

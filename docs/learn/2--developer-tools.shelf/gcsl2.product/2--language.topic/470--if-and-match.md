@@ -57,6 +57,13 @@ let level = if debug { 3 }
 level == none    # true
 ```
 
+But if the branch gives `{}`, or never finishes, an `if` without `else`
+gives `{}`. A branch that only throws, asserts or assigns gives `{}`, so
+an `if` written for its check is a statement like any other. In
+`for p in ports { if p < 0 { throw "negative" } }`, the loop's body gives
+`{}`, so the loop is a guard rather than a loop that collects a list: see
+[Assertions and Guards](~gcsl2/language/assertions-and-guards).
+
 Only the branch chosen is computed:
 
 ```gcsl

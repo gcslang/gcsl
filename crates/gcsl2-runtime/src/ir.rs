@@ -267,6 +267,10 @@ pub struct Body {
     shape: Option<Arc<CallShape>>,
     /// The types of positional arguments supplied by a host.
     host_params: Vec<crate::types::RtType>,
+    /// How each argument a host supplies is converted to its parameter's
+    /// type, as a call written in GCSL converts it, in the order of
+    /// `host_params`.
+    host_coercions: Vec<Option<Arc<Coercion>>>,
     /// For an instance of a lambda checked at each call, the body that
     /// stands for the lambda, whose captures it shares.
     instance_of: Option<BodyId>,
@@ -297,6 +301,13 @@ impl Body {
     pub fn host_params(&self) -> &[crate::types::RtType] {
         &self.host_params
     }
+
+    /// How each argument a host supplies is converted, as
+    /// [`Body::host_params`] lists them.
+    pub fn host_coercions(&self) -> &[Option<Arc<Coercion>>] {
+        &self.host_coercions
+    }
+
     /// The name of the definition with this body, if it has one.
     pub fn definition(&self) -> Option<Span> {
         self.definition
@@ -1472,6 +1483,9 @@ impl Fragment {
             for ty in &mut body.host_params {
                 *ty = ty.retabled(types);
             }
+            for coercion in body.host_coercions.iter_mut().flatten() {
+                *coercion = Arc::new(coercion.retabled(types, coercions));
+            }
         }
         Fragment {
             nodes,
@@ -2624,6 +2638,12 @@ impl ProgramBuilder {
     /// Records the types of positional arguments for a host call.
     pub fn set_host_params(&mut self, body: BodyId, params: Vec<crate::types::RtType>) {
         self.bodies[body.index()].host_params = params;
+    }
+
+    /// Records how each argument a host supplies to the function whose
+    /// body is `body` is converted: see [`Body::host_coercions`].
+    pub fn set_host_coercions(&mut self, body: BodyId, coercions: Vec<Option<Arc<Coercion>>>) {
+        self.bodies[body.index()].host_coercions = coercions;
     }
 
     /// Makes the current body a lambda that changes its caller's

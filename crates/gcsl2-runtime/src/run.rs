@@ -298,7 +298,11 @@ mod tests {
                         panic!("relay answers at once")
                     };
                     let argument = relay.unwrap().argument.lock().unwrap().take().unwrap();
-                    let fingerprints = [graph.identity(&entry), graph.identity(&argument)];
+                    // Each evaluation has a graph of its own, and the entry
+                    // runs an ordered call, so its identity is local to its
+                    // graph: compared by being local.
+                    let fingerprints = [graph.identity(&entry), graph.identity(&argument)]
+                        .map(|identity| identity.is_portable().then_some(identity));
                     let contents = [
                         graph.contents_identity(&entry),
                         graph.contents_identity(&argument),

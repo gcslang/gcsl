@@ -301,6 +301,34 @@ fn a_host_can_call_a_callable_with_arguments_including_rest_arguments() {
 }
 
 #[test]
+fn a_host_calls_a_callable_with_its_arguments_converted_as_gcsl_would() {
+    // As `both(1, [2], { x = 3; y = 4 })` would: integers to floats, and
+    // the object to the one field its parameter has.
+    let program = program(load(
+        Bindings::new(),
+        "fn both(a: Float, b: List<Float>, c: { x: Float }): { a: Float; b: List<Float>; c: { x: Float } } \
+        { { a = a; b = b; c = c } }\nboth",
+    ));
+    let result = drive(program.test_request(Want::Look(program.root()))).unwrap();
+    let Some(View::Callable(callable)) = result.view() else {
+        panic!("expected a callable")
+    };
+    let args = vec![
+        program.handle(1.into()).unwrap(),
+        program.handle(Value::list([2.into()])).unwrap(),
+        program
+            .handle(Value::object([
+                ("x", Value::from(3)),
+                ("y", Value::from(4)),
+            ]))
+            .unwrap(),
+    ];
+    let result = drive(program.test_request(Want::Call { callable, args }));
+    let result = drive(program.test_request(Want::Complete(result.unwrap()))).unwrap();
+    assert_eq!(show(&result), "{ a = 1.0; b = [2.0]; c = { x = 3.0 } }");
+}
+
+#[test]
 fn a_method_read_from_an_object_keeps_its_receiver_when_called() {
     let program = program(load(
         Bindings::new(),

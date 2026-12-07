@@ -8,6 +8,10 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+# The fingerprint of code and values: a collision-resistant hash. Its own
+# SIMD code hashes a short input about a quarter faster than its Rust-only
+# build (`features = ["pure"]`), which needs no C compiler.
+blake3 = "1.8.7"
 gcsl2-diagnostics = { path = "../gcsl2-diagnostics" }
 num-bigint = "0.4.6"
 num-integer = "0.1.46"

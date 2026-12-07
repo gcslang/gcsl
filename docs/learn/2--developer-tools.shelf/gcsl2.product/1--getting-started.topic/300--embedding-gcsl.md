@@ -90,8 +90,10 @@ calls enables identity queries.
 A program can import `"io"` to choose a writer explicitly. To provide
 your own `io` module, point `Files::replace_standard` at its directory
 and bind any operations it declares and uses. The loader checks the
-replacement against the bundled module's public declarations. The
-prelude and the rest of the program use the same replacement.
+replacement against the bundled module's public declarations. Each
+keeps its type, and each operation stays ordered or unordered as the
+bundled one is, though it can throw fewer errors. The prelude and the
+rest of the program use the same replacement.
 
 ## Request a value
 
@@ -114,6 +116,16 @@ has been computed. It uses the made identities of any parts, so those
 parts can be requested later without changing the fingerprint. For
 example, a compiler callback can request a source string and use its
 contents identity to reuse a compilation when the text is unchanged.
+
+Another load of the same program, in this process or another, gives
+the same identity to the same value, so a host can keep identities
+between runs. `Identity::is_portable()` says whether an identity is one
+of these. An identity isn't portable if the value was made by ordered
+code, or by code that calls an operation a host answers, since another
+load can answer differently. Such an identity is never equal to one
+that another load gives. A value a host gave is identified by its
+contents, so the contents identity of a source string that a host read
+is portable, even though the read was answered by a host.
 
 ## Answer an operation
 

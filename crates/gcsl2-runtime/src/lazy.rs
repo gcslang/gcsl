@@ -80,7 +80,6 @@ use crate::identity::Hash;
 use crate::ir::{BodyId, Coercion, FragmentId, OpId, Program, Slot, SlotRef};
 use crate::operation::{LazyValue, Need};
 use crate::value::{Function, Value};
-use crate::value_identity::Origin;
 
 /// A run of a `try`'s body: where failures in the code it runs go while
 /// it is running.
@@ -210,8 +209,9 @@ struct Cell {
     /// not contend for them. It is set before the state becomes
     /// [`State::Done`].
     done: OnceLock<Value>,
-    /// How the value was made. Kept even when the recipe is gone.
-    made: OnceLock<Origin>,
+    /// The fingerprint of how the value was made, kept before its recipe
+    /// is taken to compute it, and kept after.
+    made: OnceLock<Hash>,
     /// The contents at depths a host has actually needed to fingerprint.
     contents: OnceLock<Box<Contents>>,
     /// Where it was made, which its code runs in.
@@ -555,10 +555,8 @@ impl Lazy {
     }
 
     pub(crate) fn fingerprint(&self, need: Need) -> Option<Hash> {
-        if need == Need::Lazy
-            && let Some(Origin::Hash(hash)) = self.origin()
-        {
-            return Some(hash);
+        if need == Need::Lazy {
+            return self.origin();
         }
         self.0
             .contents
@@ -570,10 +568,8 @@ impl Lazy {
     }
 
     pub(crate) fn keep_fingerprint(&self, need: Need, hash: Hash) -> Hash {
-        if need == Need::Lazy
-            && let Origin::Hash(kept) = self.keep_origin(Origin::Hash(hash))
-        {
-            return kept;
+        if need == Need::Lazy {
+            return self.keep_origin(hash);
         }
         let mut contents = self
             .0
@@ -588,12 +584,15 @@ impl Lazy {
         hash
     }
 
-    pub(crate) fn origin(&self) -> Option<Origin> {
+    /// The fingerprint of how it was made, once it has been found.
+    pub(crate) fn origin(&self) -> Option<Hash> {
         self.0.made.get().copied()
     }
 
-    pub(crate) fn keep_origin(&self, origin: Origin) -> Origin {
-        *self.0.made.get_or_init(|| origin)
+    /// Keeps `hash` as the fingerprint of how it was made, unless one was
+    /// kept first, and gives the one kept.
+    pub(crate) fn keep_origin(&self, hash: Hash) -> Hash {
+        *self.0.made.get_or_init(|| hash)
     }
 
     /// The value, if it has been computed.
