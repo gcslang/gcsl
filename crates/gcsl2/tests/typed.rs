@@ -597,3 +597,20 @@ fn earlier_typed_cases_agree_across_eight_request_threads() {
         ),
     ]);
 }
+
+#[test]
+fn a_typed_argument_is_trusted_as_its_declaration_was_checked() {
+    // Parts of a union of objects have no type a handle can carry, but
+    // the declaration was checked against the binding when it loaded.
+    let mut bindings = Bindings::new();
+    bindings.function("test:count", |values: BTreeMap<String, Callable>| {
+        values.len() as i64
+    });
+    let program = program(load(
+        bindings,
+        "extern fn count(values: { a: () -> Int } | { b: () -> Int; c: () -> Int }): Int\n\
+        [count({ a = () => 1 }), count({ b = () => 1; c = () => 2 })]",
+    ));
+    let result = drive(program.test_request(Want::Complete(program.root())));
+    assert_eq!(show(&result.unwrap()), "[1, 2]");
+}

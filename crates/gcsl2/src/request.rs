@@ -709,6 +709,11 @@ pub struct Handle {
     ty: RtType,
     access: Option<Arc<ArgumentAccess>>,
     receiver: Option<LazyValue>,
+    /// Whether it is an argument given to a typed binding, or a part of
+    /// one, whose type the loader checked against the binding's: then a
+    /// conversion takes it as the binding expects, without asking its
+    /// type again, which a part can lack (see [`Handle::view`]).
+    trusted: bool,
 }
 
 impl fmt::Debug for Handle {
@@ -727,6 +732,24 @@ impl Handle {
             ty,
             access: None,
             receiver: None,
+            trusted: false,
+        }
+    }
+
+    /// It, as an argument given to a typed binding: see the `trusted`
+    /// field.
+    pub(crate) fn trusted(&self) -> Self {
+        Self {
+            trusted: true,
+            ..self.clone()
+        }
+    }
+
+    /// A part of it, of type `ty`: trusted if it is.
+    fn part(&self, value: LazyValue, ty: RtType) -> Self {
+        Self {
+            trusted: self.trusted,
+            ..Self::new(&self.program, value, ty)
         }
     }
 
@@ -777,7 +800,8 @@ impl Handle {
     }
 
     pub(crate) fn callable(&self) -> Result<Callable, Mismatch> {
-        if matches!(self.value().map(Value::plain), Some(Value::Function(_)))
+        if self.trusted
+            || matches!(self.value().map(Value::plain), Some(Value::Function(_)))
             || self
                 .program
                 .0
@@ -841,11 +865,7 @@ impl Handle {
                             }
                             _ => RtType::Any,
                         };
-                        Self::new(
-                            &self.program,
-                            list.lazy_item(index).expect("an item in the list"),
-                            ty,
-                        )
+                        self.part(list.lazy_item(index).expect("an item in the list"), ty)
                     })
                     .collect();
                 View::List(items)
@@ -883,7 +903,7 @@ impl Handle {
                         let value = object
                             .lazy_field(index)
                             .expect("a field in the object's shape");
-                        let mut handle = Self::new(&self.program, value, ty);
+                        let mut handle = self.part(value, ty);
                         handle.receiver = Some(self.value.clone());
                         (field.key.clone(), handle)
                     })
@@ -909,6 +929,7 @@ impl Handle {
                 };
                 let mut payload = self.program.wrap_value(marked.value().clone(), ty);
                 payload.access = self.access.clone();
+                payload.trusted = self.trusted;
                 View::Marked {
                     ty: marked.mark().clone(),
                     payload,

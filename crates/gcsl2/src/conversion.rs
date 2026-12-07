@@ -185,7 +185,7 @@ macro_rules! operations {
             fn into_operation(self) -> impl Operation {
                 TypedOperation {
                     call: move |call: &OperationCall<'_>| {
-                        self($($param::from_gcsl(&call.args()[$index])?),*).answer(call.program())
+                        self($($param::from_gcsl(&call.args()[$index].trusted())?),*).answer(call.program())
                     },
                     needs: &[$($param::NEED),*],
                     signature: |types| Ok(OperationSignature {
@@ -206,7 +206,7 @@ macro_rules! operations {
             fn into_operation(self) -> impl Operation {
                 TypedOperation {
                     call: move |call: &OperationCall<'_>| {
-                        self(call, $($param::from_gcsl(&call.args()[$index])?),*).answer(call.program())
+                        self(call, $($param::from_gcsl(&call.args()[$index].trusted())?),*).answer(call.program())
                     },
                     needs: &[$($param::NEED),*],
                     signature: |types| Ok(OperationSignature {
