@@ -1,4 +1,18 @@
 //! Fingerprints of recipes and of the contents a request has prepared.
+//!
+//! Every value computed keeps the fingerprint of how it was made, found
+//! just before its recipe is taken to compute it: from the identity of its
+//! code and the fingerprints of its inputs, which were kept the same way
+//! before it. So finding one is a hash of a few fingerprints, and the code's
+//! identity, which is found once for each piece of code and kept where any
+//! thread can read it without a lock.
+//!
+//! A fingerprint is portable unless it is local to its graph (see
+//! [`crate::identity::is_local`]): the same program loaded again, in this
+//! process or another, gives a portable fingerprint to the same value. A
+//! value made by ordered code has one of its own, and a value made by code
+//! that calls an operation a host answers has one made with the graph's
+//! token: both are local.
 
 use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,28 +26,31 @@ use crate::lazy::{Lazy, State};
 use crate::operation::Need;
 use crate::value::{Function, Mark, Value};
 
+/// The version of the encoding of values, after the tag `v`: see
+/// [`Recipe::new`].
+const VERSION: u8 = 2;
+
+/// For each body, once a slot of it has been needed, the identity of each
+/// slot's recipe: see [`ValueIdentities::recipe_code`].
+type Bodies = Box<[OnceLock<Box<[OnceLock<Hash>]>>]>;
+
 /// The program-specific part of a fingerprint is shared by its graph.
 pub(crate) struct ValueIdentities {
     program: Arc<Program>,
-    code: OnceLock<Mutex<CodeIdentities>>,
-    /// What makes the identities of values made by ordered code this
-    /// graph's alone: see [`ValueIdentities::unique`].
-    graph: [u64; 3],
-    /// How many such identities the graph has given.
+    code: Mutex<CodeIdentities>,
+    /// For each fragment, once one of its slots has been needed, its
+    /// bodies' recipes' identities.
+    recipes: Box<[OnceLock<Bodies>]>,
+    /// The graph's token: random, and local. It goes into the identity of
+    /// whatever is made by code a host answers, and of each value made by
+    /// ordered code.
+    token: Hash,
+    /// How many values made by ordered code have been given one.
     unique: AtomicU64,
 }
 
 /// How many graphs this process has made, so that each has a number.
 static GRAPHS: AtomicU64 = AtomicU64::new(0);
-
-/// Recipes without inputs can keep just their code location. Other recipes
-/// keep a fingerprint so the evaluator can release their inputs.
-#[derive(Clone, Copy)]
-pub(crate) enum Origin {
-    Entry,
-    Slot(FragmentId, BodyId, Slot),
-    Hash(Hash),
-}
 
 /// The data of a value followed by the fingerprints of its inputs or parts.
 struct Recipe {
@@ -41,6 +58,10 @@ struct Recipe {
     inputs: Vec<(Lazy, Need)>,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a recipe is read once and at once, and its fingerprint gathers inline"
+)]
 enum Source {
     Known(Hash),
     Read(Recipe),
@@ -66,7 +87,7 @@ impl Recipe {
     fn new(tag: u8) -> Self {
         let mut hash = Fingerprint::new();
         // A separate encoding from the fingerprint of checked code.
-        hash.write(&[b'v', 1, tag]);
+        hash.write(&[b'v', VERSION, tag]);
         Self {
             hash,
             inputs: Vec::new(),
@@ -107,15 +128,42 @@ impl Recipe {
 impl ValueIdentities {
     pub(crate) fn new(program: Arc<Program>) -> Self {
         let number = GRAPHS.fetch_add(1, Ordering::Relaxed);
-        // Random for each process, so that no other process's graph gives
-        // the same identities either.
+        // Random for each process, so that no other process's graph has it.
         let random = RandomState::new();
+        let mut token = Fingerprint::new();
+        token.write(b"graph");
+        for part in [number, random.hash_one(number), random.hash_one(!number)] {
+            token.write(&part.to_le_bytes());
+        }
+        token.make_local();
+        let token = token.finish();
         Self {
+            code: Mutex::new(CodeIdentities::for_values(program.clone(), token)),
+            recipes: (0..program.fragment_count())
+                .map(|_| OnceLock::new())
+                .collect(),
             program,
-            code: OnceLock::new(),
-            graph: [number, random.hash_one(number), random.hash_one(!number)],
+            token,
             unique: AtomicU64::new(0),
         }
+    }
+
+    fn code(&self) -> std::sync::MutexGuard<'_, CodeIdentities> {
+        self.code.lock().expect("code fingerprinting did not panic")
+    }
+
+    /// The identity of the code of slot `slot`'s recipe, found the first
+    /// time and then read without a lock.
+    fn recipe_code(&self, fragment: FragmentId, body: BodyId, slot: Slot) -> Hash {
+        let code = self.program.fragment(fragment);
+        let bodies = self.recipes[fragment.index()]
+            .get_or_init(|| (0..code.body_count()).map(|_| OnceLock::new()).collect());
+        let slots = bodies[body.index()].get_or_init(|| {
+            (0..code.body(body).slot_count())
+                .map(|_| OnceLock::new())
+                .collect()
+        });
+        *slots[slot.index()].get_or_init(|| self.code().recipe_hash(fragment, body, slot))
     }
 
     /// Whether the value `state` makes comes from running something
@@ -153,58 +201,42 @@ impl ValueIdentities {
             .is_none_or(|shape| shape.ordered)
     }
 
-    /// An identity no other value has: of one made by ordered code.
-    fn unique(&self) -> Origin {
+    /// An identity no other value has, local to the graph: of one made by
+    /// ordered code.
+    fn unique(&self) -> Hash {
         let mut hash = Fingerprint::new();
-        hash.write(&[b'v', 1, b'u']);
-        for part in self.graph {
-            hash.write(&part.to_le_bytes());
-        }
+        hash.write(&[b'v', VERSION, b'u']);
+        hash.write_hash(&self.token);
         let made = self.unique.fetch_add(1, Ordering::Relaxed);
         hash.write(&made.to_le_bytes());
-        Origin::Hash(hash.finish())
+        hash.finish()
     }
 
-    fn code(&self) -> std::sync::MutexGuard<'_, CodeIdentities> {
-        self.code
-            .get_or_init(|| Mutex::new(CodeIdentities::new(self.program.clone())))
-            .lock()
-            .expect("code fingerprinting did not panic")
-    }
-
-    /// Keep a value's origin before running work takes the recipe away.
+    /// Keeps a value's fingerprint before running work takes the recipe
+    /// away.
     pub(crate) fn remember(&self, value: &Lazy, state: &State) {
         if value.origin().is_some() {
             return;
         }
-        if self.ordered(state) {
-            value.keep_origin(self.unique());
-            return;
-        }
-        let origin = match state {
-            State::Entry => Origin::Entry,
-            State::Pending {
-                fragment,
-                body,
-                slot,
-                env,
-            } if env.is_empty() => Origin::Slot(*fragment, *body, *slot),
-            State::Pending {
-                fragment,
-                body,
-                slot,
-                env,
-            } => {
-                let mut recipe = self.slot_prefix(*fragment, *body, *slot, env.len());
-                for input in env {
-                    let hash = self.of(input, Need::Lazy).expect("an input has an origin");
-                    recipe.hash.write(&hash);
-                }
-                Origin::Hash(recipe.hash.finish())
+        let hash = if self.ordered(state) {
+            self.unique()
+        } else if let State::Pending {
+            fragment,
+            body,
+            slot,
+            env,
+        } = state
+        {
+            let mut recipe = self.slot_prefix(*fragment, *body, *slot, env.len());
+            for input in env {
+                let hash = self.of(input, Need::Lazy).expect("an input has an origin");
+                recipe.hash.write_hash(&hash);
             }
-            _ => Origin::Hash(self.walk(self.origin(value, state))),
+            self.walk(recipe)
+        } else {
+            self.walk(self.origin(value, state))
         };
-        value.keep_origin(origin);
+        value.keep_origin(hash);
     }
 
     pub(crate) fn of(&self, value: &Lazy, need: Need) -> Option<Hash> {
@@ -229,7 +261,7 @@ impl ValueIdentities {
                     .source(&child, need)
                     .expect("the requested part was prepared")
                 {
-                    Source::Known(hash) => current.hash.write(&hash),
+                    Source::Known(hash) => current.hash.write_hash(&hash),
                     Source::Read(recipe) => {
                         stack.push(current);
                         current = Frame::new(recipe, Some((child, need)));
@@ -244,7 +276,7 @@ impl ValueIdentities {
                     return hash;
                 };
                 current = parent;
-                current.hash.write(&hash);
+                current.hash.write_hash(&hash);
             }
         }
     }
@@ -254,30 +286,17 @@ impl ValueIdentities {
             return Some(Source::Known(hash));
         }
         if need == Need::Lazy {
-            if let Some(origin) = value.origin() {
-                return Some(self.saved(origin));
-            }
             let state = value.lock();
-            // The evaluator may have saved the recipe while we waited for its lock.
-            if let Some(origin) = value.origin() {
-                return Some(self.saved(origin));
+            // The evaluator may have kept it while we waited for its lock.
+            if let Some(hash) = value.origin() {
+                return Some(Source::Known(hash));
             }
             if self.ordered(&state) {
-                return Some(self.saved(value.keep_origin(self.unique())));
+                return Some(Source::Known(value.keep_origin(self.unique())));
             }
             Some(Source::Read(self.origin(value, &state)))
         } else {
             Some(Source::Read(self.contents(value.computed()?, need)))
-        }
-    }
-
-    fn saved(&self, origin: Origin) -> Source {
-        match origin {
-            Origin::Entry => Source::Read(self.entry()),
-            Origin::Slot(fragment, body, slot) => {
-                Source::Read(self.slot(fragment, body, slot, &[]))
-            }
-            Origin::Hash(hash) => Source::Known(hash),
         }
     }
 
@@ -290,7 +309,7 @@ impl ValueIdentities {
             return self.contents(value, Need::Look);
         }
         let mut recipe = Recipe::new(b'E');
-        recipe.hash.write(&self.code().entry_hash());
+        recipe.hash.write_hash(&self.code().entry_hash());
         recipe
     }
 
@@ -306,16 +325,8 @@ impl ValueIdentities {
         let mut recipe = Recipe::new(b'P');
         recipe
             .hash
-            .write(&self.code().recipe_hash(fragment, body, slot));
+            .write_hash(&self.recipe_code(fragment, body, slot));
         recipe.count(inputs);
-        recipe
-    }
-
-    fn slot(&self, fragment: FragmentId, body: BodyId, slot: Slot, env: &[Lazy]) -> Recipe {
-        let mut recipe = self.slot_prefix(fragment, body, slot, env.len());
-        recipe
-            .inputs
-            .extend(env.iter().cloned().map(|input| (input, Need::Lazy)));
         recipe
     }
 
@@ -327,12 +338,18 @@ impl ValueIdentities {
                 body,
                 slot,
                 env,
-            } => self.slot(*fragment, *body, *slot, env),
+            } => {
+                let mut recipe = self.slot_prefix(*fragment, *body, *slot, env.len());
+                recipe
+                    .inputs
+                    .extend(env.iter().cloned().map(|input| (input, Need::Lazy)));
+                recipe
+            }
             State::Coerce {
                 source, coercion, ..
             } => {
                 let mut recipe = Recipe::new(b'C');
-                recipe.hash.write(&self.code().coercion_hash(coercion));
+                recipe.hash.write_hash(&self.code().coercion_hash(coercion));
                 recipe.input(source.as_ref().expect("a conversion has its source"));
                 recipe
             }
@@ -352,7 +369,7 @@ impl ValueIdentities {
                 recipe.input(callable.as_ref().expect("a host call has its callable"));
                 recipe.count(args.len());
                 for (arg, ty) in args {
-                    recipe.hash.write(&self.code().type_hash(ty));
+                    recipe.hash.write_hash(&self.code().type_hash(ty));
                     recipe.input(arg);
                 }
                 recipe
@@ -366,6 +383,10 @@ impl ValueIdentities {
             State::Operation { op, args, .. } => {
                 let mut recipe = Recipe::new(b'O');
                 recipe.text(self.program.operation(*op).name.as_bytes());
+                // What the host answers can differ in another load.
+                if self.program.operation_needs_host(*op) {
+                    recipe.hash.write_hash(&self.token);
+                }
                 recipe.count(args.len());
                 for arg in args {
                     recipe.input(&arg.0);
@@ -440,7 +461,7 @@ impl ValueIdentities {
                         }
                         key => {
                             recipe.hash.write(b"v");
-                            recipe.hash.write(&self.code().key_hash(key));
+                            recipe.hash.write_hash(&self.code().key_hash(key));
                         }
                     }
                 }
@@ -454,7 +475,7 @@ impl ValueIdentities {
             }
             Value::Type(ty) => {
                 recipe.hash.write(b"t");
-                recipe.hash.write(&self.code().type_hash(ty));
+                recipe.hash.write_hash(&self.code().type_hash(ty));
             }
             Value::Extern(host) => {
                 recipe.hash.write(b"x");
@@ -468,7 +489,9 @@ impl ValueIdentities {
 
     fn function(&self, recipe: &mut Recipe, function: &Function) {
         let (fragment, body) = function.body();
-        recipe.hash.write(&self.code().body_hash(fragment, body));
+        recipe
+            .hash
+            .write_hash(&self.code().body_hash(fragment, body));
         recipe.count(function.outer().len());
         for capture in function.outer() {
             recipe.input(capture);

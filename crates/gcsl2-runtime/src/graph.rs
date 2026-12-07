@@ -348,7 +348,7 @@ impl Graph {
             .identities
             .of(&value.0, Need::Lazy)
             .expect("a value has an origin");
-        Identity::from_bytes(&hash)
+        Identity::of_hash(&hash)
     }
 
     /// The value's outer contents, with its parts by how they were made.
@@ -365,7 +365,7 @@ impl Graph {
         );
         self.identities
             .of(&value.0, Need::Look)
-            .map(|hash| Identity::from_bytes(&hash))
+            .map(|hash| Identity::of_hash(&hash))
     }
 
     /// Tests a fully computed host value against a type of this graph.
