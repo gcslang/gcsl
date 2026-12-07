@@ -224,6 +224,97 @@ impl Scope {
             .iter()
             .position(|field| &*field.name == name && !field.hidden && field.key.is_none())
     }
+
+    /// Every binding it refers to, by name or as a field's.
+    pub(crate) fn bindings(&self) -> Vec<BindingId> {
+        let mut found: Vec<BindingId> = self.names.values().copied().collect();
+        found.extend(
+            self.private
+                .values()
+                .flat_map(|names| names.values().copied()),
+        );
+        found.extend(self.declared.iter().copied());
+        for field in &self.fields {
+            found.extend(field.binding);
+            if let Source::Binding(id) = field.source {
+                found.push(id);
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
+    /// Every slot it holds itself: of its spreads, and of its fields whose
+    /// keys are computed.
+    pub(crate) fn slots(&self) -> Vec<SlotAt> {
+        let mut found: Vec<SlotAt> = self
+            .spreads
+            .iter()
+            .filter_map(|spread| spread.slot)
+            .collect();
+        for item in &self.dynamic {
+            if let DynamicItem::Entry { key, value, .. } = item {
+                found.extend(key.iter().chain(value).copied());
+            }
+        }
+        found
+    }
+
+    /// Whether a type it holds names a lambda checked at each call, whose
+    /// instances only the computation that made it can check.
+    pub(crate) fn mentions_lambda(&self) -> bool {
+        self.fields.iter().any(|field| field.ty.mentions_lambda())
+            || self.dynamic.iter().any(|item| match item {
+                DynamicItem::Entry {
+                    key_ty, value_ty, ..
+                } => key_ty.mentions_lambda() || value_ty.mentions_lambda(),
+                DynamicItem::Spread { .. } => false,
+            })
+            || self.open_vars.iter().any(Ty::mentions_lambda)
+            || self.open_fields.iter().any(|(_, ty)| ty.mentions_lambda())
+            || self
+                .open_keyed
+                .iter()
+                .chain(&self.open_rests)
+                .any(|(key, value)| key.mentions_lambda() || value.mentions_lambda())
+    }
+
+    /// It, with each binding it refers to given by `binding`, and each slot
+    /// it holds by `slot`.
+    pub(crate) fn mapped(
+        mut self,
+        binding: &dyn Fn(BindingId) -> BindingId,
+        slot: &dyn Fn(SlotAt) -> SlotAt,
+    ) -> Self {
+        for id in self.names.values_mut() {
+            *id = binding(*id);
+        }
+        for names in self.private.values_mut() {
+            for id in names.values_mut() {
+                *id = binding(*id);
+            }
+        }
+        for id in &mut self.declared {
+            *id = binding(*id);
+        }
+        for field in &mut self.fields {
+            field.binding = field.binding.map(binding);
+            if let Source::Binding(id) = &mut field.source {
+                *id = binding(*id);
+            }
+        }
+        for spread in &mut self.spreads {
+            spread.slot = spread.slot.map(slot);
+        }
+        for item in &mut self.dynamic {
+            if let DynamicItem::Entry { key, value, .. } = item {
+                *key = key.map(slot);
+                *value = value.map(slot);
+            }
+        }
+        self
+    }
 }
 
 /// What a block's object holds that the checker cannot list.

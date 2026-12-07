@@ -409,6 +409,7 @@ impl Session {
                 prelude: (prelude_file, prelude),
                 analyze,
             },
+            Some(loaded.entry),
             &mut phases,
         );
         let checked = declared.check_program(loaded.entry, loaded.file, Some(&answers));
@@ -469,6 +470,7 @@ impl Session {
                     prelude: (prelude_file, prelude),
                     analyze,
                 },
+                None,
                 &mut phases,
             );
             let (found, learned) = declared.analyze_units(&loaded.units, Some(&answers));
@@ -483,10 +485,7 @@ impl Session {
     }
 }
 
-type CheckedRequest = (
-    Arc<gcsl2_check::Declared>,
-    std::collections::HashMap<gcsl2_check::Definition, Arc<gcsl2_check::CheckedDefinition>>,
-);
+type CheckedRequest = (Arc<gcsl2_check::Declared>, gcsl2_check::ProgramAnswers);
 
 /// A file's program, loaded and checked: what
 /// [`Session::file_checked`] gives.

@@ -890,12 +890,26 @@ impl Checker<'_> {
         if self.units[id.index()].progress != Progress::Unchecked {
             return;
         }
-        if self.answering {
-            // Answering for one definition, which needs a unit's
-            // statements: see `Declared::check_definition`.
+        if self.answering && self.answering_unit != Some(id) {
+            // Answering for one definition, or for another unit's
+            // statements, which needs this unit's: see
+            // `Declared::check_definition`.
             self.unanswerable = true;
             return;
         }
+        // The answer for its statements, if they were checked alone, which
+        // the file run's are not, since only the program makes its value.
+        let entry = self.entry_file.is_some_and(|file| {
+            self.modules
+                .unit(id)
+                .files
+                .iter()
+                .any(|unit_file| unit_file.file == file)
+        });
+        let answer = match self.answers {
+            Some(answers) if !self.answering && !entry => answers.unit(id).ok().flatten(),
+            _ => None,
+        };
         self.units[id.index()].progress = Progress::Checking;
         // So that checking it on trial, as part of a loop's body, can be
         // undone.
@@ -910,6 +924,15 @@ impl Checker<'_> {
         let suspended = self.suspend(id);
         let entered = self.enter_chain(id);
         self.file_scope = self.scopes.scopes.len() - 1;
+        if let Some(answer) = answer {
+            let guards = self.take_unit(id, &answer);
+            self.leave_chain(entered);
+            self.resume(suspended);
+            let state = &mut self.units[id.index()];
+            state.progress = Progress::Checked;
+            state.guards = guards;
+            return;
+        }
         let statements = self
             .found_statements
             .get_mut(id.index())
@@ -941,6 +964,126 @@ impl Checker<'_> {
         let state = &mut self.units[id.index()];
         state.progress = Progress::Checked;
         state.guards = guards;
+    }
+
+    /// Takes unit `id`'s statements from `answer`, checked alone, rather
+    /// than checking them, where checking them would: its chain is entered
+    /// and its fragment's root open. It ends as checking them would have
+    /// left it. Each binding they made is made in this computation's table,
+    /// with a version of its own; each slot of the answer's part that the
+    /// unit's scope, guards or main lines hold is a slot of the unit's
+    /// root, whose value is the answer's, read through a global, which the
+    /// program is linked with; and the definitions its computation checked
+    /// are taken from theirs, or checked, as checking the statements would
+    /// have. Gives the unit's guards.
+    pub(crate) fn take_unit(
+        &mut self,
+        id: UnitId,
+        answer: &Arc<crate::CheckedUnit>,
+    ) -> Vec<SlotAt> {
+        let span = self.unit_span(id);
+        let mut slots: HashMap<gcsl2_runtime::ir::Slot, SlotAt> = HashMap::new();
+        for &(slot, fails, step) in &answer.slots {
+            let global = self.builder.external_global();
+            self.linked_units.insert(global, (Arc::clone(answer), slot));
+            let node = self.add(gcsl2_runtime::ir::NodeKind::Global(global), span);
+            self.builder.set_fails(node, fails);
+            let at = self.slot(node);
+            if step {
+                self.builder.set_step(at.body, at.slot);
+            }
+            slots.insert(slot, at);
+        }
+        let slot = |at: SlotAt| slots[&at.slot];
+        let threshold = answer.threshold;
+        let mut made: HashMap<BindingId, BindingId> = HashMap::new();
+        for (old, info) in &answer.bindings {
+            let mut info = info.clone();
+            info.current.slot = info.current.slot.map(slot);
+            info.current.seq = self.next_seq;
+            self.next_seq += 1;
+            if old.0 < threshold {
+                // One of the program's, as a definition's, whose value its
+                // statement gave: with how this computation used it too.
+                let before = &self.scopes.bindings[old.0];
+                info.read |= before.read;
+                info.assigned |= before.assigned;
+                info.current.read |= before.current.read;
+                self.scopes.bindings[old.0] = info;
+                continue;
+            }
+            made.insert(*old, BindingId(self.scopes.bindings.len()));
+            self.scopes.bindings.push(info);
+        }
+        let binding = |old: BindingId| {
+            if old.0 < threshold { old } else { made[&old] }
+        };
+        for new in made.values() {
+            let info = &mut self.scopes.bindings[new.0];
+            info.call_only = info.call_only.map(binding);
+        }
+        let scope = answer.scope.clone().mapped(&binding, &slot);
+        *self
+            .scopes
+            .scopes
+            .last_mut()
+            .expect("the unit's chain is entered") = scope;
+        self.units[id.index()].exports = answer.exports.iter().copied().map(binding).collect();
+        for (file, line) in &answer.lines {
+            let line = crate::steps::FileLine {
+                slots: line.slots.iter().copied().map(slot).collect(),
+                first: line.first,
+            };
+            self.file_lines.insert(*file, line);
+        }
+        // What it reports, and how it used the program's bindings.
+        let reported_too_deep = self.too_deep;
+        self.too_deep |= answer.too_deep.is_some();
+        for (index, diagnostic) in answer.diagnostics.iter().enumerate() {
+            if reported_too_deep && answer.too_deep == Some(index) {
+                continue;
+            }
+            self.report(diagnostic.clone());
+        }
+        for &(id, read, assigned, current_read) in &answer.flags {
+            let info = &mut self.scopes.bindings[id.0];
+            info.read |= read;
+            info.assigned |= assigned;
+            info.current.read |= current_read;
+        }
+        self.excused.extend(answer.excused.iter().copied());
+        self.extern_uses
+            .extend(answer.externs.iter().map(|found| (None, found.clone())));
+        for (mention, at) in &answer.mentions {
+            self.mentions.entry(*mention).or_insert(*at);
+        }
+        for &other in &answer.checked {
+            if matches!(
+                self.defs[other.0].state,
+                crate::function::DefState::Unchecked
+            ) {
+                self.ensure_checked(other, None);
+            }
+        }
+        let guards = answer.guards.iter().copied().map(slot).collect();
+        // The units checking its statements in place would have checked.
+        for &unit in &answer.reached {
+            self.check_unit(unit);
+        }
+        guards
+    }
+
+    /// Notes that checking in place would have checked unit `unit`'s
+    /// statements here, which a computation that answers for another
+    /// unit's does not: the program checks them where it takes that
+    /// answer, so that what it reports is the same.
+    fn reach(&mut self, unit: UnitId) {
+        if self.answering_unit.is_some()
+            && self.units[unit.index()].progress == Progress::Unchecked
+            && !self.reached.contains(&unit)
+        {
+            self.reached.push(unit);
+        }
     }
 
     /// Unit `id`'s statements, each with the file it is in, in the order
@@ -1060,6 +1203,17 @@ impl Checker<'_> {
                     // is declared as, whatever its statements do. One its
                     // bindings bind, publicly or privately, only they make.
                     if declared {
+                        // What another unit's `export` shares is given its
+                        // value as that unit's object is made, which its
+                        // progress decides.
+                        if self.answering_unit.is_some()
+                            && let Some(&binding) = self.scopes.scopes[position].names.get(name)
+                            && self.imported.get(&binding).is_some()
+                        {
+                            self.unanswerable = true;
+                            break;
+                        }
+                        self.reach(unit);
                         break;
                     }
                     if state.public.contains_key(name) || self.unit_binds(unit, name) {
@@ -1449,6 +1603,7 @@ impl Checker<'_> {
                     self.unanswerable = true;
                     return None;
                 }
+                self.reach(unit);
             } else if check {
                 self.check_unit(unit);
             }

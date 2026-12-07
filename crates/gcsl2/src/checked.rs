@@ -18,6 +18,11 @@
 //!   may use, found from its syntax: see
 //!   [`gcsl2_check::Declared::callees`].
 //!
+//! - [`UnitStatements`]: a unit's top-level statements, checked alone, as
+//!   the program would check them where it first reads the unit: see
+//!   [`gcsl2_check::Declared::check_unit_statements`]. The program takes
+//!   the answer rather than checking them again, except the file run's,
+//!   which only the program can give its value.
 //! - [`DefinitionGroups`] and [`CheckGroup`]: definitions that use each
 //!   other, by their callees, checked together in one computation, in the
 //!   order they are declared, so that what each throws is the group's
@@ -50,7 +55,10 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 
-use gcsl2_check::{Answers, CheckedDefinition, Declared, Definition, Modules, Stopped};
+use gcsl2_check::{
+    Answers, CheckedDefinition, CheckedUnit, Declared, Definition, Modules, ProgramAnswers,
+    Stopped, UnitId,
+};
 use gcsl2_diagnostics::FileId;
 use gcsl2_engine::{CutShort, Cx, Cycle, Input, Jobs, Question};
 use gcsl2_syntax::Parse;
@@ -452,8 +460,22 @@ pub(crate) fn declare_and_answer(
     front: &mut Front,
     jobs: &dyn Jobs,
     loaded: Loaded,
+    entry: Option<UnitId>,
     phases: &mut Phases,
-) -> (Arc<Declared>, HashMap<Definition, Arc<CheckedDefinition>>) {
+) -> (Arc<Declared>, ProgramAnswers) {
+    // A request that records what checking learns, for tools, checks
+    // every unit where it is read: see `Declared::check_unit_statements`.
+    let units: Vec<UnitStatements> = if loaded.analyze {
+        Vec::new()
+    } else {
+        loaded
+            .modules
+            .units()
+            .map(|(unit, _)| unit)
+            .filter(|unit| Some(*unit) != entry)
+            .map(UnitStatements)
+            .collect()
+    };
     front.set(&Program, Some(Arc::new(loaded)));
     let declared = front.ask(&ProgramDeclared);
     phases.end(front.env(), "declaring");
@@ -466,13 +488,55 @@ pub(crate) fn declare_and_answer(
     front.ask(&DefinitionGroups);
     let questions: Vec<CheckDefinition> = definitions.into_iter().map(CheckDefinition).collect();
     let answers = front.ask_all(jobs, &questions);
-    let answers: HashMap<Definition, Arc<CheckedDefinition>> = questions
+    let definitions = questions
         .into_iter()
         .zip(answers)
         .filter_map(|(question, answer)| Some((question.0, answer?)))
         .collect();
     phases.end(front.env(), "definitions");
-    (declared, answers)
+    let answers = front.ask_all(jobs, &units);
+    let units = units
+        .into_iter()
+        .zip(answers)
+        .filter_map(|(question, answer)| Some((question.0, answer?)))
+        .collect();
+    phases.end(front.env(), "units");
+    (declared, ProgramAnswers { definitions, units })
+}
+
+/// A unit's top-level statements, checked alone, from what the program
+/// declares: see [`Declared::check_unit_statements`]. Its answer is what
+/// checking them leaves, or nothing if they cannot be checked alone yet.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct UnitStatements(pub(crate) UnitId);
+
+impl Question<Env> for UnitStatements {
+    type Answer = Option<Arc<CheckedUnit>>;
+
+    /// As [`CheckDefinition`]'s, for it checks code as one does.
+    const WEIGHT: usize = 96;
+
+    fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
+        computing::<Self>(cx);
+        let declared = cx.ask(&ProgramDeclared)?;
+        let callees = Callees {
+            cx,
+            cut: Cell::new(None),
+        };
+        match declared.check_unit_statements(self.0, Some(&callees)) {
+            Ok(answer) => Ok(answer.map(Arc::new)),
+            Err(Stopped) => Err(callees
+                .cut
+                .get()
+                .expect("checking stops only when an ask is cut short")),
+        }
+    }
+
+    /// Units whose statements need each other: checked in place, as
+    /// before.
+    fn recover(&self, _: &Cycle) -> Self::Answer {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -797,6 +861,28 @@ mod tests {
                 assert_eq!(shown(found), expected);
             }
         }
+    }
+
+    #[test]
+    fn a_units_statements_are_answered_unless_they_need_another_units() {
+        let front = front();
+        let answered = |path: &str| {
+            let file = front
+                .env()
+                .file(&crate::files::Source::Path(std::path::PathBuf::from(path)));
+            let loaded = front.ask(&Program).expect("the program is given");
+            let unit = loaded
+                .modules
+                .unit_of(file)
+                .expect("a file of the module is in a unit");
+            front.ask(&super::UnitStatements(unit))
+        };
+        // Its own values, and the definitions it declares.
+        let lib = answered("/proj/lib/maths.gcsl").expect("`lib` is answered");
+        assert!(lib.diagnostics.is_empty(), "{lib:?}");
+        assert!(answered("/proj/mod.gcsl").is_some());
+        // `reads` reads a field of `lib`, which only its statements make.
+        assert!(answered("/proj/app/main.gcsl").is_none());
     }
 
     #[test]

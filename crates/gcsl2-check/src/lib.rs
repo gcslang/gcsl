@@ -591,6 +591,258 @@ impl Declared {
     }
 }
 
+impl Declared {
+    /// Checks unit `unit`'s top-level statements alone, from what the
+    /// program declares, with state of its own, as checking the program
+    /// checks them where it first reads the unit, and gives what that
+    /// leaves: see [`CheckedUnit`]. A computation that checks the program
+    /// takes it rather than checking the unit again. Each top-level
+    /// definition the statements use is taken from `answers`.
+    ///
+    /// `Ok(None)` if it cannot be checked alone yet: if its statements read
+    /// a name another unit's statements make; if they check a definition
+    /// that cannot be checked alone, as [`check_definition`] says; or if the
+    /// program records what checking learns, for tools, which checks every
+    /// unit where it is read.
+    ///
+    /// [`check_definition`]: Self::check_definition
+    ///
+    /// # Errors
+    ///
+    /// [`Stopped`] if `answers` stopped giving answers.
+    pub fn check_unit_statements(
+        self: &Arc<Self>,
+        unit: UnitId,
+        answers: Option<&dyn Answers>,
+    ) -> Result<Option<CheckedUnit>, Stopped> {
+        if self.facts.is_some() {
+            return Ok(None);
+        }
+        let mut checker = Checker::over(self, None, true);
+        checker.answers = answers;
+        // Its fragment is the computation's own, built apart.
+        checker.units[unit.index()].root = gcsl2_runtime::ir::BodyId::ROOT;
+        checker.answering_unit = Some(unit);
+        checker.check_unit(unit);
+        if checker.stopped {
+            return Err(Stopped);
+        }
+        if checker.unanswerable {
+            return Ok(None);
+        }
+        let scope = checker.units[unit.index()]
+            .scope
+            .clone()
+            .expect("a unit's scope is kept once it is checked");
+        let threshold = self.bindings.len();
+        // Its own bindings, and those of the program's its statements gave a
+        // value, as a definition's is given one where its statement is.
+        let changed: std::collections::HashSet<usize> = checker
+            .scopes
+            .bindings
+            .changed()
+            .map(|(index, _)| index)
+            .collect();
+        let bindings: Vec<(BindingId, block::BindingInfo)> = scope
+            .bindings()
+            .into_iter()
+            .filter(|id| id.0 >= threshold || changed.contains(&id.0))
+            .map(|id| (id, checker.scopes.bindings[id.0].clone()))
+            .collect();
+        if scope.mentions_lambda()
+            || bindings.iter().any(|(_, info)| {
+                info.declared.mentions_lambda() || info.current.ty.mentions_lambda()
+            })
+        {
+            // Step 11 of `docs/design/checker-on-the-engine.md`: its
+            // instances only this computation can check.
+            return Ok(None);
+        }
+        let guards = checker.units[unit.index()].guards.clone();
+        let exports = checker.units[unit.index()].exports.clone();
+        let files: Vec<FileId> = self
+            .modules
+            .unit(unit)
+            .files
+            .iter()
+            .map(|file| file.file)
+            .collect();
+        let mut lines: Vec<(FileId, steps::FileLine)> = checker
+            .file_lines
+            .iter()
+            .filter(|(file, _)| files.contains(file))
+            .map(|(file, line)| (*file, line.clone()))
+            .collect();
+        lines.sort_by_key(|(file, _)| file.index());
+        // Every root slot the program reads, each once.
+        let mut held: Vec<SlotAt> = scope.slots();
+        held.extend(bindings.iter().filter_map(|(_, info)| info.current.slot));
+        held.extend(guards.iter().copied());
+        held.extend(
+            lines
+                .iter()
+                .flat_map(|(_, line)| line.slots.iter().copied()),
+        );
+        let mut slots: Vec<(Slot, bool, bool)> = Vec::new();
+        for slot in held {
+            debug_assert_eq!(
+                slot.body,
+                gcsl2_runtime::ir::BodyId::ROOT,
+                "what a unit's statements leave is of its root"
+            );
+            if !slots.iter().any(|(other, ..)| *other == slot.slot) {
+                let fails = checker.builder.slot_fails(slot.body, slot.slot);
+                let step = checker.builder.slot_is_step(slot.body, slot.slot);
+                slots.push((slot.slot, fails, step));
+            }
+        }
+        // The definition each of its globals reads, in the order made.
+        let links: Vec<Definition> = checker
+            .builder
+            .external_globals()
+            .into_iter()
+            .map(|global| Definition(checker.linked[&global].0.0))
+            .collect();
+        let part = if slots.is_empty() {
+            None
+        } else {
+            let root = checker.builder.add(
+                NodeKind::Const(gcsl2_runtime::Value::None),
+                Span::new(
+                    files.first().copied().unwrap_or(self.file),
+                    Default::default(),
+                ),
+            );
+            std::mem::take(&mut checker.builder)
+                .finish_apart(root)
+                .map(Arc::new)
+        };
+        let types = std::mem::take(&mut checker.rt_decls);
+        let mut coercions = std::mem::take(&mut checker.recursive_coercions);
+        coercions.sort_by_key(|(_, index)| *index);
+        let coercions: Vec<Ty> = coercions.into_iter().map(|(ty, _)| ty).collect();
+        let operations = checker.operation_places();
+        let too_deep = checker.too_deep && !self.too_deep;
+        let flags = checker
+            .scopes
+            .bindings
+            .changed()
+            .filter(|(index, _)| *index < threshold)
+            .map(|(index, binding)| {
+                (
+                    BindingId(index),
+                    binding.read,
+                    binding.assigned,
+                    binding.current.read,
+                )
+            })
+            .collect();
+        let externs = checker.extern_uses[self.extern_uses.len()..]
+            .iter()
+            .filter(|(definition, _)| definition.is_none())
+            .map(|(_, found)| found.clone())
+            .collect();
+        let mut mentions: Vec<((FileId, FileId), Span)> =
+            std::mem::take(&mut checker.mentions).into_iter().collect();
+        mentions.sort_by_key(|((from, to), _)| (from.index(), to.index()));
+        let mut diagnostics = Vec::new();
+        let mut too_deep_at = None;
+        let reported_in = std::mem::take(&mut checker.reported_in);
+        for (diagnostic, reported_in) in std::mem::take(&mut checker.diagnostics)
+            .into_iter()
+            .zip(reported_in)
+            .skip(self.diagnostics.len())
+        {
+            if reported_in.is_some() {
+                continue;
+            }
+            if too_deep && diagnostic.message == TOO_DEEP {
+                too_deep_at = Some(diagnostics.len());
+            }
+            diagnostics.push(diagnostic);
+        }
+        Ok(Some(CheckedUnit {
+            diagnostics,
+            too_deep: too_deep_at,
+            part,
+            links,
+            types,
+            coercions,
+            operations,
+            scope,
+            bindings,
+            threshold,
+            slots,
+            guards,
+            exports,
+            lines,
+            externs,
+            mentions,
+            flags,
+            excused: checker.excused.iter().copied().collect(),
+            checked: std::mem::take(&mut checker.checked_top_level),
+            reached: std::mem::take(&mut checker.reached),
+            _meanings: Arc::new(std::mem::take(&mut checker.type_defs)),
+        }))
+    }
+}
+
+/// A unit's top-level statements, checked alone: what checking them where
+/// the program first reads the unit leaves, which a computation that
+/// checks the program takes rather than checking them again. See
+/// [`Declared::check_unit_statements`].
+pub struct CheckedUnit {
+    /// The problems found in its statements, in the order found, without
+    /// those of the definitions they checked, which are those definitions'.
+    pub diagnostics: Vec<Diagnostic>,
+    /// Which of them says that an expression is nested too deeply to check,
+    /// which a program reports once.
+    too_deep: Option<usize>,
+    /// Its code, a fragment whose root's slots are its top-level values,
+    /// guards and steps; none if no slot is read.
+    part: Option<Arc<gcsl2_runtime::ir::Part>>,
+    /// The top-level definition each of its part's globals reads.
+    links: Vec<Definition>,
+    /// What is at each place of its part's own tables: see
+    /// [`CheckedDefinition`].
+    types: Vec<Arc<ty::TypeDef>>,
+    coercions: Vec<Ty>,
+    operations: Vec<Span>,
+    /// Its scope, as checking left it, its bindings numbered in the
+    /// computation: those from `threshold` on are its own. `bindings` holds
+    /// those, and those of the program's that its statements changed.
+    scope: block::Scope,
+    bindings: Vec<(BindingId, block::BindingInfo)>,
+    threshold: usize,
+    /// Each slot of its part's root that its scope, guards or lines hold,
+    /// with whether it can fail and whether it is a step.
+    slots: Vec<(Slot, bool, bool)>,
+    guards: Vec<SlotAt>,
+    exports: Vec<BindingId>,
+    /// Each of its files' main lines: see [`steps`].
+    lines: Vec<(FileId, steps::FileLine)>,
+    externs: Vec<ExternUse>,
+    mentions: Vec<((FileId, FileId), Span)>,
+    /// How its statements used the program's bindings.
+    flags: Vec<(BindingId, bool, bool, bool)>,
+    excused: Vec<Span>,
+    /// The top-level definitions its computation checked, which a program
+    /// that takes it takes, or checks, too.
+    checked: Vec<function::DefId>,
+    /// The units whose statements checking it in place would have checked,
+    /// which a program that takes it checks too.
+    reached: Vec<UnitId>,
+    _meanings: Arc<ty::Meanings>,
+}
+
+impl std::fmt::Debug for CheckedUnit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CheckedUnit")
+            .field("diagnostics", &self.diagnostics)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Where a computation finds the answers for a program's top-level
 /// definitions, each checked alone, so that it takes them rather than
 /// checking them again: a computation that checks the program, or one
@@ -606,6 +858,38 @@ pub trait Answers {
     /// would go beyond the engine's depth budget must: it then checks no
     /// more definitions, and gives no answer.
     fn answer(&self, definition: Definition) -> Result<Option<Arc<CheckedDefinition>>, Stopped>;
+
+    /// The answer for unit `unit`'s top-level statements, if it has one:
+    /// `None` if they cannot be checked alone, which the computation then
+    /// checks itself. See [`Declared::check_unit_statements`].
+    ///
+    /// # Errors
+    ///
+    /// [`Stopped`], as for [`answer`](Self::answer).
+    fn unit(&self, unit: UnitId) -> Result<Option<Arc<CheckedUnit>>, Stopped> {
+        let _ = unit;
+        Ok(None)
+    }
+}
+
+/// The answers a request found for a program: each top-level
+/// definition's, and each unit's statements'.
+#[derive(Default)]
+pub struct ProgramAnswers {
+    /// Each top-level definition's answer, of those that have one.
+    pub definitions: HashMap<Definition, Arc<CheckedDefinition>>,
+    /// Each unit's statements' answer, of those that have one.
+    pub units: HashMap<UnitId, Arc<CheckedUnit>>,
+}
+
+impl Answers for ProgramAnswers {
+    fn answer(&self, definition: Definition) -> Result<Option<Arc<CheckedDefinition>>, Stopped> {
+        Ok(self.definitions.get(&definition).cloned())
+    }
+
+    fn unit(&self, unit: UnitId) -> Result<Option<Arc<CheckedUnit>>, Stopped> {
+        Ok(self.units.get(&unit).cloned())
+    }
 }
 
 impl Answers for HashMap<Definition, Arc<CheckedDefinition>> {
@@ -733,6 +1017,14 @@ impl CheckedDefinition {
 /// an answer then keeps its builder, which holds far more than the
 /// fragment, and a run of 3,000 directories took 40 MB more and was
 /// slower, for 2% less time checking the module on one thread.
+/// What is at each place of a part's own tables, which a program that
+/// links the part puts in its own: see [`Checker::retabled`].
+struct Tables<'a> {
+    types: &'a [Arc<ty::TypeDef>],
+    coercions: &'a [Ty],
+    operations: &'a [Span],
+}
+
 struct Body {
     slot: Slot,
     /// Its fragment, which the other definitions of its group share.
@@ -782,29 +1074,48 @@ impl Checker<'_> {
                 // definitions it took from theirs through the program's
                 // globals of them.
                 let externals = self.builder.external_globals();
-                let links: Vec<Box<[gcsl2_runtime::ir::GlobalId]>> = externals
-                    .iter()
-                    .map(|global| {
-                        let answer = Arc::clone(&self.linked[global].1);
-                        answer
-                            .links
-                            .iter()
-                            .map(|definition| self.def_global(function::DefId(definition.0)))
-                            .collect()
-                    })
-                    .collect();
                 let mut linked = Vec::with_capacity(externals.len());
-                for (global, links) in externals.into_iter().zip(links) {
-                    let answer = Arc::clone(&self.linked[&global].1);
-                    let body = answer
-                        .body
-                        .as_ref()
-                        .expect("a definition read through a global has a body");
-                    linked.push(gcsl2_runtime::ir::Linked {
-                        fragment: self.retabled(&answer, body),
-                        slot: body.slot,
-                        links,
-                    });
+                for global in externals {
+                    let link = if let Some((_, answer)) = self.linked.get(&global) {
+                        let answer = Arc::clone(answer);
+                        let body = answer
+                            .body
+                            .as_ref()
+                            .expect("a definition read through a global has a body");
+                        let tables = Tables {
+                            types: &answer.types,
+                            coercions: &answer.coercions,
+                            operations: &answer.operations,
+                        };
+                        let links = self.part_links(&answer.links);
+                        gcsl2_runtime::ir::Linked {
+                            fragment: self.retabled(&tables, &body.part),
+                            slot: body.slot,
+                            links,
+                        }
+                    } else {
+                        let (answer, slot) = self
+                            .linked_units
+                            .get(&global)
+                            .cloned()
+                            .expect("a global built apart reads an answer");
+                        let part = answer
+                            .part
+                            .as_ref()
+                            .expect("a unit's answer whose slot is read has a part");
+                        let tables = Tables {
+                            types: &answer.types,
+                            coercions: &answer.coercions,
+                            operations: &answer.operations,
+                        };
+                        let links = self.part_links(&answer.links);
+                        gcsl2_runtime::ir::Linked {
+                            fragment: self.retabled(&tables, part),
+                            slot,
+                            links,
+                        }
+                    };
+                    linked.push(link);
                 }
                 if let Some(ty) = self.rt_type(&typed.ty, &HashMap::new()) {
                     root_type = ty;
@@ -869,9 +1180,10 @@ impl Checker<'_> {
         })
     }
 
-    /// The fragment of `body`, `answer`'s, to link into the program: its
-    /// own, shared, unless its code refers to tables of its own, which it
-    /// then refers to the program's instead of. Each type declaration and
+    /// The fragment of `part`, an answer's, whose own tables are
+    /// `tables`, to link into the program: its own, shared, unless its code
+    /// refers to tables of its own, which it then refers to the program's
+    /// instead of. A part two answers share is renumbered once. Each type declaration and
     /// conversion of its tables is put in the program's, where it is
     /// found by what it is, so that a type is at one place in the
     /// program's table however many fragments use it, as types as values
@@ -879,35 +1191,40 @@ impl Checker<'_> {
     /// written, so that identical calls of it are one call.
     fn retabled(
         &mut self,
-        answer: &CheckedDefinition,
-        body: &Body,
+        tables: &Tables<'_>,
+        part: &Arc<gcsl2_runtime::ir::Part>,
     ) -> Arc<gcsl2_runtime::ir::Fragment> {
-        if !body.part.uses_tables() {
-            return Arc::clone(body.part.fragment());
+        if !part.uses_tables() {
+            return Arc::clone(part.fragment());
         }
-        let key = Arc::as_ptr(body.part.fragment());
+        let key = Arc::as_ptr(part.fragment());
         if let Some(fragment) = self.retabled.get(&key) {
             return Arc::clone(fragment);
         }
-        let types: Vec<u32> = answer.types.iter().map(|def| self.rt_def(def)).collect();
-        let coercions: Vec<u32> = answer
+        let types: Vec<u32> = tables.types.iter().map(|def| self.rt_def(def)).collect();
+        let coercions: Vec<u32> = tables
             .coercions
             .iter()
             .map(|ty| self.recursive_coercion(ty))
             .collect();
-        let operations: Vec<u32> = answer
+        let operations: Vec<u32> = tables
             .operations
             .iter()
-            .zip(body.part.operations())
+            .zip(part.operations())
             .map(|(place, operation)| self.linked_operation(*place, operation, &types))
             .collect();
-        let fragment = Arc::new(
-            body.part
-                .fragment()
-                .retabled(&types, &coercions, &operations),
-        );
+        let fragment = Arc::new(part.fragment().retabled(&types, &coercions, &operations));
         self.retabled.insert(key, Arc::clone(&fragment));
         fragment
+    }
+
+    /// The program's global of each of `links`, the definitions a part's
+    /// globals read, in order.
+    fn part_links(&mut self, links: &[Definition]) -> Box<[gcsl2_runtime::ir::GlobalId]> {
+        links
+            .iter()
+            .map(|definition| self.def_global(function::DefId(definition.0)))
+            .collect()
     }
 
     /// Checks `units`, as [`Declared::check_units`] does.
@@ -1082,8 +1399,11 @@ impl Checker<'_> {
             stopped: false,
             declared_defs: 0,
             checked_top_level: Vec::new(),
+            answering_unit: None,
+            reached: Vec::new(),
             group: Vec::new(),
             retabled: HashMap::new(),
+            linked_units: HashMap::new(),
             recorder: record.then(Box::default),
         };
         checker.scopes.file = Some(file);
@@ -1325,8 +1645,11 @@ impl Checker<'_> {
             stopped: false,
             declared_defs: declared.defs.len(),
             checked_top_level: Vec::new(),
+            answering_unit: None,
+            reached: Vec::new(),
             group: Vec::new(),
             retabled: HashMap::new(),
+            linked_units: HashMap::new(),
             recorder: declared.facts.is_some().then(Box::default),
         }
     }
@@ -1801,6 +2124,13 @@ pub(crate) struct Checker<'a> {
     /// The top-level definitions an answering computation has checked, in
     /// the order they were finished.
     checked_top_level: Vec<function::DefId>,
+    /// The unit whose statements an answering computation answers for, if
+    /// it does: see [`Declared::check_unit_statements`].
+    answering_unit: Option<UnitId>,
+    /// The units such a computation read a declared name of without
+    /// checking their statements, which checking in place would have, in
+    /// the order first read: see [`Checker::reach`].
+    reached: Vec<UnitId>,
     /// The definitions of the group an answering computation answers for,
     /// if it answers for more than one: each is checked here, never taken
     /// from an answer. See [`Declared::check_group`].
@@ -1809,6 +2139,9 @@ pub(crate) struct Checker<'a> {
     /// links it, so that a part shared by a group's answers is one
     /// fragment of the program: see [`Checker::retabled`].
     retabled: HashMap<*const gcsl2_runtime::ir::Fragment, Arc<gcsl2_runtime::ir::Fragment>>,
+    /// The part of a unit's answer, and its slot, that each global made
+    /// for it reads: see [`Checker::take_unit`].
+    linked_units: HashMap<gcsl2_runtime::ir::GlobalId, (Arc<CheckedUnit>, Slot)>,
     /// What it learns, if it records it: see [`facts`].
     recorder: Option<Box<facts::Recorder>>,
 }
