@@ -313,6 +313,38 @@ fn a_standard_replacement_must_keep_the_standard_signatures() {
 }
 
 #[test]
+fn a_standard_replacement_must_keep_its_traits_members_as_they_are() {
+    // An unordered `write` would refuse the ordered methods that code
+    // written for the standard `io` implements it with.
+    let source = REPLACEMENT_IO
+        .replace(
+            "fn write(text: String) -> {} }",
+            "fn write(text: String): {} }",
+        )
+        .replace("-> {} throws Error::Io", ": {} throws Error::Io");
+    let files = MemoryHost::new()
+        .with_file("/replacement/mod.gcsl", source)
+        .with_standard_replacement("io", "/replacement");
+    let loaded = Program::load_text(
+        Load {
+            files: Arc::new(files),
+            ..load(Bindings::nothing())
+        },
+        "input.gcsls",
+        "import \"io\"\nio",
+    );
+    assert!(loaded.program.is_none());
+    assert!(
+        loaded
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("replacement") && d.message.contains("Writer")),
+        "{:?}",
+        loaded.diagnostics
+    );
+}
+
+#[test]
 fn a_host_module_named_io_must_be_declared_a_replacement() {
     let files = MemoryHost::new()
         .with_file("/local/mod.gcsl", "n = 7")
@@ -763,6 +795,59 @@ fn a_late_error_reports_overtaken_calls_to_the_original_request() {
     assert!(finished(&mut first).is_err());
     assert_eq!(first.overtaken(), [later]);
     assert!(first.overtaken().is_empty());
+}
+
+#[test]
+fn a_late_handle_that_fails_reports_overtaken_calls() {
+    let pending = Arc::new(Mutex::new(None));
+    let answer = pending.clone();
+    let mut bindings = Bindings::new();
+    bindings.operation("test:read", move |call: &OperationCall<'_>| {
+        let (pending, fulfil) = call.pending();
+        *answer.lock().unwrap() = Some((fulfil, call.args()[0].clone()));
+        Answer::Pending(pending)
+    });
+    bindings.operation("test:write", |_: &OperationCall<'_>| Answer::Value(int(0)));
+    let text = "fn boom(n: Int): Int { [n][n] }\nextern fn read(n: Int) -> Int\n\
+        extern fn write() -> Int\nread(boom(3))\nwrite()\n1";
+    let program = program(Program::load_text(load(bindings), "input.gcsls", text));
+    let mut request = program.test_request(Want::Look(program.root()));
+    waiting(&mut request);
+    let (fulfil, failing) = pending.lock().unwrap().take().unwrap();
+    // The call's result is its argument, whose computation fails.
+    fulfil.handle(failing);
+    assert!(finished(&mut request).is_err());
+    assert_eq!(request.overtaken().len(), 1);
+}
+
+#[test]
+fn a_marked_value_whose_payload_is_not_its_types_is_refused() {
+    // Two programs number their types alike, so a value of one's `Box`
+    // carries the mark of the other's, whose payload is a string.
+    let kept = Arc::new(Mutex::new(None));
+    let keep = kept.clone();
+    let mut bindings = Bindings::new();
+    bindings.function("test:give", move |value: Value| -> i64 {
+        *keep.lock().unwrap() = Some(value);
+        0
+    });
+    let declare = "extern fn give(b: Box): Int\n";
+    let first = program(Program::load_text(
+        load(bindings),
+        "input.gcsls",
+        &format!("type Box = distinct {{ v: Int }}\n{declare}give(Box{{ v = 80 }})"),
+    ));
+    finished(&mut first.test_request(Want::Complete(first.root()))).unwrap();
+    let boxed = kept.lock().unwrap().take().unwrap();
+    let second = program(Program::load_text(
+        load(Bindings::nothing()),
+        "input.gcsls",
+        &format!(
+            "type Box = distinct {{ v: String }}\n{declare}fn shout(b: Box): Int {{ b.v.len() }}\nshout"
+        ),
+    ));
+    assert!(second.handle(boxed.clone()).is_err());
+    assert!(first.handle(boxed).is_ok());
 }
 
 #[test]

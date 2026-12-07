@@ -106,6 +106,9 @@ gives the fields as handles. Request only the fields you need.
 
 `Handle::identity()` gives a fingerprint of how a value was made. It
 works before a request and gives the same answer after evaluation.
+A value made by ordered code, such as the result of an ordered call,
+has a fingerprint of its own, because running the same code again can
+give a different value.
 `Handle::contents_identity()` gives a fingerprint once the outer value
 has been computed. It uses the made identities of any parts, so those
 parts can be requested later without changing the fingerprint. For

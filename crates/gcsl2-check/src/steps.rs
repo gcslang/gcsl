@@ -154,6 +154,9 @@ impl Checker<'_> {
             ));
             return false;
         };
+        // Its value is made by running something ordered, so the code and
+        // inputs that make it do not identify it.
+        self.builder.set_step(slot.body, slot.slot);
         if scope.discard || (scope.planned && self.plan_guard(true, slot)) {
             return true;
         }

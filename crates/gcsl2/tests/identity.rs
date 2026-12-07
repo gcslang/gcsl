@@ -496,3 +496,44 @@ fn definitions_that_call_each_other_have_the_same_identities_whichever_is_found_
     let fact = "fn fact(n: Int): Int { if n <= 1 { 1 } else { n * fact(n - 1) } }\nfact(5)";
     assert_eq!(identity(fact, "fact", 0), identity(fact, "fact", 2));
 }
+
+/// Bindings in which each call of the ordered `identity:tick` gives the
+/// next number, and the unordered `identity:relay` gives back its argument.
+fn ticking() -> Bindings {
+    let next = Arc::new(AtomicUsize::new(0));
+    let mut bindings = Bindings::new();
+    bindings.operation("identity:tick", move |_: &OperationCall<'_>| {
+        let next = next.fetch_add(1, Ordering::Relaxed);
+        Answer::Value(Value::Int(i64::try_from(next).unwrap().into()))
+    });
+    bindings.operation("identity:relay", |call: &OperationCall<'_>| {
+        Answer::Handle(call.args()[0].clone())
+    });
+    bindings
+}
+
+#[test]
+fn values_made_by_ordered_code_alike_are_not_the_same() {
+    // Each `next()` runs the same code with the same inputs, and reads a
+    // different number: neither the unordered call nor `==` may take one
+    // for the other.
+    let program = load_values(
+        "extern fn tick() -> Int\nextern fn relay(n: Int): Int\n\
+        fn next() -> Int { tick() }\nfn later() -> (): Int { let n = tick()\n() => n }\n\
+        let a = next()\nlet b = next()\nlet f = later()\nlet g = later()\n\
+        [relay(a), relay(b), f == g, f(), g()]",
+        ticking(),
+    );
+    let root = request(&program, Want::Complete(program.root()));
+    let View::List(items) = root.view().unwrap() else {
+        panic!("a list")
+    };
+    let shown: Vec<String> = items
+        .iter()
+        .map(|item| format!("{:?}", item.view().unwrap()))
+        .collect();
+    assert_eq!(
+        shown,
+        ["Int(0)", "Int(1)", "Bool(false)", "Int(2)", "Int(3)"]
+    );
+}

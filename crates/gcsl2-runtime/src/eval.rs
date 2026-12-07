@@ -309,6 +309,10 @@ enum Task {
     Force(Lazy),
     /// Check an answer given as a handle after its own value is known.
     TestHandleAnswer(OpId, Span),
+    /// Record on the line that issued it that the pending result of ordered
+    /// call number `u64`, given as a handle, was received: failed if a
+    /// failure unwinds past this, and not if this is reached.
+    Received(Weak<Line>, u64),
     /// Calls the callable on the value stack with arguments from a host.
     CallFromHost(Vec<(Lazy, RtType)>, Span),
     /// Starts a host call after checking its argument types.
@@ -1166,6 +1170,13 @@ impl<'p> Machine<'p> {
                 }
                 Task::Restore(context) => self.context = context,
                 Task::RestoreEntry(entry) => self.entry = entry,
+                // The handle given as the call's result failed, and so did
+                // the call: it overtook the calls issued after it.
+                Task::Received(line, number) => {
+                    if let Some(line) = line.upgrade() {
+                        line.received(number, true);
+                    }
+                }
                 Task::EndEntry(entry) => {
                     if !error.is_abort()
                         && let steps = entry.take()
@@ -1541,6 +1552,11 @@ impl<'p> Machine<'p> {
                 let value = self.pop();
                 self.test_answer(op, place, Given::Value(value))?;
             }
+            Task::Received(line, number) => {
+                if let Some(line) = line.upgrade() {
+                    line.received(number, false);
+                }
+            }
             Task::CallFromHost(args, place) => self.call_from_host(args, place)?,
             Task::StartHostCall(call) => {
                 if !boolean(self.pop()) {
@@ -1570,12 +1586,14 @@ impl<'p> Machine<'p> {
             } => match pending.answer() {
                 Some(given) => {
                     // A different run can take this work up. Report the
-                    // failure on the line that issued the call.
-                    if let Some((line, number)) = order
-                        && let Some(line) = line.upgrade()
-                    {
-                        let failed = !matches!(given, Given::Value(_) | Given::Handle(_));
-                        line.received(number, failed);
+                    // failure on the line that issued the call. Whether a
+                    // handle fails is known once its value is computed.
+                    if let Some((line, number)) = order {
+                        if matches!(given, Given::Handle(_)) {
+                            self.tasks.push(Task::Received(line, number));
+                        } else if let Some(line) = line.upgrade() {
+                            line.received(number, !matches!(given, Given::Value(_)));
+                        }
                     }
                     self.received_answer(call, op, place, given)?;
                 }
@@ -4226,6 +4244,7 @@ impl Machine<'_> {
             match task {
                 Task::Fill { step: true, .. } => return Some(at),
                 Task::Receive { .. }
+                | Task::Received(..)
                 | Task::Restore(_)
                 | Task::RestoreEntry(_)
                 | Task::Fill { .. } => {}

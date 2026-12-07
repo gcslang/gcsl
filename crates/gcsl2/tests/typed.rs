@@ -229,6 +229,21 @@ fn a_typed_map_rejects_declared_fields_of_the_wrong_type_or_key() {
 }
 
 #[test]
+fn a_typed_map_of_callables_takes_fields_its_type_gives_by_their_key() {
+    // The fields are not computed, so their type comes from the map's.
+    let mut bindings = Bindings::new();
+    bindings.function("test:count", |values: BTreeMap<String, Callable>| {
+        values.len() as i64
+    });
+    let program = program(load(
+        bindings,
+        "extern fn count(values: { [String]: () -> Int }): Int\ncount({ a = () => 1 })",
+    ));
+    let result = drive(program.test_request(Want::Complete(program.root())));
+    assert_eq!(show(&result.unwrap()), "1");
+}
+
+#[test]
 fn constructing_distinct_and_error_values_checks_the_payload_and_seal() {
     let program = program(load(
         Bindings::new(),

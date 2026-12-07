@@ -373,6 +373,51 @@ impl Graph {
         eval::check_value(self, value, ty)
     }
 
+    /// Whether each marked value in `value`, fully computed, which a host
+    /// gives, carries a mark this program declares, with a payload of the
+    /// type declared for it. Code relies on a mark's payload having its
+    /// type, and a mark from another program, or one made by hand, can
+    /// carry another.
+    pub fn marks_fit(&self, value: &Value) -> bool {
+        use crate::types::TypeDefKind;
+        use crate::value::MarkId;
+
+        let mut values = vec![value];
+        while let Some(value) = values.pop() {
+            match value {
+                Value::Marked(marked) => {
+                    let id = &marked.mark.id;
+                    let declared = self.program.type_defs().iter().find(|def| {
+                        matches!(&def.kind,
+                            TypeDefKind::Distinct(mark) | TypeDefKind::Member { mark, .. }
+                            if mark == id)
+                    });
+                    let fits = match (declared, id) {
+                        (Some(def), _) => self.check_value(marked.value.clone(), def.target.clone()),
+                        // A member made by constructing it, with no
+                        // declaration: of an enum this program declares.
+                        (None, MarkId::Member { family, .. }) => {
+                            self.program.type_defs().iter().any(|def| {
+                                matches!(def.kind, TypeDefKind::Enum(declared) if declared == *family)
+                            })
+                        }
+                        (None, MarkId::Distinct(_)) => false,
+                    };
+                    if !fits {
+                        return false;
+                    }
+                    values.push(&marked.value);
+                }
+                Value::Object(object) => {
+                    values.extend(object.fields().iter().filter_map(Lazy::computed));
+                }
+                Value::List(list) => values.extend(list.items().iter().filter_map(Lazy::computed)),
+                _ => {}
+            }
+        }
+        true
+    }
+
     pub(crate) fn retain_value(&self, value: Lazy) -> Arc<RetainedAnswer> {
         let key = CallId::new();
         let target = value.downgrade();

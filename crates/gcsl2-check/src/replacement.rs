@@ -196,11 +196,16 @@ impl Checker<'_> {
             b.members.iter().any(|given| {
                 member.name == given.name
                     && (member.default.is_none() || given.default.is_some())
+                    // A member is a requirement on implementations as well
+                    // as a promise to callers, so it must stay the same:
+                    // one that became unordered refuses ordered methods.
                     && member
                         .ty
                         .as_ref()
                         .zip(given.ty.as_ref())
-                        .is_some_and(|(a, b)| member_types.function(a, b))
+                        .is_some_and(|(a, b)| {
+                            member_types.function(a, b) && member_types.reversed().function(b, a)
+                        })
             })
         }) && b.members.iter().all(|given| {
             given.default.is_some() || a.members.iter().any(|member| member.name == given.name)
