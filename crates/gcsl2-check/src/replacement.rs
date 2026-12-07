@@ -287,7 +287,10 @@ impl Correspondence {
         let Some(types) = self.with_vars(&a.type_params, &b.type_params) else {
             return false;
         };
-        (a.ordered || !b.ordered)
+        // Ordered stays ordered and unordered unordered: an unordered call
+        // of `{}` written as a statement is never used, and an ordered one
+        // runs where it is written (Jack's decision 7 on the review).
+        a.ordered == b.ordered
             && a.params.len() == b.params.len()
             && a.params.iter().zip(&b.params).all(|(a, b)| {
                 a.name == b.name

@@ -90,8 +90,10 @@ calls enables identity queries.
 A program can import `"io"` to choose a writer explicitly. To provide
 your own `io` module, point `Files::replace_standard` at its directory
 and bind any operations it declares and uses. The loader checks the
-replacement against the bundled module's public declarations. The
-prelude and the rest of the program use the same replacement.
+replacement against the bundled module's public declarations. Each
+keeps its type, and each operation stays ordered or unordered as the
+bundled one is, though it can throw fewer errors. The prelude and the
+rest of the program use the same replacement.
 
 ## Request a value
 

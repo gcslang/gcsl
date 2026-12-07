@@ -275,7 +275,7 @@ fn a_standard_replacement_may_strengthen_an_operation() {
     let files = MemoryHost::new()
         .with_file(
             "/replacement/mod.gcsl",
-            REPLACEMENT_IO.replace("-> {} throws Error::Io", ": {}"),
+            REPLACEMENT_IO.replace("-> {} throws Error::Io", "-> {}"),
         )
         .with_standard_replacement("io", "/replacement");
     let mut bindings = Bindings::standard_with_writers(io::sink(), io::sink());
@@ -286,10 +286,39 @@ fn a_standard_replacement_may_strengthen_an_operation() {
             ..load(bindings)
         },
         "input.gcsls",
-        "import \"io\"\nfn log(): {} { io.stdout.write(\"message\") }\nlog()",
+        "import \"io\"\nfn log() -> {} { io.stdout.write(\"message\") }\nlog()",
     );
     let program = program(loaded);
     finished(&mut program.test_request(Want::Complete(program.root()))).unwrap();
+}
+
+#[test]
+fn a_standard_replacement_keeps_an_operation_ordered_or_unordered() {
+    // An unordered `write` would make `io.stdout.write("hi")`, written as
+    // a statement, a value never used.
+    let files = MemoryHost::new()
+        .with_file(
+            "/replacement/mod.gcsl",
+            REPLACEMENT_IO.replace("-> {} throws Error::Io", ": {} throws Error::Io"),
+        )
+        .with_standard_replacement("io", "/replacement");
+    let loaded = Program::load_text(
+        Load {
+            files: Arc::new(files),
+            ..load(Bindings::nothing())
+        },
+        "input.gcsls",
+        "import \"io\"\nio",
+    );
+    assert!(loaded.program.is_none());
+    assert!(
+        loaded
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("replacement") && d.message.contains("Handle.write")),
+        "{:?}",
+        loaded.diagnostics
+    );
 }
 
 #[test]
