@@ -866,13 +866,26 @@ impl Handle {
                     .iter()
                     .enumerate()
                     .map(|(index, field)| {
+                        // A field the type does not list has the type its
+                        // rests give a key of its kind: a string, for a name.
+                        let named = field.key.as_name().is_some();
+                        let ir = self.program.0.graph.program();
                         let ty = match &ty {
                             RtType::Object(ty) => ty
                                 .fields
                                 .iter()
                                 .find(|(key, _, _)| key.same(&field.key))
                                 .map(|(_, _, ty)| ty.clone())
+                                .or_else(|| {
+                                    ty.rests
+                                        .iter()
+                                        .find(|(key, _)| {
+                                            named && ir.type_fits(&RtType::String, key)
+                                        })
+                                        .map(|(_, ty)| ty.clone())
+                                })
                                 .unwrap_or(RtType::Any),
+                            RtType::StringMap(item) if named => (**item).clone(),
                             _ => RtType::Any,
                         };
                         let value = object
