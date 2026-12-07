@@ -898,19 +898,19 @@ impl Handle {
                     RtType::Named(named)
                         if matches!(&ir.type_def(named.def).kind,
                             TypeDefKind::Distinct(mark) | TypeDefKind::Member { mark, .. }
-                            if *mark == marked.mark.id) =>
+                            if mark == marked.mark().id()) =>
                     {
                         ir.payload(&named)
                     }
-                    RtType::Implicit(member) if member.mark == marked.mark.id => {
+                    RtType::Implicit(member) if &member.mark == marked.mark().id() => {
                         member.payload.clone()
                     }
                     _ => RtType::Any,
                 };
-                let mut payload = self.program.wrap_value(marked.value.clone(), ty);
+                let mut payload = self.program.wrap_value(marked.value().clone(), ty);
                 payload.access = self.access.clone();
                 View::Marked {
-                    ty: marked.mark.clone(),
+                    ty: marked.mark().clone(),
                     payload,
                 }
             }

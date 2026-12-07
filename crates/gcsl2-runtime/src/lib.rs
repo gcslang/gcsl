@@ -514,7 +514,7 @@ mod tests {
 
     /// A value of the `extern type` `Thing`, declared with the number 7.
     fn thing(number: u64) -> Value {
-        Value::Extern(ExternValue::new(
+        Value::Extern(ExternValue::new_checked_elsewhere(
             Mark {
                 id: MarkId::Distinct(7),
                 shown: "Thing".into(),

@@ -235,7 +235,7 @@ impl Checker<'_> {
                 def.kind,
                 crate::DefKind::Extern | crate::DefKind::Distinct | crate::DefKind::Member { .. }
             )
-            .then(|| named.mark().id);
+            .then(|| named.mark().id().clone());
             let ty = if lower && def.params.is_empty() && mark.is_some() {
                 self.rt_type(&Ty::Named(Arc::new(named)), &HashMap::new())
             } else {

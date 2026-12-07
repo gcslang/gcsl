@@ -92,8 +92,12 @@ struct ExternData {
 }
 
 impl ExternValue {
-    /// A value of the `extern type` that `mark` names, holding `data`.
-    pub fn new(mark: Mark, data: Arc<dyn HostData>) -> Self {
+    /// A value of the `extern type` that `mark` names, holding `data`,
+    /// made by the crates of GCSL that check what they make. Not for
+    /// hosts: use `Program::wrap`, which checks that the Rust type is the
+    /// one bound to the declaration.
+    #[doc(hidden)]
+    pub fn new_checked_elsewhere(mark: Mark, data: Arc<dyn HostData>) -> Self {
         let identity = data.identity();
         Self(Arc::new(ExternData {
             mark,

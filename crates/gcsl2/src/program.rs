@@ -395,7 +395,7 @@ impl Program {
     pub(crate) fn accepts_raw(&self, value: &Value) -> bool {
         value.is_host_value(|value| {
             let data: &dyn std::any::Any = value.data().as_ref();
-            self.0.extern_types.get(&value.mark().id) == Some(&data.type_id())
+            self.0.extern_types.get(value.mark().id()) == Some(&data.type_id())
         }) && self.0.graph.marks_fit(value)
     }
 
@@ -436,14 +436,10 @@ impl Program {
         {
             return Err(MakeError::Payload(name.to_owned()));
         }
-        Ok(Value::Marked(Arc::new(crate::Marked {
-            mark: crate::Mark {
-                id: mark.clone(),
-                shown: declaration.name.clone(),
-            },
-            value: payload,
-            thrown: None,
-        })))
+        let mark = crate::Mark::new_checked_elsewhere(mark.clone(), declaration.name.clone());
+        Ok(Value::Marked(Arc::new(
+            crate::Marked::new_checked_elsewhere(mark, payload),
+        )))
     }
 
     /// Wraps host data in the extern type bound to its Rust type.
@@ -458,11 +454,13 @@ impl Program {
             .get(&TypeId::of::<T>())
             .ok_or(MakeError::UnboundExtern)?;
         let declaration = &types.declared[name];
-        let mark = crate::Mark {
-            id: declaration.mark.clone().ok_or(MakeError::UnboundExtern)?,
-            shown: name.clone(),
-        };
-        Ok(Value::Extern(crate::ExternValue::new(mark, data)))
+        let mark = crate::Mark::new_checked_elsewhere(
+            declaration.mark.clone().ok_or(MakeError::UnboundExtern)?,
+            name.clone(),
+        );
+        Ok(Value::Extern(crate::ExternValue::new_checked_elsewhere(
+            mark, data,
+        )))
     }
 
     /// Gives a host value a handle for use as a request argument.
@@ -481,8 +479,8 @@ impl Program {
             Value::String(_) => RtType::String,
             Value::None => RtType::None,
             Value::Range(_) => RtType::Range,
-            Value::Marked(marked) => self.marked_type(&marked.mark.id),
-            Value::Extern(value) => self.marked_type(&value.mark().id),
+            Value::Marked(marked) => self.marked_type(marked.mark().id()),
+            Value::Extern(value) => self.marked_type(value.mark().id()),
             _ => RtType::Any,
         };
         Ok(self.wrap_value(value, ty))

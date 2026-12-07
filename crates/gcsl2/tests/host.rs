@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use gcsl2::{
-    Answer, Bindings, Demand, Failure, Fulfil, Handle, Int, Load, Loaded, Marked, MemoryHost,
+    Answer, Bindings, Demand, Failure, Fulfil, Handle, Int, Load, Loaded, MemoryHost,
     OperationCall, Options, Program, Sequential, SourceMap, Stop, Value, View, Want, run,
 };
 
@@ -417,7 +417,7 @@ fn a_standard_writer_failure_is_caught_as_an_io_error() {
     let Some(View::Marked { ty, .. }) = value.view() else {
         panic!("expected Error::Io");
     };
-    assert!(ty.shown.ends_with("Error::Io"));
+    assert!(ty.shown().ends_with("Error::Io"));
 }
 
 #[test]
@@ -435,7 +435,7 @@ fn print_aborts_with_the_writers_original_error() {
         let Some(View::Marked { ty, payload }) = failure.error.unwrap().view() else {
             panic!("expected Error::Io");
         };
-        assert!(ty.shown.ends_with("Error::Io"));
+        assert!(ty.shown().ends_with("Error::Io"));
         let Some(View::Object(fields)) = payload.view() else {
             panic!("expected the Error::Io fields");
         };
@@ -463,7 +463,7 @@ print(Report{ code = 7 })"#,
     let Some(View::Marked { ty, payload }) = failure.error.unwrap().view() else {
         panic!("expected Error::Message");
     };
-    assert!(ty.shown.ends_with("Error::Message"));
+    assert!(ty.shown().ends_with("Error::Message"));
     assert!(
         matches!(payload.view(), Some(View::String(reason)) if reason.as_ref() == "cannot format report")
     );
@@ -530,20 +530,10 @@ second = relay(reason)"#,
     }
 }
 
-fn message_error() -> Value {
-    let outcome = run(
-        &mut SourceMap::new(),
-        "input.gcsls",
-        "try throw \"from the host\"",
-    );
-    let Some(Value::Marked(marked)) = outcome.value else {
-        panic!("{:?}", outcome.diagnostics)
-    };
-    Value::Marked(Arc::new(Marked {
-        mark: marked.mark.clone(),
-        value: marked.value.clone(),
-        thrown: None,
-    }))
+fn message_error(program: &Program) -> Value {
+    program
+        .make("prelude:Error::Message", "from the host".into())
+        .unwrap()
 }
 
 const READ: &str = "extern fn read(): Int throws Error::Message\ntry read() catch 7";
@@ -572,8 +562,8 @@ fn a_host_answers_with_a_value() {
 #[test]
 fn a_host_answers_with_a_declared_error() {
     let mut bindings = Bindings::new();
-    bindings.operation("test:read", |_: &OperationCall<'_>| {
-        Answer::Error(message_error())
+    bindings.operation("test:read", |call: &OperationCall<'_>| {
+        Answer::Error(message_error(call.program()))
     });
     let program = program(Program::load_text(load(bindings), "input.gcsls", READ));
     assert_eq!(
@@ -619,7 +609,7 @@ fn answers_that_break_the_declaration_abort() {
             let mut bindings = Bindings::new();
             bindings.operation("test:read", move |call: &OperationCall<'_>| {
                 let value = if error {
-                    message_error()
+                    message_error(call.program())
                 } else {
                     Value::Bool(true)
                 };
@@ -759,7 +749,7 @@ fn a_try_catches_an_ordered_calls_late_failure() {
         .unwrap()
         .take()
         .unwrap()
-        .error(message_error());
+        .error(message_error(&program));
     assert_eq!(integer(&finished(&mut request).unwrap()), 7);
 }
 
@@ -819,7 +809,7 @@ fn a_late_error_reports_overtaken_calls_to_the_original_request() {
     assert_eq!(demands[0].call, earlier);
     let mut second = program.test_request(Want::Look(program.root()));
     assert_eq!(waiting(&mut second)[0].call, earlier);
-    fulfil.error(message_error());
+    fulfil.error(message_error(&program));
     assert!(finished(&mut second).is_err());
     assert!(finished(&mut first).is_err());
     assert_eq!(first.overtaken(), [later]);
@@ -1090,7 +1080,7 @@ fn a_view_keeps_the_module_in_a_type_mark() {
     let Some(View::Marked { ty, payload }) = value.view() else {
         panic!("expected the declared type's mark");
     };
-    assert_eq!(ty.shown.as_ref(), "test:Port");
+    assert_eq!(ty.shown().as_ref(), "test:Port");
     assert_eq!(ty.display_name(), "Port");
     assert!(matches!(payload.ty(), gcsl2::RtType::Int));
 }

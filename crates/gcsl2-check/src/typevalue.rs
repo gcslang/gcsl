@@ -55,9 +55,11 @@ impl Checker<'_> {
 
     /// A value's mark, with its declaration's runtime name.
     pub(crate) fn runtime_mark(&self, named: &NamedTy) -> gcsl2_runtime::Mark {
-        let mut mark = named.mark();
-        mark.shown = self.runtime_type_name(&named.def);
-        mark
+        let mark = named.mark();
+        gcsl2_runtime::Mark::new_checked_elsewhere(
+            mark.id().clone(),
+            self.runtime_type_name(&named.def),
+        )
     }
 
     /// `ty` as a value, at `span`: a constant, whose type is the one type
@@ -146,7 +148,7 @@ impl Checker<'_> {
                 let family = self.rt_def(&family);
                 RtType::Implicit(Arc::new(RtImplicit {
                     family,
-                    mark: named.mark().id,
+                    mark: named.mark().id().clone(),
                     name: self.runtime_type_name(&named.def),
                     payload: each(self, named.payload())?,
                 }))
@@ -180,10 +182,12 @@ impl Checker<'_> {
             // A trait is the union of the types its `impl`s are for.
             DefKind::Alias | DefKind::Trait => TypeDefKind::Alias,
             DefKind::Distinct => {
-                TypeDefKind::Distinct(NamedTy::new(def.clone(), Vec::new()).mark().id)
+                TypeDefKind::Distinct(NamedTy::new(def.clone(), Vec::new()).mark().id().clone())
             }
             DefKind::Enum { .. } => TypeDefKind::Enum(def.mark_number()),
-            DefKind::Extern => TypeDefKind::Extern(NamedTy::new(def.clone(), Vec::new()).mark().id),
+            DefKind::Extern => {
+                TypeDefKind::Extern(NamedTy::new(def.clone(), Vec::new()).mark().id().clone())
+            }
             DefKind::Member { family, .. } => {
                 let family_index = self.rt_def(family);
                 TypeDefKind::Member {
