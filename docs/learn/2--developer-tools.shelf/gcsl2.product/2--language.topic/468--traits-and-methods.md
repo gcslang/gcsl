@@ -3,8 +3,9 @@ title: Traits and Methods
 type: concept
 description: How GCSL 2 gives types methods with impl blocks, how a trait
   describes behavior with required and default methods, which impl a value
-  takes its methods from, how a trait is used as a type and a bound, and how
-  an enum is bounded by a trait.
+  takes its methods from, how a trait is used as a type and a bound, how a
+  trait takes type parameters, how a default impl gives way, and how an enum
+  is bounded by a trait.
 related:
   - gcsl2/language/declaring-types
   - gcsl2/language/enums
@@ -202,8 +203,9 @@ is known before any of its code is checked.
 ### Where an impl is visible
 
 An `impl` written in the directory where its type or its trait is declared
-is found everywhere, and so is one in the
-[prelude](~gcsl2/language/the-prelude). Any other `impl` is an extension:
+is found everywhere, and so is one in the directory of a type named in its
+trait's arguments, such as `impl Scale<Duration, Duration> for Int` beside
+`Duration`, and one in the [prelude](~gcsl2/language/the-prelude). Any other `impl` is an extension:
 it adds methods to a type that isn't yours, as `impl Int { … }` does, and
 is found only where its directory's names are. That is its own directory,
 the directories below it, and files that import its directory. See
@@ -307,6 +309,105 @@ error: `Ordered.max` was given a value of another type
 A parameter whose type holds `This`, such as `This?`, is checked the same
 way. One that no check can tell, such as `List<This>`, whose items would
 all have to be looked at, is an error at a call that needs the check.
+
+## Traits with type parameters
+
+A trait can take type parameters, as a type can. An `impl` gives them
+arguments, and a member's types use them:
+
+```gcsl
+type Source<Item> = trait {
+    fn first(): Item
+    fn both(): [Item, Item] { [this.first(), this.first()] }
+}
+
+type Counter = distinct Int
+type Pair<T> = distinct { a: T; b: T }
+
+impl Source<Int> for Counter { fn first(): Int { this + 1 } }
+impl<T> Source<T> for Pair<T> { fn first(): T { this.a } }
+
+[Counter{ 1 }.both(), Pair<String>{ a = "x"; b = "y" }.both()]    # [[2, 2], ["x", "x"]]
+```
+
+A use of the trait names its arguments: `Source<Int>` is every value whose
+type has an `impl` of `Source` that gives `Int`. A call infers a trait's
+arguments from the `impl` that makes its argument's type implement it:
+
+```gcsl
+type Source<Item> = trait { fn first(): Item }
+type Counter = distinct Int
+impl Source<Int> for Counter { fn first(): Int { this + 1 } }
+
+fn take<T>(source: Source<T>): T { source.first() }
+
+take(Counter{ 4 }) * 2    # 10
+```
+
+### Given out and taken in
+
+How a trait's members use a type parameter decides how its arguments fit.
+`Source`'s members only give an `Item` out, so a `Source<Int>` is also a
+`Source<Int | String>`: whatever it gives is an `Int`, which is an
+`Int | String`. A parameter a member takes in works the other way round,
+and one used both ways must match exactly:
+
+```gcsl
+type Source<Item> = trait { fn first(): Item }
+type Counter = distinct Int
+impl Source<Int> for Counter { fn first(): Int { this + 1 } }
+
+fn show(source: Source<Int | String>): String { "{source.first()}" }
+
+show(Counter{ 1 })    # "2"
+```
+
+An argument a trait only gives out is decided by the type: a type has one
+`impl` of `Source`, and two that give it different `Item`s are an error. An
+argument a member takes in is chosen by each use, so a type can have an
+`impl` for each:
+
+```gcsl
+type Scale<Other, Result> = trait { fn scale(other: Other): Result }
+type Duration = distinct Int
+
+impl Scale<Int, Duration> for Duration { fn scale(other: Int): Duration { Duration{ this * other } } }
+impl Scale<Duration, Int> for Duration { fn scale(other: Duration): Int { this * other } }
+
+let d = Duration{ 3 }
+[d.scale(2), d.scale(d)]    # [Duration{ 6 }, 9]
+```
+
+A call chooses among them by its argument. A `Duration` is also an `Int`,
+so it fits both; the `impl` for the distinct type is the more specific,
+and wins. An argument whose type spans several, such as `Int | Duration`,
+is chosen while the program runs. Reading `d.scale` without calling it is
+an error, since nothing chooses.
+
+Each type parameter of an `impl` must be fixed by the type it's for, or by
+an argument that a use chooses. `impl<T> Source<T> for Counter` is an
+error: nothing says what `T` is.
+
+## Default impls
+
+`default impl Trait for Type { … }` is an `impl` that gives way: an
+ordinary `impl` of the trait wins wherever both apply. It gives a behavior
+to many types at once, which a type can replace with its own:
+
+```gcsl
+type Describe = trait { fn describe(): String }
+
+default impl Describe for Any { fn describe(): String { "a value" } }
+impl Describe for Int { fn describe(): String { "the number {this}" } }
+
+[3.describe(), "x".describe(), [1].describe()]    # ["the number 3", "a value", "a value"]
+```
+
+`default` is read this way only directly before `impl`; anywhere else it
+is an ordinary name. Two default `impl`s
+of one trait can share values only where an ordinary `impl` covers every
+value both apply to. Otherwise a value would have two methods for each
+member, neither more specific, and that is an error.
 
 ## Enums bounded by a trait
 

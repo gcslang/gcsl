@@ -60,8 +60,9 @@ type Debug = trait {
 }
 ```
 
-The language gives every value its debug form, so `Debug` can't be
-implemented. A string's debug form is in quotes, and an object's lists its
+The language gives every value its debug form, with a
+[default impl](~gcsl2/language/traits-and-methods#default-impls) of `Debug`
+for `Any`. A string's debug form is in quotes, and an object's lists its
 fields:
 
 ```gcsl
@@ -70,6 +71,21 @@ fields:
 
 The result is a string, which is shown here in its own debug form, so its
 quotes and braces are escaped.
+
+A distinct type or an enum's member can give its own debug form with an
+`impl` of `Debug`, which wins over the default:
+
+```gcsl
+type Version = distinct String
+impl Debug for Version { fn debugString(): String { "v{this}" } }
+
+Version{ "1.3" }.debugString()    # "v1.3"
+```
+
+An `impl` of `Debug` for any other type is an error: a value's debug form
+is chosen by the type it carries while the program runs, and only a
+distinct type's values and an enum's members carry one. `gcsl2 run` and
+`print` show the language's form of every value.
 
 ## Error
 
