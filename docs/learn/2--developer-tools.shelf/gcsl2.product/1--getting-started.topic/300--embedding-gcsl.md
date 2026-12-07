@@ -125,7 +125,14 @@ is portable, even though the read was answered by a host.
 ## Answer an operation
 
 A typed callback can give a value, return a declared error through
-`Result<T, E>` and `IntoError`, or return a pending result. Add
+`Result<T, E>` and `IntoError`, or return a pending result. When the
+program loads, the loader checks each typed binding against its `extern
+fn` declaration. Each parameter and result type says what it accepts or
+gives with a `HostType`, such as `HostType::Int` or
+`HostType::List(Box::new(HostType::String))`. To take a type of your
+own, implement `FromGcsl` and describe it the same way. A result of
+`Value` is `HostType::Unchecked`: it's checked when it's given, not
+when the program loads. Add
 `&OperationCall` as its first parameter to read the source location or
 create a pending answer. Keep the `Fulfil` from
 `OperationCall::pending` until the work is ready. It can give the answer

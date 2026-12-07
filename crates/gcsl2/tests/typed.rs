@@ -614,3 +614,56 @@ fn a_typed_argument_is_trusted_as_its_declaration_was_checked() {
     let result = drive(program.test_request(Want::Complete(program.root())));
     assert_eq!(show(&result.unwrap()), "[1, 2]");
 }
+
+/// A host's own conversion, described with a public [`HostType`].
+struct Port(u16);
+
+impl FromGcsl for Port {
+    const NEED: Need = Need::Look;
+    fn accepts() -> gcsl2::HostType {
+        gcsl2::HostType::Int
+    }
+    fn from_gcsl(handle: &gcsl2::Handle) -> Result<Self, Mismatch> {
+        let n = i64::from_gcsl(handle)?;
+        u16::try_from(n)
+            .map(Port)
+            .map_err(|_| Mismatch::new("expected a port number"))
+    }
+}
+
+#[test]
+fn a_binding_describes_its_types_for_the_loader_to_check() {
+    // A conversion of the host's own, and a `Value` result, which is
+    // checked when it is given rather than when the program loads.
+    let mut bindings = Bindings::new();
+    bindings.function("test:open", |port: Port| {
+        Value::Int(i64::from(port.0).into())
+    });
+    let program = program(load(bindings, "extern fn open(port: Int): Int\nopen(8080)"));
+    let result = drive(program.test_request(Want::Complete(program.root())));
+    assert_eq!(show(&result.unwrap()), "8080");
+
+    // A Rust data type bound to no extern type is named at load.
+    struct Unbound;
+    impl HostData for Unbound {
+        fn identity(&self) -> Identity {
+            Identity::from_bytes(b"unbound")
+        }
+        fn debug(&self) -> String {
+            "unbound".into()
+        }
+    }
+    let mut bindings = Bindings::new();
+    bindings.function("test:take", |_: Arc<Unbound>| 0_i64);
+    let loaded = load(bindings, "extern fn take(x: Any): Int\n0");
+    assert!(loaded.program.is_none());
+    assert!(
+        loaded
+            .diagnostics
+            .iter()
+            .flat_map(|d| &d.notes)
+            .any(|note| note.contains("no extern type is bound") && note.contains("Unbound")),
+        "{:?}",
+        loaded.diagnostics
+    );
+}

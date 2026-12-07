@@ -4,8 +4,8 @@ use std::io::{self, Write};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::{
-    Answer, Bindings, FromGcsl, Handle, HostData, HostTypes, Identity, Int, IntoError, Mismatch,
-    Need, Operation, OperationCall, Program, RtType, Value,
+    Answer, Bindings, FromGcsl, Handle, HostData, HostType, Identity, Int, IntoError, Mismatch,
+    Need, Operation, OperationCall, Program, Value,
 };
 
 pub(crate) const DEBUG: &str = "prelude:debug";
@@ -82,8 +82,8 @@ struct Descriptor(Stream);
 impl FromGcsl for Descriptor {
     const NEED: Need = Int::NEED;
 
-    fn accepts(types: &HostTypes) -> Result<RtType, Mismatch> {
-        Int::accepts(types)
+    fn accepts() -> HostType {
+        Int::accepts()
     }
 
     fn from_gcsl(handle: &Handle) -> Result<Self, Mismatch> {
