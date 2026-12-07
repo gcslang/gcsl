@@ -1681,6 +1681,19 @@ impl CodeIdentities {
                     text(out, reason);
                 }
             }
+            ErrorKind::ArgumentNotTaken(argument) => {
+                let crate::ArgumentNotTaken {
+                    operation,
+                    parameter,
+                    position,
+                    reason,
+                } = &**argument;
+                out.push(14);
+                text(out, operation);
+                text(out, parameter);
+                number(out, *position);
+                text(out, reason);
+            }
         }
     }
 }

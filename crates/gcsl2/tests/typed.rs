@@ -667,3 +667,39 @@ fn a_binding_describes_its_types_for_the_loader_to_check() {
         loaded.diagnostics
     );
 }
+
+/// `text`, with `take` bound to a function of an `i64`, and the outcome of
+/// a request for its value.
+fn taken(text: &str) -> (Loaded, Result<gcsl2::Handle, gcsl2::Failure>) {
+    let mut bindings = Bindings::new();
+    bindings.function("test:take", |n: i64| n);
+    let loaded = load(bindings, text);
+    let program = loaded.program.clone().expect("a checked program");
+    let outcome = drive(program.test_request(Want::Look(program.root())));
+    (loaded, outcome)
+}
+
+#[test]
+fn an_argument_the_host_cannot_take_throws_where_the_declaration_allows() {
+    // `2 ** 70` is an `Int`, as `n` is declared, but not an `i64`.
+    let (_, outcome) = taken(
+        "extern fn take(n: Int): Int throws Error::InvalidArgument\n\
+        try take(2 ** 70) catch err { else => err.message() }",
+    );
+    assert_eq!(
+        show(&outcome.unwrap()),
+        "\"invalid argument n: expected a value representable as i64\""
+    );
+}
+
+#[test]
+fn an_argument_the_host_cannot_take_aborts_where_the_declaration_does_not_allow() {
+    let (loaded, outcome) = taken("extern fn take(n: Int): Int\ntake(2 ** 70)");
+    let failure = outcome.unwrap_err();
+    assert!(failure.is_abort());
+    insta::assert_snapshot!(gcsl2::diagnostics::render(
+        &[(*failure.diagnostic).clone()],
+        &loaded.sources,
+        gcsl2::diagnostics::Color::Never,
+    ));
+}

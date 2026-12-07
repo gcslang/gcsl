@@ -69,6 +69,13 @@ and `Option<T>` for an optional value. The request prepares only what
 each conversion needs. For example, a `Vec<Handle>` gives you the list's
 items so you can request individual ones later.
 
+A Rust type can be narrower than the declared one: an `i64` can't hold
+every `Int`. If an argument doesn't convert, the call throws
+`Error::InvalidArgument`, with the parameter's name and the reason, when
+the `extern fn` declares that it throws it. Otherwise the request
+aborts, naming the argument. Declare the error if programs should be
+able to catch it.
+
 Bind a raw `Operation` with `Bindings::operation` when the callback
 needs direct control over handles and answer conversion.
 

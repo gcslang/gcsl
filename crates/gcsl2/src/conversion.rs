@@ -218,12 +218,23 @@ struct TypedOperation<F> {
     signature: fn() -> OperationSignature,
 }
 
+/// What a typed binding could not convert: the argument at a position,
+/// which the program gave, or the callback's answer, which the host did.
+enum Refusal {
+    Argument(usize, Mismatch),
+    Answer(Mismatch),
+}
+
 impl<F> Operation for TypedOperation<F>
 where
-    F: Fn(&OperationCall<'_>) -> Result<Answer, Mismatch> + Send + Sync + 'static,
+    F: Fn(&OperationCall<'_>) -> Result<Answer, Refusal> + Send + Sync + 'static,
 {
     fn call(&self, call: &OperationCall<'_>) -> Answer {
-        (self.call)(call).unwrap_or_else(|mismatch| call.mismatch(mismatch))
+        match (self.call)(call) {
+            Ok(answer) => answer,
+            Err(Refusal::Argument(index, mismatch)) => call.argument_not_taken(index, mismatch),
+            Err(Refusal::Answer(mismatch)) => call.mismatch(mismatch),
+        }
     }
 
     fn needs(&self) -> &[Need] {
@@ -246,7 +257,10 @@ macro_rules! operations {
             fn into_operation(self) -> impl Operation {
                 TypedOperation {
                     call: move |call: &OperationCall<'_>| {
-                        self($($param::from_gcsl(&call.args()[$index].trusted())?),*).answer(call.program())
+                        self($($param::from_gcsl(&call.args()[$index].trusted())
+                            .map_err(|mismatch| Refusal::Argument($index, mismatch))?),*)
+                            .answer(call.program())
+                            .map_err(Refusal::Answer)
                     },
                     needs: &[$($param::NEED),*],
                     signature: || OperationSignature {
@@ -267,7 +281,10 @@ macro_rules! operations {
             fn into_operation(self) -> impl Operation {
                 TypedOperation {
                     call: move |call: &OperationCall<'_>| {
-                        self(call, $($param::from_gcsl(&call.args()[$index].trusted())?),*).answer(call.program())
+                        self(call, $($param::from_gcsl(&call.args()[$index].trusted())
+                            .map_err(|mismatch| Refusal::Argument($index, mismatch))?),*)
+                            .answer(call.program())
+                            .map_err(Refusal::Answer)
                     },
                     needs: &[$($param::NEED),*],
                     signature: || OperationSignature {

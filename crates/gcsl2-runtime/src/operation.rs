@@ -730,6 +730,9 @@ pub(crate) mod tests {
         let op = builder.add_operation(Operation {
             name: format!("test:{name}").into(),
             ordered,
+            param_names: (1..=params.len())
+                .map(|index| index.to_string().into())
+                .collect(),
             params,
             result,
             throws,

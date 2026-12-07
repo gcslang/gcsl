@@ -138,6 +138,27 @@ pub enum ErrorKind {
     ForeignValue,
     /// A host could not call a value with the arguments it supplied.
     HostCall(Arc<str>),
+    /// A host's binding could not convert an argument of a call to the
+    /// Rust type it takes, though the argument is of its declared type, as
+    /// an `Int` too large for an `i64`; and the operation does not declare
+    /// that it throws `Error::InvalidArgument`, which would otherwise be
+    /// thrown. An abort.
+    ArgumentNotTaken(Box<ArgumentNotTaken>),
+}
+
+/// An argument a host's binding could not convert: see
+/// [`ErrorKind::ArgumentNotTaken`]. Boxed, so that every failure is not
+/// made larger by it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ArgumentNotTaken {
+    /// The operation, as a host binds it.
+    pub operation: Arc<str>,
+    /// The parameter's declared name.
+    pub parameter: Arc<str>,
+    /// Its position, from 1, a method's `this` first.
+    pub position: usize,
+    /// What the binding's conversion expected.
+    pub reason: Arc<str>,
 }
 
 impl ErrorKind {
@@ -154,6 +175,7 @@ impl ErrorKind {
                 | ErrorKind::NoHost { .. }
                 | ErrorKind::ForeignValue
                 | ErrorKind::HostCall(_)
+                | ErrorKind::ArgumentNotTaken(_)
         )
     }
 
@@ -174,7 +196,8 @@ impl ErrorKind {
             | ErrorKind::BrokeDeclaration { .. }
             | ErrorKind::NoHost { .. }
             | ErrorKind::ForeignValue
-            | ErrorKind::HostCall(_) => return None,
+            | ErrorKind::HostCall(_)
+            | ErrorKind::ArgumentNotTaken(_) => return None,
             ErrorKind::Arith(ArithError::IntTooLarge) => return None,
             ErrorKind::DependsOnItself => ("DependsOnItself", Vec::new()),
             ErrorKind::Arith(ArithError::DivisionByZero) => ("DivisionByZero", Vec::new()),
@@ -521,6 +544,24 @@ impl EvalError {
             }
             ErrorKind::HostCall(detail) => {
                 return error("the host could not call this value", detail);
+            }
+            ErrorKind::ArgumentNotTaken(argument) => {
+                let ArgumentNotTaken {
+                    operation,
+                    parameter,
+                    position,
+                    reason,
+                } = &**argument;
+                return error(
+                    &format!("the host cannot take argument {position} of `{operation}`"),
+                    &format!("`{parameter}` is given a value the host cannot convert: {reason}"),
+                )
+                .with_note(
+                    "the value is of the declared type, but the host's binding takes a narrower one",
+                )
+                .with_help(format!(
+                    "declare `{operation}` with `throws Error::InvalidArgument` to throw an error a `try` can catch"
+                ));
             }
         };
         match arith {
