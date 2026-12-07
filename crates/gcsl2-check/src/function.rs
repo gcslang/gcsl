@@ -828,9 +828,12 @@ impl Checker<'_> {
                     // Reported in whichever top-level definition of the
                     // cycle is checked second, which depends on where
                     // checking started: one checked alone cannot say.
+                    // A group's computation checks its members in the
+                    // order they are declared, so it can.
                     if self.answering
                         && self.defs[id.0].is_top_level()
                         && self.checking_definition() != Some(id)
+                        && !self.group.contains(&id)
                     {
                         self.unanswerable = true;
                     }
@@ -903,7 +906,8 @@ impl Checker<'_> {
     /// takes this definition, and every other top-level one it meets, as
     /// wrong, without reporting it or checking it, and gives no answer.
     pub(crate) fn take_answer(&mut self, id: DefId) -> bool {
-        if id.0 >= self.declared_defs || !self.defs[id.0].is_top_level() {
+        if id.0 >= self.declared_defs || !self.defs[id.0].is_top_level() || self.group.contains(&id)
+        {
             return false;
         }
         let Some(answers) = self.answers else {
@@ -2896,6 +2900,22 @@ impl Checker<'_> {
                 .text()
                 .and_then(|text| self.scopes.lookup(&text))
                 .map(|(id, _)| id),
+            // A definition read through an import of its unit, as in
+            // `helpers.join(…)`, is called as one read by its name is.
+            Expr::Field(field) => {
+                let unit = match field.object() {
+                    Some(Expr::Name(object)) => object
+                        .text()
+                        .and_then(|text| self.scopes.lookup(&text))
+                        .and_then(|(id, _)| match self.imported.get(&id) {
+                            Some(crate::module::Imported::Unit(unit)) => Some(*unit),
+                            _ => None,
+                        }),
+                    _ => None,
+                };
+                unit.zip(field.field().and_then(|name| name.text()))
+                    .and_then(|(unit, name)| self.unit_binding(unit, &name, false))
+            }
             _ => None,
         };
         let dispatch = method_callee.and_then(|span| self.take_dispatch(span));

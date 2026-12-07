@@ -868,6 +868,39 @@ fn directories_can_refer_to_each_other_through_definitions() {
 }
 
 #[test]
+fn definitions_that_call_each_other_across_directories_throw_what_each_throws() {
+    // `odd` throws a message itself, and, through `even`, `Error::A`, which
+    // a `catch` of messages alone does not handle, whichever of the two is
+    // checked first. Before they were checked as a group, `odd` checked
+    // inside `even` saw nothing of what `even` throws.
+    let files = |run: &str| {
+        [
+            ("/proj/mod.gcsl", ""),
+            (
+                "/proj/a/a.gcsl",
+                "import b\nfn even(n: Int): Bool { if n == 0 { throw Error::A{} } else { b.odd(n - 1) } }",
+            ),
+            (
+                "/proj/b/b.gcsl",
+                "import a\nfn odd(n: Int): Bool { if n == 0 { throw \"x\" } else { a.even(n - 1) } }",
+            ),
+            ("/proj/main.gcsl", run.to_owned().leak()),
+        ]
+    };
+    let caught = "x = try b.odd(1) catch err { Error::Message => \"m\" }";
+    for first in ["", "y = a.even(3)\n"] {
+        let run = format!("import a\nimport b\n{first}{caught}");
+        let shown = failure(&files(&run), "/proj/main.gcsl");
+        assert!(
+            shown.contains("this `catch` does not handle every error"),
+            "{shown}"
+        );
+    }
+    let run = "import b\ntry b.odd(1) catch err { Error::Message => \"m\"; Error::A => \"a\" }";
+    assert_eq!(value(&files(run), "/proj/main.gcsl"), "\"a\"");
+}
+
+#[test]
 fn paths_that_lead_nowhere_are_reported() {
     let files = [
         ("/proj/mod.gcsl", ""),

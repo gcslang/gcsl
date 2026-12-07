@@ -18,11 +18,18 @@
 //!   may use, found from its syntax: see
 //!   [`gcsl2_check::Declared::callees`].
 //!
+//! - [`DefinitionGroups`] and [`CheckGroup`]: definitions that use each
+//!   other, by their callees, checked together in one computation, in the
+//!   order they are declared, so that what each throws is the group's
+//!   fixed point and each is reported once.
+//!
 //! A definition's computation takes each other top-level definition it
 //! uses from that one's answer, which it asks for, rather than checking
-//! it: so each is checked once, and definitions that use each other, as
-//! two that call each other do, are a cycle, which the engine finds
-//! wherever it is entered, and none of which has an answer. A runner
+//! it: so each is checked once. Definitions that use each other, as two
+//! that call each other do, are answered as a group. A cycle the callees
+//! do not show, through a call they leave out, is a cycle of questions,
+//! which the engine finds wherever it is entered, and none of which has an
+//! answer. A runner
 //! computes one [`CheckDefinition`] at a time, since two, one inside the
 //! other, could overflow a host's thread: one that needs another not known
 //! yet is cut short, and asked again once that one is. So it asks for its
@@ -159,6 +166,16 @@ impl Question<Env> for CheckDefinition {
         #[cfg(test)]
         cx.env().counts.started.fetch_add(1, Ordering::Relaxed);
         let declared = cx.ask(&ProgramDeclared)?;
+        // One of definitions that use each other is answered with them.
+        if let Some(least) = cx.ask(&DefinitionGroups)?.least(self.0) {
+            let group = cx.ask(&CheckGroup(least))?;
+            return Ok(group.and_then(|answers| {
+                answers
+                    .iter()
+                    .find(|(member, _)| *member == self.0)
+                    .and_then(|(_, answer)| answer.clone())
+            }));
+        }
         // The definitions it may use first, before anything is checked: a
         // runner computes one of these at a time, so one not known yet is
         // cut short here, which costs no checking, and asked for first.
@@ -190,6 +207,201 @@ impl Question<Env> for CheckDefinition {
     /// their results written do, are a cycle of questions where checking
     /// the program in place finds none: none of them has an answer, and a
     /// computation that needs one checks it itself, as the program does.
+    fn recover(&self, _: &Cycle) -> Self::Answer {
+        None
+    }
+}
+
+/// The definitions of the program that use each other: the strongly
+/// connected components of their callees ([`DefinitionCallees`]), each
+/// with more than one member. A definition of one is answered with the
+/// others, by [`CheckGroup`]; any other alone.
+///
+/// The callees are found from syntax, and can list one a definition does
+/// not use, as one whose name a local hides: such a definition is then
+/// checked with a group it need not be in, which changes nothing of what
+/// its answer says, since what each throws follows the calls checking
+/// finds. Calls the callees leave out, as a method of a name many `impl`s
+/// give, can still make a cycle of questions, which recovers with no
+/// answer, as before.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct DefinitionGroups;
+
+/// What [`DefinitionGroups`] gives: for each definition in a group, the
+/// group's least member, and for each least member, the group's members
+/// in the order they are declared.
+#[derive(PartialEq, Eq, Debug, Default)]
+pub(crate) struct Groups {
+    least: HashMap<Definition, Definition>,
+    members: HashMap<Definition, Arc<[Definition]>>,
+}
+
+impl Groups {
+    /// The least member of `definition`'s group, if it is in one.
+    pub(crate) fn least(&self, definition: Definition) -> Option<Definition> {
+        self.least.get(&definition).copied()
+    }
+
+    /// The members of the group whose least member is `least`, in the order
+    /// they are declared.
+    fn members(&self, least: Definition) -> Arc<[Definition]> {
+        self.members
+            .get(&least)
+            .cloned()
+            .expect("a group is named by its least member")
+    }
+}
+
+impl Question<Env> for DefinitionGroups {
+    type Answer = Arc<Groups>;
+
+    fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
+        computing::<Self>(cx);
+        let definitions = cx.ask(&ProgramDeclared)?.definitions();
+        let index: HashMap<Definition, usize> = definitions
+            .iter()
+            .enumerate()
+            .map(|(at, definition)| (*definition, at))
+            .collect();
+        let mut edges = Vec::with_capacity(definitions.len());
+        for definition in &definitions {
+            let callees = cx.ask(&DefinitionCallees(*definition))?;
+            edges.push(
+                callees
+                    .iter()
+                    .filter_map(|callee| index.get(callee).copied())
+                    .collect::<Vec<usize>>(),
+            );
+        }
+        let mut groups = Groups::default();
+        for component in strongly_connected(&edges) {
+            if component.len() < 2 {
+                continue;
+            }
+            let mut members: Vec<Definition> =
+                component.into_iter().map(|at| definitions[at]).collect();
+            members.sort_unstable();
+            let least = members[0];
+            for member in &members {
+                groups.least.insert(*member, least);
+            }
+            groups.members.insert(least, members.into());
+        }
+        Ok(Arc::new(groups))
+    }
+
+    fn recover(&self, _: &Cycle) -> Self::Answer {
+        unreachable!("the groups ask only for callees, which ask only what the program declares")
+    }
+}
+
+/// The strongly connected components of the graph whose node `n` has an
+/// edge to each node of `edges[n]`, by Tarjan's algorithm, without
+/// recursion, so that a long chain of calls takes no stack.
+fn strongly_connected(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    const UNSEEN: usize = usize::MAX;
+    let count = edges.len();
+    let mut order = vec![UNSEEN; count];
+    let mut low = vec![0; count];
+    let mut on_stack = vec![false; count];
+    let mut stack = Vec::new();
+    let mut components = Vec::new();
+    let mut next = 0;
+    for start in 0..count {
+        if order[start] != UNSEEN {
+            continue;
+        }
+        // Each frame is a node and how many of its edges are followed.
+        let mut frames = vec![(start, 0)];
+        order[start] = next;
+        low[start] = next;
+        next += 1;
+        stack.push(start);
+        on_stack[start] = true;
+        while let Some(&mut (node, ref mut followed)) = frames.last_mut() {
+            if let Some(&to) = edges[node].get(*followed) {
+                *followed += 1;
+                if order[to] == UNSEEN {
+                    order[to] = next;
+                    low[to] = next;
+                    next += 1;
+                    stack.push(to);
+                    on_stack[to] = true;
+                    frames.push((to, 0));
+                } else if on_stack[to] {
+                    low[node] = low[node].min(order[to]);
+                }
+                continue;
+            }
+            frames.pop();
+            if let Some(&(parent, _)) = frames.last() {
+                low[parent] = low[parent].min(low[node]);
+            }
+            if low[node] == order[node] {
+                let mut component = Vec::new();
+                loop {
+                    let member = stack.pop().expect("a component's root is on the stack");
+                    on_stack[member] = false;
+                    component.push(member);
+                    if member == node {
+                        break;
+                    }
+                }
+                components.push(component);
+            }
+        }
+    }
+    components
+}
+
+/// A group of definitions that use each other, named by its least
+/// member, checked in one computation: see [`DefinitionGroups`] and
+/// [`Declared::check_group`]. Its answer is each member's, or nothing if
+/// the group cannot be checked alone.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct CheckGroup(pub(crate) Definition);
+
+impl Question<Env> for CheckGroup {
+    type Answer = Option<Arc<[(Definition, Option<Arc<CheckedDefinition>>)]>>;
+
+    /// As [`CheckDefinition`]'s, for it checks bodies as one does.
+    const WEIGHT: usize = 96;
+
+    fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
+        computing::<Self>(cx);
+        let declared = cx.ask(&ProgramDeclared)?;
+        let members = cx.ask(&DefinitionGroups)?.members(self.0);
+        // What the members use outside the group first, as a definition
+        // checked alone asks for its callees first.
+        for member in members.iter() {
+            for callee in cx.ask(&DefinitionCallees(*member))?.iter() {
+                if !members.contains(callee) {
+                    cx.ask(&CheckDefinition(*callee))?;
+                }
+            }
+        }
+        let callees = Callees {
+            cx,
+            cut: Cell::new(None),
+        };
+        match declared.check_group(&members, Some(&callees)) {
+            Ok(answers) => Ok(answers.map(|answers| {
+                members
+                    .iter()
+                    .copied()
+                    .zip(answers.into_iter().map(|answer| Some(Arc::new(answer))))
+                    .collect()
+            })),
+            Err(Stopped) => Err(callees
+                .cut
+                .get()
+                .expect("checking stops only when an ask is cut short")),
+        }
+    }
+
+    /// A cycle the callees do not show, through a call they leave out:
+    /// none of the members has an answer, and each is checked in place, as
+    /// before groups.
     fn recover(&self, _: &Cycle) -> Self::Answer {
         None
     }
@@ -245,11 +457,14 @@ pub(crate) fn declare_and_answer(
     front.set(&Program, Some(Arc::new(loaded)));
     let declared = front.ask(&ProgramDeclared);
     phases.end(front.env(), "declaring");
-    let questions: Vec<CheckDefinition> = declared
-        .definitions()
-        .into_iter()
-        .map(CheckDefinition)
-        .collect();
+    let definitions = declared.definitions();
+    // Every definition's callees first, as jobs, so that the groups they
+    // make are found from known answers rather than on one thread.
+    let callees: Vec<DefinitionCallees> =
+        definitions.iter().copied().map(DefinitionCallees).collect();
+    front.ask_all(jobs, &callees);
+    front.ask(&DefinitionGroups);
+    let questions: Vec<CheckDefinition> = definitions.into_iter().map(CheckDefinition).collect();
     let answers = front.ask_all(jobs, &questions);
     let answers: HashMap<Definition, Arc<CheckedDefinition>> = questions
         .into_iter()
@@ -458,6 +673,147 @@ mod tests {
                 all.len()
             );
         }
+    }
+
+    /// A module whose definitions use each other: a pair across two
+    /// directories, with what each throws; a pair whose results are
+    /// inferred, which needs a written one; and a ring of three, with a
+    /// mistake in two of them.
+    const GROUPS: &[(&str, &str)] = &[
+        ("/proj/mod.gcsl", ""),
+        (
+            "/proj/a/a.gcsl",
+            "import b\nfn even(n: Int): Bool { if n == 0 { throw Error::A{} } else { b.odd(n - 1) } }\nfn ping(n: Int) { if n == 0 { 0 } else { pong(n - 1) } }\nfn pong(n: Int) { if n == 0 { 1 } else { ping(n - 1) } }\nfn alone(): Int { 1 }",
+        ),
+        (
+            "/proj/b/b.gcsl",
+            "import a\nfn odd(n: Int): Bool { if n == 0 { throw \"x\" } else { a.even(n - 1) } }\nfn r1(): Int { r2() + missing }\nfn r2(): Int { r3() }\nfn r3(): Int { r1() - \"s\" }",
+        ),
+    ];
+
+    /// Each definition of [`GROUPS`] by its name, with its answer, asked
+    /// in the order given by `order`, a permutation of the definitions'
+    /// places.
+    fn groups_answered(order: &[usize]) -> Vec<(String, Option<String>)> {
+        let front = front_of(GROUPS);
+        let declared = front.ask(&ProgramDeclared);
+        let all = declared.definitions();
+        let mut answers = vec![None; all.len()];
+        for &index in order {
+            answers[index] = Some(answer(&front, all[index]));
+        }
+        all.iter()
+            .zip(answers)
+            .map(|(definition, found)| {
+                let span = declared.definition_span(*definition);
+                let text = GROUPS
+                    .iter()
+                    .find_map(|(path, text)| {
+                        (front.env().file(&crate::files::Source::Path(path.into())) == span.file)
+                            .then_some(*text)
+                    })
+                    .expect("a definition is in a file of the module");
+                let name = text[span.range.start().into()..span.range.end().into()].to_owned();
+                (name, found.expect("every definition is asked for"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn definitions_that_use_each_other_are_answered_as_a_group() {
+        let count = definitions(&front_of(GROUPS)).len();
+        let answers = groups_answered(&(0..count).collect::<Vec<_>>());
+        let of = |name: &str| {
+            answers
+                .iter()
+                .find(|(found, _)| found == name)
+                .and_then(|(_, answer)| answer.clone())
+                .unwrap_or_else(|| panic!("`{name}` has an answer: {answers:#?}"))
+        };
+        // What each of a pair throws is the group's fixed point.
+        for name in ["even", "odd"] {
+            let answer = of(name);
+            assert!(
+                answer.contains("Error::A") && answer.contains("Message"),
+                "{answer}"
+            );
+        }
+        // Reported once, in the second declared, which the first checks.
+        assert!(!of("ping").contains("own result"), "{}", of("ping"));
+        assert!(of("pong").contains("own result"), "{}", of("pong"));
+        // Each mistake of a ring in its own member's answer, once.
+        assert!(
+            of("r1").contains("`missing`") && !of("r1").contains("`-`"),
+            "{}",
+            of("r1")
+        );
+        assert!(
+            of("r3").contains("`-`") && !of("r3").contains("`missing`"),
+            "{}",
+            of("r3")
+        );
+        assert!(of("r2").ends_with("[]"), "{}", of("r2"));
+        assert!(of("alone").ends_with("[]"), "{}", of("alone"));
+    }
+
+    #[test]
+    fn a_group_gives_the_same_answers_from_every_member_and_on_many_threads() {
+        let count = definitions(&front_of(GROUPS)).len();
+        let expected = groups_answered(&(0..count).collect::<Vec<_>>());
+        for first in 0..count {
+            let order: Vec<usize> = (0..count).map(|step| (step + first) % count).collect();
+            assert_eq!(groups_answered(&order), expected, "from {first}");
+        }
+        for round in 0..20 {
+            let front = front_of(GROUPS);
+            let all = definitions(&front);
+            let shown = |answers: Vec<Option<String>>| {
+                expected
+                    .iter()
+                    .map(|(name, _)| name.clone())
+                    .zip(answers)
+                    .collect::<Vec<_>>()
+            };
+            let answers: Vec<Vec<Option<String>>> = thread::scope(|scope| {
+                let threads: Vec<_> = (0..12)
+                    .map(|thread| {
+                        let (front, all) = (&front, &all);
+                        scope.spawn(move || {
+                            let mut answers = vec![None; all.len()];
+                            for step in 0..all.len() {
+                                let index = (step + thread + round) % all.len();
+                                answers[index] = answer(front, all[index]);
+                            }
+                            answers
+                        })
+                    })
+                    .collect();
+                threads
+                    .into_iter()
+                    .map(|thread| thread.join().unwrap())
+                    .collect()
+            });
+            for found in answers {
+                assert_eq!(shown(found), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn components_are_found_without_recursion() {
+        // A chain of 100,000, then a ring of three at its end.
+        let mut edges: Vec<Vec<usize>> = (1..=100_000).map(|next| vec![next]).collect();
+        edges.push(vec![100_001]);
+        edges.push(vec![100_002]);
+        edges.push(vec![100_000]);
+        let components = super::strongly_connected(&edges);
+        let mut rings: Vec<Vec<usize>> = components
+            .into_iter()
+            .filter(|component| component.len() > 1)
+            .collect();
+        assert_eq!(rings.len(), 1);
+        rings[0].sort_unstable();
+        assert_eq!(rings[0], [100_000, 100_001, 100_002]);
     }
 
     /// Calls nested `depth` deep around `inner`: the kind of expression

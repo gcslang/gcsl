@@ -96,6 +96,7 @@ cold: 0 diagnostics
   CheckDefinition: 91
   Declared: 32
   DefinitionCallees: 90
+  DefinitionGroups: 1
   DirUnit: 33
   Entries: 33
   ImportTarget: 30
@@ -113,6 +114,7 @@ a body changed in place: 0 diagnostics
   CheckDefinition: 91
   Declared: 1
   DefinitionCallees: 90
+  DefinitionGroups: 1
   Entries: 3
   Parsed: 1
   ProgramDeclared: 1
@@ -121,6 +123,7 @@ a body changed, moving what follows: 0 diagnostics
   CheckDefinition: 91
   Declared: 1
   DefinitionCallees: 90
+  DefinitionGroups: 1
   Parsed: 1
   ProgramDeclared: 1
 a comment inserted above the declarations: 0 diagnostics
@@ -128,6 +131,7 @@ a comment inserted above the declarations: 0 diagnostics
   CheckDefinition: 91
   Declared: 1
   DefinitionCallees: 90
+  DefinitionGroups: 1
   Parsed: 1
   ProgramDeclared: 1
 a signature changed: 1 diagnostics
@@ -135,6 +139,7 @@ a signature changed: 1 diagnostics
   CheckDefinition: 91
   Declared: 1
   DefinitionCallees: 90
+  DefinitionGroups: 1
   Parsed: 1
   ProgramDeclared: 1
 a declaration added: 1 diagnostics
@@ -142,6 +147,7 @@ a declaration added: 1 diagnostics
   CheckDefinition: 92
   Declared: 1
   DefinitionCallees: 91
+  DefinitionGroups: 1
   Entries: 3
   Parsed: 1
   ProgramDeclared: 1
@@ -150,6 +156,7 @@ an import added: 0 diagnostics
   CheckDefinition: 92
   Declared: 1
   DefinitionCallees: 91
+  DefinitionGroups: 1
   Parsed: 1
   ProgramDeclared: 1
 a file added: 0 diagnostics
@@ -157,6 +164,7 @@ a file added: 0 diagnostics
   CheckDefinition: 93
   Declared: 1
   DefinitionCallees: 92
+  DefinitionGroups: 1
   DirUnit: 1
   Entries: 3
   Listing: 1

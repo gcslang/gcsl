@@ -388,59 +388,112 @@ impl Declared {
         definition: Definition,
         answers: Option<&dyn Answers>,
     ) -> Result<Option<CheckedDefinition>, Stopped> {
+        Ok(self
+            .answer_definitions(&[definition], answers)?
+            .map(|mut answers| answers.pop().expect("one answer for one definition")))
+    }
+
+    /// Checks `members`, top-level definitions that use each other, a
+    /// strongly connected component of their callees, in one computation,
+    /// as [`check_definition`](Self::check_definition) checks one: each in
+    /// the order given, which is the order they are declared, the first
+    /// checking those of the others it uses inside itself, as checking in
+    /// place does. So what each throws is the fixed point of the group, and
+    /// a diagnostic that depends on which of them is checked first, as
+    /// recursion through inferred results does, is reported where the
+    /// first declared puts it. Each other definition they use is taken from
+    /// `answers`.
+    ///
+    /// One answer for each member, in the order given, each with its own
+    /// diagnostics, all with one fragment, whose root holds a function of
+    /// each; `Ok(None)` if they cannot be checked alone, as for
+    /// [`check_definition`](Self::check_definition).
+    ///
+    /// # Errors
+    ///
+    /// [`Stopped`] if `answers` stopped giving answers.
+    pub fn check_group(
+        self: &Arc<Self>,
+        members: &[Definition],
+        answers: Option<&dyn Answers>,
+    ) -> Result<Option<Vec<CheckedDefinition>>, Stopped> {
+        self.answer_definitions(members, answers)
+    }
+
+    /// Checks `members` in one computation: see
+    /// [`check_group`](Self::check_group).
+    fn answer_definitions(
+        self: &Arc<Self>,
+        members: &[Definition],
+        answers: Option<&dyn Answers>,
+    ) -> Result<Option<Vec<CheckedDefinition>>, Stopped> {
         let mut checker = Checker::over(self, None, true);
         checker.answers = answers;
-        let id = function::DefId(definition.0);
-        // Never from its own answer.
-        checker.check_definition(id);
-        if checker.stopped {
-            return Err(Stopped);
+        let ids: Vec<function::DefId> = members
+            .iter()
+            .map(|definition| function::DefId(definition.0))
+            .collect();
+        if ids.len() > 1 {
+            checker.group.clone_from(&ids);
+        }
+        for &id in &ids {
+            // Never from its own answer, nor from its group's: one checked
+            // already, inside another, is not checked again.
+            if matches!(checker.defs[id.0].state, function::DefState::Unchecked) {
+                checker.check_definition(id);
+            }
+            if checker.stopped {
+                return Err(Stopped);
+            }
         }
         if checker.unanswerable {
             return Ok(None);
         }
-        // What it learned, as it reports what it found: its own.
-        let facts = checker.finish_facts(Some(id)).map(Arc::new);
-        let (result, part) = match checker.defs[id.0].state.clone() {
-            function::DefState::Checked {
-                body: function::DefBody::Built(body),
-                ty,
-            } => {
-                // Its fragment's root holds a function of its body, which
-                // captures nothing: it reads no slot of its unit's.
-                let name = checker.def_name(id);
-                let span = checker.scopes.bindings[checker.defs[id.0].binding().0].name_span;
-                let node = checker.builder.add(
-                    NodeKind::Closure {
-                        body,
-                        up: 0,
-                        name,
-                        this: None,
-                    },
-                    span,
-                );
-                let slot = checker.builder.slot(node);
-                let builder = std::mem::take(&mut checker.builder);
-                (Ok(ty), Some((builder, node, slot)))
-            }
-            function::DefState::Failed { ty } => (Err(ty), None),
-            state => unreachable!("a definition checked alone is checked, not {state:?}"),
-        };
+        // What it learned, as it reports what it found: its own, given
+        // with the first of a group, which a program takes with the rest.
+        let facts = checker.finish_facts(Some(&ids)).map(Arc::new);
+        // Its fragment's root holds a function of each body, which captures
+        // nothing: it reads no slot of its unit's.
+        let mut root = None;
+        let results: Vec<_> = ids
+            .iter()
+            .map(|&id| match checker.defs[id.0].state.clone() {
+                function::DefState::Checked {
+                    body: function::DefBody::Built(body),
+                    ty,
+                } => {
+                    let name = checker.def_name(id);
+                    let span = checker.scopes.bindings[checker.defs[id.0].binding().0].name_span;
+                    let node = checker.builder.add(
+                        NodeKind::Closure {
+                            body,
+                            up: 0,
+                            name,
+                            this: None,
+                        },
+                        span,
+                    );
+                    root = Some(node);
+                    (Ok(ty), Some(checker.builder.slot(node)))
+                }
+                function::DefState::Failed { ty } => (Err(ty), None),
+                state => unreachable!("a definition checked alone is checked, not {state:?}"),
+            })
+            .collect();
         // The definition each of its globals reads, in the order they were
         // made, which is their order in its part.
-        let links = part.as_ref().map_or_else(Vec::new, |(builder, ..)| {
-            builder
+        let links: Vec<Definition> = if root.is_some() {
+            checker
+                .builder
                 .external_globals()
                 .into_iter()
                 .map(|global| Definition(checker.linked[&global].0.0))
                 .collect()
-        });
-        let body = part.and_then(|(builder, node, slot)| {
-            Some(Body {
-                slot,
-                part: builder.finish_apart(node)?,
-            })
-        });
+        } else {
+            Vec::new()
+        };
+        let part = root.and_then(|node| std::mem::take(&mut checker.builder).finish_apart(node));
+        let part = part.map(Arc::new);
         // What is at each place of its own tables, which a program that
         // links its fragment puts in its own: its builder's started empty.
         let types = std::mem::take(&mut checker.rt_decls);
@@ -448,24 +501,22 @@ impl Declared {
         coercions.sort_by_key(|(_, index)| *index);
         let coercions: Vec<Ty> = coercions.into_iter().map(|(ty, _)| ty).collect();
         let operations = checker.operation_places();
-        if let Some(body) = &body {
+        if let Some(part) = &part {
             debug_assert_eq!(
-                body.part.table_sizes(),
+                part.table_sizes(),
                 (types.len(), coercions.len()),
                 "what is at each place of an answer's tables is known"
             );
             debug_assert_eq!(
-                body.part.operations().len(),
+                part.operations().len(),
                 operations.len(),
                 "where each operation of an answer's table is declared is known"
             );
         }
-        let externs = checker.extern_uses_of(Some(id));
-        let ty = checker.defs[id.0].checked_type();
         let too_deep = checker.too_deep && !self.too_deep;
         // What this computation changed of the program's bindings that
         // says how they are used, which checking the program needs.
-        let flags = checker
+        let flags: Vec<_> = checker
             .scopes
             .bindings
             .changed()
@@ -478,49 +529,65 @@ impl Declared {
                 )
             })
             .collect();
-        let reads = checker.defs[id.0].reads.clone();
-        let checked = std::mem::take(&mut checker.checked_top_level)
-            .into_iter()
-            .filter(|other| *other != id)
-            .collect();
-        let excused = checker.excused.iter().copied().collect();
-        let type_defs = std::mem::take(&mut checker.type_defs);
-        let mut reported = Vec::new();
-        let mut too_deep_at = None;
-        for (diagnostic, reported_in) in checker.diagnostics.into_iter().zip(checker.reported_in) {
-            if reported_in != Some(id) {
+        let checked_top_level = std::mem::take(&mut checker.checked_top_level);
+        let excused: Vec<Span> = checker.excused.iter().copied().collect();
+        let meanings = Arc::new(std::mem::take(&mut checker.type_defs));
+        let mut reported: Vec<Vec<Diagnostic>> = vec![Vec::new(); ids.len()];
+        let mut too_deep_at = vec![None; ids.len()];
+        let diagnostics = std::mem::take(&mut checker.diagnostics);
+        let reported_in = std::mem::take(&mut checker.reported_in);
+        for (diagnostic, reported_in) in diagnostics.into_iter().zip(reported_in) {
+            let Some(at) = ids.iter().position(|id| Some(*id) == reported_in) else {
                 continue;
-            }
+            };
             if too_deep && diagnostic.message == TOO_DEEP {
-                too_deep_at = Some(reported.len());
+                too_deep_at[at] = Some(reported[at].len());
             }
-            reported.push(diagnostic);
+            reported[at].push(diagnostic);
         }
-        let lambda = ty
-            .as_ref()
-            .is_some_and(|ty| Ty::Function(ty.clone()).mentions_lambda());
-        let mut mentions: Vec<((FileId, FileId), Span)> = checker.mentions.into_iter().collect();
+        let mut mentions: Vec<((FileId, FileId), Span)> =
+            std::mem::take(&mut checker.mentions).into_iter().collect();
         mentions.sort_by_key(|((from, to), _)| (from.index(), to.index()));
-        Ok(Some(CheckedDefinition {
-            ty: ty.map(Ty::Function),
-            diagnostics: reported,
-            result,
-            body,
-            links,
-            types,
-            coercions,
-            operations,
-            externs,
-            mentions,
-            reads,
-            flags,
-            excused,
-            too_deep: too_deep_at,
-            checked,
-            lambda,
-            facts,
-            _meanings: type_defs,
-        }))
+        let mut facts = Some(facts);
+        let answers = ids
+            .iter()
+            .zip(results)
+            .zip(reported.into_iter().zip(too_deep_at))
+            .map(|((&id, (result, slot)), (diagnostics, too_deep))| {
+                let ty = checker.defs[id.0].checked_type();
+                let lambda = ty
+                    .as_ref()
+                    .is_some_and(|ty| Ty::Function(ty.clone()).mentions_lambda());
+                let body = slot
+                    .zip(part.clone())
+                    .map(|(slot, part)| Body { slot, part });
+                CheckedDefinition {
+                    ty: ty.map(Ty::Function),
+                    diagnostics,
+                    result,
+                    body,
+                    links: links.clone(),
+                    types: types.clone(),
+                    coercions: coercions.clone(),
+                    operations: operations.clone(),
+                    externs: checker.extern_uses_of(Some(id)),
+                    mentions: mentions.clone(),
+                    reads: checker.defs[id.0].reads.clone(),
+                    flags: flags.clone(),
+                    excused: excused.clone(),
+                    too_deep,
+                    checked: checked_top_level
+                        .iter()
+                        .copied()
+                        .filter(|other| *other != id)
+                        .collect(),
+                    lambda,
+                    facts: facts.take().flatten(),
+                    _meanings: meanings.clone(),
+                }
+            })
+            .collect();
+        Ok(Some(answers))
     }
 }
 
@@ -628,8 +695,9 @@ pub struct CheckedDefinition {
     /// see [`facts`].
     facts: Option<Arc<facts::Facts>>,
     /// The meanings of the types its computation declared, which its type
-    /// can name, kept while it lasts.
-    _meanings: ty::Meanings,
+    /// can name, kept while it lasts, and while the other answers of its
+    /// group last.
+    _meanings: Arc<ty::Meanings>,
 }
 
 impl std::fmt::Debug for CheckedDefinition {
@@ -667,7 +735,8 @@ impl CheckedDefinition {
 /// slower, for 2% less time checking the module on one thread.
 struct Body {
     slot: Slot,
-    part: gcsl2_runtime::ir::Part,
+    /// Its fragment, which the other definitions of its group share.
+    part: Arc<gcsl2_runtime::ir::Part>,
 }
 
 impl Checker<'_> {
@@ -816,6 +885,10 @@ impl Checker<'_> {
         if !body.part.uses_tables() {
             return Arc::clone(body.part.fragment());
         }
+        let key = Arc::as_ptr(body.part.fragment());
+        if let Some(fragment) = self.retabled.get(&key) {
+            return Arc::clone(fragment);
+        }
         let types: Vec<u32> = answer.types.iter().map(|def| self.rt_def(def)).collect();
         let coercions: Vec<u32> = answer
             .coercions
@@ -828,11 +901,13 @@ impl Checker<'_> {
             .zip(body.part.operations())
             .map(|(place, operation)| self.linked_operation(*place, operation, &types))
             .collect();
-        Arc::new(
+        let fragment = Arc::new(
             body.part
                 .fragment()
                 .retabled(&types, &coercions, &operations),
-        )
+        );
+        self.retabled.insert(key, Arc::clone(&fragment));
+        fragment
     }
 
     /// Checks `units`, as [`Declared::check_units`] does.
@@ -1007,6 +1082,8 @@ impl Checker<'_> {
             stopped: false,
             declared_defs: 0,
             checked_top_level: Vec::new(),
+            group: Vec::new(),
+            retabled: HashMap::new(),
             recorder: record.then(Box::default),
         };
         checker.scopes.file = Some(file);
@@ -1248,6 +1325,8 @@ impl Checker<'_> {
             stopped: false,
             declared_defs: declared.defs.len(),
             checked_top_level: Vec::new(),
+            group: Vec::new(),
+            retabled: HashMap::new(),
             recorder: declared.facts.is_some().then(Box::default),
         }
     }
@@ -1722,6 +1801,14 @@ pub(crate) struct Checker<'a> {
     /// The top-level definitions an answering computation has checked, in
     /// the order they were finished.
     checked_top_level: Vec<function::DefId>,
+    /// The definitions of the group an answering computation answers for,
+    /// if it answers for more than one: each is checked here, never taken
+    /// from an answer. See [`Declared::check_group`].
+    group: Vec<function::DefId>,
+    /// The fragment of each part linked into the program, as the program
+    /// links it, so that a part shared by a group's answers is one
+    /// fragment of the program: see [`Checker::retabled`].
+    retabled: HashMap<*const gcsl2_runtime::ir::Fragment, Arc<gcsl2_runtime::ir::Fragment>>,
     /// What it learns, if it records it: see [`facts`].
     recorder: Option<Box<facts::Recorder>>,
 }
