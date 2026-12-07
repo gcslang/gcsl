@@ -142,6 +142,11 @@ demand gives the call's identifier and its place in the source.
 arrives. Dropping the request leaves shared work available to other
 requests.
 
+A handle keeps its program alive. A binding that keeps a handle of its
+own program, such as a closure that captures one, keeps the program, and
+so the binding, alive for good. Keep such a handle outside the bindings,
+or let it go once the requests that need it are done.
+
 For ordered operations, use the call's main line and sequence number to
 perform the work in order. After a stop, `Request::overtaken` gives the
 calls that an earlier failure overtook on that request's line. Skip
@@ -152,7 +157,10 @@ those calls.
 Accept a `Callable` argument to run GCSL code from a callback.
 `Want::Call` takes the callable and a vector of argument handles and
 requests one level of the result. Use `Program::handle` to turn a Rust
-value converted to `Value` into an argument.
+value converted to `Value` into an argument. Each argument is converted
+to its parameter's type, as a call written in GCSL converts it: an `Int`
+given for a `Float` becomes a `Float`, and an object loses the fields its
+parameter doesn't have.
 
 After inspecting the callable, use `Callable::is_pure` to ask whether
 the checker can guarantee that calling it needs no host. A callable
