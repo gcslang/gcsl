@@ -1223,3 +1223,39 @@ fn earlier_host_cases_agree_across_eight_request_threads() {
         ),
     ]);
 }
+
+#[test]
+fn a_deferred_calls_call_only_callable_lasts_until_the_call_is_answered() {
+    use gcsl2::{Callable, FromGcsl};
+
+    let mut bindings = Bindings::new();
+    bindings.defer_all();
+    let text = "extern fn apply(f: (Int): Int): Int\napply(x => x * 10)";
+    let program = program(Program::load_text(load(bindings), "input.gcsls", text));
+    let mut request = program.test_request(Want::Look(program.root()));
+    let demand = waiting(&mut request).remove(0);
+    let callable = {
+        let call = demand.deferred_call().unwrap();
+        Callable::from_gcsl(&call.args()[0]).unwrap()
+    };
+    let call = |n: i64| {
+        let arg = program.handle(Value::Int(n.into())).unwrap();
+        finished(&mut program.test_request(Want::Call {
+            callable: callable.clone(),
+            args: vec![arg],
+        }))
+    };
+    // Before the call is answered, the host can call it, as often as it
+    // needs to.
+    assert_eq!(integer(&call(2).unwrap()), 20);
+    assert_eq!(integer(&call(3).unwrap()), 30);
+    demand.take_fulfil().unwrap().value(int(7));
+    assert_eq!(integer(&finished(&mut request).unwrap()), 7);
+    // After, it cannot.
+    let failure = call(4).unwrap_err();
+    assert!(
+        failure.diagnostic.primary.message.contains("call-only"),
+        "{:?}",
+        failure.diagnostic
+    );
+}

@@ -190,7 +190,9 @@ impl Demand {
     }
 
     /// The operation and arguments for a call recorded by
-    /// [`Bindings::defer_all`](crate::Bindings::defer_all).
+    /// [`Bindings::defer_all`](crate::Bindings::defer_all). A callable
+    /// among them that the call can only call can be called until the
+    /// call is answered.
     pub fn deferred_call(&self) -> Option<Call<'_>> {
         let call = self.raw.attachment::<DeferredCall>()?;
         let operation = self.program.0.graph.program().operation(call.op);
@@ -209,7 +211,7 @@ impl Demand {
                 &call.escaping,
                 self.call,
                 call.place,
-                None,
+                Some(&call.scope),
             ),
             id: self.call,
             order: call.order,

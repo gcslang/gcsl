@@ -171,7 +171,9 @@ purity to be known at the call site.
 
 Declare a callable parameter `escaping` if the host needs to keep it.
 `OperationCall::keep` gives the host a callable it can run later. For a
-call-only parameter, run the request while its callback is active.
+call-only parameter, run the request while its callback is active, or,
+for a call that `Bindings::defer_all` recorded, until the call is
+answered.
 
 Use `Program::make` with the declaration's name and payload to make an
 unsealed distinct type or error member. For an `extern type`, bind its
@@ -188,5 +190,7 @@ needs a host answer gives a demand that locates the call in the source.
 Use `Bindings::defer_all` to combine callbacks for operations you can
 answer with pending answers for the others. `Demand::deferred_call`
 gives the arguments and operation of an unbound call for inspection.
+A callable among them that the call can only call can be run, with
+`Want::Call`, until the call is answered.
 Use `Demand::take_fulfil` to take the once-only answer token when you
 are ready to perform the call.

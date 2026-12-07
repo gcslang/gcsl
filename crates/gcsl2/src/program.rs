@@ -772,6 +772,10 @@ pub(crate) struct DeferredCall {
     pub(crate) place: Span,
     pub(crate) fulfil: Mutex<Option<Fulfil>>,
     pub(crate) escaping: Vec<bool>,
+    /// The lifetime of the call-only callables among its arguments: the
+    /// record's, which goes when the call is answered or its pending
+    /// result dropped (Jack's decision 3 on the review).
+    pub(crate) scope: Arc<()>,
 }
 
 impl Issue for Issuer {
@@ -804,6 +808,7 @@ impl Issue for Issuer {
                     place: raw.place(),
                     fulfil: Mutex::new(Some(fulfil)),
                     escaping: bound.escaping.clone(),
+                    scope: Arc::new(()),
                 }));
                 return RawAnswer::Pending(pending.raw);
             }
