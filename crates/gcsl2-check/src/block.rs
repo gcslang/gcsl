@@ -769,7 +769,16 @@ impl Checker<'_> {
                         && stmt
                             .expr()
                             .is_some_and(|expr| self.calls_direct_abort(&expr));
-                    exprs.push((index, stmt.clone(), typed, purposeful, abort_hint));
+                    // "No effect" would be wrong of a loop whose body can
+                    // throw: what it collects is what nothing needs.
+                    let hint = if collecting && throws {
+                        Unused::Collects
+                    } else if abort_hint {
+                        Unused::Aborts
+                    } else {
+                        Unused::Plain
+                    };
+                    exprs.push((index, stmt.clone(), typed, purposeful, hint));
                 }
             }
             let taken = self.take_steps(gathered);
@@ -788,7 +797,7 @@ impl Checker<'_> {
 
         let mut value = None;
         let mut file_values: Vec<(gcsl2_diagnostics::FileId, Typed)> = Vec::new();
-        for (index, stmt, typed, purposeful, abort_hint) in exprs {
+        for (index, stmt, typed, purposeful, hint) in exprs {
             let file = files.map(|files| files[index]);
             if let Some(file) = file {
                 self.switch_file(file);
@@ -811,7 +820,7 @@ impl Checker<'_> {
                     }
                     _ => index + 1 == statements.len(),
                 };
-                self.unused_value(&stmt, previous_end, last, abort_hint);
+                self.unused_value(&stmt, &typed.ty, previous_end, last, hint);
             }
         }
 
@@ -1133,21 +1142,39 @@ impl Checker<'_> {
         Typed::new(node, ty)
     }
 
-    /// Reports an expression statement whose value nothing uses.
+    /// Reports an expression statement, of type `ty`, whose value nothing
+    /// uses.
     fn unused_value(
         &mut self,
         stmt: &ExprStmt,
+        ty: &Ty,
         previous_end: Option<gcsl2_diagnostics::TextSize>,
         last: bool,
-        abort_hint: bool,
+        hint: Unused,
     ) {
         let span = self.span(stmt.syntax());
-        let mut diagnostic = Diagnostic::error("this value is never used", span)
-            .with_note("it has no effect, so it would never be computed");
-        if abort_hint {
-            diagnostic = diagnostic
-                .with_note("to run this for its abort, declare it to return `Never`, or throw");
-        }
+        let mut diagnostic = match hint {
+            // Its body may throw, so "no effect" would be wrong: it is
+            // what it collects that nothing needs.
+            Unused::Collects => {
+                let item = ty.as_list().unwrap_or(Ty::Any);
+                Diagnostic::error("this loop collects a list that is never used", span)
+                    .with_note(format!(
+                        "its body gives {}, so the loop makes a list of them, `{ty}`, and \
+                         nothing needs the list's items, so its body never runs",
+                        item.with_article()
+                    ))
+                    .with_help(
+                        "to run the body for what it does, make it give `{}`: end it with a \
+                         statement, such as an `assert` about its value, or use the list",
+                    )
+            }
+            Unused::Aborts => Diagnostic::error("this value is never used", span)
+                .with_note("it has no effect, so it would never be computed")
+                .with_note("to run this for its abort, declare it to return `Never`, or throw"),
+            Unused::Plain => Diagnostic::error("this value is never used", span)
+                .with_note("it has no effect, so it would never be computed"),
+        };
         if last {
             diagnostic = diagnostic.with_note(
                 "a block that has fields gives an object of them, not its last expression",
@@ -2875,4 +2902,14 @@ fn built_in_changed(shown: &str, span: Span) -> Diagnostic {
         span,
     )
     .with_help("declare a binding of another name")
+}
+
+/// What more to say of a statement whose value nothing uses.
+#[derive(Clone, Copy)]
+enum Unused {
+    Plain,
+    /// It calls a definition whose body visibly ends in an abort.
+    Aborts,
+    /// It is a loop that collects a list, whose body can throw.
+    Collects,
 }

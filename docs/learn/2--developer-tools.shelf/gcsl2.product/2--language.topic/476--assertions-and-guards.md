@@ -179,15 +179,15 @@ an expression doesn't fail, assert something about its value.
 
 This includes a `for` that collects a list. Computing the list wouldn't run
 any of its items, so `for x in xs { check(x) }` written as a statement is
-an error. A body that ends in an `if` without `else` gives `none` when the
-condition is false, so that loop collects a list too. Write `else {}` to
-make the body give `{}`:
+an error. A body that gives `{}` collects nothing. An `if` without `else`
+whose branch only throws, asserts, assigns or never finishes gives `{}`,
+so this loop is a guard:
 
 ```gcsl
 fn stop(): Never { abort "negative" }
 
 fn checkAll(xs: List<Int>): Int {
-    for x in xs { if x < 0 { stop() } else {} }
+    for x in xs { if x < 0 { stop() } }
     xs.len()
 }
 ```

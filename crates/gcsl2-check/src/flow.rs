@@ -346,7 +346,15 @@ impl Checker<'_> {
                 typed
             }
             None if expr.else_token().is_some() => Typed::ERROR,
-            // A missing `else` gives `none`.
+            // A missing `else` gives `{}` if the branch gives `{}` or
+            // never finishes, as one that only throws, asserts or assigns
+            // does, and `none` otherwise (the language design, section 7).
+            None if then.diverges
+                || then.value.ty.unfold() == &Ty::Never
+                || then.value.ty.unfold() == &Ty::empty_object() =>
+            {
+                this.empty_object(span)
+            }
             None => Typed::new(this.add(NodeKind::Const(Value::None), span), Ty::None),
         });
         guards.merge(self.branch_never_guards(&otherwise));
