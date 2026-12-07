@@ -1,5 +1,7 @@
 //! Fingerprints of recipes and of the contents a request has prepared.
 
+use std::hash::{BuildHasher, RandomState};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::identity::{CodeIdentities, Fingerprint, Hash};
@@ -14,7 +16,15 @@ use crate::value::{Function, Mark, Value};
 pub(crate) struct ValueIdentities {
     program: Arc<Program>,
     code: OnceLock<Mutex<CodeIdentities>>,
+    /// What makes the identities of values made by ordered code this
+    /// graph's alone: see [`ValueIdentities::unique`].
+    graph: [u64; 3],
+    /// How many such identities the graph has given.
+    unique: AtomicU64,
 }
+
+/// How many graphs this process has made, so that each has a number.
+static GRAPHS: AtomicU64 = AtomicU64::new(0);
 
 /// Recipes without inputs can keep just their code location. Other recipes
 /// keep a fingerprint so the evaluator can release their inputs.
@@ -96,10 +106,63 @@ impl Recipe {
 
 impl ValueIdentities {
     pub(crate) fn new(program: Arc<Program>) -> Self {
+        let number = GRAPHS.fetch_add(1, Ordering::Relaxed);
+        // Random for each process, so that no other process's graph gives
+        // the same identities either.
+        let random = RandomState::new();
         Self {
             program,
             code: OnceLock::new(),
+            graph: [number, random.hash_one(number), random.hash_one(!number)],
+            unique: AtomicU64::new(0),
         }
+    }
+
+    /// Whether the value `state` makes comes from running something
+    /// ordered. Its code and inputs then do not identify it: two runs of
+    /// the same code with the same inputs can give different values, as
+    /// two calls that read a line do.
+    fn ordered(&self, state: &State) -> bool {
+        match state {
+            State::Pending {
+                fragment,
+                body,
+                slot,
+                ..
+            } => self.program.fragment(*fragment).body(*body).is_step(*slot),
+            State::Call { function, .. } => self.calls_ordered(function),
+            State::HostCall { callable, .. } => {
+                match callable.as_ref().and_then(Lazy::computed) {
+                    Some(Value::Function(function)) => self.calls_ordered(function),
+                    // Not known before it is computed, so taken to be.
+                    _ => true,
+                }
+            }
+            State::Operation { op, .. } => self.program.operation(*op).ordered,
+            _ => false,
+        }
+    }
+
+    /// Whether calling `function` can run something ordered.
+    fn calls_ordered(&self, function: &Function) -> bool {
+        let (fragment, body) = function.body();
+        self.program
+            .fragment(fragment)
+            .body(body)
+            .shape()
+            .is_none_or(|shape| shape.ordered)
+    }
+
+    /// An identity no other value has: of one made by ordered code.
+    fn unique(&self) -> Origin {
+        let mut hash = Fingerprint::new();
+        hash.write(&[b'v', 1, b'u']);
+        for part in self.graph {
+            hash.write(&part.to_le_bytes());
+        }
+        let made = self.unique.fetch_add(1, Ordering::Relaxed);
+        hash.write(&made.to_le_bytes());
+        Origin::Hash(hash.finish())
     }
 
     fn code(&self) -> std::sync::MutexGuard<'_, CodeIdentities> {
@@ -112,6 +175,10 @@ impl ValueIdentities {
     /// Keep a value's origin before running work takes the recipe away.
     pub(crate) fn remember(&self, value: &Lazy, state: &State) {
         if value.origin().is_some() {
+            return;
+        }
+        if self.ordered(state) {
+            value.keep_origin(self.unique());
             return;
         }
         let origin = match state {
@@ -194,6 +261,9 @@ impl ValueIdentities {
             // The evaluator may have saved the recipe while we waited for its lock.
             if let Some(origin) = value.origin() {
                 return Some(self.saved(origin));
+            }
+            if self.ordered(&state) {
+                return Some(self.saved(value.keep_origin(self.unique())));
             }
             Some(Source::Read(self.origin(value, &state)))
         } else {

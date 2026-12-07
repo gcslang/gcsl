@@ -287,6 +287,9 @@ pub struct Body {
     /// Whether what is given for each input can fail, as far as the
     /// checker knows, while the program is built.
     input_fails: Vec<bool>,
+    /// The initializers, by their place in `initializers`, whose slots are
+    /// ordered steps, sorted. Filled in by [`ProgramBuilder::finish`].
+    steps: Box<[u32]>,
 }
 
 impl Body {
@@ -331,6 +334,16 @@ impl Body {
             Some(index) => self.fails.get(index).copied().unwrap_or(true),
             None => false,
         }
+    }
+
+    /// Whether `slot` is an ordered step: its value comes from code that
+    /// runs something ordered, so two runs of the same code with the same
+    /// inputs can give different values. An input is not.
+    pub fn is_step(&self, slot: Slot) -> bool {
+        slot.index()
+            .checked_sub(self.inputs as usize)
+            .and_then(|index| u32::try_from(index).ok())
+            .is_some_and(|index| self.steps.binary_search(&index).is_ok())
     }
 
     /// The slots the body's entry node can read, sorted: the program's
@@ -1888,6 +1901,8 @@ pub struct ProgramBuilder {
     operations: Vec<Operation>,
     /// Whether each node's value, computed in full, can fail.
     fails: Vec<bool>,
+    /// The initializers of the slots that are ordered steps.
+    steps: std::collections::HashSet<NodeId>,
     error_family: Option<u64>,
     message: Option<BodyId>,
 }
@@ -1910,6 +1925,7 @@ impl Default for ProgramBuilder {
             types: Vec::new(),
             operations: Vec::new(),
             fails: Vec::new(),
+            steps: std::collections::HashSet::new(),
             error_family: None,
             message: None,
         }
@@ -2100,6 +2116,15 @@ impl ProgramBuilder {
         body.input_fails[input] = fails;
     }
 
+    /// Records that `slot` of `body` is an ordered step: see
+    /// [`Body::is_step`]. An input is never one, and is left as it is.
+    pub fn set_step(&mut self, body: BodyId, slot: Slot) {
+        let body = &self.bodies[body.index()];
+        if let Some(index) = slot.index().checked_sub(body.inputs as usize) {
+            self.steps.insert(body.initializers[index]);
+        }
+    }
+
     /// Whether `slot` of `body` can fail, once computed in full, as recorded
     /// for its initializer or for the input it is.
     pub fn slot_fails(&self, body: BodyId, slot: Slot) -> bool {
@@ -2230,6 +2255,8 @@ impl ProgramBuilder {
         }
         self.node_bodies.truncate(checkpoint.nodes);
         self.fails.truncate(checkpoint.nodes);
+        self.steps
+            .retain(|node| (node.0 as usize) < checkpoint.nodes);
         self.bodies.truncate(checkpoint.bodies);
         self.fragments.truncate(checkpoint.bodies);
         self.roots.retain(|root| root.index() < checkpoint.bodies);
@@ -2734,6 +2761,13 @@ impl ProgramBuilder {
                 .iter()
                 .map(|node| self.fails[node.0 as usize])
                 .collect();
+            if !self.steps.is_empty() {
+                body.steps = (0_u32..)
+                    .zip(&body.initializers)
+                    .filter(|(_, node)| self.steps.contains(node))
+                    .map(|(index, _)| index)
+                    .collect();
+            }
         }
         // Each node's and body's number in its fragment. A builder of one
         // fragment, as a definition checked alone has, numbers them so
