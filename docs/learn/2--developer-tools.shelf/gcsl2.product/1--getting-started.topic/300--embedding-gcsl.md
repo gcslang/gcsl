@@ -139,7 +139,9 @@ create a pending answer. Keep the `Fulfil` from
 once, from any thread.
 
 A request that needs a pending result returns `Stop::Waiting`. Each
-demand gives the call's identifier and its place in the source.
+demand gives the call's identifier and its place in the source. The
+demands include the ordered calls the program went on ahead of, since
+their answers can still fail the request.
 `Demand::on_settled` lets the host schedule another run when an answer
 arrives. Dropping the request leaves shared work available to other
 requests.
@@ -152,7 +154,10 @@ or let it go once the requests that need it are done.
 For ordered operations, use the call's main line and sequence number to
 perform the work in order. After a stop, `Request::overtaken` gives the
 calls that an earlier failure overtook on that request's line. Skip
-those calls.
+those calls. Once you give a call an error or a failure, run the request
+again. If it was waiting for a call that the failure overtook, it goes
+on from the failed call instead, as the program would have, so it never
+waits for a call you skip.
 
 ## Run a callable from the host
 

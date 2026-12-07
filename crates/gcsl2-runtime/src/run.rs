@@ -142,9 +142,8 @@ impl Run {
         let machine = Machine::resume(&self.graph, strand, self.line.clone(), cutting);
         match machine.run_until_stopped() {
             Stopped::Finished(outcome) => RunStop::Finished(outcome),
-            Stopped::Waiting(strand, demand, needed) => {
+            Stopped::Waiting(strand, mut demands, needed) => {
                 self.strand = Some(strand);
-                let mut demands = vec![demand];
                 self.help(needed, &mut demands);
                 RunStop::Waiting(demands)
             }
@@ -177,9 +176,11 @@ impl Run {
             let machine = Machine::needing(&self.graph, wanted.clone(), self.line.clone());
             // A strand that finishes, or fails, leaves what it computed in
             // the values; one that stops leaves its work in them.
-            if let Stopped::Waiting(_, demand, more) = machine.run_until_stopped() {
-                if demands.iter().all(|known| known.call != demand.call) {
-                    demands.push(demand);
+            if let Stopped::Waiting(_, found, more) = machine.run_until_stopped() {
+                for demand in found {
+                    if demands.iter().all(|known| known.call != demand.call) {
+                        demands.push(demand);
+                    }
                 }
                 needed.extend(more);
             }

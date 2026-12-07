@@ -117,6 +117,14 @@ impl Steps {
         self.any.store(true, Ordering::Release);
     }
 
+    /// Every step, the first set aside first, without taking them.
+    pub(crate) fn peek(&self) -> Vec<(Lazy, Option<Span>)> {
+        if !self.any.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        self.lock().clone()
+    }
+
     /// Takes every step, the first set aside first.
     pub(crate) fn take(&self) -> Vec<(Lazy, Option<Span>)> {
         if !self.any.load(Ordering::Acquire) {
