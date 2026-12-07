@@ -1,0 +1,68 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"default impl<T> Iterable<T> for Iterator<T> {\\n    fn iterate(): Iterator<T> { this }\\n}\")"
+---
+Root@0..86
+  ImplDecl@0..86
+    Ident@0..7 "default"
+    Whitespace@7..8 " "
+    Ident@8..12 "impl"
+    TypeParamList@12..15
+      Lt@12..13 "<"
+      TypeParam@13..14
+        Name@13..14
+          Ident@13..14 "T"
+      Gt@14..15 ">"
+    Whitespace@15..16 " "
+    GenericType@16..27
+      NameRef@16..24
+        Ident@16..24 "Iterable"
+      Lt@24..25 "<"
+      TypeList@25..26
+        NameRef@25..26
+          Ident@25..26 "T"
+      Gt@26..27 ">"
+    Whitespace@27..28 " "
+    ForKw@28..31 "for"
+    Whitespace@31..32 " "
+    GenericType@32..43
+      NameRef@32..40
+        Ident@32..40 "Iterator"
+      Lt@40..41 "<"
+      TypeList@41..42
+        NameRef@41..42
+          Ident@41..42 "T"
+      Gt@42..43 ">"
+    Whitespace@43..44 " "
+    MemberList@44..86
+      LBrace@44..45 "{"
+      Whitespace@45..50 "\n    "
+      FnDef@50..84
+        FnKw@50..52 "fn"
+        Whitespace@52..53 " "
+        Name@53..60
+          Ident@53..60 "iterate"
+        ParamList@60..62
+          LParen@60..61 "("
+          RParen@61..62 ")"
+        Colon@62..63 ":"
+        Whitespace@63..64 " "
+        GenericType@64..75
+          NameRef@64..72
+            Ident@64..72 "Iterator"
+          Lt@72..73 "<"
+          TypeList@73..74
+            NameRef@73..74
+              Ident@73..74 "T"
+          Gt@74..75 ">"
+        Whitespace@75..76 " "
+        BlockExpr@76..84
+          LBrace@76..77 "{"
+          Whitespace@77..78 " "
+          ExprStmt@78..82
+            ThisExpr@78..82
+              ThisKw@78..82 "this"
+          Whitespace@82..83 " "
+          RBrace@83..84 "}"
+      Whitespace@84..85 "\n"
+      RBrace@85..86 "}"

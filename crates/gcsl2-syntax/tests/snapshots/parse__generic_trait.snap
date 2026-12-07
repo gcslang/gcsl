@@ -1,0 +1,51 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"type Index<Key, Value> = trait { fn at(key: Key): Value }\")"
+---
+Root@0..57
+  TypeDecl@0..57
+    Ident@0..4 "type"
+    Whitespace@4..5 " "
+    Name@5..10
+      Ident@5..10 "Index"
+    TypeParamList@10..22
+      Lt@10..11 "<"
+      TypeParam@11..14
+        Name@11..14
+          Ident@11..14 "Key"
+      Comma@14..15 ","
+      Whitespace@15..16 " "
+      TypeParam@16..21
+        Name@16..21
+          Ident@16..21 "Value"
+      Gt@21..22 ">"
+    Whitespace@22..23 " "
+    Eq@23..24 "="
+    Whitespace@24..25 " "
+    Ident@25..30 "trait"
+    Whitespace@30..31 " "
+    MemberList@31..57
+      LBrace@31..32 "{"
+      Whitespace@32..33 " "
+      FnDef@33..55
+        FnKw@33..35 "fn"
+        Whitespace@35..36 " "
+        Name@36..38
+          Ident@36..38 "at"
+        ParamList@38..48
+          LParen@38..39 "("
+          Param@39..47
+            Name@39..42
+              Ident@39..42 "key"
+            TypeAnnotation@42..47
+              Colon@42..43 ":"
+              Whitespace@43..44 " "
+              NameRef@44..47
+                Ident@44..47 "Key"
+          RParen@47..48 ")"
+        Colon@48..49 ":"
+        Whitespace@49..50 " "
+        NameRef@50..55
+          Ident@50..55 "Value"
+      Whitespace@55..56 " "
+      RBrace@56..57 "}"

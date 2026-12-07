@@ -652,6 +652,13 @@ impl Checker<'_> {
         let Some(self_ty_syntax) = decl.self_ty() else {
             return;
         };
+        if let Some(word) = decl.default_token() {
+            self.report(Diagnostic::error(
+                "a `default impl` cannot be written yet",
+                Span::new(self.file, word.text_range()),
+            ));
+            return;
+        }
         let start = decl.syntax().text_range().start();
         let header = TextRange::new(start, self_ty_syntax.syntax().text_range().end());
         let span = Span::new(self.file, header);

@@ -2190,20 +2190,38 @@ impl Parser<'_> {
     /// Anywhere else, `impl` is an ordinary name, as in `impl{ … }` or
     /// `impl[0]`.
     fn impl_follows(&self) -> bool {
+        self.impl_at(0) || self.default_impl_follows()
+    }
+
+    /// Whether the significant token `at` after the next one is the word
+    /// `impl` starting an `impl` block, as [`impl_follows`] says.
+    ///
+    /// [`impl_follows`]: Self::impl_follows
+    fn impl_at(&self, at: usize) -> bool {
         use SyntaxKind as K;
-        if self.current_text() != "impl" {
+        if self.nth(at) != K::Ident || self.nth_text(at) != "impl" {
             return false;
         }
-        let (spaced, broken) = self.gap_after_next();
+        let (spaced, broken) = self.gap_after(at);
         if broken {
             return false;
         }
-        match self.nth(1) {
+        match self.nth(at + 1) {
             kind if kind.is_name() => true,
             K::Lt => !spaced,
             K::LBrace | K::LParen | K::LBracket => spaced,
             _ => false,
         }
+    }
+
+    /// Whether the word `default` is next, directly before an `impl` block
+    /// on its line: `default impl Debug for Version { … }`, an `impl` that
+    /// gives way. Anywhere else, `default` is an ordinary name.
+    fn default_impl_follows(&self) -> bool {
+        self.current() == SyntaxKind::Ident
+            && self.current_text() == "default"
+            && !self.gap_after_next().1
+            && self.impl_at(1)
     }
 
     /// What significant token `at` starts, if it is the word `extern`
@@ -2511,7 +2529,26 @@ impl Parser<'_> {
     /// The trivia between the next significant token and the one after:
     /// whether there is any, and whether it holds a line break.
     fn gap_after_next(&self) -> (bool, bool) {
-        let (index, mut offset) = self.next_significant();
+        self.gap_after(0)
+    }
+
+    /// The trivia between the significant token `n` after the next one and
+    /// the one after it: whether there is any, and whether it holds a line
+    /// break.
+    fn gap_after(&self, n: usize) -> (bool, bool) {
+        let (mut index, mut offset) = self.next_significant();
+        let mut left = n;
+        while index < self.tokens.len() {
+            let token = self.tokens[index];
+            if !token.kind.is_trivia() {
+                if left == 0 {
+                    break;
+                }
+                left -= 1;
+            }
+            offset += token.len;
+            index += 1;
+        }
         offset += self.tokens.get(index).map_or(0, |token| token.len);
         let (mut spaced, mut broken) = (false, false);
         for token in self.tokens.iter().skip(index + 1) {
@@ -2530,10 +2567,15 @@ impl Parser<'_> {
 
     /// `impl Trait for Type { … }` or `impl Type { … }`, with type
     /// parameters after `impl` if it has any, as in `impl<T> Describe for
-    /// List<T> { … }`. Returns its depth.
+    /// List<T> { … }`, and the word `default` before it if it is written.
+    /// Returns its depth.
     fn impl_decl(&mut self) -> u32 {
         use SyntaxKind as K;
         self.start(K::ImplDecl);
+        // The word `default`, if it is written.
+        if self.current_text() == "default" {
+            self.bump();
+        }
         let keyword = self.current_range();
         // The word `impl`.
         self.bump();
@@ -4811,7 +4853,7 @@ impl Parser<'_> {
                 "static" => self.nth(1) == K::FnKw,
                 "extern" => self.extern_at(0).is_some(),
                 "import" | "export" => self.import_follows(),
-                "impl" => self.impl_follows(),
+                "impl" | "default" => self.impl_follows(),
                 "type" => self.type_decl_follows(0),
                 _ => false,
             },

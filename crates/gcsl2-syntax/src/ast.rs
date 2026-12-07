@@ -2060,6 +2060,16 @@ impl ImplDecl {
         self.0.children().find_map(TypeParamList::cast)
     }
 
+    /// The word `default`, if it is written: an `impl` that gives way to
+    /// an ordinary one wherever both apply.
+    pub fn default_token(&self) -> Option<SyntaxToken> {
+        self.0
+            .children_with_tokens()
+            .filter_map(|element| element.into_token())
+            .find(|token| !token.kind().is_trivia())
+            .filter(|token| token.kind() == SyntaxKind::Ident && token.text() == "default")
+    }
+
     /// The `for` between the trait and the type, if it is written.
     pub fn for_token(&self) -> Option<SyntaxToken> {
         token(&self.0, SyntaxKind::ForKw)
