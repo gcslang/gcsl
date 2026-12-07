@@ -695,7 +695,7 @@ impl Strand {
             taken.push(lazy);
         }
         for env in &mut self.envs {
-            taken.extend(std::mem::take(&mut env.values).into_vec());
+            taken.extend(env.values.take());
         }
         for value in std::mem::take(&mut self.values) {
             taken.extend(value.into_parts());
@@ -2742,7 +2742,7 @@ impl<'p> Machine<'p> {
         }
         let mut state = lazy.lock();
         if self.graph.keep_made_identities {
-            self.graph.identities.remember(lazy, &state);
+            self.graph.identities.remember(lazy, &mut state);
         }
         match &mut *state {
             State::Entry => {

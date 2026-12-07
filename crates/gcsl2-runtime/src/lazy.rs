@@ -200,18 +200,55 @@ pub(crate) struct Lazy(Arc<Cell>);
 
 type Contents = Mutex<Vec<(Need, Hash)>>;
 
+/// What a cell's lock guards: how its value is computed, until it has
+/// been, and what is known of how the value was made.
+struct Locked {
+    state: State,
+    made: Made,
+}
+
+/// What is known of how a value was made: see
+/// [`crate::value_identity`].
+pub(crate) enum Made {
+    /// Nothing yet: it is found from the state when it is asked for.
+    Unknown,
+    /// Its fingerprint.
+    Hash(Hash),
+}
+
+/// A cell's lock, held: it gives the state, and [`StateGuard::made`].
+pub(crate) struct StateGuard<'a>(MutexGuard<'a, Locked>);
+
+impl StateGuard<'_> {
+    /// What is known of how the value was made.
+    pub(crate) fn made(&mut self) -> &mut Made {
+        &mut self.0.made
+    }
+}
+
+impl std::ops::Deref for StateGuard<'_> {
+    type Target = State;
+
+    fn deref(&self) -> &State {
+        &self.0.state
+    }
+}
+
+impl std::ops::DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.0.state
+    }
+}
+
 /// What a [`Lazy`] shares.
 struct Cell {
-    /// How it is computed, until it has been.
-    state: Mutex<State>,
+    /// How it is computed, until it has been, and how it was made.
+    state: Mutex<Locked>,
     /// Its value, once computed, which is read without taking the lock: a
     /// load, with no write, so that threads reading values they share do
     /// not contend for them. It is set before the state becomes
     /// [`State::Done`].
     done: OnceLock<Value>,
-    /// The fingerprint of how the value was made, kept before its recipe
-    /// is taken to compute it, and kept after.
-    made: OnceLock<Hash>,
     /// The contents at depths a host has actually needed to fingerprint.
     contents: OnceLock<Box<Contents>>,
     /// Where it was made, which its code runs in.
@@ -232,7 +269,7 @@ pub(crate) enum State {
         fragment: FragmentId,
         body: BodyId,
         slot: Slot,
-        env: Box<[Lazy]>,
+        env: Captured,
     },
     /// Not computed: `source` converted, once it is computed, with
     /// `coercion`. A failure to convert is reported at `span`. `source` is
@@ -316,7 +353,7 @@ pub(crate) enum State {
 impl Drop for State {
     fn drop(&mut self) {
         match self {
-            State::Pending { env, .. } => dismantle(std::mem::take(env).into_vec()),
+            State::Pending { env, .. } => dismantle(env.take()),
             State::Coerce { source, .. } => dismantle(source.take().into_iter().collect()),
             State::Call { inputs, .. } => {
                 dismantle(std::mem::take(inputs).into_iter().flatten().collect());
@@ -398,9 +435,11 @@ impl Lazy {
         #[cfg(any(test, feature = "count-cells"))]
         count::made();
         Self(Arc::new(Cell {
-            state: Mutex::new(state),
+            state: Mutex::new(Locked {
+                state,
+                made: Made::Unknown,
+            }),
             done,
-            made: OnceLock::new(),
             contents: OnceLock::new(),
             context,
             fails,
@@ -414,7 +453,7 @@ impl Lazy {
         fragment: FragmentId,
         body: BodyId,
         slot: Slot,
-        env: Box<[Lazy]>,
+        env: Captured,
         context: Context,
         fails: bool,
     ) -> Self {
@@ -535,13 +574,15 @@ impl Lazy {
     }
 
     /// The state, locked.
-    pub(crate) fn lock(&self) -> MutexGuard<'_, State> {
+    pub(crate) fn lock(&self) -> StateGuard<'_> {
         // A lock is only held to read or replace the state, which cannot
         // panic, so it is never poisoned.
-        self.0
-            .state
-            .lock()
-            .expect("a lazy value's lock is never poisoned")
+        StateGuard(
+            self.0
+                .state
+                .lock()
+                .expect("a lazy value's lock is never poisoned"),
+        )
     }
 
     /// Whether two lazy values are the same one.
@@ -584,15 +625,26 @@ impl Lazy {
         hash
     }
 
-    /// The fingerprint of how it was made, once it has been found.
+    /// The fingerprint of how it was made, once it has been found. Not to
+    /// be asked while its lock is held: see [`StateGuard::made`].
     pub(crate) fn origin(&self) -> Option<Hash> {
-        self.0.made.get().copied()
+        match self.lock().made() {
+            Made::Hash(hash) => Some(*hash),
+            Made::Unknown => None,
+        }
     }
 
     /// Keeps `hash` as the fingerprint of how it was made, unless one was
     /// kept first, and gives the one kept.
     pub(crate) fn keep_origin(&self, hash: Hash) -> Hash {
-        *self.0.made.get_or_init(|| hash)
+        let mut state = self.lock();
+        match state.made() {
+            Made::Hash(kept) => *kept,
+            made => {
+                *made = Made::Hash(hash);
+                hash
+            }
+        }
     }
 
     /// The value, if it has been computed.
@@ -756,7 +808,13 @@ impl fmt::Debug for Lazy {
         if let Some(value) = self.computed() {
             return write!(f, "Lazy({value:?})");
         }
-        match self.0.state.try_lock().as_deref() {
+        match self
+            .0
+            .state
+            .try_lock()
+            .as_deref()
+            .map(|locked| &locked.state)
+        {
             Ok(State::Entry) => f.write_str("Lazy(entry)"),
             Ok(State::Done) => f.write_str("Lazy(done)"),
             Ok(State::Pending { slot, .. }) => write!(f, "Lazy(pending {slot:?})"),
@@ -790,12 +848,13 @@ pub(crate) fn dismantle(mut values: Vec<Lazy>) {
         if let Some(value) = cell.done.take() {
             values.extend(value.into_parts());
         }
-        let state = cell
+        let state = &mut cell
             .state
             .get_mut()
-            .expect("a lazy value's lock is never poisoned");
+            .expect("a lazy value's lock is never poisoned")
+            .state;
         match state {
-            State::Pending { env, .. } => values.extend(std::mem::take(env).into_vec()),
+            State::Pending { env, .. } => values.extend(env.take()),
             State::Coerce { source, .. } => values.extend(source.take()),
             State::Call { inputs, .. } => {
                 values.extend(std::mem::take(inputs).into_iter().flatten())
@@ -829,7 +888,45 @@ pub(crate) struct Env {
     pub(crate) fragment: FragmentId,
     pub(crate) body: BodyId,
     pub(crate) code: Code,
-    pub(crate) values: Box<[Lazy]>,
+    pub(crate) values: Captured,
+}
+
+/// The lazy values of the slots some code reads, shared, so that the
+/// code computing a value and the record of how the value was made can
+/// both hold them without copying them.
+#[derive(Clone, Default)]
+pub(crate) struct Captured(Option<Arc<[Lazy]>>);
+
+impl Captured {
+    /// Takes them out, to be dropped one at a time, as [`dismantle`]
+    /// drops a chain: those that nothing else holds, and none if others
+    /// hold them too, which let them go when they are done.
+    pub(crate) fn take(&mut self) -> Vec<Lazy> {
+        match self.0.take() {
+            Some(values) if Arc::strong_count(&values) == 1 => values.iter().cloned().collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+impl From<Arc<[Lazy]>> for Captured {
+    fn from(values: Arc<[Lazy]>) -> Self {
+        Self(Some(values))
+    }
+}
+
+impl FromIterator<Lazy> for Captured {
+    fn from_iter<I: IntoIterator<Item = Lazy>>(values: I) -> Self {
+        Self(Some(values.into_iter().collect()))
+    }
+}
+
+impl std::ops::Deref for Captured {
+    type Target = [Lazy];
+
+    fn deref(&self) -> &[Lazy] {
+        self.0.as_deref().unwrap_or_default()
+    }
 }
 
 /// Which code of a body an [`Env`] is for.
@@ -878,7 +975,7 @@ pub(crate) fn capture(
     own: &[Lazy],
     outer_captures: &[SlotRef],
     outer: &[Lazy],
-) -> Box<[Lazy]> {
+) -> Captured {
     captures
         .iter()
         .map(|slot| match slot.up.checked_sub(1) {

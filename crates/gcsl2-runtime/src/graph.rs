@@ -64,7 +64,7 @@ use crate::Identity;
 use crate::error::EvalError;
 use crate::eval::{self, Machine};
 use crate::ir::{BodyId, FragmentId, GlobalId, OpId, Program};
-use crate::lazy::{Code, Env, Lazy, RunId};
+use crate::lazy::{Captured, Code, Env, Lazy, RunId};
 use crate::operation::{CallId, CallKey, Issue, LazyValue, Need, Settle};
 use crate::value::Value;
 use crate::value_identity::ValueIdentities;
@@ -96,7 +96,7 @@ pub struct Graph {
     unordered: Mutex<HashMap<CallKey, Lazy>>,
     /// For each fragment, once its root body has run, the lazy values of
     /// the slots its entry node reads, if it has one.
-    roots: Box<[OnceLock<Box<[Lazy]>>]>,
+    roots: Box<[OnceLock<Captured>]>,
     /// The lazy value of each global, once its fragment's root body has
     /// run.
     globals: Box<[OnceLock<Lazy>]>,
@@ -559,14 +559,14 @@ impl Graph {
             fragment,
             body: BodyId::ROOT,
             code: Code::Entry,
-            values: self.run_root(fragment).into(),
+            values: self.run_root(fragment).clone(),
         }
     }
 
     /// Runs `fragment`'s root body, unless it has been run, which makes
     /// its globals. Returns the lazy values of the slots its entry node
     /// reads.
-    fn run_root(&self, fragment: FragmentId) -> &[Lazy] {
+    fn run_root(&self, fragment: FragmentId) -> &Captured {
         self.roots[fragment.index()].get_or_init(|| {
             let program = &*self.program;
             let (slots, env) = eval::run(program, fragment, BodyId::ROOT, Vec::new(), &[], &None);

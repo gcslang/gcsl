@@ -22,7 +22,7 @@ use crate::identity::{CodeIdentities, Fingerprint, Hash};
 use crate::int::Int;
 use crate::ir::{BodyId, FragmentId, NodeKind, Program, Slot};
 use crate::key::Key;
-use crate::lazy::{Lazy, State};
+use crate::lazy::{Lazy, Made, State, StateGuard};
 use crate::operation::Need;
 use crate::value::{Function, Mark, Value};
 
@@ -214,8 +214,8 @@ impl ValueIdentities {
 
     /// Keeps a value's fingerprint before running work takes the recipe
     /// away.
-    pub(crate) fn remember(&self, value: &Lazy, state: &State) {
-        if value.origin().is_some() {
+    pub(crate) fn remember(&self, value: &Lazy, state: &mut StateGuard<'_>) {
+        if let Made::Hash(_) = state.made() {
             return;
         }
         let hash = if self.ordered(state) {
@@ -225,10 +225,10 @@ impl ValueIdentities {
             body,
             slot,
             env,
-        } = state
+        } = &**state
         {
             let mut recipe = self.slot_prefix(*fragment, *body, *slot, env.len());
-            for input in env {
+            for input in env.iter() {
                 let hash = self.of(input, Need::Lazy).expect("an input has an origin");
                 recipe.hash.write_hash(&hash);
             }
@@ -236,7 +236,7 @@ impl ValueIdentities {
         } else {
             self.walk(self.origin(value, state))
         };
-        value.keep_origin(hash);
+        *state.made() = Made::Hash(hash);
     }
 
     pub(crate) fn of(&self, value: &Lazy, need: Need) -> Option<Hash> {
@@ -282,22 +282,22 @@ impl ValueIdentities {
     }
 
     fn source(&self, value: &Lazy, need: Need) -> Option<Source> {
+        if need == Need::Lazy {
+            let mut state = value.lock();
+            if let Made::Hash(hash) = state.made() {
+                return Some(Source::Known(*hash));
+            }
+            if self.ordered(&state) {
+                let hash = self.unique();
+                *state.made() = Made::Hash(hash);
+                return Some(Source::Known(hash));
+            }
+            return Some(Source::Read(self.origin(value, &state)));
+        }
         if let Some(hash) = value.fingerprint(need) {
             return Some(Source::Known(hash));
         }
-        if need == Need::Lazy {
-            let state = value.lock();
-            // The evaluator may have kept it while we waited for its lock.
-            if let Some(hash) = value.origin() {
-                return Some(Source::Known(hash));
-            }
-            if self.ordered(&state) {
-                return Some(Source::Known(value.keep_origin(self.unique())));
-            }
-            Some(Source::Read(self.origin(value, &state)))
-        } else {
-            Some(Source::Read(self.contents(value.computed()?, need)))
-        }
+        Some(Source::Read(self.contents(value.computed()?, need)))
     }
 
     fn entry(&self) -> Recipe {
