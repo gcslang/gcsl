@@ -1058,6 +1058,11 @@ pub enum NodeKind {
     },
     /// Whether a value passes any of the tests.
     Is(Vec<TypeTest>, NodeId),
+    /// Whether a value carries no mark, or the outermost mark it carries
+    /// passes any of the tests, each a [`TypeTest::Mark`] or a
+    /// [`TypeTest::Family`]: whether the type it is of, rather than its
+    /// payload's, is one the tests name.
+    OutermostIs(Vec<TypeTest>, NodeId),
     /// The value of the first arm whose test the scrutinee passes. Only
     /// that arm is computed, and only the guards of the arms up to it. The
     /// checker guarantees that some arm takes every value.
@@ -1267,6 +1272,7 @@ impl NodeKind {
             | NodeKind::Abort(operand)
             | NodeKind::Not(operand)
             | NodeKind::Is(_, operand)
+            | NodeKind::OutermostIs(_, operand)
             | NodeKind::CheckLength { list: operand, .. }
             | NodeKind::HasLength { list: operand, .. }
             | NodeKind::Coerce(operand, _)
@@ -1333,7 +1339,9 @@ impl NodeKind {
     fn retable(&mut self, types: &[u32], coercions: &[u32], operations: &[u32]) {
         match self {
             NodeKind::Const(Value::Type(ty)) => *ty = Arc::new(ty.retabled(types)),
-            NodeKind::Is(tests, _) => *tests = retabled_tests(tests, types),
+            NodeKind::Is(tests, _) | NodeKind::OutermostIs(tests, _) => {
+                *tests = retabled_tests(tests, types);
+            }
             NodeKind::Match { tests, .. } => {
                 for test in tests {
                     if let ArmTest::Kind(kinds) = test {
@@ -1425,6 +1433,7 @@ impl NodeKind {
             | NodeKind::Not(a)
             | NodeKind::Field(a, _)
             | NodeKind::Is(_, a)
+            | NodeKind::OutermostIs(_, a)
             | NodeKind::Coerce(a, _)
             | NodeKind::Mark(a, _)
             | NodeKind::Bind(a, _)

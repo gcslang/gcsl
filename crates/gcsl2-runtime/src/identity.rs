@@ -1061,6 +1061,11 @@ impl CodeIdentities {
                 self.type_tests(frame, tests);
                 next.push(Work::Node(*operand));
             }
+            NodeKind::OutermostIs(tests, operand) => {
+                out.push(52);
+                self.type_tests(frame, tests);
+                next.push(Work::Node(*operand));
+            }
             NodeKind::Match {
                 scrutinee,
                 tests,

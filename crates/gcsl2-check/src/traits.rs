@@ -3592,6 +3592,36 @@ impl Checker<'_> {
         }))
     }
 
+    /// The tests of the distinct types and members with an `impl` of
+    /// `ToString` of their own, which `print` shows a value of by its
+    /// `toString()`: a value of another such type has one only through its
+    /// payload, and is shown by its `Debug`. `None` if the program has
+    /// none, which is most, and only a value without a mark has its own.
+    pub(crate) fn own_to_string(&self) -> Option<Vec<gcsl2_runtime::ir::TypeTest>> {
+        let to_string = self.prelude.to_string.as_ref()?.id().clone();
+        let candidates = self.methods.get("toString")?;
+        let mut tests: Vec<gcsl2_runtime::ir::TypeTest> = Vec::new();
+        for candidate in candidates {
+            let info = &self.impls[candidate.index];
+            if info.broken
+                || info
+                    .trait_def
+                    .as_ref()
+                    .is_none_or(|def| def.id() != &to_string)
+            {
+                continue;
+            }
+            for member in info.bounded.members().iter() {
+                if let Ty::Named(named) = member
+                    && !named.def.is_alias()
+                {
+                    tests.push(named.mark_test());
+                }
+            }
+        }
+        (!tests.is_empty()).then_some(tests)
+    }
+
     // The language's operations through their traits.
 
     /// Whether an operation on a value of type `ty` goes through the

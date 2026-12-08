@@ -19,19 +19,19 @@ note: in this call
   2 │ print(parse("zz"))
     ╰╴      ───────────
 note: needed by this
-    ╭▸ <prelude/print.gcsl>:4:10
+    ╭▸ <prelude/print.gcsl>:8:10
     │
-  4 │ fn print(value: Any, end = "\n", to: Writer = io.stdout) -> {} {
+  8 │ fn print(value: Any, end = "\n", to: Writer = io.stdout) -> {} {
     ╰╴         ──────────
 note: needed by this
-    ╭▸ <prelude/print.gcsl>:6:23
+    ╭▸ <prelude/print.gcsl>:12:23
     │
-  6 │         let text = if value is ToString { value.toString() } else { value.debugString() }
+ 12 │         let text = if value is ToString and hasOwnToString(value) {
     ╰╴                      ─────
 note: needed by this
-    ╭▸ <prelude/print.gcsl>:7:18
+    ╭▸ <prelude/print.gcsl>:17:18
     │
-  7 │         to.write(text + end)
+ 17 │         to.write(text + end)
     ╰╴                 ────
 note: in this call
     ╭▸ /input.gcsls:2:1

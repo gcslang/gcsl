@@ -432,6 +432,12 @@ impl Checker<'_> {
                     Some(by) => NodeKind::ShowBy { value, by },
                     None => NodeKind::Builtin(builtin, value),
                 },
+                // A value has a `ToString` of its own if its type is
+                // one of those with an `impl` of their own.
+                gcsl2_runtime::Builtin::HasOwnToString => match self.own_to_string() {
+                    Some(tests) => NodeKind::OutermostIs(tests, value),
+                    None => NodeKind::Builtin(builtin, value),
+                },
                 _ => NodeKind::Builtin(builtin, value),
             }
         } else {

@@ -963,6 +963,63 @@ fn v(): Version { Version{ \"1.2\" } }
 }
 
 #[test]
+fn print_shows_a_types_own_to_string_and_otherwise_its_debug() {
+    let mut sources = SourceMap::new();
+    let outcome = run(
+        &mut sources,
+        "input",
+        "type Money = distinct Int
+impl Debug for Money { fn debugString(): String { \"${(this: Int)}\" } }
+type Version = distinct String
+impl ToString for Version { fn toString(): String { \"v{(this: String)}\" } }
+type Plain = distinct Int
+type Shape = enum Int
+type Shape::Dot = Int
+impl ToString for Shape { fn toString(): String { \"a shape\" } }
+type Outer = distinct Version
+let m = Money{ 3 }
+let held: Any = m
+let version: Any = Version{ \"1.2\" }
+print(m)
+print(held)
+print([m])
+print(Version{ \"1.2\" })
+print(version)
+print(Plain{ 4 })
+print(Shape::Dot{ 5 })
+print(Outer{ Version{ \"2\" } })
+print(\"text\")
+print(7)
+print(2.5)
+print(true)
+eprint(m)
+1",
+    );
+    assert!(
+        outcome.diagnostics.is_empty(),
+        "{}",
+        render(&outcome.diagnostics, &sources, Color::Never)
+    );
+    // A distinct type over `Int` has `Int`'s `ToString` only through its
+    // payload, so `Money` is shown by its own `Debug`, held as `Any` too;
+    // `Plain`, with neither, by the language's form; `Outer` too, though
+    // its payload has one of its own. An `impl` for an enum is its
+    // members' own.
+    assert_eq!(
+        outcome.stdout,
+        "$3\n$3\n[$3]\nv1.2\nv1.2\nPlain{ 4 }\na shape\nOuter{ Version{ \"2\" } }\ntext\n7\n2.5\ntrue\n"
+    );
+    assert_eq!(outcome.stderr, "$3\n");
+    // A program with no `ToString` of its own.
+    let outcome = run(
+        &mut sources,
+        "input",
+        "type Plain = distinct Int\nlet held: Any = Plain{ 4 }\nprint(Plain{ 4 })\nprint(held)\nprint(4)\n1",
+    );
+    assert_eq!(outcome.stdout, "Plain{ 4 }\nPlain{ 4 }\n4\n");
+}
+
+#[test]
 fn and_or_and_not_for_a_type_other_than_bool() {
     values(&[(
         "type Flags = distinct Int

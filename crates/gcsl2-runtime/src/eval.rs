@@ -4050,6 +4050,20 @@ impl<'p> Machine<'p> {
                     tests.iter().any(|test| passes(program, test, &value)),
                 ))
             }
+            NodeKind::OutermostIs(tests, _) => {
+                let value = self.pop();
+                Ok(Value::Bool(match value.marks().next() {
+                    None => true,
+                    Some(mark) => tests.iter().any(|test| match test {
+                        TypeTest::Mark(id) => mark.id == *id,
+                        TypeTest::Family(family) => matches!(
+                            &mark.id,
+                            crate::value::MarkId::Member { family: of, .. } if of == family
+                        ),
+                        _ => false,
+                    }),
+                }))
+            }
             NodeKind::Object(object) => {
                 let keys = self.values.split_off(self.values.len() - object.keys.len());
                 let spread_values = self
