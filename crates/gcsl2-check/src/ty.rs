@@ -1537,9 +1537,20 @@ impl Ty {
                 params: function
                     .params
                     .iter()
-                    .map(|param| ParamTy {
-                        ty: each(&param.ty),
-                        ..param.clone()
+                    .map(|param| {
+                        let ty = each(&param.ty);
+                        // A parameter written as a type parameter is given
+                        // its argument as a value, whatever it stands for:
+                        // a callable it stands for is not call-only, so a
+                        // lambda given for it takes no state.
+                        let escaping = param.escaping
+                            || (!matches!(param.ty, Ty::Function(_))
+                                && matches!(ty, Ty::Function(_)));
+                        ParamTy {
+                            ty,
+                            escaping,
+                            ..param.clone()
+                        }
                     })
                     .collect(),
                 result: each(&function.result),

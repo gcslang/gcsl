@@ -216,6 +216,39 @@ fn a_list_written_out_takes_values_of_its_items_type_widened() {
 }
 
 #[test]
+fn a_lambda_given_a_list_of_callables_calls_each_as_a_value() {
+    // A callable item given to a lambda is not call-only, so the lambda
+    // takes no state: a primitive calls it as `map` and `filter` do, and a
+    // method's own call as `isAny`'s does. Each panicked.
+    cases(&[
+        (
+            "let fs: List<(): Int> = [() => 1, () => 2]\nfs.map(f => f())",
+            "[1, 2]",
+        ),
+        (
+            "let fs: List<(): Int> = [() => 1, () => 2]\nfs.filter(f => f() > 1).map(f => f())",
+            "[2]",
+        ),
+        (
+            "let fs: List<(): Int> = [() => 1, () => 2]\n[fs.isAny(f => f() > 1), fs.count(f => f() > 1), fs.fold(0, (s, f) => s + f())]",
+            "[true, 1, 3]",
+        ),
+        (
+            "let fs: List<(): Int> = [() => 1, () => 2]\nlet f = fs.first(f => f() > 1) ?? (() => 0)\nf()",
+            "2",
+        ),
+        (
+            "let fs: List<(): Int> = [() => 1, () => 2]\nfs.takeWhile(f => f() < 2).map(f => f())",
+            "[1]",
+        ),
+        (
+            "let fs: List<(): Int> = [() => 1, () => 2]\nlet mut total = 0\nfs.each(f => { total += f() })\ntotal",
+            "3",
+        ),
+    ]);
+}
+
+#[test]
 fn iterable_stays_covariant_in_its_items() {
     // Its default methods take items only in the parameters of a callable
     // parameter, so a range is an `Iterable<Int | String>`.

@@ -1295,6 +1295,16 @@ fn what_mutual_recursion_through_a_trait_finds_later_still_counts() {
 }
 
 #[test]
+fn a_type_parameter_that_stands_for_a_callable_is_given_it_as_a_value() {
+    // `g` is not call-only: `apply` calls `f` with one argument. It
+    // panicked while the program ran.
+    values(&[(
+        "fn apply<T>(f: (T): Int, x: T): Int { f(x) }\napply<(): Int>(g => g(), () => 1)",
+        "1",
+    )]);
+}
+
+#[test]
 fn generic_definitions_can_call_each_other_before_either_is_checked() {
     values(&[(
         "let fn even<T>(items: List<T>, n: Int): List<T> { if n == 0 { items } else { odd(items, n - 1) } }
