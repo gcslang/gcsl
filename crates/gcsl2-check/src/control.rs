@@ -442,11 +442,24 @@ pub(crate) struct Checkpoint {
 }
 
 /// What a loop is, beyond its body.
+/// How a `for` pulls its items: see [`Checker::pulled_loop`].
+struct Pulled {
+    iterate: Iterate,
+    /// What it iterates: the iterator `iterate()` gives, or the stream.
+    iterable: NodeId,
+    /// The function each item is pulled with.
+    pull: NodeId,
+    /// The type of each item.
+    item: Ty,
+}
+
 enum LoopSpec {
     /// `for patterns in iterable if filter`.
     For {
         iterate: Option<Iterate>,
         iterable: Option<NodeId>,
+        /// The function that pulls each item, if they are pulled.
+        pull: Option<NodeId>,
         patterns: Vec<Pattern>,
         items: Vec<Ty>,
         filter: Option<Expr>,
@@ -617,7 +630,22 @@ impl Checker<'_> {
             (None, None) => iterable.ty.operational().widen(),
         };
         let mut object_keys = None;
+        // A type of its own with its own `Iterable`, and a type the
+        // language's own loops do not take but `Iterable` or `Stream` does,
+        // is pulled from, an item at a time.
+        let pulled = self.pulled_loop(&iterable, &iterated, iterable_span, two, span);
+        let mut pull = None;
+        let mut iterable_node = iterable.node;
         let (iterate, items) = match iterated {
+            _ if let Some(pulled) = pulled => {
+                pull = Some(pulled.pull);
+                iterable_node = Some(pulled.iterable);
+                let items = match (pulled.iterate, two) {
+                    (Iterate::Pull { .. }, true) => vec![Ty::Int, pulled.item],
+                    _ => vec![pulled.item],
+                };
+                (Some(pulled.iterate), items)
+            }
             Ty::Object(_) if let Some(object) = object => {
                 // Each field the type lists, then the others its types for
                 // other fields take: only those are iterated.
@@ -672,9 +700,10 @@ impl Checker<'_> {
                     Some(Iterate::Object) => {
                         "`for` over an object takes two names, for each key and value"
                     }
-                    Some(Iterate::List { .. }) => {
-                        "`for` over a list takes one name, or two for each position and item"
+                    Some(Iterate::List { .. } | Iterate::Pull { .. }) => {
+                        "`for` over a list or an iterable takes one name, or two for each position and item"
                     }
+                    Some(Iterate::Stream) => "`for` over a stream takes one name",
                     _ => "`for` over a range or a string takes one name",
                 };
                 let names_span = self
@@ -695,15 +724,106 @@ impl Checker<'_> {
         } else {
             vec![Ty::Error; patterns.len()]
         };
+        let stream = iterate == Some(Iterate::Stream);
         let spec = LoopSpec::For {
             iterate,
-            iterable: iterable.node,
+            iterable: iterable_node,
+            pull,
             patterns,
             items,
             filter: expr.filter(),
             keys: object_keys,
         };
-        self.run_loop(spec, expr.body(), span, statement)
+        let looped = self.run_loop(spec, expr.body(), span, statement);
+        // Each item of a stream is pulled in order, so the loop runs where
+        // it is written.
+        if stream {
+            return self.step(looped, span);
+        }
+        looped
+    }
+
+    /// How a `for` over `iterable`, at `at`, whose type as the language's
+    /// own loops see it is `iterated`, pulls its items, if it does: for a
+    /// type of its own with its own `Iterable`, and for any other type the
+    /// language's own loops do not take but `Iterable` or `Stream` does.
+    /// `two` says whether the loop takes positions too.
+    fn pulled_loop(
+        &mut self,
+        iterable: &Typed,
+        iterated: &Ty,
+        at: Span,
+        two: bool,
+        span: Span,
+    ) -> Option<Pulled> {
+        let node = iterable.node?;
+        let ty = &iterable.ty;
+        if Self::fixed_behavior(ty) {
+            return None;
+        }
+        let native = matches!(
+            iterated,
+            Ty::List(_) | Ty::Object(_) | Ty::Range | Ty::String | Ty::Error
+        );
+        let operand = crate::expr::Operand {
+            node,
+            ty: ty.clone(),
+            span: at,
+        };
+        // Where the language's own loops take none of it, any type whose
+        // every value `Iterable` gives items to is pulled from, a string
+        // among the others in a union.
+        let iterable_way = if native {
+            self.has_own_behavior(ty, "Iterable", "iterate")
+        } else {
+            self.behavior_found(ty, "Iterable", "iterate")
+        };
+        if iterable_way {
+            let iterator =
+                self.behavior_call("Iterable", "iterate", &operand, &[], "`for`", span)?;
+            let item = self.trait_argument("Iterator", &iterator.ty, span);
+            let pull = self.def_ref(self.prelude.pull_next?, span).node?;
+            return Some(Pulled {
+                iterate: Iterate::Pull { positions: two },
+                iterable: iterator.node?,
+                pull,
+                item,
+            });
+        }
+        if !native && self.behavior_found(ty, "Stream", "next") {
+            let item = self.trait_argument("Stream", ty, span);
+            let pull = self.def_ref(self.prelude.pull_stream?, span).node?;
+            return Some(Pulled {
+                iterate: Iterate::Stream,
+                iterable: node,
+                pull,
+                item,
+            });
+        }
+        None
+    }
+
+    /// The argument a value of type `ty` gives the prelude's trait
+    /// `trait_name`, which takes one: what `Iterator<Int>` or a list, an
+    /// iterator of its items, gives `Iterator`, read through the `impl`s
+    /// that make the type's values the trait's. `Any` if none says.
+    pub(crate) fn trait_argument(&self, trait_name: &str, ty: &Ty, span: Span) -> Ty {
+        let Some(trait_def) = self.prelude.behaviors.get(trait_name).cloned() else {
+            return Ty::Error;
+        };
+        let var = Arc::new(crate::ty::TypeVar::new(
+            crate::ty::DeclId::At(span, crate::ty::Role::Param),
+            "Item".into(),
+        ));
+        let wanted = Ty::Named(Arc::new(crate::ty::NamedTy::new(
+            trait_def,
+            vec![Ty::Var(var.clone())],
+        )));
+        let mut found: crate::infer::Found = std::collections::HashMap::new();
+        crate::infer::unify(&wanted, ty, std::slice::from_ref(&var), &mut found, span);
+        found.remove(var.id()).map_or(Ty::Any, |candidates| {
+            Ty::union(candidates.into_iter().map(|(ty, _)| ty))
+        })
     }
 
     /// `while c { … }`.
@@ -1048,7 +1168,12 @@ impl Checker<'_> {
 
         // Each item can fail if what is iterated can, and the carried
         // bindings' values, which iterations make, are taken to.
+        // A pulled item comes from a call, which can fail.
         let iterable_fails = match spec {
+            LoopSpec::For {
+                iterate: Some(iterate),
+                ..
+            } if iterate.pulls() => true,
             LoopSpec::For {
                 iterable: Some(iterable),
                 ..
@@ -1299,14 +1424,20 @@ impl Checker<'_> {
         collect: bool,
         span: Span,
     ) -> Option<NodeId> {
-        let (iterate, iterable, keys) = match spec {
+        let (iterate, iterable, pull, keys) = match spec {
             LoopSpec::For {
                 iterate,
                 iterable,
+                pull,
                 keys,
                 ..
-            } => (iterate.as_ref().copied()?, Some((*iterable)?), keys.clone()),
-            LoopSpec::While { .. } => (Iterate::Nothing, None, None),
+            } => (
+                iterate.as_ref().copied()?,
+                Some((*iterable)?),
+                *pull,
+                keys.clone(),
+            ),
+            LoopSpec::While { .. } => (Iterate::Nothing, None, None, None),
         };
         let initial: Option<Vec<SlotRef>> = initial
             .iter()
@@ -1335,6 +1466,7 @@ impl Checker<'_> {
         let node = LoopNode {
             iterate,
             iterable,
+            pull,
             body,
             initial: initial?,
             control: control?,

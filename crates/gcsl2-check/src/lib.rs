@@ -2736,6 +2736,18 @@ impl Checker<'_> {
             self.prelude_span = self.traits[debug.id()].span;
         }
         self.declare_definitions_in(&statements, Some(&statement_files));
+        // The functions a loop pulls with, which are private to their file.
+        let private = |this: &Self, name: &str| {
+            let scope = this.scopes.scopes.last()?;
+            let id = scope
+                .private
+                .values()
+                .find_map(|names| names.get(name).copied())?;
+            this.scopes.bindings[id.0].def
+        };
+        self.prelude.pull_next = private(self, "pullNext");
+        self.prelude.pull_stream = private(self, "pullStream");
+        self.prelude.collect_items = private(self, "collectItems");
         self.collect_impls_in(&statements, Some(&statement_files));
         self.in_prelude = false;
         self.switch_file(file);

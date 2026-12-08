@@ -388,11 +388,19 @@ pub(crate) struct Prelude {
     /// The traits behind the language's operations, by name: see
     /// [`BEHAVIORS`].
     pub(crate) behaviors: std::collections::HashMap<&'static str, Arc<TypeDef>>,
+    /// The function a `for` over an iterator pulls each item with, which
+    /// gives the item and the rest.
+    pub(crate) pull_next: Option<DefId>,
+    /// The ordered function a `for` over a stream pulls each item with.
+    pub(crate) pull_stream: Option<DefId>,
+    /// The function a spread of an iterable into a list makes the list of
+    /// its items with.
+    pub(crate) collect_items: Option<DefId>,
 }
 
 /// The prelude's traits that the language's operations go through, where
 /// its own rules for the built-in types do not apply.
-pub(crate) const BEHAVIORS: [&str; 16] = [
+pub(crate) const BEHAVIORS: [&str; 18] = [
     "Equatable",
     "Comparable",
     "Add",
@@ -409,6 +417,8 @@ pub(crate) const BEHAVIORS: [&str; 16] = [
     "Contains",
     "Index",
     "Iterable",
+    "Iterator",
+    "Stream",
 ];
 
 impl Checker<'_> {
@@ -3506,25 +3516,44 @@ impl Checker<'_> {
     /// for Duration` is beside the prelude's `Int`. A type made only of the
     /// built-in types the language reasons with never does, so their
     /// operations cost nothing more.
+    ///
+    /// A type of its own has the behavior of its own when the methods it
+    /// has for it are not its payload's: a `Duration` over an `Int` with
+    /// only `Int`'s `Add` has its payload's, and one with an `impl` of its
+    /// own does not; nor does a distinct type over an object with its own
+    /// `Iterable`, which has `Contains` through it, where its payload has
+    /// none.
     pub(crate) fn has_own_behavior(&self, ty: &Ty, trait_name: &str, method: &str) -> bool {
+        // Most types hold no type of their own, which this tells without
+        // gathering anything.
+        let may_be_own = ty.members().iter().any(|member| {
+            matches!(member, Ty::Var(_))
+                || matches!(member, Ty::Named(named) if !named.def.is_alias())
+        });
+        if !may_be_own {
+            return false;
+        }
         let Some(trait_def) = self.prelude.behaviors.get(trait_name) else {
             return false;
         };
-        let nominal = receiver_members(ty)
-            .iter()
-            .any(|member| matches!(member, Ty::Named(named) if !named.def.is_alias()));
-        if !nominal {
-            return false;
-        }
         let id = trait_def.id();
-        match self.find_methods(ty, method, &|info| {
-            info.trait_def.as_ref().is_some_and(|def| def.id() == id)
-        }) {
-            Lookup::Found(candidates) => candidates
-                .iter()
-                .any(|candidate| !self.impls[candidate.index].prelude),
+        let found = |ty: &Ty| -> Option<Vec<usize>> {
+            match self.find_methods(ty, method, &|info| {
+                info.trait_def.as_ref().is_some_and(|def| def.id() == id)
+            }) {
+                Lookup::Found(candidates) => {
+                    Some(candidates.iter().map(|candidate| candidate.index).collect())
+                }
+                _ => None,
+            }
+        };
+        receiver_members(ty).iter().any(|member| match member {
+            Ty::Named(named) if !named.def.is_alias() => {
+                let own = found(member);
+                own.is_some() && own != found(named.payload())
+            }
             _ => false,
-        }
+        })
     }
 
     /// Whether an operation the language's own rules do not take, on a
@@ -3577,6 +3606,23 @@ impl Checker<'_> {
             }
             _ => false,
         }
+    }
+
+    /// Whether some `impl` of the prelude's trait `trait_name` gives every
+    /// value of type `ty` its member `method`: for an operation the
+    /// language's own rules take none of, as a `for` over a union of a list
+    /// and a string, which only `Iterable` takes whole.
+    pub(crate) fn behavior_found(&self, ty: &Ty, trait_name: &str, method: &str) -> bool {
+        let Some(trait_def) = self.prelude.behaviors.get(trait_name) else {
+            return false;
+        };
+        let id = trait_def.id();
+        matches!(
+            self.find_methods(ty, method, &|info| {
+                info.trait_def.as_ref().is_some_and(|def| def.id() == id)
+            }),
+            Lookup::Found(_)
+        )
     }
 
     /// Whether every value of type `ty` is of a built-in type whose

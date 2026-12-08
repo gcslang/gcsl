@@ -743,3 +743,56 @@ impl Index<Int, String> for String {
 impl Index<Range, String> for String {
     fn at(key: Range): String { this[key] }
 }
+
+impl<T> Iterator<T> for List<T> {
+    # Gives the first item and the rest of the list, or `none` if it is
+    # empty.
+    fn next(): [T, Iterator<T>]? { if this.len() == 0 { none } else { [this[0], this[1..]] } }
+}
+
+impl Iterator<Int> for Range {
+    # Gives the first integer and the rest of the range, or `none` if it is
+    # empty.
+    fn next(): [Int, Iterator<Int>]? {
+        let first = this.start()
+        if this.includesEnd() {
+            if first > this.end() { none } else { [first, (first + 1)..=this.end()] }
+        } else {
+            if first >= this.end() { none } else { [first, (first + 1)..this.end()] }
+        }
+    }
+}
+
+impl Iterator<String> for String {
+    # Gives the first character and the rest of the string, or `none` if
+    # it is empty.
+    fn next(): [String, Iterator<String>]? { if this == "" { none } else { [this[0], this[1..]] } }
+}
+
+# Every iterator is iterable, giving itself.
+default impl<T> Iterable<T> for Iterator<T> {
+    # Gives the iterator itself.
+    fn iterate(): Iterator<T> { this }
+}
+
+# Every iterable holds its items, which `in` looks for by `==`.
+default impl<T> Contains<T> for Iterable<T> {
+    # Asks whether an item equals one of the iterable's items.
+    fn contains(item: T): Bool {
+        for each in this {
+            if each == item { return true }
+        }
+        false
+    }
+}
+
+# What a `for` over an iterator pulls each item with: the item and the
+# rest, found by what the iterator is while the program runs.
+let fn pullNext(iterator: Iterator<Any>): [Any, Iterator<Any>]? { iterator.next() }
+
+# What a `for` over a stream pulls each item with, in order.
+let fn pullStream(stream: Stream<Any>) -> Any? { stream.next() }
+
+# What a spread of an iterable into a list makes the list of its items
+# with.
+let fn collectItems(items: Iterable<Any>): List<Any> { for item in items { item } }

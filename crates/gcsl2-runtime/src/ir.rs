@@ -530,6 +530,19 @@ pub enum Iterate {
     /// The fields of an object: each iteration is given the field's name,
     /// then its value.
     Object,
+    /// The items of an iterator, each pulled by calling the loop's `pull`
+    /// function with what is left, which gives the item and the rest, or
+    /// `none`: each iteration is given the item, after its position if
+    /// `positions` is set. An iterator that is a list, a range or a string
+    /// is iterated as one, at its start.
+    Pull {
+        /// Whether the position comes first.
+        positions: bool,
+    },
+    /// The items of a stream, each pulled by calling the loop's `pull`
+    /// function, an ordered one, with the stream, which gives the item, or
+    /// `none` at its end: each iteration is given the item.
+    Stream,
 }
 
 impl Iterate {
@@ -537,9 +550,20 @@ impl Iterate {
     pub fn inputs(self) -> usize {
         match self {
             Iterate::Nothing => 0,
-            Iterate::List { positions: false } | Iterate::Range | Iterate::String => 1,
-            Iterate::List { positions: true } | Iterate::Object => 2,
+            Iterate::List { positions: false }
+            | Iterate::Range
+            | Iterate::String
+            | Iterate::Pull { positions: false }
+            | Iterate::Stream => 1,
+            Iterate::List { positions: true }
+            | Iterate::Object
+            | Iterate::Pull { positions: true } => 2,
         }
+    }
+
+    /// Whether each item is pulled by calling a function.
+    pub fn pulls(self) -> bool {
+        matches!(self, Iterate::Pull { .. } | Iterate::Stream)
     }
 }
 
@@ -592,6 +616,9 @@ pub struct LoopNode {
     pub iterate: Iterate,
     /// The value it iterates, unless it iterates nothing.
     pub iterable: Option<NodeId>,
+    /// The function that pulls each item, if it pulls them: see
+    /// [`Iterate::Pull`] and [`Iterate::Stream`].
+    pub pull: Option<NodeId>,
     /// The body run for each iteration.
     pub body: BodyId,
     /// The carried bindings' values before the loop: slots of the run
@@ -1230,7 +1257,7 @@ impl NodeKind {
             } => (Some(*lhs), Some(*rhs), &[]),
             NodeKind::Range { start, end, .. } => (*start, *end, &[]),
             NodeKind::List(list) => (None, None, &list.spreads),
-            NodeKind::Loop(node) => (node.iterable, None, &[]),
+            NodeKind::Loop(node) => (node.iterable, node.pull, &[]),
             NodeKind::Chain(operands, _)
             | NodeKind::Diverge(operands)
             | NodeKind::Guarded(operands) => (None, None, operands),
@@ -1387,6 +1414,7 @@ impl NodeKind {
             NodeKind::List(list) => each(&mut list.spreads),
             NodeKind::Loop(looping) => {
                 looping.iterable = looping.iterable.map(node);
+                looping.pull = looping.pull.map(node);
                 looping.body = body(looping.body);
                 looping.control = node(looping.control);
             }
@@ -2175,6 +2203,11 @@ impl ProgramBuilder {
             node.iterable.is_some(),
             node.iterate != Iterate::Nothing,
             "a loop has a value to iterate if it iterates something"
+        );
+        assert_eq!(
+            node.pull.is_some(),
+            node.iterate.pulls(),
+            "a loop has a function to pull with if it pulls its items"
         );
         for slot in &node.initial {
             self.check_slot(*slot);

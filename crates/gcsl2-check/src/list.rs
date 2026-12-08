@@ -49,6 +49,8 @@ impl Checker<'_> {
                         continue;
                     };
                     let typed = self.expr(&value);
+                    let value_span = self.span(value.syntax());
+                    let typed = self.spread_iterable(typed, value_span);
                     match (&typed.ty, typed.ty.as_list()) {
                         (Ty::Tuple(spread_items), _) => {
                             element_types.extend(spread_items.iter().cloned());
@@ -152,6 +154,43 @@ impl Checker<'_> {
             return None;
         }
         typed.node
+    }
+
+    /// What a spread of `typed`, at `span`, in a list copies: the value
+    /// itself, if it is a list the language's own rules spread, or else,
+    /// for a type of its own with its own `Iterable` and for any other type
+    /// `Iterable` gives items to, the list of its items, which a call of
+    /// the prelude's `collectItems` makes.
+    fn spread_iterable(&mut self, typed: Typed, span: Span) -> Typed {
+        let Some(node) = typed.node else {
+            return typed;
+        };
+        if typed.ty == Ty::Error {
+            return typed;
+        }
+        let through_trait = if typed.ty.as_list().is_some() {
+            self.has_own_behavior(&typed.ty, "Iterable", "iterate")
+        } else {
+            self.behavior_found(&typed.ty, "Iterable", "iterate")
+        };
+        let Some(collect) = self.prelude.collect_items.filter(|_| through_trait) else {
+            return typed;
+        };
+        let item = self.trait_argument("Iterable", &typed.ty, span);
+        let Some(callee) = self.def_ref(collect, span).node else {
+            return typed;
+        };
+        let slot = self.slot(node);
+        let arg = self.slot_ref(slot);
+        let call = self.add(
+            NodeKind::Call {
+                callee,
+                args: vec![Some(arg)],
+            },
+            span,
+        );
+        self.mark_fails(call, true);
+        Typed::new(call, Ty::List(Arc::new(item)))
     }
 
     /// `xs[i]`, or `xs[a..b]`, a slice.

@@ -381,6 +381,9 @@ enum Task {
     LoopStart(NodeId),
     /// Run a loop's next iteration, or finish it if there are none.
     LoopNext(Box<Looping>),
+    /// Take what a loop's `pull` gave off the value stack, and run the
+    /// iteration it gives an item for, or finish the loop.
+    LoopPulled(Box<Looping>),
     /// Take the exit the iteration with these slots took off the value
     /// stack, and go on as it says.
     LoopExit(Box<Looping>, Box<[Lazy]>),
@@ -547,6 +550,19 @@ enum Items {
         /// The keys the loop takes.
         keys: Option<Arc<KeyFilter>>,
     },
+    /// What is left of an iterator, or a stream, whose items are pulled by
+    /// calling `pull` with it: see [`Iterate::Pull`].
+    Pull {
+        state: Lazy,
+        pull: Function,
+        /// Whether each item is given after its position.
+        positions: bool,
+        /// The position of the next item.
+        next: usize,
+        /// Whether it is a stream, whose `pull` gives only the item, and
+        /// which stays as it is.
+        stream: bool,
+    },
 }
 
 impl Items {
@@ -607,6 +623,7 @@ impl Items {
                     break Some(vec![Lazy::done(key.to_value()), field]);
                 }
             },
+            Items::Pull { .. } => unreachable!("a pulled item is pulled by a call"),
         }
     }
 }
@@ -1588,6 +1605,7 @@ impl<'p> Machine<'p> {
             }
             Task::LoopStart(id) => self.loop_start(id),
             Task::LoopNext(looping) => self.loop_next(looping),
+            Task::LoopPulled(looping) => self.loop_pulled(looping),
             Task::LoopExit(looping, slots) => self.loop_exit(looping, &slots),
             Task::ContainsCheck(mut contains) => {
                 if boolean(self.pop()) {
@@ -2604,6 +2622,14 @@ impl<'p> Machine<'p> {
         };
         let items = match node.iterate {
             Iterate::Nothing => Items::Nothing,
+            // An iterator keeps its marks: its `next` is found by them.
+            iterate @ (Iterate::Pull { .. } | Iterate::Stream) => {
+                let value = self.pop();
+                let Value::Function(pull) = self.pop().plain() else {
+                    unreachable!("the checker gives a loop that pulls a function to pull with");
+                };
+                pulled_items(iterate, value, pull)
+            }
             iterate => match (iterate, self.pop().plain()) {
                 (Iterate::List { positions }, Value::List(list)) => Items::List {
                     list,
@@ -2648,16 +2674,92 @@ impl<'p> Machine<'p> {
         })));
     }
 
-    /// Runs a loop's next iteration, or finishes it.
+    /// Runs a loop's next iteration, or finishes it. An item that is pulled
+    /// is first pulled, by a call whose result [`loop_pulled`] takes.
+    ///
+    /// [`loop_pulled`]: Self::loop_pulled
     fn loop_next(&mut self, mut looping: Box<Looping>) {
+        if let Items::Pull { state, pull, .. } = &looping.items {
+            let span = self.code().node(looping.id).span;
+            let call = Lazy::call(
+                pull.clone(),
+                vec![Some(state.clone())],
+                span,
+                self.context.clone(),
+                true,
+            );
+            self.tasks.push(Task::LoopPulled(looping));
+            self.force_later(call);
+            return;
+        }
+        let Some(inputs) = looping.items.next(self.program) else {
+            self.loop_finish(*looping);
+            return;
+        };
+        self.loop_iterate(looping, inputs);
+    }
+
+    /// Goes on with what a loop's `pull` gave, on the top of the value
+    /// stack: the next item and the rest, or `none`, or for a stream the
+    /// next item, or `none`. A rest that is a list, a range or a string is
+    /// iterated as one from there.
+    fn loop_pulled(&mut self, mut looping: Box<Looping>) {
+        let given = self.pop().plain();
+        let Items::Pull {
+            state,
+            pull,
+            positions,
+            next,
+            stream,
+        } = &mut looping.items
+        else {
+            unreachable!("only a loop that pulls is given what it pulled");
+        };
+        let item = match (given, *stream) {
+            (Value::None, _) => {
+                self.loop_finish(*looping);
+                return;
+            }
+            (item, true) => Lazy::done(item),
+            (Value::List(pair), false) => {
+                let [item, rest] = pair.items() else {
+                    unreachable!("the checker guarantees an iterator gives an item and the rest");
+                };
+                *state = rest.clone();
+                item.clone()
+            }
+            _ => unreachable!("the checker guarantees what an iterator gives"),
+        };
+        let position = *next;
+        *next += 1;
+        let inputs = if *positions {
+            let position =
+                Int::from(i64::try_from(position).expect("loops run fewer than 2 ** 63 times"));
+            vec![Lazy::done(Value::Int(position)), item]
+        } else {
+            vec![item]
+        };
+        // A rest that is already computed and is a built-in sequence is
+        // iterated as one from here, without calling `next` for each item,
+        // unless positions are counted, which go on from this loop's.
+        if !*stream
+            && !*positions
+            && let Some(rest) = state.value()
+        {
+            let native = pulled_items(Iterate::Pull { positions: false }, rest, pull.clone());
+            if !matches!(native, Items::Pull { .. }) {
+                looping.items = native;
+            }
+        }
+        self.loop_iterate(looping, inputs);
+    }
+
+    /// Runs an iteration of `looping` given `inputs` for its item.
+    fn loop_iterate(&mut self, looping: Box<Looping>, mut inputs: Vec<Lazy>) {
         let program = self.program;
         let fragment = self.env().fragment;
         let NodeKind::Loop(node) = &self.code().node(looping.id).kind else {
             unreachable!("only a loop runs iterations");
-        };
-        let Some(mut inputs) = looping.items.next(program) else {
-            self.loop_finish(*looping);
-            return;
         };
         inputs.extend(looping.carried.iter().cloned());
         let inputs = inputs.into_iter().map(Some).collect();
@@ -3357,8 +3459,10 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::Eval(value));
             }
             NodeKind::Loop(node) => {
+                // The function that pulls, if any, under what it iterates.
                 self.tasks.push(Task::LoopStart(id));
                 self.tasks.extend(node.iterable.map(Task::Eval));
+                self.tasks.extend(node.pull.map(Task::Eval));
             }
             &NodeKind::Index(Sequence::List, base, index) => {
                 self.tasks.push(Task::GetItem(id));
@@ -5105,6 +5209,47 @@ fn field_index(object: &Object, key: &Key, hint: u32) -> Option<usize> {
         return Some(hint);
     }
     fields.iter().position(|field| field.key.same(key))
+}
+
+/// What a loop that pulls its items with `pull`, as `iterate` says, has to
+/// iterate when it starts at `value`: a list, a range with both its ends,
+/// or a string, without a mark, as one, without calling `pull` for each
+/// item; a range or a string only when positions are not counted, which
+/// they do not keep. Anything else, a value with a mark among them, whose
+/// own `next` is found by it, and a stream, is pulled.
+fn pulled_items(iterate: Iterate, value: Value, pull: Function) -> Items {
+    let positions = matches!(iterate, Iterate::Pull { positions: true });
+    if iterate == Iterate::Stream {
+        return Items::Pull {
+            state: Lazy::done(value),
+            pull,
+            positions,
+            next: 0,
+            stream: true,
+        };
+    }
+    match value {
+        Value::List(list) => Items::List {
+            list,
+            next: 0,
+            positions,
+        },
+        Value::Range(range) if !positions && range.start.is_some() && range.end.is_some() => {
+            Items::Range {
+                next: range.start.expect("checked above"),
+                end: range.end.expect("checked above"),
+                inclusive: range.inclusive,
+            }
+        }
+        Value::String(text) if !positions => Items::String { text, offset: 0 },
+        value => Items::Pull {
+            state: Lazy::done(value),
+            pull,
+            positions,
+            next: 0,
+            stream: false,
+        },
+    }
 }
 
 /// Whether a read through a computed key, or a loop, finds `key`: whether

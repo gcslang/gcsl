@@ -817,6 +817,93 @@ fn first<T: Index<Int, String>>(xs: T): String { xs[0] }
     ]);
 }
 
+const ITERATORS: &str = "type Countdown = distinct Int
+impl Iterator<Int> for Countdown {
+    fn next(): [Int, Iterator<Int>]? { if (this: Int) <= 0 { none } else { [(this: Int), Countdown{ (this: Int) - 1 }] } }
+}
+type Deck = distinct { cards: List<String> }
+impl Iterable<String> for Deck { fn iterate(): Iterator<String> { this.cards } }
+type Naturals = distinct Int
+impl Iterator<Int> for Naturals { fn next(): [Int, Iterator<Int>]? { [(this: Int), Naturals{ (this: Int) + 1 }] } }
+fn total<T: Iterable<Int>>(xs: T): Int {
+    let mut sum = 0
+    for x in xs { sum += x }
+    sum
+}
+fn three(): Countdown { Countdown{ 3 } }
+fn deck(): Deck { Deck{ cards = [\"A\", \"K\"] } }
+";
+
+#[test]
+fn for_goes_through_iterable() {
+    values(&[
+        // An iterator, an item at a time, with positions and a filter.
+        (
+            &format!("{ITERATORS}for x in three() {{ x * 10 }}"),
+            "[30, 20, 10]",
+        ),
+        (
+            &format!("{ITERATORS}for i, card in deck() {{ \"{{i}}:{{card}}\" }}"),
+            "[\"0:A\", \"1:K\"]",
+        ),
+        (
+            &format!("{ITERATORS}for x in three() if x != 1 {{ x }}"),
+            "[3, 2]",
+        ),
+        // An endless one, left by `return`.
+        (
+            &format!(
+                "{ITERATORS}fn over(limit: Int): Int {{\n    let all = Naturals{{ 0 }}\n    for n in all {{ if n > limit {{ return n }} }}\n    -1\n}}\nover(5)"
+            ),
+            "6",
+        ),
+        // Through a bound, and through the trait, built-in types too.
+        (
+            &format!("{ITERATORS}[total(three()), total([1, 2, 3]), total(1..4)]"),
+            "[6, 6, 6]",
+        ),
+        (
+            "fn collect(items: Iterable<Any>): List<Any> { for item in items { item } }\n[collect(1..3), collect(\"ab\"), collect([true])]",
+            "[[1, 2], [\"a\", \"b\"], [true]]",
+        ),
+        // Every iterable answers `in`.
+        (
+            &format!("{ITERATORS}[2 in three(), 9 in three(), \"K\" in deck()]"),
+            "[true, false, true]",
+        ),
+        // A spread into a list.
+        (&format!("{ITERATORS}[0, ...three(), 9]"), "[0, 3, 2, 1, 9]"),
+        ("[...\"ab\"]", "[\"a\", \"b\"]"),
+        // The built-in types are iterators, giving the rest of themselves.
+        (
+            "[[1, 2].next(), (1..3).next(), \"ab\".next(), [].next()]",
+            "[[1, [2]], [1, 2..3], [\"a\", \"b\"], none]",
+        ),
+    ]);
+}
+
+#[test]
+fn for_over_a_stream_pulls_in_order() {
+    let mut sources = SourceMap::new();
+    let outcome = run(
+        &mut sources,
+        "input",
+        "type Ticks = distinct Int
+impl Stream<Int> for Ticks { fn next() -> Int? { print(\"tick\"); (this: Int) } }
+let ticks = Ticks{ 7 }
+print(\"before\")
+for t in ticks { print(\"got {t}\"); break }
+print(\"after\")
+1",
+    );
+    assert!(
+        outcome.diagnostics.is_empty(),
+        "{}",
+        render(&outcome.diagnostics, &sources, Color::Never)
+    );
+    assert_eq!(outcome.stdout, "before\ntick\ngot 7\nafter\n");
+}
+
 #[test]
 fn and_or_and_not_for_a_type_other_than_bool() {
     values(&[(

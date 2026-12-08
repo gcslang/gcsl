@@ -686,6 +686,7 @@ mod tests {
             NodeKind::Loop(Box::new(crate::ir::LoopNode {
                 iterate: crate::ir::Iterate::List { positions: false },
                 iterable: Some(texts),
+                pull: None,
                 body,
                 initial: Vec::new(),
                 control,

@@ -921,6 +921,9 @@ impl CodeIdentities {
                     Iterate::Range => 3,
                     Iterate::String => 4,
                     Iterate::Object => 5,
+                    Iterate::Pull { positions: false } => 6,
+                    Iterate::Pull { positions: true } => 7,
+                    Iterate::Stream => 8,
                 });
                 number(out, looping.exits.len());
                 for exit in &looping.exits {
@@ -954,6 +957,8 @@ impl CodeIdentities {
                 let out = &mut frame.out;
                 flag(out, looping.iterable.is_some());
                 next.extend(looping.iterable.map(Work::Node));
+                flag(out, looping.pull.is_some());
+                next.extend(looping.pull.map(Work::Node));
                 next.push(Work::Item(Item::Loop(
                     fragment,
                     looping.body,
