@@ -396,6 +396,8 @@ pub(crate) struct Prelude {
     /// The function a spread of an iterable into a list makes the list of
     /// its items with.
     pub(crate) collect_items: Option<DefId>,
+    /// The function `==` gives a value's `equalBy()` with.
+    pub(crate) equal_by_of: Option<DefId>,
 }
 
 /// The prelude's traits that the language's operations go through, where
@@ -809,21 +811,31 @@ impl Checker<'_> {
         let Some(ty) = ty else {
             return;
         };
-        // A value's debug form is found by its type while the program
-        // runs, wherever it is shown, so only a type its values carry has
-        // one of its own.
+        // A value's debug form, and what `==` compares it by, are found by
+        // its type while the program runs, wherever it is, so only a type
+        // its values carry has its own.
+        let by_mark = trait_def.as_ref().and_then(|trait_def| {
+            let debug = self.prelude.debug.as_ref();
+            let equatable = self.prelude.behaviors.get("Equatable");
+            if debug.is_some_and(|def| def.id() == trait_def.id()) {
+                Some(("Debug", "a value's debug form"))
+            } else if equatable.is_some_and(|def| def.id() == trait_def.id()) {
+                Some(("Equatable", "what `==` compares a value by"))
+            } else {
+                None
+            }
+        });
         if !self.in_prelude
-            && let (Some(trait_def), Some(debug)) = (&trait_def, &self.prelude.debug)
-            && trait_def.id() == debug.id()
+            && let Some((name, what)) = by_mark
             && !nominal(&ty)
         {
             self.report(
                 Diagnostic::error(
-                    "`Debug` is for a distinct type or an enum's member",
+                    format!("`{name}` is for a distinct type or an enum's member"),
                     span,
                 )
                 .with_note(format!(
-                    "a value's debug form is chosen by the type it carries while the program runs, and the values of `{ty}` carry no type of their own"
+                    "{what} is chosen by the type it carries while the program runs, and the values of `{ty}` carry no type of their own"
                 ))
                 .with_help("make the type distinct, as in `type Size = distinct { … }`"),
             );
@@ -3504,6 +3516,43 @@ impl Checker<'_> {
             diagnostic = diagnostic.with_label(info.span, "this one does not");
         }
         self.report(self.blame(diagnostic, &[span]));
+    }
+
+    /// How `==`, `!=` and `in` on a list, at `span`, compare two values of
+    /// a type with an `impl` of `Equatable`: by their `equalBy()`, which the
+    /// prelude's `equalByOf` gives, for the values that carry the marks of
+    /// those types. `None` if the program has none, which is most, and the
+    /// comparison is the language's own.
+    pub(crate) fn equal_by(&mut self, span: Span) -> Option<Box<gcsl2_runtime::ir::EqualBy>> {
+        let equatable = self.prelude.behaviors.get("Equatable")?.id().clone();
+        let candidates = self.methods.get("equalBy")?;
+        let mut tests: Vec<gcsl2_runtime::ir::TypeTest> = Vec::new();
+        for candidate in candidates {
+            let info = &self.impls[candidate.index];
+            if info.broken
+                || info
+                    .trait_def
+                    .as_ref()
+                    .is_none_or(|def| def.id() != &equatable)
+            {
+                continue;
+            }
+            for member in info.bounded.members().iter() {
+                if let Ty::Named(named) = member
+                    && !named.def.is_alias()
+                {
+                    tests.push(named.mark_test());
+                }
+            }
+        }
+        if tests.is_empty() {
+            return None;
+        }
+        let project = self.def_ref(self.prelude.equal_by_of?, span).node?;
+        Some(Box::new(gcsl2_runtime::ir::EqualBy {
+            project,
+            tests: tests.into(),
+        }))
     }
 
     // The language's operations through their traits.

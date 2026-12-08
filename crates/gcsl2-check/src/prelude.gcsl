@@ -796,3 +796,17 @@ let fn pullStream(stream: Stream<Any>) -> Any? { stream.next() }
 # What a spread of an iterable into a list makes the list of its items
 # with.
 let fn collectItems(items: Iterable<Any>): List<Any> { for item in items { item } }
+
+# What `==` compares two values of a type that says what it is compared by
+# by.
+let fn equalByOf(value: Equatable): Any { value.equalBy() }
+
+# Comparing two values of a type through `equalBy()` led back to a value of
+# that type, whose `equalBy()` would be compared in turn, without end.
+type Error::EqualityLoop = { name: String }
+
+impl Error for Error::EqualityLoop {
+    fn message(): String {
+        "comparing two values of {this.name} led back to a value of {this.name}"
+    }
+}

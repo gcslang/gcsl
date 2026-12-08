@@ -905,6 +905,39 @@ print(\"after\")
 }
 
 #[test]
+fn equality_goes_through_equatable() {
+    let version = "type Version = distinct String
+impl Equatable for Version {
+    fn equalBy(): Any { (this: String).replace(\".0\", \"\") }
+}
+fn a(): Version { Version{ \"1.0\" } }
+fn b(): Version { Version{ \"1\" } }
+";
+    values(&[
+        (
+            &format!("{version}[a() == b(), a() != b(), Version{{ \"2\" }} == b()]"),
+            "[true, false, false]",
+        ),
+        // Inside lists and objects, and through `Any`.
+        (
+            &format!("{version}[[a()] == [b()], {{ v = a() }} == {{ v = b() }}]"),
+            "[true, true]",
+        ),
+        (&format!("{version}let x: Any = a()\nx == b()"), "true"),
+        // `in` on a list.
+        (
+            &format!("{version}[b() in [a()], Version{{ \"3\" }} in [a(), b()]]"),
+            "[true, false]",
+        ),
+        // Other values compare as they always do.
+        (
+            &format!("{version}[\"x\" == \"x\", [1] == [1], 1 == 1.0]"),
+            "[true, true, true]",
+        ),
+    ]);
+}
+
+#[test]
 fn and_or_and_not_for_a_type_other_than_bool() {
     values(&[(
         "type Flags = distinct Int
@@ -1049,5 +1082,7 @@ failures! {
     implementing_debug_for_an_object_type: "impl Debug for { x: Int } { fn debugString(): String { \"\" } }\n1",
     operator_given_what_its_impl_does_not_take: "type Duration = distinct Int\nimpl Add<Duration, Duration> for Duration { fn add(other: Duration): Duration { Duration{ (this: Int) + other } } }\nDuration{ 1 } + \"x\"",
     operator_on_a_type_parameter_without_a_bound: "fn f<T>(x: T) { x + 1 }\nf(1)",
+    equal_by_that_leads_back_to_its_own_type: "type Loop = distinct Int\nimpl Equatable for Loop { fn equalBy(): Any { this } }\nLoop{ 1 } == Loop{ 1 }",
+    implementing_equatable_for_an_object_type: "impl Equatable for { x: Int } { fn equalBy(): Any { this.x } }\n1",
     method_that_takes_this_read_without_a_call: "type Ordered = trait { fn compare(other: This): Int }\nimpl Ordered for Int { fn compare(_other: This): Int { 0 } }\nimpl Ordered for String { fn compare(_other: This): Int { 0 } }\nfn f<T: Ordered>(a: T) { a.compare }\nf(1)",
 }

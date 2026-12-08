@@ -1076,8 +1076,21 @@ impl Checker<'_> {
             comparisons.push((cmp_op(*op), kind));
             through_trait.push(false);
         }
-        if through_trait.contains(&true) {
-            let typed = self.trait_comparison(&operands, &comparisons, &through_trait, &ops, span);
+        // An equality that compares deeply can meet values of a type that
+        // says what it is compared by, if the program has one.
+        let deep = comparisons
+            .iter()
+            .any(|(op, kind)| *kind == CmpKind::Deep && matches!(op, CmpOp::Eq | CmpOp::Ne));
+        let by = if deep { self.equal_by(span) } else { None };
+        if through_trait.contains(&true) || by.is_some() {
+            let typed = self.trait_comparison(
+                &operands,
+                &comparisons,
+                &through_trait,
+                &ops,
+                by.as_deref(),
+                span,
+            );
             if later_stepped {
                 return self.step(typed, span);
             }
@@ -1100,17 +1113,19 @@ impl Checker<'_> {
     }
 
     /// A comparison, or a chain of them, at `span`, of `operands`, some of
-    /// which call the left operand's `compare`, as `through_trait` says:
-    /// each comparison made in turn, `a < b < c` as `a < b and b < c`, with
-    /// each operand computed once, and one that calls `compare` comparing
-    /// its result with zero. `comparisons` holds each one's operator, and
-    /// how the others compare.
+    /// which call the left operand's `compare`, as `through_trait` says, or
+    /// compare values of types that say what they are compared by, as `by`
+    /// says: each comparison made in turn, `a < b < c` as `a < b and b <
+    /// c`, with each operand computed once, and one that calls `compare`
+    /// comparing its result with zero. `comparisons` holds each one's
+    /// operator, and how the others compare.
     fn trait_comparison(
         &mut self,
         operands: &[Operand],
         comparisons: &[(CmpOp, CmpKind)],
         through_trait: &[bool],
         ops: &[CompareOp],
+        by: Option<&gcsl2_runtime::ir::EqualBy>,
         span: Span,
     ) -> Typed {
         let slots: Vec<crate::SlotAt> = operands
@@ -1143,6 +1158,19 @@ impl Checker<'_> {
                 };
                 let zero = self.add(NodeKind::Const(Value::Int(Int::from(0))), span);
                 self.add(NodeKind::Compare(op, CmpKind::Int, call, zero), span)
+            } else if let Some(by) = by
+                && kind == CmpKind::Deep
+                && matches!(op, CmpOp::Eq | CmpOp::Ne)
+            {
+                self.add(
+                    NodeKind::EqualBy {
+                        negate: op == CmpOp::Ne,
+                        left: left.node,
+                        right: right.node,
+                        by: Box::new(by.clone()),
+                    },
+                    span,
+                )
             } else {
                 self.add(NodeKind::Compare(op, kind, left.node, right.node), span)
             };

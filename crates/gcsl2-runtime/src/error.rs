@@ -100,6 +100,13 @@ pub enum ErrorKind {
         /// The type the argument had to be of.
         expected: Arc<str>,
     },
+    /// Comparing two values of a type that says what it is compared by
+    /// compared what its `equalBy()` gave, which led back to a value of a
+    /// type whose `equalBy()` was being compared, without end.
+    EqualityLoop {
+        /// The type, as it is shown.
+        name: Arc<str>,
+    },
     /// A slice's range reached past either end of a list or string, or
     /// ended before it started.
     SliceOutOfRange {
@@ -240,6 +247,7 @@ impl ErrorKind {
                 "WrongThis",
                 vec![("method", text(method)), ("expected", text(expected))],
             ),
+            ErrorKind::EqualityLoop { name } => ("EqualityLoop", vec![("name", text(name))]),
         };
         Some(error_member(family, name, fields))
     }
@@ -493,6 +501,13 @@ impl EvalError {
                 .with_note(
                     "a method that takes `This` takes a value of the type of the value it is called on",
                 );
+            }
+            ErrorKind::EqualityLoop { name } => {
+                return error(
+                    &format!("comparing two values of `{name}` led back to a value of `{name}`"),
+                    &format!("`{name}`'s `equalBy()` gives a value that holds another `{name}`, whose `equalBy()` would be compared in turn, without end"),
+                )
+                .with_help("give `equalBy()` the parts the values are compared by, without a value of the type itself");
             }
             ErrorKind::SliceOutOfRange {
                 range,

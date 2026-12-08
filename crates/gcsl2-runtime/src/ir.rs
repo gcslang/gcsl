@@ -511,6 +511,18 @@ pub enum ContainsKind {
     Key,
 }
 
+/// How equality compares the values of the types that say what they are
+/// compared by, with an `impl` of `Equatable`: two values that carry one
+/// such type's mark are compared by what `project` gives for each, their
+/// `equalBy()`, rather than by their payloads.
+#[derive(Clone, Debug)]
+pub struct EqualBy {
+    /// A function that gives a value's `equalBy()`.
+    pub project: NodeId,
+    /// The tests a value passes if it carries the mark of such a type.
+    pub tests: Arc<[TypeTest]>,
+}
+
 /// What a loop iterates, and so what each iteration of its body is given
 /// first among its inputs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1007,6 +1019,23 @@ pub enum NodeKind {
         needle: NodeId,
         /// What it is looked for in.
         haystack: NodeId,
+        /// For an item looked for in a list, how values of types that say
+        /// what they are compared by are compared, if any can be met.
+        by: Option<Box<EqualBy>>,
+    },
+    /// Whether two values are equal, as `==` and `!=` compare them deeply,
+    /// where values of types that say what they are compared by can be
+    /// met: see [`EqualBy`].
+    EqualBy {
+        /// Whether the answer is negated, as for `!=`.
+        negate: bool,
+        /// The left operand.
+        left: NodeId,
+        /// The right operand.
+        right: NodeId,
+        /// How values of types that say what they are compared by are
+        /// compared.
+        by: Box<EqualBy>,
     },
     /// The value of the first branch if the condition is `true`, otherwise
     /// that of the second. Only the branch chosen is computed.
@@ -1253,8 +1282,21 @@ impl NodeKind {
             | NodeKind::Contains {
                 needle: lhs,
                 haystack: rhs,
+                by: None,
                 ..
             } => (Some(*lhs), Some(*rhs), &[]),
+            NodeKind::Contains {
+                needle: lhs,
+                haystack: rhs,
+                by: Some(by),
+                ..
+            }
+            | NodeKind::EqualBy {
+                left: lhs,
+                right: rhs,
+                by,
+                ..
+            } => (Some(*lhs), Some(*rhs), std::slice::from_ref(&by.project)),
             NodeKind::Range { start, end, .. } => (*start, *end, &[]),
             NodeKind::List(list) => (None, None, &list.spreads),
             NodeKind::Loop(node) => (node.iterable, node.pull, &[]),
@@ -1292,6 +1334,9 @@ impl NodeKind {
                 if let Some(keys) = &mut looping.keys {
                     *keys = Arc::new(retabled_filter(keys, types));
                 }
+            }
+            NodeKind::Contains { by: Some(by), .. } | NodeKind::EqualBy { by, .. } => {
+                by.tests = retabled_tests(&by.tests, types).into();
             }
             NodeKind::Coerce(_, coercion) => {
                 *coercion = Arc::new(coercion.retabled(types, coercions));
@@ -1386,6 +1431,7 @@ impl NodeKind {
             | NodeKind::Contains {
                 needle: a,
                 haystack: b,
+                by: None,
                 ..
             }
             | NodeKind::Lookup {
@@ -1395,6 +1441,22 @@ impl NodeKind {
             | NodeKind::TypeUnion(a, b) => {
                 *a = node(*a);
                 *b = node(*b);
+            }
+            NodeKind::Contains {
+                needle: a,
+                haystack: b,
+                by: Some(by),
+                ..
+            }
+            | NodeKind::EqualBy {
+                left: a,
+                right: b,
+                by,
+                ..
+            } => {
+                *a = node(*a);
+                *b = node(*b);
+                by.project = node(by.project);
             }
             NodeKind::Chain(operands, _)
             | NodeKind::Guarded(operands)

@@ -543,6 +543,12 @@ impl Checker<'_> {
                 ErrorKind::DependsOnItself => vec!["DependsOnItself"],
                 _ => Vec::new(),
             },
+            // A comparison through `equalBy()`, which can throw what any
+            // method can, and can lead back to a value of its own type.
+            NodeKind::EqualBy { .. } | NodeKind::Contains { by: Some(_), .. } => {
+                self.throws_anything();
+                vec!["EqualityLoop"]
+            }
             _ => Vec::new(),
         };
         for name in own {
@@ -1122,4 +1128,5 @@ pub(crate) const LANGUAGE_MEMBERS: &[&str] = &[
     "WrongThis",
     "DependsOnItself",
     "Assertion",
+    "EqualityLoop",
 ];

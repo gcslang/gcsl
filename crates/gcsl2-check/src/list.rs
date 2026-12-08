@@ -429,12 +429,19 @@ impl Checker<'_> {
                 return Typed::ERROR;
             }
         };
+        // An item is looked for by `==`, which a type can say what it is
+        // compared by.
+        let by = match kind {
+            ContainsKind::Item => self.equal_by(span),
+            _ => None,
+        };
         let node = self.add(
             NodeKind::Contains {
                 kind,
                 negate: op == BinaryOp::NotIn,
                 needle: needle.node,
                 haystack: haystack.node,
+                by,
             },
             span,
         );

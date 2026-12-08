@@ -1017,6 +1017,7 @@ impl CodeIdentities {
                 negate,
                 needle,
                 haystack,
+                by,
             } => {
                 out.push(24);
                 out.push(match kind {
@@ -1026,6 +1027,22 @@ impl CodeIdentities {
                 });
                 flag(out, *negate);
                 nodes(&mut next, &[*needle, *haystack]);
+                flag(&mut frame.out, by.is_some());
+                if let Some(by) = by {
+                    self.type_tests(frame, &by.tests);
+                    next.push(Work::Node(by.project));
+                }
+            }
+            NodeKind::EqualBy {
+                negate,
+                left,
+                right,
+                by,
+            } => {
+                out.push(50);
+                flag(out, *negate);
+                self.type_tests(frame, &by.tests);
+                nodes(&mut next, &[*left, *right, by.project]);
             }
             NodeKind::If {
                 condition,
@@ -1645,6 +1662,10 @@ impl CodeIdentities {
                 out.push(6);
                 text(out, method);
                 text(out, expected);
+            }
+            ErrorKind::EqualityLoop { name } => {
+                out.push(14);
+                text(out, name);
             }
             ErrorKind::SliceOutOfRange {
                 range,

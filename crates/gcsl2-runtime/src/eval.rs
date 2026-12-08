@@ -111,7 +111,7 @@ use crate::operation::{
     CallId, CallKey, Given, LazyValue, Line, Need, Pending, RawAnswer, RawCall, RawDemand, Settle,
 };
 use crate::types::{RtType, TypeDefKind};
-use crate::value::{FieldName, Function, List, Marked, Object, Range, Shape, Value};
+use crate::value::{FieldName, Function, List, MarkId, Marked, Object, Range, Shape, Value};
 
 /// Evaluates `program`, and computes its value in full: every field of an
 /// object it gives, however deeply nested, is computed before it returns.
@@ -634,6 +634,38 @@ struct Equal {
     pairs: Vec<(Lazy, Lazy)>,
     /// Whether to push the opposite of the answer, as for `!=`.
     negate: bool,
+    /// How values of types that say what they are compared by are
+    /// compared, if any can be met.
+    by: Option<Arc<Projection>>,
+    /// The marks whose values' projections are being compared, each with
+    /// the number of pairs there were below its projections: a pair met
+    /// above them is part of comparing them.
+    projecting: Vec<(MarkId, usize)>,
+}
+
+impl Equal {
+    /// A comparison of `pairs`, pushing the opposite of the answer if
+    /// `negate` is set, comparing values of types that say what they are
+    /// compared by as `by` says.
+    fn new(pairs: Vec<(Lazy, Lazy)>, negate: bool, by: Option<Arc<Projection>>) -> Self {
+        Equal {
+            pairs,
+            negate,
+            by,
+            projecting: Vec::new(),
+        }
+    }
+}
+
+/// How an equality compares two values that carry the mark of a type with
+/// an `impl` of `Equatable`: by what `project` gives for each, their
+/// `equalBy()`. See [`ir::EqualBy`](crate::ir::EqualBy).
+struct Projection {
+    project: Function,
+    /// The tests a value passes if it carries such a mark.
+    tests: Arc<[TypeTest]>,
+    /// Where the comparison is written.
+    span: Span,
 }
 
 /// The fields of the items of a list a block spreads, merged.
@@ -652,6 +684,9 @@ struct Contains {
     index: usize,
     /// Whether to push the opposite of the answer, as for `not in`.
     negate: bool,
+    /// How items of types that say what they are compared by are
+    /// compared, if any can be met.
+    by: Option<Arc<Projection>>,
 }
 
 /// How many calls can be under way at once. A program that recurses
@@ -1508,18 +1543,25 @@ impl<'p> Machine<'p> {
                 }
             }
             Task::Equality(id) => {
-                let NodeKind::Compare(op, _, _, _) = self.code().node(id).kind else {
-                    unreachable!("only comparisons compare for equality");
+                let node = self.code().node(id);
+                let (negate, tests) = match &node.kind {
+                    NodeKind::Compare(op, ..) => (*op == CmpOp::Ne, None),
+                    NodeKind::EqualBy { negate, by, .. } => (*negate, Some(by.tests.clone())),
+                    _ => unreachable!("only comparisons compare for equality"),
                 };
+                let span = node.span;
                 let right = Lazy::done(self.pop());
                 let left = Lazy::done(self.pop());
-                self.tasks.push(Task::Equal(Equal {
-                    pairs: vec![(left, right)],
-                    negate: op == CmpOp::Ne,
-                }));
+                let by = tests.map(|tests| self.projection(tests, span));
+                self.tasks
+                    .push(Task::Equal(Equal::new(vec![(left, right)], negate, by)));
             }
             Task::Equal(mut equal) => match equal.pairs.pop() {
                 Some((left, right)) => {
+                    // The projections whose pairs are all compared are
+                    // done with.
+                    let below = equal.pairs.len();
+                    equal.projecting.retain(|(_, under)| *under <= below);
                     self.tasks.push(Task::EqualStep(equal));
                     // Forced in order, so the right is on top.
                     self.force_later(right);
@@ -1529,18 +1571,23 @@ impl<'p> Machine<'p> {
             },
             Task::EqualStep(equal) => self.equal_step(equal),
             Task::Contains(id) => {
-                let NodeKind::Contains { negate, .. } = self.code().node(id).kind else {
+                let node = self.code().node(id);
+                let NodeKind::Contains { negate, by, .. } = &node.kind else {
                     unreachable!("only `in` looks in lists");
                 };
+                let (negate, tests, span) =
+                    (*negate, by.as_ref().map(|by| by.tests.clone()), node.span);
                 let Value::List(items) = self.pop().plain() else {
                     unreachable!("the checker guarantees a list");
                 };
                 let needle = Lazy::done(self.pop());
+                let by = tests.map(|tests| self.projection(tests, span));
                 self.tasks.push(Task::ContainsNext(Contains {
                     needle,
                     items,
                     index: 0,
                     negate,
+                    by,
                 }));
             }
             Task::SpreadItems => {
@@ -1597,11 +1644,10 @@ impl<'p> Machine<'p> {
                     return Ok(());
                 };
                 let pair = (contains.needle.clone(), item);
+                let by = contains.by.clone();
                 self.tasks.push(Task::ContainsCheck(contains));
-                self.tasks.push(Task::Equal(Equal {
-                    pairs: vec![pair],
-                    negate: false,
-                }));
+                self.tasks
+                    .push(Task::Equal(Equal::new(vec![pair], false, by)));
             }
             Task::LoopStart(id) => self.loop_start(id),
             Task::LoopNext(looping) => self.loop_next(looping),
@@ -1861,21 +1907,70 @@ impl<'p> Machine<'p> {
 
     /// Compares the values of the pair `equal` last took, which are on the
     /// top of the value stack, then goes on with the rest.
+    /// How a comparison at `span` compares values of types that say what
+    /// they are compared by, which carry the marks `tests` test for: by the
+    /// function on the top of the value stack, which it takes off.
+    fn projection(&mut self, tests: Arc<[TypeTest]>, span: Span) -> Arc<Projection> {
+        let Value::Function(project) = self.pop().plain() else {
+            unreachable!("the checker gives a comparison a function that projects");
+        };
+        Arc::new(Projection {
+            project,
+            tests,
+            span,
+        })
+    }
+
     fn equal_step(&mut self, mut equal: Equal) {
         let right = self.pop();
         let left = self.pop();
         let same = match (&left, &right) {
             // Marked values are equal when they are of the same type and
-            // their payloads are equal.
-            (Value::Marked(left), Value::Marked(right)) => {
-                if left.mark.id == right.mark.id {
-                    equal.pairs.push((
-                        Lazy::done(left.value.clone()),
-                        Lazy::done(right.value.clone()),
-                    ));
+            // their payloads are equal; or, for a type that says what it is
+            // compared by, what it says for each.
+            (Value::Marked(marked), Value::Marked(other)) => {
+                if marked.mark.id != other.mark.id {
+                    false
+                } else if let Some(by) = equal.by.clone()
+                    && by
+                        .tests
+                        .iter()
+                        .any(|test| passes(self.program, test, &left))
+                {
+                    // A projection that leads back to a value of a type
+                    // whose projection is being compared would go on
+                    // without end.
+                    let id = marked.mark.id.clone();
+                    if equal
+                        .projecting
+                        .iter()
+                        .any(|(projecting, _)| *projecting == id)
+                    {
+                        let kind = ErrorKind::EqualityLoop {
+                            name: marked.mark.shown.clone(),
+                        };
+                        self.tasks
+                            .push(Task::Fail(Box::new(EvalError::new(kind, by.span))));
+                        return;
+                    }
+                    equal.projecting.push((id, equal.pairs.len()));
+                    let project = |value: &Value| {
+                        Lazy::call(
+                            by.project.clone(),
+                            vec![Some(Lazy::done(value.clone()))],
+                            by.span,
+                            self.context.clone(),
+                            true,
+                        )
+                    };
+                    equal.pairs.push((project(&left), project(&right)));
                     true
                 } else {
-                    false
+                    equal.pairs.push((
+                        Lazy::done(marked.value.clone()),
+                        Lazy::done(other.value.clone()),
+                    ));
+                    true
                 }
             }
             (Value::Marked(_), _) | (_, Value::Marked(_)) => false,
@@ -3474,15 +3569,27 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::Eval(right));
                 self.tasks.push(Task::Eval(left));
             }
-            &NodeKind::Contains {
+            // The function that projects, under the operands.
+            NodeKind::EqualBy {
+                left, right, by, ..
+            } => {
+                self.tasks.push(Task::Equality(id));
+                self.tasks.push(Task::Eval(*right));
+                self.tasks.push(Task::Eval(*left));
+                self.tasks.push(Task::Eval(by.project));
+            }
+            NodeKind::Contains {
                 kind: ContainsKind::Item,
                 needle,
                 haystack,
+                by,
                 ..
             } => {
                 self.tasks.push(Task::Contains(id));
-                self.tasks.push(Task::Eval(haystack));
-                self.tasks.push(Task::Eval(needle));
+                self.tasks.push(Task::Eval(*haystack));
+                self.tasks.push(Task::Eval(*needle));
+                self.tasks
+                    .extend(by.as_ref().map(|by| Task::Eval(by.project)));
             }
             // Its keys are computed in full before it is made.
             NodeKind::Object(object) if !object.keys.is_empty() => {
@@ -3685,6 +3792,7 @@ impl<'p> Machine<'p> {
                 kind: ContainsKind::Item,
                 ..
             }
+            | NodeKind::EqualBy { .. }
             | NodeKind::Operation { .. } => {
                 unreachable!("evaluated without `Apply`")
             }

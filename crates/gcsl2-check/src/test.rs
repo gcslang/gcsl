@@ -160,6 +160,7 @@ impl Checker<'_> {
                             negate: false,
                             needle,
                             haystack: value,
+                            by: None,
                         },
                         span,
                     ));
