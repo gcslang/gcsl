@@ -581,6 +581,33 @@ n = take(Counter{ 1 })
 }
 
 #[test]
+fn an_impl_of_a_behavior_trait() {
+    let a = one("type Version = distinct String
+impl Comparable for Version {
+    fn compare(other: Version): Int { (this: String).len() - (other: String).len() }
+}
+fn newer(a: Version, b: Version): Bool { a.compare(b) > 0 }
+r = newer(Version{ \"1.10\" }, Version{ \"1.2\" })
+");
+    let compare = a.symbol(MOD, "fn compare", "compare");
+    assert_eq!(a.analysis.symbol(compare).role, Role::Method);
+    assert_eq!(
+        a.at(MOD, "a.compare(b)", "compare"),
+        (compare, Access::Call)
+    );
+    let comparable = a.symbol(MOD, "impl Comparable", "Comparable");
+    assert_eq!(a.analysis.symbol(comparable).role, Role::Trait);
+    let shown: Vec<String> = a
+        .analysis
+        .implementations(comparable)
+        .iter()
+        .map(|found| a.shown(found.span))
+        .filter(|place| place.starts_with(MOD))
+        .collect();
+    assert_eq!(shown, ["/proj/mod.gcsl:2:1"]);
+}
+
+#[test]
 fn generics_and_type_parameters() {
     let a = one("fn first<T>(xs: List<T>): T { xs[0] }
 type Box<V> = { value: V }
