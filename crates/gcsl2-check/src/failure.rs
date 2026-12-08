@@ -480,18 +480,13 @@ impl Checker<'_> {
         written: &Throws,
         span: Span,
     ) -> bool {
-        let outside = inferred.errors.subtract(&written.errors);
-        if outside == Ty::Never || inferred.errors.fits(&written.errors) {
-            return true;
+        match throws_claim_broken(inferred, written, span) {
+            Some(diagnostic) => {
+                self.report(diagnostic);
+                false
+            }
+            None => true,
         }
-        self.report(
-            Diagnostic::error(format!("this definition can also throw `{outside}`"), span)
-                .with_primary_label(format!("it is written to throw `{}`", written.errors))
-                .with_help(format!(
-                    "add `{outside}` to what it is written to throw, or catch it in the body"
-                )),
-        );
-        false
     }
 
     // What can fail while the program runs.
@@ -1107,6 +1102,26 @@ impl Checker<'_> {
         };
         self.match_on(&subject, &clause.arms().collect::<Vec<_>>(), false, span)
     }
+}
+
+/// The error that a definition whose body throws `inferred` throws more
+/// than it is `written` to, at `span`, if it does.
+pub(crate) fn throws_claim_broken(
+    inferred: &Throws,
+    written: &Throws,
+    span: Span,
+) -> Option<Diagnostic> {
+    let outside = inferred.errors.subtract(&written.errors);
+    if outside == Ty::Never || inferred.errors.fits(&written.errors) {
+        return None;
+    }
+    Some(
+        Diagnostic::error(format!("this definition can also throw `{outside}`"), span)
+            .with_primary_label(format!("it is written to throw `{}`", written.errors))
+            .with_help(format!(
+                "add `{outside}` to what it is written to throw, or catch it in the body"
+            )),
+    )
 }
 
 /// Whether `coercion` converts an integer to a float anywhere.

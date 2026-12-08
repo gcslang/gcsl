@@ -87,6 +87,9 @@ pub(crate) struct Def {
     /// Whether the errors it throws are written, as in `fn f() throws
     /// Error::NotFound { … }`, so that it keeps them.
     throws_written: bool,
+    /// Where the errors it is written to throw are, once it is checked,
+    /// and the top-level definition what it reported was reported in.
+    throws_at: Option<(Span, Option<DefId>)>,
     /// Who supplies its body, if it is an `extern fn`.
     pub(crate) provider: Option<crate::operation::Provider>,
     name: Arc<str>,
@@ -383,6 +386,10 @@ pub(crate) struct DefCall {
     seq: u64,
     caller: DefId,
     callee: DefId,
+    /// Whether it is in a `try`'s body, whose `catch` handles what the
+    /// callee was known to throw when it was found, but not what it is
+    /// found to throw after, in mutual recursion.
+    caught: bool,
 }
 
 /// A definition's state as it was before a change made on trial.
@@ -430,7 +437,8 @@ impl Checker<'_> {
                 self.def_calls.push(call);
                 continue;
             }
-            self.def_call_set.remove(&(call.caller, call.callee));
+            self.def_call_set
+                .remove(&(call.caller, call.callee, call.caught));
             for end in [call.caller, call.callee] {
                 let Some(calls) = self.calls_of.get_mut(&end) else {
                     continue;
@@ -639,6 +647,7 @@ impl Checker<'_> {
             self.defs.push(Def {
                 syntax: crate::Place::new(self.file, def.syntax()),
                 throws_written: def.throws().is_some(),
+                throws_at: None,
                 provider,
                 name: name.clone(),
                 binding,
@@ -691,6 +700,7 @@ impl Checker<'_> {
         self.defs.push(Def {
             syntax: crate::Place::new(self.file, def.syntax()),
             throws_written: def.throws().is_some(),
+            throws_at: None,
             provider,
             name: full,
             binding,
@@ -1211,24 +1221,27 @@ impl Checker<'_> {
     }
 
     /// Records that the definition being checked, if any, calls `callee`,
-    /// so that what `callee` throws, once it is known, it throws too. A
-    /// call in a `try`'s body is not recorded: its `catch` handles what
-    /// `callee` throws.
+    /// so that what `callee` throws, once it is known, it throws too. For a
+    /// call in a `try`'s body, that is only what `callee` is found to throw
+    /// beyond what it was known to throw here, which its `catch` handles.
     pub(crate) fn note_def_call(&mut self, callee: DefId) {
-        let caller = self
-            .callables
-            .iter()
-            .rev()
-            .take_while(|callable| !callable.catches)
-            .find_map(|callable| callable.def_id);
-        if let Some(caller) = caller
-            && caller != callee
-            && self.def_call_set.insert((caller, callee))
-        {
+        let mut caught = false;
+        let caller = self.callables.iter().rev().find_map(|callable| {
+            caught |= callable.catches;
+            callable.def_id
+        });
+        let Some(caller) = caller.filter(|caller| *caller != callee) else {
+            return;
+        };
+        let key = (caller, callee, caught);
+        if !self.def_call_set.contains_key(&key) {
+            let known = self.known_throws(callee);
+            self.def_call_set.insert(key, known);
             let call = DefCall {
                 seq: self.next_call,
                 caller,
                 callee,
+                caught,
             };
             self.next_call += 1;
             self.def_calls.push(call);
@@ -1236,6 +1249,25 @@ impl Checker<'_> {
                 self.calls_of.entry(end).or_default().push(call);
                 self.changed_defs.push(end);
             }
+        }
+    }
+
+    /// What definition `id` is known to throw so far: all of it once it is
+    /// checked, unless it calls itself through another, and what its
+    /// signature says while it is being checked.
+    fn known_throws(&self, id: DefId) -> Ty {
+        let throws = match &self.defs[id.0].state {
+            DefState::Checked { ty, .. } => ty.throws.as_ref(),
+            DefState::Checking {
+                signature: Some(signature),
+                ..
+            } => signature.throws.as_ref(),
+            _ => return Ty::Never,
+        };
+        // A callable that does not say can throw anything.
+        match throws {
+            Some(throws) => throws.errors.clone(),
+            None => self.error_ty().unwrap_or(Ty::Never),
         }
     }
 
@@ -1265,7 +1297,7 @@ impl Checker<'_> {
             let mut next = std::collections::BTreeSet::new();
             let mut changed = false;
             while let Some(call) = pass.pop_first() {
-                if !self.propagate_call(call.caller, call.callee) {
+                if !self.propagate_call(call) {
                     continue;
                 }
                 changed = true;
@@ -1287,7 +1319,8 @@ impl Checker<'_> {
 
     /// Adds to `caller` what `callee` throws, if it is not there yet;
     /// whether it was not.
-    fn propagate_call(&mut self, caller: DefId, callee: DefId) -> bool {
+    fn propagate_call(&mut self, call: DefCall) -> bool {
+        let DefCall { caller, callee, .. } = call;
         let (
             DefState::Checked { ty: callee_ty, .. },
             DefState::Checked {
@@ -1298,17 +1331,42 @@ impl Checker<'_> {
         else {
             return false;
         };
-        if self.defs[caller.0].throws_written {
-            return false;
-        }
         let (Some(extra), Some(own)) = (&callee_ty.throws, &caller_ty.throws) else {
             return false;
         };
-        if extra.errors.fits(&own.errors) {
+        // What the callee was found to throw after the caller's body was
+        // checked against what it was known to throw then.
+        let key = (caller, callee, call.caught);
+        let later = extra.errors.subtract(&self.def_call_set[&key]);
+        if self.defs[caller.0].throws_written {
+            // A written claim is kept, and must still hold. What breaks it
+            // is the caller's, found after it was checked.
+            if let Some((at, checked_in)) = self.defs[caller.0].throws_at {
+                let later = Throws {
+                    errors: later,
+                    params: Vec::new(),
+                };
+                if let Some(diagnostic) = crate::failure::throws_claim_broken(&later, own, at) {
+                    let found = extra.errors.clone();
+                    self.report_in(diagnostic, checked_in);
+                    // Each error once.
+                    self.def_call_set.insert(key, found);
+                }
+            }
+            return false;
+        }
+        // A `catch` handles what the callee was known to throw where it
+        // was called, but not what it was found to throw after.
+        let extra = if call.caught {
+            later
+        } else {
+            extra.errors.clone()
+        };
+        if extra.fits(&own.errors) {
             return false;
         }
         let throws = Arc::new(Throws {
-            errors: Ty::union([own.errors.clone(), extra.errors.clone()]),
+            errors: Ty::union([own.errors.clone(), extra]),
             params: own.params.clone(),
         });
         let ty = Arc::new(FnTy {
@@ -1364,6 +1422,7 @@ impl Checker<'_> {
         self.defs.push(Def {
             syntax: crate::Place::new(self.file, syntax.syntax()),
             throws_written: syntax.throws().is_some(),
+            throws_at: None,
             provider,
             name,
             binding,
@@ -2207,6 +2266,10 @@ impl Checker<'_> {
         self.report_implicit_conflicts(&throws.errors, spec.span);
         if let (Some(Some(written)), Some(written_span)) = (&written_throws, written_throws_span) {
             ok &= self.check_throws_claim(&throws, written, written_span);
+            // What a `catch` in it did not handle may be found after.
+            if let Some(id) = spec.def {
+                self.defs[id.0].throws_at = Some((written_span, self.checking_definition()));
+            }
         }
         // A written claim says what its body throws; what its callable
         // parameters throw is still its callers' to add.

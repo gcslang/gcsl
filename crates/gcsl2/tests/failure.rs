@@ -570,6 +570,51 @@ announce()",
 }
 
 #[test]
+fn what_mutual_recursion_finds_after_a_claim_was_checked_still_counts() {
+    // `f` is checked while `h` is, so what `g` throws through `h` is
+    // found only after `f`'s body: the `catch` in `f` has no arm for it,
+    // and it escapes, whether `f` says what it throws or not, and with no
+    // `try` at all.
+    let cycle = |f: &str, g: &str, check: &str| {
+        format!(
+            "fn h(n: Int): Int {{ if n > 3 {{ throw \"deep\" }}; f(n + 1) }}
+{f}
+fn g(n: Int): Int {{ if n == 0 {{ {g} }} else {{ h(n) }} }}
+{check}
+check()"
+        )
+    };
+    let caught = "{ try { g(n) } catch error { Error::DivisionByZero => 0 } }";
+    for (f, g, check, line) in [
+        (
+            format!("fn f(n: Int): Int {caught}"),
+            "1 // n",
+            "fn check(): Int throws Never { f(1) }",
+            4,
+        ),
+        (
+            format!("fn f(n: Int): Int throws Never {caught}"),
+            "1 // n",
+            "fn check(): Int { f(1) }",
+            2,
+        ),
+        (
+            "fn f(n: Int): Int throws Never { g(n) }".to_string(),
+            "0",
+            "fn check(): Int { f(1) }",
+            2,
+        ),
+    ] {
+        let rendered = failure(&cycle(&f, g, check));
+        assert!(
+            rendered.contains("this definition can also throw `Error::Message`")
+                && rendered.contains(&format!("input:{line}:")),
+            "{rendered}"
+        );
+    }
+}
+
+#[test]
 fn a_try_cannot_change_or_leave_the_code_around_it() {
     insta::assert_snapshot!(failure(
         "mut x = 1\ny = try { x := 2 } catch {}\nfn f(): Int { try { return 1 } catch 2 }"

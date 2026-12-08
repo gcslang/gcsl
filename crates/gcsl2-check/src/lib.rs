@@ -1829,7 +1829,7 @@ impl Checker<'_> {
             trying: false,
             last_given: None,
             def_calls: Vec::new(),
-            def_call_set: std::collections::HashSet::new(),
+            def_call_set: std::collections::HashMap::new(),
             calls_of: std::collections::HashMap::new(),
             next_call: 0,
             changed_defs: Vec::new(),
@@ -2080,7 +2080,7 @@ impl Checker<'_> {
             trying: false,
             last_given: None,
             def_calls: Vec::new(),
-            def_call_set: HashSet::new(),
+            def_call_set: HashMap::new(),
             calls_of: HashMap::new(),
             next_call: 0,
             changed_defs: Vec::new(),
@@ -2529,8 +2529,10 @@ pub(crate) struct Checker<'a> {
     /// Which definitions call which, as caller and callee: see
     /// [`Checker::propagate_throws`].
     def_calls: Vec<function::DefCall>,
-    /// The same calls, as caller and callee, to find one quickly.
-    def_call_set: std::collections::HashSet<(function::DefId, function::DefId)>,
+    /// The same calls, as caller, callee and whether the call is in a
+    /// `try`'s body, to find one quickly; for one that is, what the callee
+    /// was known to throw when it was found, which the `catch` handles.
+    def_call_set: std::collections::HashMap<(function::DefId, function::DefId, bool), Ty>,
     /// The calls each definition makes or is the callee of.
     calls_of: std::collections::HashMap<function::DefId, Vec<function::DefCall>>,
     /// The number the next call found gets, which orders calls.
@@ -2817,6 +2819,14 @@ impl Checker<'_> {
     fn report(&mut self, diagnostic: Diagnostic) {
         self.diagnostics.push(diagnostic);
         self.reported_in.push(self.checking_definition());
+    }
+
+    /// Reports `diagnostic` as found checking `definition`, the top-level
+    /// definition it was checked in, if any: for what is found of it only
+    /// after, when another is checked.
+    fn report_in(&mut self, diagnostic: Diagnostic, definition: Option<function::DefId>) {
+        self.diagnostics.push(diagnostic);
+        self.reported_in.push(definition);
     }
 
     /// Notes that checking went deeper than it allows, which is reported.
