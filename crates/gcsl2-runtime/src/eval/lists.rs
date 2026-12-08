@@ -172,7 +172,7 @@ impl Machine<'_> {
             Step::Pull { iterator, pull } => {
                 if !work.called {
                     work.called = true;
-                    let fails = true;
+                    let fails = self.calling_fails(pull);
                     let call = Lazy::call(
                         pull.clone(),
                         vec![Some(iterator.clone())],
@@ -195,14 +195,17 @@ impl Machine<'_> {
                         // as it is.
                         let rest = match rest.computed() {
                             Some(Value::List(_)) => rest.clone(),
-                            _ => self.next_rest(
-                                Step::Pull {
-                                    iterator: rest.clone(),
-                                    pull,
-                                },
-                                span,
-                                true,
-                            ),
+                            _ => {
+                                let fails = self.calling_fails(&pull) || rest.may_fail();
+                                self.next_rest(
+                                    Step::Pull {
+                                        iterator: rest.clone(),
+                                        pull,
+                                    },
+                                    span,
+                                    fails,
+                                )
+                            }
                         };
                         List::with_rest(vec![item.clone()], Some(rest))
                     }
@@ -474,6 +477,12 @@ impl Machine<'_> {
                 (list, slice_target(range))
             }
             &NodeKind::HasLength { len, .. } => (top_list(&self.values), len),
+            // A pattern of only a rest fits any list.
+            &NodeKind::CheckLength {
+                count: 0,
+                rest: true,
+                ..
+            } => return false,
             &NodeKind::CheckLength { count, rest, .. } => {
                 let list = top_list(&self.values);
                 let target = if rest { count.saturating_sub(1) } else { count };
