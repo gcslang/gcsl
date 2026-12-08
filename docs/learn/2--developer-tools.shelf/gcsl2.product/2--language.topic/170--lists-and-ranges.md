@@ -138,6 +138,14 @@ Two lists of different item types can be compared, because both can be
 empty. Lists whose items are objects compare the objects by their fields;
 see [Objects](~gcsl2/language/objects).
 
+`<`, `<=`, `>`, and `>=` order two lists item by item, when their items can
+be ordered. The first items that differ decide, and a list that runs out
+first comes first:
+
+```gcsl
+[[1, 2] < [1, 3], [1] < [1, 0], ["b"] > ["a", "z"]]    # [true, true, true]
+```
+
 ## Looking for an item
 
 `x in xs` is `true` if an item of `xs` equals `x`, and `not in` is its
@@ -170,7 +178,11 @@ let count = 3
 
 A range's ends are integers. A range is iterated by
 [`for`](~gcsl2/language/loops) and used to slice. Ranges can't be compared
-with `==`, and `in` doesn't look in them.
+with `==`. `in` asks whether an integer is in a range, from its bounds:
+
+```gcsl
+[3 in 1..5, 5 in 1..5, 5 in 1..=5]    # [true, false, true]
+```
 
 ### Reading the bounds
 
@@ -182,3 +194,10 @@ items. Parenthesize a range literal to call a method on the whole range.
 | `start()` | The start of the range. | `(-3..=2).start()` | `-3` |
 | `end()` | The written end, whether it is included or excluded. | `(1..5).end()` | `5` |
 | `includesEnd()` | Whether the range was written with `..=`. | `(1..=5).includesEnd()` | `true` |
+| `hasStart()` | Whether the range's start is written. | `(1..5).hasStart()` | `true` |
+| `hasEnd()` | Whether the range's end is written. | `(1..5).hasEnd()` | `true` |
+
+A range written in brackets can leave out an end, as in `xs[2..]`. An
+[`impl` of `Index`](~gcsl2/language/traits-and-methods#the-languages-behaviors)
+can be given one, and `hasStart()` and `hasEnd()` say which ends it has:
+`start()` or `end()` of an end left out stops the program.

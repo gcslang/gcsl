@@ -409,6 +409,77 @@ of one trait can share values only where an ordinary `impl` covers every
 value both apply to. Otherwise a value would have two methods for each
 member, neither more specific, and that is an error.
 
+## The language's behaviors
+
+The language's operators, comparisons, `in`, `[…]`, and `for` go through
+traits in the [prelude](~gcsl2/language/the-prelude#the-languages-behaviors),
+so a type of your own can take part in them with an `impl`. The language's
+own rules for numbers, strings, and booleans come first, and a type of its
+own uses its payload's behavior unless it has an `impl` of its own.
+
+An operator calls the method of its trait on the left operand, given the
+right. The right operand's type chooses among several `impl`s:
+
+```gcsl
+type Duration = distinct Int
+
+impl Multiply<Int, Duration> for Duration {
+    fn multiply(other: Int): Duration { Duration{ (this: Int) * other } }
+}
+impl Multiply<Duration, Int> for Duration {
+    fn multiply(other: Duration): Int { (this: Int) * other }
+}
+
+let d = Duration{ 3 }
+[d * 2, d * d, Duration{ 2 } + 1]    # [Duration{ 6 }, 9, 3]
+```
+
+Inside an `impl`, `this * other` would call the same method again, without
+end. `(this: Int)` gives the value its payload's type, whose arithmetic is
+the language's. `Duration{ 2 } + 1` has no `Add` of its own, so it is `Int`
+arithmetic.
+
+A type is ordered by its `Comparable`, and compared for equality by its
+`Equatable`, which says what its values are compared by:
+
+```gcsl
+type Version = distinct String
+
+impl Comparable for Version {
+    fn compare(other: Version): Int { (this: String).len() - (other: String).len() }
+}
+impl Equatable for Version {
+    fn equalBy(): Any { (this: String).replace(".0", "") }
+}
+
+[Version{ "1.10" } > Version{ "1.2" }, Version{ "1.0" } == Version{ "1" }]    # [true, true]
+```
+
+`equalBy()` gives a value, and two values are equal when theirs are, by
+`==`, inside a list or an object too. `Equatable` is for a distinct type or
+an enum's member, whose values carry their type while the program runs.
+
+`for` iterates a type whose values `Iterable` gives items to. An
+`Iterator` gives each item and the rest:
+
+```gcsl
+type Countdown = distinct Int
+
+impl Iterator<Int> for Countdown {
+    fn next(): [Int, Iterator<Int>]? {
+        if (this: Int) <= 0 { none } else { [(this: Int), Countdown{ (this: Int) - 1 }] }
+    }
+}
+
+let three = Countdown{ 3 }
+[for n in three { n * 10 }, 2 in three, [...three]]    # [[30, 20, 10], true, [3, 2, 1]]
+```
+
+Every iterator is iterable, giving itself, and every iterable answers
+`in`, by default `impl`s. An iterator can be endless, and a loop over it
+stops at `break` or `return`. A type that holds its items in a list can
+give them with `impl Iterable<Item>`, whose `iterate()` gives the list.
+
 ## Enums bounded by a trait
 
 An [enum](~gcsl2/language/enums)'s bound can be a trait, written after
