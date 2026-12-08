@@ -138,8 +138,13 @@ fn methods_that_combine_give_what_they_say() {
             r#"[3, "x"]"#,
         ),
         (
-            "[[1, 2, 3].sum(), [1, 2.5].sum(), ([]: List<Int>).sum(), ([]: List<Float>).sum(), [2, 3].product(), [0.5, 4].product(), ([]: List<Int>).product()]",
-            "[6, 3.5, 0, 0, 6, 2.0, 1]",
+            "[[1, 2, 3].sum(), [1, 2.5].sum(), ([]: List<Int>).sum(), ([]: List<Float>).sum(), [2, 3].product(), [0.5, 4].product(), ([]: List<Int>).product(), ([]: List<Float>).product(), ([]: List<Int | Float>).sum()]",
+            "[6, 3.5, 0, 0.0, 6, 2.0, 1, 1.0, 0]",
+        ),
+        // An `Int` of `Int`s, a `Float` of `Float`s, and either of a mix.
+        (
+            "let a: Int = [1, 2].sum()\nlet b: Float = [1.5, 2.5].sum()\nlet c: Float = ([]: List<Float>).product()\nlet d: Int | Float = [1, 2.5].sum()\nlet e: Int = (1..4).product()\n[a, b, c, d, e]",
+            "[3, 4.0, 1.0, 3.5, 6]",
         ),
         (
             r#"[[1, 2, 3].join(", "), ["a", "b"].join(), ([]: List<String>).join("-"), [true].join("-")]"#,
@@ -187,6 +192,26 @@ fn ranges_strings_and_own_iterables_have_every_method() {
             "{BAG}[bag.sort(), bag.len(), bag.sum(), bag.max(), bag.map(n => n * 2), bag.first(n => n < 3), bag.join(\"-\"), bag.reverse(), bag.isEmpty()]"
         )),
         r#"[[1, 2, 3], 3, 6, 3, [6, 2, 4], 1, "3-1-2", [2, 1, 3], false]"#
+    );
+}
+
+#[test]
+fn a_list_written_out_takes_values_of_its_items_type_widened() {
+    // A method that takes items in takes any value of the items' type, not
+    // only those written; one that gives them out keeps their types.
+    assert_eq!(
+        value(
+            "let xs = [3, 1, 2]\n[xs.reduce((a, b) => a * b), xs.fold(0, (s, x) => s + x), [1, 2].without(3), [1, 2].indexOf(3), [1, 2].contains(3), [\"a\"].without(\"b\")]"
+        ),
+        r#"[6, 6, [1, 2], none, false, ["a"]]"#
+    );
+    // A list written to a literal type keeps it through those that give
+    // items out.
+    assert_eq!(
+        value(
+            "let xs: List<1 | 2> = [2, 1]\nlet ys: List<1 | 2> = xs.filter(x => x > 1)\nlet first: (1 | 2)? = xs.first()\nlet sorted: List<1 | 2> = xs.sort()\nlet product: Int? = xs.reduce((a, b) => a * b)\n[ys, first, sorted, product, xs]"
+        ),
+        "[[2], 2, [1, 2], 2, [2, 1]]"
     );
 }
 

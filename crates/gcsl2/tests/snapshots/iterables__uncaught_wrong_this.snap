@@ -3,9 +3,9 @@ source: crates/gcsl2/tests/iterables.rs
 expression: "uncaught(r#\"[1, \"a\"].sort()\"#)"
 ---
 error: `Comparable.compare` was given a value of another type
-    ╭▸ <prelude/iterable.gcsl>:300:12
+    ╭▸ <prelude/iterable.gcsl>:336:12
     │
-300 │ …     if b.key.compare(a.key) * sign < 0 { [b, { left = state.left; right = right }] } else { [a, { left = left; right = state.right …
+336 │ …     if b.key.compare(a.key) * sign < 0 { [b, { left = state.left; right = right }] } else { [a, { left = left; right = state.right …
     │          ━━━━━━━━━━━━━━━━━━━━ this call found the method for `String`, which takes another `String`
     │
     ╰ note: a method that takes `This` takes a value of the type of the value it is called on

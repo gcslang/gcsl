@@ -68,7 +68,27 @@ default impl<T: Comparable> ComparableOrdering<T> for Iterable<T> {
     }
 }
 
-impl Iterable<Int> {
+# The sum and product of numbers: an `Int` of `Int`s, a `Float` of
+# `Float`s, and either of a mix. Each is a `default impl` of a private
+# trait of its own, so that a call takes the most specific, as ordinary
+# `impl`s for `Int` and `Float` items, which an empty list has both of,
+# could not be declared.
+let type IntArithmetic = trait {
+    fn sum(): Int
+    fn product(): Int
+}
+
+let type FloatArithmetic = trait {
+    fn sum(): Float
+    fn product(): Float
+}
+
+let type NumberArithmetic = trait {
+    fn sum(): Int | Float
+    fn product(): Int | Float
+}
+
+default impl IntArithmetic for Iterable<Int> {
     # Adds the items. `0` when empty.
     fn sum(): Int {
         let mut total = 0
@@ -84,7 +104,23 @@ impl Iterable<Int> {
     }
 }
 
-impl Iterable<Int | Float> {
+default impl FloatArithmetic for Iterable<Float> {
+    # Adds the items. `0.0` when empty.
+    fn sum(): Float {
+        let mut total = 0.0
+        for item in this { total += item }
+        total
+    }
+
+    # Multiplies the items. `1.0` when empty.
+    fn product(): Float {
+        let mut total = 1.0
+        for item in this { total *= item }
+        total
+    }
+}
+
+default impl NumberArithmetic for Iterable<Int | Float> {
     # Adds the items. `0` when empty.
     fn sum(): Int | Float {
         let mut total: Int | Float = 0

@@ -1787,6 +1787,22 @@ impl Ty {
         .fits(self, other)
     }
 
+    /// The type with its literal types widened to their bases, keeping its
+    /// tuples, as a type worked out from a value is when something is to be
+    /// given to it: `1 | 2` becomes `Int`, and `[1, "a"]` becomes
+    /// `[Int, String]`. An object is widened as [`widen`](Self::widen)
+    /// widens it.
+    pub(crate) fn widen_literals(&self) -> Ty {
+        match self {
+            Ty::Literal(literal) => literal.base(),
+            Ty::List(element) => Ty::List(Arc::new(element.widen_literals())),
+            Ty::Tuple(items) => Ty::Tuple(items.iter().map(Ty::widen_literals).collect()),
+            Ty::Union(members) => Ty::union(members.iter().map(Ty::widen_literals)),
+            Ty::Object(_) => self.widen(),
+            _ => self.clone(),
+        }
+    }
+
     /// The type with its literal types widened to their bases, as a value
     /// that is meant to change has: `1` becomes `Int`, `{ kind: "git" }`
     /// becomes `{ kind: String }`, and a tuple becomes a list.

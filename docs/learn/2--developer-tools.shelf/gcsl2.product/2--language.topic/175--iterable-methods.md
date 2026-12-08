@@ -82,21 +82,24 @@ never return for one.
 
 | Method | Gives | Example | Value |
 | --- | --- | --- | --- |
-| `reduce(f)` | `f` of the first two items, then of that and the third, and so on. | `(1..=4).reduce((a, b) => a * b)` | `24` |
+| `reduce(f)` | `f` of the first two items, then of that and the third, and so on. | `[1, 2, 3, 4].reduce((a, b) => a * b)` | `24` |
 | `fold(start, f)` | The same, starting from `start`. | `["a", "b"].fold(0, (n, s) => n + s.len())` | `2` |
-| `sum()` | The items added. `0` when empty. | `[1, 2.5].sum()` | `3.5` |
-| `product()` | The items multiplied. `1` when empty. | `(1..=4).product()` | `24` |
+| `sum()` | The items added. `0`, or `0.0`, when empty. | `[1, 2.5].sum()` | `3.5` |
+| `product()` | The items multiplied. `1`, or `1.0`, when empty. | `(1..=4).product()` | `24` |
 | `join(separator = "")` | The items' text, with `separator` between each two. | `[1, 2, 3].join(", ")` | `"1, 2, 3"` |
 
-`reduce` gives `none` when there are no items. Its `f` gives a value of
-the items' type, which for a list written out is the type of exactly the
-items written, so `[1, 2, 3].reduce((a, b) => a * b)` is an error: the
-product is an `Int`, not `1`, `2` or `3`. Write the list's type,
-`let xs: List<Int> = [1, 2, 3]`, or use `fold`.
+`reduce` gives `none` when there are no items.
 
-`sum` and `product` take numbers only. They give an `Int` for items that
-are all of type `Int`, and otherwise `Int | Float`, which is a `Float`
-unless there are no items. `join` takes items that implement `ToString`.
+`sum` and `product` take numbers only. They give an `Int` for items of
+type `Int`, a `Float` for items of type `Float`, which is `0.0` or `1.0`
+when there are none, and `Int | Float` for a mix. `join` takes items that
+implement `ToString`.
+
+A list written out has the types of exactly the items written, as in
+`[1, 2]`, whose items are `1 | 2`. A method that takes an item, or a
+callable that gives one, takes any value of the items' wider type, so
+`[1, 2].without(3)` is `[1, 2]`, and `[3, 1, 2].reduce((a, b) => a * b)`
+is `6`. A method that gives items out keeps their types.
 
 ## Collecting the items
 

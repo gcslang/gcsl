@@ -3430,6 +3430,26 @@ impl Checker<'_> {
                 map.insert(param.id().clone(), arg);
             }
         }
+        // A type parameter worked out from the receiver keeps literal types
+        // where the method only gives its values out, and is widened where
+        // it takes them in, as `This` is: `[1, 2].without(3)` takes an
+        // `Int`, and `reduce`'s callable gives one, while `[1, 2].first()`
+        // is `1 | 2` or `none`.
+        let mut vars: Vec<Arc<TypeVar>> = info.vars.clone();
+        if let Some(trait_def) = &info.trait_def {
+            vars.extend(trait_def.params.iter().cloned());
+        }
+        let mut used = vec![Variance::default(); vars.len()];
+        for param in &function.params {
+            uses_in(&param.ty, &vars, TAKEN, &HashMap::new(), &mut used, 0);
+        }
+        for (var, used) in vars.iter().zip(used) {
+            if used.taken
+                && let Some(ty) = map.get_mut(var.id())
+            {
+                *ty = ty.widen_literals();
+            }
+        }
         let function = substitute_fn(function, &map);
         match function {
             Ty::Function(function) => Some(function),
