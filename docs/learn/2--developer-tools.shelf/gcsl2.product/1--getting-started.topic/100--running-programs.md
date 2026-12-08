@@ -87,7 +87,8 @@ which stands alone wherever it is, and imports what it needs. See
 ## Write a message from a program
 
 Use `print` to write a line to standard output. It writes strings as
-text and shows other values using their string or debug form. Use the
+text and shows other values using their string or debug form: see
+[ToString](~gcsl2/language/the-prelude#tostring). Use the
 named argument `end` to change what follows the value.
 
 ```sh

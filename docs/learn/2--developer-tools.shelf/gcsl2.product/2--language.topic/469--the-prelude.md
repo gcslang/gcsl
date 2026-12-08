@@ -49,6 +49,19 @@ A distinct type of a string, a number, or a boolean implements `ToString`
 through its payload's type, and is shown as its payload. An `impl` for the
 distinct type itself is more specific, and wins.
 
+`print` and `eprint` show a value by its type's own `ToString`, and any
+other value by its [debug form](#debug). A `ToString` a distinct type has
+only through its payload doesn't count, so a distinct type over `Int` is
+printed in its debug form, or by its own `Debug` if it has one:
+
+```gcsl
+type Money = distinct Int
+impl Debug for Money { fn debugString(): String { "${this}" } }
+
+print(Money{ 3 })    # writes $3
+"{Money{ 3 }}"       # "3"
+```
+
 Objects and lists don't implement `ToString`, since there's no one plain
 form for them. Show one with `debugString()`.
 
