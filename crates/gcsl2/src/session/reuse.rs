@@ -96,9 +96,7 @@ const COUNTS: &str = "\
 cold: 0 diagnostics
   (restarts): 1
   CheckDefinition: 91
-  Declared: 34
-  DefinitionCallees: 90
-  DefinitionGroups: 1
+  Declared: 33
   DirUnit: 33
   Entries: 33
   FindModule: 1
@@ -116,8 +114,6 @@ a body changed in place: 0 diagnostics
   (restarts): 1
   CheckDefinition: 91
   Declared: 1
-  DefinitionCallees: 90
-  DefinitionGroups: 1
   Entries: 3
   Parsed: 1
   ProgramDeclared: 1
@@ -125,32 +121,24 @@ a body changed, moving what follows: 0 diagnostics
   (restarts): 1
   CheckDefinition: 91
   Declared: 1
-  DefinitionCallees: 90
-  DefinitionGroups: 1
   Parsed: 1
   ProgramDeclared: 1
 a comment inserted above the declarations: 0 diagnostics
   (restarts): 1
   CheckDefinition: 91
   Declared: 1
-  DefinitionCallees: 90
-  DefinitionGroups: 1
   Parsed: 1
   ProgramDeclared: 1
 a signature changed: 1 diagnostics
   (restarts): 1
   CheckDefinition: 91
   Declared: 1
-  DefinitionCallees: 90
-  DefinitionGroups: 1
   Parsed: 1
   ProgramDeclared: 1
 a declaration added: 1 diagnostics
   (restarts): 1
   CheckDefinition: 92
   Declared: 1
-  DefinitionCallees: 91
-  DefinitionGroups: 1
   Entries: 3
   Parsed: 1
   ProgramDeclared: 1
@@ -158,16 +146,12 @@ an import added: 0 diagnostics
   (restarts): 1
   CheckDefinition: 92
   Declared: 1
-  DefinitionCallees: 91
-  DefinitionGroups: 1
   Parsed: 1
   ProgramDeclared: 1
 a file added: 0 diagnostics
   (restarts): 1
   CheckDefinition: 93
   Declared: 1
-  DefinitionCallees: 92
-  DefinitionGroups: 1
   DirUnit: 1
   Entries: 3
   Listing: 1

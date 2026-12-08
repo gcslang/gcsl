@@ -112,9 +112,9 @@ struct Loader<'a> {
     /// place in the options.
     preludes: HashMap<usize, UnitId>,
     standard: HashMap<&'static str, UnitId>,
-    /// The names each unit's files read, as names, found where its imports
-    /// are: what decides which of the prelude's library files a program
-    /// loads ([`Loader::load_prelude`]).
+    /// The names of the prelude's library that each unit's files read, as
+    /// names, found where its imports are: what decides which of the
+    /// library's files a program loads ([`Loader::load_prelude`]).
     reads: HashMap<UnitId, HashSet<Arc<str>>>,
     /// Whether the program loads every file of the prelude, whatever it
     /// reads: for tools, which offer every name the prelude declares.
@@ -487,9 +487,12 @@ impl<'a> Loader<'a> {
             })
             .collect();
         let count = files.len();
+        let declared: Vec<(FileId, &gcsl2_syntax::Parse)> =
+            files.iter().map(|file| (file.file, &file.parse)).collect();
+        let declarations = Arc::new(gcsl2_check::prelude_declarations(&declared));
         let unit = self.modules.add(Unit {
             name: "prelude".to_owned(),
-            declarations: Some(self.declared(&files)),
+            declarations: Some(declarations),
             files,
             parent: None,
             directory: false,
@@ -689,7 +692,17 @@ impl<'a> Loader<'a> {
             .zip(self.info[unit.index()].paths.clone())
             .collect();
         let mut reads = self.reads.remove(&unit).unwrap_or_default();
+        // Only names the prelude's library declares can decide anything.
+        let library = library_declared();
+        // The language's own file of the prelude imports nothing, and what
+        // it reads decides nothing: not walked, which would cost a walk of
+        // its whole text in every process.
+        let skip = (self.modules.prelude() == Some(unit))
+            .then(|| self.front.env().file(&Source::Language));
         for (file, file_path) in files {
+            if Some(file.file) == skip {
+                continue;
+            }
             let imports: Vec<Import> = file
                 .parse
                 .syntax()
@@ -698,10 +711,11 @@ impl<'a> Loader<'a> {
                     // The names it reads, for which of the prelude's
                     // files the program can use.
                     if node.kind() == SyntaxKind::NameRef
-                        && !is_field_name(node)
                         && let Some(token) = node.first_token().filter(|t| t.kind().is_name())
                         && let Ok(name) = name::text(token.kind(), token.text())
+                        && library.contains(name)
                         && !reads.contains(name)
+                        && !is_field_name(node)
                     {
                         reads.insert(Arc::from(name));
                     }
@@ -845,6 +859,17 @@ fn import_error(error: &ImportError, text: &str, span: Span) -> Diagnostic {
     }
 }
 
+/// Every name the prelude's library files declare publicly.
+fn library_declared() -> &'static HashSet<Arc<str>> {
+    static NAMES: std::sync::OnceLock<HashSet<Arc<str>>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        library_names()
+            .iter()
+            .flat_map(|(_, public, _)| public.iter().cloned())
+            .collect()
+    })
+}
+
 /// A file of the prelude's library, by name, with the names it declares
 /// publicly and the names it reads.
 type LibraryFile = (&'static str, HashSet<Arc<str>>, HashSet<Arc<str>>);
@@ -860,7 +885,7 @@ fn library_names() -> &'static [LibraryFile] {
             .map(|(name, text)| {
                 let file = FileId::from_index(u32::MAX);
                 let parse = gcsl2_syntax::parse(file, text);
-                let declared = gcsl2_check::declarations(&[(file, &parse)]);
+                let declared = gcsl2_check::prelude_declarations(&[(file, &parse)]);
                 let public = declared.public_names().cloned().collect();
                 let reads = parse
                     .syntax()

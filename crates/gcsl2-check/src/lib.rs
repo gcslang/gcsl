@@ -89,7 +89,9 @@ use gcsl2_diagnostics::{Diagnostic, FileId, Span};
 use gcsl2_runtime::ir::{NodeId, NodeKind, Program, ProgramBuilder, Slot, SlotRef};
 use gcsl2_syntax::{Parse, SyntaxNode};
 
-pub use module::{Declarations, Modules, Unit, UnitFile, UnitId, declarations};
+pub use module::{
+    Declarations, Modules, Unit, UnitFile, UnitId, declarations, prelude_declarations,
+};
 pub use operation::{ExternKind, ExternUse, HostDeclaration};
 pub use shared::{Export, Member, Shared, export_of, exports_of, share};
 pub use ty::{
@@ -203,6 +205,9 @@ pub struct Declared {
     standard_host_only: bool,
     /// Whether no program is linked from it: see [`Declared::set_unlinked`].
     unlinked: bool,
+    /// The program's definitions' callees and the groups they make, once
+    /// found: see [`Declared::find_call_graph`].
+    graph: Option<Arc<CallGraph>>,
     /// The language's prelude's file, which a computation over it starts
     /// in, whatever file a request starts in.
     file: FileId,
@@ -259,6 +264,75 @@ impl Declared {
     /// alone, not on which file a request starts in.
     pub fn new(modules: Modules, prelude: (FileId, &Parse)) -> Self {
         Checker::start(modules, prelude, false).into_declared()
+    }
+
+    /// Finds the program's definitions' callees ([`callees`]) and the
+    /// strongly connected components they make, each of more than one
+    /// definition: the groups that are checked together
+    /// ([`check_group`]). Once, where the program is declared, before
+    /// anything is checked, so that each definition's computation reads
+    /// them rather than asking for them.
+    ///
+    /// The callees are found from syntax, and can list one a definition
+    /// does not use, as one whose name a local hides: such a definition is
+    /// then checked with a group it need not be in, which changes nothing
+    /// of what its answer says, since what each throws follows the calls
+    /// checking finds. Calls the callees leave out, as a method of a name
+    /// many `impl`s give, can still make a cycle of computations, which
+    /// recovers with no answer, as before groups.
+    ///
+    /// [`callees`]: Self::callees
+    /// [`check_group`]: Self::check_group
+    pub fn find_call_graph(&mut self) {
+        let definitions = self.definitions();
+        let mut callees: Vec<Option<Arc<[Definition]>>> = vec![None; self.defs.len()];
+        let mut place = vec![usize::MAX; self.defs.len()];
+        for (at, definition) in definitions.iter().enumerate() {
+            place[definition.0] = at;
+        }
+        let mut edges = Vec::with_capacity(definitions.len());
+        for definition in &definitions {
+            let found: Arc<[Definition]> = self.callees(*definition).into();
+            edges.push(
+                found
+                    .iter()
+                    .map(|callee| place[callee.0])
+                    .filter(|at| *at != usize::MAX)
+                    .collect::<Vec<usize>>(),
+            );
+            callees[definition.0] = Some(found);
+        }
+        let mut groups = HashMap::new();
+        for component in strongly_connected(&edges) {
+            if component.len() < 2 {
+                continue;
+            }
+            let mut members: Vec<Definition> =
+                component.into_iter().map(|at| definitions[at]).collect();
+            members.sort_unstable();
+            let members: Arc<[Definition]> = members.into();
+            for member in members.iter() {
+                groups.insert(*member, Arc::clone(&members));
+            }
+        }
+        self.graph = Some(Arc::new(CallGraph { callees, groups }));
+    }
+
+    /// The other top-level definitions `definition` may use, as
+    /// [`callees`](Self::callees) finds them: found once, for the
+    /// program's own, by [`find_call_graph`](Self::find_call_graph).
+    pub fn callees_of(&self, definition: Definition) -> Arc<[Definition]> {
+        self.graph
+            .as_ref()
+            .and_then(|graph| graph.callees.get(definition.0)?.clone())
+            .unwrap_or_else(|| self.callees(definition).into())
+    }
+
+    /// The members of the group `definition` is in, the least first, in
+    /// the order they are declared, if it is in one: see
+    /// [`find_call_graph`](Self::find_call_graph).
+    pub fn group_of(&self, definition: Definition) -> Option<Arc<[Definition]>> {
+        self.graph.as_ref()?.groups.get(&definition).cloned()
     }
 
     /// Makes the computations over it build no fragment for what they
@@ -1067,6 +1141,92 @@ pub enum UnitAnswer {
     None,
 }
 
+/// The program's definitions' callees and groups: see
+/// [`Declared::find_call_graph`].
+struct CallGraph {
+    /// Each definition's callees, by its place among the program's
+    /// definitions: none for one of the library's.
+    callees: Vec<Option<Arc<[Definition]>>>,
+    /// The members of each group, by member.
+    groups: HashMap<Definition, Arc<[Definition]>>,
+}
+
+/// The strongly connected components of the graph whose node `n` has an
+/// edge to each node of `edges[n]`, by Tarjan's algorithm, without
+/// recursion, so that a long chain of calls takes no stack.
+fn strongly_connected(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    const UNSEEN: usize = usize::MAX;
+    let count = edges.len();
+    let mut order = vec![UNSEEN; count];
+    let mut low = vec![0; count];
+    let mut on_stack = vec![false; count];
+    let mut stack = Vec::new();
+    let mut components = Vec::new();
+    let mut next = 0;
+    for start in 0..count {
+        if order[start] != UNSEEN {
+            continue;
+        }
+        // Each frame is a node and how many of its edges are followed.
+        let mut frames = vec![(start, 0)];
+        order[start] = next;
+        low[start] = next;
+        next += 1;
+        stack.push(start);
+        on_stack[start] = true;
+        while let Some(&mut (node, ref mut followed)) = frames.last_mut() {
+            if let Some(&to) = edges[node].get(*followed) {
+                *followed += 1;
+                if order[to] == UNSEEN {
+                    order[to] = next;
+                    low[to] = next;
+                    next += 1;
+                    stack.push(to);
+                    on_stack[to] = true;
+                    frames.push((to, 0));
+                } else if on_stack[to] {
+                    low[node] = low[node].min(order[to]);
+                }
+                continue;
+            }
+            frames.pop();
+            if let Some(&(parent, _)) = frames.last() {
+                low[parent] = low[parent].min(low[node]);
+            }
+            if low[node] == order[node] {
+                let mut component = Vec::new();
+                loop {
+                    let member = stack.pop().expect("a component's root is on the stack");
+                    on_stack[member] = false;
+                    component.push(member);
+                    if member == node {
+                        break;
+                    }
+                }
+                components.push(component);
+            }
+        }
+    }
+    components
+}
+
+#[cfg(test)]
+#[test]
+fn components_are_found_without_recursion() {
+    // A chain of 100,000, then a ring of three at its end.
+    let mut edges: Vec<Vec<usize>> = (1..=100_000).map(|next| vec![next]).collect();
+    edges.push(vec![100_001]);
+    edges.push(vec![100_002]);
+    edges.push(vec![100_000]);
+    let mut rings: Vec<Vec<usize>> = strongly_connected(&edges)
+        .into_iter()
+        .filter(|component| component.len() > 1)
+        .collect();
+    assert_eq!(rings.len(), 1);
+    rings[0].sort_unstable();
+    assert_eq!(rings[0], [100_000, 100_001, 100_002]);
+}
+
 /// What a global of an answer's part reads, which a program that links
 /// the part gives it.
 #[derive(Clone, Debug)]
@@ -1754,6 +1914,7 @@ impl Checker<'_> {
         Declared {
             standard_host_only: false,
             unlinked: false,
+            graph: None,
             file: self.file,
             files: self.files,
             syntax_errors: self.syntax_errors,

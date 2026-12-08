@@ -748,6 +748,31 @@ pub fn declarations(files: &[(FileId, &Parse)]) -> Declarations {
     }
 }
 
+/// What `files`, the prelude's files, declare, as [`declarations`] gives it
+/// for a unit, without working out an order of its statements from the
+/// names they read: the prelude's are declarations and imports, which are
+/// made before any code is checked, in the order written. So declaring the
+/// prelude's module costs no walk of its whole text.
+pub fn prelude_declarations(files: &[(FileId, &Parse)]) -> Declarations {
+    let mut public: Vec<(Arc<str>, Span)> = Vec::new();
+    let mut order = Vec::new();
+    for (place_of_file, (file, parse)) in files.iter().enumerate() {
+        for (index, statement) in parse.root().statements().enumerate() {
+            order.push((place(place_of_file), place(index)));
+            if let Some((name, range)) = names_declared(&statement) {
+                public.retain(|(other, _)| *other != name);
+                public.push((name, Span::new(*file, range)));
+            }
+        }
+    }
+    Declarations {
+        public,
+        order,
+        exports: false,
+        reads: Vec::new(),
+    }
+}
+
 /// The field `statement` declares publicly, by name, if it declares one
 /// where it is written: a binding without `let`, or the first name of any
 /// dotted declaration, whose object is made after its last part.
@@ -1780,6 +1805,25 @@ impl Checker<'_> {
             });
             all_found.push(found);
             let id = UnitId(u32::try_from(self.units.len() - 1).expect("fewer than 2 ** 32 units"));
+            if prelude {
+                // Only its imports are bound here, and only its library's
+                // files have any: the language's is not walked again.
+                let imports = unit
+                    .files
+                    .iter()
+                    .skip(1)
+                    .flat_map(|file| {
+                        file.parse
+                            .root()
+                            .statements()
+                            .filter(|statement| matches!(statement, Stmt::Import(_)))
+                            .map(|statement| (file.file, statement))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                all_statements.push(imports);
+                continue;
+            }
             all_statements.push(self.unit_statements(id));
         }
         self.add_exported_names(&all_found, &all_statements);

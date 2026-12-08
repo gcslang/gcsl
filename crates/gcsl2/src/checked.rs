@@ -14,9 +14,10 @@
 //!   what is reported in it, and its body, in a fragment of its own, or
 //!   nothing if it cannot be checked alone yet. Definitions checked at once
 //!   on several threads give the same answers as on one.
-//! - [`DefinitionCallees`]: the other top-level definitions a definition
-//!   may use, found from its syntax: see
-//!   [`gcsl2_check::Declared::callees`].
+//! - What a program declares also gives each definition's callees, the
+//!   other top-level definitions it may use, found from its syntax, and the
+//!   groups of those that use each other: see
+//!   [`gcsl2_check::Declared::find_call_graph`].
 //!
 //! - [`UnitStatements`]: a unit's top-level statements, checked alone, as
 //!   the program would check them where it first reads the unit: see
@@ -30,7 +31,7 @@
 //!   answer for the statement that binds it, and the program puts the unit
 //!   together from its statements' answers. Values that do need each other
 //!   are a cycle of these, checked in place, which reports it.
-//! - [`DefinitionGroups`] and [`CheckGroup`]: definitions that use each
+//! - [`CheckGroup`]: definitions that use each
 //!   other, by their callees, checked together in one computation, in the
 //!   order they are declared, so that what each throws is the group's
 //!   fixed point and each is reported once.
@@ -45,7 +46,7 @@
 //! computes one [`CheckDefinition`] at a time, since two, one inside the
 //! other, could overflow a host's thread: one that needs another not known
 //! yet is cut short, and asked again once that one is. So it asks for its
-//! [`DefinitionCallees`] first, before it checks anything, and a cut there
+//! callees first, before it checks anything, and a cut there
 //! costs it no checking.
 //!
 //! A run, and [`check_module`](crate::check_module), ask them for every
@@ -57,7 +58,6 @@
 //! [`check_definitions`](crate::check_definitions) asks them alone.
 
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
@@ -154,6 +154,7 @@ impl Question<Env> for ProgramDeclared {
         if !loaded.link {
             declared.set_unlinked();
         }
+        declared.find_call_graph();
         Ok(Arc::new(declared))
     }
 
@@ -188,8 +189,8 @@ impl Question<Env> for CheckDefinition {
         cx.env().counts.started.fetch_add(1, Ordering::Relaxed);
         let declared = cx.ask(&ProgramDeclared)?;
         // One of definitions that use each other is answered with them.
-        if let Some(least) = cx.ask(&DefinitionGroups)?.least(self.0) {
-            let group = cx.ask(&CheckGroup(least))?;
+        if let Some(members) = declared.group_of(self.0) {
+            let group = cx.ask(&CheckGroup(members[0]))?;
             return Ok(group.and_then(|answers| {
                 answers
                     .iter()
@@ -200,7 +201,7 @@ impl Question<Env> for CheckDefinition {
         // The definitions it may use first, before anything is checked: a
         // runner computes one of these at a time, so one not known yet is
         // cut short here, which costs no checking, and asked for first.
-        for callee in cx.ask(&DefinitionCallees(self.0))?.iter() {
+        for callee in declared.callees_of(self.0).iter() {
             cx.ask(&CheckDefinition(*callee))?;
         }
         let callees = Callees {
@@ -233,150 +234,9 @@ impl Question<Env> for CheckDefinition {
     }
 }
 
-/// The definitions of the program that use each other: the strongly
-/// connected components of their callees ([`DefinitionCallees`]), each
-/// with more than one member. A definition of one is answered with the
-/// others, by [`CheckGroup`]; any other alone.
-///
-/// The callees are found from syntax, and can list one a definition does
-/// not use, as one whose name a local hides: such a definition is then
-/// checked with a group it need not be in, which changes nothing of what
-/// its answer says, since what each throws follows the calls checking
-/// finds. Calls the callees leave out, as a method of a name many `impl`s
-/// give, can still make a cycle of questions, which recovers with no
-/// answer, as before.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct DefinitionGroups;
-
-/// What [`DefinitionGroups`] gives: for each definition in a group, the
-/// group's least member, and for each least member, the group's members
-/// in the order they are declared.
-#[derive(PartialEq, Eq, Debug, Default)]
-pub(crate) struct Groups {
-    least: HashMap<Definition, Definition>,
-    members: HashMap<Definition, Arc<[Definition]>>,
-}
-
-impl Groups {
-    /// The least member of `definition`'s group, if it is in one.
-    pub(crate) fn least(&self, definition: Definition) -> Option<Definition> {
-        self.least.get(&definition).copied()
-    }
-
-    /// The members of the group whose least member is `least`, in the order
-    /// they are declared.
-    fn members(&self, least: Definition) -> Arc<[Definition]> {
-        self.members
-            .get(&least)
-            .cloned()
-            .expect("a group is named by its least member")
-    }
-}
-
-impl Question<Env> for DefinitionGroups {
-    type Answer = Arc<Groups>;
-
-    fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
-        computing::<Self>(cx);
-        let definitions = cx.ask(&ProgramDeclared)?.definitions();
-        let index: HashMap<Definition, usize> = definitions
-            .iter()
-            .enumerate()
-            .map(|(at, definition)| (*definition, at))
-            .collect();
-        let mut edges = Vec::with_capacity(definitions.len());
-        for definition in &definitions {
-            let callees = cx.ask(&DefinitionCallees(*definition))?;
-            edges.push(
-                callees
-                    .iter()
-                    .filter_map(|callee| index.get(callee).copied())
-                    .collect::<Vec<usize>>(),
-            );
-        }
-        let mut groups = Groups::default();
-        for component in strongly_connected(&edges) {
-            if component.len() < 2 {
-                continue;
-            }
-            let mut members: Vec<Definition> =
-                component.into_iter().map(|at| definitions[at]).collect();
-            members.sort_unstable();
-            let least = members[0];
-            for member in &members {
-                groups.least.insert(*member, least);
-            }
-            groups.members.insert(least, members.into());
-        }
-        Ok(Arc::new(groups))
-    }
-
-    fn recover(&self, _: &Cycle) -> Self::Answer {
-        unreachable!("the groups ask only for callees, which ask only what the program declares")
-    }
-}
-
-/// The strongly connected components of the graph whose node `n` has an
-/// edge to each node of `edges[n]`, by Tarjan's algorithm, without
-/// recursion, so that a long chain of calls takes no stack.
-fn strongly_connected(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
-    const UNSEEN: usize = usize::MAX;
-    let count = edges.len();
-    let mut order = vec![UNSEEN; count];
-    let mut low = vec![0; count];
-    let mut on_stack = vec![false; count];
-    let mut stack = Vec::new();
-    let mut components = Vec::new();
-    let mut next = 0;
-    for start in 0..count {
-        if order[start] != UNSEEN {
-            continue;
-        }
-        // Each frame is a node and how many of its edges are followed.
-        let mut frames = vec![(start, 0)];
-        order[start] = next;
-        low[start] = next;
-        next += 1;
-        stack.push(start);
-        on_stack[start] = true;
-        while let Some(&mut (node, ref mut followed)) = frames.last_mut() {
-            if let Some(&to) = edges[node].get(*followed) {
-                *followed += 1;
-                if order[to] == UNSEEN {
-                    order[to] = next;
-                    low[to] = next;
-                    next += 1;
-                    stack.push(to);
-                    on_stack[to] = true;
-                    frames.push((to, 0));
-                } else if on_stack[to] {
-                    low[node] = low[node].min(order[to]);
-                }
-                continue;
-            }
-            frames.pop();
-            if let Some(&(parent, _)) = frames.last() {
-                low[parent] = low[parent].min(low[node]);
-            }
-            if low[node] == order[node] {
-                let mut component = Vec::new();
-                loop {
-                    let member = stack.pop().expect("a component's root is on the stack");
-                    on_stack[member] = false;
-                    component.push(member);
-                    if member == node {
-                        break;
-                    }
-                }
-                components.push(component);
-            }
-        }
-    }
-    components
-}
-
 /// A group of definitions that use each other, named by its least
-/// member, checked in one computation: see [`DefinitionGroups`] and
+/// member, checked in one computation: see
+/// [`Declared::find_call_graph`] and
 /// [`Declared::check_group`]. Its answer is each member's, or nothing if
 /// the group cannot be checked alone.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -391,11 +251,13 @@ impl Question<Env> for CheckGroup {
     fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
         computing::<Self>(cx);
         let declared = cx.ask(&ProgramDeclared)?;
-        let members = cx.ask(&DefinitionGroups)?.members(self.0);
+        let members = declared
+            .group_of(self.0)
+            .expect("a group is named by its least member");
         // What the members use outside the group first, as a definition
         // checked alone asks for its callees first.
         for member in members.iter() {
-            for callee in cx.ask(&DefinitionCallees(*member))?.iter() {
+            for callee in declared.callees_of(*member).iter() {
                 if !members.contains(callee) {
                     cx.ask(&CheckDefinition(*callee))?;
                 }
@@ -425,24 +287,6 @@ impl Question<Env> for CheckGroup {
     /// before groups.
     fn recover(&self, _: &Cycle) -> Self::Answer {
         None
-    }
-}
-
-/// The other top-level definitions a definition may use, found from its
-/// syntax: see [`Declared::callees`].
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct DefinitionCallees(pub(crate) Definition);
-
-impl Question<Env> for DefinitionCallees {
-    type Answer = Arc<[Definition]>;
-
-    fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
-        computing::<Self>(cx);
-        Ok(cx.ask(&ProgramDeclared)?.callees(self.0).into())
-    }
-
-    fn recover(&self, _: &Cycle) -> Self::Answer {
-        unreachable!("a definition's callees ask only for what the program declares")
     }
 }
 
@@ -510,12 +354,6 @@ pub(crate) fn declare_and_answer(
     let declared = front.ask(&ProgramDeclared);
     phases.end(front.env(), "declaring");
     let definitions = declared.definitions();
-    // Every definition's callees first, as jobs, so that the groups they
-    // make are found from known answers rather than on one thread.
-    let callees: Vec<DefinitionCallees> =
-        definitions.iter().copied().map(DefinitionCallees).collect();
-    front.ask_all(jobs, &callees);
-    front.ask(&DefinitionGroups);
     let questions: Vec<CheckDefinition> = definitions.into_iter().map(CheckDefinition).collect();
     let answers = front.ask_all(jobs, &questions);
     let definitions = questions
@@ -1115,23 +953,6 @@ mod tests {
             !files.iter().any(|name| name.contains("print.gcsl")),
             "{files:?}"
         );
-    }
-
-    #[test]
-    fn components_are_found_without_recursion() {
-        // A chain of 100,000, then a ring of three at its end.
-        let mut edges: Vec<Vec<usize>> = (1..=100_000).map(|next| vec![next]).collect();
-        edges.push(vec![100_001]);
-        edges.push(vec![100_002]);
-        edges.push(vec![100_000]);
-        let components = super::strongly_connected(&edges);
-        let mut rings: Vec<Vec<usize>> = components
-            .into_iter()
-            .filter(|component| component.len() > 1)
-            .collect();
-        assert_eq!(rings.len(), 1);
-        rings[0].sort_unstable();
-        assert_eq!(rings[0], [100_000, 100_001, 100_002]);
     }
 
     /// Calls nested `depth` deep around `inner`: the kind of expression
