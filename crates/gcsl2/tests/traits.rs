@@ -628,6 +628,49 @@ fn sum<T: Plus<T, T>>(a: T, b: T): T { a.plus(b) }
 }
 
 #[test]
+fn the_built_in_types_implement_the_behavior_traits() {
+    values(&[
+        (
+            "[3.add(4), 3.add(1.5), 2.5.add(1), \"a\".add(\"b\")]",
+            "[7, 4.5, 3.5, \"ab\"]",
+        ),
+        ("[1].add([\"x\"])", "[1, \"x\"]"),
+        (
+            "[7.subtract(2), 3.multiply(2.0), 7.divide(2), 7.floorDivide(2), 7.remainder(3), 2.power(10), 2.0.power(2)]",
+            "[5, 6.0, 3.5, 3, 1, 1024, 4.0]",
+        ),
+        (
+            "[5.negate(), true.invert(), true.both(false), false.either(true)]",
+            "[-5, false, false, true]",
+        ),
+        (
+            "[3.compare(3.0), \"a\".compare(\"b\"), [1, 2].compare([1, 3]), [1, 2].compare([1]), [[1], [2]].compare([[1], [2]])]",
+            "[0, -1, -1, 1, 0]",
+        ),
+        (
+            "let r = 1..5\n[\"hello\".contains(\"ell\"), r.contains(4), r.contains(5), (1..=5).contains(5)]",
+            "[true, true, false, true]",
+        ),
+        ("[[10, 20].at(1), \"abc\".at(0)]", "[20, \"a\"]"),
+        ("[10, 20, 30].at(1..3)", "[20, 30]"),
+    ]);
+}
+
+#[test]
+fn a_bound_on_a_behavior_trait_takes_the_built_in_types() {
+    values(&[
+        (
+            "fn sum<T: Add<T, T>>(a: T, b: T): T { a.add(b) }\n[sum(1, 2), sum(\"x\", \"y\"), sum(1.5, 2.0), sum([1], [2])]",
+            "[3, \"xy\", 3.5, [1, 2]]",
+        ),
+        (
+            "fn big<T: Comparable>(a: T, b: T): T { if a.compare(b) > 0 { a } else { b } }\n[big(1, 2), big(\"z\", \"a\"), big([1, 2], [1, 1])]",
+            "[2, \"z\", [1, 2]]",
+        ),
+    ]);
+}
+
+#[test]
 fn this_in_an_impl_for_a_distinct_type_fits_the_type() {
     values(&[(
         "type Same = trait { fn same(): Version }\ntype Version = distinct String\nimpl Same for Version { fn same(): Version { this } }\nVersion{ \"1\" }.same()",
