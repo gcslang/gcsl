@@ -1058,6 +1058,11 @@ impl CodeIdentities {
                 self.type_tests(frame, &by.tests);
                 nodes(&mut next, &[*value, by.project]);
             }
+            NodeKind::KeyBy { value, by } => {
+                out.push(53);
+                self.type_tests(frame, &by.tests);
+                nodes(&mut next, &[*value, by.project]);
+            }
             NodeKind::If {
                 condition,
                 branches,
@@ -1117,8 +1122,10 @@ impl CodeIdentities {
                 object,
                 key,
                 filter,
+                optional,
             } => {
                 out.push(29);
+                flag(out, *optional);
                 self.key_filter(frame, filter);
                 nodes(&mut next, &[*object, *key]);
             }
@@ -1741,6 +1748,10 @@ impl CodeIdentities {
                 text(out, parameter);
                 number(out, *position);
                 text(out, reason);
+            }
+            ErrorKind::KeyNotFound { key } => {
+                out.push(15);
+                text(out, key);
             }
             ErrorKind::InvalidArgument { parameter, reason } => {
                 out.push(16);

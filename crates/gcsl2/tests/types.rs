@@ -348,7 +348,10 @@ fn keys_can_be_any_value_that_can_be_compared() {
             "let o = { a = 1; b = \"x\" }\nlet k: String = \"b\"\n[o[k], o.$k]",
             "[\"x\", \"x\"]",
         ),
-        ("let o = { a = 1 }\nlet k: String = \"z\"\no[k] ?? 7", "7"),
+        (
+            "let o = { a = 1 }\nlet k: String = \"z\"\ntry o[k] catch 7",
+            "7",
+        ),
         // A float that is an integer is that integer's key.
         (
             "let o = { [1] = \"one\" }\nlet k: Float = 1.0\no[k]",
@@ -414,9 +417,10 @@ fn computed_names_are_shown_as_names_are() {
 fn catch_alls_give_types_to_other_fields() {
     values(&[
         // A type for other fields keeps them when a value is given it, and
-        // reading one gives an optional value.
+        // reading one with a dot gives an optional value. Reading one that
+        // is not there through a key throws.
         (
-            "let s: { best: Int; [String]: Int } = { best = 1; other = 2 }\n[s, s.best, s.other, s[\"missing\"]]",
+            "let s: { best: Int; [String]: Int } = { best = 1; other = 2 }\n[s, s.best, s.other, try s[\"missing\"] catch none]",
             "[{ best = 1; other = 2 }, 1, 2, none]",
         ),
         // Keys of a union of literals are exactly those keys.
@@ -426,13 +430,13 @@ fn catch_alls_give_types_to_other_fields() {
         ),
         // A map grown in a loop.
         (
-            "let mut squares: { [Int]: Int } = {}\nfor i in 1..4 { squares := { ...squares; [i] = i * i } }\n[squares, squares[3], squares[9]]",
+            "let mut squares: { [Int]: Int } = {}\nfor i in 1..4 { squares := { ...squares; [i] = i * i } }\n[squares, squares[3], try squares[9] catch none]",
             "[{ [1] = 1; [2] = 4; [3] = 9 }, 9, none]",
         ),
         // A read through a computed key finds only the fields the type
         // knows: a value narrowed from `Any` can have others.
         (
-            "let x: Any = { a = 1; secret = \"s\" }\nlet k: String = \"secret\"\nif (x is { a: Int }) { [x[k], x[\"a\"]] } else { [] }",
+            "let x: Any = { a = 1; secret = \"s\" }\nlet k: String = \"secret\"\nif (x is { a: Int }) { [try x[k] catch none, x[\"a\"]] } else { [] }",
             "[none, 1]",
         ),
         // A type for other fields describes what an object's keys can be.

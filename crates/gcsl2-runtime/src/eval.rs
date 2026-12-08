@@ -91,6 +91,7 @@
 //! and if one of them fails, that failure is the one caught, or the run's:
 //! the step was written first. An abort waits for nothing.
 
+mod keys;
 mod lists;
 
 use std::cmp::Ordering;
@@ -407,6 +408,12 @@ enum Task {
     /// Take the forms of the values with their own forms off the value
     /// stack, and push the debug form of the value they are in.
     ShowRender(Box<Showing>),
+    /// Take the key key node `NodeId` gives, computed in full, and the
+    /// function that projects under it, off the value stack, and find the
+    /// projections it needs.
+    KeyBy(NodeId),
+    /// Take the projections a key asked for off the value stack, and go on.
+    KeyStep(Box<keys::KeyWalk>),
     /// Take the exit the iteration with these slots took off the value
     /// stack, and go on as it says.
     LoopExit(Box<Looping>, Box<[Lazy]>),
@@ -1447,11 +1454,11 @@ impl<'p> Machine<'p> {
         // The value caught remembers the failure, so that throwing it
         // again keeps its trace.
         let caught = match error.error.as_deref().cloned() {
-            Some(Value::Marked(marked)) => Value::Marked(Arc::new(crate::value::Marked {
-                mark: marked.mark.clone(),
-                value: marked.value.clone(),
-                thrown: Some(Arc::new(error)),
-            })),
+            Some(Value::Marked(marked)) => Value::Marked(Arc::new(crate::value::Marked::new(
+                marked.mark.clone(),
+                marked.value.clone(),
+                Some(Arc::new(error)),
+            ))),
             Some(other) => other,
             None => unreachable!("only an error with a value is caught"),
         };
@@ -1539,7 +1546,11 @@ impl<'p> Machine<'p> {
                 self.test_type(testing);
             }
             Task::Lookup(id) => {
-                let NodeKind::Lookup { filter, .. } = &self.code().node(id).kind else {
+                let node = self.code().node(id);
+                let NodeKind::Lookup {
+                    filter, optional, ..
+                } = &node.kind
+                else {
                     unreachable!("only `Lookup` looks up a key");
                 };
                 let key = Key::from_value(self.pop());
@@ -1549,9 +1560,13 @@ impl<'p> Machine<'p> {
                 match object.shape().position(&key) {
                     Some(at) if finds(self.program, filter, &key) => {
                         let lazy = object.fields()[at].clone();
-                        self.force_at(&lazy, Some(self.code().node(id).span));
+                        self.force_at(&lazy, Some(node.span));
                     }
-                    _ => self.values.push(Value::None),
+                    _ if *optional => self.values.push(Value::None),
+                    _ => {
+                        let kind = ErrorKind::KeyNotFound { key: key.written() };
+                        return Err(EvalError::new(kind, node.span));
+                    }
                 }
             }
             Task::Bind(object) => {
@@ -1707,6 +1722,8 @@ impl<'p> Machine<'p> {
             Task::LoopNext(looping) => self.loop_next(looping),
             Task::LoopPulled(looping) => self.loop_pulled(looping),
             Task::Show(id) => self.show(id),
+            Task::KeyBy(id) => self.key_by(id),
+            Task::KeyStep(walk) => self.key_step(walk),
             Task::ShowRender(showing) => {
                 let mut forms: Vec<Arc<str>> = (0..showing.own.len())
                     .map(|_| match self.pop().plain() {
@@ -2536,11 +2553,11 @@ impl<'p> Machine<'p> {
         // The error remembers the failure, as one caught does, so that each
         // call that needs the answer throws it with its trace.
         let remembered = match failure.error.as_deref().filter(|_| !failure.is_abort()) {
-            Some(Value::Marked(marked)) => Some(Value::Marked(Arc::new(Marked {
-                mark: marked.mark.clone(),
-                value: marked.value.clone(),
-                thrown: Some(Arc::new(failure.clone())),
-            }))),
+            Some(Value::Marked(marked)) => Some(Value::Marked(Arc::new(Marked::new(
+                marked.mark.clone(),
+                marked.value.clone(),
+                Some(Arc::new(failure.clone())),
+            )))),
             _ => None,
         };
         if let Some(remembered) = remembered {
@@ -3823,6 +3840,13 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::Eval(*value));
                 self.tasks.push(Task::Eval(by.project));
             }
+            // The function that projects, under the key in full.
+            NodeKind::KeyBy { value, by } => {
+                self.tasks.push(Task::KeyBy(id));
+                self.tasks.push(Task::Complete);
+                self.tasks.push(Task::Eval(*value));
+                self.tasks.push(Task::Eval(by.project));
+            }
             // The function that projects, under the operands.
             NodeKind::EqualBy {
                 left, right, by, ..
@@ -4048,6 +4072,7 @@ impl<'p> Machine<'p> {
             }
             | NodeKind::EqualBy { .. }
             | NodeKind::ShowBy { .. }
+            | NodeKind::KeyBy { .. }
             | NodeKind::Operation { .. } => {
                 unreachable!("evaluated without `Apply`")
             }
@@ -4424,11 +4449,11 @@ impl<'p> Machine<'p> {
             }
             NodeKind::Mark(_, mark) => {
                 let value = self.pop();
-                Ok(Value::Marked(Arc::new(Marked {
-                    mark: (**mark).clone(),
+                Ok(Value::Marked(Arc::new(Marked::new(
+                    (**mark).clone(),
                     value,
-                    thrown: None,
-                })))
+                    None,
+                ))))
             }
             &NodeKind::Throw(_, cause) => {
                 let cause = cause.map(|cause| {

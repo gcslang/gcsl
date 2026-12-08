@@ -1052,6 +1052,17 @@ pub enum NodeKind {
         /// value passes if it carries the mark of such a type.
         by: Box<EqualBy>,
     },
+    /// A key, computed in full, where values of types that say what they
+    /// are compared by can be met: each such value in it is given what its
+    /// `equalBy()` gives, by `by.project`, which the key is then encoded
+    /// by, so that two keys are the same when `==` says they are.
+    KeyBy {
+        /// The key.
+        value: NodeId,
+        /// The function that gives a value's `equalBy()`, and the tests a
+        /// value passes if it carries the mark of such a type.
+        by: Box<EqualBy>,
+    },
     /// The value of the first branch if the condition is `true`, otherwise
     /// that of the second. Only the branch chosen is computed.
     If {
@@ -1110,6 +1121,9 @@ pub enum NodeKind {
         key: NodeId,
         /// The keys that can be found.
         filter: Arc<KeyFilter>,
+        /// Whether a key that is not found gives `none`, as `get(key)` does,
+        /// rather than throwing `Error::KeyNotFound`, as `obj[key]` does.
+        optional: bool,
     },
     /// A value converted to the type it is given; see [`Coercion`].
     Coerce(NodeId, Arc<Coercion>),
@@ -1318,7 +1332,9 @@ impl NodeKind {
                 by,
                 ..
             } => (Some(*lhs), Some(*rhs), std::slice::from_ref(&by.project)),
-            NodeKind::ShowBy { value, by } => (Some(*value), Some(by.project), &[]),
+            NodeKind::ShowBy { value, by } | NodeKind::KeyBy { value, by } => {
+                (Some(*value), Some(by.project), &[])
+            }
             NodeKind::Range { start, end, .. } => (*start, *end, &[]),
             NodeKind::List(list) => (None, None, &list.spreads),
             NodeKind::Loop(node) => (node.iterable, node.pull, &[]),
@@ -1367,7 +1383,9 @@ impl NodeKind {
                     *keys = Arc::new(retabled_filter(keys, types));
                 }
             }
-            NodeKind::EqualBy { by, .. } | NodeKind::ShowBy { by, .. } => {
+            NodeKind::EqualBy { by, .. }
+            | NodeKind::ShowBy { by, .. }
+            | NodeKind::KeyBy { by, .. } => {
                 by.tests = retabled_tests(&by.tests, types).into();
             }
             NodeKind::Coerce(_, coercion) => {
@@ -1490,7 +1508,7 @@ impl NodeKind {
                 *b = node(*b);
                 by.project = node(by.project);
             }
-            NodeKind::ShowBy { value, by } => {
+            NodeKind::ShowBy { value, by } | NodeKind::KeyBy { value, by } => {
                 *value = node(*value);
                 by.project = node(by.project);
             }

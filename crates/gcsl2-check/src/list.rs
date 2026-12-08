@@ -438,11 +438,16 @@ impl Checker<'_> {
             ContainsKind::Item => self.equal_by(span),
             _ => None,
         };
+        // A key follows `Equatable` as every key does.
+        let needle_node = match kind {
+            ContainsKind::Key => self.key_by(needle.node, needle.span),
+            _ => needle.node,
+        };
         let node = self.add(
             NodeKind::Contains {
                 kind,
                 negate: op == BinaryOp::NotIn,
-                needle: needle.node,
+                needle: needle_node,
                 haystack: haystack.node,
                 by,
                 keys,

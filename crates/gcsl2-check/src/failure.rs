@@ -525,6 +525,9 @@ impl Checker<'_> {
             NodeKind::Index(..) => vec!["IndexOutOfRange"],
             NodeKind::Slice(..) => vec!["SliceOutOfRange"],
             NodeKind::CheckLength { .. } => vec!["PatternLength"],
+            NodeKind::Lookup {
+                optional: false, ..
+            } => vec!["KeyNotFound"],
             NodeKind::Object(object)
                 if object
                     .dynamic
@@ -540,7 +543,9 @@ impl Checker<'_> {
             },
             // A comparison through `equalBy()`, which can throw what any
             // method can, and can lead back to a value of its own type.
-            NodeKind::EqualBy { .. } | NodeKind::Contains { by: Some(_), .. } => {
+            NodeKind::EqualBy { .. }
+            | NodeKind::Contains { by: Some(_), .. }
+            | NodeKind::KeyBy { .. } => {
                 self.throws_anything();
                 vec!["EqualityLoop", "InvalidArgument"]
             }
@@ -1165,4 +1170,5 @@ pub(crate) const LANGUAGE_MEMBERS: &[&str] = &[
     "Assertion",
     "EqualityLoop",
     "InvalidArgument",
+    "KeyNotFound",
 ];

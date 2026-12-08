@@ -152,7 +152,8 @@ impl Checker<'_> {
             span,
         );
         let key = Typed::new(node, literal);
-        Some(self.read_key(object, &key, span, span))
+        // A field that may be absent, read with a dot, is an optional value.
+        Some(self.read_key(object, &key, span, span, true))
     }
 
     /// `object[key]`, a field of an object read through a key, at `span`.
@@ -164,7 +165,7 @@ impl Checker<'_> {
         span: Span,
     ) -> Typed {
         let key_span = self.span(key_expr.syntax());
-        let typed = self.read_key(object, key, key_span, span);
+        let typed = self.read_key(object, key, key_span, span, false);
         if typed.ty != Ty::Error {
             self.note_key_read(&object.ty, &key.ty, key_span);
         }
@@ -193,7 +194,7 @@ impl Checker<'_> {
             );
             return Typed::ERROR;
         }
-        let typed = self.read_key(object, key, key_span, span);
+        let typed = self.read_key(object, key, key_span, span, false);
         if typed.ty != Ty::Error {
             self.note_key_read(&object.ty, &key.ty, key_span);
         }
@@ -201,8 +202,17 @@ impl Checker<'_> {
     }
 
     /// A field of `object` read through `key`, at `key_span`, for the read
-    /// at `span`.
-    fn read_key(&mut self, object: &Operand, key: &Typed, key_span: Span, span: Span) -> Typed {
+    /// at `span`. A key known only while running that is not there throws
+    /// `Error::KeyNotFound`, unless the read is `optional`, when it gives
+    /// `none`.
+    fn read_key(
+        &mut self,
+        object: &Operand,
+        key: &Typed,
+        key_span: Span,
+        span: Span,
+        optional: bool,
+    ) -> Typed {
         if key.ty == Ty::Error || object.ty == Ty::Error {
             return Typed::ERROR;
         }
@@ -305,11 +315,16 @@ impl Checker<'_> {
             self.report(self.blame(diagnostic, &[object.span]));
             return Typed::ERROR;
         }
-        found.push(Ty::None);
+        // A key that is not there throws, or gives `none` to a read that
+        // asks whether it is.
+        if optional {
+            found.push(Ty::None);
+        }
         let ty = Ty::union(found);
         let Some(key_node) = key.node else {
             return Typed::ERROR;
         };
+        let key_node = self.key_by(key_node, key_span);
         let mut filter = KeyFilter::default();
         for object in &objects {
             let more = key_filter(object);
@@ -321,6 +336,7 @@ impl Checker<'_> {
                 object: object.node,
                 key: key_node,
                 filter: Arc::new(filter),
+                optional,
             },
             span,
         );

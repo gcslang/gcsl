@@ -97,6 +97,11 @@ pub struct Marked {
     /// as, whose trace throwing it again keeps. Equality and the debug
     /// form ignore it.
     pub(crate) thrown: Option<Arc<crate::EvalError>>,
+    /// For a value of a type that says what it is compared by, what its
+    /// `equalBy()` gave, once a key held it: a key is encoded by that, so
+    /// that two keys are the same when `==` says they are. Equality and
+    /// the debug form ignore it.
+    pub(crate) projection: OnceLock<Value>,
 }
 
 impl Marked {
@@ -104,10 +109,17 @@ impl Marked {
     /// make. Not for hosts: use `Program::make`.
     #[doc(hidden)]
     pub fn new_checked_elsewhere(mark: Mark, value: Value) -> Self {
+        Self::new(mark, value, None)
+    }
+
+    /// A value of the type `mark` says, with payload `value`, thrown as
+    /// `thrown` if it was.
+    pub(crate) fn new(mark: Mark, value: Value, thrown: Option<Arc<crate::EvalError>>) -> Self {
         Self {
             mark,
             value,
-            thrown: None,
+            thrown,
+            projection: OnceLock::new(),
         }
     }
 

@@ -4340,6 +4340,22 @@ impl Checker<'_> {
         }))
     }
 
+    /// The key `key` computes, at `span`, as a key is made: where the
+    /// program has types that say what they are compared by, encoded by
+    /// what their values' `equalBy()` gives, so that two keys are the same
+    /// when `==` says they are. Most programs have none, and the key is
+    /// `key` itself.
+    pub(crate) fn key_by(
+        &mut self,
+        key: gcsl2_runtime::ir::NodeId,
+        span: Span,
+    ) -> gcsl2_runtime::ir::NodeId {
+        match self.equal_by(span) {
+            Some(by) => self.add(NodeKind::KeyBy { value: key, by }, span),
+            None => key,
+        }
+    }
+
     /// How a debug form made at `span` shows values of a type with an
     /// `impl` of `Debug` of its own: by their own `debugString()`, which the
     /// prelude's `debugStringOf` gives, wherever they are in the value

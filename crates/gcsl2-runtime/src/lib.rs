@@ -685,14 +685,14 @@ mod tests {
         assert_eq!(test(thing(1), 7), "true");
         assert_eq!(test(thing(1), 8), "false");
         assert_eq!(test(Value::Int(Int::from(7)), 7), "false");
-        let distinct = Value::Marked(std::sync::Arc::new(crate::value::Marked {
-            mark: Mark {
+        let distinct = Value::Marked(std::sync::Arc::new(crate::value::Marked::new(
+            Mark {
                 id: MarkId::Distinct(7),
                 shown: "Thing".into(),
             },
-            value: Value::Int(Int::from(1)),
-            thrown: None,
-        }));
+            Value::Int(Int::from(1)),
+            None,
+        )));
         assert_eq!(test(distinct, 7), "false");
     }
 
@@ -746,6 +746,7 @@ mod tests {
                     keys: Vec::new(),
                     tests: vec![None],
                 }),
+                optional: true,
             },
             span(0),
         );

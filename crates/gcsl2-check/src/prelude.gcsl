@@ -874,3 +874,11 @@ impl<T> List<T> {
     # Gives the list itself.
     fn toList(): List<T> { this }
 }
+
+# An object read through a key, `obj[key]`, that it does not have. The key
+# is as it is written.
+type Error::KeyNotFound = { key: String }
+
+impl Error for Error::KeyNotFound {
+    fn message(): String { "the object has no field {this.key}" }
+}

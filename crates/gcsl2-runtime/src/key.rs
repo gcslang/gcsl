@@ -223,9 +223,12 @@ fn encode(value: &Value) -> Vec<u8> {
                         work.push(Work::Key(name.key.clone()));
                     }
                 }
+                // A value of a type that says what it is compared by, once
+                // a key has held it, by what its `equalBy()` gave.
                 Value::Marked(marked) => {
                     work.push(Work::Mark(marked.mark.clone()));
-                    work.push(Work::Value(marked.value.clone()));
+                    let compared = marked.projection.get().unwrap_or(&marked.value);
+                    work.push(Work::Value(compared.clone()));
                 }
                 // By its type and identity, as a key of its own is.
                 Value::Extern(host) => {

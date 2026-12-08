@@ -218,6 +218,104 @@ let twice: { a: Int; a?: Int } = { a = 1 }"
     ));
 }
 
+/// A type whose names are compared without case, for the programs below.
+const NAME: &str = "type Name = distinct String
+impl Equatable for Name { fn equalBy(): Any { this.lower() } }
+";
+
+/// Two keys are the same when `==` says they are, through `Equatable`, at
+/// any depth in the key.
+#[test]
+fn keys_follow_equatable() {
+    values(&[
+        (
+            &format!(
+                "{NAME}let o = {{ [Name{{ \"Zlib\" }}] = 1 }}
+[Name{{ \"zlib\" }} in o, o[Name{{ \"ZLIB\" }}], Name{{ \"curl\" }} in o]"
+            ),
+            "[true, 1, false]",
+        ),
+        // Inside a list or an object that is the key.
+        (
+            &format!(
+                "{NAME}let o = {{ [[Name{{ \"A\" }}, 1]] = \"x\"; [{{ n = Name{{ \"B\" }} }}] = \"y\" }}
+[o[[Name{{ \"a\" }}, 1]], o[{{ n = Name{{ \"b\" }} }}]]"
+            ),
+            "[\"x\", \"y\"]",
+        ),
+        // A replacing key wins, in the replaced field's place.
+        (
+            &format!(
+                "{NAME}let o = {{ [Name{{ \"A\" }}] = 1; b = 2 }}
+let k = for key, _v in ({{ ...o; ...{{ [Name{{ \"a\" }}] = 3 }} }}) {{ key }}
+k[0] == Name{{ \"a\" }}"
+            ),
+            "true",
+        ),
+        // A key of another type is another key.
+        (
+            &format!("{NAME}let o = {{ [Name{{ \"a\" }}] = 1 }}\n\"a\" in o"),
+            "false",
+        ),
+    ]);
+}
+
+/// Two keys made equal by `equalBy()` in one block are one key twice.
+#[test]
+fn keys_made_equal_by_equatable_twice() {
+    insta::assert_snapshot!(failure(&format!(
+        "{NAME}{{ [Name{{ \"A\" }}] = 1; [Name{{ \"a\" }}] = 2 }}"
+    )));
+}
+
+/// A key whose `equalBy()` leads back to its own type, or gives what
+/// cannot be a key, fails.
+#[test]
+fn keys_whose_equal_by_cannot_be_a_key() {
+    insta::assert_snapshot!(failure(
+        "type Loop = distinct String
+impl Equatable for Loop { fn equalBy(): Any { [this] } }
+{ [Loop{ \"a\" }] = 1 }"
+    ));
+    values(&[(
+        "type R = distinct String
+impl Equatable for R { fn equalBy(): Any { 1..3 } }
+try { [R{ \"a\" }] = 1 } catch err { Error::InvalidArgument => err.parameter; else => \"other\" }",
+        "\"key\"",
+    )]);
+}
+
+/// `obj[key]` with a key known only while running throws for a key that is
+/// not there, and gives the field's type; `get` gives `none`.
+#[test]
+fn a_key_not_found() {
+    values(&[
+        (
+            "let ports: { [String]: Int } = { http = 80 }
+let name: String = \"ftp\"
+try ports[name] catch err { Error::KeyNotFound => err.key }",
+            "\"ftp\"",
+        ),
+        (
+            "let ports: { [String]: Int } = { http = 80 }
+let name: String = \"http\"
+ports[name] + 1",
+            "81",
+        ),
+        (
+            "let ports: { [Int]: String } = { [80] = \"http\" }
+let port: Int = 21
+try ports[port] catch err { Error::KeyNotFound => err.key }",
+            "\"[21]\"",
+        ),
+    ]);
+    insta::assert_snapshot!(failure(
+        "let ports: { [String]: Int } = { http = 80 }
+let name: String = \"ftp\"
+ports[name]"
+    ));
+}
+
 /// The spread that panicked at `b8c5aba`: the map's type described a field
 /// it did not replace.
 #[test]

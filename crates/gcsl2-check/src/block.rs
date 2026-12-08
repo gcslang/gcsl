@@ -1274,7 +1274,10 @@ impl Checker<'_> {
             .collect();
         let keys = keys
             .into_iter()
-            .map(|(slot, key_span)| self.load(slot, key_span))
+            .map(|(slot, key_span)| {
+                let key = self.load(slot, key_span);
+                self.key_by(key, key_span)
+            })
             .collect();
         let node = self.add(
             NodeKind::Object(ObjectNode {

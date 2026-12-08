@@ -107,6 +107,11 @@ pub enum ErrorKind {
         /// The type, as it is shown.
         name: Arc<str>,
     },
+    /// An object was read through a key it does not have.
+    KeyNotFound {
+        /// The key, as it is written.
+        key: Arc<str>,
+    },
     /// The language was given a value it cannot work with: `parameter`
     /// says which, and `reason` why. `Error::InvalidArgument`.
     InvalidArgument {
@@ -256,6 +261,7 @@ impl ErrorKind {
                 vec![("method", text(method)), ("expected", text(expected))],
             ),
             ErrorKind::EqualityLoop { name } => ("EqualityLoop", vec![("name", text(name))]),
+            ErrorKind::KeyNotFound { key } => ("KeyNotFound", vec![("key", text(key))]),
             ErrorKind::InvalidArgument { parameter, reason } => (
                 "InvalidArgument",
                 vec![("parameter", text(parameter)), ("reason", text(reason))],
@@ -291,17 +297,17 @@ pub(crate) fn error_member(family: u64, name: &str, fields: Vec<(&str, Value)>) 
         Arc::new(Shape::new(names)),
         values.into_boxed_slice(),
     ));
-    Value::Marked(Arc::new(Marked {
-        mark: Mark {
+    Value::Marked(Arc::new(Marked::new(
+        Mark {
             id: MarkId::Member {
                 family,
                 name: name.into(),
             },
             shown: format!("Error::{name}").into(),
         },
-        value: payload,
-        thrown: None,
-    }))
+        payload,
+        None,
+    )))
 }
 
 impl From<ArithError> for ErrorKind {
@@ -520,6 +526,13 @@ impl EvalError {
                     &format!("`{name}`'s `equalBy()` gives a value that holds another `{name}`, whose `equalBy()` would be compared in turn, without end"),
                 )
                 .with_help("give `equalBy()` the parts the values are compared by, without a value of the type itself");
+            }
+            ErrorKind::KeyNotFound { key } => {
+                return error(
+                    &format!("this object has no field `{key}`"),
+                    "this key is looked for here",
+                )
+                .with_help("`get(key)` gives `none` for a key that is not there");
             }
             ErrorKind::InvalidArgument { parameter, reason } => {
                 return error(reason, "found here").with_note(format!(
