@@ -979,14 +979,20 @@ impl Checker<'_> {
                 .any(|unit_file| unit_file.file == file)
         });
         let answers: Vec<Arc<crate::CheckedUnit>> = match self.answers {
-            Some(answers) if !self.answering && !entry => match answers.unit(id) {
-                Ok(crate::UnitAnswer::Checked(answer)) => vec![answer],
-                Ok(crate::UnitAnswer::Split) => (0..self.units[id.index()].statements.len())
-                    .map(|index| answers.statement(id, index).ok().flatten())
-                    .collect::<Option<Vec<_>>>()
-                    .unwrap_or_default(),
-                _ => Vec::new(),
-            },
+            Some(answers)
+                if !self.answering
+                    && !entry
+                    && (answers.units_first() || self.meets_checking(id)) =>
+            {
+                match answers.unit(id) {
+                    Ok(crate::UnitAnswer::Checked(answer)) => vec![answer],
+                    Ok(crate::UnitAnswer::Split) => (0..self.units[id.index()].statements.len())
+                        .map(|index| answers.statement(id, index).ok().flatten())
+                        .collect::<Option<Vec<_>>>()
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                }
+            }
             _ => Vec::new(),
         };
         self.units[id.index()].progress = Progress::Checking;
@@ -1439,6 +1445,23 @@ impl Checker<'_> {
             return None;
         }
         Some(at)
+    }
+
+    /// Whether checking unit `id`'s statements in place may meet a unit
+    /// being checked that they read, as when a directory a run's file
+    /// reads reads a field of that file's: checked in place, reading a
+    /// field of it not made yet is reported as used before its value is
+    /// made, though no value may need itself, so they are taken from their
+    /// answer instead, which the split path gives where they need each
+    /// other: see [`UnitAnswer::Split`](crate::UnitAnswer::Split).
+    fn meets_checking(&self, id: UnitId) -> bool {
+        let Some(declared) = self._declared.as_ref() else {
+            return false;
+        };
+        declared
+            .units_read(id)
+            .iter()
+            .any(|unit| self.units[unit.index()].progress == Progress::Checking)
     }
 
     /// Notes that checking in place would have checked unit `unit`'s

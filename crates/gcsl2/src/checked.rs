@@ -492,7 +492,10 @@ pub(crate) fn declare_and_answer(
 ) -> (Arc<Declared>, ProgramAnswers) {
     // A request that records what checking learns, for tools, checks
     // every unit where it is read: see `Declared::check_unit_statements`.
-    let units: Vec<UnitStatements> = if loaded.analyze {
+    // So does a run, which checks on one thread, where answers would only
+    // cost it: it asks for a unit's only where checking it in place would
+    // meet a unit being checked, through `RequestAnswers`.
+    let units: Vec<UnitStatements> = if loaded.analyze || entry.is_some() {
         Vec::new()
     } else {
         loaded
@@ -551,6 +554,38 @@ pub(crate) fn declare_and_answer(
             statements,
         },
     )
+}
+
+/// The answers a request found, with its engine, which a computation that
+/// checks the program on the request's thread asks for a unit's answers it
+/// did not ask for as jobs: see [`Answers::units_first`].
+pub(crate) struct RequestAnswers<'a> {
+    pub(crate) found: &'a ProgramAnswers,
+    pub(crate) front: &'a Front,
+}
+
+impl Answers for RequestAnswers<'_> {
+    fn answer(&self, definition: Definition) -> Result<Option<Arc<CheckedDefinition>>, Stopped> {
+        self.found.answer(definition)
+    }
+
+    fn unit(&self, unit: UnitId) -> Result<UnitAnswer, Stopped> {
+        match self.found.units.get(&unit) {
+            Some(answer) => Ok(answer.clone()),
+            None => Ok(self.front.ask(&UnitStatements(unit))),
+        }
+    }
+
+    fn statement(&self, unit: UnitId, index: usize) -> Result<Option<Arc<CheckedUnit>>, Stopped> {
+        match self.found.statements.get(&(unit, index)) {
+            Some(answer) => Ok(Some(answer.clone())),
+            None => Ok(self.front.ask(&Statement(unit, index))),
+        }
+    }
+
+    fn units_first(&self) -> bool {
+        self.found.units_first()
+    }
 }
 
 /// A unit's top-level statements, checked alone, from what the program

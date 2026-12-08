@@ -1010,6 +1010,16 @@ pub trait Answers {
         let _ = (unit, index);
         Ok(None)
     }
+
+    /// Whether a computation that checks the program takes every unit's
+    /// statements from their answers, as a check of a whole module does,
+    /// which asks for them as jobs; otherwise, as a run does, it checks
+    /// them in place, and asks for a unit's answer only where checking it
+    /// in place would meet a unit being checked that it reads, which may
+    /// need it in turn. See `Checker::check_unit`.
+    fn units_first(&self) -> bool {
+        false
+    }
 }
 
 /// What a computation finds for a unit's statements: see
@@ -1066,6 +1076,10 @@ impl Answers for ProgramAnswers {
 
     fn statement(&self, unit: UnitId, index: usize) -> Result<Option<Arc<CheckedUnit>>, Stopped> {
         Ok(self.statements.get(&(unit, index)).cloned())
+    }
+
+    fn units_first(&self) -> bool {
+        !self.units.is_empty()
     }
 }
 

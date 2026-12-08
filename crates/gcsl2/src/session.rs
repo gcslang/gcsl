@@ -413,7 +413,11 @@ impl Session {
             Some(loaded.entry),
             &mut phases,
         );
-        let checked = declared.check_program(loaded.entry, loaded.file, Some(&answers));
+        let request = checked::RequestAnswers {
+            found: &answers,
+            front,
+        };
+        let checked = declared.check_program(loaded.entry, loaded.file, Some(&request));
         phases.end(front.env(), "statements");
         let mut order = loaded.order;
         order.push(prelude_file);
@@ -475,7 +479,11 @@ impl Session {
                 None,
                 &mut phases,
             );
-            let (found, learned) = declared.analyze_units(&loaded.units, Some(&answers));
+            let request = checked::RequestAnswers {
+                found: &answers,
+                front,
+            };
+            let (found, learned) = declared.analyze_units(&loaded.units, Some(&request));
             phases.end(front.env(), "statements");
             diagnostics.extend(found);
             facts = learned;
