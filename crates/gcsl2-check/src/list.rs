@@ -171,6 +171,40 @@ impl Checker<'_> {
             };
             return self.diverge(&[base.node, index], span);
         }
+        // A type of its own with its own `Index` takes over the brackets,
+        // before the language's own rules for lists, strings and objects;
+        // and a type those rules do not read from is read by its `Index`.
+        let fixed = Self::fixed_behavior(&base.ty);
+        if !fixed && let Some(node) = index.node {
+            let reads = match (base.ty.as_list(), base.ty.operational().widen()) {
+                (Some(_), _) | (None, Ty::String | Ty::Error) => false,
+                (None, _) => !base.ty.is_object(),
+            };
+            let through_trait = if reads {
+                self.behavior_applies_with(&base.ty, "Index", "at", true)
+            } else {
+                self.has_own_behavior(&base.ty, "Index", "at")
+            };
+            let key = Operand {
+                node,
+                ty: index.ty.clone(),
+                span: index_expr
+                    .as_ref()
+                    .map_or(span, |index| self.span(index.syntax())),
+            };
+            if through_trait
+                && let Some(typed) = self.behavior_call(
+                    "Index",
+                    "at",
+                    &base,
+                    std::slice::from_ref(&key),
+                    "`[…]`",
+                    span,
+                )
+            {
+                return typed;
+            }
+        }
         let tuple = match &base.ty {
             Ty::Tuple(items) => Some(items.clone()),
             _ => None,

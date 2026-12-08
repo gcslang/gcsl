@@ -479,6 +479,14 @@ impl Range {
 
     # Says whether the range includes its end.
     fn includesEnd(): Bool { rangeIncludesEnd(this) }
+
+    # Says whether the range's start is written. One written in brackets,
+    # as in `xs[..2]`, can leave it out.
+    fn hasStart(): Bool { rangeEndpoint(this, false) != none }
+
+    # Says whether the range's end is written. One written in brackets, as
+    # in `xs[2..]`, can leave it out.
+    fn hasEnd(): Bool { rangeEndpoint(this, true) != none }
 }
 
 # The language's behaviors, as traits a type can implement. The checker

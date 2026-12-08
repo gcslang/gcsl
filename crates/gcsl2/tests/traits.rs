@@ -782,6 +782,42 @@ fn has<T: Contains<Int>>(xs: T, x: Int): Bool { x in xs }
 }
 
 #[test]
+fn indexing_goes_through_index() {
+    let path = "type Path = distinct String
+impl Index<Int, String> for Path { fn at(key: Int): String { \"part {key}\" } }
+impl Index<Range, Path> for Path {
+    fn at(key: Range): Path {
+        let from = if key.hasStart() { key.start() } else { 0 }
+        let to = if key.hasEnd() { \"{key.end()}\" } else { \"end\" }
+        Path{ \"{from}..{to}\" }
+    }
+}
+fn first<T: Index<Int, String>>(xs: T): String { xs[0] }
+";
+    values(&[
+        // A distinct type's own `Index` takes over the brackets, and gets
+        // a range with an end left out as it is written.
+        (
+            &format!(
+                "{path}[Path{{ \"x\" }}[1], Path{{ \"x\" }}[1..], Path{{ \"x\" }}[..2], Path{{ \"x\" }}[0..3]]"
+            ),
+            "[\"part 1\", Path{ \"1..end\" }, Path{ \"0..2\" }, Path{ \"0..3\" }]",
+        ),
+        // Without one, a distinct type reads its payload.
+        (
+            "type Words = distinct List<String>\nWords{ [\"a\", \"b\"] }[1]",
+            "\"b\"",
+        ),
+        // Through a bound.
+        (
+            &format!("{path}[first(Path{{ \"q\" }}), first([\"z\"])]"),
+            "[\"part 0\", \"z\"]",
+        ),
+        ("[(1..3).hasStart(), (1..3).hasEnd()]", "[true, true]"),
+    ]);
+}
+
+#[test]
 fn and_or_and_not_for_a_type_other_than_bool() {
     values(&[(
         "type Flags = distinct Int
