@@ -42,7 +42,7 @@ The language's own failures are members too. Each has a message:
 
 | Member | Thrown by | Fields |
 |---|---|---|
-| `Error::IndexOutOfRange` | An index past either end of a list or string | `index`, `length`, `sequence` |
+| `Error::IndexOutOfRange` | An index past either end of a list, a string, or [bytes](~gcsl2/language/bytes) | `index`, `length`, `sequence` |
 | `Error::SliceOutOfRange` | A slice that reaches past either end | `range`, `length`, `sequence` |
 | `Error::DivisionByZero` | `/`, `//`, or `%` by zero | None |
 | `Error::NegativeExponent` | An `Int` raised to a negative power | None |

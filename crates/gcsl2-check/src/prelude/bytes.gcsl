@@ -1,0 +1,119 @@
+# `Bytes`: an immutable run of bytes, which the runtime provides. It is an
+# iterable of `Int`, each from 0 to 255.
+extern "builtin" type Bytes
+
+let extern "builtin" fn stringToBytes(text: String): Bytes
+let extern "builtin" fn bytesLength(bytes: Bytes): Int
+let extern "builtin" fn bytesAt(bytes: Bytes, index: Int): Int?
+let extern "builtin" fn bytesSlice(bytes: Bytes, range: Range): Bytes?
+let extern "builtin" fn bytesJoin(bytes: Bytes, other: Bytes): Bytes
+let extern "builtin" fn bytesCompare(bytes: Bytes, other: Bytes): Int
+let extern "builtin" fn bytesItems(bytes: Bytes): List<Int>
+let extern "builtin" fn bytesOf(values: List<Int>): Bytes | Int
+let extern "builtin" fn bytesToText(bytes: Bytes): String | Int
+let extern "builtin" fn bytesHex(bytes: Bytes): String
+let extern "builtin" fn bytesFromHex(text: String): Bytes?
+let extern "builtin" fn bytesBase64(bytes: Bytes, urlSafe: Bool): String
+let extern "builtin" fn bytesFromBase64(text: String): Bytes?
+let extern "builtin" fn bytesHash(bytes: Bytes, algorithm: "sha256" | "sha512" | "blake3" | "sha1" | "md5"): String
+
+impl String {
+    # Gives the string's UTF-8 form.
+    fn toBytes(): Bytes { stringToBytes(this) }
+
+    # Gives the digest of the string's UTF-8 form, in lower-case hex.
+    fn hash(algorithm: "sha256" | "sha512" | "blake3" | "sha1" | "md5" = "sha256"): String {
+        bytesHash(stringToBytes(this), algorithm)
+    }
+}
+
+impl Bytes {
+    # Gives the number of bytes.
+    fn len(): Int { bytesLength(this) }
+
+    # Asks whether there are no bytes.
+    fn isEmpty(): Bool { bytesLength(this) == 0 }
+
+    # Gives the text the bytes are in UTF-8.
+    fn toText(): String throws Error::NotText {
+        let text = bytesToText(this)
+        if text is Int { throw Error::NotText{ position = text } }
+        text
+    }
+
+    # Gives the bytes in lower-case hex, two digits for each.
+    fn hex(): String { bytesHex(this) }
+
+    # Gives the bytes in base64: padded, or in the url-safe alphabet and
+    # unpadded if asked.
+    fn base64(urlSafe = false): String { bytesBase64(this, urlSafe) }
+
+    # Gives the bytes' digest, in lower-case hex.
+    fn hash(algorithm: "sha256" | "sha512" | "blake3" | "sha1" | "md5" = "sha256"): String {
+        bytesHash(this, algorithm)
+    }
+
+    # Makes bytes from integers, each from 0 to 255.
+    static fn of(values: List<Int>): Bytes throws Error::InvalidArgument {
+        let made = bytesOf(values)
+        if made is Int {
+            throw Error::InvalidArgument{
+                parameter = "values"
+                reason = "item {made} is not from 0 to 255"
+            }
+        }
+        made
+    }
+
+    # Reads hex, in either case, two digits for each byte.
+    static fn fromHex(text: String): Bytes throws Error::Parse {
+        bytesFromHex(text) ?? (throw Error::Parse{ text = text; expected = "hex, two digits for each byte" })
+    }
+
+    # Reads base64, in either alphabet, padded or not.
+    static fn fromBase64(text: String): Bytes throws Error::Parse {
+        bytesFromBase64(text) ?? (throw Error::Parse{ text = text; expected = "base64" })
+    }
+}
+
+impl Index<Int, Int> for Bytes {
+    # Gives the byte at a position, counting from the end if it is
+    # negative.
+    fn at(index: Int): Int throws Error::IndexOutOfRange {
+        bytesAt(this, index) ?? (throw Error::IndexOutOfRange{
+            index = index; length = bytesLength(this); sequence = "bytes"
+        })
+    }
+}
+
+impl Index<Range, Bytes> for Bytes {
+    # Gives the bytes a range takes, as a list's slice takes its items.
+    fn at(range: Range): Bytes throws Error::SliceOutOfRange {
+        bytesSlice(this, range) ?? (throw Error::SliceOutOfRange{
+            range = range; length = bytesLength(this); sequence = "bytes"
+        })
+    }
+}
+
+impl Add<Bytes, Bytes> for Bytes {
+    # Gives these bytes, then the other's.
+    fn add(other: Bytes): Bytes { bytesJoin(this, other) }
+}
+
+impl Comparable for Bytes {
+    # Compares byte by byte; bytes that run out first are less.
+    fn compare(other: Bytes): Int { bytesCompare(this, other) }
+}
+
+impl Iterable<Int> for Bytes {
+    # Gives the bytes as a list of integers.
+    fn iterate(): Iterator<Int> { bytesItems(this) }
+}
+
+# Bytes that are not UTF-8 text: `position` is the first byte that is not
+# part of a whole character.
+type Error::NotText = { position: Int }
+
+impl Error for Error::NotText {
+    fn message(): String { "the bytes are not UTF-8 text, from the byte at {this.position}" }
+}

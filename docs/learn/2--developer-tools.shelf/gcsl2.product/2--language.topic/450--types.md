@@ -25,6 +25,7 @@ number to a boolean are found without running anything.
 | `Float` | 64-bit floating-point numbers, always finite |
 | `Bool` | `true` and `false` |
 | `String` | Unicode text. See [Strings](~gcsl2/language/strings). |
+| `Bytes` | Binary data: runs of bytes. See [Bytes](~gcsl2/language/bytes). |
 | `None` | The single value `none` |
 | `List<T>` | Lists of `T`. See [Lists and Ranges](~gcsl2/language/lists-and-ranges). |
 | `[A, B]` | Lists of two items, the first an `A` and the second a `B` |

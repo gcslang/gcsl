@@ -75,6 +75,8 @@ pub enum Ty {
     Tuple(Arc<[Ty]>),
     /// Ranges of integers, as in `0..10`.
     Range,
+    /// Runs of bytes: the type `extern "builtin" type Bytes` declares.
+    Bytes,
     /// Objects with at least these fields.
     Object(Arc<ObjectTy>),
     /// Callables.
@@ -2140,6 +2142,7 @@ impl Ty {
                 Ty::Literal(literal) => TypeTest::Literal(literal.value()),
                 Ty::List(_) | Ty::Tuple(_) => TypeTest::List,
                 Ty::Range => TypeTest::Range,
+                Ty::Bytes => TypeTest::Bytes,
                 Ty::Object(_) => TypeTest::Object,
                 Ty::Function(function) => TypeTest::Callable(Arc::new(function.shape())),
                 Ty::Lambda(lambda) => TypeTest::Callable(lambda.shape.clone()),
@@ -2168,6 +2171,7 @@ impl Ty {
             Ty::Literal(literal) => literal.base().with_article(),
             Ty::List(_) | Ty::Tuple(_) => format!("a list, `{self}`"),
             Ty::Range => "a range".to_owned(),
+            Ty::Bytes => "`Bytes`".to_owned(),
             Ty::Object(_) => format!("an object, `{self}`"),
             Ty::Function(_) => format!("a function, `{self}`"),
             Ty::Lambda(_) => format!("a lambda checked at each call, `{self}`"),
@@ -2810,6 +2814,7 @@ impl fmt::Display for Ty {
             Ty::Type(inner) => write!(f, "Type<{inner}>"),
             Ty::Exact(inner) => write!(f, "typeof {inner}"),
             Ty::Range => f.write_str("Range"),
+            Ty::Bytes => f.write_str("Bytes"),
             Ty::Never => f.write_str("Never"),
             Ty::Error => f.write_str("{error}"),
             Ty::Union(members) => {

@@ -2599,7 +2599,7 @@ impl Checker<'_> {
             Some(TypeBinding::List | TypeBinding::Type | TypeBinding::StaticParameter) => None,
             None => match &binding.written {
                 Some((written, _)) => Some(written.clone()),
-                None if binding.declared == Ty::Error => None,
+                None if binding.declared == Ty::Error => self.failed_signature(binding.def),
                 None => Some(binding.declared.clone()),
             },
         };
@@ -2634,6 +2634,19 @@ impl Checker<'_> {
         }
     }
 
+    /// The type of definition `def`, if it is one that is wrong and whose
+    /// signature is known. A unit's block makes such a definition a field
+    /// of its object that is wrong, and its binding's type an error: but it
+    /// has the type its answer would give it, and a tool shows that,
+    /// whether the definition was answered or, as one in a cycle is,
+    /// checked in place.
+    fn failed_signature(&self, def: Option<DefId>) -> Option<Ty> {
+        match &self.defs[def?.0].state {
+            crate::function::DefState::Failed { ty: Some(ty) } => Some(Ty::Function(ty.clone())),
+            _ => None,
+        }
+    }
+
     /// What binding `id` is, from what it holds.
     fn binding_role(&self, id: BindingId) -> Role {
         let binding = &self.scopes.bindings[id.0];
@@ -2656,6 +2669,8 @@ impl Checker<'_> {
             }
             Some(TypeBinding::Plain(Ty::Var(_))) => return Role::TypeParameter,
             Some(_) if binding.name_span.range.is_empty() => return Role::BuiltIn,
+            // A runtime type, declared with `extern "builtin" type`.
+            Some(TypeBinding::Plain(Ty::Bytes)) => return Role::Type,
             Some(_) => return Role::TypeParameter,
             None => {}
         }

@@ -85,3 +85,13 @@ An empty separator or a limit below one throws `Error::InvalidArgument`.
 
 `String.fromCodePoints` throws `Error::InvalidArgument` for a number
 outside the Unicode range or for a surrogate code point.
+
+## Bytes and digests
+
+| Method | Result | Example | Gives |
+| --- | --- | --- | --- |
+| `hash(algorithm = "sha256")` | The digest of the string's UTF-8 form, in lowercase hex. | `"abc".hash("md5")` | `"900150983cd24fb0d6963f7d28e17f72"` |
+| `toBytes()` | The string's UTF-8 form. | `"é".toBytes()` | `Bytes.fromHex("c3a9")` |
+
+See [Bytes](~gcsl2/language/bytes) for the algorithms and for reading
+bytes back as text.

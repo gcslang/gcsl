@@ -1,0 +1,10 @@
+---
+source: crates/gcsl2/tests/bytes.rs
+assertion_line: 299
+expression: "problems(\"extern \\\"builtin\\\" type Bites\\n1\")"
+---
+error: there is no runtime type `Bites`
+  ╭▸ bytes:1:23
+  │
+1 │ extern "builtin" type Bites
+  ╰╴                      ━━━━━

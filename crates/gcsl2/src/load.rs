@@ -439,19 +439,17 @@ impl<'a> Loader<'a> {
     /// above it declares. So a program that never prints loads neither
     /// `print.gcsl` nor `io`, which it imports. A name read in a body that
     /// declares it itself still loads the file: that costs a load, never a
-    /// different answer. A file that declares an `impl` is always loaded,
-    /// since its methods are found through the values they are called on,
-    /// not by a name. Then what the prelude imports is loaded, as any
+    /// different answer. Then what the prelude imports is loaded, as any
     /// unit's imports are.
     fn load_prelude(&mut self) {
         let library = library_names();
         let mut wanted: Vec<bool> = library
             .iter()
-            .map(|(_, _, _, impls)| self.whole_prelude || *impls)
+            .map(|file| self.whole_prelude || file.has_impl)
             .collect();
         loop {
             let mut more = false;
-            for (index, (_, public, _, _)) in library.iter().enumerate() {
+            for (index, LibraryFile { public, .. }) in library.iter().enumerate() {
                 if wanted[index] {
                     continue;
                 }
@@ -460,12 +458,9 @@ impl<'a> Loader<'a> {
                         .iter()
                         .any(|name| public.contains(name) && !self.declares_above(unit, name))
                 });
-                let by_library = library
-                    .iter()
-                    .zip(&wanted)
-                    .any(|((_, _, reads, _), wanted)| {
-                        *wanted && reads.iter().any(|name| public.contains(name))
-                    });
+                let by_library = library.iter().zip(&wanted).any(|(file, wanted)| {
+                    *wanted && file.reads.iter().any(|name| public.contains(name))
+                });
                 if by_units || by_library {
                     wanted[index] = true;
                     more = true;
@@ -481,7 +476,7 @@ impl<'a> Loader<'a> {
                 .iter()
                 .zip(&wanted)
                 .filter(|(_, wanted)| **wanted)
-                .map(|((name, _, _, _), _)| Source::PreludeFile(name)),
+                .map(|(file, _)| Source::PreludeFile(file.name)),
         );
         let files: Vec<UnitFile> = sources
             .iter()
@@ -495,6 +490,7 @@ impl<'a> Loader<'a> {
             })
             .collect();
         let count = files.len();
+        let prelude_files: Vec<FileId> = files.iter().map(|file| file.file).collect();
         let declared: Vec<(FileId, &gcsl2_syntax::Parse)> =
             files.iter().map(|file| (file.file, &file.parse)).collect();
         let declarations = Arc::new(gcsl2_check::prelude_declarations(&declared));
@@ -517,6 +513,10 @@ impl<'a> Loader<'a> {
         while let Some(unit) = self.pending.pop() {
             self.follow_imports(unit);
         }
+        // The prelude's files come last, the language's first, then the
+        // library's in their order: so they keep one order however their
+        // files were numbered, which a session does as it first meets each.
+        self.order.extend(prelude_files);
     }
 
     /// Whether unit `unit`, or a directory above it, declares `name`
@@ -873,18 +873,28 @@ fn library_declared() -> &'static HashSet<Arc<str>> {
     NAMES.get_or_init(|| {
         library_names()
             .iter()
-            .flat_map(|(_, public, _, _)| public.iter().cloned())
+            .flat_map(|file| file.public.iter().cloned())
             .collect()
     })
 }
 
-/// A file of the prelude's library, by name, with the names it declares
-/// publicly, the names it reads, and whether it declares an `impl`.
-type LibraryFile = (&'static str, HashSet<Arc<str>>, HashSet<Arc<str>>, bool);
+/// A file of the prelude's library, by name, with what decides whether a
+/// program loads it.
+struct LibraryFile {
+    name: &'static str,
+    /// The names it declares publicly.
+    public: HashSet<Arc<str>>,
+    /// The names it reads.
+    reads: HashSet<Arc<str>>,
+    /// Whether it declares an `impl`, whose methods a program can use
+    /// without naming anything the file declares, so that it is always
+    /// loaded.
+    has_impl: bool,
+}
 
-/// For each file of the prelude's library, by name, the names it declares
-/// publicly, the names it reads, and whether it declares an `impl`, found
-/// once in each process from its tree: see [`Loader::load_prelude`].
+/// For each file of the prelude's library, what decides whether a program
+/// loads it, found once in each process from its tree: see
+/// [`Loader::load_prelude`].
 fn library_names() -> &'static [LibraryFile] {
     static NAMES: std::sync::OnceLock<Vec<LibraryFile>> = std::sync::OnceLock::new();
     NAMES.get_or_init(|| {
@@ -904,11 +914,16 @@ fn library_names() -> &'static [LibraryFile] {
                         name::text(token.kind(), token.text()).ok().map(Arc::from)
                     })
                     .collect();
-                let impls = parse
+                let has_impl = parse
                     .syntax()
                     .children()
                     .any(|node| node.kind() == SyntaxKind::ImplDecl);
-                (prelude.name, public, reads, impls)
+                LibraryFile {
+                    name: prelude.name,
+                    public,
+                    reads,
+                    has_impl,
+                }
             })
             .collect()
     })
