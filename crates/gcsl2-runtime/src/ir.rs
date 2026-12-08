@@ -2124,6 +2124,15 @@ impl ProgramBuilder {
         }
     }
 
+    /// Whether `slot` of `body` is a step, as [`set_step`](Self::set_step)
+    /// made it.
+    pub fn slot_is_step(&self, body: BodyId, slot: Slot) -> bool {
+        let body = &self.bodies[body.index()];
+        slot.index()
+            .checked_sub(body.inputs as usize)
+            .is_some_and(|index| self.steps.contains(&body.initializers[index]))
+    }
+
     /// Whether `slot` of `body` can fail, once computed in full, as recorded
     /// for its initializer or for the input it is.
     pub fn slot_fails(&self, body: BodyId, slot: Slot) -> bool {
@@ -2746,6 +2755,12 @@ impl ProgramBuilder {
     /// builder's tables: one built with tables of its own is given
     /// renumbered, as [`Fragment::retabled`] renumbers it.
     ///
+    /// One fragment, the same [`Arc`], given for several globals, as a
+    /// part whose root holds several slots that others read is, is one
+    /// fragment of the program, with each of those slots a global of it,
+    /// so that its root body runs at most once. It is given with the same
+    /// links each time.
+    ///
     /// # Panics
     ///
     /// As [`finish`](Self::finish) does, and if `linked` does not give a
@@ -2885,6 +2900,9 @@ impl ProgramBuilder {
         let mut fragment_globals = vec![Vec::new(); fragments.len()];
         let mut links: Vec<Box<[GlobalId]>> = vec![Box::default(); fragments.len()];
         let mut linked = linked.into_iter();
+        // A fragment given for several globals is linked once, so that its
+        // root body runs once, however many of its slots are read.
+        let mut linked_at: HashMap<*const Fragment, FragmentId> = HashMap::new();
         let globals: Vec<Global> = self
             .globals
             .iter()
@@ -2898,12 +2916,21 @@ impl ProgramBuilder {
                     } = linked
                         .next()
                         .expect("a fragment is given for each global built apart");
-                    fragments.push(fragment);
-                    fragment_globals.push(Vec::new());
-                    links.push(its);
-                    let id =
-                        u32::try_from(fragments.len() - 1).expect("fewer than 2 ** 32 fragments");
-                    (FragmentId(id), slot)
+                    let id = *linked_at.entry(Arc::as_ptr(&fragment)).or_insert_with(|| {
+                        fragments.push(fragment);
+                        fragment_globals.push(Vec::new());
+                        links.push(its.clone());
+                        FragmentId(
+                            u32::try_from(fragments.len() - 1)
+                                .expect("fewer than 2 ** 32 fragments"),
+                        )
+                    });
+                    debug_assert_eq!(
+                        links[id.index()],
+                        its,
+                        "a fragment linked for several globals has one set of links"
+                    );
+                    (id, slot)
                 } else {
                     (fragment_of(made.root), made.slot)
                 };

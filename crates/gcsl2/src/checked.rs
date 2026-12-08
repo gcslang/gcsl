@@ -14,19 +14,39 @@
 //!   what is reported in it, and its body, in a fragment of its own, or
 //!   nothing if it cannot be checked alone yet. Definitions checked at once
 //!   on several threads give the same answers as on one.
-//! - [`DefinitionCallees`]: the other top-level definitions a definition
-//!   may use, found from its syntax: see
-//!   [`gcsl2_check::Declared::callees`].
+//! - What a program declares also gives each definition's callees, the
+//!   other top-level definitions it may use, found from its syntax, and the
+//!   groups of those that use each other: see
+//!   [`gcsl2_check::Declared::find_call_graph`].
+//!
+//! - [`UnitStatements`]: a unit's top-level statements, checked alone, as
+//!   the program would check them where it first reads the unit: see
+//!   [`gcsl2_check::Declared::check_unit_statements`]. The program takes
+//!   the answer rather than checking them again, except the file run's,
+//!   which only the program can give its value.
+//! - [`Statement`]: one statement of a unit, checked alone, for a unit
+//!   whose statements and another's need each other where no value needs
+//!   itself, a cycle of [`UnitStatements`], which then answer
+//!   [`UnitAnswer::Split`]: a field of such a unit is read from the
+//!   answer for the statement that binds it, and the program puts the unit
+//!   together from its statements' answers. Values that do need each other
+//!   are a cycle of these, checked in place, which reports it.
+//! - [`CheckGroup`]: definitions that use each
+//!   other, by their callees, checked together in one computation, in the
+//!   order they are declared, so that what each throws is the group's
+//!   fixed point and each is reported once.
 //!
 //! A definition's computation takes each other top-level definition it
 //! uses from that one's answer, which it asks for, rather than checking
-//! it: so each is checked once, and definitions that use each other, as
-//! two that call each other do, are a cycle, which the engine finds
-//! wherever it is entered, and none of which has an answer. A runner
+//! it: so each is checked once. Definitions that use each other, as two
+//! that call each other do, are answered as a group. A cycle the callees
+//! do not show, through a call they leave out, is a cycle of questions,
+//! which the engine finds wherever it is entered, and none of which has an
+//! answer. A runner
 //! computes one [`CheckDefinition`] at a time, since two, one inside the
 //! other, could overflow a host's thread: one that needs another not known
 //! yet is cut short, and asked again once that one is. So it asks for its
-//! [`DefinitionCallees`] first, before it checks anything, and a cut there
+//! callees first, before it checks anything, and a cut there
 //! costs it no checking.
 //!
 //! A run, and [`check_module`](crate::check_module), ask them for every
@@ -38,12 +58,14 @@
 //! [`check_definitions`](crate::check_definitions) asks them alone.
 
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 
-use gcsl2_check::{Answers, CheckedDefinition, Declared, Definition, Modules, Stopped};
+use gcsl2_check::{
+    Answers, CheckedDefinition, CheckedUnit, Declared, Definition, Modules, ProgramAnswers,
+    Stopped, UnitAnswer, UnitId,
+};
 use gcsl2_diagnostics::FileId;
 use gcsl2_engine::{CutShort, Cx, Cycle, Input, Jobs, Question};
 use gcsl2_syntax::Parse;
@@ -68,6 +90,10 @@ pub(crate) struct Loaded {
     /// [`Session`](crate::Session) does, never gives one what was declared
     /// for the other.
     pub(crate) analyze: bool,
+    /// Whether the request links a program from what is checked: not
+    /// checking a whole module, whose answers then build no fragments. Part
+    /// of the program, as `analyze` is.
+    pub(crate) link: bool,
 }
 
 impl Question<Env> for Program {
@@ -92,6 +118,7 @@ impl Question<Env> for Program {
             (None, None) => true,
             (Some(old), Some(new)) => {
                 old.analyze == new.analyze
+                    && old.link == new.link
                     && old.prelude.0 == new.prelude.0
                     && Arc::ptr_eq(&old.prelude.1, &new.prelude.1)
                     && old.modules.same(&new.modules)
@@ -123,10 +150,12 @@ impl Question<Env> for ProgramDeclared {
         } else {
             Declared::new
         };
-        Ok(Arc::new(declare(
-            loaded.modules.clone(),
-            (*prelude_file, prelude),
-        )))
+        let mut declared = declare(loaded.modules.clone(), (*prelude_file, prelude));
+        if !loaded.link {
+            declared.set_unlinked();
+        }
+        declared.find_call_graph();
+        Ok(Arc::new(declared))
     }
 
     fn recover(&self, _: &Cycle) -> Self::Answer {
@@ -159,10 +188,20 @@ impl Question<Env> for CheckDefinition {
         #[cfg(test)]
         cx.env().counts.started.fetch_add(1, Ordering::Relaxed);
         let declared = cx.ask(&ProgramDeclared)?;
+        // One of definitions that use each other is answered with them.
+        if let Some(members) = declared.group_of(self.0) {
+            let group = cx.ask(&CheckGroup(members[0]))?;
+            return Ok(group.and_then(|answers| {
+                answers
+                    .iter()
+                    .find(|(member, _)| *member == self.0)
+                    .and_then(|(_, answer)| answer.clone())
+            }));
+        }
         // The definitions it may use first, before anything is checked: a
         // runner computes one of these at a time, so one not known yet is
         // cut short here, which costs no checking, and asked for first.
-        for callee in cx.ask(&DefinitionCallees(self.0))?.iter() {
+        for callee in declared.callees_of(self.0).iter() {
             cx.ask(&CheckDefinition(*callee))?;
         }
         let callees = Callees {
@@ -195,21 +234,59 @@ impl Question<Env> for CheckDefinition {
     }
 }
 
-/// The other top-level definitions a definition may use, found from its
-/// syntax: see [`Declared::callees`].
+/// A group of definitions that use each other, named by its least
+/// member, checked in one computation: see
+/// [`Declared::find_call_graph`] and
+/// [`Declared::check_group`]. Its answer is each member's, or nothing if
+/// the group cannot be checked alone.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct DefinitionCallees(pub(crate) Definition);
+pub(crate) struct CheckGroup(pub(crate) Definition);
 
-impl Question<Env> for DefinitionCallees {
-    type Answer = Arc<[Definition]>;
+impl Question<Env> for CheckGroup {
+    type Answer = Option<Arc<[(Definition, Option<Arc<CheckedDefinition>>)]>>;
+
+    /// As [`CheckDefinition`]'s, for it checks bodies as one does.
+    const WEIGHT: usize = 96;
 
     fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
         computing::<Self>(cx);
-        Ok(cx.ask(&ProgramDeclared)?.callees(self.0).into())
+        let declared = cx.ask(&ProgramDeclared)?;
+        let members = declared
+            .group_of(self.0)
+            .expect("a group is named by its least member");
+        // What the members use outside the group first, as a definition
+        // checked alone asks for its callees first.
+        for member in members.iter() {
+            for callee in declared.callees_of(*member).iter() {
+                if !members.contains(callee) {
+                    cx.ask(&CheckDefinition(*callee))?;
+                }
+            }
+        }
+        let callees = Callees {
+            cx,
+            cut: Cell::new(None),
+        };
+        match declared.check_group(&members, Some(&callees)) {
+            Ok(answers) => Ok(answers.map(|answers| {
+                members
+                    .iter()
+                    .copied()
+                    .zip(answers.into_iter().map(|answer| Some(Arc::new(answer))))
+                    .collect()
+            })),
+            Err(Stopped) => Err(callees
+                .cut
+                .get()
+                .expect("checking stops only when an ask is cut short")),
+        }
     }
 
+    /// A cycle the callees do not show, through a call they leave out:
+    /// none of the members has an answer, and each is checked in place, as
+    /// before groups.
     fn recover(&self, _: &Cycle) -> Self::Answer {
-        unreachable!("a definition's callees ask only for what the program declares")
+        None
     }
 }
 
@@ -229,6 +306,20 @@ impl Answers for Callees<'_, '_> {
             Stopped
         })
     }
+
+    fn unit(&self, unit: UnitId) -> Result<UnitAnswer, Stopped> {
+        self.cx.ask(&UnitStatements(unit)).map_err(|cut| {
+            self.cut.set(Some(cut));
+            Stopped
+        })
+    }
+
+    fn statement(&self, unit: UnitId, index: usize) -> Result<Option<Arc<CheckedUnit>>, Stopped> {
+        self.cx.ask(&Statement(unit, index)).map_err(|cut| {
+            self.cut.set(Some(cut));
+            Stopped
+        })
+    }
 }
 
 /// Gives the engine the program a request loaded, and asks it what the
@@ -240,24 +331,178 @@ pub(crate) fn declare_and_answer(
     front: &mut Front,
     jobs: &dyn Jobs,
     loaded: Loaded,
+    entry: Option<UnitId>,
     phases: &mut Phases,
-) -> (Arc<Declared>, HashMap<Definition, Arc<CheckedDefinition>>) {
+) -> (Arc<Declared>, ProgramAnswers) {
+    // A request that records what checking learns, for tools, checks
+    // every unit where it is read: see `Declared::check_unit_statements`.
+    // So does a run, which checks on one thread, where answers would only
+    // cost it: it asks for a unit's only where checking it in place would
+    // meet a unit being checked, through `RequestAnswers`.
+    let units: Vec<UnitStatements> = if loaded.analyze || entry.is_some() {
+        Vec::new()
+    } else {
+        loaded
+            .modules
+            .units()
+            .map(|(unit, _)| unit)
+            .filter(|unit| Some(*unit) != entry && loaded.modules.prelude() != Some(*unit))
+            .map(UnitStatements)
+            .collect()
+    };
     front.set(&Program, Some(Arc::new(loaded)));
     let declared = front.ask(&ProgramDeclared);
     phases.end(front.env(), "declaring");
-    let questions: Vec<CheckDefinition> = declared
-        .definitions()
-        .into_iter()
-        .map(CheckDefinition)
-        .collect();
+    let definitions = declared.definitions();
+    let questions: Vec<CheckDefinition> = definitions.into_iter().map(CheckDefinition).collect();
     let answers = front.ask_all(jobs, &questions);
-    let answers: HashMap<Definition, Arc<CheckedDefinition>> = questions
+    let definitions = questions
         .into_iter()
         .zip(answers)
         .filter_map(|(question, answer)| Some((question.0, answer?)))
         .collect();
     phases.end(front.env(), "definitions");
-    (declared, answers)
+    let answers = front.ask_all(jobs, &units);
+    // The statements of each unit answered one at a time.
+    let statements: Vec<Statement> = units
+        .iter()
+        .zip(&answers)
+        .filter(|(_, answer)| matches!(answer, UnitAnswer::Split))
+        .flat_map(|(question, _)| {
+            (0..declared.statement_count(question.0)).map(|index| Statement(question.0, index))
+        })
+        .collect();
+    let found = front.ask_all(jobs, &statements);
+    let statements = statements
+        .into_iter()
+        .zip(found)
+        .filter_map(|(question, answer)| Some(((question.0, question.1), answer?)))
+        .collect();
+    let units = units
+        .into_iter()
+        .zip(answers)
+        .map(|(question, answer)| (question.0, answer))
+        .collect();
+    phases.end(front.env(), "units");
+    (
+        declared,
+        ProgramAnswers {
+            definitions,
+            units,
+            statements,
+        },
+    )
+}
+
+/// The answers a request found, with its engine, which a computation that
+/// checks the program on the request's thread asks for a unit's answers it
+/// did not ask for as jobs: see [`Answers::units_first`].
+pub(crate) struct RequestAnswers<'a> {
+    pub(crate) found: &'a ProgramAnswers,
+    pub(crate) front: &'a Front,
+}
+
+impl Answers for RequestAnswers<'_> {
+    fn answer(&self, definition: Definition) -> Result<Option<Arc<CheckedDefinition>>, Stopped> {
+        self.found.answer(definition)
+    }
+
+    fn unit(&self, unit: UnitId) -> Result<UnitAnswer, Stopped> {
+        match self.found.units.get(&unit) {
+            Some(answer) => Ok(answer.clone()),
+            None => Ok(self.front.ask(&UnitStatements(unit))),
+        }
+    }
+
+    fn statement(&self, unit: UnitId, index: usize) -> Result<Option<Arc<CheckedUnit>>, Stopped> {
+        match self.found.statements.get(&(unit, index)) {
+            Some(answer) => Ok(Some(answer.clone())),
+            None => Ok(self.front.ask(&Statement(unit, index))),
+        }
+    }
+
+    fn units_first(&self) -> bool {
+        self.found.units_first()
+    }
+}
+
+/// A unit's top-level statements, checked alone, from what the program
+/// declares: see [`Declared::check_unit_statements`]. Its answer is what
+/// checking them leaves, or nothing if they cannot be checked alone yet.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct UnitStatements(pub(crate) UnitId);
+
+impl Question<Env> for UnitStatements {
+    type Answer = UnitAnswer;
+
+    /// As [`CheckDefinition`]'s, for it checks code as one does.
+    const WEIGHT: usize = 96;
+
+    fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
+        computing::<Self>(cx);
+        let declared = cx.ask(&ProgramDeclared)?;
+        // The units whose fields its statements read first, before anything
+        // is checked: a runner computes one of these at a time, so one not
+        // known yet is cut short here, which costs no checking.
+        for unit in declared.units_read(self.0) {
+            cx.ask(&UnitStatements(unit))?;
+        }
+        let callees = Callees {
+            cx,
+            cut: Cell::new(None),
+        };
+        match declared.check_unit_statements(self.0, Some(&callees)) {
+            Ok(Some(answer)) => Ok(UnitAnswer::Checked(Arc::new(answer))),
+            Ok(None) => Ok(UnitAnswer::None),
+            Err(Stopped) => Err(callees
+                .cut
+                .get()
+                .expect("checking stops only when an ask is cut short")),
+        }
+    }
+
+    /// Units whose statements need each other, as when a directory reads a
+    /// field of another that reads one of it, though no value needs
+    /// itself: each statement is answered alone ([`Statement`]), so that
+    /// what reads a field of the unit needs only the statement that binds
+    /// it, and two values that do need each other are a cycle of those.
+    fn recover(&self, _: &Cycle) -> Self::Answer {
+        UnitAnswer::Split
+    }
+}
+
+/// A unit's top-level statement, checked alone: see
+/// [`Declared::check_statement`]. Asked for only of a unit whose
+/// [`UnitStatements`] is [`UnitAnswer::Split`].
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct Statement(pub(crate) UnitId, pub(crate) usize);
+
+impl Question<Env> for Statement {
+    type Answer = Option<Arc<CheckedUnit>>;
+
+    /// As [`CheckDefinition`]'s, for it checks code as one does.
+    const WEIGHT: usize = 96;
+
+    fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
+        computing::<Self>(cx);
+        let declared = cx.ask(&ProgramDeclared)?;
+        let callees = Callees {
+            cx,
+            cut: Cell::new(None),
+        };
+        match declared.check_statement(self.0, self.1, Some(&callees)) {
+            Ok(answer) => Ok(answer.map(Arc::new)),
+            Err(Stopped) => Err(callees
+                .cut
+                .get()
+                .expect("checking stops only when an ask is cut short")),
+        }
+    }
+
+    /// Values that need each other: checked in place, which reports it.
+    fn recover(&self, _: &Cycle) -> Self::Answer {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -268,10 +513,10 @@ mod tests {
     use std::thread;
 
     use gcsl2_check::Definition;
-    use gcsl2_diagnostics::SourceMap;
+    use gcsl2_diagnostics::{FileId, SourceMap};
     use gcsl2_engine::Sequential;
 
-    use super::{CheckDefinition, Loaded, Program, ProgramDeclared};
+    use super::{CheckDefinition, Loaded, Program, ProgramDeclared, UnitAnswer};
     use crate::files::{self, Env, Front};
     use crate::{MemoryHost, Options, load};
 
@@ -305,7 +550,7 @@ mod tests {
             host.with_file(*path, *text)
         });
         let mut front = Front::new(Env::new(Arc::new(host), Options::new(), &SourceMap::new()));
-        let loaded = load::load_module(&front, &Sequential, Path::new("/proj"));
+        let loaded = load::load_module(&front, &Sequential, Path::new("/proj"), false);
         let prelude = files::language_prelude(&front);
         front.set(
             &Program,
@@ -313,6 +558,7 @@ mod tests {
                 modules: loaded.modules,
                 prelude,
                 analyze: false,
+                link: true,
             })),
         );
         front
@@ -348,8 +594,9 @@ mod tests {
         let answered: Vec<&String> = answers.iter().flatten().collect();
         assert!(answered.iter().any(|answer| answer.contains("Error")));
         assert!(answered.iter().any(|answer| answer.ends_with("[]")));
-        // `reads` reads a field of `lib`, which only its statements make.
-        assert!(answers.iter().any(Option::is_none), "{answers:#?}");
+        // `reads` reads a field of `lib`, which its computation takes from
+        // the answer for `lib`'s statements.
+        assert!(answers.iter().all(Option::is_some), "{answers:#?}");
     }
 
     /// Two threads check different definitions of one program at once, and
@@ -458,6 +705,254 @@ mod tests {
                 all.len()
             );
         }
+    }
+
+    /// A module whose definitions use each other: a pair across two
+    /// directories, with what each throws; a pair whose results are
+    /// inferred, which needs a written one; and a ring of three, with a
+    /// mistake in two of them.
+    const GROUPS: &[(&str, &str)] = &[
+        ("/proj/mod.gcsl", ""),
+        (
+            "/proj/a/a.gcsl",
+            "import b\nfn even(n: Int): Bool { if n == 0 { throw Error::A{} } else { b.odd(n - 1) } }\nfn ping(n: Int) { if n == 0 { 0 } else { pong(n - 1) } }\nfn pong(n: Int) { if n == 0 { 1 } else { ping(n - 1) } }\nfn alone(): Int { 1 }",
+        ),
+        (
+            "/proj/b/b.gcsl",
+            "import a\nfn odd(n: Int): Bool { if n == 0 { throw \"x\" } else { a.even(n - 1) } }\nfn r1(): Int { r2() + missing }\nfn r2(): Int { r3() }\nfn r3(): Int { r1() - \"s\" }",
+        ),
+    ];
+
+    /// Each definition of [`GROUPS`] by its name, with its answer, asked
+    /// in the order given by `order`, a permutation of the definitions'
+    /// places.
+    fn groups_answered(order: &[usize]) -> Vec<(String, Option<String>)> {
+        let front = front_of(GROUPS);
+        let declared = front.ask(&ProgramDeclared);
+        let all = declared.definitions();
+        let mut answers = vec![None; all.len()];
+        for &index in order {
+            answers[index] = Some(answer(&front, all[index]));
+        }
+        all.iter()
+            .zip(answers)
+            .map(|(definition, found)| {
+                let span = declared.definition_span(*definition);
+                let text = GROUPS
+                    .iter()
+                    .find_map(|(path, text)| {
+                        (front.env().file(&crate::files::Source::Path(path.into())) == span.file)
+                            .then_some(*text)
+                    })
+                    .expect("a definition is in a file of the module");
+                let name = text[span.range.start().into()..span.range.end().into()].to_owned();
+                (name, found.expect("every definition is asked for"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn definitions_that_use_each_other_are_answered_as_a_group() {
+        let count = definitions(&front_of(GROUPS)).len();
+        let answers = groups_answered(&(0..count).collect::<Vec<_>>());
+        let of = |name: &str| {
+            answers
+                .iter()
+                .find(|(found, _)| found == name)
+                .and_then(|(_, answer)| answer.clone())
+                .unwrap_or_else(|| panic!("`{name}` has an answer: {answers:#?}"))
+        };
+        // What each of a pair throws is the group's fixed point.
+        for name in ["even", "odd"] {
+            let answer = of(name);
+            assert!(
+                answer.contains("Error::A") && answer.contains("Message"),
+                "{answer}"
+            );
+        }
+        // Reported once, in the second declared, which the first checks.
+        assert!(!of("ping").contains("own result"), "{}", of("ping"));
+        assert!(of("pong").contains("own result"), "{}", of("pong"));
+        // Each mistake of a ring in its own member's answer, once.
+        assert!(
+            of("r1").contains("`missing`") && !of("r1").contains("`-`"),
+            "{}",
+            of("r1")
+        );
+        assert!(
+            of("r3").contains("`-`") && !of("r3").contains("`missing`"),
+            "{}",
+            of("r3")
+        );
+        assert!(of("r2").ends_with("[]"), "{}", of("r2"));
+        assert!(of("alone").ends_with("[]"), "{}", of("alone"));
+    }
+
+    #[test]
+    fn a_group_gives_the_same_answers_from_every_member_and_on_many_threads() {
+        let count = definitions(&front_of(GROUPS)).len();
+        let expected = groups_answered(&(0..count).collect::<Vec<_>>());
+        for first in 0..count {
+            let order: Vec<usize> = (0..count).map(|step| (step + first) % count).collect();
+            assert_eq!(groups_answered(&order), expected, "from {first}");
+        }
+        for round in 0..20 {
+            let front = front_of(GROUPS);
+            let all = definitions(&front);
+            let shown = |answers: Vec<Option<String>>| {
+                expected
+                    .iter()
+                    .map(|(name, _)| name.clone())
+                    .zip(answers)
+                    .collect::<Vec<_>>()
+            };
+            let answers: Vec<Vec<Option<String>>> = thread::scope(|scope| {
+                let threads: Vec<_> = (0..12)
+                    .map(|thread| {
+                        let (front, all) = (&front, &all);
+                        scope.spawn(move || {
+                            let mut answers = vec![None; all.len()];
+                            for step in 0..all.len() {
+                                let index = (step + thread + round) % all.len();
+                                answers[index] = answer(front, all[index]);
+                            }
+                            answers
+                        })
+                    })
+                    .collect();
+                threads
+                    .into_iter()
+                    .map(|thread| thread.join().unwrap())
+                    .collect()
+            });
+            for found in answers {
+                assert_eq!(shown(found), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_units_statements_are_answered_unless_they_need_another_units_object() {
+        let front = front_of(&[
+            ("/proj/mod.gcsl", "base = 1"),
+            (
+                "/proj/lib/a.gcsl",
+                "limit = 10\nfn double(x: Int): Int { x * 2 }",
+            ),
+            ("/proj/app/a.gcsl", "import lib\nx = lib.limit + base"),
+            ("/proj/whole/a.gcsl", "import lib\ny = lib"),
+        ]);
+        let answered = |path: &str| {
+            let file = front
+                .env()
+                .file(&crate::files::Source::Path(std::path::PathBuf::from(path)));
+            let loaded = front.ask(&Program).expect("the program is given");
+            let unit = loaded
+                .modules
+                .unit_of(file)
+                .expect("a file of the module is in a unit");
+            match front.ask(&super::UnitStatements(unit)) {
+                UnitAnswer::Checked(answer) => Some(answer),
+                _ => None,
+            }
+        };
+        let lib = answered("/proj/lib/a.gcsl").expect("`lib` is answered");
+        assert!(lib.diagnostics.is_empty(), "{lib:?}");
+        // Fields of another directory and of the one above, taken from the
+        // answers for their statements.
+        assert!(answered("/proj/app/a.gcsl").is_some());
+        // `lib`'s object is the program's to make.
+        assert!(answered("/proj/whole/a.gcsl").is_none());
+    }
+
+    #[test]
+    fn print_and_eprint_are_answered_though_they_read_a_field_of_io() {
+        let front = front_of(&[
+            ("/proj/mod.gcsl", ""),
+            (
+                "/proj/app/a.gcsl",
+                "fn show() -> {} { print(1)\neprint(2) }",
+            ),
+        ]);
+        let declared = front.ask(&ProgramDeclared);
+        let named = |wanted: &str| {
+            declared
+                .all_definitions()
+                .into_iter()
+                .find(|definition| {
+                    let span = declared.definition_span(*definition);
+                    let text = front
+                        .ask(&crate::files::Parsed(span.file))
+                        .syntax()
+                        .text()
+                        .to_string();
+                    text[span.range.start().into()..span.range.end().into()] == *wanted
+                })
+                .unwrap_or_else(|| panic!("`{wanted}` is declared"))
+        };
+        for name in ["print", "eprint", "show"] {
+            let answer = front.ask(&CheckDefinition(named(name)));
+            let answer = answer.unwrap_or_else(|| panic!("`{name}` has an answer"));
+            assert!(answer.diagnostics.is_empty(), "{name}: {answer:?}");
+        }
+    }
+
+    /// What checking `text`, the file `/proj/app/a.gcsl`, computes: each
+    /// kind of question, and the names of the units loaded.
+    fn checking(text: &str) -> (std::collections::BTreeMap<&'static str, usize>, Vec<String>) {
+        let host = MemoryHost::new()
+            .with_file("/proj/mod.gcsl", "")
+            .with_file("/proj/app/a.gcsl", text);
+        let mut session = crate::Session::new(Arc::new(host), &Options::new());
+        let checked = session
+            .check_file(&Sequential, Path::new("/proj/app/a.gcsl"))
+            .unwrap();
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let sources = session.sources();
+        let names = (0..sources.len())
+            .map(|index| {
+                let file = FileId::from_index(u32::try_from(index).unwrap());
+                sources.file(file).name().to_owned()
+            })
+            .collect();
+        (session.computations(), names)
+    }
+
+    #[test]
+    fn a_program_that_never_prints_checks_none_of_print_and_loads_no_io() {
+        let (computed, files) =
+            checking("fn double(x: Int): Int { x * 2 }\ny = { print = 1 }.print + double(2)");
+        // `double` alone is checked alone: not `print`, though a field of
+        // that name is read.
+        assert_eq!(computed.get("CheckDefinition"), Some(&1), "{computed:?}");
+        assert!(
+            !files.iter().any(|name| name.contains("print.gcsl")),
+            "{files:?}"
+        );
+        assert!(!files.iter().any(|name| name.contains("io")), "{files:?}");
+        // A program that prints loads `print.gcsl`, and `io`, which it
+        // imports, and checks `print` alone.
+        let (computed, files) = checking("fn show() -> {} { print(1) }");
+        assert!(
+            files.iter().any(|name| name == "<prelude/print.gcsl>"),
+            "{files:?}"
+        );
+        assert!(
+            files.iter().any(|name| name == "<standard module io>"),
+            "{files:?}"
+        );
+        assert!(
+            computed
+                .get("CheckDefinition")
+                .is_some_and(|count| *count > 1),
+            "{computed:?}"
+        );
+        // A user's own `print` hides the prelude's.
+        let (_, files) = checking("fn print(x: Int): Int { x }\ny = print(1)");
+        assert!(
+            !files.iter().any(|name| name.contains("print.gcsl")),
+            "{files:?}"
+        );
     }
 
     /// Calls nested `depth` deep around `inner`: the kind of expression

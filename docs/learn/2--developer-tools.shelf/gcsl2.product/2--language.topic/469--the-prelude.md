@@ -2,8 +2,9 @@
 title: The Prelude
 type: reference
 description: What every GCSL 2 file sees without importing it, the traits
-  ToString and Debug and the enum Error, which values implement each trait,
-  and how a file's own names hide the prelude's.
+  ToString and Debug, the enum Error, and print, eprint and debug; which
+  values implement each trait; the prelude as a module that imports; and
+  how a file's own names hide the prelude's.
 related:
   - gcsl2/language/traits-and-methods
   - gcsl2/language/strings
@@ -102,6 +103,28 @@ The prelude declares a member for each of the language's own failures,
 such as `Error::IndexOutOfRange`, with an `impl` that gives it a better
 message, and `Error::Message`, which `throw "text"` throws. See
 [Errors](~gcsl2/language/errors).
+
+## The prelude is a module
+
+The prelude is an ordinary module of GCSL 2 files, which can import like
+any other. Its names are in scope in every file without an import, and a
+tool offers them as it offers any name in scope.
+
+- The language's own file holds the traits, `Error`, and the methods of
+  the built-in types.
+- `print.gcsl` holds `print` and `eprint`. It imports the standard module
+  `io`, whose `stdout` and `stderr` they write to.
+- `debug.gcsl` holds `debug`.
+
+A program loads `print.gcsl` and `debug.gcsl` only if it can use a name
+they declare, so a program that never prints never loads `io`. A tool
+loads all of them, so that it can offer every name.
+
+A failure inside one of them, shown with the full library trace, names
+the file, as in `<prelude/print.gcsl>:4:10`.
+
+A host's own prelude, which files of its extension see, is a module in the
+same way: it can import a standard module.
 
 ## Hiding a prelude name
 

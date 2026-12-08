@@ -253,6 +253,67 @@ mod tests {
     }
 
     #[test]
+    fn a_fragment_built_apart_with_several_slots_read_is_linked_once() {
+        // `c`, built apart, has two slots that others read: 5, and 5 + 1,
+        // which reads the first. `b`, built apart, reads both, numbered
+        // the other way round, and multiplies them. The program reads `b`
+        // and the first slot of `c`: `c` is one fragment of it, whose two
+        // slots are each a global, so its root body runs once.
+        let mut c = ProgramBuilder::new();
+        let five = int(&mut c, 5);
+        let first = c.slot(five);
+        let read = c.add(NodeKind::Load(SlotRef { up: 0, slot: first }), span(0));
+        let one = int(&mut c, 1);
+        let six = c.add(
+            NodeKind::Arith(ArithOp::Add, NumKind::Int, read, one),
+            span(0),
+        );
+        let second = c.slot(six);
+        let c = c.finish_apart(six).expect("one fragment, built apart");
+        let mut b = ProgramBuilder::new();
+        let (then, now) = (b.external_global(), b.external_global());
+        let x = b.add(NodeKind::Global(then), span(0));
+        let y = b.add(NodeKind::Global(now), span(0));
+        let product = b.add(NodeKind::Arith(ArithOp::Mul, NumKind::Int, x, y), span(0));
+        let slot = b.slot(product);
+        let b = b.finish_apart(product).expect("one fragment, built apart");
+        let mut builder = ProgramBuilder::new();
+        let (global_b, global_six, global_five) = (
+            builder.external_global(),
+            builder.external_global(),
+            builder.external_global(),
+        );
+        let x = builder.add(NodeKind::Global(global_b), span(0));
+        let y = builder.add(NodeKind::Global(global_five), span(0));
+        let root = builder.add(NodeKind::Arith(ArithOp::Add, NumKind::Int, x, y), span(0));
+        let program = builder.finish_linked(
+            root,
+            vec![
+                crate::ir::Linked {
+                    fragment: b.fragment().clone(),
+                    slot,
+                    links: [global_six, global_five].into(),
+                },
+                crate::ir::Linked {
+                    fragment: c.fragment().clone(),
+                    slot: second,
+                    links: [].into(),
+                },
+                crate::ir::Linked {
+                    fragment: c.fragment().clone(),
+                    slot: first,
+                    links: [].into(),
+                },
+            ],
+        );
+        assert_eq!(program.fragment_count(), 3);
+        let shared = program.global(global_six).fragment;
+        assert_eq!(program.global(global_five).fragment, shared);
+        assert_eq!(program.fragment_globals(shared).len(), 2);
+        assert_eq!(evaluate(program).unwrap().to_string(), "35");
+    }
+
+    #[test]
     fn a_builder_of_more_than_one_fragment_is_not_built_apart() {
         let mut builder = ProgramBuilder::new();
         let other = builder.begin_fragment();

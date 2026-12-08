@@ -31,6 +31,15 @@
 //! Paths that lead to one directory, however they are written, give one
 //! unit.
 //!
+//! # The prelude
+//!
+//! The prelude is a module of its own, loaded once every other unit is: the
+//! language's file, and each of the library's files, as `print.gcsl`, that
+//! a unit can use a name of. Its imports are then followed as any unit's,
+//! so `io`, which `print.gcsl` imports, is loaded only for a program that
+//! can print. A tool's request loads every file. See
+//! [`Loader::load_prelude`].
+//!
 //! # Reading and parsing
 //!
 //! Files are read and parsed through the engine's questions: see
@@ -45,7 +54,7 @@
 //! records the order in which it found the files, which is the order
 //! diagnostics are shown in.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -59,7 +68,6 @@ use crate::Target;
 use crate::declared::{Declared, Shared};
 use crate::files::{Front, Parsed, Source, Text, io_error};
 use crate::host::{FileKind, Files, Options, normalize};
-use crate::standard::Prelude;
 use crate::units::{DirUnit, ImportError, ImportSpec, ImportTarget, UnitKey, file_name};
 
 /// A program, loaded: its units, where its imports lead, the file run and
@@ -104,7 +112,13 @@ struct Loader<'a> {
     /// place in the options.
     preludes: HashMap<usize, UnitId>,
     standard: HashMap<&'static str, UnitId>,
-    standard_preludes: BTreeSet<Prelude>,
+    /// The names of the prelude's library that each unit's files read, as
+    /// names, found where its imports are: what decides which of the
+    /// library's files a program loads ([`Loader::load_prelude`]).
+    reads: HashMap<UnitId, HashSet<Arc<str>>>,
+    /// Whether the program loads every file of the prelude, whatever it
+    /// reads: for tools, which offer every name the prelude declares.
+    whole_prelude: bool,
     /// What is kept about each unit, by its identifier's order.
     info: Vec<UnitInfo>,
     /// The units whose imports are still to be followed.
@@ -119,13 +133,17 @@ struct Loader<'a> {
 /// # Errors
 ///
 /// If the file at `path` cannot be read.
+///
+/// If `whole_prelude` is set, every file of the prelude is loaded, as tools
+/// need it: see [`Loader::load_prelude`].
 pub(crate) fn load(
     front: &Front,
     jobs: &dyn Jobs,
     path: &Path,
     module_name: Option<&str>,
+    whole_prelude: bool,
 ) -> std::io::Result<Loaded> {
-    load_entry(front, jobs, path, false, module_name)
+    load_entry(front, jobs, path, false, module_name, whole_prelude)
 }
 
 /// Loads a file supplied as text, with a path for its relative imports.
@@ -140,7 +158,7 @@ pub(crate) fn load_text(
     let source = Source::Path(path.clone());
     front.env().file_named(&source, Some(name));
     front.set(&Text(source), Ok(Arc::from(text)));
-    load_entry(front, jobs, &path, true, module_name).expect("the entry's text was supplied")
+    load_entry(front, jobs, &path, true, module_name, false).expect("the entry's text was supplied")
 }
 
 fn load_entry(
@@ -149,6 +167,7 @@ fn load_entry(
     path: &Path,
     text: bool,
     module_name: Option<&str>,
+    whole_prelude: bool,
 ) -> std::io::Result<Loaded> {
     let (path, target) = if text {
         (path.to_path_buf(), Target::Alone { module: None })
@@ -156,6 +175,7 @@ fn load_entry(
         classify(front, path)?
     };
     let mut loader = Loader::new(front, jobs);
+    loader.whole_prelude = whole_prelude;
     let name = module_name.map(Arc::from);
     match &target {
         Target::Member { top, .. } => {
@@ -185,7 +205,7 @@ fn load_entry(
     while let Some(unit) = loader.pending.pop() {
         loader.follow_imports(unit);
     }
-    loader.load_standard_prelude();
+    loader.load_prelude();
     loader.name_units();
     loader.share();
     loader.modules.set_order(loader.order.clone());
@@ -243,7 +263,12 @@ pub(crate) struct LoadedModule {
 /// `top`, but not of a module nested inside it, and what they import. The
 /// module's files are read and parsed first, all at once, as jobs that
 /// `jobs` runs.
-pub(crate) fn load_module(front: &Front, jobs: &dyn Jobs, top: &Path) -> LoadedModule {
+pub(crate) fn load_module(
+    front: &Front,
+    jobs: &dyn Jobs,
+    top: &Path,
+    whole_prelude: bool,
+) -> LoadedModule {
     let dirs = crate::files::module_dirs(front, jobs, top);
     let paths: Vec<PathBuf> = dirs
         .iter()
@@ -273,11 +298,12 @@ pub(crate) fn load_module(front: &Front, jobs: &dyn Jobs, top: &Path) -> LoadedM
     // jobs: handing out two files at a time would cost more than it
     // saves. What it imports from elsewhere is parsed on this thread.
     let mut loader = Loader::new(front, &crate::Sequential);
+    loader.whole_prelude = whole_prelude;
     let units = dirs.iter().map(|dir| loader.load_dir(dir)).collect();
     while let Some(unit) = loader.pending.pop() {
         loader.follow_imports(unit);
     }
-    loader.load_standard_prelude();
+    loader.load_prelude();
     loader.name_units();
     loader.share();
     loader.modules.set_order(loader.order.clone());
@@ -305,7 +331,8 @@ impl<'a> Loader<'a> {
             file_units: HashMap::new(),
             preludes: HashMap::new(),
             standard: HashMap::new(),
-            standard_preludes: BTreeSet::new(),
+            reads: HashMap::new(),
+            whole_prelude: false,
             info: Vec::new(),
             pending: Vec::new(),
             order: Vec::new(),
@@ -405,21 +432,101 @@ impl<'a> Loader<'a> {
         }
     }
 
-    fn load_standard_prelude(&mut self) {
-        let mut loaded = BTreeSet::new();
-        while let Some(prelude) = self.standard_preludes.pop_first() {
-            if loaded.insert(prelude) {
-                let unit = self.load_builtin(
-                    UnitKey::StandardPrelude(prelude),
-                    Source::StandardPrelude(prelude),
-                    "prelude",
-                );
-                self.modules.add_standard_prelude(unit);
-                while let Some(unit) = self.pending.pop() {
-                    self.follow_imports(unit);
+    /// Loads the prelude's module, once every other unit is loaded: the
+    /// language's file, and each file of the library's
+    /// ([`gcsl2_check::PRELUDE_LIBRARY`]) that a unit can use a name of,
+    /// one that a unit's files read and that neither it nor a directory
+    /// above it declares. So a program that never prints loads neither
+    /// `print.gcsl` nor `io`, which it imports. A name read in a body that
+    /// declares it itself still loads the file: that costs a load, never a
+    /// different answer. Then what the prelude imports is loaded, as any
+    /// unit's imports are.
+    fn load_prelude(&mut self) {
+        let library = library_names();
+        let mut wanted: Vec<bool> = vec![self.whole_prelude; library.len()];
+        loop {
+            let mut more = false;
+            for (index, (_, public, _)) in library.iter().enumerate() {
+                if wanted[index] {
+                    continue;
+                }
+                let by_units = self.reads.iter().any(|(&unit, reads)| {
+                    reads
+                        .iter()
+                        .any(|name| public.contains(name) && !self.declares_above(unit, name))
+                });
+                let by_library = library.iter().zip(&wanted).any(|((_, _, reads), wanted)| {
+                    *wanted && reads.iter().any(|name| public.contains(name))
+                });
+                if by_units || by_library {
+                    wanted[index] = true;
+                    more = true;
                 }
             }
+            if !more {
+                break;
+            }
         }
+        let mut sources = vec![Source::Language];
+        sources.extend(
+            library
+                .iter()
+                .zip(&wanted)
+                .filter(|(_, wanted)| **wanted)
+                .map(|((name, _, _), _)| Source::PreludeFile(name)),
+        );
+        let files: Vec<UnitFile> = sources
+            .iter()
+            .map(|source| {
+                let file = self.front.env().file(source);
+                UnitFile {
+                    file,
+                    parse: (*self.front.ask(&Parsed(file))).clone(),
+                    prelude: None,
+                }
+            })
+            .collect();
+        let count = files.len();
+        let declared: Vec<(FileId, &gcsl2_syntax::Parse)> =
+            files.iter().map(|file| (file.file, &file.parse)).collect();
+        let declarations = Arc::new(gcsl2_check::prelude_declarations(&declared));
+        let unit = self.modules.add(Unit {
+            name: "prelude".to_owned(),
+            declarations: Some(declarations),
+            files,
+            parent: None,
+            directory: false,
+            shared: None,
+        });
+        self.modules.set_module_name(unit, Arc::from("prelude"));
+        self.modules.set_prelude(unit);
+        self.info.push(UnitInfo {
+            key: UnitKey::Language,
+            top: None,
+            paths: vec![PathBuf::new(); count],
+        });
+        self.pending.push(unit);
+        while let Some(unit) = self.pending.pop() {
+            self.follow_imports(unit);
+        }
+    }
+
+    /// Whether unit `unit`, or a directory above it, declares `name`
+    /// publicly.
+    fn declares_above(&self, unit: UnitId, name: &str) -> bool {
+        let mut at = Some(unit);
+        while let Some(unit) = at {
+            let unit = self.modules.unit(unit);
+            if unit
+                .declarations
+                .as_ref()
+                .is_some_and(|declarations| declarations.declares(name))
+            {
+                return true;
+            }
+            at = unit.parent;
+        }
+        false
     }
 
     fn load_standard(&mut self, name: &'static str) -> UnitId {
@@ -584,20 +691,33 @@ impl<'a> Loader<'a> {
             .cloned()
             .zip(self.info[unit.index()].paths.clone())
             .collect();
+        let mut reads = self.reads.remove(&unit).unwrap_or_default();
+        // Only names the prelude's library declares can decide anything.
+        let library = library_declared();
+        // The language's own file of the prelude imports nothing, and what
+        // it reads decides nothing: not walked, which would cost a walk of
+        // its whole text in every process.
+        let skip = (self.modules.prelude() == Some(unit))
+            .then(|| self.front.env().file(&Source::Language));
         for (file, file_path) in files {
+            if Some(file.file) == skip {
+                continue;
+            }
             let imports: Vec<Import> = file
                 .parse
                 .syntax()
                 .descendants()
                 .inspect(|node| {
-                    // The library prelude's imports are needed only by
-                    // programs that can refer to one of its definitions.
+                    // The names it reads, for which of the prelude's
+                    // files the program can use.
                     if node.kind() == SyntaxKind::NameRef
                         && let Some(token) = node.first_token().filter(|t| t.kind().is_name())
                         && let Ok(name) = name::text(token.kind(), token.text())
-                        && let Some(prelude) = Prelude::for_name(name)
+                        && library.contains(name)
+                        && !reads.contains(name)
+                        && !is_field_name(node)
                     {
-                        self.standard_preludes.insert(prelude);
+                        reads.insert(Arc::from(name));
                     }
                 })
                 .filter_map(Import::cast)
@@ -612,6 +732,7 @@ impl<'a> Loader<'a> {
                 }
             }
         }
+        self.reads.insert(unit, reads);
     }
 
     /// The unit that `path`, written at `span` in the file at `file_path`
@@ -682,7 +803,7 @@ impl<'a> Loader<'a> {
                 Some(self.load_alone(&path, top))
             }
             UnitKey::Standard(name) => Some(self.load_standard(name)),
-            UnitKey::Prelude(_) | UnitKey::StandardPrelude(_) => {
+            UnitKey::Prelude(_) | UnitKey::Language => {
                 unreachable!("an import's path leads to no prelude")
             }
         }
@@ -736,4 +857,62 @@ fn import_error(error: &ImportError, text: &str, span: Span) -> Diagnostic {
         ImportError::NoSuchModule => Diagnostic::error(format!("there is no module named `{text}`"), span)
             .with_note("a quoted path that does not start with `./` or `../` names a module, which the host finds"),
     }
+}
+
+/// Every name the prelude's library files declare publicly.
+fn library_declared() -> &'static HashSet<Arc<str>> {
+    static NAMES: std::sync::OnceLock<HashSet<Arc<str>>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        library_names()
+            .iter()
+            .flat_map(|(_, public, _)| public.iter().cloned())
+            .collect()
+    })
+}
+
+/// A file of the prelude's library, by name, with the names it declares
+/// publicly and the names it reads.
+type LibraryFile = (&'static str, HashSet<Arc<str>>, HashSet<Arc<str>>);
+
+/// For each file of the prelude's library, by name, the names it declares
+/// publicly and the names it reads, found once in each process from its
+/// text: see [`Loader::load_prelude`].
+fn library_names() -> &'static [LibraryFile] {
+    static NAMES: std::sync::OnceLock<Vec<LibraryFile>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        gcsl2_check::PRELUDE_LIBRARY
+            .iter()
+            .map(|(name, text)| {
+                let file = FileId::from_index(u32::MAX);
+                let parse = gcsl2_syntax::parse(file, text);
+                let declared = gcsl2_check::prelude_declarations(&[(file, &parse)]);
+                let public = declared.public_names().cloned().collect();
+                let reads = parse
+                    .syntax()
+                    .descendants()
+                    .filter(|node| node.kind() == SyntaxKind::NameRef)
+                    .filter_map(|node| {
+                        let token = node.first_token()?;
+                        name::text(token.kind(), token.text()).ok().map(Arc::from)
+                    })
+                    .collect();
+                (*name, public, reads)
+            })
+            .collect()
+    })
+}
+
+/// Whether `node`, a name, is a field's after a `.`, as `print` is in
+/// `x.print`, which reads no name in scope.
+fn is_field_name(node: &gcsl2_syntax::SyntaxNode) -> bool {
+    node.parent().is_some_and(|parent| {
+        parent.kind() == SyntaxKind::FieldExpr
+            && parent
+                .children_with_tokens()
+                .filter_map(gcsl2_syntax::SyntaxElement::into_token)
+                .any(|token| {
+                    matches!(token.kind(), SyntaxKind::Dot | SyntaxKind::QuestionDot)
+                        && token.text_range().end() <= node.text_range().start()
+                })
+    })
 }

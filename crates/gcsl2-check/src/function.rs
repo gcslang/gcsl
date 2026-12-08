@@ -648,7 +648,7 @@ impl Checker<'_> {
                 attached: type_binding.is_some(),
                 owner: None,
                 file: self.file,
-                unit: self.unit_at(self.scopes.scopes.len() - 1),
+                unit: self.declaring_unit(),
                 at: Some(at),
             });
             self.found_def(def);
@@ -700,7 +700,7 @@ impl Checker<'_> {
             attached: false,
             owner: None,
             file: self.file,
-            unit: self.unit_at(self.scopes.scopes.len() - 1),
+            unit: self.declaring_unit(),
             at: Some(at),
         });
         self.found_def(def);
@@ -828,9 +828,12 @@ impl Checker<'_> {
                     // Reported in whichever top-level definition of the
                     // cycle is checked second, which depends on where
                     // checking started: one checked alone cannot say.
+                    // A group's computation checks its members in the
+                    // order they are declared, so it can.
                     if self.answering
                         && self.defs[id.0].is_top_level()
                         && self.checking_definition() != Some(id)
+                        && !self.group.contains(&id)
                     {
                         self.unanswerable = true;
                     }
@@ -903,7 +906,8 @@ impl Checker<'_> {
     /// takes this definition, and every other top-level one it meets, as
     /// wrong, without reporting it or checking it, and gives no answer.
     pub(crate) fn take_answer(&mut self, id: DefId) -> bool {
-        if id.0 >= self.declared_defs || !self.defs[id.0].is_top_level() {
+        if id.0 >= self.declared_defs || !self.defs[id.0].is_top_level() || self.group.contains(&id)
+        {
             return false;
         }
         let Some(answers) = self.answers else {
@@ -963,6 +967,7 @@ impl Checker<'_> {
             self.propagate_throws();
             return true;
         }
+        self.note_field_links(&answer.links);
         // An expression nested too deeply to check is reported once in a
         // program.
         let reported_too_deep = self.too_deep;
@@ -1000,9 +1005,33 @@ impl Checker<'_> {
         true
     }
 
+    /// The unit whose top level a definition declared here is declared
+    /// at, if it is: a unit's on the chain, or the prelude's, whose scope
+    /// is around every chain.
+    fn declaring_unit(&self) -> Option<crate::module::UnitId> {
+        let index = self.scopes.scopes.len() - 1;
+        if self.in_prelude && index == self.file_scope {
+            return self.modules.prelude();
+        }
+        self.unit_at(index)
+    }
+
     /// Checks definition `id` as if where it is declared: in its block's
     /// scope and body, with what is known where its block begins.
     pub(crate) fn check_definition(&mut self, id: DefId) -> Option<(DefBody, Arc<FnTy>)> {
+        if self.answering
+            && self.defs[id.0].unit.is_some_and(|unit| {
+                !self.taken_units.is_empty() && self.taken_units.contains(&unit)
+            })
+        {
+            // One of a unit taken from its answer, which has none of its
+            // own: it reads the unit's bindings as they are where it is
+            // declared, which only checking the unit's statements gives.
+            self.unanswerable = true;
+            self.log_def(id);
+            self.defs[id.0].state = DefState::Failed { ty: None };
+            return None;
+        }
         let syntax = self.def_syntax(id);
         let def = &self.defs[id.0];
         // An `extern fn`'s body is its host's: see `crate::operation`. A
@@ -1563,6 +1592,12 @@ impl Checker<'_> {
     /// Records, for each callable being checked that `name`, read at
     /// `span`, is from outside, that its body read that version of it.
     pub(crate) fn note_outer_read(&mut self, name: &str, id: BindingId, found: usize, span: Span) {
+        // A binding of another unit, taken from its answer at its last
+        // value, which nothing here can change: and numbered here, not as
+        // the program numbers it.
+        if !self.taken_bindings.is_empty() && self.taken_bindings.contains(&id) {
+            return;
+        }
         let seq = self.scopes.bindings[id.0].current.seq;
         for callable in self.callables.iter_mut().rev() {
             if found >= callable.scope {
@@ -2896,6 +2931,22 @@ impl Checker<'_> {
                 .text()
                 .and_then(|text| self.scopes.lookup(&text))
                 .map(|(id, _)| id),
+            // A definition read through an import of its unit, as in
+            // `helpers.join(…)`, is called as one read by its name is.
+            Expr::Field(field) => {
+                let unit = match field.object() {
+                    Some(Expr::Name(object)) => object
+                        .text()
+                        .and_then(|text| self.scopes.lookup(&text))
+                        .and_then(|(id, _)| match self.imported.get(&id) {
+                            Some(crate::module::Imported::Unit(unit)) => Some(*unit),
+                            _ => None,
+                        }),
+                    _ => None,
+                };
+                unit.zip(field.field().and_then(|name| name.text()))
+                    .and_then(|(unit, name)| self.unit_binding(unit, &name, false))
+            }
             _ => None,
         };
         let dispatch = method_callee.and_then(|span| self.take_dispatch(span));
@@ -4106,6 +4157,61 @@ pub(crate) fn is_call_only(param: &ParamTy) -> bool {
 const MAX_CALLEE_METHODS: usize = 8;
 
 impl crate::Declared {
+    /// The other units unit `unit`'s statements may read a field of, found
+    /// from the names they read, which declaring found, without checking
+    /// them: a unit read through an import of it, as in `near.total`, and a
+    /// directory above whose statements bind a name they read. In the order
+    /// first named. Its definitions' bodies are not looked at: they have
+    /// callees of their own. A computation that checks the statements alone asks for these
+    /// units' answers first, so that one not known yet costs it no checking.
+    pub fn units_read(&self, unit: UnitId) -> Vec<UnitId> {
+        let mut found = Vec::new();
+        let mut chain = Vec::new();
+        let mut at = Some(unit);
+        while let Some(unit) = at {
+            chain.push(unit);
+            at = self.modules.unit(unit).parent;
+        }
+        let mut add = |other: UnitId| {
+            if other != unit && !found.contains(&other) {
+                found.push(other);
+            }
+        };
+        let files: Vec<gcsl2_diagnostics::FileId> = self
+            .modules
+            .unit(unit)
+            .files
+            .iter()
+            .map(|file| file.file)
+            .collect();
+        for name in self.units[unit.index()].reads.iter() {
+            for &owner in &chain {
+                let state = &self.units[owner.index()];
+                let scope = state.scope.as_ref();
+                // Privately to any of its files, or publicly.
+                let private = scope.and_then(|scope| {
+                    files
+                        .iter()
+                        .find_map(|file| scope.private.get(file)?.get(name))
+                });
+                let binding = private.or_else(|| scope.and_then(|scope| scope.names.get(name)));
+                if let Some(binding) = binding {
+                    if let Some(crate::module::Imported::Unit(imported)) =
+                        self.imported.get(binding)
+                    {
+                        add(*imported);
+                    }
+                    break;
+                }
+                if state.public.contains_key(name) {
+                    add(owner);
+                    break;
+                }
+            }
+        }
+        found
+    }
+
     /// The other top-level definitions `definition` may use, found from its
     /// syntax alone, without checking it: those that each name it reads
     /// means at its unit's top level, its own unit's or one above it,

@@ -68,8 +68,9 @@ pub(crate) enum UnitKey {
     Alone(PathBuf),
     /// The prelude of the extension at this place in the options.
     Prelude(usize),
-    /// The prelude's definitions that use standard modules.
-    StandardPrelude(crate::standard::Prelude),
+    /// The language's prelude, a module of its own: see
+    /// [`gcsl2_check::Modules::set_prelude`].
+    Language,
     /// A module shipped with the language.
     Standard(&'static str),
 }
@@ -134,9 +135,16 @@ impl Question<Env> for UnitFiles {
                 let file = cx.env().found_file(&Source::Prelude(*index));
                 (None, vec![(file, PathBuf::new())])
             }
-            UnitKey::StandardPrelude(prelude) => {
-                let file = cx.env().found_file(&Source::StandardPrelude(*prelude));
-                (None, vec![(file, PathBuf::new())])
+            UnitKey::Language => {
+                // The language's file, and those of the library the program
+                // loaded.
+                let mut files = vec![(cx.env().found_file(&Source::Language), PathBuf::new())];
+                for (name, _) in gcsl2_check::PRELUDE_LIBRARY {
+                    if let Some(file) = cx.env().known_file(&Source::PreludeFile(name)) {
+                        files.push((file, PathBuf::new()));
+                    }
+                }
+                (None, files)
             }
             UnitKey::Standard(name) => {
                 let file = cx.env().found_file(&Source::Standard(name));

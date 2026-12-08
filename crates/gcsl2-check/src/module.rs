@@ -177,7 +177,9 @@ pub struct Unit {
 #[derive(Clone, Debug, Default)]
 pub struct Modules {
     units: Vec<Unit>,
-    pub(crate) standard_preludes: Vec<UnitId>,
+    /// The language's prelude, a module of its own, which every file sees
+    /// around its own scope: see [`Modules::set_prelude`].
+    prelude: Option<UnitId>,
     standard_modules: Vec<UnitId>,
     pub(crate) standard_replacements: Vec<(UnitId, UnitId)>,
     /// The module's name, separately from the directory's display name.
@@ -195,9 +197,46 @@ pub struct Modules {
 }
 
 impl Modules {
-    /// Makes the library prelude's declarations visible in every file.
-    pub fn add_standard_prelude(&mut self, prelude: UnitId) {
-        self.standard_preludes.push(prelude);
+    /// Makes unit `prelude` the language's prelude: a module like any
+    /// other, which can import, whose names every file sees, around its own
+    /// scope and its directories', without an import. Its first file is
+    /// the language's own, [`PRELUDE`](crate::PRELUDE); the others are the
+    /// library's, as `print`. Its scope is around every unit's chain, and
+    /// its own chain is empty.
+    pub fn set_prelude(&mut self, prelude: UnitId) {
+        self.prelude = Some(prelude);
+    }
+
+    /// The language's prelude: see [`Modules::set_prelude`].
+    pub fn prelude(&self) -> Option<UnitId> {
+        self.prelude
+    }
+
+    /// Whether `file` is one of the prelude's files written in the
+    /// library, not its first, the language's own.
+    pub(crate) fn is_library_prelude_file(&self, file: FileId) -> bool {
+        self.prelude.is_some_and(|prelude| {
+            let files = &self.unit(prelude).files;
+            files.iter().skip(1).any(|unit_file| unit_file.file == file)
+        })
+    }
+
+    /// Whether `file` is one of the prelude's files.
+    pub(crate) fn is_prelude_file(&self, file: FileId) -> bool {
+        self.prelude.is_some_and(|prelude| {
+            self.unit(prelude)
+                .files
+                .iter()
+                .any(|unit_file| unit_file.file == file)
+        })
+    }
+
+    /// Whether unit `unit`'s definitions are the library's, the prelude's
+    /// or a standard module's, rather than the program's own: checked only
+    /// when something uses them.
+    pub(crate) fn is_library(&self, unit: UnitId) -> bool {
+        self.prelude == Some(unit)
+            || (self.standard_modules.contains(&unit) && !self.is_standard_contract(unit))
     }
 
     /// Records a standard module that programs can import.
@@ -348,7 +387,7 @@ impl Modules {
             })
             && self.targets == other.targets
             && self.names == other.names
-            && self.standard_preludes == other.standard_preludes
+            && self.prelude == other.prelude
             && self.standard_modules == other.standard_modules
             && self.standard_replacements == other.standard_replacements
             && (Arc::ptr_eq(&self.order, &other.order) || self.order.0 == other.order.0)
@@ -367,6 +406,10 @@ impl Modules {
 
     /// The units above `id`, its module's top first, then it.
     pub(crate) fn chain(&self, id: UnitId) -> Vec<UnitId> {
+        // The prelude's scope is around every chain, its own empty.
+        if self.prelude == Some(id) {
+            return Vec::new();
+        }
         let mut chain = vec![id];
         let mut at = id;
         while let Some(parent) = self.unit(at).parent {
@@ -432,6 +475,8 @@ pub(crate) struct UnitState {
     /// is in and its place among that file's statements: see
     /// [`Checker::unit_statements`].
     pub(crate) statements: Vec<(FileId, u32)>,
+    /// The names its statements that are not definitions read.
+    pub(crate) reads: Arc<[Arc<str>]>,
     /// The guards at its top level, which run before its object is given,
     /// once it is checked.
     pub(crate) guards: Vec<SlotAt>,
@@ -440,6 +485,18 @@ pub(crate) struct UnitState {
     /// exports one below it, which reads its names, is checked while that
     /// one is.
     pub(crate) exports: Vec<BindingId>,
+}
+
+/// What a unit's statements bind and may change, found from their syntax:
+/// see [`Checker::split_syntax`].
+struct SplitSyntax {
+    statements: Vec<(FileId, Stmt)>,
+    /// The name each binds, if it binds one.
+    bound: Vec<Option<Arc<str>>>,
+    /// The names each may change.
+    changed: Vec<HashSet<Arc<str>>>,
+    /// Each definition's place among them, and the names it reads.
+    defs: HashMap<Arc<str>, (usize, HashSet<Arc<str>>)>,
 }
 
 /// What the unit log records, to undo when checking on trial is undone.
@@ -503,7 +560,7 @@ pub(crate) struct Suspended {
 ///
 /// Each is given by its file's place among `files`, and its place among
 /// that file's statements.
-pub(crate) fn order(files: &[(FileId, Vec<Stmt>)]) -> Vec<(u32, u32)> {
+pub(crate) fn order(files: &[(FileId, Vec<Stmt>)]) -> (Vec<(u32, u32)>, Vec<Arc<str>>) {
     // The names each file's definitions read, for those that name them.
     let mut def_reads: HashMap<Arc<str>, HashSet<Arc<str>>> = HashMap::new();
     for (_, statements) in files {
@@ -544,6 +601,9 @@ pub(crate) fn order(files: &[(FileId, Vec<Stmt>)]) -> Vec<(u32, u32)> {
             }
         }
     }
+    // The names the statements that are not definitions read, each once.
+    let mut read: Vec<Arc<str>> = Vec::new();
+    let mut read_set: HashSet<Arc<str>> = HashSet::new();
     // What each statement needs first, from other files.
     let needs: Vec<Vec<Vec<(usize, usize)>>> = files
         .iter()
@@ -553,6 +613,16 @@ pub(crate) fn order(files: &[(FileId, Vec<Stmt>)]) -> Vec<(u32, u32)> {
                 .iter()
                 .map(|statement| {
                     let mut reads = names_read(statement.syntax());
+                    if !matches!(
+                        statement,
+                        Stmt::FnDef(_) | Stmt::Impl(_) | Stmt::TypeDecl(_)
+                    ) {
+                        for name in &reads {
+                            if read_set.insert(name.clone()) {
+                                read.push(name.clone());
+                            }
+                        }
+                    }
                     let mut pending: Vec<Arc<str>> = reads.iter().cloned().collect();
                     while let Some(name) = pending.pop() {
                         for read in def_reads.get(&name).into_iter().flatten() {
@@ -592,7 +662,7 @@ pub(crate) fn order(files: &[(FileId, Vec<Stmt>)]) -> Vec<(u32, u32)> {
         ordered.push((place(file), place(next[file])));
         next[file] += 1;
     }
-    ordered
+    (ordered, read)
 }
 
 /// `index` as a place in a list.
@@ -615,6 +685,9 @@ pub struct Declarations {
     /// Whether any of its statements is an `export`, so that it may share
     /// more than it declares: see [`shared`](crate::shared).
     pub(crate) exports: bool,
+    /// The names its statements that are not definitions read, each once,
+    /// in the order first read: see `Declared::units_read`.
+    pub(crate) reads: Vec<Arc<str>>,
 }
 
 impl Declarations {
@@ -622,6 +695,16 @@ impl Declarations {
     /// share more than its files declare.
     pub fn exports(&self) -> bool {
         self.exports
+    }
+
+    /// The names its files declare publicly at their top level.
+    pub fn public_names(&self) -> impl Iterator<Item = &Arc<str>> {
+        self.public.iter().map(|(name, _)| name)
+    }
+
+    /// Whether its files declare `name` publicly at their top level.
+    pub fn declares(&self, name: &str) -> bool {
+        self.public.iter().any(|(declared, _)| **declared == *name)
     }
 }
 
@@ -656,10 +739,37 @@ pub fn declarations(files: &[(FileId, &Parse)]) -> Declarations {
             .iter()
             .any(|statement| matches!(statement, Stmt::Import(import) if import.is_export()))
     });
+    let (order, reads) = order(&files);
     Declarations {
         public,
-        order: order(&files),
+        order,
+        reads,
         exports,
+    }
+}
+
+/// What `files`, the prelude's files, declare, as [`declarations`] gives it
+/// for a unit, without working out an order of its statements from the
+/// names they read: the prelude's are declarations and imports, which are
+/// made before any code is checked, in the order written. So declaring the
+/// prelude's module costs no walk of its whole text.
+pub fn prelude_declarations(files: &[(FileId, &Parse)]) -> Declarations {
+    let mut public: Vec<(Arc<str>, Span)> = Vec::new();
+    let mut order = Vec::new();
+    for (place_of_file, (file, parse)) in files.iter().enumerate() {
+        for (index, statement) in parse.root().statements().enumerate() {
+            order.push((place(place_of_file), place(index)));
+            if let Some((name, range)) = names_declared(&statement) {
+                public.retain(|(other, _)| *other != name);
+                public.push((name, Span::new(*file, range)));
+            }
+        }
+    }
+    Declarations {
+        public,
+        order,
+        exports: false,
+        reads: Vec::new(),
     }
 }
 
@@ -890,13 +1000,81 @@ impl Checker<'_> {
         if self.units[id.index()].progress != Progress::Unchecked {
             return;
         }
-        if self.answering {
-            // Answering for one definition, which needs a unit's
-            // statements: see `Declared::check_definition`.
-            self.unanswerable = true;
+        if self.answering && self.answering_unit != Some(id) {
+            if !self.split_units.is_empty() && self.split_units.contains(&id) {
+                return;
+            }
+            // Answering for one definition, or for another unit's
+            // statements, which needs this unit's: taken from their answer,
+            // unless a definition being checked here is the unit's, which
+            // reads the unit's bindings as they are where it is declared,
+            // or they cannot be checked alone.
+            let owned = self
+                .on_demand
+                .iter()
+                .any(|def| self.defs[def.0].unit() == Some(id));
+            let answer = match self.answers {
+                Some(answers) if !owned && !self.stopped => match answers.unit(id) {
+                    Ok(answer) => answer,
+                    Err(crate::Stopped) => {
+                        self.stopped = true;
+                        crate::UnitAnswer::None
+                    }
+                },
+                _ => crate::UnitAnswer::None,
+            };
+            let answer = match answer {
+                crate::UnitAnswer::Checked(answer) => answer,
+                // Each field it needs is taken from the answer for the
+                // statement that binds it: see `take_split_name`.
+                crate::UnitAnswer::Split => {
+                    self.split_units.insert(id);
+                    return;
+                }
+                crate::UnitAnswer::None => {
+                    self.unanswerable = true;
+                    return;
+                }
+            };
+            self.units[id.index()].progress = Progress::Checking;
+            self.units[id.index()].root = gcsl2_runtime::ir::BodyId::ROOT;
+            let suspended = self.suspend(id);
+            let entered = self.enter_chain(id);
+            self.take_answer_here(id, &answer, false);
+            self.leave_chain(entered);
+            self.resume(suspended);
+            self.units[id.index()].progress = Progress::Checked;
             return;
         }
+        // The answer for its statements, if they were checked alone, which
+        // the file run's are not, since only the program makes its value:
+        // all at once, or each statement alone.
+        let entry = self.entry_file.is_some_and(|file| {
+            self.modules
+                .unit(id)
+                .files
+                .iter()
+                .any(|unit_file| unit_file.file == file)
+        });
+        let answers: Vec<Arc<crate::CheckedUnit>> = match self.answers {
+            Some(answers)
+                if !self.answering
+                    && !entry
+                    && (answers.units_first() || self.meets_checking(id)) =>
+            {
+                match answers.unit(id) {
+                    Ok(crate::UnitAnswer::Checked(answer)) => vec![answer],
+                    Ok(crate::UnitAnswer::Split) => (0..self.units[id.index()].statements.len())
+                        .map(|index| answers.statement(id, index).ok().flatten())
+                        .collect::<Option<Vec<_>>>()
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        };
         self.units[id.index()].progress = Progress::Checking;
+        self.checking.push(id);
         // So that checking it on trial, as part of a loop's body, can be
         // undone.
         let scope = match self.unit_stack.iter().position(|unit| *unit == id) {
@@ -910,6 +1088,24 @@ impl Checker<'_> {
         let suspended = self.suspend(id);
         let entered = self.enter_chain(id);
         self.file_scope = self.scopes.scopes.len() - 1;
+        if !answers.is_empty() {
+            let mut guards = Vec::new();
+            for answer in &answers {
+                guards.extend(self.take_unit(id, answer));
+            }
+            if answers[0].statement.is_some() {
+                // As checking its statements together reports it.
+                let fields_ty = self.fields_ty();
+                self.warn_fields_named_as_methods(&fields_ty);
+            }
+            self.leave_chain(entered);
+            self.resume(suspended);
+            self.checking.retain(|unit| *unit != id);
+            let state = &mut self.units[id.index()];
+            state.progress = Progress::Checked;
+            state.guards = guards;
+            return;
+        }
         let statements = self
             .found_statements
             .get_mut(id.index())
@@ -925,7 +1121,7 @@ impl Checker<'_> {
         let span = self.unit_span(id);
         // Only the file run gives its own value.
         let values = self.entry_file.is_some_and(|file| all.contains(&file));
-        let (guards, files) = self.unit_block(&statements, &all, span, values);
+        let (guards, files) = self.unit_block(&statements, &all, span, values, None);
         for (file, value) in files {
             self.file_values.insert(file, value);
         }
@@ -938,9 +1134,448 @@ impl Checker<'_> {
         }
         self.leave_chain(entered);
         self.resume(suspended);
+        self.checking.retain(|unit| *unit != id);
         let state = &mut self.units[id.index()];
         state.progress = Progress::Checked;
         state.guards = guards;
+    }
+
+    /// Takes unit `id`'s statements from `answer`, checked alone, rather
+    /// than checking them, where checking them would: its chain is entered
+    /// and its fragment's root open. It ends as checking them would have
+    /// left it. Each binding they made is made in this computation's table,
+    /// with a version of its own; each slot of the answer's part that the
+    /// unit's scope, guards or main lines hold is a slot of the unit's
+    /// root, whose value is the answer's, read through a global, which the
+    /// program is linked with; and the definitions its computation checked
+    /// are taken from theirs, or checked, as checking the statements would
+    /// have. Gives the unit's guards.
+    pub(crate) fn take_unit(
+        &mut self,
+        id: UnitId,
+        answer: &Arc<crate::CheckedUnit>,
+    ) -> Vec<SlotAt> {
+        let span = self.unit_span(id);
+        let mut slots: HashMap<gcsl2_runtime::ir::Slot, SlotAt> = HashMap::new();
+        // A request that links no program needs only what each slot is: one
+        // of each kind stands for all.
+        let unlinked = self
+            ._declared
+            .as_ref()
+            .is_some_and(|declared| declared.unlinked);
+        let mut kinds: HashMap<(bool, bool), SlotAt> = HashMap::new();
+        for &(slot, fails, step) in &answer.slots {
+            if unlinked && let Some(at) = kinds.get(&(fails, step)) {
+                slots.insert(slot, *at);
+                continue;
+            }
+            let global = self.builder.external_global();
+            self.linked_units.insert(global, (Arc::clone(answer), slot));
+            let node = self.add(gcsl2_runtime::ir::NodeKind::Global(global), span);
+            self.builder.set_fails(node, fails);
+            let at = self.slot(node);
+            if step {
+                self.builder.set_step(at.body, at.slot);
+            }
+            kinds.insert((fails, step), at);
+            slots.insert(slot, at);
+        }
+        let slot = |at: SlotAt| slots[&at.slot];
+        let threshold = answer.threshold;
+        let mut made: HashMap<BindingId, BindingId> = HashMap::new();
+        for (old, info) in &answer.bindings {
+            let mut info = info.clone();
+            info.current.slot = info.current.slot.map(slot);
+            info.current.seq = self.next_seq;
+            self.next_seq += 1;
+            if old.0 < threshold {
+                // One of the program's, as a definition's, whose value its
+                // statement gave: with how this computation used it too.
+                let before = &self.scopes.bindings[old.0];
+                info.read |= before.read;
+                info.assigned |= before.assigned;
+                info.current.read |= before.current.read;
+                self.scopes.bindings[old.0] = info;
+                continue;
+            }
+            made.insert(*old, BindingId(self.scopes.bindings.len()));
+            self.scopes.bindings.push(info);
+        }
+        let binding = |old: BindingId| {
+            if old.0 < threshold { old } else { made[&old] }
+        };
+        for new in made.values() {
+            let info = &mut self.scopes.bindings[new.0];
+            info.call_only = info.call_only.map(binding);
+        }
+        let scope = answer.scope.clone().mapped(&binding, &slot);
+        let exports = answer.exports.iter().copied().map(binding);
+        let unit_scope = self
+            .scopes
+            .scopes
+            .last_mut()
+            .expect("the unit's chain is entered");
+        // One statement's answer adds to what those before it made.
+        if answer.statement.is_some() {
+            unit_scope.add(scope);
+            self.units[id.index()].exports.extend(exports);
+        } else {
+            *unit_scope = scope;
+            self.units[id.index()].exports = exports.collect();
+        }
+        for (file, taken) in &answer.lines {
+            let line = self.file_lines.entry(*file).or_default();
+            line.slots.extend(taken.slots.iter().copied().map(slot));
+            line.first = line.first.or(taken.first);
+        }
+        // What it reports, and how it used the program's bindings.
+        let reported_too_deep = self.too_deep;
+        self.too_deep |= answer.too_deep.is_some();
+        for (index, diagnostic) in answer.diagnostics.iter().enumerate() {
+            if reported_too_deep && answer.too_deep == Some(index) {
+                continue;
+            }
+            self.report(diagnostic.clone());
+        }
+        for &(id, read, assigned, current_read) in &answer.flags {
+            let info = &mut self.scopes.bindings[id.0];
+            info.read |= read;
+            info.assigned |= assigned;
+            info.current.read |= current_read;
+        }
+        self.excused.extend(answer.excused.iter().copied());
+        self.extern_uses
+            .extend(answer.externs.iter().map(|found| (None, found.clone())));
+        for (mention, at) in &answer.mentions {
+            self.mentions.entry(*mention).or_insert(*at);
+        }
+        for &other in &answer.checked {
+            if matches!(
+                self.defs[other.0].state,
+                crate::function::DefState::Unchecked
+            ) {
+                self.ensure_checked(other, None);
+            }
+        }
+        let guards = answer.guards.iter().copied().map(slot).collect();
+        self.note_field_links(&answer.links);
+        // The units checking its statements in place would have checked.
+        for &unit in &answer.reached {
+            self.check_unit(unit);
+        }
+        guards
+    }
+
+    /// Takes unit `id`'s statements from `answer` in a computation that
+    /// answers for a definition or for another unit's statements, where its
+    /// fragment's root, which is the computation's, is open: what it needs
+    /// of them is their bindings' last values, which it reads through
+    /// globals that its own answer lists as the unit's fields, and their
+    /// types. What else the answer holds, its diagnostics, guards and
+    /// object, is the program's to take when it takes the answer, and code
+    /// that needs it here, the unit's object or a definition of it checked
+    /// here, makes this computation's answer none, unless it answers for a
+    /// statement of the unit.
+    ///
+    /// If `added` is set, `answer` is one statement's, which adds to the
+    /// unit's scope, wherever it is kept; otherwise it is all of them, and
+    /// the unit's chain is entered.
+    pub(crate) fn take_answer_here(
+        &mut self,
+        id: UnitId,
+        answer: &Arc<crate::CheckedUnit>,
+        added: bool,
+    ) {
+        if self.answering_unit != Some(id) {
+            self.taken_units.insert(id);
+        }
+        let span = self.unit_span(id);
+        let none = self.add(
+            gcsl2_runtime::ir::NodeKind::Const(gcsl2_runtime::Value::None),
+            span,
+        );
+        let placeholder = self.slot(none);
+        // Each binding by name, publicly or privately to a file.
+        let mut named: HashMap<BindingId, (Arc<str>, Option<FileId>)> = HashMap::new();
+        for (name, binding) in &answer.scope.names {
+            named.insert(*binding, (name.clone(), None));
+        }
+        for (file, names) in &answer.scope.private {
+            for (name, binding) in names {
+                named.insert(*binding, (name.clone(), Some(*file)));
+            }
+        }
+        let threshold = answer.threshold;
+        let mut slots: HashMap<gcsl2_runtime::ir::Slot, SlotAt> = HashMap::new();
+        let mut made: HashMap<BindingId, BindingId> = HashMap::new();
+        for (old, info) in &answer.bindings {
+            let mut info = info.clone();
+            info.current.slot = match (info.current.slot, named.get(old)) {
+                (Some(at), Some((name, private))) if !self.imported.contains_key(old) => {
+                    let global = self.builder.external_global();
+                    self.linked_fields.insert(
+                        global,
+                        crate::Link::Field {
+                            unit: answer.unit,
+                            name: name.clone(),
+                            private: *private,
+                        },
+                    );
+                    let node = self.add(gcsl2_runtime::ir::NodeKind::Global(global), span);
+                    let fails = answer
+                        .slots
+                        .iter()
+                        .any(|(slot, fails, _)| *slot == at.slot && *fails);
+                    self.builder.set_fails(node, fails);
+                    let forwarded = self.slot(node);
+                    slots.insert(at.slot, forwarded);
+                    Some(forwarded)
+                }
+                (Some(_), _) => Some(placeholder),
+                (None, _) => None,
+            };
+            info.current.seq = self.next_seq;
+            self.next_seq += 1;
+            if old.0 < threshold {
+                self.scopes.bindings[old.0] = info;
+                self.taken_bindings.insert(*old);
+                continue;
+            }
+            let new = BindingId(self.scopes.bindings.len());
+            made.insert(*old, new);
+            self.taken_bindings.insert(new);
+            self.scopes.bindings.push(info);
+        }
+        let binding = |old: BindingId| {
+            if old.0 < threshold { old } else { made[&old] }
+        };
+        for new in made.values() {
+            let info = &mut self.scopes.bindings[new.0];
+            info.call_only = info.call_only.map(binding);
+        }
+        let slot = |at: SlotAt| slots.get(&at.slot).copied().unwrap_or(placeholder);
+        let scope = answer.scope.clone().mapped(&binding, &slot);
+        let exports: Vec<BindingId> = answer.exports.iter().copied().map(binding).collect();
+        if added {
+            match self.unit_stack.iter().position(|unit| *unit == id) {
+                Some(at) => self.scopes.scopes[CHAIN_START + at].add(scope),
+                None => self.units[id.index()]
+                    .scope
+                    .as_mut()
+                    .expect("a unit's scope is kept while it is not on the stack")
+                    .add(scope),
+            }
+            self.units[id.index()].exports.extend(exports);
+        } else {
+            *self
+                .scopes
+                .scopes
+                .last_mut()
+                .expect("the unit's chain is entered") = scope;
+            self.units[id.index()].exports = exports;
+        }
+    }
+
+    /// Takes field `name` of unit `id`, whose statements are answered one
+    /// at a time, from the answer for the statement that binds it, in a
+    /// computation that answers for something else: whether it could.
+    pub(crate) fn take_split_name(&mut self, id: UnitId, name: &str) -> bool {
+        let Some(at) = self.binding_statement(id, name) else {
+            return false;
+        };
+        if self.split_taken.contains(&(id, at)) {
+            return true;
+        }
+        let answer = match self.answers.map(|answers| answers.statement(id, at)) {
+            Some(Ok(Some(answer))) => answer,
+            Some(Err(crate::Stopped)) => {
+                self.stopped = true;
+                return false;
+            }
+            _ => return false,
+        };
+        self.split_taken.insert((id, at));
+        self.units[id.index()].root = gcsl2_runtime::ir::BodyId::ROOT;
+        let suspended = self.suspend(id);
+        self.take_answer_here(id, &answer, true);
+        self.resume(suspended);
+        true
+    }
+
+    /// What unit `id`'s statements bind and may change, found from their
+    /// syntax, for checking one of them alone: `None` if one is of a kind
+    /// whose effect on the others that cannot follow, a part of a dotted
+    /// declaration, a spread, an `export`, or a binding of a pattern.
+    fn split_syntax(&self, id: UnitId) -> Option<SplitSyntax> {
+        let statements = self.unit_statements(id);
+        let mut bound = Vec::with_capacity(statements.len());
+        let mut changed = Vec::with_capacity(statements.len());
+        let mut defs: HashMap<Arc<str>, (usize, HashSet<Arc<str>>)> = HashMap::new();
+        for (index, (_, statement)) in statements.iter().enumerate() {
+            if crate::dotted::dotted_names(statement).is_some() {
+                return None;
+            }
+            match statement {
+                Stmt::Spread(_) => return None,
+                Stmt::Import(import) if import.is_export() => return None,
+                Stmt::Binding(binding) if binding.name().is_none() => return None,
+                Stmt::FnDef(def) => {
+                    if let Some(name) = def.name().and_then(|name| name.text()) {
+                        defs.insert(name.into(), (index, names_read(def.syntax())));
+                    }
+                }
+                _ => {}
+            }
+            bound.push(name_bound(statement));
+            // What it may change of the others: what it assigns, anywhere
+            // in it, and, if it is an expression, which may be a guard,
+            // anything it names, which it may narrow.
+            let mut changes: HashSet<Arc<str>> = statement
+                .syntax()
+                .descendants()
+                .filter_map(|node| match Stmt::cast(node)? {
+                    Stmt::Assignment(assignment) => assignment.target()?.text(),
+                    _ => None,
+                })
+                .map(Into::into)
+                .collect();
+            if matches!(statement, Stmt::Expr(_) | Stmt::Assignment(_)) {
+                changes.extend(names_read(statement.syntax()));
+            }
+            changed.push(changes);
+        }
+        Some(SplitSyntax {
+            statements,
+            bound,
+            changed,
+            defs,
+        })
+    }
+
+    /// For checking statement `index` of unit `id` alone: each name it
+    /// reads that an earlier statement of the unit binds, directly or
+    /// through a definition of the unit it uses, with that statement's
+    /// place. `None` if it cannot be checked alone: if the unit's
+    /// statements are of a kind [`split_syntax`] cannot follow; if a name
+    /// it reads is bound only after it, or is changed by any statement,
+    /// which would make what it reads depend on where; if a definition of
+    /// the unit it uses, which reads one, is declared after it; or if
+    /// another statement binds the name it binds, which is reported where
+    /// both are checked.
+    ///
+    /// [`split_syntax`]: Self::split_syntax
+    pub(crate) fn statement_needs(
+        &self,
+        id: UnitId,
+        index: usize,
+    ) -> Option<Vec<(Arc<str>, usize)>> {
+        let syntax = self.split_syntax(id)?;
+        if let Some(name) = &syntax.bound[index]
+            && syntax
+                .bound
+                .iter()
+                .enumerate()
+                .any(|(other, bound)| other != index && bound.as_ref() == Some(name))
+        {
+            return None;
+        }
+        let bound: HashSet<&Arc<str>> = syntax.bound.iter().flatten().collect();
+        // What it reads, and what the definitions of the unit it names
+        // read, in turn.
+        let mut reads = names_read(syntax.statements[index].1.syntax());
+        let mut pending: Vec<Arc<str>> = reads.iter().cloned().collect();
+        while let Some(name) = pending.pop() {
+            if let Some((at, read)) = syntax.defs.get(&name) {
+                if *at > index && read.iter().any(|name| bound.contains(name)) {
+                    return None;
+                }
+                for name in read {
+                    if reads.insert(name.clone()) {
+                        pending.push(name.clone());
+                    }
+                }
+            }
+        }
+        let mut needs = Vec::new();
+        for name in reads.iter().filter(|name| bound.contains(name)) {
+            if syntax.changed.iter().any(|changes| changes.contains(name)) {
+                return None;
+            }
+            let at = (0..index)
+                .rev()
+                .find(|at| syntax.bound[*at].as_ref() == Some(name))?;
+            needs.push((name.clone(), at));
+        }
+        needs.sort_by_key(|(_, at)| *at);
+        Some(needs)
+    }
+
+    /// The place among unit `id`'s statements of the one that binds `name`,
+    /// if it is the only one and no statement changes it: what a field of a
+    /// unit whose statements are answered one at a time is read from.
+    pub(crate) fn binding_statement(&self, id: UnitId, name: &str) -> Option<usize> {
+        let syntax = self.split_syntax(id)?;
+        let mut binding = syntax
+            .bound
+            .iter()
+            .enumerate()
+            .filter(|(_, bound)| bound.as_deref() == Some(name))
+            .map(|(at, _)| at);
+        let at = binding.next()?;
+        if binding.next().is_some() || syntax.changed.iter().any(|changes| changes.contains(name)) {
+            return None;
+        }
+        Some(at)
+    }
+
+    /// Whether checking unit `id`'s statements in place may meet a unit
+    /// being checked that they read, as when a directory a run's file
+    /// reads reads a field of that file's: checked in place, reading a
+    /// field of it not made yet is reported as used before its value is
+    /// made, though no value may need itself, so they are taken from their
+    /// answer instead, which the split path gives where they need each
+    /// other: see [`UnitAnswer::Split`](crate::UnitAnswer::Split).
+    fn meets_checking(&self, id: UnitId) -> bool {
+        let Some(declared) = self._declared.as_ref() else {
+            return false;
+        };
+        // What it can read a field of is a directory above it or one its
+        // files import: if none is being checked, it reads none that is.
+        if self.checking.is_empty() {
+            return false;
+        }
+        let mut above = false;
+        let mut at = self.modules.unit(id).parent;
+        while let Some(unit) = at {
+            above |= self.checking.contains(&unit);
+            at = self.modules.unit(unit).parent;
+        }
+        let imported = !above
+            && self.modules.unit(id).files.iter().any(|file| {
+                self.file_imports
+                    .get(&file.file)
+                    .is_some_and(|units| self.checking.iter().any(|unit| units.contains(unit)))
+            });
+        if !above && !imported {
+            return false;
+        }
+        declared
+            .units_read(id)
+            .iter()
+            .any(|unit| self.units[unit.index()].progress == Progress::Checking)
+    }
+
+    /// Notes that checking in place would have checked unit `unit`'s
+    /// statements here, which a computation that answers for another
+    /// unit's does not: the program checks them where it takes that
+    /// answer, so that what it reports is the same.
+    fn reach(&mut self, unit: UnitId) {
+        if self.answering_unit.is_some()
+            && self.units[unit.index()].progress == Progress::Unchecked
+            && !self.reached.contains(&unit)
+        {
+            self.reached.push(unit);
+        }
     }
 
     /// Unit `id`'s statements, each with the file it is in, in the order
@@ -1060,11 +1695,28 @@ impl Checker<'_> {
                     // is declared as, whatever its statements do. One its
                     // bindings bind, publicly or privately, only they make.
                     if declared {
+                        // What another unit's `export` shares is given its
+                        // value as that unit's object is made, which its
+                        // progress decides.
+                        if self.answering_unit.is_some()
+                            && let Some(&binding) = self.scopes.scopes[position].names.get(name)
+                            && self.imported.get(&binding).is_some()
+                        {
+                            self.unanswerable = true;
+                            break;
+                        }
+                        self.reach(unit);
                         break;
                     }
                     if state.public.contains_key(name) || self.unit_binds(unit, name) {
-                        self.unanswerable = true;
-                        break;
+                        self.check_unit(unit);
+                        if self.split_units.contains(&unit) && !self.take_split_name(unit, name) {
+                            self.unanswerable = true;
+                        }
+                        if self.unanswerable || self.stopped {
+                            break;
+                        }
+                        continue 'search;
                     }
                     continue;
                 }
@@ -1095,16 +1747,6 @@ impl Checker<'_> {
             && let Some(id) = self.unit_binding(prelude, name, check)
         {
             return Some((id, CHAIN_START - 1));
-        }
-        for index in 0..self.modules.standard_preludes.len() {
-            let prelude = self.modules.standard_preludes[index];
-            if prelude.index() < self.units.len()
-                && self.units[prelude.index()].public.contains_key(name)
-                && self.modules.unit_of(self.file) != Some(prelude)
-                && let Some(id) = self.unit_binding(prelude, name, check)
-            {
-                return Some((id, CHAIN_START - 1));
-            }
         }
         found
     }
@@ -1139,21 +1781,56 @@ impl Checker<'_> {
             // A directory's object holds every public declaration of its
             // files, whatever they declare.
             scope.object = unit.directory;
+            // The prelude's declarations are made already, in its scope
+            // around every chain and the builder's first fragment, and it
+            // has no statements to check but its imports.
+            let prelude = modules.prelude()
+                == Some(UnitId(
+                    u32::try_from(self.units.len()).expect("fewer than 2 ** 32 units"),
+                ));
             self.units.push(UnitState {
-                root: self.builder.begin_fragment(),
+                root: if prelude {
+                    self.prelude_root
+                } else {
+                    self.builder.begin_fragment()
+                },
                 scope: Some(scope),
-                progress: Progress::Unchecked,
+                progress: if prelude {
+                    Progress::Checked
+                } else {
+                    Progress::Unchecked
+                },
                 object: None,
                 making: false,
                 public,
                 declared,
                 bound: std::sync::OnceLock::new(),
+                reads: found.reads.clone().into(),
                 statements,
                 guards: Vec::new(),
                 exports: Vec::new(),
             });
             all_found.push(found);
             let id = UnitId(u32::try_from(self.units.len() - 1).expect("fewer than 2 ** 32 units"));
+            if prelude {
+                // Only its imports are bound here, and only its library's
+                // files have any: the language's is not walked again.
+                let imports = unit
+                    .files
+                    .iter()
+                    .skip(1)
+                    .flat_map(|file| {
+                        file.parse
+                            .root()
+                            .statements()
+                            .filter(|statement| matches!(statement, Stmt::Import(_)))
+                            .map(|statement| (file.file, statement))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                all_statements.push(imports);
+                continue;
+            }
             all_statements.push(self.unit_statements(id));
         }
         self.add_exported_names(&all_found, &all_statements);
@@ -1162,7 +1839,7 @@ impl Checker<'_> {
         let mut ids: Vec<UnitId> = modules.units().map(|(id, _)| id).collect();
         ids.sort_by_key(|id| modules.chain(*id).len());
         let mut pending = Vec::new();
-        for &id in &ids {
+        for &id in ids.iter().filter(|id| modules.prelude() != Some(**id)) {
             let entered = self.enter_chain(id);
             let open = self.enter_fragment(id);
             self.file_scope = self.scopes.scopes.len() - 1;
@@ -1446,9 +2123,15 @@ impl Checker<'_> {
                     && state.public.contains_key(&name)
                     && !self.unit_scope(unit).names.contains_key(&name)
                 {
-                    self.unanswerable = true;
-                    return None;
+                    self.check_unit(unit);
+                    if self.split_units.contains(&unit) && !self.take_split_name(unit, &name) {
+                        self.unanswerable = true;
+                    }
+                    if self.unanswerable || self.stopped {
+                        return None;
+                    }
                 }
+                self.reach(unit);
             } else if check {
                 self.check_unit(unit);
             }
@@ -1524,6 +2207,11 @@ impl Checker<'_> {
             return Typed::ERROR;
         }
         self.check_unit(unit);
+        if self.taken_units.contains(&unit) || self.split_units.contains(&unit) {
+            // Its object is the program's to make: see `take_answer_here`.
+            self.unanswerable = true;
+            return Typed::ERROR;
+        }
         if self.units[unit.index()].progress == Progress::Checked
             && self.units[unit.index()].object.is_none()
         {
@@ -1618,6 +2306,7 @@ impl Checker<'_> {
                 }
                 Logged::Begun(id, scope) => (id, *scope),
             };
+            self.checking.retain(|unit| *unit != id);
             let state = &mut self.units[id.index()];
             state.progress = Progress::Unchecked;
             state.object = None;
