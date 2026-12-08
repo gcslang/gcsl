@@ -449,6 +449,13 @@ impl Answers for Callees<'_, '_> {
             Stopped
         })
     }
+
+    fn unit(&self, unit: UnitId) -> Result<Option<Arc<CheckedUnit>>, Stopped> {
+        self.cx.ask(&UnitStatements(unit)).map_err(|cut| {
+            self.cut.set(Some(cut));
+            Stopped
+        })
+    }
 }
 
 /// Gives the engine the program a request loaded, and asks it what the
@@ -627,8 +634,9 @@ mod tests {
         let answered: Vec<&String> = answers.iter().flatten().collect();
         assert!(answered.iter().any(|answer| answer.contains("Error")));
         assert!(answered.iter().any(|answer| answer.ends_with("[]")));
-        // `reads` reads a field of `lib`, which only its statements make.
-        assert!(answers.iter().any(Option::is_none), "{answers:#?}");
+        // `reads` reads a field of `lib`, which its computation takes from
+        // the answer for `lib`'s statements.
+        assert!(answers.iter().all(Option::is_some), "{answers:#?}");
     }
 
     /// Two threads check different definitions of one program at once, and
@@ -864,8 +872,16 @@ mod tests {
     }
 
     #[test]
-    fn a_units_statements_are_answered_unless_they_need_another_units() {
-        let front = front();
+    fn a_units_statements_are_answered_unless_they_need_another_units_object() {
+        let front = front_of(&[
+            ("/proj/mod.gcsl", "base = 1"),
+            (
+                "/proj/lib/a.gcsl",
+                "limit = 10\nfn double(x: Int): Int { x * 2 }",
+            ),
+            ("/proj/app/a.gcsl", "import lib\nx = lib.limit + base"),
+            ("/proj/whole/a.gcsl", "import lib\ny = lib"),
+        ]);
         let answered = |path: &str| {
             let file = front
                 .env()
@@ -877,12 +893,45 @@ mod tests {
                 .expect("a file of the module is in a unit");
             front.ask(&super::UnitStatements(unit))
         };
-        // Its own values, and the definitions it declares.
-        let lib = answered("/proj/lib/maths.gcsl").expect("`lib` is answered");
+        let lib = answered("/proj/lib/a.gcsl").expect("`lib` is answered");
         assert!(lib.diagnostics.is_empty(), "{lib:?}");
-        assert!(answered("/proj/mod.gcsl").is_some());
-        // `reads` reads a field of `lib`, which only its statements make.
-        assert!(answered("/proj/app/main.gcsl").is_none());
+        // Fields of another directory and of the one above, taken from the
+        // answers for their statements.
+        assert!(answered("/proj/app/a.gcsl").is_some());
+        // `lib`'s object is the program's to make.
+        assert!(answered("/proj/whole/a.gcsl").is_none());
+    }
+
+    #[test]
+    fn print_and_eprint_are_answered_though_they_read_a_field_of_io() {
+        let front = front_of(&[
+            ("/proj/mod.gcsl", ""),
+            (
+                "/proj/app/a.gcsl",
+                "fn show() -> {} { print(1)\neprint(2) }",
+            ),
+        ]);
+        let declared = front.ask(&ProgramDeclared);
+        let named = |wanted: &str| {
+            declared
+                .definitions()
+                .into_iter()
+                .find(|definition| {
+                    let span = declared.definition_span(*definition);
+                    let text = front
+                        .ask(&crate::files::Parsed(span.file))
+                        .syntax()
+                        .text()
+                        .to_string();
+                    text[span.range.start().into()..span.range.end().into()] == *wanted
+                })
+                .unwrap_or_else(|| panic!("`{wanted}` is declared"))
+        };
+        for name in ["print", "eprint", "show"] {
+            let answer = front.ask(&CheckDefinition(named(name)));
+            let answer = answer.unwrap_or_else(|| panic!("`{name}` has an answer"));
+            assert!(answer.diagnostics.is_empty(), "{name}: {answer:?}");
+        }
     }
 
     #[test]

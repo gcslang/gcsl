@@ -967,6 +967,7 @@ impl Checker<'_> {
             self.propagate_throws();
             return true;
         }
+        self.note_field_links(&answer.links);
         // An expression nested too deeply to check is reported once in a
         // program.
         let reported_too_deep = self.too_deep;
@@ -1007,6 +1008,19 @@ impl Checker<'_> {
     /// Checks definition `id` as if where it is declared: in its block's
     /// scope and body, with what is known where its block begins.
     pub(crate) fn check_definition(&mut self, id: DefId) -> Option<(DefBody, Arc<FnTy>)> {
+        if self.answering
+            && self.defs[id.0]
+                .unit
+                .is_some_and(|unit| self.taken_units.contains(&unit))
+        {
+            // One of a unit taken from its answer, which has none of its
+            // own: it reads the unit's bindings as they are where it is
+            // declared, which only checking the unit's statements gives.
+            self.unanswerable = true;
+            self.log_def(id);
+            self.defs[id.0].state = DefState::Failed { ty: None };
+            return None;
+        }
         let syntax = self.def_syntax(id);
         let def = &self.defs[id.0];
         // An `extern fn`'s body is its host's: see `crate::operation`. A
@@ -1567,6 +1581,12 @@ impl Checker<'_> {
     /// Records, for each callable being checked that `name`, read at
     /// `span`, is from outside, that its body read that version of it.
     pub(crate) fn note_outer_read(&mut self, name: &str, id: BindingId, found: usize, span: Span) {
+        // A binding of another unit, taken from its answer at its last
+        // value, which nothing here can change: and numbered here, not as
+        // the program numbers it.
+        if self.taken_bindings.contains(&id) {
+            return;
+        }
         let seq = self.scopes.bindings[id.0].current.seq;
         for callable in self.callables.iter_mut().rev() {
             if found >= callable.scope {

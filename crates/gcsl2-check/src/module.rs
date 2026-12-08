@@ -892,9 +892,36 @@ impl Checker<'_> {
         }
         if self.answering && self.answering_unit != Some(id) {
             // Answering for one definition, or for another unit's
-            // statements, which needs this unit's: see
-            // `Declared::check_definition`.
-            self.unanswerable = true;
+            // statements, which needs this unit's: taken from their answer,
+            // unless a definition being checked here is the unit's, which
+            // reads the unit's bindings as they are where it is declared,
+            // or they cannot be checked alone.
+            let owned = self
+                .on_demand
+                .iter()
+                .any(|def| self.defs[def.0].unit() == Some(id));
+            let answer = match self.answers {
+                Some(answers) if !owned && !self.stopped => match answers.unit(id) {
+                    Ok(answer) => answer,
+                    Err(crate::Stopped) => {
+                        self.stopped = true;
+                        None
+                    }
+                },
+                _ => None,
+            };
+            let Some(answer) = answer else {
+                self.unanswerable = true;
+                return;
+            };
+            self.units[id.index()].progress = Progress::Checking;
+            self.units[id.index()].root = gcsl2_runtime::ir::BodyId::ROOT;
+            let suspended = self.suspend(id);
+            let entered = self.enter_chain(id);
+            self.take_unit_here(id, &answer);
+            self.leave_chain(entered);
+            self.resume(suspended);
+            self.units[id.index()].progress = Progress::Checked;
             return;
         }
         // The answer for its statements, if they were checked alone, which
@@ -1066,11 +1093,98 @@ impl Checker<'_> {
             }
         }
         let guards = answer.guards.iter().copied().map(slot).collect();
+        self.note_field_links(&answer.links);
         // The units checking its statements in place would have checked.
         for &unit in &answer.reached {
             self.check_unit(unit);
         }
         guards
+    }
+
+    /// Takes unit `id`'s statements from `answer` in a computation that
+    /// answers for a definition or for another unit's statements, where its
+    /// chain is entered and its fragment's root, which is the
+    /// computation's, is open: what it needs of them is their bindings' last
+    /// values, which it reads through globals that its own answer lists as
+    /// the unit's fields, and their types. What else the answer holds, its
+    /// diagnostics, guards and object, is the program's to take when it
+    /// takes the answer, and code that needs it here, the unit's object or
+    /// a definition of it checked here, makes this computation's answer
+    /// none.
+    pub(crate) fn take_unit_here(&mut self, id: UnitId, answer: &Arc<crate::CheckedUnit>) {
+        self.taken_units.insert(id);
+        let span = self.unit_span(id);
+        let none = self.add(
+            gcsl2_runtime::ir::NodeKind::Const(gcsl2_runtime::Value::None),
+            span,
+        );
+        let placeholder = self.slot(none);
+        // Each binding by name, publicly or privately to a file.
+        let mut named: HashMap<BindingId, (Arc<str>, Option<FileId>)> = HashMap::new();
+        for (name, binding) in &answer.scope.names {
+            named.insert(*binding, (name.clone(), None));
+        }
+        for (file, names) in &answer.scope.private {
+            for (name, binding) in names {
+                named.insert(*binding, (name.clone(), Some(*file)));
+            }
+        }
+        let threshold = answer.threshold;
+        let mut slots: HashMap<gcsl2_runtime::ir::Slot, SlotAt> = HashMap::new();
+        let mut made: HashMap<BindingId, BindingId> = HashMap::new();
+        for (old, info) in &answer.bindings {
+            let mut info = info.clone();
+            info.current.slot = match (info.current.slot, named.get(old)) {
+                (Some(at), Some((name, private))) if !self.imported.contains_key(old) => {
+                    let global = self.builder.external_global();
+                    self.linked_fields.insert(
+                        global,
+                        crate::Link::Field {
+                            unit: answer.unit,
+                            name: name.clone(),
+                            private: *private,
+                        },
+                    );
+                    let node = self.add(gcsl2_runtime::ir::NodeKind::Global(global), span);
+                    let fails = answer
+                        .slots
+                        .iter()
+                        .any(|(slot, fails, _)| *slot == at.slot && *fails);
+                    self.builder.set_fails(node, fails);
+                    let forwarded = self.slot(node);
+                    slots.insert(at.slot, forwarded);
+                    Some(forwarded)
+                }
+                (Some(_), _) => Some(placeholder),
+                (None, _) => None,
+            };
+            info.current.seq = self.next_seq;
+            self.next_seq += 1;
+            if old.0 < threshold {
+                self.scopes.bindings[old.0] = info;
+                self.taken_bindings.insert(*old);
+                continue;
+            }
+            let new = BindingId(self.scopes.bindings.len());
+            made.insert(*old, new);
+            self.taken_bindings.insert(new);
+            self.scopes.bindings.push(info);
+        }
+        let binding = |old: BindingId| {
+            if old.0 < threshold { old } else { made[&old] }
+        };
+        for new in made.values() {
+            let info = &mut self.scopes.bindings[new.0];
+            info.call_only = info.call_only.map(binding);
+        }
+        let slot = |at: SlotAt| slots.get(&at.slot).copied().unwrap_or(placeholder);
+        let scope = answer.scope.clone().mapped(&binding, &slot);
+        *self
+            .scopes
+            .scopes
+            .last_mut()
+            .expect("the unit's chain is entered") = scope;
+        self.units[id.index()].exports = answer.exports.iter().copied().map(binding).collect();
     }
 
     /// Notes that checking in place would have checked unit `unit`'s
@@ -1217,8 +1331,11 @@ impl Checker<'_> {
                         break;
                     }
                     if state.public.contains_key(name) || self.unit_binds(unit, name) {
-                        self.unanswerable = true;
-                        break;
+                        self.check_unit(unit);
+                        if self.unanswerable || self.stopped {
+                            break;
+                        }
+                        continue 'search;
                     }
                     continue;
                 }
@@ -1600,8 +1717,10 @@ impl Checker<'_> {
                     && state.public.contains_key(&name)
                     && !self.unit_scope(unit).names.contains_key(&name)
                 {
-                    self.unanswerable = true;
-                    return None;
+                    self.check_unit(unit);
+                    if self.unanswerable || self.stopped {
+                        return None;
+                    }
                 }
                 self.reach(unit);
             } else if check {
@@ -1679,6 +1798,11 @@ impl Checker<'_> {
             return Typed::ERROR;
         }
         self.check_unit(unit);
+        if self.taken_units.contains(&unit) {
+            // Its object is the program's to make: see `take_unit_here`.
+            self.unanswerable = true;
+            return Typed::ERROR;
+        }
         if self.units[unit.index()].progress == Progress::Checked
             && self.units[unit.index()].object.is_none()
         {

@@ -369,10 +369,11 @@ impl Declared {
     ///
     /// `Ok(None)` if it cannot be checked alone yet:
     ///
-    /// - if it reads a field of a unit, whose value only checking the
-    ///   unit's statements gives, which waits for top-level statements to
-    ///   be checked alone too: step 9 of
-    ///   `docs/design/checker-on-the-engine.md`;
+    /// - if it reads a field of its own unit, which it reads as it is where
+    ///   it is declared, which only checking its unit's statements gives; a
+    ///   field of another unit it reads at its last value, from the answer
+    ///   for that unit's statements ([`Answers::unit`]), unless they have
+    ///   none, or it needs that unit's object;
     /// - if it needs the inferred result of a definition that needs its,
     ///   which is reported in whichever of them is checked second, so in
     ///   another one depending on where checking starts;
@@ -480,15 +481,10 @@ impl Declared {
                 state => unreachable!("a definition checked alone is checked, not {state:?}"),
             })
             .collect();
-        // The definition each of its globals reads, in the order they were
-        // made, which is their order in its part.
-        let links: Vec<Definition> = if root.is_some() {
-            checker
-                .builder
-                .external_globals()
-                .into_iter()
-                .map(|global| Definition(checker.linked[&global].0.0))
-                .collect()
+        // What each of its globals reads, in the order they were made,
+        // which is their order in its part.
+        let links: Vec<Link> = if root.is_some() {
+            checker.answer_links()
         } else {
             Vec::new()
         };
@@ -696,13 +692,8 @@ impl Declared {
                 slots.push((slot.slot, fails, step));
             }
         }
-        // The definition each of its globals reads, in the order made.
-        let links: Vec<Definition> = checker
-            .builder
-            .external_globals()
-            .into_iter()
-            .map(|global| Definition(checker.linked[&global].0.0))
-            .collect();
+        // What each of its globals reads, in the order made.
+        let links: Vec<Link> = checker.answer_links();
         let part = if slots.is_empty() {
             None
         } else {
@@ -762,6 +753,7 @@ impl Declared {
             diagnostics.push(diagnostic);
         }
         Ok(Some(CheckedUnit {
+            unit,
             diagnostics,
             too_deep: too_deep_at,
             part,
@@ -792,6 +784,8 @@ impl Declared {
 /// checks the program takes rather than checking them again. See
 /// [`Declared::check_unit_statements`].
 pub struct CheckedUnit {
+    /// The unit.
+    unit: UnitId,
     /// The problems found in its statements, in the order found, without
     /// those of the definitions they checked, which are those definitions'.
     pub diagnostics: Vec<Diagnostic>,
@@ -801,8 +795,8 @@ pub struct CheckedUnit {
     /// Its code, a fragment whose root's slots are its top-level values,
     /// guards and steps; none if no slot is read.
     part: Option<Arc<gcsl2_runtime::ir::Part>>,
-    /// The top-level definition each of its part's globals reads.
-    links: Vec<Definition>,
+    /// What each of its part's globals reads.
+    links: Vec<Link>,
     /// What is at each place of its part's own tables: see
     /// [`CheckedDefinition`].
     types: Vec<Arc<ty::TypeDef>>,
@@ -872,6 +866,22 @@ pub trait Answers {
     }
 }
 
+/// What a global of an answer's part reads, which a program that links
+/// the part gives it.
+#[derive(Clone, Debug)]
+pub(crate) enum Link {
+    /// A top-level definition, which the computation took from its answer.
+    Definition(Definition),
+    /// A top-level binding of a unit, at its last value, which the
+    /// computation took from the answer for the unit's statements: by
+    /// name, and, for one private to a file, the file.
+    Field {
+        unit: UnitId,
+        name: Arc<str>,
+        private: Option<FileId>,
+    },
+}
+
 /// The answers a request found for a program: each top-level
 /// definition's, and each unit's statements'.
 #[derive(Default)]
@@ -933,9 +943,10 @@ pub struct CheckedDefinition {
     /// If it is checked without fault, its body, in a fragment built apart.
     /// `None` if its computation could not build it apart.
     body: Option<Body>,
-    /// The top-level definition each of its part's globals reads, by the
-    /// global's number there: those it took from their answers.
-    links: Vec<Definition>,
+    /// What each of its part's globals reads, by the global's number
+    /// there: the definitions it took from their answers, and the fields of
+    /// units whose statements it took from theirs.
+    links: Vec<Link>,
     /// The type declaration at each place of its part's own table, which
     /// a program that links the part puts in its own: see
     /// [`gcsl2_runtime::ir::Fragment::retabled`].
@@ -1044,6 +1055,7 @@ impl Checker<'_> {
         self.check_unit(entry);
         let typed = self.file_values.get(&file).cloned().unwrap_or(Typed::ERROR);
         self.check_standard_replacements();
+        self.resolve_fields();
         self.finish_units();
         // The main lines of the files whose effects run, before the value,
         // in the fragment of the file run's unit.
@@ -1218,13 +1230,83 @@ impl Checker<'_> {
         fragment
     }
 
-    /// The program's global of each of `links`, the definitions a part's
-    /// globals read, in order.
-    fn part_links(&mut self, links: &[Definition]) -> Box<[gcsl2_runtime::ir::GlobalId]> {
+    /// The program's global of each of `links`, what a part's globals
+    /// read, in order: a definition's, or the global of a unit's field,
+    /// found where the program was checked: see
+    /// [`Checker::resolve_fields`].
+    fn part_links(&mut self, links: &[Link]) -> Box<[gcsl2_runtime::ir::GlobalId]> {
         links
             .iter()
-            .map(|definition| self.def_global(function::DefId(definition.0)))
+            .map(|link| match link {
+                Link::Definition(definition) => self.def_global(function::DefId(definition.0)),
+                Link::Field {
+                    unit,
+                    name,
+                    private,
+                } => self.field_globals[&(*unit, name.clone(), *private)],
+            })
             .collect()
+    }
+
+    /// What each of the globals this computation made for answers reads,
+    /// in the order they were made: see [`Link`].
+    fn answer_links(&self) -> Vec<Link> {
+        self.builder
+            .external_globals()
+            .into_iter()
+            .map(|global| match self.linked.get(&global) {
+                Some((id, _)) => Link::Definition(Definition(id.0)),
+                None => self
+                    .linked_fields
+                    .get(&global)
+                    .cloned()
+                    .expect("a global built apart reads an answer"),
+            })
+            .collect()
+    }
+
+    /// Notes the fields of units that `links`, an answer's, read, checking
+    /// each unit, as reading the field here would: the program gives each
+    /// a global once every unit is checked ([`resolve_fields`]).
+    ///
+    /// [`resolve_fields`]: Self::resolve_fields
+    fn note_field_links(&mut self, links: &[Link]) {
+        for link in links {
+            if let Link::Field {
+                unit,
+                name,
+                private,
+            } = link
+            {
+                self.check_unit(*unit);
+                self.pending_fields.push((*unit, name.clone(), *private));
+            }
+        }
+    }
+
+    /// Gives each field the answers this computation took read a global of
+    /// its last value: once every unit is checked, before their scopes are
+    /// let go.
+    fn resolve_fields(&mut self) {
+        for (unit, name, private) in std::mem::take(&mut self.pending_fields) {
+            let key = (unit, name.clone(), private);
+            if self.field_globals.contains_key(&key) {
+                continue;
+            }
+            let scope = self.unit_scope(unit);
+            let binding = match private {
+                Some(file) => scope.private.get(&file).and_then(|names| names.get(&name)),
+                None => scope.names.get(&name),
+            };
+            let Some(slot) =
+                binding.and_then(|binding| self.scopes.bindings[binding.0].current.slot)
+            else {
+                // Wrong, and reported: no program is linked.
+                continue;
+            };
+            let global = self.builder.global(slot.body, slot.slot);
+            self.field_globals.insert(key, global);
+        }
     }
 
     /// Checks `units`, as [`Declared::check_units`] does.
@@ -1404,6 +1486,11 @@ impl Checker<'_> {
             group: Vec::new(),
             retabled: HashMap::new(),
             linked_units: HashMap::new(),
+            linked_fields: HashMap::new(),
+            taken_units: HashSet::new(),
+            taken_bindings: HashSet::new(),
+            pending_fields: Vec::new(),
+            field_globals: HashMap::new(),
             recorder: record.then(Box::default),
         };
         checker.scopes.file = Some(file);
@@ -1650,6 +1737,11 @@ impl Checker<'_> {
             group: Vec::new(),
             retabled: HashMap::new(),
             linked_units: HashMap::new(),
+            linked_fields: HashMap::new(),
+            taken_units: HashSet::new(),
+            taken_bindings: HashSet::new(),
+            pending_fields: Vec::new(),
+            field_globals: HashMap::new(),
             recorder: declared.facts.is_some().then(Box::default),
         }
     }
@@ -2142,6 +2234,17 @@ pub(crate) struct Checker<'a> {
     /// The part of a unit's answer, and its slot, that each global made
     /// for it reads: see [`Checker::take_unit`].
     linked_units: HashMap<gcsl2_runtime::ir::GlobalId, (Arc<CheckedUnit>, Slot)>,
+    /// The field each global made for a unit taken from its answer by an
+    /// answering computation reads: see [`Checker::take_unit_here`].
+    linked_fields: HashMap<gcsl2_runtime::ir::GlobalId, Link>,
+    /// The units an answering computation took from their answers, and the
+    /// bindings it made or changed for them.
+    taken_units: HashSet<UnitId>,
+    taken_bindings: HashSet<BindingId>,
+    /// The fields of units that answers the program took read, to give a
+    /// global each: see [`Checker::resolve_fields`].
+    pending_fields: Vec<(UnitId, Arc<str>, Option<FileId>)>,
+    field_globals: HashMap<(UnitId, Arc<str>, Option<FileId>), gcsl2_runtime::ir::GlobalId>,
     /// What it learns, if it records it: see [`facts`].
     recorder: Option<Box<facts::Recorder>>,
 }

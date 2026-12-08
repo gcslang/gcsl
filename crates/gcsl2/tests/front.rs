@@ -276,8 +276,9 @@ fn checking_a_module_on_many_threads_gives_the_same_diagnostics_each_time() {
 }
 
 /// A module whose definitions are checked alone: `join` has a mistake,
-/// `both` calls one of another directory, and `reads` reads a field,
-/// which only checking the statements gives.
+/// `both` calls one of another directory, and `reads` reads a field of the
+/// directory above, which it takes from the answer for that directory's
+/// statements.
 const DEFINITIONS: &[(&str, &str)] = &[
     ("/proj/mod.gcsl", "base = 1"),
     (
@@ -309,7 +310,7 @@ fn definitions_checked_alone_on_many_threads_are_as_on_one() {
         )
     };
     let (checked, not_alone, expected) = check(&Sequential);
-    assert_eq!((checked, not_alone), (4, 1));
+    assert_eq!((checked, not_alone), (5, 0));
     // What each definition reports is what checking its module reports in
     // it.
     let mut sources = SourceMap::new();
