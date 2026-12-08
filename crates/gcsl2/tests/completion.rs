@@ -971,6 +971,29 @@ fn range_methods_offer_signatures_and_documentation() {
 }
 
 #[test]
+fn a_field_that_hides_a_method_names_it() {
+    let found = one(
+        "impl { [Any]: Any } { fn size(): Int { 9 }; fn other(): Int { 1 } }
+let o = { size = 1 }
+v = o.‸",
+    )
+    .completions();
+    // The field is offered, and names the method it hides, which is not.
+    let size: Vec<&Candidate> = found
+        .candidates
+        .iter()
+        .filter(|candidate| &*candidate.name == "size")
+        .collect();
+    assert_eq!(size.len(), 1, "{:?}", names(&found.candidates));
+    assert_eq!(size[0].role, Some(Role::Field));
+    assert_eq!(size[0].hides.as_deref(), Some("Object.size"));
+    // A method no field hides is offered as one, hiding nothing.
+    let other = named(&found, "other");
+    assert_eq!(other.role, Some(Role::Method));
+    assert_eq!(other.hides, None);
+}
+
+#[test]
 fn static_functions_after_a_type() {
     let asked = one("type Version = distinct String
 impl Version {

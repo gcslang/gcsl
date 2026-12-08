@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use gcsl2_diagnostics::Span;
 use gcsl2_syntax::ast::Expr;
+use gcsl2_syntax::name;
 
 use crate::facts::{
     CaseFact, CasesFact, MemberFact, MemberFrom, Receiver, Role, SpanKey, SymbolKey, Texts,
@@ -210,6 +211,7 @@ impl Checker<'_> {
                     ty: Some(texts.text(ty)),
                     signature,
                     from: MemberFrom::Field,
+                    hides: None,
                 });
                 // A block the block gives this field has to fit its type.
                 for statement in block.statements() {
@@ -320,16 +322,26 @@ impl Checker<'_> {
             .map(|recorder| std::mem::take(&mut recorder.texts))
             .unwrap_or_default();
         for name in &field_names {
-            let (MemberKind::Field | MemberKind::Methods(Lookup::None)) =
-                self.member_kind(ty, name, span)
-            else {
-                continue;
+            let hiding = match self.member_kind(ty, name, span) {
+                MemberKind::Field => true,
+                MemberKind::Methods(Lookup::None) => false,
+                _ => continue,
             };
             let Some(field_ty) = ty.field(name).filter(|_| objects) else {
                 continue;
             };
             let signature = match &field_ty {
                 Ty::Function(function) => Some(Box::new(texts.signature(function, None))),
+                _ => None,
+            };
+            // The method it hides, as it is reached through a type.
+            let hides = match self.find_methods(ty, name, &|_| true) {
+                Lookup::Found(candidates) if hiding => {
+                    Some(match self.type_reaching(ty, &candidates) {
+                        Some(through) => format!("{through}.{}", name::display(name)).into(),
+                        None => name.clone(),
+                    })
+                }
                 _ => None,
             };
             found.push(MemberFact {
@@ -339,6 +351,7 @@ impl Checker<'_> {
                 ty: Some(texts.text(&field_ty)),
                 signature,
                 from: MemberFrom::Field,
+                hides,
             });
         }
         // Methods, `static fn`s and members of traits, by name.
@@ -367,6 +380,7 @@ impl Checker<'_> {
                             span: info.span,
                             extension: !info.global,
                         },
+                        hides: None,
                     }
                 }
                 MemberKind::Static(def, map) => {
@@ -394,6 +408,7 @@ impl Checker<'_> {
                         ty,
                         signature,
                         from: MemberFrom::Method { span, extension },
+                        hides: None,
                     }
                 }
                 MemberKind::Through(method) => {
@@ -474,6 +489,7 @@ impl Checker<'_> {
                     } else {
                         MemberFrom::TraitMember
                     },
+                    hides: None,
                 })
             }
             MemberKind::Methods(Lookup::Found(candidates)) => {
@@ -502,6 +518,7 @@ impl Checker<'_> {
                     ty,
                     signature,
                     from,
+                    hides: None,
                 })
             }
             _ => None,

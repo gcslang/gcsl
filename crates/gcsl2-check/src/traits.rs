@@ -2679,7 +2679,7 @@ impl Checker<'_> {
     /// for a value of type `ty`, is reached: `ty`'s own name, if it has
     /// one, then that of the type of the most specific method's `impl`, or
     /// `Object` for an `impl` for every object. `None` if none is named.
-    fn type_reaching(&self, ty: &Ty, candidates: &[Candidate]) -> Option<String> {
+    pub(crate) fn type_reaching(&self, ty: &Ty, candidates: &[Candidate]) -> Option<String> {
         if let Ty::Named(named) = ty {
             return Some(ty.to_string()).filter(|_| !named.def.is_trait());
         }

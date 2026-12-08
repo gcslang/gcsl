@@ -614,6 +614,10 @@ pub struct MemberFact {
     pub signature: Option<Box<Signature>>,
     /// Where it comes from.
     pub from: MemberFrom,
+    /// For a field that hides a method of the same name after a dot, the
+    /// method as it is reached through a type, as in `Object.keys`, or
+    /// its name alone when no type names it.
+    pub hides: Option<Arc<str>>,
 }
 
 /// Where a member comes from: see [`MemberFact`].
