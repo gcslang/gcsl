@@ -987,12 +987,11 @@ impl Lazy {
 /// How many recipes deep the kept recipes of `value`'s parts are: what a
 /// value keeps, a value that keeps it keeps too.
 fn held_depth(value: &Value) -> u32 {
-    let parts = match value.plain_ref() {
-        Value::Object(object) => object.fields(),
-        Value::List(list) => list.items(),
-        _ => &[],
-    };
-    parts.iter().map(Lazy::depth).max().unwrap_or(0)
+    match value.plain_ref() {
+        Value::Object(object) => object.fields().iter().map(Lazy::depth).max().unwrap_or(0),
+        Value::List(list) => list.held_depth(),
+        _ => 0,
+    }
 }
 
 /// A reference to a graph-owned value that a pending answer can hold

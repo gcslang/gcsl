@@ -3991,7 +3991,7 @@ impl<'p> Machine<'p> {
                     ));
                 };
                 Ok(match base {
-                    Value::List(list) => Value::List(List::new(list.items()[from..to].to_vec())),
+                    Value::List(list) => Value::List(list.slice(from, to)),
                     Value::String(text) => Value::String(
                         text.chars()
                             .skip(from)

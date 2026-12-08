@@ -2,6 +2,7 @@
 
 use std::fmt::{self, Write as _};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::float::Float;
 use crate::host::ExternValue;
@@ -503,9 +504,18 @@ impl Value {
             Value::Object(object) => Arc::try_unwrap(object.0)
                 .map(|mut data| std::mem::take(&mut data.fields).into_vec())
                 .unwrap_or_default(),
-            Value::List(list) => Arc::try_unwrap(list.0)
-                .map(|mut data| std::mem::take(&mut data.items).into_vec())
-                .unwrap_or_default(),
+            Value::List(list) => match Arc::try_unwrap(list.0) {
+                Ok(mut data) => match &mut data.known {
+                    Known::Own(items) => std::mem::take(items).into_vec(),
+                    Known::View { base, .. } => {
+                        // Let go of the base here: the view's own drop then
+                        // has nothing to do but drop the empty list left.
+                        let base = std::mem::replace(base, List::new(Vec::new()));
+                        Value::List(base).into_parts()
+                    }
+                },
+                Err(_) => Vec::new(),
+            },
             Value::Function(function) => Arc::try_unwrap(function.0)
                 .map(|mut data| {
                     let mut parts = std::mem::take(&mut data.outer).into_vec();
@@ -527,18 +537,39 @@ impl Value {
 /// A list never changes once made. Its length is known without computing
 /// its items, and each item is computed the first time it is needed, and
 /// at most once, however many lists share it: joining or slicing lists
-/// shares their items.
+/// shares their items. A slice is a view of the list it is taken from: it
+/// shares that list's slots, and copies none.
 #[derive(Clone, Debug)]
 pub struct List(Arc<ListData>);
 
 #[derive(Debug)]
 struct ListData {
-    items: Box<[Lazy]>,
+    known: Known,
+    /// For a list whose slots views share, how many recipes deep its
+    /// items' kept recipes were when a view first asked, or
+    /// [`UNKNOWN_DEPTH`]: so that a view, of which `next()` makes one for
+    /// each item, does not count its items again. See
+    /// [`List::held_depth`].
+    viewed_depth: AtomicU32,
+}
+
+/// What [`ListData::viewed_depth`] holds until a view asks.
+const UNKNOWN_DEPTH: u32 = u32::MAX;
+
+/// A list's items.
+#[derive(Debug)]
+enum Known {
+    /// Slots of its own.
+    Own(Box<[Lazy]>),
+    /// Slots `from..to` of `base`'s, which are its own: a view.
+    View { base: List, from: u32, to: u32 },
 }
 
 impl Drop for ListData {
     fn drop(&mut self) {
-        dismantle(std::mem::take(&mut self.items).into_vec());
+        if let Known::Own(items) = &mut self.known {
+            dismantle(std::mem::take(items).into_vec());
+        }
     }
 }
 
@@ -550,27 +581,77 @@ impl List {
 
     pub(crate) fn new(items: impl Into<Box<[Lazy]>>) -> Self {
         Self(Arc::new(ListData {
-            items: items.into(),
+            known: Known::Own(items.into()),
+            viewed_depth: AtomicU32::new(UNKNOWN_DEPTH),
         }))
     }
 
+    /// How many recipes deep its items' kept recipes are: the deepest of
+    /// their depths. A view gives its base's, as the base's items were
+    /// when a view first asked, which counts items the view does not hold:
+    /// an approximation on the side of finding fingerprints sooner, as
+    /// [`crate::value_identity`] allows.
+    pub(crate) fn held_depth(&self) -> u32 {
+        fn deepest(items: &[Lazy]) -> u32 {
+            items.iter().map(Lazy::depth).max().unwrap_or(0)
+        }
+        match &self.0.known {
+            Known::Own(items) => deepest(items),
+            Known::View { base, .. } => {
+                let viewed = &base.0.viewed_depth;
+                match viewed.load(Ordering::Relaxed) {
+                    UNKNOWN_DEPTH => {
+                        let depth = deepest(base.items()).min(UNKNOWN_DEPTH - 1);
+                        viewed.store(depth, Ordering::Relaxed);
+                        depth
+                    }
+                    depth => depth,
+                }
+            }
+        }
+    }
+
     pub(crate) fn items(&self) -> &[Lazy] {
-        &self.0.items
+        match &self.0.known {
+            Known::Own(items) => items,
+            Known::View { base, from, to } => &base.items()[*from as usize..*to as usize],
+        }
+    }
+
+    /// Its items `from..to`, which must be in range, sharing its slots.
+    pub(crate) fn slice(&self, from: usize, to: usize) -> List {
+        if from == 0 && to == self.len() {
+            return self.clone();
+        }
+        let (base, offset) = match &self.0.known {
+            Known::Own(_) => (self.clone(), 0),
+            Known::View { base, from, .. } => (base.clone(), *from as usize),
+        };
+        let position =
+            |at: usize| u32::try_from(offset + at).expect("lists are shorter than 2 ** 32");
+        Self(Arc::new(ListData {
+            known: Known::View {
+                base,
+                from: position(from),
+                to: position(to),
+            },
+            viewed_depth: AtomicU32::new(UNKNOWN_DEPTH),
+        }))
     }
 
     /// How many items it has.
     pub fn len(&self) -> usize {
-        self.0.items.len()
+        self.items().len()
     }
 
     /// Whether it has no items.
     pub fn is_empty(&self) -> bool {
-        self.0.items.is_empty()
+        self.items().is_empty()
     }
 
     /// The value of the item at `index`, if it has been computed.
     pub fn get(&self, index: usize) -> Option<Value> {
-        self.0.items.get(index)?.value()
+        self.items().get(index)?.value()
     }
 }
 
@@ -804,4 +885,60 @@ pub(crate) fn write_shown(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn numbers(count: i64) -> List {
+        List::new(
+            (0..count)
+                .map(|n| Lazy::done(Value::from(n)))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn a_slice_shares_its_slots_and_a_slice_of_it_shares_the_same_base() {
+        let list = numbers(10);
+        let middle = list.slice(2, 8);
+        let inner = middle.slice(1, 3);
+        assert_eq!(inner.len(), 2);
+        assert!(inner.items()[0].same(&list.items()[3]));
+        let Known::View { base, from, to } = &inner.0.known else {
+            panic!("a view")
+        };
+        assert!(
+            Arc::ptr_eq(&base.0, &list.0),
+            "a view of a view is a view of the base"
+        );
+        assert_eq!((*from, *to), (3, 5));
+        assert!(
+            Arc::ptr_eq(&list.slice(0, 10).0, &list.0),
+            "the whole list is itself"
+        );
+    }
+
+    #[test]
+    fn dropping_a_long_chain_of_views_does_not_recurse() {
+        let mut list = numbers(1_000_000);
+        for _ in 0..1_000_000 {
+            let rest = list.slice(1, list.len());
+            list = rest;
+        }
+        assert!(list.is_empty());
+        drop(list);
+    }
+
+    #[test]
+    fn a_view_counts_its_base_once() {
+        let list = numbers(3);
+        let view = list.slice(1, 3);
+        assert_eq!(view.held_depth(), list.held_depth());
+        assert_eq!(
+            list.0.viewed_depth.load(Ordering::Relaxed),
+            view.held_depth()
+        );
+    }
 }
