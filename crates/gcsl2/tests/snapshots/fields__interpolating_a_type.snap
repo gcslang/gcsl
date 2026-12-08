@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/fields.rs
+assertion_line: 234
+expression: "failure(\"\\\"{Int}\\\"\")"
+---
+error: this value cannot be interpolated into a string
+  ╭▸ input:1:3
+  │
+1 │ "{Int}"
+  │   ━━━ this is the type `Int`
+  │
+  ╰ note: a value can be interpolated if its type implements `ToString`, as strings, numbers and booleans do

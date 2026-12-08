@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/fields.rs
+assertion_line: 234
+expression: "failure(\"type Duration = distinct Int\\nimpl Multiply<Int, Duration> for Duration { fn multiply(other: Int): Duration { Duration{ (this: Int) * other } } }\\nimpl Multiply<Duration, Duration> for Duration { fn multiply(other: Duration): Duration { Duration{ (this: Int) * (other: Int) } } }\\nlet f = Duration.multiply\\n1\")"
+---
+error: `Duration.multiply` can only be called here
+  ╭▸ input:4:9
+  │
+4 │ let f = Duration.multiply
+  │         ━━━━━━━━━━━━━━━━━
+  │
+  ╰ note: its type has several methods of that name, and a call chooses among them by its arguments

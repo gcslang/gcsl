@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/fields.rs
+assertion_line: 234
+expression: "failure(\"String.len(text = \\\"a\\\")\")"
+---
+error: `String.len` takes the value it is called on first, by position
+  ╭▸ input:1:12
+  │
+1 │ String.len(text = "a")
+  │            ━━━━━━━━━━
+  │
+  ╰ note: a method called through its type takes the value first

@@ -169,6 +169,15 @@ pub enum Origin {
     },
     /// A member of a trait the value's type is, or is bounded by.
     TraitMember,
+    /// A method of the values of a type, read through the type, which
+    /// takes the value first: from the `impl` at `span`, as for
+    /// [`Method`](Self::Method), or `None` for a trait's member.
+    ThroughType {
+        /// The `impl`, from `impl` to its type, if it is an `impl`'s.
+        span: Option<Span>,
+        /// Whether it is an extension's.
+        extension: bool,
+    },
     /// A name a directory shares.
     Shared,
     /// A parameter of the call not given yet.
@@ -841,6 +850,7 @@ fn member(fact: &MemberFact, id: &dyn Fn(&SymbolKey) -> Option<SymbolId>) -> Mem
             MemberFrom::Field => Origin::Field,
             MemberFrom::Method { span, extension } => Origin::Method { span, extension },
             MemberFrom::TraitMember => Origin::TraitMember,
+            MemberFrom::ThroughType { span, extension } => Origin::ThroughType { span, extension },
         },
     }
 }

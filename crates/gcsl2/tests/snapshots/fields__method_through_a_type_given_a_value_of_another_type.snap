@@ -1,0 +1,10 @@
+---
+source: crates/gcsl2/tests/fields.rs
+assertion_line: 234
+expression: "failure(\"type Version = distinct String\\nimpl Version { fn major(): Int { 1 } }\\nVersion.major(1)\")"
+---
+error: `Version.major` takes a `Version` first: the value it is called on
+  ╭▸ input:3:15
+  │
+3 │ Version.major(1)
+  ╰╴              ━ this is an `Int`

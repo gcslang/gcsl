@@ -1,0 +1,17 @@
+---
+source: crates/gcsl2/tests/fields.rs
+assertion_line: 234
+expression: "failure(\"type Version = distinct String\\nimpl Version { fn major(): Int { 1 } }\\nVersion.majr(Version{ \\\"1\\\" })\")"
+---
+error: `Version` has no static member or method `majr`
+  ╭▸ input:3:9
+  │
+3 │ Version.majr(Version{ "1" })
+  │ ┬────── ━━━━
+  │ │
+  │ this is the type `Version`
+  ╰╴
+help: one with a similar name exists: `major`
+  ╭╴
+3 │ Version.major(Version{ "1" })
+  ╰╴           +

@@ -15,10 +15,10 @@
 //! name some `impl` gives a method or a `static fn` of, each member of a
 //! trait the value's type is or is bounded by, and each field of its
 //! object types. So the list and the lookup cannot disagree: a name is
-//! listed exactly when reading it finds a member. A field that a method of
-//! the same name hides, as a method still wins over a field, is not
-//! listed. The members of values of one type read in one file are worked
-//! out once, since the `impl`s visible depend only on the file.
+//! listed exactly when reading it finds a member. A field the value's type
+//! names wins over a method of the same name, so the method it hides is
+//! not listed. The members of values of one type read in one file are
+//! worked out once, since the `impl`s visible depend only on the file.
 
 use std::sync::Arc;
 
@@ -296,8 +296,8 @@ impl Checker<'_> {
     /// the members of its trait, and its methods, by name.
     pub(crate) fn members_of(&mut self, ty: &Ty, span: Span) -> Vec<MemberFact> {
         let mut found: Vec<MemberFact> = Vec::new();
-        // Fields: those of its object types, which a read finds when no
-        // method of the name does.
+        // Fields: those of its object types, which a read finds when its
+        // type names them, or no method of the name is found.
         let operational = ty.operational();
         let members = operational.members();
         let objects = !members.is_empty()
@@ -320,7 +320,9 @@ impl Checker<'_> {
             .map(|recorder| std::mem::take(&mut recorder.texts))
             .unwrap_or_default();
         for name in &field_names {
-            let MemberKind::Methods(Lookup::None) = self.member_kind(ty, name, span) else {
+            let (MemberKind::Field | MemberKind::Methods(Lookup::None)) =
+                self.member_kind(ty, name, span)
+            else {
                 continue;
             };
             let Some(field_ty) = ty.field(name).filter(|_| objects) else {
@@ -383,7 +385,8 @@ impl Checker<'_> {
                             _ => None,
                         }
                     });
-                    let (ty, signature) = self.completion_signature(def, signature, &mut texts);
+                    let (ty, signature) =
+                        self.completion_signature(def, signature, None, &mut texts);
                     MemberFact {
                         name,
                         role: Role::StaticFunction,
@@ -393,53 +396,28 @@ impl Checker<'_> {
                         from: MemberFrom::Method { span, extension },
                     }
                 }
-                MemberKind::Trait(trait_def, function) => {
-                    let symbols = self
-                        .traits
-                        .get(trait_def.id())
-                        .and_then(|info| info.members.iter().find(|member| member.name == name))
-                        .map(|member| match member.default {
-                            Some(def) => self.binding_key(self.defs[def.0].binding()),
-                            None => SymbolKey::At {
-                                span: SpanKey::of(member.span),
-                                name: member.name.clone(),
-                            },
-                        })
-                        .into_iter()
-                        .collect();
-                    MemberFact {
-                        name,
-                        role: Role::Method,
-                        symbols,
-                        ty: Some(texts.text(&Ty::Function(function.clone()))),
-                        signature: Some(Box::new(texts.signature(&function, None))),
-                        from: MemberFrom::TraitMember,
-                    }
-                }
-                MemberKind::Methods(Lookup::Found(candidates)) => {
-                    let Some(first) = candidates.first() else {
+                MemberKind::Through(method) => {
+                    // A method of the type's values, which takes the value
+                    // first.
+                    let Ty::Exact(inner) = ty else {
                         continue;
                     };
-                    let info = &self.impls[first.index];
-                    let from = MemberFrom::Method {
-                        span: info.span,
-                        extension: !info.global,
+                    let Some(member) =
+                        self.method_fact(name, *method, inner, true, span, &mut texts)
+                    else {
+                        continue;
                     };
-                    let signature = self
-                        .prelude_signature(first.source)
-                        .and_then(|function| self.specialize_method(*first, ty, span, &function));
-                    let (ty, signature) =
-                        self.completion_signature(first.source, signature, &mut texts);
-                    MemberFact {
-                        name,
-                        role: Role::Method,
-                        symbols: vec![self.binding_key(self.defs[first.source.0].binding())],
-                        ty,
-                        signature,
-                        from,
-                    }
+                    member
                 }
-                MemberKind::Methods(_) => continue,
+                method @ (MemberKind::Trait(..) | MemberKind::Methods(_)) => {
+                    let Some(member) = self.method_fact(name, method, ty, false, span, &mut texts)
+                    else {
+                        continue;
+                    };
+                    member
+                }
+                // A field that hides the method is listed above.
+                MemberKind::Field | MemberKind::Mixed { .. } => continue,
             };
             found.push(member);
         }
@@ -449,10 +427,95 @@ impl Checker<'_> {
         found
     }
 
+    /// The fact for the method `name` that `method`, a member of a trait or
+    /// methods found, gives a value of type `ty`, read at `span`. If
+    /// `through`, it is read through `ty`, a type, and takes such a value
+    /// first. `None` if no method is found.
+    fn method_fact(
+        &mut self,
+        name: Arc<str>,
+        method: MemberKind,
+        ty: &Ty,
+        through: bool,
+        span: Span,
+        texts: &mut Texts,
+    ) -> Option<MemberFact> {
+        let receiver = through.then_some(ty);
+        match method {
+            MemberKind::Trait(trait_def, function) => {
+                let symbols = self
+                    .traits
+                    .get(trait_def.id())
+                    .and_then(|info| info.members.iter().find(|member| member.name == name))
+                    .map(|member| match member.default {
+                        Some(def) => self.binding_key(self.defs[def.0].binding()),
+                        None => SymbolKey::At {
+                            span: SpanKey::of(member.span),
+                            name: member.name.clone(),
+                        },
+                    })
+                    .into_iter()
+                    .collect();
+                let function = match receiver {
+                    Some(receiver) => crate::traits::with_receiver(&function, receiver),
+                    None => function,
+                };
+                Some(MemberFact {
+                    name,
+                    role: Role::Method,
+                    symbols,
+                    ty: Some(texts.text(&Ty::Function(function.clone()))),
+                    signature: Some(Box::new(texts.signature(&function, None))),
+                    from: if through {
+                        MemberFrom::ThroughType {
+                            span: None,
+                            extension: false,
+                        }
+                    } else {
+                        MemberFrom::TraitMember
+                    },
+                })
+            }
+            MemberKind::Methods(Lookup::Found(candidates)) => {
+                let first = candidates.first()?;
+                let info = &self.impls[first.index];
+                let from = if through {
+                    MemberFrom::ThroughType {
+                        span: Some(info.span),
+                        extension: !info.global,
+                    }
+                } else {
+                    MemberFrom::Method {
+                        span: info.span,
+                        extension: !info.global,
+                    }
+                };
+                let signature = self
+                    .prelude_signature(first.source)
+                    .and_then(|function| self.specialize_method(*first, ty, span, &function));
+                let (ty, signature) =
+                    self.completion_signature(first.source, signature, receiver, texts);
+                Some(MemberFact {
+                    name,
+                    role: Role::Method,
+                    symbols: vec![self.binding_key(self.defs[first.source.0].binding())],
+                    ty,
+                    signature,
+                    from,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The type and signature of `function`, the type of `def`, with the
+    /// defaults its parameters are written with. With a `receiver`, it is
+    /// read through a type and takes a value of it first.
     fn completion_signature(
         &self,
         def: DefId,
         function: Option<Arc<FnTy>>,
+        receiver: Option<&Ty>,
         texts: &mut Texts,
     ) -> (
         Option<crate::facts::TypeText>,
@@ -462,16 +525,25 @@ impl Checker<'_> {
             return (None, None);
         };
         let syntax = self.def_syntax(def);
-        let defaults = syntax
-            .params()
-            .iter()
-            .flat_map(|list| list.params())
-            .map(|param| {
-                param
-                    .default()
-                    .map(|default| default.syntax().text().to_string().into())
-            })
+        let defaults: Vec<_> = receiver
+            .map(|_| None)
+            .into_iter()
+            .chain(
+                syntax
+                    .params()
+                    .iter()
+                    .flat_map(|list| list.params())
+                    .map(|param| {
+                        param
+                            .default()
+                            .map(|default| default.syntax().text().to_string().into())
+                    }),
+            )
             .collect();
+        let function = match receiver {
+            Some(receiver) => crate::traits::with_receiver(&function, receiver),
+            None => function,
+        };
         let signature = texts.signature(&function, Some(&defaults));
         (
             Some(texts.text(&Ty::Function(function))),

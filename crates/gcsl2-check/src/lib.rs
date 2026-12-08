@@ -1822,6 +1822,9 @@ impl Checker<'_> {
             root_depth: 0,
             dispatches: std::collections::HashMap::new(),
             overloads: std::collections::HashMap::new(),
+            throughs: std::collections::HashMap::new(),
+            open_type_ok: None,
+            open_types: std::collections::HashMap::new(),
             prelude_span: Span::new(file, gcsl2_diagnostics::TextRange::default()),
             method_callee: None,
             pending_bounds: Vec::new(),
@@ -1903,6 +1906,8 @@ impl Checker<'_> {
                 && self.changed_defs.is_empty()
                 && self.dispatches.is_empty()
                 && self.overloads.is_empty()
+                && self.throughs.is_empty()
+                && self.open_types.is_empty()
                 && self.recursive_coercions.is_empty()
                 && self.excused.is_empty()
                 && self.reported_clashes.is_empty()
@@ -2073,6 +2078,9 @@ impl Checker<'_> {
             root_depth: declared.root_depth,
             dispatches: HashMap::new(),
             overloads: HashMap::new(),
+            throughs: HashMap::new(),
+            open_type_ok: None,
+            open_types: HashMap::new(),
             prelude_span: declared.prelude_span,
             method_callee: None,
             pending_bounds: Vec::new(),
@@ -2509,6 +2517,16 @@ pub(crate) struct Checker<'a> {
     /// The overload sets read as what a call calls, by where each is read,
     /// until the call chooses among them.
     overloads: std::collections::HashMap<Span, traits::Overload>,
+    /// The methods read through a type as what a call calls, by where
+    /// each is read, until the call gives the value they are called on.
+    throughs: std::collections::HashMap<Span, traits::Through>,
+    /// Where a generic type may be named without its type arguments: the
+    /// name before a dot, whose arguments a call through it finds.
+    open_type_ok: Option<gcsl2_diagnostics::TextRange>,
+    /// The generic types named without their arguments before a dot, by
+    /// where each is named: the type with its parameters, and those
+    /// parameters, which a call through it finds from its first argument.
+    open_types: std::collections::HashMap<Span, (Ty, Vec<Arc<ty::TypeVar>>)>,
     /// Where the prelude declares `Debug`, which its native method is
     /// shown at.
     prelude_span: Span,

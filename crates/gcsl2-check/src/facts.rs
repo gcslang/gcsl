@@ -632,6 +632,15 @@ pub enum MemberFrom {
     },
     /// A member of a trait the value's type is, or is bounded by.
     TraitMember,
+    /// A method of the values of a type, read through the type, which
+    /// takes the value first: from the `impl` at `span`, as for
+    /// [`Method`](Self::Method), or `None` for a trait's member.
+    ThroughType {
+        /// The `impl`, from `impl` to its type, if it is an `impl`'s.
+        span: Option<Span>,
+        /// Whether it is an extension's.
+        extension: bool,
+    },
 }
 
 /// What a value read with a dot has: see [`ReceiverFact`].

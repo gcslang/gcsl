@@ -1,0 +1,15 @@
+---
+source: crates/gcsl2/tests/fields.rs
+assertion_line: 234
+expression: "failure(\"impl { [Any]: Any } { fn size(): Int { 9 } }\\nlet a = if true { { size = 1 } } else { { other = 2 } }\\na.size\")"
+---
+error: `size` is a field of some of the values this can be, and a method of the others
+  ╭▸ input:3:3
+  │
+3 │ a.size
+  │ ┬ ━━━━
+  │ │
+  │ this can be `{ size: 1 }`, which has the field, or `{ other: 2 }`, which has the method
+  │
+  ├ note: after a dot, a field wins over a method of the same name
+  ╰ help: narrow the value first, with `is` or `match`

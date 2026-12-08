@@ -1,0 +1,15 @@
+---
+source: crates/gcsl2/tests/fields.rs
+assertion_line: 234
+expression: "failure(\"impl { [Any]: Any } { fn keys(): List<String> { [] } }\\nlet config = { keys = 3 }\\nconfig.keys()\")"
+---
+error: `keys` here is a field, an `Int`, which cannot be called
+  ╭▸ input:3:8
+  │
+3 │ config.keys()
+  │ ┬───── ━━━━
+  │ │
+  │ this has the field `keys`
+  │
+  ├ note: after a dot, a field wins over a method of the same name
+  ╰ help: to call the method, write `Object.keys(config)`

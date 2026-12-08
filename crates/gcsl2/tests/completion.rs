@@ -986,7 +986,21 @@ v = Version.‸");
     );
     assert!(offers(&found, "parse"), "{:?}", names(&found.candidates));
     assert_eq!(named(&found, "parse").role, Some(Role::StaticFunction));
-    assert!(!offers(&found, "text"));
+    // A method of its values is reached through it, taking the value
+    // first.
+    let text = named(&found, "text");
+    assert_eq!(text.role, Some(Role::Method));
+    assert!(
+        matches!(
+            text.origin,
+            Origin::ThroughType {
+                span: Some(_),
+                extension: false
+            }
+        ),
+        "{:?}",
+        text.origin
+    );
     // A type held in a binding allows what the type does.
     let asked = one("type Version = distinct String
 impl Version {

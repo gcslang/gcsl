@@ -209,16 +209,6 @@ pub(crate) struct Scope {
 }
 
 impl Scope {
-    /// The fields the block declares, with names, and where each is
-    /// declared.
-    pub(crate) fn declared_fields(&self) -> Vec<(Arc<str>, Span)> {
-        self.fields
-            .iter()
-            .filter(|field| field.key.is_none())
-            .filter_map(|field| Some((field.name.clone(), field.declared?)))
-            .collect()
-    }
-
     fn field(&self, name: &str) -> Option<usize> {
         self.fields
             .iter()
@@ -997,12 +987,6 @@ impl Checker<'_> {
                     self.file_lines.insert(file, line);
                 }
             }
-            // A field that shares a method's name is reported once, when its
-            // unit is checked: whole, not a statement alone.
-            if only.is_none() {
-                let fields_ty = self.fields_ty();
-                self.warn_fields_named_as_methods(&fields_ty);
-            }
             let values = unit.is_some_and(|(_, values)| values);
             let file_values = if values {
                 self.unit_values(&guards, file_ends, file_values)
@@ -1012,9 +996,7 @@ impl Checker<'_> {
             return (Typed::ERROR, file_values, guards);
         }
         let typed = if exports {
-            let object = self.object(span);
-            self.warn_fields_named_as_methods(&object.ty);
-            object
+            self.object(span)
         } else if let Some(value) = value {
             value
         } else {
