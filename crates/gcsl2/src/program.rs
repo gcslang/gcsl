@@ -218,6 +218,7 @@ impl HostTypes {
             HostType::Int => RtType::Int,
             HostType::Float => RtType::Float,
             HostType::String => RtType::String,
+            HostType::Bytes => RtType::Bytes,
             HostType::Callable => RtType::AnyCallable,
             HostType::Never => RtType::Never,
             HostType::Empty => RtType::Object(Arc::new(gcsl2_runtime::types::RtObject {
@@ -524,6 +525,7 @@ impl Program {
             Value::Float(_) => RtType::Float,
             Value::Bool(_) => RtType::Bool,
             Value::String(_) => RtType::String,
+            Value::Bytes(_) => RtType::Bytes,
             Value::None => RtType::None,
             Value::Range(_) => RtType::Range,
             Value::Marked(marked) => self.marked_type(marked.mark().id()),

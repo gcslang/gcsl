@@ -1,0 +1,16 @@
+---
+source: crates/gcsl2/tests/bytes.rs
+assertion_line: 208
+expression: "problems(r#\"\"{Bytes.of([1])}\"\"#)"
+---
+error: this value cannot be interpolated into a string
+  ╭▸ bytes:1:3
+  │
+1 │ "{Bytes.of([1])}"
+  │   ━━━━━━━━━━━━━ this is `Bytes`
+  │
+  ╰ note: a value can be interpolated if its type implements `ToString`, as strings, numbers and booleans do
+help: to show its debug form, call `debugString()`
+  ╭╴
+1 │ "{Bytes.of([1]).debugString()}"
+  ╰╴               ++++++++++++++

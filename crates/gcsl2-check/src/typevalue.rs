@@ -94,6 +94,7 @@ impl Checker<'_> {
             Ty::String => RtType::String,
             Ty::None => RtType::None,
             Ty::Range => RtType::Range,
+            Ty::Bytes => RtType::Bytes,
             Ty::Any => RtType::Any,
             Ty::Never => RtType::Never,
             Ty::Literal(literal) => RtType::Literal(literal.value()),
