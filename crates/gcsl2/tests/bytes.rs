@@ -345,9 +345,10 @@ fn a_host_cannot_bind_a_runtime_type() {
     let mut bindings = Bindings::new();
     bindings.extern_type::<Data>("test:Bytes");
     let loaded = load(bindings, "extern \"builtin\" type Bytes\n1");
+    let shown = format!("{:?}", loaded.diagnostics);
     assert!(
-        !loaded.diagnostics.is_empty(),
-        "the binding names no extern type"
+        shown.contains("the host's binding `test:Bytes` names no declaration"),
+        "{shown}"
     );
 }
 
@@ -411,14 +412,21 @@ fn a_typed_binding_must_agree_that_a_value_is_bytes() {
         bindings,
         "extern fn take(data: Bytes): Int\ntake(Bytes.of([1]))",
     );
+    let shown = format!("{:?}", loaded.diagnostics);
     assert!(
-        !loaded.diagnostics.is_empty(),
-        "a `Vec<i64>` takes no bytes"
+        shown.contains("`test:take` does not fit its declaration")
+            && shown.contains("accepts [List(Int)]"),
+        "{shown}"
     );
     let mut bindings = Bindings::new();
     bindings.function("test:take", |data: Vec<u8>| data.len() as i64);
     let loaded = load(bindings, "extern fn take(data: List<Int>): Int\ntake([1])");
-    assert!(!loaded.diagnostics.is_empty(), "a `Vec<u8>` takes no list");
+    let shown = format!("{:?}", loaded.diagnostics);
+    assert!(
+        shown.contains("`test:take` does not fit its declaration")
+            && shown.contains("accepts [Bytes]"),
+        "{shown}"
+    );
 }
 
 #[test]
