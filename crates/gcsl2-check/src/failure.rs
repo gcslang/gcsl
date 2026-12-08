@@ -542,7 +542,7 @@ impl Checker<'_> {
             // method can, and can lead back to a value of its own type.
             NodeKind::EqualBy { .. } | NodeKind::Contains { by: Some(_), .. } => {
                 self.throws_anything();
-                vec!["EqualityLoop"]
+                vec!["EqualityLoop", "InvalidArgument"]
             }
             // A debug form through a type's own `debugString()`, which can
             // throw what any method can.
@@ -1164,4 +1164,5 @@ pub(crate) const LANGUAGE_MEMBERS: &[&str] = &[
     "DependsOnItself",
     "Assertion",
     "EqualityLoop",
+    "InvalidArgument",
 ];

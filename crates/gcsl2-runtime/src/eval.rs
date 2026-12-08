@@ -2085,6 +2085,23 @@ impl<'p> Machine<'p> {
     fn equal_step(&mut self, mut equal: Equal) {
         let right = self.pop();
         let left = self.pop();
+        // A range cannot be compared, which the checker sees everywhere but
+        // in what an `equalBy()` gives, whose type is `Any`. Two ranges
+        // compared there are a mistake, and not merely unequal: a value
+        // would not equal itself.
+        if !equal.projecting.is_empty()
+            && (matches!(left.plain_ref(), Value::Range(_))
+                || matches!(right.plain_ref(), Value::Range(_)))
+            && let Some(by) = &equal.by
+        {
+            let kind = ErrorKind::InvalidArgument {
+                parameter: "equalBy".into(),
+                reason: "`equalBy()` gave a range, which cannot be compared".into(),
+            };
+            self.tasks
+                .push(Task::Fail(Box::new(EvalError::new(kind, by.span))));
+            return;
+        }
         let same = match (&left, &right) {
             // Marked values are equal when they are of the same type and
             // their payloads are equal; or, for a type that says what it is

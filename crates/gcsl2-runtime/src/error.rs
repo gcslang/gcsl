@@ -107,6 +107,14 @@ pub enum ErrorKind {
         /// The type, as it is shown.
         name: Arc<str>,
     },
+    /// The language was given a value it cannot work with: `parameter`
+    /// says which, and `reason` why. `Error::InvalidArgument`.
+    InvalidArgument {
+        /// What was given it.
+        parameter: Arc<str>,
+        /// Why it cannot be used.
+        reason: Arc<str>,
+    },
     /// A slice's range reached past either end of a list or string, or
     /// ended before it started.
     SliceOutOfRange {
@@ -248,6 +256,10 @@ impl ErrorKind {
                 vec![("method", text(method)), ("expected", text(expected))],
             ),
             ErrorKind::EqualityLoop { name } => ("EqualityLoop", vec![("name", text(name))]),
+            ErrorKind::InvalidArgument { parameter, reason } => (
+                "InvalidArgument",
+                vec![("parameter", text(parameter)), ("reason", text(reason))],
+            ),
         };
         Some(error_member(family, name, fields))
     }
@@ -508,6 +520,11 @@ impl EvalError {
                     &format!("`{name}`'s `equalBy()` gives a value that holds another `{name}`, whose `equalBy()` would be compared in turn, without end"),
                 )
                 .with_help("give `equalBy()` the parts the values are compared by, without a value of the type itself");
+            }
+            ErrorKind::InvalidArgument { parameter, reason } => {
+                return error(reason, "found here").with_note(format!(
+                    "this is `Error::InvalidArgument`, for `{parameter}`"
+                ));
             }
             ErrorKind::SliceOutOfRange {
                 range,

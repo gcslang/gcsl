@@ -1742,6 +1742,11 @@ impl CodeIdentities {
                 number(out, *position);
                 text(out, reason);
             }
+            ErrorKind::InvalidArgument { parameter, reason } => {
+                out.push(16);
+                text(out, parameter);
+                text(out, reason);
+            }
         }
     }
 }

@@ -123,6 +123,23 @@ match x { Object => k in x; else => false }",
     ]);
 }
 
+/// An `equalBy()` that gives a range cannot be compared: at `b8c5aba` a
+/// value was not equal to itself.
+#[test]
+fn an_equal_by_that_gives_a_range() {
+    values(&[(
+        "type V = distinct String
+impl Equatable for V { fn equalBy(): Any { 1..3 } }
+try V{ \"a\" } == V{ \"a\" } catch err { Error::InvalidArgument => err.parameter; else => \"other\" }",
+        "\"equalBy\"",
+    )]);
+    insta::assert_snapshot!(failure(
+        "type V = distinct String
+impl Equatable for V { fn equalBy(): Any { 1..3 } }
+V{ \"a\" } == V{ \"a\" }"
+    ));
+}
+
 /// The spread that panicked at `b8c5aba`: the map's type described a field
 /// it did not replace.
 #[test]
