@@ -13,7 +13,7 @@ use std::thread;
 use gcsl2_diagnostics::{Diagnostic, SourceMap};
 
 use super::Session;
-use crate::analysis::with_file_names;
+use crate::analysis::{Analysis, with_file_names};
 use crate::{DirEntry, Host, Jobs, MemoryHost, Options, Sequential};
 
 /// A disk whose files a test changes, as an editor's user does.
@@ -52,14 +52,14 @@ fn host_of(files: &BTreeMap<PathBuf, String>) -> MemoryHost {
         .with_module("example.org/ext", "/ext")
 }
 
-/// Runs jobs on four threads.
-struct Threads;
+/// Runs jobs on this many threads.
+struct Threads(usize);
 
 impl Jobs for Threads {
     fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
         let next = AtomicUsize::new(0);
         thread::scope(|scope| {
-            for _ in 0..4 {
+            for _ in 0..self.0 {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
@@ -275,6 +275,9 @@ struct World {
     session: Session,
     /// What has been done, to show when the answers differ.
     log: Vec<String>,
+    /// Whether each analysis a one-shot function gives is also asked for
+    /// on one thread and on twelve, which must give the same.
+    across_threads: bool,
 }
 
 impl World {
@@ -303,6 +306,7 @@ impl World {
             host,
             session,
             log: vec![format!("seed {seed:#x}")],
+            across_threads: false,
         };
         world.write_disk();
         world
@@ -554,7 +558,7 @@ impl World {
 
     fn compare_requests(&mut self, round: usize) {
         let jobs: &dyn Jobs = if round.is_multiple_of(5) {
-            &Threads
+            &Threads(4)
         } else {
             &Sequential
         };
@@ -578,6 +582,9 @@ impl World {
         );
 
         if round.is_multiple_of(3) {
+            self.same_on_threads("analyze_module", |sources, jobs| {
+                crate::analyze_module(sources, host.clone(), &options, jobs, top)
+            });
             let mut sources = SourceMap::new();
             let once = crate::analyze_module(&mut sources, host.clone(), &options, jobs, top)
                 .map(|analysis| analysis.canonical(&sources));
@@ -616,6 +623,10 @@ impl World {
 
         if round % 4 == 1 {
             let path = self.random.pick(&Self::paths()).clone();
+            self.same_on_threads(
+                &format!("analyze_file {}", path.display()),
+                |sources, jobs| crate::analyze_file(sources, host.clone(), &options, jobs, &path),
+            );
             let mut sources = SourceMap::new();
             let once = crate::analyze_file(&mut sources, host, &options, jobs, &path)
                 .map(|analysis| analysis.canonical(&sources));
@@ -629,6 +640,30 @@ impl World {
                 errors(mine),
             );
         }
+    }
+
+    /// If this world compares across threads, checks that `analyze`, a
+    /// one-shot function's analysis, is the same on one thread as on
+    /// twelve.
+    fn same_on_threads(
+        &self,
+        what: &str,
+        analyze: impl Fn(&mut SourceMap, &dyn Jobs) -> io::Result<Analysis>,
+    ) {
+        if !self.across_threads {
+            return;
+        }
+        let canonical = |jobs: &dyn Jobs| {
+            let mut sources = SourceMap::new();
+            errors(analyze(&mut sources, jobs).map(|analysis| analysis.canonical(&sources)))
+        };
+        self.same(
+            &format!(
+                "{what} by one-shot functions, on one thread (shown as one-shot) and on twelve (shown as session),"
+            ),
+            canonical(&Sequential),
+            canonical(&Threads(12)),
+        );
     }
 
     fn same(&self, what: &str, once: String, mine: String) {
@@ -672,6 +707,21 @@ fn errors(result: io::Result<String>) -> String {
 /// the first seed, to search further.
 #[test]
 fn a_session_gives_what_a_one_shot_function_gives_after_any_edits() {
+    random_edits(false);
+}
+
+/// The test above, with each analysis a one-shot function gives asked for
+/// on one thread and on twelve too, which must give the same: an analysis
+/// is the same on any number of threads. The edits are the same, and so
+/// are the settings.
+#[test]
+fn an_analysis_is_the_same_on_any_number_of_threads_after_any_edits() {
+    random_edits(true);
+}
+
+/// Makes the random edits of the tests above, and compares what is asked
+/// after each, across threads too if `across_threads` is set.
+fn random_edits(across_threads: bool) {
     let setting = |name: &str, default: u64| {
         std::env::var(name).map_or(default, |value| value.parse().expect("a number"))
     };
@@ -680,6 +730,7 @@ fn a_session_gives_what_a_one_shot_function_gives_after_any_edits() {
     let rounds = setting("GCSL2_SESSION_ROUNDS", 110);
     for seed in first..first + seeds {
         let mut world = World::new(seed);
+        world.across_threads = across_threads;
         world.compare(0);
         for round in 1..=usize::try_from(rounds).expect("a number of rounds") {
             world.step();

@@ -947,6 +947,72 @@ fn a_directory_whose_object_would_hold_itself() {
     assert_eq!(a.at("/proj/lib/a.gcsl", "deep.x", "x"), (x, Access::Read));
 }
 
+/// A wrong definition has the type and the signature it would have if it
+/// were answered alone, where the program checks it in place: one that
+/// reads a value of its own directory, which has no answer, and those in
+/// cycles through a directory's object, which the engine finds and none of
+/// which has an answer. The same on many threads.
+#[test]
+fn a_wrong_definition_checked_in_place_has_its_type() {
+    let modules: [(&[(&str, &str)], &str); 3] = [
+        (
+            &[(
+                MOD,
+                "v = 1\nfn f(): Int { v + \"s\" }\nfn g() { v + \"s\" }\nfn h() { 1 + \"s\" }",
+            )],
+            MOD,
+        ),
+        (
+            &[
+                (MOD, ""),
+                ("/proj/lib/a.gcsl", "export lib/deep"),
+                (
+                    "/proj/lib/deep/a.gcsl",
+                    "import lib\nfn f(): Int { lib.deep.f() }",
+                ),
+            ],
+            "/proj/lib/deep/a.gcsl",
+        ),
+        (
+            &[
+                (MOD, ""),
+                (
+                    "/proj/lib/deep/a.gcsl",
+                    "export lib/deep\nfn f(): Int { deep.deep.f() }",
+                ),
+            ],
+            "/proj/lib/deep/a.gcsl",
+        ),
+    ];
+    let threads = Threads(AtomicUsize::new(0));
+    for (files, path) in modules {
+        let a = module_with(files, &Sequential);
+        assert!(!a.analysis.diagnostics.is_empty(), "`f` is wrong");
+        let f = a.analysis.symbol(a.symbol(path, "fn f", "f"));
+        assert_eq!(
+            f.ty.as_ref().map(|ty| &*ty.full),
+            Some("(): Int"),
+            "{}",
+            a.dump()
+        );
+        assert!(f.signature.is_some());
+        assert_eq!(
+            format!("{:?}", module_with(files, &threads).analysis),
+            format!("{:?}", a.analysis)
+        );
+    }
+    // One whose result is not written has the type one answered has.
+    let a = module_with(modules[0].0, &Sequential);
+    let ty = |name: &str| {
+        let symbol = a
+            .analysis
+            .symbol(a.symbol(MOD, &format!("fn {name}"), name));
+        symbol.ty.as_ref().map(|ty| ty.full.to_string())
+    };
+    assert_eq!(ty("g"), ty("h"));
+    assert_eq!(ty("h").as_deref(), Some("(): {error}"));
+}
+
 #[test]
 fn a_file_is_analyzed_as_it_is_checked() {
     let files = [
@@ -1473,6 +1539,32 @@ fn analyses_on_many_threads_are_the_same_as_on_one() {
         assert_eq!(first, expected);
         assert_eq!(second, expected);
     }
+}
+
+/// Definitions in two cycles that share a definition, across directories,
+/// have the same analysis on many threads as on one. `f1` names `f2`,
+/// which is `c.gcsl`'s as well as `lib/deep`'s, so the three use each
+/// other, and are answered as one group. Before groups, the engine found
+/// one cycle or the other, by where the jobs entered them, and gave those
+/// in it no answer: on several threads `c.gcsl`'s `f2` was checked in
+/// place, and its `this` had another type.
+#[test]
+fn definitions_in_cycles_that_share_one_are_the_same_on_many_threads() {
+    let files: &[(&str, &str)] = &[
+        (MOD, "fn f1(): Int { deep.f2() }"),
+        ("/proj/b.gcsl", "export lib/deep"),
+        ("/proj/c.gcsl", "fn f2(): Int { deep.f2() }"),
+        ("/proj/lib/deep/a.gcsl", "fn f2(): Int { f1() }"),
+    ];
+    let expected = format!("{:?}", clean(files).analysis);
+    let threads = Threads(AtomicUsize::new(0));
+    for _ in 0..20 {
+        assert_eq!(
+            format!("{:?}", module_with(files, &threads).analysis),
+            expected
+        );
+    }
+    assert!(threads.0.load(Ordering::Relaxed) > 0, "jobs ran on threads");
 }
 
 #[test]
