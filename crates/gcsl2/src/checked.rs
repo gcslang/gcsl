@@ -562,6 +562,12 @@ impl Question<Env> for UnitStatements {
     fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
         computing::<Self>(cx);
         let declared = cx.ask(&ProgramDeclared)?;
+        // The units whose fields its statements read first, before anything
+        // is checked: a runner computes one of these at a time, so one not
+        // known yet is cut short here, which costs no checking.
+        for unit in declared.units_read(self.0) {
+            cx.ask(&UnitStatements(unit))?;
+        }
         let callees = Callees {
             cx,
             cut: Cell::new(None),

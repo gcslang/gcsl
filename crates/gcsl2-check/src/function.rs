@@ -4137,6 +4137,74 @@ pub(crate) fn is_call_only(param: &ParamTy) -> bool {
 const MAX_CALLEE_METHODS: usize = 8;
 
 impl crate::Declared {
+    /// The other units unit `unit`'s statements may read a field of, found
+    /// from their syntax alone, without checking them: a unit read through
+    /// an import of it, as in `near.total`, and a directory above whose
+    /// statements bind a name they read. In the order first named. Its
+    /// definitions' bodies are not looked at: they have callees of their
+    /// own. A computation that checks the statements alone asks for these
+    /// units' answers first, so that one not known yet costs it no checking.
+    pub fn units_read(&self, unit: UnitId) -> Vec<UnitId> {
+        let mut found = Vec::new();
+        let mut chain = Vec::new();
+        let mut at = Some(unit);
+        while let Some(unit) = at {
+            chain.push(unit);
+            at = self.modules.unit(unit).parent;
+        }
+        let mut add = |other: UnitId| {
+            if other != unit && !found.contains(&other) {
+                found.push(other);
+            }
+        };
+        for unit_file in &self.modules.unit(unit).files {
+            let file = unit_file.file;
+            let root = self.files[&file].syntax();
+            for statement in root.children().filter_map(Stmt::cast) {
+                if matches!(
+                    statement,
+                    Stmt::FnDef(_) | Stmt::Impl(_) | Stmt::TypeDecl(_)
+                ) {
+                    continue;
+                }
+                for node in statement.syntax().descendants() {
+                    let Some(name) = (match node.kind() {
+                        gcsl2_syntax::SyntaxKind::NameRef => node.first_token().and_then(|token| {
+                            name::text(token.kind(), token.text())
+                                .ok()
+                                .map(Arc::<str>::from)
+                        }),
+                        _ => None,
+                    }) else {
+                        continue;
+                    };
+                    for &owner in &chain {
+                        let state = &self.units[owner.index()];
+                        let scope = state.scope.as_ref();
+                        let private = scope
+                            .and_then(|scope| scope.private.get(&file))
+                            .and_then(|names| names.get(&*name));
+                        let binding =
+                            private.or_else(|| scope.and_then(|scope| scope.names.get(&*name)));
+                        if let Some(binding) = binding {
+                            if let Some(crate::module::Imported::Unit(imported)) =
+                                self.imported.get(binding)
+                            {
+                                add(*imported);
+                            }
+                            break;
+                        }
+                        if state.public.contains_key(&*name) {
+                            add(owner);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        found
+    }
+
     /// The other top-level definitions `definition` may use, found from its
     /// syntax alone, without checking it: those that each name it reads
     /// means at its unit's top level, its own unit's or one above it,
