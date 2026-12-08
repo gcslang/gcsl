@@ -61,6 +61,52 @@ impl Version {
 Version.parse("1.3")    # Version{ "1.3" }
 ```
 
+A type's static functions and the methods its values have share one set
+of names, since both are reached through the type. A `static fn` named as
+one of its values' methods, from any `impl` that applies to them, is an
+error.
+
+### Calling a method through its type
+
+Any method can be called through its type, with the value first. The
+method is the one a value of the named type finds, and the value is given
+that type as an argument is given its parameter's. So a `Version` given to
+`String.len` is a plain string, and an integer given to `Float.abs` becomes
+a float:
+
+```gcsl
+type Version = distinct String
+impl Version { fn major(): Int { 1 } }
+
+let version = Version{ "1.2" }
+[Version.major(version), String.len(version), Float.abs(-3)]    # [1, 3, 3.0]
+```
+
+Without a call, `Type.method` is a function that takes the value first:
+
+```gcsl
+type Version = distinct String
+impl Version { fn major(): Int { 1 } }
+
+fn apply(f: (Version): Int, version: Version): Int { f(version) }
+apply(Version.major, Version{ "1.2" })    # 1
+```
+
+Such a function takes every argument, including those the method gives
+defaults to. A method that is ordered, takes a rest parameter, takes a
+callable that is only called, or is one of several chosen by their
+arguments can only be called through its type, not read without a call.
+
+A generic type can be named without its type arguments, which come from
+the value: `List.len([1, 2])` is `2`. Through a trait, the method is the
+one the value's own type implements, so `Comparable.compare(1, 2)` is
+`-1`, and the second argument must be of the first's type. Read without a
+call, a trait's method that takes `This` is an error, since the method is
+found while the program runs.
+
+This is how to call a method that a field hides: see
+[Objects](~gcsl2/language/objects#methods-and-fields).
+
 ### Type parameters
 
 Type parameters go after `impl`, and can be used in the type and the
@@ -535,9 +581,34 @@ Problem::NoPort{ reason = "unset" }.message()    # "Problem::NoPort{{ reason = \
 A member of an implicit enum whose trait requires a method with no default
 can't be made without a declaration, and is an error.
 
+A member with a field named as one of the trait's methods is reported with
+a warning where it is declared, or, for an implicit member, where it is
+made. After a dot the field hides the method, which is reached through the
+enum: `Problem.message(value)`.
+
 ## Methods after a dot
 
-After a dot, a method wins over a field of the same name. `object["name"]`
-and `object.$name` always read the field. A field whose name is a method's
-is reported where it's declared. See
+After a dot, a field that the value's type names wins over a method of the
+same name, and the method is reached [through its
+type](#calling-a-method-through-its-type). See
 [Objects](~gcsl2/language/objects#methods-and-fields).
+
+A value whose type is a trait, or a type parameter or enum bounded by one,
+has the trait's methods, whatever fields the types that implement it
+have. Inside an `impl` for an object type, `this` names the type's fields
+after a dot, and the `impl`'s own methods of those names are reached
+through the type.
+
+A method of an `impl` without a trait that a field hides on every value of
+its type is reported with a warning, since `.` never reaches it:
+
+```text
+warning: every value of `Row` has a field `keys`, which hides this method after a dot
+  ╭▸ input.gcsl:2:15
+  │
+2 │ impl Row { fn keys(): Int { 0 } }
+  │               ━━━━
+  │
+  ├ note: after a dot, a field wins over a method of the same name
+  ╰ help: call it through its type, as in `Row.keys(value)`
+```

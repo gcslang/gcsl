@@ -2,8 +2,9 @@
 title: The Prelude
 type: reference
 description: What every GCSL 2 file sees without importing it, the traits
-  ToString and Debug, the enum Error, the traits behind the language's
-  operators, comparisons and loops, and print, eprint and debug; which
+  ToString and Debug, the enum Error, the type Object, the traits behind
+  the language's operators, comparisons and loops, and print, eprint and
+  debug; which
   values implement each trait; the prelude as a module that imports; and
   how a file's own names hide the prelude's.
 related:
@@ -164,6 +165,13 @@ The prelude declares a member for each of the language's own failures,
 such as `Error::IndexOutOfRange`, with an `impl` that gives it a better
 message, and `Error::Message`, which `throw "text"` throws. See
 [Errors](~gcsl2/language/errors).
+
+## Object
+
+`Object` is `{ [Any]: Any }`, the type of every object. A method written
+for every object is reached through it when a field of the same name hides
+it, as in `Object.describe(package)`. See
+[Objects](~gcsl2/language/objects#methods-and-fields).
 
 ## The prelude is a module
 
