@@ -623,9 +623,10 @@ impl World {
 
         if round % 4 == 1 {
             let path = self.random.pick(&Self::paths()).clone();
-            self.same_on_threads(&format!("analyze_file {}", path.display()), |sources, jobs| {
-                crate::analyze_file(sources, host.clone(), &options, jobs, &path)
-            });
+            self.same_on_threads(
+                &format!("analyze_file {}", path.display()),
+                |sources, jobs| crate::analyze_file(sources, host.clone(), &options, jobs, &path),
+            );
             let mut sources = SourceMap::new();
             let once = crate::analyze_file(&mut sources, host, &options, jobs, &path)
                 .map(|analysis| analysis.canonical(&sources));
