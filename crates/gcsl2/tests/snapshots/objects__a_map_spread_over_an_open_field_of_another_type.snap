@@ -1,0 +1,17 @@
+---
+source: crates/gcsl2/tests/objects.rs
+expression: "failure(\"fn f(m1: { a: Int; [String]: Int }, m2: { [String]: String }): Int {\n    let r = { ...m1; ...m2 }\n    r.a + 1\n}\nf({ a = 1 }, { a = \\\"s\\\" })\")"
+---
+error: this spread could replace `a`, which is an `Int`, with a `String`
+  ╭▸ input:2:22
+  │
+2 │     let r = { ...m1; ...m2 }
+  │                      ━━━━━
+  │
+  ╰ note: a field can only be replaced by a value of its type, so that code using it stays correct
+
+error: `+` works on numbers, strings and lists, not `Int | String`
+  ╭▸ input:3:5
+  │
+3 │     r.a + 1
+  ╰╴    ━━━ this is `Int | String`

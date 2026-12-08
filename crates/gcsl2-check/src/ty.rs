@@ -2476,6 +2476,20 @@ pub(crate) fn spread_into(base: &Ty, given: &Ty) -> Ty {
     Ty::union(made)
 }
 
+/// What a spread of an object whose other fields `rests` describes may
+/// replace a field with, whose key has the literal type `key`: the union
+/// of the value types of those whose key type takes it, or `None` if none
+/// does. The field is there either way, holding its own value or one of
+/// those.
+pub(crate) fn replaced_by_rests(rests: &[(Ty, Ty)], key: &Ty) -> Option<Ty> {
+    let values: Vec<Ty> = rests
+        .iter()
+        .filter(|(rest, _)| key.fits(rest))
+        .map(|(_, value)| value.clone())
+        .collect();
+    (!values.is_empty()).then(|| Ty::union(values))
+}
+
 /// Where the fields of an object made of those of `base` and then those
 /// of `given` were written: where `given`'s were, for those it lists, and
 /// otherwise where `base`'s were.
