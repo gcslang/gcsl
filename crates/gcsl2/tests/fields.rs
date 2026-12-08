@@ -36,35 +36,31 @@ fn values(cases: &[(&str, &str)]) {
     }
 }
 
+/// The value of `text`, as it is shown, and its rendered diagnostics,
+/// which must be warnings.
+fn warned(text: &str) -> (String, String) {
+    let mut sources = SourceMap::new();
+    let outcome = run(&mut sources, "input", text);
+    let rendered = render(&outcome.diagnostics, &sources, Color::Never);
+    match outcome.value {
+        Some(value) => (value.to_string(), rendered),
+        None => panic!("`{text}` should run:\n{rendered}"),
+    }
+}
+
 /// A method every object has, for the programs below.
 const SIZE: &str = "impl { [Any]: Any } { fn size(): Int { 9 } }\n";
 
 #[test]
 fn a_field_the_type_names_wins() {
     values(&[
-        // A type's own method does not take its field away, and is
-        // reached through the type.
-        (
-            "type Row = { keys: Int }
-impl Row { fn keys(): Int { 0 } }
-let r: Row = { keys = 7 }
-[r.keys, Row.keys(r)]",
-            "[7, 0]",
-        ),
-        // Nor does a method of every object.
+        // A method of every object does not take a field away, and is
+        // reached through its type.
         (
             &format!(
                 "{SIZE}let o = {{ size = 1 }}\n[o.size, Object.size(o), {{ other = 2 }}.size()]"
             ),
             "[1, 9, 9]",
-        ),
-        // A distinct type names what its payload names.
-        (
-            "type Pkg = distinct { name: String }
-impl Pkg { fn name(): String { \"m\" } }
-let p = Pkg{ name = \"f\" }
-[p.name, Pkg.name(p)]",
-            "[\"f\", \"m\"]",
         ),
         // A key type made only of literals makes named fields.
         (
@@ -88,6 +84,32 @@ job.run()",
             "[1, none]",
         ),
     ]);
+}
+
+#[test]
+fn a_method_a_field_always_hides_is_warned_of() {
+    // A type's own method does not take its field away, and is reached
+    // through the type.
+    let (value, rendered) = warned(
+        "type Row = { keys: Int }
+impl Row { fn keys(): Int { 0 } }
+let r: Row = { keys = 7 }
+[r.keys, Row.keys(r)]",
+    );
+    assert_eq!(value, "[7, 0]");
+    insta::assert_snapshot!(rendered);
+    // A distinct type names what its payload names.
+    let (value, rendered) = warned(
+        "type Pkg = distinct { name: String }
+impl Pkg { fn name(): String { \"m\" } }
+let p = Pkg{ name = \"f\" }
+[p.name, Pkg.name(p)]",
+    );
+    assert_eq!(value, "[\"f\", \"m\"]");
+    assert!(
+        rendered.starts_with("warning: every value of `Pkg` has a field `name`"),
+        "{rendered}"
+    );
 }
 
 #[test]
@@ -163,11 +185,44 @@ let p: P = { name = \"f\" }
 
 #[test]
 fn an_error_member_with_a_field_named_as_a_method() {
-    values(&[(
+    // Made without a declaration: warned of where it is made.
+    let (value, rendered) = warned(
         "fn load(): Int { throw Error::Config{ message = \"bad port\" } }
 try load() catch err { Error::Config => [err.message, Error.message(err)] }",
-        "[\"bad port\", \"Error::Config{{ message = \\\"bad port\\\" }}\"]",
-    )]);
+    );
+    assert_eq!(
+        value,
+        "[\"bad port\", \"Error::Config{{ message = \\\"bad port\\\" }}\"]"
+    );
+    insta::assert_snapshot!(rendered);
+    // Declared: warned of where it is declared.
+    let (_, rendered) = warned(
+        "type Error::Bad = { message: String }
+impl Error for Error::Bad {}
+1",
+    );
+    assert!(
+        rendered.starts_with(
+            "warning: the field `message` of `Error::Bad` hides `Error`'s method `message` after a dot"
+        ),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn static_members_and_methods_share_one_set_of_names() {
+    insta::assert_snapshot!(failure(
+        "type D = trait { fn twice(): Int { 2 } }
+type V = distinct Int
+impl D for V {}
+impl V { static fn twice(): Int { 5 } }
+V.twice()"
+    ));
+    insta::assert_snapshot!(failure(
+        "impl Int | Float { fn half(): Float { this / 2 } }
+impl Int { static fn half(): Int { 7 } }
+[Int.half(), 4.half()]"
+    ));
 }
 
 #[test]

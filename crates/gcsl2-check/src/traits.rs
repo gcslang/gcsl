@@ -1155,6 +1155,8 @@ impl Checker<'_> {
             self.traits_ready = true;
             self.report_conflicts();
             self.index_methods();
+            self.report_statics_named_as_methods();
+            self.warn_methods_hidden_by_fields();
             let members = std::mem::take(&mut self.members_to_check);
             for (member, span) in members {
                 self.check_member_implements(&member, span);
@@ -1361,6 +1363,138 @@ impl Checker<'_> {
             .collect();
         *self.methods = index;
         *self.statics = statics;
+    }
+
+    /// Reports each static member of a type whose name is that of a method
+    /// its values have: a type's static members and its methods share one
+    /// set of names, since both are reached through the type. A method
+    /// written in an `impl` for the same type is reported by
+    /// [`report_conflicts`](Self::report_conflicts). Extensions in
+    /// different directories clash only where both are in scope.
+    fn report_statics_named_as_methods(&mut self) {
+        let mut found: Vec<(Arc<str>, Span, Ty, Span, &str)> = Vec::new();
+        for info in self.impls.iter().filter(|info| !info.broken) {
+            for (name, span, is_static) in info.member_names() {
+                if !is_static {
+                    continue;
+                }
+                let Some(candidates) = self.methods.get(name) else {
+                    continue;
+                };
+                let clash = candidates.iter().find(|candidate| {
+                    let other = &self.impls[candidate.index];
+                    let written = other
+                        .methods
+                        .iter()
+                        .any(|method| method.source == candidate.source);
+                    !other.broken
+                        && (info.global || other.global || info.unit == other.unit)
+                        && info.bounded.fits(&other.bounded)
+                        && !(written && other.bounded.same_as(&info.bounded))
+                });
+                let Some(candidate) = clash else {
+                    continue;
+                };
+                let other = &self.impls[candidate.index];
+                let (at, label) = other
+                    .methods
+                    .iter()
+                    .find(|method| method.source == candidate.source)
+                    .map_or(
+                        (other.span, "this `impl` gives its trait's default of it"),
+                        |method| (method.span, "the method is here"),
+                    );
+                found.push((name.clone(), span, info.ty.clone(), at, label));
+            }
+        }
+        for (name, span, ty, at, label) in found {
+            self.report(
+                Diagnostic::error(
+                    format!(
+                        "{} is both a static member of `{ty}` and a method its values have",
+                        quoted(&name)
+                    ),
+                    span,
+                )
+                .with_label(at, label)
+                .with_note("a type's static members and its methods share one set of names, since both are reached through the type"),
+            );
+        }
+    }
+
+    /// Warns of each method of an `impl` without a trait that a field
+    /// hides on every value of its type, as `fn keys` in `impl Row` with
+    /// `type Row = { keys: Int }`: after a dot, the field wins, so it is
+    /// reached only through its type.
+    fn warn_methods_hidden_by_fields(&mut self) {
+        let mut found: Vec<(Arc<str>, Span, Ty)> = Vec::new();
+        for info in self.impls.iter() {
+            if info.prelude || info.broken || info.trait_def.is_some() || !info.kind.is_written() {
+                continue;
+            }
+            for method in info.methods.iter().filter(|method| !method.is_static) {
+                if let Naming::All = naming(&info.bounded, &method.name) {
+                    found.push((method.name.clone(), method.span, info.ty.clone()));
+                }
+            }
+        }
+        for (name, span, ty) in found {
+            let shown = name::display(&name);
+            self.report(
+                Diagnostic::warning(
+                    format!(
+                        "every value of `{ty}` has a field {}, which hides this method after a dot",
+                        quoted(&name)
+                    ),
+                    span,
+                )
+                .with_note("after a dot, a field wins over a method of the same name")
+                .with_help(format!(
+                    "call it through its type, as in `{ty}.{shown}(value)`"
+                )),
+            );
+        }
+    }
+
+    /// Warns, at `span`, where the member `member` of `family`, an enum
+    /// bounded by a trait, is declared or made, of each field its type,
+    /// `payload`, has with the name of one of the trait's members: after a
+    /// dot, the field hides the method.
+    pub(crate) fn warn_fields_hiding_trait_members(
+        &mut self,
+        family: &Arc<TypeDef>,
+        member: &str,
+        payload: &Ty,
+        span: Span,
+    ) {
+        let Some(trait_def) = self.enum_traits.get(family.id()).cloned() else {
+            return;
+        };
+        let names: Vec<Arc<str>> = self.traits[trait_def.id()]
+            .members
+            .iter()
+            .map(|member| member.name.clone())
+            .collect();
+        let family_shown = shown_name(&family.name);
+        for name in names {
+            if let Naming::All = naming(payload, &name) {
+                self.report(
+                    Diagnostic::warning(
+                        format!(
+                            "the field {} of `{member}` hides `{family_shown}`'s method {} after a dot",
+                            quoted(&name),
+                            quoted(&name)
+                        ),
+                        span,
+                    )
+                    .with_note("after a dot, a field wins over a method of the same name")
+                    .with_help(format!(
+                        "`{family_shown}.{}(value)` calls the method",
+                        name::display(&name)
+                    )),
+                );
+            }
+        }
     }
 
     /// Reports `impl`s of one trait that both apply to some value, and
@@ -1691,6 +1825,8 @@ impl Checker<'_> {
         let Some(trait_def) = self.enum_traits.get(family.id()).cloned() else {
             return;
         };
+        let ty = Ty::Named(Arc::new(NamedTy::new(member.clone(), Vec::new())));
+        self.warn_fields_hiding_trait_members(family, &shown_name(&member.name), &ty, span);
         let required: Vec<(Arc<str>, String)> = self.traits[trait_def.id()]
             .members
             .iter()
@@ -1705,7 +1841,6 @@ impl Checker<'_> {
         if required.is_empty() {
             return;
         }
-        let ty = Ty::Named(Arc::new(NamedTy::new(member.clone(), Vec::new())));
         let implemented = self.impls.iter().any(|info| {
             info.kind.is_written()
                 && info
