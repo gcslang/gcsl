@@ -98,6 +98,11 @@ impl Checker<'_> {
                         continue;
                     }
                     let at = self.span(value.syntax());
+                    // An argument wrapped as a thunk is a lambda too.
+                    if self.wraps(&param.ty, &value, at) {
+                        lambdas.push(index);
+                        continue;
+                    }
                     let typed = self.arg_value(arg, None);
                     unify(&param.ty, &typed.ty, vars, &mut found, at);
                     checked.push((value.syntax().text_range(), typed, param.ty.clone(), at));
@@ -182,7 +187,11 @@ impl Checker<'_> {
                             };
                             (typed, at)
                         }
-                        _ => (Typed::ERROR, span),
+                        Some(value) => {
+                            let at = self.span(value.syntax());
+                            (self.wrap(&value, &expected, at, call_only).0, at)
+                        }
+                        None => (Typed::ERROR, span),
                     }
                 }
                 Given::Block(block) => {

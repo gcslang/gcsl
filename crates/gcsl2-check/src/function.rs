@@ -2191,6 +2191,7 @@ impl Checker<'_> {
                             .clone()
                             .flatten()
                             .or_else(|| Some(Throws::nothing())),
+                        thunk: false,
                     })),
                 };
             } else if let Some(def) = spec.def {
@@ -2341,6 +2342,7 @@ impl Checker<'_> {
             result: result.clone(),
             ordered,
             throws: Some(throws),
+            thunk: false,
         });
 
         let mut plan = context.plan;
@@ -3847,7 +3849,7 @@ impl Checker<'_> {
         match given {
             Given::Nothing => (None, true, true),
             Given::One(arg) => {
-                let (typed, span) = match &arg {
+                let (typed, span, wrapped) = match &arg {
                     Arg::Spread(spread) => {
                         // One item of a tuple: spreading a tuple gives each
                         // of its items to a parameter of its own.
@@ -3860,7 +3862,18 @@ impl Checker<'_> {
                             Arg::Named(named) => named.value(),
                             Arg::Spread(_) => None,
                         };
+                        let wrapped = value
+                            .as_ref()
+                            .is_some_and(|value| self.wraps(&param.ty, value, span));
                         let typed = match value.as_ref().map(unparenthesized) {
+                            Some(value) if wrapped => {
+                                let (typed, carried) =
+                                    self.wrap(&value, &param.ty, span, call_only);
+                                if !carried.is_empty() {
+                                    *state = StateArg::Changes(carried);
+                                }
+                                typed
+                            }
                             Some(Expr::Lambda(lambda)) if call_only => match lambda_body(&lambda) {
                                 Some(body) => {
                                     let span = self.span(lambda.syntax());
@@ -3898,7 +3911,7 @@ impl Checker<'_> {
                                 self.settle(typed, &param.ty, span)
                             }
                         };
-                        (typed, span)
+                        (typed, span, wrapped)
                     }
                 };
                 let param_binding = match &arg {
@@ -3913,7 +3926,11 @@ impl Checker<'_> {
                     Some(binding) => crate::failure::GivenArg::Param(binding),
                     None => crate::failure::GivenArg::Value(typed.ty.clone()),
                 });
-                let fine = self.check_arg(param, &typed, &arg, span);
+                let fine = if wrapped {
+                    self.check_wrapped(param, &typed, span)
+                } else {
+                    self.check_arg(param, &typed, &arg, span)
+                };
                 let typed = if fine {
                     self.at_call(typed, &param.ty, span)
                 } else {
@@ -3959,8 +3976,11 @@ impl Checker<'_> {
                     }
                 };
                 self.last_given = Some(crate::failure::GivenArg::Value(typed.ty.clone()));
+                let thunk = matches!(&param.ty, Ty::Function(function) if function.thunk);
                 let fine = if typed.ty.fits_converting(&param.ty) {
                     true
+                } else if thunk && block.params().is_none() {
+                    self.check_wrapped(param, &typed, span)
                 } else {
                     if typed.ty != Ty::Error {
                         self.report(Diagnostic::error(
@@ -4020,12 +4040,31 @@ impl Checker<'_> {
                             }
                         }
                         _ => {
-                            let typed = self.arg_value(arg, Some(&param.ty));
-                            let typed = self.settle(typed, &param.ty, span);
-                            if !self.check_arg(&item_param, &typed, arg, span) {
+                            let value = match arg {
+                                Arg::Positional(expr) => Some(expr.clone()),
+                                Arg::Named(named) => named.value(),
+                                Arg::Spread(_) => None,
+                            };
+                            let wrapped = value
+                                .as_ref()
+                                .is_some_and(|value| self.wraps(&param.ty, value, span));
+                            let checked = match value.as_ref().map(unparenthesized) {
+                                Some(value) if wrapped => {
+                                    let typed = self.wrap(&value, &param.ty, span, false).0;
+                                    self.check_wrapped(&item_param, &typed, span)
+                                        .then_some(typed)
+                                }
+                                _ => {
+                                    let typed = self.arg_value(arg, Some(&param.ty));
+                                    let typed = self.settle(typed, &param.ty, span);
+                                    self.check_arg(&item_param, &typed, arg, span)
+                                        .then_some(typed)
+                                }
+                            };
+                            let Some(typed) = checked else {
                                 fine = false;
                                 continue;
-                            }
+                            };
                             let typed = self.at_call(typed, &param.ty, span);
                             match typed.node {
                                 Some(node) => {
@@ -4133,6 +4172,134 @@ impl Checker<'_> {
         {
             param.2 = Some(wanted.widen());
         }
+    }
+
+    /// Whether the argument `value`, written at `span` and given to a
+    /// parameter of type `param`, is wrapped: whether `param` was written
+    /// `Thunk<R>`, and `value` is not a thunk already, a callable that
+    /// takes no arguments, which is passed as it is. A lambda never is
+    /// wrapped. An expression that could give a callable is checked on
+    /// trial, as the body of a lambda, to find out without changing
+    /// anything; one that cannot is wrapped without.
+    pub(crate) fn wraps(&mut self, param: &Ty, value: &Expr, span: Span) -> bool {
+        if !matches!(param, Ty::Function(function) if function.thunk) {
+            return false;
+        }
+        // A generic call checked it already, having found it is not.
+        let range = value.syntax().text_range();
+        if self.prechecked.iter().any(|(checked, _)| *checked == range) {
+            return false;
+        }
+        let value = unparenthesized(value);
+        let takes_nothing = |ty: &Ty| {
+            matches!(ty.unfold(), Ty::Function(given)
+                if given.params.iter().all(|param| param.default || param.rest))
+        };
+        // A name's type is known without checking it, unless it is a
+        // definition not checked yet.
+        if let Expr::Name(name) = &value
+            && let Some((id, _)) = name.text().and_then(|text| self.scopes.lookup(&text))
+            && self.scopes.bindings[id.0].current.ty != Ty::Error
+        {
+            return !takes_nothing(&self.scopes.bindings[id.0].current.ty.clone());
+        }
+        match &value {
+            Expr::Lambda(_) => false,
+            Expr::Name(_)
+            | Expr::Field(_)
+            | Expr::Call(_)
+            | Expr::Index(_)
+            | Expr::If(_)
+            | Expr::Match(_)
+            | Expr::Try(_)
+            | Expr::Generic(_)
+            | Expr::Path(_)
+            | Expr::Ascribe(_)
+            | Expr::Block(_) => {
+                // In place, so that a call-only parameter read in it is
+                // read as it would be where it is written.
+                let checkpoint = self.checkpoint();
+                let (typed, _) =
+                    self.lambda_from(None, BodySyntax::Expr(value.clone()), None, span, true);
+                self.restore(checkpoint);
+                let Ty::Function(wrapper) = &typed.ty else {
+                    return true;
+                };
+                !takes_nothing(&wrapper.result)
+            }
+            _ => true,
+        }
+    }
+
+    /// `value`, written at `span`, wrapped to be given to a parameter of
+    /// the thunk type `param`: the body of a lambda with no parameters,
+    /// which runs it each time it is called. It runs in place if the
+    /// parameter is `call_only`, and can change the bindings around it,
+    /// which are returned with their types after it, as a lambda's are.
+    pub(crate) fn wrap(
+        &mut self,
+        value: &Expr,
+        param: &Ty,
+        span: Span,
+        call_only: bool,
+    ) -> (Typed, Vec<(BindingId, Ty)>) {
+        self.lambda_from(
+            None,
+            BodySyntax::Expr(value.clone()),
+            Some(param),
+            span,
+            call_only,
+        )
+    }
+
+    /// Checks that a wrapped argument, `typed`, at `span`, fits `param`,
+    /// a parameter of a thunk type, saying what is wrong in terms of the
+    /// expression written rather than of the lambda it became. Returns
+    /// whether it is right.
+    pub(crate) fn check_wrapped(&mut self, param: &ParamTy, typed: &Typed, span: Span) -> bool {
+        if typed.ty == Ty::Error {
+            return false;
+        }
+        if typed.ty.fits_converting(&param.ty) {
+            return true;
+        }
+        let Ty::Function(wanted) = &param.ty else {
+            unreachable!("only an argument to a thunk is wrapped");
+        };
+        let (given, ordered) = match &typed.ty {
+            Ty::Function(given) => (given.result.clone(), given.ordered),
+            other => (other.clone(), false),
+        };
+        let diagnostic = if ordered && given.fits_converting(&wanted.result) {
+            Diagnostic::error(
+                format!(
+                    "this is ordered, but {} is `{}`, which takes only unordered code",
+                    param_name(param, 0),
+                    param.ty
+                ),
+                span,
+            )
+            .with_help(format!(
+                "a parameter that takes ordered code is written `() -> {}`",
+                wanted.result
+            ))
+        } else {
+            Diagnostic::error(
+                format!(
+                    "this is {}, but {} is `{}`",
+                    given.with_article(),
+                    param_name(param, 0),
+                    param.ty
+                ),
+                span,
+            )
+            .with_primary_label(format!("this is {}", given.with_article()))
+        };
+        let diagnostic = diagnostic.with_note(
+            "an argument given to a `Thunk` parameter is not computed where it is written: it runs each time the thunk is called",
+        );
+        self.report(self.blame(diagnostic, &[span]));
+        false
     }
 
     /// Checks that an argument, `typed`, written as `arg` at `span`, fits

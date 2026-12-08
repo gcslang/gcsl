@@ -1,0 +1,33 @@
+---
+source: crates/gcsl2/tests/thunks.rs
+expression: "failure(\"fn safe(value: Int): Int { try value catch 0 }\\nsafe(1 // 0)\")"
+---
+warning: this `try` is around code that cannot fail
+  ╭▸ input:1:28
+  │
+1 │ fn safe(value: Int): Int { try value catch 0 }
+  │                            ━━━
+  │
+  ╰ note: nothing in it can throw, so its `catch` never runs
+
+error: division by zero
+  ╭▸ input:2:11
+  │
+2 │ safe(1 // 0)
+  │           ━ this is zero
+  ╰╴
+note: needed by this
+  ╭▸ input:1:9
+  │
+1 │ fn safe(value: Int): Int { try value catch 0 }
+  ╰╴        ──────────
+note: needed by this
+  ╭▸ input:1:32
+  │
+1 │ fn safe(value: Int): Int { try value catch 0 }
+  ╰╴                               ─────
+note: in this call
+  ╭▸ input:2:1
+  │
+2 │ safe(1 // 0)
+  ╰╴────────────

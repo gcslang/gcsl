@@ -1066,6 +1066,7 @@ impl Checker<'_> {
                     result: result?,
                     ordered: callable.is_ordered(),
                     throws: throws?,
+                    thunk: false,
                 })))
             }
             TypeExpr::Escaping(escaping) => {

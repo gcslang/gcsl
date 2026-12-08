@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/thunks.rs
+expression: "failure(\"fn run(body: Thunk<{}>): {} { body() }\\nrun(print(1))\")"
+---
+error: this is ordered, but it is given to a `Thunk<{}>` parameter, which takes only unordered code
+  ╭▸ input:2:5
+  │
+2 │ run(print(1))
+  │     ━━━━━━━━
+  │     │
+  │     this is not computed where it is written: it runs each time the thunk is called
+  │
+  ╰ help: a parameter that takes ordered code is written `() -> {}`

@@ -36,7 +36,7 @@ use gcsl2_syntax::name;
 use crate::block::{BindingId, BindingInfo};
 use crate::expr::quoted;
 use crate::suggest::similar;
-use crate::ty::{DeclId, DefKind, NamedTy, Role, TypeDef, TypeVar};
+use crate::ty::{DeclId, DefKind, FnTy, NamedTy, Role, TypeDef, TypeVar};
 use crate::{Checker, Ty, Typed};
 
 /// What a binding that names a type names.
@@ -50,6 +50,9 @@ pub(crate) enum TypeBinding {
     List,
     /// `Type`, which can take the type its values fit inside.
     Type,
+    /// `Thunk`, which takes the type of its result: `Thunk<R>` is
+    /// `(): R`, written as a thunk.
+    Thunk,
     /// A declared type.
     Decl(Arc<TypeDef>),
 }
@@ -124,8 +127,8 @@ pub(crate) struct PendingTypes {
 }
 
 /// The built-in types, by name.
-const BUILTINS: [&str; 10] = [
-    "Int", "Float", "Bool", "String", "None", "Any", "Never", "List", "Type", "Range",
+const BUILTINS: [&str; 11] = [
+    "Int", "Float", "Bool", "String", "None", "Any", "Never", "List", "Type", "Range", "Thunk",
 ];
 
 impl Checker<'_> {
@@ -147,6 +150,7 @@ impl Checker<'_> {
                 "Never" => TypeBinding::Plain(Ty::Never),
                 "Range" => TypeBinding::Plain(Ty::Range),
                 "List" => TypeBinding::List,
+                "Thunk" => TypeBinding::Thunk,
                 _ => TypeBinding::Type,
             };
             let span = Span::new(prelude, gcsl2_diagnostics::TextRange::default());
@@ -192,6 +196,7 @@ impl Checker<'_> {
             ))),
             TypeBinding::List
             | TypeBinding::Type
+            | TypeBinding::Thunk
             | TypeBinding::Decl(_)
             | TypeBinding::StaticParameter => Ty::Error,
         };
@@ -838,6 +843,17 @@ impl Checker<'_> {
         }
     }
 
+    /// Reports `Thunk`, at `span`, written without the type of its result.
+    pub(crate) fn thunk_needs_result(&mut self, span: Span) {
+        self.report(
+            Diagnostic::error("`Thunk` needs the type of its result", span).with_suggestion(
+                "for a thunk that gives anything, write `Thunk<Any>`",
+                span,
+                "Thunk<Any>",
+            ),
+        );
+    }
+
     /// The type binding `id`, named `name` and written at `span`, names;
     /// `None` if it names none, which is reported if `report` is set.
     fn binding_type(&mut self, id: BindingId, text: &str, span: Span, report: bool) -> Option<Ty> {
@@ -861,6 +877,12 @@ impl Checker<'_> {
                                 "List<Any>",
                             ),
                     );
+                }
+                None
+            }
+            Some(TypeBinding::Thunk) => {
+                if report {
+                    self.thunk_needs_result(span);
                 }
                 None
             }
@@ -1039,7 +1061,7 @@ impl Checker<'_> {
         self.scopes.bindings[id.0].read = true;
         let binding = self.scopes.bindings[id.0].ty_binding.clone();
         let wanted = match &binding {
-            Some(TypeBinding::List | TypeBinding::Type) => 1,
+            Some(TypeBinding::List | TypeBinding::Type | TypeBinding::Thunk) => 1,
             Some(TypeBinding::Decl(def)) if !def.params.is_empty() => def.params.len(),
             Some(TypeBinding::StaticParameter) => {
                 if report {
@@ -1088,6 +1110,9 @@ impl Checker<'_> {
         match binding {
             Some(TypeBinding::List) => Some(Ty::List(Arc::new(checked[0].clone()))),
             Some(TypeBinding::Type) => Some(Ty::Type(Arc::new(checked[0].clone()))),
+            Some(TypeBinding::Thunk) => {
+                Some(Ty::Function(Arc::new(FnTy::thunk(checked[0].clone()))))
+            }
             Some(TypeBinding::Decl(def)) => {
                 let map: HashMap<DeclId, Ty> = def
                     .params
@@ -1766,7 +1791,7 @@ impl Checker<'_> {
     fn unknown_type(&mut self, name: &str, span: Span) {
         let mut diagnostic = Diagnostic::error(format!("there is no type {}", quoted(name)), span)
             .with_note(
-                "the built-in types are `Int`, `Float`, `Bool`, `String`, `None`, `Any`, `Never`, `Range`, `List<T>` and `Type<T>`",
+                "the built-in types are `Int`, `Float`, `Bool`, `String`, `None`, `Any`, `Never`, `Range`, `List<T>`, `Type<T>` and `Thunk<R>`",
             );
         let names: Vec<String> = self
             .scopes
