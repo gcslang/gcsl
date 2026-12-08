@@ -949,12 +949,13 @@ fn a_directory_whose_object_would_hold_itself() {
 
 /// A wrong definition has the type and the signature it would have if it
 /// were answered alone, where the program checks it in place: one that
-/// reads a value of its own directory, which has no answer, and those in
+/// reads a value of its own directory, which has no answer, those in
 /// cycles through a directory's object, which the engine finds and none of
-/// which has an answer. The same on many threads.
+/// which has an answer, and one a value of its directory needs, through
+/// the directory's object. The same on many threads.
 #[test]
 fn a_wrong_definition_checked_in_place_has_its_type() {
-    let modules: [(&[(&str, &str)], &str); 3] = [
+    let modules: [(&[(&str, &str)], &str); 4] = [
         (
             &[(
                 MOD,
@@ -982,6 +983,16 @@ fn a_wrong_definition_checked_in_place_has_its_type() {
                 ),
             ],
             "/proj/lib/deep/a.gcsl",
+        ),
+        (
+            &[
+                (MOD, ""),
+                (
+                    "/proj/lib/a.gcsl",
+                    "import lib\nfn f(): Int { lib.v + 1 }\nv = f()",
+                ),
+            ],
+            "/proj/lib/a.gcsl",
         ),
     ];
     let threads = Threads(AtomicUsize::new(0));
@@ -1539,6 +1550,31 @@ fn analyses_on_many_threads_are_the_same_as_on_one() {
         assert_eq!(first, expected);
         assert_eq!(second, expected);
     }
+}
+
+/// A top-level definition's `this` is its directory's object, of the
+/// fields made before it, as in an object block, whether the definition
+/// could be answered alone or not: `this.x` reads `x`, and one that does
+/// not use `this` has no type for it, whether checked in place, as `g`,
+/// which reads `v`, is, or answered, as `h` is.
+#[test]
+fn this_in_a_top_level_definition_is_its_directory_answered_or_not() {
+    let a = clean(&[(
+        MOD,
+        "x = 1\nv = 2\nfn f(): Int { this.x }\nfn g(): Int { v }\nfn h(): Int { 1 }\ny = f() + g() + h()",
+    )]);
+    let this = |name: &str| {
+        let at = a.find(MOD, &format!("fn {name}"), name);
+        let (_, symbol) = a
+            .analysis
+            .symbols()
+            .find(|(_, symbol)| &*symbol.name == "this" && symbol.declared == [at])
+            .unwrap_or_else(|| panic!("no `this` of `{name}`"));
+        symbol.ty.as_ref().map(|ty| ty.full.to_string())
+    };
+    assert_eq!(this("f").as_deref(), Some("{ x: Int; v: Int }"));
+    assert_eq!(this("g"), None);
+    assert_eq!(this("h"), None);
 }
 
 /// Definitions in two cycles that share a definition, across directories,

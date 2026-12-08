@@ -209,8 +209,9 @@ fn typed(asked: &Asked, completions: &Completions) -> String {
 /// `this` is offered where it can be written, in a definition called on
 /// an object, with the object's type: a method of an `impl`, a definition
 /// in an object block, as one at the top level of a directory's file is,
-/// and a lambda in either. A definition that is not called on one has
-/// none, even inside one that is.
+/// whose type is known once `this` is used, and a lambda in either. A
+/// definition that is not called on one has none, even inside one that
+/// is.
 #[test]
 fn this_is_offered_in_a_definition_called_on_an_object() {
     let method = "type Square = { side: Int }
@@ -230,13 +231,25 @@ impl Square {
         "{}",
         object.diagnostics()
     );
+    // A directory's object, of the fields made before the definition, has
+    // its type once `this` is used, which checks the definition in place.
     let directory = one("fn top(): Int { ‸ }");
     assert_eq!(
         named(&directory.completions(), "this")
             .ty
             .as_ref()
             .map(|ty| &*ty.full),
-        Some("{}")
+        None
+    );
+    let directory = one("x = 1\nfn top(): Int { this.‸ }");
+    assert_eq!(
+        named(&directory.completions(), "x")
+            .ty
+            .as_ref()
+            .map(|ty| &*ty.full),
+        Some("Int"),
+        "{}",
+        directory.diagnostics()
     );
     for (text, why) in [
         (

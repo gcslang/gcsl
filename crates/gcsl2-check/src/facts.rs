@@ -1384,16 +1384,21 @@ impl Checker<'_> {
     /// its own, a parameter declared at the definition's name.
     pub(crate) fn note_this(&mut self, span: Span, def: DefId, ty: &Ty) {
         let key = self.this_key(def);
+        let fact = self.this_fact(def, ty);
         let Some((recorder, owner)) = self.recording() else {
             return;
         };
-        if recorder.keyed.contains_key(&key) {
+        if let Some((known, _)) = recorder.keyed.get_mut(&key) {
+            // A directory's object, recorded without its type until used.
+            if known.ty.is_none() {
+                known.ty = fact.ty;
+                known.type_definition = fact.type_definition;
+            }
             recorder
                 .occurrences
                 .insert(span, (Target::Key(key), Access::Read, owner));
             return;
         }
-        let fact = self.this_fact(def, ty);
         self.note_keyed(span, fact);
     }
 
@@ -1412,7 +1417,19 @@ impl Checker<'_> {
         let Some(index) = self.scopes.scopes.last().and_then(|scope| scope.record) else {
             return;
         };
-        let fact = ty.map(|ty| self.this_fact(def, ty));
+        let mut fact = ty.map(|ty| self.this_fact(def, ty));
+        // A top-level definition's `this` is its directory's object, of the
+        // fields made before it, which checking it alone does not know, and
+        // checking it in place does: so its type is recorded where `this`
+        // is used, which checks the definition in place, and the analysis
+        // does not depend on whether the definition was answered.
+        if self.defs[def.0].is_top_level()
+            && self.defs[def.0].owner.is_none()
+            && let Some(fact) = &mut fact
+        {
+            fact.ty = None;
+            fact.type_definition = None;
+        }
         if let Some((recorder, owner)) = self.recording() {
             let key = fact.map(|fact| {
                 let key = fact.key.clone();
