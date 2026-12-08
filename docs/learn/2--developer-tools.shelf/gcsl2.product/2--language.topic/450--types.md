@@ -162,6 +162,23 @@ points    # [{ x = 1.0 }, { x = 2.5 }]
 An object given a union of object types takes the fields of the member it
 has the most fields of.
 
+### Optional fields
+
+A field written `name?: Type` might be missing. An object fits whether or
+not it has the field, and reading it gives an optional value:
+
+```gcsl
+type Server = { name: String; port?: Int }
+let plain: Server = { name = "a" }
+let tuned: Server = { name = "b"; port = 8080 }
+[plain.port ?? 80, tuned.port ?? 80]    # [80, 8080]
+```
+
+A field with a key that isn't a name is written the same way, as in
+`[443]?: String`. The checker shows the fields it knows might be missing
+this way too: a spread of a union of objects, `filter`, `pick` given a key
+not known while checking, and `group` make them.
+
 ### Types for other fields
 
 An object type can give a type to the fields it doesn't list: a key type
@@ -172,12 +189,13 @@ hold fields whose keys are worked out while the program runs:
 ```gcsl
 let mut squares: { [Int]: Int } = {}
 for i in 1..4 { squares := { ...squares; [i] = i * i } }
-[squares, squares[3], squares[9]]    # [{ [1] = 1; [2] = 4; [3] = 9 }, 9, none]
+[squares, squares[3], squares.get(9)]    # [{ [1] = 1; [2] = 4; [3] = 9 }, 9, none]
 ```
 
-A field the type doesn't list might be missing, so reading one gives an
-optional value, as `squares[9]` does. A field it does list is read as
-usual:
+A field the type doesn't list might be missing. Reading one with `[…]`
+throws `Error::KeyNotFound` if it is, as reading past the end of a list
+does; `get` gives `none` instead, and so does a read with a dot. A field
+the type does list is read as usual:
 
 ```gcsl
 let scores: { best: Int; [String]: Int } = { best = 3; zlib = 1 }

@@ -173,6 +173,11 @@ for every object is reached through it when a field of the same name hides
 it, as in `Object.describe(package)`. See
 [Objects](~gcsl2/language/objects#methods-and-fields).
 
+The prelude's file `objects.gcsl` gives every object its methods, such as
+`keys`, `get` and `merge`, and every iterable `group`, `keyed` and
+`toObject`. See [the methods of every
+object](~gcsl2/language/objects#the-methods-of-every-object).
+
 ## The prelude is a module
 
 The prelude is an ordinary module of GCSL 2 files, which can import like
