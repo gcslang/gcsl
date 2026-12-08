@@ -298,14 +298,15 @@ impl Head {
     ///
     /// An argument asked for that holds a type parameter, as inside a
     /// generic function, keeps a head whose argument may share values
-    /// with it, the parameter taken as its bound: a value of the head's
-    /// type can be given there.
+    /// with it, the parameter taken as any value: a value of the head's
+    /// type can be given there. Its bound is not followed, since it can
+    /// name this trait, as `T: Add<T, T>` does, whose meaning this is.
     pub(crate) fn kept(&self, args: &[Ty], variance: &[Variance]) -> Option<Ty> {
         let map = self.instance(args);
         for ((pattern, arg), variance) in self.args.iter().zip(args).zip(variance) {
             let mine = pattern.substitute(&map);
             let kept = if arg.holds_var() {
-                crate::traits::may_overlap(&mine, arg)
+                crate::traits::may_overlap(&mine, &arg.vars_as_any())
             } else {
                 variance.fits(&mine, arg)
             };
@@ -328,15 +329,16 @@ pub(crate) struct TraitShape {
 /// Finds in `arg` the types the parameters among `vars` that `pattern`
 /// holds are given, where `pattern` names them directly or inside a list,
 /// a tuple or a named type's arguments; the first found for each is kept.
+/// It reads `arg` as written, without unfolding it, since a type parameter
+/// in it can be bounded by the trait whose meaning this works out.
 fn bind(pattern: &Ty, arg: &Ty, vars: &[Arc<TypeVar>], map: &mut HashMap<DeclId, Ty>) {
     match (pattern, arg) {
         (Ty::Var(var), _) if vars.iter().any(|known| known.id == var.id) => {
             map.entry(var.id.clone()).or_insert_with(|| arg.clone());
         }
-        (Ty::List(mine), _) => {
-            if let Some(theirs) = arg.as_list() {
-                bind(mine, &theirs, vars, map);
-            }
+        (Ty::List(mine), Ty::List(theirs)) => bind(mine, theirs, vars, map),
+        (Ty::List(mine), Ty::Tuple(items)) => {
+            bind(mine, &Ty::union(items.iter().cloned()), vars, map);
         }
         (Ty::Tuple(mine), Ty::Tuple(theirs)) if mine.len() == theirs.len() => {
             for (mine, theirs) in mine.iter().zip(theirs.iter()) {
@@ -1616,6 +1618,51 @@ impl Ty {
             Ty::Type(inner) => Ty::Type(Arc::new(each(inner))),
             Ty::Exact(inner) => Ty::Exact(Arc::new(each(inner))),
             _ => self.clone(),
+        }
+    }
+
+    /// This type with each type parameter in it, but in a declared type's
+    /// meaning, replaced by `Any`.
+    pub(crate) fn vars_as_any(&self) -> Ty {
+        let mut vars: Vec<DeclId> = Vec::new();
+        self.each_var(&mut |var| {
+            if !vars.contains(&var.id) {
+                vars.push(var.id.clone());
+            }
+        });
+        let map: HashMap<DeclId, Ty> = vars.into_iter().map(|id| (id, Ty::Any)).collect();
+        self.substitute(&map)
+    }
+
+    /// Calls `found` with each type parameter this type holds, anywhere in
+    /// it but a declared type's meaning.
+    fn each_var(&self, found: &mut dyn FnMut(&Arc<TypeVar>)) {
+        match self {
+            Ty::Var(var) => found(var),
+            Ty::Named(named) => named.args.iter().for_each(|arg| arg.each_var(found)),
+            Ty::List(inner) | Ty::Type(inner) | Ty::Exact(inner) => inner.each_var(found),
+            Ty::Tuple(items) | Ty::Union(items) => {
+                items.iter().for_each(|item| item.each_var(found))
+            }
+            Ty::Object(object) => {
+                for (_, ty) in object.fields.iter() {
+                    ty.each_var(found);
+                }
+                for spread in object.spreads.iter() {
+                    spread.each_var(found);
+                }
+                for (key, ty) in object.keyed.iter().chain(&object.rests) {
+                    key.each_var(found);
+                    ty.each_var(found);
+                }
+            }
+            Ty::Function(function) => {
+                for param in &function.params {
+                    param.ty.each_var(found);
+                }
+                function.result.each_var(found);
+            }
+            _ => {}
         }
     }
 

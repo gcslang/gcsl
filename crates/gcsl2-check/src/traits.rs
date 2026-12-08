@@ -351,6 +351,9 @@ pub(crate) struct Overload {
     object: Operand,
     name: Arc<str>,
     candidates: Vec<Candidate>,
+    /// The type of the trait's member the object's type has, if the
+    /// object's type is the trait, or is bounded by it: the call's type.
+    ty: Option<Arc<FnTy>>,
 }
 
 /// An overload set at its call: the method's object and name, its
@@ -2178,7 +2181,7 @@ impl Checker<'_> {
         match lookup {
             Lookup::None => self.read_field(object, name, name_ref, span),
             Lookup::Found(candidates) if self.has_overload(&candidates) => {
-                self.overloaded(object, name, candidates, span)
+                self.overloaded(object, name, candidates, None, span)
             }
             Lookup::Found(candidates) => {
                 // One method found while checking, not while running.
@@ -2279,7 +2282,7 @@ impl Checker<'_> {
         });
         match lookup {
             Lookup::Found(candidates) if self.has_overload(&candidates) => {
-                self.overloaded(object, name, candidates, span)
+                self.overloaded(object, name, candidates, Some(ty), span)
             }
             Lookup::Found(candidates) => {
                 self.method_value_typed(object, name, &candidates, Some(ty), span)
@@ -2981,13 +2984,15 @@ impl Checker<'_> {
 
     /// The method `name` of `object`, read at `span`, whose `candidates`
     /// are an overload set: kept for the call that reads it, which chooses
-    /// among them. Read without a call, it is an error, since nothing
+    /// among them, of type `ty` if it is a trait's member the object's
+    /// type has. Read without a call, it is an error, since nothing
     /// chooses.
     fn overloaded(
         &mut self,
         object: &Operand,
         name: &str,
         candidates: Vec<Candidate>,
+        ty: Option<Arc<FnTy>>,
         span: Span,
     ) -> Option<Typed> {
         if self.method_callee != Some(span) {
@@ -3014,6 +3019,7 @@ impl Checker<'_> {
                 object: object.clone(),
                 name: name.into(),
                 candidates,
+                ty,
             },
         );
         Some(Typed::new(self.add(NodeKind::Unreachable, span), Ty::Error))
@@ -3045,6 +3051,7 @@ impl Checker<'_> {
             object,
             name,
             candidates,
+            ty: trait_ty,
         } = overload;
         // The candidates by the type of value they are for, in order: the
         // value's type chooses a group, and the arguments a method in it.
@@ -3153,7 +3160,15 @@ impl Checker<'_> {
         } else {
             self.choose_by_receiver(&set, &groups, &given, span)
         };
-        let callee = callee.unwrap_or(Typed::ERROR);
+        // A trait's member the object's type has is of the type the trait
+        // gives it, whichever method is found.
+        let callee = match (callee, trait_ty) {
+            (Some(callee), Some(ty)) => Typed {
+                node: callee.node,
+                ty: Ty::Function(ty),
+            },
+            (callee, _) => callee.unwrap_or(Typed::ERROR),
+        };
         self.call_value(callee, callee_span, args, trailing, None, None, span)
     }
 
@@ -3299,12 +3314,14 @@ impl Checker<'_> {
             return None;
         };
         // One argument whose type spans several: each of its members must
-        // fit one.
+        // fit one. A type parameter's values are any its bound allows,
+        // which the trait the object's type is bounded by makes fit, so its
+        // value chooses among every method that may take it.
         let members: Vec<Ty> = ty.members().to_vec();
         let lacking = members
             .iter()
             .any(|member| group.iter().all(|&index| !takes(index, *at, member)));
-        if members.is_empty() || lacking {
+        if !ty.holds_var() && (members.is_empty() || lacking) {
             self.report_no_overload(&shown, &picked, ty, *arg_span);
             return None;
         }
@@ -3339,7 +3356,7 @@ impl Checker<'_> {
             let Some(param) = function.params.get(at) else {
                 continue;
             };
-            if !may_overlap(ty, &param.ty) {
+            if !may_overlap(&ty.vars_as_any(), &param.ty) {
                 continue;
             }
             match arms.iter_mut().find(|(taken, _)| taken.same_as(&param.ty)) {

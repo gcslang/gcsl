@@ -610,6 +610,23 @@ let n = Node<Int>{ value = 1; next = Node<Int>{ value = 2; next = none } }
     )]);
 }
 
+/// A type parameter bounded by a trait whose arguments name it, as `T:
+/// Plus<T, T>`: its meaning is worked out without following the bound back
+/// into itself, and a call inside the generic function chooses by the
+/// values of the object and the argument while the program runs.
+#[test]
+fn a_type_parameter_bounded_by_a_trait_that_names_it() {
+    values(&[(
+        "type Plus<Other, Result> = trait { fn plus(other: Other): Result }
+impl Plus<Int, Int> for Int { fn plus(other: Int): Int { this + other } }
+impl Plus<Float, Float> for Int { fn plus(other: Float): Float { this + other } }
+impl Plus<String, String> for String { fn plus(other: String): String { this + other } }
+fn sum<T: Plus<T, T>>(a: T, b: T): T { a.plus(b) }
+[sum(1, 2), sum(\"x\", \"y\")]",
+        "[3, \"xy\"]",
+    )]);
+}
+
 #[test]
 fn this_in_an_impl_for_a_distinct_type_fits_the_type() {
     values(&[(
