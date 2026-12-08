@@ -128,10 +128,10 @@ pub fn rebuild(text: &str, prepared: &[u8]) -> Parse {
     for _ in 0..node_count {
         let kind = kind(next());
         let count = next();
-        let children: Vec<usize> = (0..count).map(|_| next()).collect();
         let node = GreenNode::new(
             kind,
-            children.into_iter().map(|child| {
+            (0..count).map(|_| {
+                let child = next();
                 if child & 1 == 1 {
                     NodeOrToken::Node(nodes[child >> 1].clone())
                 } else {
