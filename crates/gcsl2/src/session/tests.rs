@@ -809,6 +809,54 @@ fn a_session_that_numbers_files_in_another_order_gives_the_same() {
     assert_eq!(mine.canonical(&session.sources()), once.canonical(&sources));
 }
 
+/// A file with an effect at its top level, mentioned by two files that a
+/// session numbers in the opposite order to a one-shot function, is
+/// warned about with the same file's mention: the first in the order the
+/// files were found, whatever their numbers.
+#[test]
+fn a_session_names_the_same_first_mention_as_a_one_shot_function() {
+    let mut files: BTreeMap<PathBuf, String> = [
+        ("/proj/mod.gcsl", ""),
+        (
+            "/proj/lib/l.gcsl",
+            "fn boom(m: String) -> Int { throw m }\nlet _e = boom(\"top\")\nv = 3\n",
+        ),
+        ("/proj/b.gcsl", "import lib\nw = lib.v\n"),
+    ]
+    .into_iter()
+    .map(|(path, text)| (PathBuf::from(path), text.to_owned()))
+    .collect();
+    let host = Arc::new(Disk::default());
+    host.set(&files);
+    let mut session = Session::new(host.clone(), &Options::new());
+    let top = Path::new("/proj");
+    session.check_module(&Sequential, top).unwrap();
+    let a = Path::new("/proj/a.gcsl");
+    files.insert(a.to_path_buf(), "import lib\nu = lib.v\n".to_owned());
+    host.set(&files);
+    session.disk_changed(a);
+
+    let mine = session.check_module(&Sequential, top);
+    let mut sources = SourceMap::new();
+    let once = crate::check_module(&mut sources, host, &Options::new(), &Sequential, top);
+    assert!(
+        session.file(Path::new("/proj/b.gcsl")) < session.file(a),
+        "the session numbers b first"
+    );
+    let once = shown(
+        once.map(|checked| (checked.top, checked.diagnostics)),
+        &sources,
+    );
+    assert!(once.contains("mentioned here"), "{once}");
+    assert_eq!(
+        shown(
+            mine.map(|checked| (checked.top, checked.diagnostics)),
+            &session.sources()
+        ),
+        once
+    );
+}
+
 /// A session follows a module whose marker file is removed, so that
 /// there is no module, and given back; and a file open in the editor in a
 /// directory that is not on disk, which is a directory of the module until

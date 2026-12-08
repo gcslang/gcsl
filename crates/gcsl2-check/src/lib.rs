@@ -1039,17 +1039,26 @@ impl Declared {
         let mut mentions: Vec<((FileId, FileId), Span)> =
             std::mem::take(&mut checker.mentions).into_iter().collect();
         mentions.sort_by_key(|((from, to), _)| (from.index(), to.index()));
+        let reported_in = std::mem::take(&mut checker.reported_in);
+        // A definition this computation checked in place, having no answer
+        // of its own, and found wrong: the program would check it again
+        // where it takes this answer, once the unit's bindings are all
+        // made, which can find otherwise, as when a value of the unit needs
+        // itself through the definition. So the statements are checked in
+        // place, where what is wrong in it is found where it is here.
+        if reported_in
+            .iter()
+            .skip(declared.diagnostics.len())
+            .any(Option::is_some)
+        {
+            return None;
+        }
         let mut diagnostics = Vec::new();
         let mut too_deep_at = None;
-        let reported_in = std::mem::take(&mut checker.reported_in);
-        for (diagnostic, reported_in) in std::mem::take(&mut checker.diagnostics)
+        for diagnostic in std::mem::take(&mut checker.diagnostics)
             .into_iter()
-            .zip(reported_in)
             .skip(declared.diagnostics.len())
         {
-            if reported_in.is_some() {
-                continue;
-            }
             if too_deep && diagnostic.message == TOO_DEEP {
                 too_deep_at = Some(diagnostics.len());
             }

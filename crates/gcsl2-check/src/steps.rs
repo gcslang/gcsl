@@ -290,8 +290,10 @@ impl Checker<'_> {
                 continue;
             }
             mentions.entry(from).or_default().push(to);
+            // The first file to mention it in the order the files were
+            // found, not by their numbers, which a session gives in another.
             let first = first_mention.entry(to).or_insert((from, at));
-            if from.index() < first.0.index() {
+            if self.modules.place(from) < self.modules.place(first.0) {
                 *first = (from, at);
             }
         }
@@ -318,7 +320,7 @@ impl Checker<'_> {
                     .is_some_and(|unit| self.modules.is_standard_contract(unit))
             })
             .collect();
-        effects.sort_by_key(|file| file.index());
+        effects.sort_by_key(|file| self.modules.place(*file));
         let reaches: HashMap<FileId, HashSet<FileId>> =
             effects.iter().map(|file| (*file, reached(*file))).collect();
         // Two that mention each other: neither can run first.

@@ -2584,6 +2584,17 @@ impl Checker<'_> {
             self.report(diagnostic);
             return Typed::ERROR;
         };
+        // A top-level definition's `this` is its directory's object, of the
+        // fields made before the definition, which only checking the
+        // directory's statements gives: a computation that answers for the
+        // definition alone, or for another unit's statements, has none of
+        // them. So such a definition is checked where its statement is.
+        if self.answering
+            && let Some(unit) = self.unit_at(this.scope)
+            && self.answering_unit != Some(unit)
+        {
+            self.unanswerable = true;
+        }
         if self.recorder.is_some()
             && let Some(def) = self
                 .callables
