@@ -1001,7 +1001,7 @@ impl Checker<'_> {
             return;
         }
         if self.answering && self.answering_unit != Some(id) {
-            if self.split_units.contains(&id) {
+            if !self.split_units.is_empty() && self.split_units.contains(&id) {
                 return;
             }
             // Answering for one definition, or for another unit's
@@ -1074,6 +1074,7 @@ impl Checker<'_> {
             _ => Vec::new(),
         };
         self.units[id.index()].progress = Progress::Checking;
+        self.checking.push(id);
         // So that checking it on trial, as part of a loop's body, can be
         // undone.
         let scope = match self.unit_stack.iter().position(|unit| *unit == id) {
@@ -1099,6 +1100,7 @@ impl Checker<'_> {
             }
             self.leave_chain(entered);
             self.resume(suspended);
+            self.checking.retain(|unit| *unit != id);
             let state = &mut self.units[id.index()];
             state.progress = Progress::Checked;
             state.guards = guards;
@@ -1132,6 +1134,7 @@ impl Checker<'_> {
         }
         self.leave_chain(entered);
         self.resume(suspended);
+        self.checking.retain(|unit| *unit != id);
         let state = &mut self.units[id.index()];
         state.progress = Progress::Checked;
         state.guards = guards;
@@ -1538,17 +1541,21 @@ impl Checker<'_> {
         };
         // What it can read a field of is a directory above it or one its
         // files import: if none is being checked, it reads none that is.
-        let checking = |unit: UnitId| self.units[unit.index()].progress == Progress::Checking;
-        let above = self
-            .modules
-            .chain(id)
-            .into_iter()
-            .any(|unit| unit != id && checking(unit));
-        let imported = self.modules.unit(id).files.iter().any(|file| {
-            self.file_imports
-                .get(&file.file)
-                .is_some_and(|units| units.iter().any(|unit| checking(*unit)))
-        });
+        if self.checking.is_empty() {
+            return false;
+        }
+        let mut above = false;
+        let mut at = self.modules.unit(id).parent;
+        while let Some(unit) = at {
+            above |= self.checking.contains(&unit);
+            at = self.modules.unit(unit).parent;
+        }
+        let imported = !above
+            && self.modules.unit(id).files.iter().any(|file| {
+                self.file_imports
+                    .get(&file.file)
+                    .is_some_and(|units| self.checking.iter().any(|unit| units.contains(unit)))
+            });
         if !above && !imported {
             return false;
         }
@@ -2299,6 +2306,7 @@ impl Checker<'_> {
                 }
                 Logged::Begun(id, scope) => (id, *scope),
             };
+            self.checking.retain(|unit| *unit != id);
             let state = &mut self.units[id.index()];
             state.progress = Progress::Unchecked;
             state.object = None;

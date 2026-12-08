@@ -1857,6 +1857,7 @@ impl Checker<'_> {
             answering_unit: None,
             reached: Vec::new(),
             split_units: HashSet::new(),
+            checking: Vec::new(),
             split_taken: HashSet::new(),
             group: Vec::new(),
             retabled: HashMap::new(),
@@ -2113,6 +2114,7 @@ impl Checker<'_> {
             answering_unit: None,
             reached: Vec::new(),
             split_units: HashSet::new(),
+            checking: Vec::new(),
             split_taken: HashSet::new(),
             group: Vec::new(),
             retabled: HashMap::new(),
@@ -2610,6 +2612,9 @@ pub(crate) struct Checker<'a> {
     /// answering computation takes a field of at a time: see
     /// [`Checker::take_split_name`].
     split_units: HashSet<UnitId>,
+    /// The units whose statements a computation that checks the program is
+    /// checking in place, innermost last: see `Checker::meets_checking`.
+    checking: Vec<UnitId>,
     /// The statements of such units whose answers it took.
     split_taken: HashSet<(UnitId, usize)>,
     /// The definitions of the group an answering computation answers for,

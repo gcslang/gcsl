@@ -1020,9 +1020,9 @@ impl Checker<'_> {
     /// scope and body, with what is known where its block begins.
     pub(crate) fn check_definition(&mut self, id: DefId) -> Option<(DefBody, Arc<FnTy>)> {
         if self.answering
-            && self.defs[id.0]
-                .unit
-                .is_some_and(|unit| self.taken_units.contains(&unit))
+            && self.defs[id.0].unit.is_some_and(|unit| {
+                !self.taken_units.is_empty() && self.taken_units.contains(&unit)
+            })
         {
             // One of a unit taken from its answer, which has none of its
             // own: it reads the unit's bindings as they are where it is
@@ -1595,7 +1595,7 @@ impl Checker<'_> {
         // A binding of another unit, taken from its answer at its last
         // value, which nothing here can change: and numbered here, not as
         // the program numbers it.
-        if self.taken_bindings.contains(&id) {
+        if !self.taken_bindings.is_empty() && self.taken_bindings.contains(&id) {
             return;
         }
         let seq = self.scopes.bindings[id.0].current.seq;
