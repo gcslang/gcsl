@@ -738,6 +738,9 @@ pub struct TypeVar {
     /// Whether an object type spreads it, so that only objects can be
     /// given for it.
     spread: AtomicBool,
+    /// Whether an object type takes it as a key type, as in `{ [K]: V }`,
+    /// so that only a type of values that can be keys can be given for it.
+    keyed: AtomicBool,
 }
 
 impl TypeVar {
@@ -748,7 +751,19 @@ impl TypeVar {
             name,
             bound: Mutex::new(None),
             spread: AtomicBool::new(false),
+            keyed: AtomicBool::new(false),
         }
+    }
+
+    /// Whether an object type takes it as a key type, so that only a type
+    /// of values that can be keys can be given for it, and its values can
+    /// be keys.
+    pub fn is_keyed(&self) -> bool {
+        self.keyed.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_keyed(&self) {
+        self.keyed.store(true, Ordering::Relaxed);
     }
 
     /// Whether an object type spreads it, so that only objects can be

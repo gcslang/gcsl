@@ -30,7 +30,7 @@ use gcsl2_syntax::ast::{Arg, Expr, TypeExpr};
 
 use crate::expr::quoted;
 use crate::function::{BodySyntax, Given, Spreading, is_call_only, lambda_body, unparenthesized};
-use crate::ty::{DeclId, FnTy, NamedTy, ObjectTy, TypeVar, spread_into};
+use crate::ty::{DeclId, FnTy, Literal, NamedTy, ObjectTy, TypeVar, spread_into};
 use crate::{Checker, Ty, Typed};
 
 /// What a call's arguments say about a type parameter: each type found,
@@ -261,6 +261,25 @@ impl Checker<'_> {
             );
             return None;
         }
+        if var.is_keyed()
+            && let Some(member) = crate::keys::not_a_key(&ty)
+        {
+            self.report(
+                Diagnostic::error(
+                    format!(
+                        "{} is a type of keys, and a key is a value that can be compared, not {}",
+                        quoted(&var.name),
+                        member.with_article()
+                    ),
+                    at,
+                )
+                .with_note(format!(
+                    "{} is a type parameter, which an object type takes as its key type",
+                    quoted(&var.name)
+                )),
+            );
+            return None;
+        }
         if ty.fits(bound) {
             self.note_fitted(&ty, bound, at);
             return Some(ty);
@@ -321,7 +340,10 @@ impl Checker<'_> {
         for ((var, ty), written) in vars.iter().zip(types).zip(args) {
             let bound = var.bound().substitute(&map);
             let at = self.span(written.syntax());
-            let ty = if var.is_spread() && !ty.is_object() || !ty.fits(&bound) {
+            let ty = if var.is_spread() && !ty.is_object()
+                || var.is_keyed() && crate::keys::not_a_key(&ty).is_some()
+                || !ty.fits(&bound)
+            {
                 self.check_type_arg(var, ty, &bound, at)
             } else {
                 Some(ty)
@@ -430,6 +452,33 @@ pub(crate) fn unify(param: &Ty, arg: &Ty, vars: &[Arc<TypeVar>], found: &mut Fou
             for (name, field) in object.fields() {
                 if let Some(given) = arg.field(name) {
                     unify(field, &given, vars, found, at);
+                }
+            }
+            // A type for other fields takes the keys and values of every
+            // field of the argument the type does not list: `{ [K]: V }`
+            // given `{ a: Int; b: String }` finds `"a" | "b"` and `Int |
+            // String`.
+            let rests: Vec<&(Ty, Ty)> = object
+                .rests()
+                .iter()
+                .filter(|(key, value)| mentions(key) || mentions(value))
+                .collect();
+            if !rests.is_empty() {
+                let listed = |key: &Ty| match key {
+                    Ty::Literal(Literal::String(name)) => object.field(name).is_some(),
+                    other => object.keyed_field(other).is_some(),
+                };
+                let given: Vec<crate::object::Entry> = crate::object::object_members(arg)
+                    .unwrap_or_default()
+                    .iter()
+                    .flat_map(|member| crate::object::entries(member))
+                    .filter(|entry| !listed(&entry.key))
+                    .collect();
+                for (key, value) in rests {
+                    for entry in &given {
+                        unify(key, &entry.key, vars, found, at);
+                        unify(value, &entry.value, vars, found, at);
+                    }
                 }
             }
         }
@@ -565,7 +614,13 @@ pub(crate) fn mentions(ty: &Ty, vars: &[Arc<TypeVar>]) -> bool {
         Ty::List(inner) | Ty::Type(inner) | Ty::Exact(inner) => each(inner),
         Ty::Tuple(items) | Ty::Union(items) => items.iter().any(each),
         Ty::Object(object) => {
-            object.spreads().iter().any(each) || object.fields().iter().any(|(_, ty)| each(ty))
+            object.spreads().iter().any(each)
+                || object.fields().iter().any(|(_, ty)| each(ty))
+                || object
+                    .keyed_fields()
+                    .iter()
+                    .chain(object.rests())
+                    .any(|(key, value)| each(key) || each(value))
         }
         Ty::Function(function) => {
             function.params.iter().any(|param| each(&param.ty)) || each(&function.result)

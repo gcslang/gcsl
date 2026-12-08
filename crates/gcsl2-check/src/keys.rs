@@ -111,6 +111,9 @@ fn not_a_key_in(ty: &Ty, seen: &mut Vec<DeclId>, aliases: &mut Vec<Ty>) -> Optio
                 not_a_key_in(named.payload(), seen, aliases)
             }
         }
+        // A parameter a written object type takes as a key type is given
+        // only types of keys, which each call checks.
+        Ty::Var(var) if var.is_keyed() => None,
         Ty::Var(var) => not_a_key_in(&var.bound(), seen, aliases),
         other => Some(other.clone()),
     }

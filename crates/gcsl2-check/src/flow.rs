@@ -887,7 +887,14 @@ impl Checker<'_> {
                                 continue;
                             };
                             // A key is a value that can be compared; `Any`
-                            // takes every key.
+                            // takes every key. A type parameter taken as a
+                            // key type is given only types of keys, which
+                            // each call checks.
+                            for member in key.members().iter() {
+                                if let Ty::Var(var) = member {
+                                    var.set_keyed();
+                                }
+                            }
                             if key != Ty::Any
                                 && let Some(member) = crate::keys::not_a_key(&key)
                             {

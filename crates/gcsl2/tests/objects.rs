@@ -123,6 +123,40 @@ match x { Object => k in x; else => false }",
     ]);
 }
 
+/// A type parameter can be a key type, and its values keys: each call
+/// checks that it is given a type of keys. It was refused at `b8c5aba`.
+#[test]
+fn a_type_parameter_as_a_key_type() {
+    values(&[
+        (
+            "fn ks<K, V>(o: { [K]: V }): List<K> { for k, _v in o { k } }
+ks({ a = 1; b = \"s\" })",
+            "[\"a\", \"b\"]",
+        ),
+        (
+            "fn copy<K, V>(o: { [K]: V }): { [K]: V } { { ...for k, v in o { { [k] = v } } } }
+copy({ [80] = \"http\"; [443] = \"https\" })",
+            "{ [80] = \"http\"; [443] = \"https\" }",
+        ),
+        // What is found for `K` is the keys' type.
+        (
+            "fn ks<K, V>(o: { [K]: V }): List<K> { for k, _v in o { k } }
+let found: List<\"a\" | \"b\"> = ks({ a = 1; b = 2 })
+found",
+            "[\"a\", \"b\"]",
+        ),
+    ]);
+}
+
+/// A type parameter taken as a key type is given only a type of keys.
+#[test]
+fn a_type_parameter_as_a_key_type_given_a_callable() {
+    insta::assert_snapshot!(failure(
+        "fn ks<K, V>(o: { [K]: V }): List<K> { for k, _v in o { k } }
+ks<(Int): Int, Int>({})"
+    ));
+}
+
 /// An `equalBy()` that gives a range cannot be compared: at `b8c5aba` a
 /// value was not equal to itself.
 #[test]

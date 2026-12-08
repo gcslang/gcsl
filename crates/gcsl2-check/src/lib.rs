@@ -71,6 +71,7 @@ mod layered;
 mod list;
 mod module;
 mod named;
+mod object;
 mod operation;
 mod replacement;
 mod shared;
