@@ -999,6 +999,42 @@ fn generic<T>(value: T): Any { if value is ToString { value.toString() } else { 
 }
 
 #[test]
+fn narrowing_to_a_built_in_type_converts_the_value() {
+    // As a parameter of the type converts its argument: narrowed to
+    // `String`, a `Version` is a plain string, with `String`'s methods.
+    // Narrowed to `Version` or to a trait it keeps its mark; to a union of
+    // both, it keeps it if it carries one the union names.
+    let types = "type Version = distinct String
+impl ToString for Version { fn toString(): String { \"v{(this: String)}\" } }
+type Path = distinct String
+type Outer = distinct Version
+fn string(value: Any): Any { if value is String { [value, value.toString()] } else { \"no\" } }
+fn arm(value: Any): Any { match value { String => [value, value.toString()]; else => \"no\" } }
+fn version(value: Any): Any { if value is Version { [value, value.toString()] } else { \"no\" } }
+fn trait(value: Any): Any { if value is ToString { [value, value.toString()] } else { \"no\" } }
+fn union(value: Any): Any { if value is String | Version { [value, value.toString()] } else { \"no\" } }
+fn generic<T>(value: T): Any { if value is String { [value, value.toString()] } else { \"no\" } }
+let v = Version{ \"1.2\" }
+";
+    values(&[
+        (
+            &format!("{types}[string(v), arm(v), generic(v), string(\"s\")]"),
+            "[[\"1.2\", \"1.2\"], [\"1.2\", \"1.2\"], [\"1.2\", \"1.2\"], [\"s\", \"s\"]]",
+        ),
+        (
+            &format!("{types}[version(v), trait(v)]"),
+            "[[Version{ \"1.2\" }, \"v1.2\"], [Version{ \"1.2\" }, \"v1.2\"]]",
+        ),
+        (
+            &format!(
+                "{types}[union(v), union(Outer{{ v }}), union(Path{{ \"p\" }}), union(\"s\")]"
+            ),
+            "[[Version{ \"1.2\" }, \"v1.2\"], [Outer{ Version{ \"1.2\" } }, \"v1.2\"], [\"p\", \"p\"], [\"s\", \"s\"]]",
+        ),
+    ]);
+}
+
+#[test]
 fn print_shows_a_types_own_to_string_and_otherwise_its_debug() {
     let mut sources = SourceMap::new();
     let outcome = run(

@@ -2808,7 +2808,7 @@ impl Checker<'_> {
             // where each call decides it, is wrong, so what uses it is not
             // reported. On trial, it is read, so that its use is noted.
             Some(_) if ty == Ty::Error && self.probe.is_none() => Typed { node: None, ty },
-            Some(slot) => Typed::new(self.load(slot, span), ty),
+            Some(slot) => Typed::new(self.narrowed_load(id, &ty, slot, span), ty),
             None => Typed { node: None, ty },
         }
     }
