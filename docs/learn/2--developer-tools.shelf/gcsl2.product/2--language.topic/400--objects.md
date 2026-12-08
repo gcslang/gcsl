@@ -207,34 +207,57 @@ from.
 ## Methods and fields
 
 A type can have [methods](~gcsl2/language/traits-and-methods), which an
-`impl` block gives it. After a dot, a method wins over a field of the same
-name, so `object.name` calls the method if the object's type has one, and
-reads the field otherwise. `object["name"]` and `object.$name` always read
-the field:
+`impl` block gives it. After a dot, a field that the object's type names
+wins over a method of the same name. So `object.name` reads the field if
+the object's type lists it, and finds the method otherwise. A method
+added to every object never takes a field away:
 
 ```gcsl
 impl { [Any]: Any } { fn describe(): String { "an object" } }
 
-let package = { name = "zlib"; release = 3 }
-[package.describe(), package["name"]]    # ["an object", "zlib"]
+let package = { name = "zlib"; describe = "a compression library" }
+[package.describe, { name = "curl" }.describe()]    # ["a compression library", "an object"]
 ```
 
-A field that shares its name with a method is reported where it's
-declared, since `.` can't read it:
+A method that a field hides is reached through its type, with the value
+first. `Object` is the prelude's name for `{ [Any]: Any }`, the type of
+every object:
+
+```gcsl
+impl { [Any]: Any } { fn describe(): String { "an object" } }
+
+let package = { describe = "a compression library" }
+Object.describe(package)    # "an object"
+```
+
+See [calling a method through its
+type](~gcsl2/language/traits-and-methods#calling-a-method-through-its-type).
+`object["name"]` and `object.$name` always read the field.
+
+A function in an object is a field like any other, so it wins over a
+method of the same name too, and `object.name()` calls it.
+
+Calling a field that isn't a function, where a method of the same name
+exists, is reported with the way to reach the method:
 
 ```text
-warning: the field `describe` shares its name with a method
-  ╭▸ input.gcsl:3:7
+error: `describe` here is a field, a `String`, which cannot be called
+  ╭▸ input.gcsl:4:9
   │
-3 │ p = { describe = "zlib" }
-  │       ━━━━━━━━
+4 │ package.describe()
+  │ ┬────── ━━━━━━━━
+  │ │
+  │ this has the field `describe`
   │
-  ├ note: after a dot, the method wins: `x.describe` is the method, and `x["describe"]` reads the field
-  ╰ help: give the field another name
+  ├ note: after a dot, a field wins over a method of the same name
+  ╰ help: to call the method, write `Object.describe(package)`
 ```
 
-A function in an object is a field like any other, so a method of the same
-name wins over it too.
+A type for other fields, as in `{ [String]: Int }`, names no field, so
+after a dot a method wins over an entry of the same name. Read the entry
+with `[…]`. When an object can be one of several types, and some of them
+name the field while others have the method, `.` is an error: narrow the
+value first, with `is` or `match`.
 
 ## Keys
 

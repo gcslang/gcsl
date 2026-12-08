@@ -37,7 +37,14 @@ A type is shown as it is written:
 ```
 
 `List` alone, or a declared type that takes types without them, isn't a
-type, so it isn't a value either. A type parameter of a
+type, so it isn't a value either, except before a dot, where a call
+through it finds them from its value. A type before a dot reaches its
+static functions and the methods of its values, not methods of the type
+value itself, so `Int.debugString()` is an error and
+`Int.debugString(3)` is `"3"`. See [calling a method through its
+type](~gcsl2/language/traits-and-methods#calling-a-method-through-its-type).
+
+A type parameter of a
 [generic function](~gcsl2/language/functions) isn't a value: the types a
 call gives it aren't kept while the program runs.
 

@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/fields.rs
+assertion_line: 197
+expression: rendered
+---
+warning: the field `message` of `Error::Config` hides `Error`'s method `message` after a dot
+  ╭▸ input:1:24
+  │
+1 │ fn load(): Int { throw Error::Config{ message = "bad port" } }
+  │                        ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  │
+  ├ note: after a dot, a field wins over a method of the same name
+  ╰ help: `Error.message(value)` calls the method

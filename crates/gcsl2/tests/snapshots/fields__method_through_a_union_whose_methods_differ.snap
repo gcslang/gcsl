@@ -1,0 +1,20 @@
+---
+source: crates/gcsl2/tests/fields.rs
+assertion_line: 234
+expression: "failure(\"type Num = Int | Float\\nNum.abs(2.5)\")"
+---
+error: the methods `abs` this can have differ in type
+    ╭▸ input:2:1
+    │
+  2 │ Num.abs(2.5)
+    │ ━━━━━━━
+    │
+    ⸬  <prelude>:370:1
+    │
+370 │ impl Float {
+    │ ────────── this one is `(): Float`
+    ┆
+400 │ impl Int {
+    │ ──────── this one is `(): Int`
+    │
+    ╰ note: which one is called is found while the program runs, so they must have one type

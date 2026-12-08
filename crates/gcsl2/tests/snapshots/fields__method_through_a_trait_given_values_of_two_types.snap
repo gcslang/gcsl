@@ -1,0 +1,10 @@
+---
+source: crates/gcsl2/tests/fields.rs
+assertion_line: 234
+expression: "failure(\"Comparable.compare(1, \\\"a\\\")\")"
+---
+error: this is a `String`, but the parameter `other` is `Int | Float`
+  ╭▸ input:1:23
+  │
+1 │ Comparable.compare(1, "a")
+  ╰╴                      ━━━ this is a `String`

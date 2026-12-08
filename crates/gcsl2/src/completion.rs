@@ -133,6 +133,10 @@ pub struct Candidate {
     pub more: Vec<SymbolId>,
     /// Where it comes from, for ranking.
     pub origin: Origin,
+    /// For a field that hides a method of the same name after a dot, the
+    /// method as it is reached through a type, as in `Object.keys`, or its
+    /// name alone when no type names it, for its detail.
+    pub hides: Option<Arc<str>>,
 }
 
 /// Where a candidate comes from, in the terms that matter for ranking.
@@ -169,6 +173,15 @@ pub enum Origin {
     },
     /// A member of a trait the value's type is, or is bounded by.
     TraitMember,
+    /// A method of the values of a type, read through the type, which
+    /// takes the value first: from the `impl` at `span`, as for
+    /// [`Method`](Self::Method), or `None` for a trait's member.
+    ThroughType {
+        /// The `impl`, from `impl` to its type, if it is an `impl`'s.
+        span: Option<Span>,
+        /// Whether it is an extension's.
+        extension: bool,
+    },
     /// A name a directory shares.
     Shared,
     /// A parameter of the call not given yet.
@@ -264,6 +277,7 @@ struct Member {
     ty: Option<TypeText>,
     signature: Option<Signature>,
     origin: Origin,
+    hides: Option<Arc<str>>,
 }
 
 /// The fields of a type an object block has to fit.
@@ -841,7 +855,9 @@ fn member(fact: &MemberFact, id: &dyn Fn(&SymbolKey) -> Option<SymbolId>) -> Mem
             MemberFrom::Field => Origin::Field,
             MemberFrom::Method { span, extension } => Origin::Method { span, extension },
             MemberFrom::TraitMember => Origin::TraitMember,
+            MemberFrom::ThroughType { span, extension } => Origin::ThroughType { span, extension },
         },
+        hides: fact.hides.clone(),
     }
 }
 
@@ -902,6 +918,7 @@ impl Analysis {
                     symbol: None,
                     more: Vec::new(),
                     origin: Origin::Keyword,
+                    hides: None,
                 })
                 .collect();
             return Completions {
@@ -1029,6 +1046,7 @@ impl Analysis {
                     symbol: None,
                     more: Vec::new(),
                     origin: Origin::Keyword,
+                    hides: None,
                 });
             }
         }
@@ -1114,6 +1132,7 @@ impl Analysis {
                     symbol: None,
                     more: Vec::new(),
                     origin: Origin::Parameter,
+                    hides: None,
                 })
             })
             .collect();
@@ -1233,6 +1252,7 @@ impl Analysis {
                 symbol,
                 more: Vec::new(),
                 origin: Origin::Case,
+                hides: None,
             });
         }
         let open = cases.cases.iter().any(|case| case.open);
@@ -1246,6 +1266,7 @@ impl Analysis {
                 symbol: None,
                 more: Vec::new(),
                 origin: Origin::Case,
+                hides: None,
             });
         }
         (place, candidates)
@@ -1329,6 +1350,7 @@ impl Analysis {
                         symbol,
                         more: Vec::new(),
                         origin: Origin::Directory,
+                        hides: None,
                     })
                     .collect();
                 Some((Place::ImportPath, candidates))
@@ -1420,6 +1442,7 @@ impl Analysis {
             symbol,
             more: member.symbols.iter().skip(1).copied().collect(),
             origin: member.origin,
+            hides: member.hides.clone(),
         }
     }
 
@@ -1457,6 +1480,7 @@ impl Analysis {
             symbol: Some(symbol),
             more: Vec::new(),
             origin,
+            hides: None,
         }
     }
 }

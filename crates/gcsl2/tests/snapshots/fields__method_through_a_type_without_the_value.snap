@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/fields.rs
+assertion_line: 234
+expression: "failure(\"Int.debugString()\")"
+---
+error: `Int.debugString` needs the value it is called on as its first argument
+  ╭▸ input:1:1
+  │
+1 │ Int.debugString()
+  │ ━━━━━━━━━━━━━━━━━
+  │
+  ╰ note: a method called through its type takes the value first

@@ -1093,11 +1093,6 @@ impl Checker<'_> {
             for answer in &answers {
                 guards.extend(self.take_unit(id, answer));
             }
-            if answers[0].statement.is_some() {
-                // As checking its statements together reports it.
-                let fields_ty = self.fields_ty();
-                self.warn_fields_named_as_methods(&fields_ty);
-            }
             self.leave_chain(entered);
             self.resume(suspended);
             self.checking.retain(|unit| *unit != id);

@@ -28,14 +28,6 @@ fn failure(text: &str) -> String {
     }
 }
 
-/// The rendered diagnostics for `text`, which must run, with warnings.
-fn warnings(text: &str) -> String {
-    let mut sources = SourceMap::new();
-    let outcome = run(&mut sources, "input", text);
-    assert!(outcome.value.is_some(), "`{text}` should run");
-    render(&outcome.diagnostics, &sources, Color::Never)
-}
-
 /// Checks each program's value.
 fn values(cases: &[(&str, &str)]) {
     for (text, expected) in cases {
@@ -352,34 +344,31 @@ x",
 }
 
 #[test]
-fn methods_win_over_fields_after_a_dot() {
-    values(&[(
-        "impl { [Any]: Any } { fn size(): String { \"method\" } }
+fn fields_win_over_methods_after_a_dot() {
+    values(&[
+        // An object without the field finds the method.
+        (
+            "impl { [Any]: Any } { fn size(): String { \"method\" } }
 let o = { size2 = 1 }
 let x = [o.size(), o[\"size2\"]]
 x",
-        r#"["method", 1]"#,
-    )]);
-    // A field that shares a method's name is reported where it is
-    // declared, and is still read by `[…]`.
-    let rendered = warnings(
-        "impl { [Any]: Any } { fn size(): String { \"method\" } }
+            r#"["method", 1]"#,
+        ),
+        // One with it reads the field, with no warning, and reaches the
+        // method through its type.
+        (
+            "impl { [Any]: Any } { fn size(): String { \"method\" } }
 o = { size = 1 }
-x = [o.size(), o[\"size\"]]",
-    );
-    assert!(
-        rendered.starts_with("warning: the field `size` shares its name with a method"),
-        "{rendered}"
-    );
-    // So is one at a file's top level.
-    let rendered = warnings(
-        "impl { [Any]: Any } { fn size(): String { \"method\" } }
+x = [o.size, o[\"size\"], Object.size(o)]",
+            r#"{ o = { size = 1 }; x = [1, 1, "method"] }"#,
+        ),
+        // So does a file's top level.
+        (
+            "impl { [Any]: Any } { fn size(): String { \"method\" } }
 size = 1",
-    );
-    assert!(
-        rendered.starts_with("warning: the field `size` shares its name with a method"),
-        "{rendered}"
-    );
+            "{ size = 1 }",
+        ),
+    ]);
 }
 
 #[test]

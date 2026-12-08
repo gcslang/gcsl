@@ -321,6 +321,137 @@ pub(crate) enum MemberKind {
     /// The methods of that name values of the object's type have: if
     /// there are none, a field is read.
     Methods(Lookup),
+    /// A field, which every type the object can be names, whatever
+    /// methods of that name its values have.
+    Field,
+    /// A field some of the types the object can be name, `named`, and a
+    /// method the others, `lacking`, have: an error.
+    Mixed { named: Ty, lacking: Ty },
+    /// A method of the values of the type the object is, reached through
+    /// the type: a member of a trait, or methods found.
+    Through(Box<MemberKind>),
+}
+
+/// A method read through a type, as in `Version.major`, which a call gives
+/// the value it is called on first: see [`Checker::call_through`].
+pub(crate) struct Through {
+    /// The type named, which the value it is called on is given.
+    inner: Ty,
+    /// For a generic type named without its arguments, the type with its
+    /// parameters, and those parameters, which the value it is called on
+    /// gives types.
+    open: Option<(Ty, Vec<Arc<TypeVar>>)>,
+    /// The method's name.
+    name: Arc<str>,
+    /// Where the method's name is written.
+    name_ref: NameRef,
+}
+
+impl Through {
+    /// How it is shown: `Version.major`.
+    fn shown(&self) -> String {
+        let inner = match &self.open {
+            Some((generic, _)) => generic_name(generic),
+            None => self.inner.to_string(),
+        };
+        format!("{inner}.{}", name::display(&self.name))
+    }
+
+    /// The trait named, if the type named is a trait.
+    fn trait_named(&self) -> Option<&Arc<TypeDef>> {
+        match &self.inner {
+            Ty::Named(named) if named.def.is_trait() => Some(&named.def),
+            _ => None,
+        }
+    }
+}
+
+/// `function`, a method's type on a value of type `receiver`, as it is
+/// read through the type: taking that value first, as `this`.
+pub(crate) fn with_receiver(function: &Arc<FnTy>, receiver: &Ty) -> Arc<FnTy> {
+    let mut params = Vec::with_capacity(function.params.len() + 1);
+    params.push(ParamTy {
+        name: Some("this".into()),
+        ..ParamTy::positional(receiver.clone())
+    });
+    params.extend(function.params.iter().cloned());
+    Arc::new(FnTy {
+        params,
+        ..(**function).clone()
+    })
+}
+
+/// The name of `generic`, a generic type with its parameters, as it is
+/// written without them: `List`.
+fn generic_name(generic: &Ty) -> String {
+    match generic {
+        Ty::List(_) => "List".into(),
+        Ty::Named(named) => shown_name(&named.def.name),
+        other => other.to_string(),
+    }
+}
+
+/// Which of the types a value can be name a field: see
+/// [`Checker::member_kind`].
+enum Naming {
+    /// Every one names it.
+    All,
+    /// None names it.
+    None,
+    /// Those of `named` do, and those of `lacking` do not.
+    Some { named: Ty, lacking: Ty },
+}
+
+/// Whether `object` is `{ [Any]: Any }`, the type of every object, which
+/// the prelude names `Object`.
+fn is_every_object(object: &crate::ty::ObjectTy) -> bool {
+    object.fields().is_empty()
+        && object.keyed_fields().is_empty()
+        && object.spreads().is_empty()
+        && matches!(object.rests(), [(Ty::Any, Ty::Any)])
+}
+
+/// Which of the types a value of type `ty` can be name the field `name`:
+/// list it, or spread a type parameter whose bound does. A type for other
+/// fields, as in `{ [String]: Int }`, names none. A distinct type or an
+/// enum's member names what its payload names, and a type parameter what
+/// its bound names.
+fn naming(ty: &Ty, name: &str) -> Naming {
+    let mut named: Vec<Ty> = Vec::new();
+    let mut lacking: Vec<Ty> = Vec::new();
+    for member in receiver_members(ty) {
+        let operational = member.operational();
+        let names = |each: &Ty| matches!(each, Ty::Object(object) if object.lookup(name).is_some());
+        let members = operational.members();
+        let parts: Vec<&Ty> = members
+            .iter()
+            .filter(|each| !matches!(each, Ty::Error | Ty::Never))
+            .collect();
+        if parts.is_empty() {
+            continue;
+        }
+        if parts.iter().all(|each| names(each)) {
+            named.push(member);
+        } else if parts.iter().any(|each| names(each)) {
+            for part in parts {
+                if names(part) {
+                    named.push(part.clone());
+                } else {
+                    lacking.push(part.clone());
+                }
+            }
+        } else {
+            lacking.push(member);
+        }
+    }
+    match (named.is_empty(), lacking.is_empty()) {
+        (true, _) => Naming::None,
+        (false, true) => Naming::All,
+        (false, false) => Naming::Some {
+            named: Ty::union(named),
+            lacking: Ty::union(lacking),
+        },
+    }
 }
 
 /// A method found while the program runs, as the call of it needs to
@@ -1024,6 +1155,8 @@ impl Checker<'_> {
             self.traits_ready = true;
             self.report_conflicts();
             self.index_methods();
+            self.report_statics_named_as_methods();
+            self.warn_methods_hidden_by_fields();
             let members = std::mem::take(&mut self.members_to_check);
             for (member, span) in members {
                 self.check_member_implements(&member, span);
@@ -1230,6 +1363,138 @@ impl Checker<'_> {
             .collect();
         *self.methods = index;
         *self.statics = statics;
+    }
+
+    /// Reports each static member of a type whose name is that of a method
+    /// its values have: a type's static members and its methods share one
+    /// set of names, since both are reached through the type. A method
+    /// written in an `impl` for the same type is reported by
+    /// [`report_conflicts`](Self::report_conflicts). Extensions in
+    /// different directories clash only where both are in scope.
+    fn report_statics_named_as_methods(&mut self) {
+        let mut found: Vec<(Arc<str>, Span, Ty, Span, &str)> = Vec::new();
+        for info in self.impls.iter().filter(|info| !info.broken) {
+            for (name, span, is_static) in info.member_names() {
+                if !is_static {
+                    continue;
+                }
+                let Some(candidates) = self.methods.get(name) else {
+                    continue;
+                };
+                let clash = candidates.iter().find(|candidate| {
+                    let other = &self.impls[candidate.index];
+                    let written = other
+                        .methods
+                        .iter()
+                        .any(|method| method.source == candidate.source);
+                    !other.broken
+                        && (info.global || other.global || info.unit == other.unit)
+                        && info.bounded.fits(&other.bounded)
+                        && !(written && other.bounded.same_as(&info.bounded))
+                });
+                let Some(candidate) = clash else {
+                    continue;
+                };
+                let other = &self.impls[candidate.index];
+                let (at, label) = other
+                    .methods
+                    .iter()
+                    .find(|method| method.source == candidate.source)
+                    .map_or(
+                        (other.span, "this `impl` gives its trait's default of it"),
+                        |method| (method.span, "the method is here"),
+                    );
+                found.push((name.clone(), span, info.ty.clone(), at, label));
+            }
+        }
+        for (name, span, ty, at, label) in found {
+            self.report(
+                Diagnostic::error(
+                    format!(
+                        "{} is both a static member of `{ty}` and a method its values have",
+                        quoted(&name)
+                    ),
+                    span,
+                )
+                .with_label(at, label)
+                .with_note("a type's static members and its methods share one set of names, since both are reached through the type"),
+            );
+        }
+    }
+
+    /// Warns of each method of an `impl` without a trait that a field
+    /// hides on every value of its type, as `fn keys` in `impl Row` with
+    /// `type Row = { keys: Int }`: after a dot, the field wins, so it is
+    /// reached only through its type.
+    fn warn_methods_hidden_by_fields(&mut self) {
+        let mut found: Vec<(Arc<str>, Span, Ty)> = Vec::new();
+        for info in self.impls.iter() {
+            if info.prelude || info.broken || info.trait_def.is_some() || !info.kind.is_written() {
+                continue;
+            }
+            for method in info.methods.iter().filter(|method| !method.is_static) {
+                if let Naming::All = naming(&info.bounded, &method.name) {
+                    found.push((method.name.clone(), method.span, info.ty.clone()));
+                }
+            }
+        }
+        for (name, span, ty) in found {
+            let shown = name::display(&name);
+            self.report(
+                Diagnostic::warning(
+                    format!(
+                        "every value of `{ty}` has a field {}, which hides this method after a dot",
+                        quoted(&name)
+                    ),
+                    span,
+                )
+                .with_note("after a dot, a field wins over a method of the same name")
+                .with_help(format!(
+                    "call it through its type, as in `{ty}.{shown}(value)`"
+                )),
+            );
+        }
+    }
+
+    /// Warns, at `span`, where the member `member` of `family`, an enum
+    /// bounded by a trait, is declared or made, of each field its type,
+    /// `payload`, has with the name of one of the trait's members: after a
+    /// dot, the field hides the method.
+    pub(crate) fn warn_fields_hiding_trait_members(
+        &mut self,
+        family: &Arc<TypeDef>,
+        member: &str,
+        payload: &Ty,
+        span: Span,
+    ) {
+        let Some(trait_def) = self.enum_traits.get(family.id()).cloned() else {
+            return;
+        };
+        let names: Vec<Arc<str>> = self.traits[trait_def.id()]
+            .members
+            .iter()
+            .map(|member| member.name.clone())
+            .collect();
+        let family_shown = shown_name(&family.name);
+        for name in names {
+            if let Naming::All = naming(payload, &name) {
+                self.report(
+                    Diagnostic::warning(
+                        format!(
+                            "the field {} of `{member}` hides `{family_shown}`'s method {} after a dot",
+                            quoted(&name),
+                            quoted(&name)
+                        ),
+                        span,
+                    )
+                    .with_note("after a dot, a field wins over a method of the same name")
+                    .with_help(format!(
+                        "`{family_shown}.{}(value)` calls the method",
+                        name::display(&name)
+                    )),
+                );
+            }
+        }
     }
 
     /// Reports `impl`s of one trait that both apply to some value, and
@@ -1560,6 +1825,8 @@ impl Checker<'_> {
         let Some(trait_def) = self.enum_traits.get(family.id()).cloned() else {
             return;
         };
+        let ty = Ty::Named(Arc::new(NamedTy::new(member.clone(), Vec::new())));
+        self.warn_fields_hiding_trait_members(family, &shown_name(&member.name), &ty, span);
         let required: Vec<(Arc<str>, String)> = self.traits[trait_def.id()]
             .members
             .iter()
@@ -1574,7 +1841,6 @@ impl Checker<'_> {
         if required.is_empty() {
             return;
         }
-        let ty = Ty::Named(Arc::new(NamedTy::new(member.clone(), Vec::new())));
         let implemented = self.impls.iter().any(|info| {
             info.kind.is_written()
                 && info
@@ -2199,10 +2465,11 @@ impl Checker<'_> {
         ordered
     }
 
-    /// `object.name`: a method, if values of the object's type have one of
-    /// that name, which then wins over a field; a `static fn`, if the object
-    /// is a type with one; otherwise a field. `None` if it cannot be read,
-    /// having reported it.
+    /// `object.name`: a field, if the object's type names one; a method,
+    /// if values of the object's type have one of that name; a `static fn`,
+    /// if the object is a type with one; otherwise a field read through a
+    /// type for other fields. `None` if it cannot be read, having reported
+    /// it.
     pub(crate) fn member(
         &mut self,
         object: &Operand,
@@ -2210,7 +2477,36 @@ impl Checker<'_> {
         name_ref: &NameRef,
         span: Span,
     ) -> Option<Typed> {
+        // A generic type named before the dot without its arguments.
+        let open = match object.ty {
+            Ty::Exact(_) => self.open_types.remove(&object.span),
+            _ => None,
+        };
         let lookup = match self.member_kind(&object.ty, name, span) {
+            MemberKind::Through(method) => {
+                let Ty::Exact(inner) = &object.ty else {
+                    unreachable!("only a type has members through it");
+                };
+                let through = Through {
+                    inner: (**inner).clone(),
+                    open,
+                    name: name.into(),
+                    name_ref: name_ref.clone(),
+                };
+                // A call gives the value it is called on: see `call_through`.
+                if self.method_callee == Some(span) {
+                    self.throughs.insert(span, through);
+                    return Some(Typed {
+                        node: None,
+                        ty: Ty::Error,
+                    });
+                }
+                return self.through_value(&through, &method, span);
+            }
+            MemberKind::Methods(Lookup::None) if matches!(object.ty, Ty::Exact(_)) => {
+                self.report_no_type_member(object, name, name_ref, span);
+                return None;
+            }
             MemberKind::StaticValue(index, value) => {
                 let at = self.span(name_ref.syntax());
                 self.note_occurrence(at, value.binding, crate::facts::Access::Read);
@@ -2239,10 +2535,61 @@ impl Checker<'_> {
                 }
                 return self.trait_method_value(object, name, &trait_def, ty, span);
             }
+            MemberKind::Field => return self.read_named_field(object, name, name_ref, span),
+            MemberKind::Mixed { named, lacking } => {
+                let name_span = self.span(name_ref.syntax());
+                let diagnostic = Diagnostic::error(
+                    format!(
+                        "{} is a field of some of the values this can be, and a method of the others",
+                        quoted(name)
+                    ),
+                    name_span,
+                )
+                .with_label(
+                    object.span,
+                    format!(
+                        "this can be `{named}`, which has the field, or `{lacking}`, which has the method"
+                    ),
+                )
+                .with_note("after a dot, a field wins over a method of the same name")
+                .with_help("narrow the value first, with `is` or `match`");
+                self.report(self.blame(diagnostic, &[object.span]));
+                return None;
+            }
             MemberKind::Methods(lookup) => lookup,
         };
+        if let Lookup::None = lookup {
+            return self.read_field(object, name, name_ref, span);
+        }
+        self.methods_member(object, name, name_ref, lookup, span)
+    }
+
+    /// `object.name`, a method that `lookup` found, read at `span`: its
+    /// value, bound to the object. `None` if it cannot be read, having
+    /// reported it.
+    fn methods_member(
+        &mut self,
+        object: &Operand,
+        name: &str,
+        name_ref: &NameRef,
+        lookup: Lookup,
+        span: Span,
+    ) -> Option<Typed> {
         match lookup {
-            Lookup::None => self.read_field(object, name, name_ref, span),
+            Lookup::None => {
+                let name_span = self.span(name_ref.syntax());
+                let diagnostic = Diagnostic::error(
+                    format!(
+                        "{} has no method {}",
+                        object.ty.widen().with_article(),
+                        quoted(name)
+                    ),
+                    name_span,
+                )
+                .with_label(object.span, format!("this is {}", object.ty.with_article()));
+                self.report(self.blame(diagnostic, &[object.span]));
+                None
+            }
             Lookup::Found(candidates) if self.has_overload(&candidates) => {
                 self.overloaded(object, name, candidates, None, span)
             }
@@ -2272,6 +2619,408 @@ impl Checker<'_> {
                 None
             }
         }
+    }
+
+    /// `object.name`, a field that the object's type names, though values
+    /// of its type have a method of that name too. Called, as a method
+    /// would be, a field that is not a function is reported with the way
+    /// to reach the method.
+    fn read_named_field(
+        &mut self,
+        object: &Operand,
+        name: &str,
+        name_ref: &NameRef,
+        span: Span,
+    ) -> Option<Typed> {
+        let typed = self.read_field(object, name, name_ref, span)?;
+        if self.method_callee != Some(span)
+            || matches!(
+                typed.ty.unfold(),
+                Ty::Function(_) | Ty::Lambda(_) | Ty::Error | Ty::Never
+            )
+        {
+            return Some(typed);
+        }
+        let Lookup::Found(candidates) = self.find_methods(&object.ty, name, &|_| true) else {
+            return Some(typed);
+        };
+        let name_span = self.span(name_ref.syntax());
+        let object_text = name_ref
+            .syntax()
+            .parent()
+            .and_then(gcsl2_syntax::ast::Expr::cast)
+            .and_then(|field| match field {
+                gcsl2_syntax::ast::Expr::Field(field) => field.object(),
+                _ => None,
+            })
+            .map(|object| object.syntax().text().to_string());
+        let mut diagnostic = Diagnostic::error(
+            format!(
+                "{} here is a field, {}, which cannot be called",
+                quoted(name),
+                typed.ty.with_article()
+            ),
+            name_span,
+        )
+        .with_label(object.span, format!("this has the field {}", quoted(name)))
+        .with_note("after a dot, a field wins over a method of the same name");
+        let through = self.type_reaching(&object.ty, &candidates);
+        if let (Some(through), Some(object_text)) = (through, object_text) {
+            diagnostic = diagnostic.with_help(format!(
+                "to call the method, write `{through}.{}({object_text})`",
+                name::display(name)
+            ));
+        }
+        self.report(self.blame(diagnostic, &[object.span]));
+        Some(Typed::ERROR)
+    }
+
+    /// The name of a type through which the method of `candidates`, found
+    /// for a value of type `ty`, is reached: `ty`'s own name, if it has
+    /// one, then that of the type of the most specific method's `impl`, or
+    /// `Object` for an `impl` for every object. `None` if none is named.
+    pub(crate) fn type_reaching(&self, ty: &Ty, candidates: &[Candidate]) -> Option<String> {
+        if let Ty::Named(named) = ty {
+            return Some(ty.to_string()).filter(|_| !named.def.is_trait());
+        }
+        let info = &self.impls[candidates.first()?.index];
+        match &info.ty {
+            Ty::Named(_) => Some(info.ty.to_string()),
+            Ty::Object(object) if is_every_object(object) => Some("Object".into()),
+            _ => None,
+        }
+    }
+
+    /// Reports `object.name`, where the object is a type that has neither
+    /// a static member nor values with a method of that name.
+    fn report_no_type_member(
+        &mut self,
+        object: &Operand,
+        name: &str,
+        name_ref: &NameRef,
+        span: Span,
+    ) {
+        let Ty::Exact(inner) = &object.ty else {
+            return;
+        };
+        let name_span = self.span(name_ref.syntax());
+        let names: Vec<&str> = self
+            .statics
+            .keys()
+            .chain(self.methods.keys())
+            .map(AsRef::as_ref)
+            .filter(|candidate| {
+                !matches!(
+                    self.member_kind(&object.ty, candidate, span),
+                    MemberKind::Methods(Lookup::None)
+                )
+            })
+            .collect();
+        let mut diagnostic = Diagnostic::error(
+            format!("`{inner}` has no static member or method {}", quoted(name)),
+            name_span,
+        )
+        .with_label(object.span, format!("this is the type `{inner}`"));
+        if let Some(similar) = crate::suggest::similar(name, names) {
+            diagnostic = diagnostic.with_possible_suggestion(
+                format!("one with a similar name exists: {}", quoted(similar)),
+                name_span,
+                name::display(similar),
+            );
+        }
+        self.report(self.blame(diagnostic, &[object.span]));
+    }
+
+    /// The method read through a type at `span`, if a call is to give it
+    /// the value it is called on: see [`call_through`](Self::call_through).
+    pub(crate) fn take_through(&mut self, span: Span) -> Option<Through> {
+        self.throughs.remove(&span)
+    }
+
+    /// The call at `span` of `through`, a method read through a type at
+    /// `callee_span`, with `args` and `trailing`: the first argument is the
+    /// value it is called on, given the type named, and the others are the
+    /// method's.
+    pub(crate) fn call_through(
+        &mut self,
+        through: &Through,
+        callee_span: Span,
+        args: &[gcsl2_syntax::ast::Arg],
+        trailing: Option<&gcsl2_syntax::ast::BlockExpr>,
+        span: Span,
+    ) -> Typed {
+        use gcsl2_syntax::ast::Arg;
+        let shown = through.shown();
+        let receiver = match args.first() {
+            None => {
+                self.report(
+                    Diagnostic::error(
+                        format!("`{shown}` needs the value it is called on as its first argument"),
+                        span,
+                    )
+                    .with_note("a method called through its type takes the value first"),
+                );
+                None
+            }
+            Some(Arg::Positional(expr)) => self.through_receiver(through, expr),
+            Some(arg) => {
+                let at = self.span(arg.syntax());
+                self.report(
+                    Diagnostic::error(
+                        format!("`{shown}` takes the value it is called on first, by position"),
+                        at,
+                    )
+                    .with_note("a method called through its type takes the value first"),
+                );
+                None
+            }
+        };
+        let rest = args.get(1..).unwrap_or_default();
+        let Some(receiver) = receiver else {
+            // The others are checked anyway, for their own errors.
+            return self.call_value(Typed::ERROR, callee_span, rest, trailing, None, None, span);
+        };
+        let outer = self.method_callee.replace(callee_span);
+        let callee = self.through_member(through, &receiver, callee_span);
+        self.method_callee = outer;
+        let dispatch = self.take_dispatch(callee_span);
+        if let Some(overload) = self.take_overload(callee_span) {
+            return self.call_overload(overload, callee_span, rest, trailing, span);
+        }
+        let callee = callee.unwrap_or(Typed::ERROR);
+        self.call_value(callee, callee_span, rest, trailing, None, dispatch, span)
+    }
+
+    /// The value a method read through a type is called on, `expr`, given
+    /// the type named, as an argument is given its parameter's type: an
+    /// integer becomes a float, and a distinct type's value its payload.
+    /// Given a trait, it keeps its own type, which finds the `impl`. A
+    /// generic type named without its arguments takes them from it.
+    /// `None` if it is not of that type, having reported it.
+    fn through_receiver(
+        &mut self,
+        through: &Through,
+        expr: &gcsl2_syntax::ast::Expr,
+    ) -> Option<Operand> {
+        let at = self.span(expr.syntax());
+        let (typed, target) = match &through.open {
+            Some((generic, params)) => {
+                let typed = self.expr(expr);
+                let mut found: crate::infer::Found = HashMap::new();
+                crate::infer::unify(generic, &typed.ty, params, &mut found, at);
+                let map: HashMap<DeclId, Ty> = params
+                    .iter()
+                    .map(|param| {
+                        let ty = found.get(param.id()).map_or_else(
+                            || param.bound(),
+                            |candidates| Ty::union(candidates.iter().map(|(ty, _)| ty.clone())),
+                        );
+                        (param.id().clone(), ty)
+                    })
+                    .collect();
+                (typed, generic.substitute(&map))
+            }
+            None if through.trait_named().is_some() => (self.expr(expr), through.inner.clone()),
+            None => (
+                self.expr_expecting(expr, &through.inner),
+                through.inner.clone(),
+            ),
+        };
+        if typed.ty == Ty::Error {
+            return None;
+        }
+        let wrong = |this: &mut Self, ty: &Ty| {
+            let diagnostic = Diagnostic::error(
+                format!(
+                    "`{}` takes {} first: the value it is called on",
+                    through.shown(),
+                    target.with_article()
+                ),
+                at,
+            )
+            .with_primary_label(format!("this is {}", ty.with_article()));
+            this.report(this.blame(diagnostic, &[at]));
+        };
+        if through.trait_named().is_some() {
+            // A trait keeps the value's own type, which finds the `impl`.
+            if !typed.ty.fits(&target) {
+                wrong(self, &typed.ty);
+                return None;
+            }
+            return Some(Operand {
+                node: typed.node?,
+                ty: typed.ty,
+                span: at,
+            });
+        }
+        let ty = typed.ty.clone();
+        match self.convert(typed, &target, at) {
+            Some(Typed {
+                node: Some(node), ..
+            }) => Some(Operand {
+                node,
+                ty: target,
+                span: at,
+            }),
+            Some(_) => None,
+            None => {
+                wrong(self, &ty);
+                None
+            }
+        }
+    }
+
+    /// The method `through` reads, of `receiver`, read at `span`: bound to
+    /// it, and found as a call of it on a value of the type named finds
+    /// it. Through a trait, only that trait's `impl`s are looked in.
+    fn through_member(
+        &mut self,
+        through: &Through,
+        receiver: &Operand,
+        span: Span,
+    ) -> Option<Typed> {
+        let name = &*through.name;
+        if let Some(trait_def) = through.trait_named().cloned() {
+            if let Some((def, function)) = self.trait_member(&receiver.ty, name)
+                && def.id() == trait_def.id()
+            {
+                return self.trait_method_value(receiver, name, &def, function, span);
+            }
+            let id = trait_def.id().clone();
+            let lookup = self.find_methods(&receiver.ty, name, &|info| {
+                info.trait_def.as_ref().is_some_and(|def| *def.id() == id)
+            });
+            return self.methods_member(receiver, name, &through.name_ref, lookup, span);
+        }
+        match self.method_kind(&receiver.ty, name) {
+            MemberKind::Trait(def, function) => {
+                self.trait_method_value(receiver, name, &def, function, span)
+            }
+            MemberKind::Methods(lookup) => {
+                self.methods_member(receiver, name, &through.name_ref, lookup, span)
+            }
+            _ => None,
+        }
+    }
+
+    /// `Type.method` not called, read at `span`: a function that takes the
+    /// value to call it on, then the method's arguments, and calls it. The
+    /// method is `method`, as [`member_kind`](Self::member_kind) found it.
+    fn through_value(
+        &mut self,
+        through: &Through,
+        method: &MemberKind,
+        span: Span,
+    ) -> Option<Typed> {
+        let shown = through.shown();
+        let inner = through.inner.clone();
+        let name = &*through.name;
+        // The method's type on a value of the type named.
+        let function = match method {
+            MemberKind::Trait(_, function) => function.clone(),
+            MemberKind::Methods(Lookup::Found(candidates)) if self.has_overload(candidates) => {
+                self.report(
+                    Diagnostic::error(format!("`{shown}` can only be called here"), span)
+                        .with_note("its type has several methods of that name, and a call chooses among them by its arguments"),
+                );
+                return None;
+            }
+            MemberKind::Methods(Lookup::Found(candidates)) => match &candidates[..] {
+                [only] => self.candidate_type(*only, &inner, span)?,
+                _ => self.dispatched_type(candidates, &inner, name, span)?,
+            },
+            MemberKind::Methods(Lookup::Partial(lacking)) => {
+                let diagnostic = Diagnostic::error(
+                    format!("not every value of `{inner}` has a method {}", quoted(name)),
+                    span,
+                )
+                .with_note(format!("{} has none", lacking.with_article()));
+                self.report(diagnostic);
+                return None;
+            }
+            MemberKind::Methods(Lookup::Ambiguous(member, a, b)) => {
+                self.report_ambiguous(member, name, *a, *b, span);
+                return None;
+            }
+            _ => return None,
+        };
+        let unsupported = if function.ordered {
+            Some("it is ordered")
+        } else if function.params.iter().any(|param| param.rest) {
+            Some("it takes a rest parameter")
+        } else if function
+            .params
+            .iter()
+            .any(|param| matches!(param.ty.unfold(), Ty::Function(_)) && !param.escaping)
+        {
+            Some("it takes a callable that is only called")
+        } else {
+            None
+        };
+        if let Some(reason) = unsupported {
+            self.report(
+                Diagnostic::error(format!("`{shown}` can only be called here"), span)
+                    .with_note(format!("{reason}, so it cannot be a value of its own yet")),
+            );
+            return None;
+        }
+        // Every argument is given: the function cannot leave one out for
+        // the method to supply.
+        let mut callable = (*with_receiver(&function, &inner)).clone();
+        for param in &mut callable.params {
+            param.default = false;
+        }
+        // Its body: the method found on its first input, called with the
+        // others.
+        self.begin_errors();
+        let body = self.builder.begin_body(callable.params.len());
+        self.builder.set_shape(body, Arc::new(callable.shape()));
+        let depth = self.builder.depth();
+        let input =
+            |this: &Self, index: usize| SlotAt::at(&this.builder, depth, this.builder.input(index));
+        let receiver = Operand {
+            node: self.load(input(self, 0), span),
+            ty: inner,
+            span,
+        };
+        let outer = self.method_callee.replace(span);
+        let callee = self.through_member(through, &receiver, span);
+        self.method_callee = outer;
+        let dispatch = self.take_dispatch(span);
+        let checked = dispatch.is_some();
+        if let (Some(callee), false) = (callee, checked) {
+            let given: Vec<(usize, Ty, SlotAt, Span)> = function
+                .params
+                .iter()
+                .enumerate()
+                .map(|(index, param)| (index, param.ty.clone(), input(self, index + 1), span))
+                .collect();
+            let call = self.call_with_operands(callee, &given, None, &shown, span);
+            if let Some(node) = call.node {
+                self.builder.set_entry(body, node);
+            }
+        }
+        self.builder.end_body();
+        self.end_errors();
+        if checked {
+            self.report(
+                Diagnostic::error(format!("`{shown}` can only be called here"), span)
+                    .with_note(
+                        "it takes `This`, and the method it calls is found while the program runs, so the call checks what it is given",
+                    ),
+            );
+            return None;
+        }
+        let node = self.add(
+            NodeKind::Closure {
+                body,
+                up: 0,
+                name: shown.into(),
+                this: None,
+            },
+            span,
+        );
+        Some(Typed::new(node, Ty::Function(Arc::new(callable))))
     }
 
     /// The trait whose members a value of type `ty` has, if it has one's:
@@ -2393,18 +3142,52 @@ impl Checker<'_> {
     /// What `object.name` is, on a value of type `ty`, read at `span`,
     /// before anything is reported or made of it: a `static fn`, if the
     /// value is a type with one of that name; else a member of a trait the
-    /// value's type is, or is bounded by; else the methods of that name
-    /// values of its type have, among which none means a field is read.
+    /// value's type is, or is bounded by; else a field, if the value's
+    /// type names one; else the methods of that name values of its type
+    /// have, among which none means a field is read.
     /// [`member`](Self::member) acts on it, and listing a type's members
     /// asks it of each name, so that the two agree.
     pub(crate) fn member_kind(&self, ty: &Ty, name: &str, span: Span) -> MemberKind {
-        if let Ty::Exact(inner) = ty
-            && let Some(member) = self.find_static(inner, name, span)
-        {
-            return member;
+        if let Ty::Exact(inner) = ty {
+            if let Some(member) = self.find_static(inner, name, span) {
+                return member;
+            }
+            // A method of the type's values, reached through the type. A
+            // type's own value has no methods: what can be asked about a
+            // type is in `inspect`.
+            return match self.method_kind(inner, name) {
+                MemberKind::Methods(Lookup::None) => MemberKind::Methods(Lookup::None),
+                method => MemberKind::Through(Box::new(method)),
+            };
         }
         // A value whose type is a trait, or a type parameter or an enum
         // bounded by one, has the trait's members, whatever its `impl`s.
+        if let Some((trait_def, function)) = self.trait_member(ty, name) {
+            return MemberKind::Trait(trait_def, function);
+        }
+        // A field the value's type names wins over a method, so a method
+        // added to a type never takes a field away. Only a method can
+        // share a field's name, so with none, nothing need be asked.
+        if self.methods.contains_key(name) && self.receiver_trait(ty).is_none() {
+            match naming(ty, name) {
+                Naming::All => return MemberKind::Field,
+                Naming::Some { named, lacking } => {
+                    return match self.find_methods(&lacking, name, &|_| true) {
+                        Lookup::None => MemberKind::Field,
+                        _ => MemberKind::Mixed { named, lacking },
+                    };
+                }
+                Naming::None => {}
+            }
+        }
+        MemberKind::Methods(self.find_methods(ty, name, &|_| true))
+    }
+
+    /// The method `name` a value of type `ty` has, as
+    /// [`member_kind`](Self::member_kind) finds it when no field is read: a
+    /// member of a trait its type is, or is bounded by, or the methods its
+    /// values have.
+    fn method_kind(&self, ty: &Ty, name: &str) -> MemberKind {
         if let Some((trait_def, function)) = self.trait_member(ty, name) {
             return MemberKind::Trait(trait_def, function);
         }
@@ -3917,45 +4700,6 @@ impl Checker<'_> {
         }
     }
 
-    /// Warns of each field the current block declares whose name is that
-    /// of a method of `ty`, the type of the block's object: after a dot,
-    /// the method wins.
-    pub(crate) fn warn_fields_named_as_methods(&mut self, ty: &Ty) {
-        if self.methods.is_empty() {
-            return;
-        }
-        let fields = self.scopes.current().declared_fields();
-        for (name, span) in fields {
-            if !self.methods.contains_key(&name) {
-                continue;
-            }
-            // A primitive can share the name of a method that exposes it.
-            // The imported module's declaration remains directly named.
-            if self.scopes.lookup(&name).is_some_and(|(binding, _)| {
-                let binding = &self.scopes.bindings[binding.0];
-                binding.name_span == span
-                    && binding.def.is_some_and(|id| {
-                        self.defs[id.0].provider == Some(crate::operation::Provider::Builtin)
-                    })
-            }) {
-                continue;
-            }
-            if let Lookup::Found(_) = self.find_methods(ty, &name, &|_| true) {
-                let shown = name::display(&name);
-                self.report(
-                    Diagnostic::warning(
-                        format!("the field {} shares its name with a method", quoted(&name)),
-                        span,
-                    )
-                    .with_note(format!(
-                        "after a dot, the method wins: `x.{shown}` is the method, and `x[\"{shown}\"]` reads the field"
-                    ))
-                    .with_help("give the field another name"),
-                );
-            }
-        }
-    }
-
     // Interpolation.
 
     /// The text of `typed`, the value at `span` interpolated into a
@@ -3984,8 +4728,17 @@ impl Checker<'_> {
             };
             let diagnostic = Diagnostic::error("this value cannot be interpolated into a string", span)
                 .with_primary_label(format!("this is {}", typed.ty.with_article()))
-                .with_note("a value can be interpolated if its type implements `ToString`, as strings, numbers and booleans do")
-                .with_possible_suggestion("to show its debug form, call `debugString()`", span, fix);
+                .with_note("a value can be interpolated if its type implements `ToString`, as strings, numbers and booleans do");
+            // A type before a dot reaches its values' methods, not its own.
+            let diagnostic = if matches!(typed.ty, Ty::Exact(_)) {
+                diagnostic
+            } else {
+                diagnostic.with_possible_suggestion(
+                    "to show its debug form, call `debugString()`",
+                    span,
+                    fix,
+                )
+            };
             self.report(self.blame(diagnostic, &[span]));
             return None;
         }

@@ -3021,9 +3021,14 @@ impl Checker<'_> {
         };
         let dispatch = method_callee.and_then(|span| self.take_dispatch(span));
         let overload = method_callee.and_then(|span| self.take_overload(span));
+        let through = method_callee.and_then(|span| self.take_through(span));
         self.call_only_ok = None;
         self.generic_ok = None;
         self.note_calling(call);
+        // A method read through its type takes the value first.
+        if let Some(through) = through {
+            return self.call_through(&through, callee_span, &args, trailing.as_ref(), span);
+        }
         if let Some(overload) = overload {
             return self.call_overload(overload, callee_span, &args, trailing.as_ref(), span);
         }
@@ -3095,6 +3100,9 @@ impl Checker<'_> {
             }
             if let Some(overload) = self.take_overload(callee_span) {
                 return Some(self.call_overload(overload, callee_span, args, trailing, span));
+            }
+            if let Some(through) = self.take_through(callee_span) {
+                return Some(self.call_through(&through, callee_span, args, trailing, span));
             }
             return Some(self.call_value(
                 callee,

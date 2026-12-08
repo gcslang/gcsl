@@ -225,6 +225,34 @@ impl Checker<'_> {
         name: &str,
         span: Span,
     ) -> Typed {
+        // A generic type named before a dot, without its arguments: a call
+        // through it finds them from the value it is called on.
+        if self.open_type_ok.take() == Some(span.range) {
+            let open = match binding {
+                TypeBinding::List => {
+                    let var = Arc::new(crate::ty::TypeVar::new(
+                        DeclId::At(span, crate::ty::Role::Param),
+                        "T".into(),
+                    ));
+                    Some((Ty::List(Arc::new(Ty::Var(var.clone()))), vec![var]))
+                }
+                TypeBinding::Decl(def) if !def.params.is_empty() => {
+                    let args = def.params.iter().map(|param| Ty::Var(param.clone()));
+                    let generic = Ty::Named(Arc::new(NamedTy::new(def.clone(), args.collect())));
+                    Some((generic, def.params.clone()))
+                }
+                _ => None,
+            };
+            if let Some((generic, params)) = open {
+                let map: HashMap<DeclId, Ty> = params
+                    .iter()
+                    .map(|param| (param.id().clone(), param.bound()))
+                    .collect();
+                let typed = self.type_value(&generic.substitute(&map), span);
+                self.open_types.insert(span, (generic, params));
+                return typed;
+            }
+        }
         match binding {
             TypeBinding::Plain(ty) => self.type_value(&ty.clone(), span),
             TypeBinding::StaticParameter => {

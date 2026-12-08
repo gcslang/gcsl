@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/fields.rs
+assertion_line: 234
+expression: "failure(\"let f = Comparable.compare\\n1\")"
+---
+error: `Comparable.compare` can only be called here
+  ╭▸ input:1:9
+  │
+1 │ let f = Comparable.compare
+  │         ━━━━━━━━━━━━━━━━━━
+  │
+  ╰ note: it takes `This`, and the method it calls is found while the program runs, so the call checks what it is given

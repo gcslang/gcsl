@@ -1,0 +1,24 @@
+---
+source: crates/gcsl2/tests/fields.rs
+assertion_line: 297
+expression: "failure(\"type Row = { keys: Int }\\nimpl Row { fn keys(): Int { 0 } }\\nlet r: Row = { keys = 7 }\\nr.keys()\")"
+---
+warning: every value of `Row` has a field `keys`, which hides this method after a dot
+  ╭▸ input:2:15
+  │
+2 │ impl Row { fn keys(): Int { 0 } }
+  │               ━━━━
+  │
+  ├ note: after a dot, a field wins over a method of the same name
+  ╰ help: call it through its type, as in `Row.keys(value)`
+
+error: `keys` here is a field, an `Int`, which cannot be called
+  ╭▸ input:4:3
+  │
+4 │ r.keys()
+  │ ┬ ━━━━
+  │ │
+  │ this has the field `keys`
+  │
+  ├ note: after a dot, a field wins over a method of the same name
+  ╰ help: to call the method, write `Row.keys(r)`

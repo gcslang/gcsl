@@ -296,7 +296,13 @@ impl Checker<'_> {
             return self.unit_member(unit, &member, span);
         }
         let object_expr = object;
-        let Some(object) = self.operand(&object_expr) else {
+        // A generic type named before a dot can leave out its arguments.
+        if let Expr::Name(name) = &object_expr {
+            self.open_type_ok = Some(name.syntax().text_range());
+        }
+        let object = self.operand(&object_expr);
+        self.open_type_ok = None;
+        let Some(object) = object else {
             return Typed::ERROR;
         };
         self.note_receiver(&object_expr, &object.ty, optional);

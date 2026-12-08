@@ -1640,6 +1640,10 @@ impl Checker<'_> {
             return Typed::ERROR;
         }
         let def = self.implicit_member(&family, &member);
+        // It has no declaration, so a field that hides a method of its
+        // enum's trait is warned of where it is made.
+        let shown = format!("{}::{member}", shown_name(&family.name));
+        self.warn_fields_hiding_trait_members(&family, &shown, &typed.ty, span);
         if self.recorder.is_some() {
             let segments = path.segments();
             if let Some(family_name) = segments.first().and_then(|name| name.text())

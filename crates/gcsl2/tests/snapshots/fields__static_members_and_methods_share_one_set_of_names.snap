@@ -1,0 +1,14 @@
+---
+source: crates/gcsl2/tests/fields.rs
+assertion_line: 214
+expression: "failure(\"type D = trait { fn twice(): Int { 2 } }\ntype V = distinct Int\nimpl D for V {}\nimpl V { static fn twice(): Int { 5 } }\nV.twice()\")"
+---
+error: `twice` is both a static member of `V` and a method its values have
+  ╭▸ input:4:20
+  │
+3 │ impl D for V {}
+  │ ──────────── this `impl` gives its trait's default of it
+4 │ impl V { static fn twice(): Int { 5 } }
+  │                    ━━━━━
+  │
+  ╰ note: a type's static members and its methods share one set of names, since both are reached through the type

@@ -1,0 +1,14 @@
+---
+source: crates/gcsl2/tests/fields.rs
+assertion_line: 221
+expression: "failure(\"impl Int | Float { fn half(): Float { this / 2 } }\nimpl Int { static fn half(): Int { 7 } }\n[Int.half(), 4.half()]\")"
+---
+error: `half` is both a static member of `Int` and a method its values have
+  ╭▸ input:2:22
+  │
+1 │ impl Int | Float { fn half(): Float { this / 2 } }
+  │                       ──── the method is here
+2 │ impl Int { static fn half(): Int { 7 } }
+  │                      ━━━━
+  │
+  ╰ note: a type's static members and its methods share one set of names, since both are reached through the type
