@@ -3,9 +3,9 @@ source: crates/gcsl2/tests/run.rs
 expression: "render(&outcome.diagnostics, &sources, Color::Never)"
 ---
 error: expected an Int in radix 10, got "zz"
-    ╭▸ <prelude>:428:35
+    ╭▸ <prelude>:433:35
     │
-428 │         parseInt(text, radix) ?? (throw Error::Parse{ text = text; expected = "an Int in radix {radix}" })
+433 │         parseInt(text, radix) ?? (throw Error::Parse{ text = text; expected = "an Int in radix {radix}" })
     │                                   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ this was thrown, and nothing caught it
     ╰╴
 note: in this call
@@ -24,14 +24,14 @@ note: needed by this
   8 │ fn print(value: Any, end = "\n", to: Writer = io.stdout) -> {} {
     ╰╴         ──────────
 note: needed by this
-    ╭▸ <prelude/print.gcsl>:12:23
+    ╭▸ <prelude/print.gcsl>:10:23
     │
- 12 │         let text = if value is ToString and hasOwnToString(value) {
+ 10 │         let text = if value is ToString and hasOwnToString(value) {
     ╰╴                      ─────
 note: needed by this
-    ╭▸ <prelude/print.gcsl>:17:18
+    ╭▸ <prelude/print.gcsl>:15:18
     │
- 17 │         to.write(text + end)
+ 15 │         to.write(text + end)
     ╰╴                 ────
 note: in this call
     ╭▸ /input.gcsls:2:1

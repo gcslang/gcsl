@@ -1028,6 +1028,7 @@ print(\"text\")
 print(7)
 print(2.5)
 print(true)
+try { throw \"boom\" } catch error { else => print(error) }
 eprint(m)
 1",
     );
@@ -1040,10 +1041,10 @@ eprint(m)
     // payload, so `Money` is shown by its own `Debug`, held as `Any` too;
     // `Plain`, with neither, by the language's form; `Outer` too, though
     // its payload has one of its own. An `impl` for an enum is its
-    // members' own.
+    // members' own. A thrown message is shown as its message.
     assert_eq!(
         outcome.stdout,
-        "$3\n$3\n[$3]\nv1.2\nv1.2\nPlain{ 4 }\na shape\nOuter{ Version{ \"2\" } }\ntext\n7\n2.5\ntrue\n"
+        "$3\n$3\n[$3]\nv1.2\nv1.2\nPlain{ 4 }\na shape\nOuter{ Version{ \"2\" } }\ntext\n7\n2.5\ntrue\nboom\n"
     );
     assert_eq!(outcome.stderr, "$3\n");
     // A program with no `ToString` of its own.

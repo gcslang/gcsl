@@ -47,6 +47,11 @@ impl Error for Error::Message {
     fn message(): String { this }
 }
 
+# `print` shows it as its message.
+impl ToString for Error::Message {
+    fn toString(): String { this }
+}
+
 # The language's own failures.
 
 # An index past either end of a list or a string.

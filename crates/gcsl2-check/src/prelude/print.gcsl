@@ -7,10 +7,8 @@ let extern "builtin" fn hasOwnToString(value: Any): Bool
 
 fn print(value: Any, end = "\n", to: Writer = io.stdout) -> {} {
     try {
-        # As a `ToString`, its `toString()` is chosen by its type while
-        # the program runs.
         let text = if value is ToString and hasOwnToString(value) {
-            (value: ToString).toString()
+            value.toString()
         } else {
             value.debugString()
         }
