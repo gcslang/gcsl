@@ -189,7 +189,11 @@ impl Checker<'_> {
                         }
                         Some(value) => {
                             let at = self.span(value.syntax());
-                            (self.wrap(&value, &expected, at, call_only).0, at)
+                            let param = crate::ty::ParamTy {
+                                ty: expected.clone(),
+                                ..param.clone()
+                            };
+                            (self.wrap(&value, &param, at, call_only).0, at)
                         }
                         None => (Typed::ERROR, span),
                     }

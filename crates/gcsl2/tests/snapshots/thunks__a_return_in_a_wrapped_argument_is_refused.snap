@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/thunks.rs
+expression: "failure(\"fn run(body: Thunk<Int>): Int { body() }\\nfn first(xs: List<Int>): Int {\\n    run(if xs.len() == 0 { return 0 } else { xs[0] })\\n}\\nfirst([])\")"
+---
+error: this `return` would leave the thunk given to the parameter `body`, not the function it is written in
+  ╭▸ input:3:28
+  │
+3 │     run(if xs.len() == 0 { return 0 } else { xs[0] })
+  │         ───────────────────━━━━━━━━───────────────── this argument is the thunk
+  │
+  ├ note: an argument given to a `Thunk` parameter is wrapped, and runs each time the thunk is called
+  ╰ help: give the value as the argument instead, or compute it before the call

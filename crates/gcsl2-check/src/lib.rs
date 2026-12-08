@@ -1863,6 +1863,7 @@ impl Checker<'_> {
             excused: std::collections::HashSet::new(),
             probe: None,
             call_only_ok: None,
+            wrapped_thunk: None,
             generics: std::collections::HashMap::new(),
             generic_log: Vec::new(),
             instances_checking: 0,
@@ -2111,6 +2112,7 @@ impl Checker<'_> {
             excused: HashSet::new(),
             probe: None,
             call_only_ok: None,
+            wrapped_thunk: None,
             generics: HashMap::new(),
             generic_log: Vec::new(),
             instances_checking: 0,
@@ -2488,6 +2490,10 @@ pub(crate) struct Checker<'a> {
     /// Where a call-only parameter is named where it may be: as what a
     /// call calls, or as what it gives another call-only parameter.
     call_only_ok: Option<gcsl2_diagnostics::TextRange>,
+    /// While an argument given to a `Thunk` parameter is wrapped, where it
+    /// is and the parameter's name: the body that wraps it is the callable
+    /// checked at that place. See [`Checker::wrap`].
+    wrapped_thunk: Option<(Span, Option<Arc<str>>)>,
     /// The lambdas checked at each call made so far.
     generics: std::collections::HashMap<generic::LambdaId, generic::Generic>,
     /// Each lambda made and instance begun, with the number of its body,

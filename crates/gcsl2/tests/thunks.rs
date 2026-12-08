@@ -174,6 +174,22 @@ fn an_ordered_trailing_block_is_refused() {
 }
 
 #[test]
+fn a_return_in_a_wrapped_argument_is_refused() {
+    insta::assert_snapshot!(failure(
+        "fn run(body: Thunk<Int>): Int { body() }\nfn first(xs: List<Int>): Int {\n    run(if xs.len() == 0 { return 0 } else { xs[0] })\n}\nfirst([])"
+    ));
+}
+
+#[test]
+fn a_return_in_a_lambda_inside_a_wrapped_argument_leaves_the_lambda() {
+    values(&[(
+        "fn run(body: Thunk<Int>): Int { body() }\nfn apply(f: (Int): Int): Int { f(2) }\nrun(apply(x => { return x * 3 }))",
+        "fn run(body: Thunk<Int>): Int { body() }\nfn apply(f: (Int): Int): Int { f(2) }\nrun(() => apply(x => { return x * 3 }))",
+        "6",
+    )]);
+}
+
+#[test]
 fn thunk_needs_the_type_of_its_result() {
     insta::assert_snapshot!(failure("fn run(_body: Thunk): Int { 1 }\nrun(1)"));
 }

@@ -1944,6 +1944,12 @@ impl Checker<'_> {
         });
         let outer_loops =
             std::mem::replace(&mut self.loops, vec![LoopContext::callable(Vec::new())]);
+        if lambda
+            && let Some((span, param)) = &self.wrapped_thunk
+            && *span == spec.span
+        {
+            self.loops[0].thunk = Some(param.clone());
+        }
         // What it is written to throw, which is checked against what its
         // body throws, and is what a call of it while it is checked throws.
         let written_throws = self.throws_clause(spec.throws.clone(), true);
@@ -2924,6 +2930,34 @@ impl Checker<'_> {
             ));
             return Typed::ERROR;
         }
+        // An argument given to a `Thunk` parameter does not look like a
+        // function, so a `return` that would leave it is refused.
+        if let Some(param) = self
+            .loops
+            .iter()
+            .rev()
+            .find(|context| context.callable)
+            .and_then(|context| context.thunk.clone())
+        {
+            let given = match &param {
+                Some(name) => format!("the parameter {}", quoted(name)),
+                None => "a `Thunk` parameter".to_owned(),
+            };
+            let wrapped = self.wrapped_thunk.as_ref().map(|(at, _)| *at);
+            let mut diagnostic = Diagnostic::error(
+                format!(
+                    "this `return` would leave the thunk given to {given}, not the function it is written in"
+                ),
+                span,
+            )
+            .with_note("an argument given to a `Thunk` parameter is wrapped, and runs each time the thunk is called")
+            .with_help("give the value as the argument instead, or compute it before the call");
+            if let Some(at) = wrapped {
+                diagnostic = diagnostic.with_label(at, "this argument is the thunk");
+            }
+            self.report(diagnostic);
+            return Typed::ERROR;
+        }
         // In a loop, it ends the iteration, and the loop, which returns.
         let kind = if self.loops.last().is_some_and(|context| context.callable) {
             ExitKind::Stop
@@ -3884,8 +3918,7 @@ impl Checker<'_> {
                             .is_some_and(|value| self.wraps(&param.ty, value, span));
                         let typed = match value.as_ref().map(unparenthesized) {
                             Some(value) if wrapped => {
-                                let (typed, carried) =
-                                    self.wrap(&value, &param.ty, span, call_only);
+                                let (typed, carried) = self.wrap(&value, param, span, call_only);
                                 if !carried.is_empty() {
                                     *state = StateArg::Changes(carried);
                                 }
@@ -4067,7 +4100,7 @@ impl Checker<'_> {
                                 .is_some_and(|value| self.wraps(&param.ty, value, span));
                             let checked = match value.as_ref().map(unparenthesized) {
                                 Some(value) if wrapped => {
-                                    let typed = self.wrap(&value, &param.ty, span, false).0;
+                                    let typed = self.wrap(&value, &item_param, span, false).0;
                                     self.check_wrapped(&item_param, &typed, span)
                                         .then_some(typed)
                                 }
@@ -4248,25 +4281,29 @@ impl Checker<'_> {
         }
     }
 
-    /// `value`, written at `span`, wrapped to be given to a parameter of
-    /// the thunk type `param`: the body of a lambda with no parameters,
+    /// `value`, written at `span`, wrapped to be given to `param`, a
+    /// parameter of a thunk type: the body of a lambda with no parameters,
     /// which runs it each time it is called. It runs in place if the
     /// parameter is `call_only`, and can change the bindings around it,
-    /// which are returned with their types after it, as a lambda's are.
+    /// which are returned with their types after it, as a lambda's are. A
+    /// `return` in it is an error: see [`Checker::return_expr`].
     pub(crate) fn wrap(
         &mut self,
         value: &Expr,
-        param: &Ty,
+        param: &ParamTy,
         span: Span,
         call_only: bool,
     ) -> (Typed, Vec<(BindingId, Ty)>) {
-        self.lambda_from(
+        let outer = self.wrapped_thunk.replace((span, param.name.clone()));
+        let wrapped = self.lambda_from(
             None,
             BodySyntax::Expr(value.clone()),
-            Some(param),
+            Some(&param.ty),
             span,
             call_only,
-        )
+        );
+        self.wrapped_thunk = outer;
+        wrapped
     }
 
     /// Checks that a wrapped argument, `typed`, at `span`, fits `param`,
