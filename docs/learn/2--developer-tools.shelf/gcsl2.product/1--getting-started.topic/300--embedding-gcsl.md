@@ -77,7 +77,8 @@ result has a Rust type that stands for a GCSL type:
 | `{ [String]: T }` | `BTreeMap<String, T>` |
 | `{}` | `()`, as a result |
 | An `extern type` | `Arc<T>` for the Rust type `T` bound to it |
-| Anything | `Value`, or a `Handle` or a `Callable` as an argument |
+| A callable | `Callable`, as an argument |
+| Anything | `Value`, or a `Handle` as an argument |
 
 A `Vec<u8>` is `Bytes`, not a list of integers: `u8` stands for no GCSL
 type of its own. The request prepares only what each conversion needs.
