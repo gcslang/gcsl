@@ -464,12 +464,13 @@ impl FieldName {
 pub struct Shape {
     fields: Box<[FieldName]>,
     /// For a shape of more than [`SEARCHED`] fields, where each key is,
-    /// made the first time a key is looked for.
-    index: OnceLock<KeyIndex>,
+    /// made the first time a key is looked for. Boxed, as the next, so that
+    /// a shape that never needs them, which is most, stays small.
+    index: OnceLock<Box<KeyIndex>>,
     /// A few key filters found to keep every key it has, so that a view of
     /// an object of it through one is the object itself: an object a
     /// method is called on many times is looked through once.
-    whole_for: std::sync::Mutex<Vec<Arc<crate::key::KeyFilter>>>,
+    whole_for: OnceLock<Box<std::sync::Mutex<Vec<Arc<crate::key::KeyFilter>>>>>,
 }
 
 impl Clone for Shape {
@@ -518,7 +519,7 @@ impl Shape {
         Self {
             fields: fields.into(),
             index: OnceLock::new(),
-            whole_for: std::sync::Mutex::default(),
+            whole_for: OnceLock::new(),
         }
     }
 
@@ -536,14 +537,15 @@ impl Shape {
     ) -> bool {
         /// The most filters a shape remembers.
         const REMEMBERED: usize = 8;
-        let known = self.whole_for.lock().expect("never poisoned");
+        let remembered = self.whole_for.get_or_init(Box::default);
+        let known = remembered.lock().expect("never poisoned");
         if known.iter().any(|seen| Arc::ptr_eq(seen, filter)) {
             return true;
         }
         drop(known);
         let whole = self.fields.iter().all(|field| keeps(&field.key));
         if whole {
-            let mut known = self.whole_for.lock().expect("never poisoned");
+            let mut known = remembered.lock().expect("never poisoned");
             if known.len() < REMEMBERED {
                 known.push(filter.clone());
             }
@@ -557,7 +559,7 @@ impl Shape {
             return self.fields.iter().position(|field| field.key.same(key));
         }
         self.index
-            .get_or_init(|| KeyIndex::of(&self.fields))
+            .get_or_init(|| Box::new(KeyIndex::of(&self.fields)))
             .find(&self.fields, key)
     }
 }
