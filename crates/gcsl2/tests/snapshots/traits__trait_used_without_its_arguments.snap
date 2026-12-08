@@ -1,0 +1,23 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"type Source<Item> = trait { fn first(): Item }\\nfn f(s: Source): Int { 1 }\\n1\")"
+---
+warning: `s` is never used
+  ╭▸ input:2:6
+  │
+2 │ fn f(s: Source): Int { 1 }
+  │      ━
+  │
+  ╰ note: so it is never computed
+help: if that is deliberate, start the name with `_`
+  ╭╴
+2 │ fn f(_s: Source): Int { 1 }
+  ╰╴     +
+
+error: `Source` needs a type
+  ╭▸ input:2:9
+  │
+2 │ fn f(s: Source): Int { 1 }
+  │         ━━━━━━
+  │
+  ╰ help: give it its types after its name, as in `Source<Item>`

@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"impl Equatable for { x: Int } { fn equalBy(): Any { this.x } }\\n1\")"
+---
+error: `Equatable` is for a distinct type or an enum's member
+  ╭▸ input:1:1
+  │
+1 │ impl Equatable for { x: Int } { fn equalBy(): Any { this.x } }
+  │ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  │
+  ├ note: what `==` compares a value by is chosen by the type it carries while the program runs, and the values of `{ x: Int }` carry no type of their own
+  ╰ help: make the type distinct, as in `type Size = distinct { … }`

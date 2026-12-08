@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"type Source<Item> = trait { fn first(): Item }\\nimpl Source<Int> for Bool { fn first(): String { \\\"\\\" } }\\n1\")"
+---
+error: `first` does not fit `Source`'s member
+  ╭▸ input:2:32
+  │
+2 │ impl Source<Int> for Bool { fn first(): String { "" } }
+  │                                ━━━━━
+  │
+  ├ note: this is `(): String`
+  ╰ note: `Source` wants `(): Int`

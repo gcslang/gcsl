@@ -541,6 +541,29 @@ impl Checker<'_> {
         if operand.ty == Ty::Never {
             return self.diverge(&[operand.node], span);
         }
+        // `-x` and `not x` go through `Negate` and `Not` for a type of its
+        // own with an `impl` of its own, and where the language's own rules
+        // do not apply.
+        let (trait_name, method, shown) = match op {
+            PrefixOp::Neg => ("Negate", "negate", "`-`"),
+            PrefixOp::Not => ("Not", "invert", "`not`"),
+        };
+        let fixed = Self::fixed_behavior(&operand.ty);
+        let native = match op {
+            PrefixOp::Neg => number_kind(&operand.ty).is_some(),
+            PrefixOp::Not => operand.ty.is_bool(),
+        };
+        let through_trait = if native {
+            self.has_own_behavior(&operand.ty, trait_name, method)
+        } else {
+            self.behavior_applies(&operand.ty, trait_name, method)
+        };
+        if !fixed
+            && through_trait
+            && let Some(typed) = self.behavior_call(trait_name, method, &operand, &[], shown, span)
+        {
+            return typed;
+        }
         match (op, operand.ty.num_kind()) {
             (PrefixOp::Neg, Some(kind)) => {
                 // A negated integer literal is a literal too: `-1`.
@@ -814,6 +837,25 @@ impl Checker<'_> {
                 return Typed::ERROR;
             }
         };
+        // The language's own arithmetic, unless the left operand's type is
+        // not only built-in types and has an `impl` of its own of the
+        // operator's trait, as a distinct type can.
+        let (trait_name, method) = operator_trait(op);
+        let shown = format!("`{}`", op.symbol());
+        let fixed = Self::fixed_behavior(&left.ty);
+        if !fixed
+            && self.has_own_behavior(&left.ty, trait_name, method)
+            && let Some(typed) = self.behavior_call(
+                trait_name,
+                method,
+                left,
+                std::slice::from_ref(right),
+                &shown,
+                span,
+            )
+        {
+            return typed;
+        }
         if op == BinaryOp::Add
             && let Some(joined) = self.join_lists(operands, span)
         {
@@ -826,10 +868,26 @@ impl Checker<'_> {
             );
             return Typed::new(node, Ty::String);
         }
-        self.arith(arith, operands, span).unwrap_or_else(|| {
-            self.not_numbers(op.symbol(), operands);
-            Typed::ERROR
-        })
+        if let Some(typed) = self.arith(arith, operands, span) {
+            return typed;
+        }
+        // Where the language's own rules do not apply, the operator's
+        // trait is asked.
+        if !fixed
+            && self.behavior_applies(&left.ty, trait_name, method)
+            && let Some(typed) = self.behavior_call(
+                trait_name,
+                method,
+                left,
+                std::slice::from_ref(right),
+                &shown,
+                span,
+            )
+        {
+            return typed;
+        }
+        self.not_numbers(op.symbol(), operands);
+        Typed::ERROR
     }
 
     /// `a ?? b`: `a`, unless it is `none`, in which case `b`, which is
@@ -876,9 +934,27 @@ impl Checker<'_> {
         )
     }
 
-    /// `and` or `or`, on two booleans.
+    /// `and` or `or`, on two booleans, or for another type, a call of its
+    /// `And` or `Or`.
     fn logical(&mut self, op: BinaryOp, operands: &Operands, span: Span) -> Typed {
         let (left, right) = (&operands.left, &operands.right);
+        let (trait_name, method) = operator_trait(op);
+        if !left.ty.is_bool()
+            && !Self::fixed_behavior(&left.ty)
+            && self.behavior_applies(&left.ty, trait_name, method)
+        {
+            let shown = format!("`{}`", op.symbol());
+            if let Some(typed) = self.behavior_call(
+                trait_name,
+                method,
+                left,
+                std::slice::from_ref(right),
+                &shown,
+                span,
+            ) {
+                return typed;
+            }
+        }
         // A right operand that never gives a value may not be needed.
         let right_is_bool = right.ty.is_bool() || right.ty == Ty::Never;
         match (left.ty.is_bool(), right_is_bool) {
@@ -957,15 +1033,37 @@ impl Checker<'_> {
             }
         }
         let mut comparisons = Vec::with_capacity(ops.len());
+        // Whether each comparison calls the left operand's `compare`,
+        // rather than following the language's own rules.
+        let mut through_trait = Vec::with_capacity(ops.len());
         for (index, op) in ops.iter().enumerate() {
             let (left, right) = (&operands[index], &operands[index + 1]);
             // A later comparison with an operand that never gives a value
             // is never made, so how it would compare does not matter.
             if right.ty == Ty::Never {
                 comparisons.push((cmp_op(*op), CmpKind::Deep));
+                through_trait.push(false);
                 continue;
             }
-            let Some(kind) = cmp_kind(cmp_op(*op), &left.ty, &right.ty) else {
+            // An ordering of a type of its own with its own `Comparable`,
+            // or of a type the language's own rules do not order, such as
+            // a list or a type parameter, calls `compare`.
+            let ordering = !matches!(cmp_op(*op), CmpOp::Eq | CmpOp::Ne);
+            let fixed = Self::fixed_behavior(&left.ty);
+            let kind = cmp_kind(cmp_op(*op), &left.ty, &right.ty);
+            let compare = ordering
+                && !fixed
+                && if kind.is_some() {
+                    self.has_own_behavior(&left.ty, "Comparable", "compare")
+                } else {
+                    self.behavior_applies_with(&left.ty, "Comparable", "compare", true)
+                };
+            if compare {
+                comparisons.push((cmp_op(*op), CmpKind::Int));
+                through_trait.push(true);
+                continue;
+            }
+            let Some(kind) = kind else {
                 // Only the first pair at fault: an operand is in two pairs,
                 // and one mistake is reported once.
                 let pair = Operands {
@@ -976,6 +1074,27 @@ impl Checker<'_> {
                 return Typed::ERROR;
             };
             comparisons.push((cmp_op(*op), kind));
+            through_trait.push(false);
+        }
+        // An equality that compares deeply can meet values of a type that
+        // says what it is compared by, if the program has one.
+        let deep = comparisons
+            .iter()
+            .any(|(op, kind)| *kind == CmpKind::Deep && matches!(op, CmpOp::Eq | CmpOp::Ne));
+        let by = if deep { self.equal_by(span) } else { None };
+        if through_trait.contains(&true) || by.is_some() {
+            let typed = self.trait_comparison(
+                &operands,
+                &comparisons,
+                &through_trait,
+                &ops,
+                by.as_deref(),
+                span,
+            );
+            if later_stepped {
+                return self.step(typed, span);
+            }
+            return typed;
         }
 
         let node = if let [(op, kind)] = comparisons[..] {
@@ -991,6 +1110,79 @@ impl Checker<'_> {
             return self.step(typed, span);
         }
         typed
+    }
+
+    /// A comparison, or a chain of them, at `span`, of `operands`, some of
+    /// which call the left operand's `compare`, as `through_trait` says, or
+    /// compare values of types that say what they are compared by, as `by`
+    /// says: each comparison made in turn, `a < b < c` as `a < b and b <
+    /// c`, with each operand computed once, and one that calls `compare`
+    /// comparing its result with zero. `comparisons` holds each one's
+    /// operator, and how the others compare.
+    fn trait_comparison(
+        &mut self,
+        operands: &[Operand],
+        comparisons: &[(CmpOp, CmpKind)],
+        through_trait: &[bool],
+        ops: &[CompareOp],
+        by: Option<&gcsl2_runtime::ir::EqualBy>,
+        span: Span,
+    ) -> Typed {
+        let slots: Vec<crate::SlotAt> = operands
+            .iter()
+            .map(|operand| self.slot(operand.node))
+            .collect();
+        let mut tests: Vec<NodeId> = Vec::with_capacity(comparisons.len());
+        for (index, (&(op, kind), &trait_call)) in comparisons.iter().zip(through_trait).enumerate()
+        {
+            let read = |this: &mut Self, at: usize| Operand {
+                node: this.load(slots[at], operands[at].span),
+                ty: operands[at].ty.clone(),
+                span: operands[at].span,
+            };
+            let (left, right) = (read(self, index), read(self, index + 1));
+            let test = if trait_call {
+                let shown = format!("`{}`", ops[index].symbol());
+                let Some(call) = self.behavior_call(
+                    "Comparable",
+                    "compare",
+                    &left,
+                    std::slice::from_ref(&right),
+                    &shown,
+                    span,
+                ) else {
+                    return Typed::ERROR;
+                };
+                let Some(call) = call.node else {
+                    return Typed::ERROR;
+                };
+                let zero = self.add(NodeKind::Const(Value::Int(Int::from(0))), span);
+                self.add(NodeKind::Compare(op, CmpKind::Int, call, zero), span)
+            } else if let Some(by) = by
+                && kind == CmpKind::Deep
+                && matches!(op, CmpOp::Eq | CmpOp::Ne)
+            {
+                self.add(
+                    NodeKind::EqualBy {
+                        negate: op == CmpOp::Ne,
+                        left: left.node,
+                        right: right.node,
+                        by: Box::new(by.clone()),
+                    },
+                    span,
+                )
+            } else {
+                self.add(NodeKind::Compare(op, kind, left.node, right.node), span)
+            };
+            tests.push(test);
+        }
+        // Each comparison is made only if those before it hold.
+        let last = tests.pop().expect("a comparison has a test");
+        let node = tests
+            .into_iter()
+            .rev()
+            .fold(last, |rest, test| self.add(NodeKind::And(test, rest), span));
+        Typed::new(node, Ty::Bool)
     }
 
     /// Arithmetic. Integers stay integers, except under `/`; otherwise any
@@ -1159,6 +1351,23 @@ impl Checker<'_> {
 /// `name` quoted for a diagnostic's message: in backticks, as messages
 /// quote code. A name that needs backticks in source is shown with just
 /// those, which is also how it is written.
+/// The prelude's trait behind the binary operator `op`, and its member.
+fn operator_trait(op: BinaryOp) -> (&'static str, &'static str) {
+    match op {
+        BinaryOp::Add => ("Add", "add"),
+        BinaryOp::Sub => ("Subtract", "subtract"),
+        BinaryOp::Mul => ("Multiply", "multiply"),
+        BinaryOp::Div => ("Divide", "divide"),
+        BinaryOp::FloorDiv => ("FloorDivide", "floorDivide"),
+        BinaryOp::Rem => ("Remainder", "remainder"),
+        BinaryOp::Pow => ("Power", "power"),
+        BinaryOp::And => ("And", "both"),
+        BinaryOp::Or => ("Or", "either"),
+        BinaryOp::In | BinaryOp::NotIn => ("Contains", "contains"),
+        BinaryOp::Coalesce | BinaryOp::Union => ("", ""),
+    }
+}
+
 /// The kind of number every value of `ty` is: `Some(Some(kind))` if they
 /// are all numbers of one kind, and `Some(None)` if they are of type `Int |
 /// Float`, which arithmetic takes as a float.

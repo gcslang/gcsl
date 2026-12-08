@@ -51,6 +51,7 @@ The language's own failures are members too. Each has a message:
 | `Error::DuplicateKey` | An object given two fields with one computed key | `key` |
 | `Error::WrongThis` | A method found while the program runs, given a value of another type | `method`, `expected` |
 | `Error::DependsOnItself` | A value whose computation needs itself | None |
+| `Error::EqualityLoop` | Comparing two values by their [`equalBy()`](~gcsl2/language/traits-and-methods#the-languages-behaviors), which led back to a value of their own type | `name` |
 | `Error::Assertion` | A false [`assert`](~gcsl2/language/assertions-and-guards) | `condition`, `parts`, `detail`, `report` |
 | `Error::Message` | `throw "text"` | Its payload is the text |
 
@@ -166,6 +167,8 @@ throw, so that a `catch` knows what it must handle:
   can't.
 - A call throws what its callee throws, and what any callable given to it
   throws, if the callee calls it.
+- A `try` throws what its `catch` throws, and nothing its body throws,
+  which the `catch` handles.
 - Reading a binding throws nothing: the binding's own value can throw
   where it is written. See [Failure and
   Laziness](~gcsl2/language/failure-and-laziness).

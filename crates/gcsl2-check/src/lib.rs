@@ -1821,6 +1821,7 @@ impl Checker<'_> {
             file_scope: 0,
             root_depth: 0,
             dispatches: std::collections::HashMap::new(),
+            overloads: std::collections::HashMap::new(),
             prelude_span: Span::new(file, gcsl2_diagnostics::TextRange::default()),
             method_callee: None,
             pending_bounds: Vec::new(),
@@ -1828,7 +1829,7 @@ impl Checker<'_> {
             trying: false,
             last_given: None,
             def_calls: Vec::new(),
-            def_call_set: std::collections::HashSet::new(),
+            def_call_set: std::collections::HashMap::new(),
             calls_of: std::collections::HashMap::new(),
             next_call: 0,
             changed_defs: Vec::new(),
@@ -1901,6 +1902,7 @@ impl Checker<'_> {
                 && self.def_calls.is_empty()
                 && self.changed_defs.is_empty()
                 && self.dispatches.is_empty()
+                && self.overloads.is_empty()
                 && self.recursive_coercions.is_empty()
                 && self.excused.is_empty()
                 && self.reported_clashes.is_empty()
@@ -2070,6 +2072,7 @@ impl Checker<'_> {
             file_scope: declared.file_scope,
             root_depth: declared.root_depth,
             dispatches: HashMap::new(),
+            overloads: HashMap::new(),
             prelude_span: declared.prelude_span,
             method_callee: None,
             pending_bounds: Vec::new(),
@@ -2077,7 +2080,7 @@ impl Checker<'_> {
             trying: false,
             last_given: None,
             def_calls: Vec::new(),
-            def_call_set: HashSet::new(),
+            def_call_set: HashMap::new(),
             calls_of: HashMap::new(),
             next_call: 0,
             changed_defs: Vec::new(),
@@ -2503,6 +2506,9 @@ pub(crate) struct Checker<'a> {
     /// The methods found while the program runs whose calls must check
     /// their arguments, by where each is read.
     dispatches: std::collections::HashMap<Span, traits::Dispatch>,
+    /// The overload sets read as what a call calls, by where each is read,
+    /// until the call chooses among them.
+    overloads: std::collections::HashMap<Span, traits::Overload>,
     /// Where the prelude declares `Debug`, which its native method is
     /// shown at.
     prelude_span: Span,
@@ -2523,8 +2529,10 @@ pub(crate) struct Checker<'a> {
     /// Which definitions call which, as caller and callee: see
     /// [`Checker::propagate_throws`].
     def_calls: Vec<function::DefCall>,
-    /// The same calls, as caller and callee, to find one quickly.
-    def_call_set: std::collections::HashSet<(function::DefId, function::DefId)>,
+    /// The same calls, as caller, callee and whether the call is in a
+    /// `try`'s body, to find one quickly; for one that is, what the callee
+    /// was known to throw when it was found, which the `catch` handles.
+    def_call_set: std::collections::HashMap<(function::DefId, function::DefId, bool), Ty>,
     /// The calls each definition makes or is the callee of.
     calls_of: std::collections::HashMap<function::DefId, Vec<function::DefCall>>,
     /// The number the next call found gets, which orders calls.
@@ -2703,6 +2711,11 @@ impl Checker<'_> {
         };
         self.prelude.to_string = find(self, "ToString");
         self.prelude.debug = find(self, "Debug");
+        for name in traits::BEHAVIORS {
+            if let Some(def) = find(self, name) {
+                self.prelude.behaviors.insert(name, def);
+            }
+        }
         let decl = |this: &Self, name: &str| match this.scopes.lookup(name) {
             Some((id, _)) => match &this.scopes.bindings[id.0].ty_binding {
                 Some(named::TypeBinding::Decl(def)) => Some(def.clone()),
@@ -2725,6 +2738,20 @@ impl Checker<'_> {
             self.prelude_span = self.traits[debug.id()].span;
         }
         self.declare_definitions_in(&statements, Some(&statement_files));
+        // The functions a loop pulls with, which are private to their file.
+        let private = |this: &Self, name: &str| {
+            let scope = this.scopes.scopes.last()?;
+            let id = scope
+                .private
+                .values()
+                .find_map(|names| names.get(name).copied())?;
+            this.scopes.bindings[id.0].def
+        };
+        self.prelude.pull_next = private(self, "pullNext");
+        self.prelude.pull_stream = private(self, "pullStream");
+        self.prelude.collect_items = private(self, "collectItems");
+        self.prelude.equal_by_of = private(self, "equalByOf");
+        self.prelude.debug_string_of = private(self, "debugStringOf");
         self.collect_impls_in(&statements, Some(&statement_files));
         self.in_prelude = false;
         self.switch_file(file);
@@ -2792,6 +2819,14 @@ impl Checker<'_> {
     fn report(&mut self, diagnostic: Diagnostic) {
         self.diagnostics.push(diagnostic);
         self.reported_in.push(self.checking_definition());
+    }
+
+    /// Reports `diagnostic` as found checking `definition`, the top-level
+    /// definition it was checked in, if any: for what is found of it only
+    /// after, when another is checked.
+    fn report_in(&mut self, diagnostic: Diagnostic, definition: Option<function::DefId>) {
+        self.diagnostics.push(diagnostic);
+        self.reported_in.push(definition);
     }
 
     /// Notes that checking went deeper than it allows, which is reported.

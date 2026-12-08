@@ -46,6 +46,13 @@ use RtType::{Any, Bool, Float as FloatType, Int as IntType, Range, String as Str
 primitives! {
     /// The debug form of a complete value.
     DebugString: "debugString"(Any) -> StringType, &[0], |args| Ok(Value::from(args[0].to_string()));
+    /// Whether a value's `ToString`, if it has one, is its own type's
+    /// rather than one its payload has: here, whether it carries no mark.
+    /// Where the program has distinct types or members with an `impl` of
+    /// their own, the checker gives them.
+    HasOwnToString: "hasOwnToString"(Any) -> Bool, &[], |args| {
+        Ok(Value::Bool(args[0].marks().next().is_none()))
+    };
     /// The number of items in a list.
     ListLength: "listLength"(list(Any)) -> IntType, &[], |args| {
         let Value::List(items) = args[0].plain_ref() else { unreachable!("a list") };

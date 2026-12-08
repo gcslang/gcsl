@@ -424,7 +424,22 @@ impl Checker<'_> {
             this.add(NodeKind::Load(SlotRef::local(slot)), span)
         };
         let kind = if arity == 1 {
-            NodeKind::Builtin(builtin, load(self, 0))
+            let value = load(self, 0);
+            // A debug form shows a value of a type with a `Debug` of its
+            // own, wherever it is in the value, by that.
+            match builtin {
+                gcsl2_runtime::Builtin::DebugString => match self.show_by(span) {
+                    Some(by) => NodeKind::ShowBy { value, by },
+                    None => NodeKind::Builtin(builtin, value),
+                },
+                // A value has a `ToString` of its own if its type is
+                // one of those with an `impl` of their own.
+                gcsl2_runtime::Builtin::HasOwnToString => match self.own_to_string() {
+                    Some(tests) => NodeKind::OutermostIs(tests, value),
+                    None => NodeKind::Builtin(builtin, value),
+                },
+                _ => NodeKind::Builtin(builtin, value),
+            }
         } else {
             let arguments = (0..arity).map(|index| load(self, index)).collect();
             NodeKind::BuiltinMany(builtin, arguments)

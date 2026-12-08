@@ -1,9 +1,17 @@
 import "io"
 import Writer from "io"
 
+# Whether a value's `ToString`, if it has one, is its own type's rather
+# than one its payload has, as a distinct type over `Int` has `Int`'s.
+let extern "builtin" fn hasOwnToString(value: Any): Bool
+
 fn print(value: Any, end = "\n", to: Writer = io.stdout) -> {} {
     try {
-        let text = if value is ToString { value.toString() } else { value.debugString() }
+        let text = if value is ToString and hasOwnToString(value) {
+            value.toString()
+        } else {
+            value.debugString()
+        }
         to.write(text + end)
     } catch error { else => abort error }
 }

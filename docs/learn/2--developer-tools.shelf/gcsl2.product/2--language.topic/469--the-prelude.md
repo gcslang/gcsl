@@ -2,7 +2,8 @@
 title: The Prelude
 type: reference
 description: What every GCSL 2 file sees without importing it, the traits
-  ToString and Debug, the enum Error, and print, eprint and debug; which
+  ToString and Debug, the enum Error, the traits behind the language's
+  operators, comparisons and loops, and print, eprint and debug; which
   values implement each trait; the prelude as a module that imports; and
   how a file's own names hide the prelude's.
 related:
@@ -48,6 +49,19 @@ A distinct type of a string, a number, or a boolean implements `ToString`
 through its payload's type, and is shown as its payload. An `impl` for the
 distinct type itself is more specific, and wins.
 
+`print` and `eprint` show a value by its type's own `ToString`, and any
+other value by its [debug form](#debug). A `ToString` a distinct type has
+only through its payload doesn't count, so a distinct type over `Int` is
+printed in its debug form, or by its own `Debug` if it has one:
+
+```gcsl
+type Money = distinct Int
+impl Debug for Money { fn debugString(): String { "${this}" } }
+
+print(Money{ 3 })    # writes $3
+"{Money{ 3 }}"       # "3"
+```
+
 Objects and lists don't implement `ToString`, since there's no one plain
 form for them. Show one with `debugString()`.
 
@@ -61,8 +75,9 @@ type Debug = trait {
 }
 ```
 
-The language gives every value its debug form, so `Debug` can't be
-implemented. A string's debug form is in quotes, and an object's lists its
+The language gives every value its debug form, with a
+[default impl](~gcsl2/language/traits-and-methods#default-impls) of `Debug`
+for `Any`. A string's debug form is in quotes, and an object's lists its
 fields:
 
 ```gcsl
@@ -71,6 +86,68 @@ fields:
 
 The result is a string, which is shown here in its own debug form, so its
 quotes and braces are escaped.
+
+A distinct type or an enum's member can give its own debug form with an
+`impl` of `Debug`, which wins over the default:
+
+```gcsl
+type Version = distinct String
+impl Debug for Version { fn debugString(): String { "v{this}" } }
+
+Version{ "1.3" }.debugString()    # "v1.3"
+```
+
+A type's own form is used wherever a value of it is shown in a debug
+form, inside a list or an object too: by `debugString()`, by `print`, and
+in an assertion's report. The value `gcsl2 run` prints at the end is
+written after the program has run, in the language's form.
+
+```gcsl
+type Version = distinct String
+impl Debug for Version { fn debugString(): String { "v{this}" } }
+
+[Version{ "1.3" }, 2].debugString()    # "[v1.3, 2]"
+```
+
+An `impl` of `Debug` for any other type is an error: a value's debug form
+is chosen by the type it carries while the program runs, and only a
+distinct type's values and an enum's members carry one.
+
+## The language's behaviors
+
+The other traits in the prelude are the language's behaviors: an operator,
+a comparison, `in`, `[…]`, or `for` goes through one of them for a value
+whose type implements it. The language's own types implement those they
+take part in, so a [bound](~gcsl2/language/traits-and-methods#a-trait-as-a-type)
+such as `T: Add<T, T>` takes an `Int`.
+
+| Trait | Its method | What it backs |
+|---|---|---|
+| `Equatable` | `equalBy(): Any` | `==` and `!=`, for a distinct type or an enum's member |
+| `Comparable` | `compare(other: This): Int` | `<`, `<=`, `>`, `>=` |
+| `Add<Other, Result>` | `add(other: Other): Result` | `+` |
+| `Subtract<Other, Result>` | `subtract(other: Other): Result` | `-` between two values |
+| `Multiply<Other, Result>` | `multiply(other: Other): Result` | `*` |
+| `Divide<Other, Result>` | `divide(other: Other): Result` | `/` |
+| `FloorDivide<Other, Result>` | `floorDivide(other: Other): Result` | `//` |
+| `Remainder<Other, Result>` | `remainder(other: Other): Result` | `%` |
+| `Power<Other, Result>` | `power(other: Other): Result` | `**` |
+| `And<Other, Result>` | `both(other: Other): Result` | `and`, for a type other than `Bool` |
+| `Or<Other, Result>` | `either(other: Other): Result` | `or`, for a type other than `Bool` |
+| `Negate<Result>` | `negate(): Result` | `-` before a value |
+| `Not<Result>` | `invert(): Result` | `not`, for a type other than `Bool` |
+| `Contains<Item>` | `contains(item: Item): Bool` | `in` and `not in` |
+| `Index<Key, Value>` | `at(key: Key): Value` | `x[key]` and slices |
+| `Iterable<Item>` | `iterate(): Iterator<Item>` | `for`, and `...` in a list |
+| `Iterator<Item>` | `next(): [Item, Iterator<Item>]?` | A computed sequence: the next item and the rest |
+| `Stream<Item>` | `next() -> Item?` | `for` over something pulled from in order |
+
+The language's own rules for numbers, strings, and booleans come first:
+`1 + 2` never calls `add`. Every iterator is iterable, giving itself, and
+every iterable implements `Contains`, by default `impl`s. Lists, ranges,
+and strings are iterators. See
+[Traits and methods](~gcsl2/language/traits-and-methods#the-languages-behaviors)
+for implementing them.
 
 ## Error
 

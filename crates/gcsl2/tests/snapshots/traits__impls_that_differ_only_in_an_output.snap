@@ -1,0 +1,15 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"type Source<Item> = trait { fn first(): Item }\\ntype Box = distinct Int\\nimpl Source<Int> for Box { fn first(): Int { 1 } }\\nimpl Source<String> for Box { fn first(): String { \\\"\\\" } }\\n1\")"
+---
+error: two `impl`s of `Source` apply to some of the same values
+  ╭▸ input:4:1
+  │
+3 │ impl Source<Int> for Box { fn first(): Int { 1 } }
+  │ ──────────────────────── the other `impl`
+4 │ impl Source<String> for Box { fn first(): String { "" } }
+  │ ━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  │
+  ├ note: `Source`'s members only give `Item` out, so no use of `Source` chooses by it: a type has one `impl` of it
+  ├ note: both are for `Box`, so its values would have two of each method
+  ╰ note: only an `impl` for a distinct type or an enum's member can be inside another's type: it is the more specific

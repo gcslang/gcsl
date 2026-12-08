@@ -444,6 +444,744 @@ biggest(1, Version{{ \"x\" }})"
     );
 }
 
+/// A trait whose parameter its members only give out, and one whose
+/// parameter they take in, with `impl`s for distinct types.
+const GENERIC: &str = "type Source<Item> = trait {
+    fn first(): Item
+    fn both(): [Item, Item] { [this.first(), this.first()] }
+}
+type Sink<Item> = trait { fn put(item: Item): String }
+type Box = distinct { value: Int }
+type Words = distinct { words: List<String> }
+type Pair<T> = distinct { a: T; b: T }
+impl Source<Int> for Box { fn first(): Int { this.value } }
+impl Source<String> for Words { fn first(): String { this.words[0] } }
+impl<T> Source<T> for Pair<T> { fn first(): T { this.a } }
+impl Sink<Int> for Box { fn put(item: Int): String { \"an Int, {item}\" } }
+impl Sink<String> for Box { fn put(item: String): String { \"a String, {item}\" } }
+fn box(): Box { Box{ value = 3 } }
+fn words(): Words { Words{ words = [\"w\"] } }
+";
+
+#[test]
+fn a_trait_with_type_parameters() {
+    values(&[
+        // A member's type, and a default method's, with the argument an
+        // `impl` gives.
+        (&format!("{GENERIC}box().first() + 1"), "4"),
+        (&format!("{GENERIC}box().both()"), "[3, 3]"),
+        (&format!("{GENERIC}words().both()"), "[\"w\", \"w\"]"),
+        // An `impl` whose type parameter its type fixes.
+        (
+            &format!("{GENERIC}let p = Pair<Bool>{{ a = true; b = false }}\np.both()"),
+            "[true, true]",
+        ),
+        // Through a bound, and through the trait as a type.
+        (
+            &format!(
+                "{GENERIC}fn twice<T: Source<Int>>(s: T): Int {{ s.first() * 2 }}\ntwice(box())"
+            ),
+            "6",
+        ),
+        (
+            &format!(
+                "{GENERIC}fn f(s: Source<Int>): Int {{ s.first() }}\nf(Pair<Int>{{ a = 7; b = 8 }})"
+            ),
+            "7",
+        ),
+    ]);
+}
+
+#[test]
+fn a_trait_parameter_only_given_out_takes_a_wider_type() {
+    values(&[
+        // `Item` is given out, so a `Source<Int>` is a `Source<Int | String>`,
+        // found while the program runs among both `impl`s.
+        (
+            &format!(
+                "{GENERIC}fn f(s: Source<Int | String>): Int | String {{ s.first() }}\n[f(box()), f(words())]"
+            ),
+            "[3, \"w\"]",
+        ),
+        // And one trait's use fits another's with a wider argument.
+        (
+            &format!(
+                "{GENERIC}fn g<T>(s: Source<T>): Source<T | None> {{ s }}\nfn h(s: Source<Int?>): Int? {{ s.first() }}\nh(g(box()))"
+            ),
+            "3",
+        ),
+    ]);
+}
+
+#[test]
+fn a_call_infers_a_trait_argument_through_an_impl() {
+    values(&[
+        (
+            &format!(
+                "{GENERIC}fn take<T>(s: Source<T>): T {{ s.first() }}\nlet n: Int = take(box())\nn"
+            ),
+            "3",
+        ),
+        (
+            &format!(
+                "{GENERIC}fn take<T>(s: Source<T>): T {{ s.first() }}\nlet s: String = take(words())\ns"
+            ),
+            "\"w\"",
+        ),
+        (
+            &format!(
+                "{GENERIC}fn take<T>(s: Source<T>): T {{ s.first() }}\nlet b: Bool = take(Pair<Bool>{{ a = true; b = true }})\nb"
+            ),
+            "true",
+        ),
+    ]);
+}
+
+#[test]
+fn impls_that_differ_in_an_input_are_chosen_by_the_argument() {
+    values(&[
+        (&format!("{GENERIC}box().put(1)"), "\"an Int, 1\""),
+        (&format!("{GENERIC}box().put(\"x\")"), "\"a String, x\""),
+        (&format!("{GENERIC}box().put(item = 2)"), "\"an Int, 2\""),
+        // An argument that can be either is chosen while the program runs.
+        (
+            &format!(
+                "{GENERIC}fn pick(flag: Bool): Int | String {{ if flag {{ 1 }} else {{ \"s\" }} }}\n[box().put(pick(true)), box().put(pick(false))]"
+            ),
+            "[\"an Int, 1\", \"a String, s\"]",
+        ),
+        // A `Sink<Int>` has only the one that takes an `Int`.
+        (
+            &format!("{GENERIC}fn f(s: Sink<Int>): String {{ s.put(5) }}\nf(box())"),
+            "\"an Int, 5\"",
+        ),
+    ]);
+}
+
+#[test]
+fn the_value_chooses_its_type_s_impls_then_the_argument_chooses_among_them() {
+    let sinks = "type Sink<Item> = trait { fn put(item: Item): String }
+type Box = distinct Int
+type Other = distinct String
+impl Sink<Int> for Box { fn put(_item: Int): String { \"box int\" } }
+impl Sink<String> for Box { fn put(_item: String): String { \"box string\" } }
+impl Sink<Int | Bool> for Other { fn put(_item: Int | Bool): String { \"other\" } }
+fn f(flag: Bool): Box | Other { if flag { Box{ 1 } } else { Other{ \"x\" } } }
+";
+    values(&[(
+        &format!("{sinks}[f(true).put(1), f(false).put(1), Box{{ 2 }}.put(\"s\")]"),
+        "[\"box int\", \"other\", \"box string\"]",
+    )]);
+    // `Other` takes no `String`, and the value can be an `Other`.
+    let rendered = failure(&format!("{sinks}f(true).put(\"s\")"));
+    assert!(
+        rendered.starts_with("error: no `impl` of `Sink.put` here takes a `String`"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn an_input_of_a_distinct_type_is_more_specific_than_its_payloads() {
+    let scale = "type Scale<Other, Result> = trait { fn scale(other: Other): Result }
+type Duration = distinct Int
+impl Scale<Int, Duration> for Duration { fn scale(other: Int): Duration { Duration{ this * other } } }
+impl Scale<Duration, Int> for Duration { fn scale(other: Duration): Int { this * other } }
+fn either(flag: Bool): Int | Duration { if flag { 2 } else { Duration{ 5 } } }
+let d = Duration{ 3 }
+";
+    values(&[
+        (&format!("{scale}d.scale(2)"), "Duration{ 6 }"),
+        (&format!("{scale}d.scale(d)"), "9"),
+        (&format!("{scale}d.scale(either(true))"), "Duration{ 6 }"),
+        (&format!("{scale}d.scale(either(false))"), "15"),
+    ]);
+}
+
+#[test]
+fn an_impl_for_a_type_that_refers_to_its_trait_with_the_same_arguments() {
+    values(&[(
+        "type A<T> = trait { fn a(): T }
+type Node<T> = distinct { value: T; next: A<T>? }
+impl<T> A<T> for Node<T> { fn a(): T { this.value } }
+fn f(x: A<Int>): Int { x.a() }
+let n = Node<Int>{ value = 1; next = Node<Int>{ value = 2; next = none } }
+[f(n), n.a()]",
+        "[1, 1]",
+    )]);
+}
+
+/// A type parameter bounded by a trait whose arguments name it, as `T:
+/// Plus<T, T>`: its meaning is worked out without following the bound back
+/// into itself, and a call inside the generic function chooses by the
+/// values of the object and the argument while the program runs.
+#[test]
+fn a_type_parameter_bounded_by_a_trait_that_names_it() {
+    values(&[(
+        "type Plus<Other, Result> = trait { fn plus(other: Other): Result }
+impl Plus<Int, Int> for Int { fn plus(other: Int): Int { this + other } }
+impl Plus<Float, Float> for Int { fn plus(other: Float): Float { this + other } }
+impl Plus<String, String> for String { fn plus(other: String): String { this + other } }
+fn sum<T: Plus<T, T>>(a: T, b: T): T { a.plus(b) }
+[sum(1, 2), sum(\"x\", \"y\")]",
+        "[3, \"xy\"]",
+    )]);
+}
+
+#[test]
+fn the_built_in_types_implement_the_behavior_traits() {
+    values(&[
+        (
+            "[3.add(4), 3.add(1.5), 2.5.add(1), \"a\".add(\"b\")]",
+            "[7, 4.5, 3.5, \"ab\"]",
+        ),
+        ("[1].add([\"x\"])", "[1, \"x\"]"),
+        (
+            "[7.subtract(2), 3.multiply(2.0), 7.divide(2), 7.floorDivide(2), 7.remainder(3), 2.power(10), 2.0.power(2)]",
+            "[5, 6.0, 3.5, 3, 1, 1024, 4.0]",
+        ),
+        (
+            "[5.negate(), true.invert(), true.both(false), false.either(true)]",
+            "[-5, false, false, true]",
+        ),
+        (
+            "[3.compare(3.0), \"a\".compare(\"b\"), [1, 2].compare([1, 3]), [1, 2].compare([1]), [[1], [2]].compare([[1], [2]])]",
+            "[0, -1, -1, 1, 0]",
+        ),
+        (
+            "let r = 1..5\n[\"hello\".contains(\"ell\"), r.contains(4), r.contains(5), (1..=5).contains(5)]",
+            "[true, true, false, true]",
+        ),
+        ("[[10, 20].at(1), \"abc\".at(0)]", "[20, \"a\"]"),
+        ("[10, 20, 30].at(1..3)", "[20, 30]"),
+    ]);
+}
+
+#[test]
+fn a_bound_on_a_behavior_trait_takes_the_built_in_types() {
+    values(&[
+        (
+            "fn sum<T: Add<T, T>>(a: T, b: T): T { a.add(b) }\n[sum(1, 2), sum(\"x\", \"y\"), sum(1.5, 2.0), sum([1], [2])]",
+            "[3, \"xy\", 3.5, [1, 2]]",
+        ),
+        (
+            "fn big<T: Comparable>(a: T, b: T): T { if a.compare(b) > 0 { a } else { b } }\n[big(1, 2), big(\"z\", \"a\"), big([1, 2], [1, 1])]",
+            "[2, \"z\", [1, 2]]",
+        ),
+    ]);
+}
+
+const DURATION: &str = "type Duration = distinct Int
+impl Multiply<Int, Duration> for Duration { fn multiply(other: Int): Duration { Duration{ (this: Int) * other } } }
+impl Multiply<Duration, Int> for Duration { fn multiply(other: Duration): Int { (this: Int) * other } }
+impl Add<Duration, Duration> for Duration { fn add(other: Duration): Duration { Duration{ (this: Int) + other } } }
+impl Negate<Duration> for Duration { fn negate(): Duration { Duration{ -(this: Int) } } }
+fn pick(flag: Bool): Int | Duration { if flag { 2 } else { Duration{ 5 } } }
+";
+
+#[test]
+fn operators_go_through_their_traits_for_a_type_with_its_own_impl() {
+    values(&[
+        (
+            &format!("{DURATION}let d = Duration{{ 3 }}\n[d * 2, d + d, -d]"),
+            "[Duration{ 6 }, Duration{ 6 }, Duration{ -3 }]",
+        ),
+        // The right operand's type chooses, while the program runs if it
+        // can be either.
+        (
+            &format!("{DURATION}let d = Duration{{ 3 }}\n[d * d, d * pick(true), d * pick(false)]"),
+            "[9, Duration{ 6 }, 15]",
+        ),
+        // A compound assignment goes through the same trait.
+        (
+            &format!("{DURATION}let mut total = Duration{{ 1 }}\ntotal += Duration{{ 3 }}\ntotal"),
+            "Duration{ 4 }",
+        ),
+        // Without an `impl` of its own, a distinct type takes its payload's
+        // arithmetic.
+        (&format!("{DURATION}Duration{{ 2 }} - 1"), "1"),
+    ]);
+}
+
+#[test]
+fn operators_on_a_type_parameter_go_through_its_bound() {
+    values(&[(
+        &format!(
+            "{DURATION}fn double<T: Add<T, T>>(x: T): T {{ x + x }}\n[double(4), double(\"ab\"), double(Duration{{ 3 }}) * 1]"
+        ),
+        "[8, \"abab\", Duration{ 6 }]",
+    )]);
+}
+
+#[test]
+fn orderings_go_through_comparable() {
+    let version = "type Version = distinct String
+impl Comparable for Version {
+    fn compare(other: Version): Int { (this: String).len() - (other: String).len() }
+}
+fn biggest<T: Comparable>(a: T, b: T): T { if a > b { a } else { b } }
+fn a(): Version { Version{ \"1.2\" } }
+fn b(): Version { Version{ \"1.10\" } }
+";
+    values(&[
+        // Lists, item by item.
+        (
+            "[[1, 2] < [1, 3], [2] > [1, 9], [[1], [2]] <= [[1], [2]], [1] < [1, 0]]",
+            "[true, true, true, true]",
+        ),
+        // A distinct type's own `Comparable` wins over its payload's order.
+        (
+            &format!("{version}[a() < b(), b() < a(), Version{{ \"b\" }} < Version{{ \"a\" }}]"),
+            "[true, false, false]",
+        ),
+        // A chain makes each comparison in turn.
+        (
+            &format!("{version}[a() < b() <= b(), b() < a() < b(), 1 < 2 < 3]"),
+            "[true, false, true]",
+        ),
+        // Through a bound.
+        (
+            &format!("{version}[biggest(1, 5), biggest(\"z\", \"b\")]"),
+            "[5, \"z\"]",
+        ),
+        (
+            &format!("{version}[biggest(a(), b())]"),
+            "[Version{ \"1.10\" }]",
+        ),
+        (&format!("{version}biggest([1], [0, 9])"), "[1]"),
+    ]);
+}
+
+#[test]
+fn in_goes_through_contains() {
+    let bag = "type Bag = distinct List<Int>
+impl Contains<Int> for Bag { fn contains(item: Int): Bool { (item * 2) in (this: List<Int>) } }
+fn has<T: Contains<Int>>(xs: T, x: Int): Bool { x in xs }
+";
+    values(&[
+        // A range, by its bounds.
+        (
+            "[3 in 1..5, 5 in 1..5, 5 in 1..=5, 0 not in 1..5]",
+            "[true, false, true, true]",
+        ),
+        // A type of its own with its own `Contains`, before its payload's.
+        (
+            &format!("{bag}[2 in Bag{{ [4] }}, 4 in Bag{{ [4] }}, 2 not in Bag{{ [4] }}]"),
+            "[true, false, false]",
+        ),
+        // Without one, a distinct type looks in its payload.
+        (
+            "type Path = distinct String\n\"a\" in Path{ \"abc\" }",
+            "true",
+        ),
+        // Through a bound.
+        (
+            &format!("{bag}[has(1..3, 2), has(Bag{{ [2] }}, 1)]"),
+            "[true, true]",
+        ),
+    ]);
+}
+
+#[test]
+fn indexing_goes_through_index() {
+    let path = "type Path = distinct String
+impl Index<Int, String> for Path { fn at(key: Int): String { \"part {key}\" } }
+impl Index<Range, Path> for Path {
+    fn at(key: Range): Path {
+        let from = if key.hasStart() { key.start() } else { 0 }
+        let to = if key.hasEnd() { \"{key.end()}\" } else { \"end\" }
+        Path{ \"{from}..{to}\" }
+    }
+}
+fn first<T: Index<Int, String>>(xs: T): String { xs[0] }
+";
+    values(&[
+        // A distinct type's own `Index` takes over the brackets, and gets
+        // a range with an end left out as it is written.
+        (
+            &format!(
+                "{path}[Path{{ \"x\" }}[1], Path{{ \"x\" }}[1..], Path{{ \"x\" }}[..2], Path{{ \"x\" }}[0..3]]"
+            ),
+            "[\"part 1\", Path{ \"1..end\" }, Path{ \"0..2\" }, Path{ \"0..3\" }]",
+        ),
+        // Without one, a distinct type reads its payload.
+        (
+            "type Words = distinct List<String>\nWords{ [\"a\", \"b\"] }[1]",
+            "\"b\"",
+        ),
+        // Through a bound.
+        (
+            &format!("{path}[first(Path{{ \"q\" }}), first([\"z\"])]"),
+            "[\"part 0\", \"z\"]",
+        ),
+        ("[(1..3).hasStart(), (1..3).hasEnd()]", "[true, true]"),
+    ]);
+}
+
+const ITERATORS: &str = "type Countdown = distinct Int
+impl Iterator<Int> for Countdown {
+    fn next(): [Int, Iterator<Int>]? { if (this: Int) <= 0 { none } else { [(this: Int), Countdown{ (this: Int) - 1 }] } }
+}
+type Deck = distinct { cards: List<String> }
+impl Iterable<String> for Deck { fn iterate(): Iterator<String> { this.cards } }
+type Naturals = distinct Int
+impl Iterator<Int> for Naturals { fn next(): [Int, Iterator<Int>]? { [(this: Int), Naturals{ (this: Int) + 1 }] } }
+fn total<T: Iterable<Int>>(xs: T): Int {
+    let mut sum = 0
+    for x in xs { sum += x }
+    sum
+}
+fn three(): Countdown { Countdown{ 3 } }
+fn deck(): Deck { Deck{ cards = [\"A\", \"K\"] } }
+";
+
+#[test]
+fn for_goes_through_iterable() {
+    values(&[
+        // An iterator, an item at a time, with positions and a filter.
+        (
+            &format!("{ITERATORS}for x in three() {{ x * 10 }}"),
+            "[30, 20, 10]",
+        ),
+        (
+            &format!("{ITERATORS}for i, card in deck() {{ \"{{i}}:{{card}}\" }}"),
+            "[\"0:A\", \"1:K\"]",
+        ),
+        (
+            &format!("{ITERATORS}for x in three() if x != 1 {{ x }}"),
+            "[3, 2]",
+        ),
+        // An endless one, left by `return`.
+        (
+            &format!(
+                "{ITERATORS}fn over(limit: Int): Int {{\n    let all = Naturals{{ 0 }}\n    for n in all {{ if n > limit {{ return n }} }}\n    -1\n}}\nover(5)"
+            ),
+            "6",
+        ),
+        // Through a bound, and through the trait, built-in types too.
+        (
+            &format!("{ITERATORS}[total(three()), total([1, 2, 3]), total(1..4)]"),
+            "[6, 6, 6]",
+        ),
+        (
+            "fn collect(items: Iterable<Any>): List<Any> { for item in items { item } }\n[collect(1..3), collect(\"ab\"), collect([true])]",
+            "[[1, 2], [\"a\", \"b\"], [true]]",
+        ),
+        // Every iterable answers `in`.
+        (
+            &format!("{ITERATORS}[2 in three(), 9 in three(), \"K\" in deck()]"),
+            "[true, false, true]",
+        ),
+        // A spread into a list.
+        (&format!("{ITERATORS}[0, ...three(), 9]"), "[0, 3, 2, 1, 9]"),
+        ("[...\"ab\"]", "[\"a\", \"b\"]"),
+        // The built-in types are iterators, giving the rest of themselves.
+        (
+            "[[1, 2].next(), (1..3).next(), \"ab\".next(), [].next()]",
+            "[[1, [2]], [1, 2..3], [\"a\", \"b\"], none]",
+        ),
+    ]);
+}
+
+#[test]
+fn for_over_a_stream_pulls_in_order() {
+    let mut sources = SourceMap::new();
+    let outcome = run(
+        &mut sources,
+        "input",
+        "type Ticks = distinct Int
+impl Stream<Int> for Ticks { fn next() -> Int? { print(\"tick\"); (this: Int) } }
+let ticks = Ticks{ 7 }
+print(\"before\")
+for t in ticks { print(\"got {t}\"); break }
+print(\"after\")
+1",
+    );
+    assert!(
+        outcome.diagnostics.is_empty(),
+        "{}",
+        render(&outcome.diagnostics, &sources, Color::Never)
+    );
+    assert_eq!(outcome.stdout, "before\ntick\ngot 7\nafter\n");
+}
+
+#[test]
+fn equality_goes_through_equatable() {
+    let version = "type Version = distinct String
+impl Equatable for Version {
+    fn equalBy(): Any { (this: String).replace(\".0\", \"\") }
+}
+fn a(): Version { Version{ \"1.0\" } }
+fn b(): Version { Version{ \"1\" } }
+";
+    values(&[
+        (
+            &format!("{version}[a() == b(), a() != b(), Version{{ \"2\" }} == b()]"),
+            "[true, false, false]",
+        ),
+        // Inside lists and objects, and through `Any`.
+        (
+            &format!("{version}[[a()] == [b()], {{ v = a() }} == {{ v = b() }}]"),
+            "[true, true]",
+        ),
+        (&format!("{version}let x: Any = a()\nx == b()"), "true"),
+        // `in` on a list.
+        (
+            &format!("{version}[b() in [a()], Version{{ \"3\" }} in [a(), b()]]"),
+            "[true, false]",
+        ),
+        // Other values compare as they always do.
+        (
+            &format!("{version}[\"x\" == \"x\", [1] == [1], 1 == 1.0]"),
+            "[true, true, true]",
+        ),
+    ]);
+}
+
+#[test]
+fn a_types_own_debug_form_is_used_inside_values() {
+    let version = "type Version = distinct String
+impl Debug for Version { fn debugString(): String { \"v{(this: String)}\" } }
+fn v(): Version { Version{ \"1.2\" } }
+";
+    values(&[
+        (&format!("{version}[v()].debugString()"), "\"[v1.2]\""),
+        (
+            &format!("{version}{{ version = v(); name = \"zlib\" }}.debugString()"),
+            "\"{{ version = v1.2; name = \\\"zlib\\\" }}\"",
+        ),
+        (
+            &format!("{version}let x: Any = [v(), 3]\nx.debugString()"),
+            "\"[v1.2, 3]\"",
+        ),
+    ]);
+    // `print`, and an assertion's report.
+    let mut sources = SourceMap::new();
+    let outcome = run(&mut sources, "input", &format!("{version}print([v()])\n1"));
+    assert_eq!(outcome.stdout, "[v1.2]\n");
+    let rendered = failure(&format!("{version}assert [v()] == [Version{{ \"1.3\" }}]"));
+    assert!(rendered.contains("[v()] is [v1.2]"), "{rendered}");
+}
+
+#[test]
+fn a_value_narrowed_from_any_keeps_its_types_methods() {
+    // `Version` sits inside `String`, but its value is narrowed to what
+    // the test names as it is written, and its `toString()` is chosen by
+    // its mark while the program runs.
+    let types = "type Version = distinct String
+impl ToString for Version { fn toString(): String { \"v{(this: String)}\" } }
+type Outer = distinct Version
+type Own = distinct Version
+impl ToString for Own { fn toString(): String { \"own\" } }
+fn trait(value: Any): Any { if value is ToString { value.toString() } else { \"no\" } }
+fn union(value: Any): Any { if value is Version | Int { value.toString() } else { \"no\" } }
+fn traitArm(value: Any): Any { match value { ToString => value.toString(); else => \"no\" } }
+fn unionArm(value: Any): Any { match value { Version | Int => value.toString(); else => \"no\" } }
+fn generic<T>(value: T): Any { if value is ToString { value.toString() } else { \"no\" } }
+";
+    let v = "let v = Version{ \"1.2\" }\n";
+    values(&[
+        (
+            &format!("{types}{v}[trait(v), union(v), traitArm(v), unionArm(v), generic(v)]"),
+            "[\"v1.2\", \"v1.2\", \"v1.2\", \"v1.2\", \"v1.2\"]",
+        ),
+        // A distinct type over `Version` has its methods, unless it has
+        // its own.
+        (
+            &format!("{types}{v}[trait(Outer{{ v }}), unionArm(Outer{{ v }}), trait(Own{{ v }})]"),
+            "[\"v1.2\", \"v1.2\", \"own\"]",
+        ),
+        // Other values are as they were.
+        (
+            &format!("{types}[trait(3), union(3), trait(\"s\"), trait([1]), traitArm(2.5)]"),
+            "[\"3\", \"3\", \"s\", \"no\", \"2.5\"]",
+        ),
+    ]);
+}
+
+#[test]
+fn narrowing_to_a_built_in_type_converts_the_value() {
+    // As a parameter of the type converts its argument: narrowed to
+    // `String`, a `Version` is a plain string, with `String`'s methods.
+    // Narrowed to `Version` or to a trait it keeps its mark; to a union of
+    // both, it keeps it if it carries one the union names.
+    let types = "type Version = distinct String
+impl ToString for Version { fn toString(): String { \"v{(this: String)}\" } }
+type Path = distinct String
+type Outer = distinct Version
+fn string(value: Any): Any { if value is String { [value, value.toString()] } else { \"no\" } }
+fn arm(value: Any): Any { match value { String => [value, value.toString()]; else => \"no\" } }
+fn version(value: Any): Any { if value is Version { [value, value.toString()] } else { \"no\" } }
+fn trait(value: Any): Any { if value is ToString { [value, value.toString()] } else { \"no\" } }
+fn union(value: Any): Any { if value is String | Version { [value, value.toString()] } else { \"no\" } }
+fn generic<T>(value: T): Any { if value is String { [value, value.toString()] } else { \"no\" } }
+let v = Version{ \"1.2\" }
+";
+    values(&[
+        (
+            &format!("{types}[string(v), arm(v), generic(v), string(\"s\")]"),
+            "[[\"1.2\", \"1.2\"], [\"1.2\", \"1.2\"], [\"1.2\", \"1.2\"], [\"s\", \"s\"]]",
+        ),
+        (
+            &format!("{types}[version(v), trait(v)]"),
+            "[[Version{ \"1.2\" }, \"v1.2\"], [Version{ \"1.2\" }, \"v1.2\"]]",
+        ),
+        (
+            &format!(
+                "{types}[union(v), union(Outer{{ v }}), union(Path{{ \"p\" }}), union(\"s\")]"
+            ),
+            "[[Version{ \"1.2\" }, \"v1.2\"], [Outer{ Version{ \"1.2\" } }, \"v1.2\"], [\"p\", \"p\"], [\"s\", \"s\"]]",
+        ),
+    ]);
+}
+
+#[test]
+fn print_shows_a_types_own_to_string_and_otherwise_its_debug() {
+    let mut sources = SourceMap::new();
+    let outcome = run(
+        &mut sources,
+        "input",
+        "type Money = distinct Int
+impl Debug for Money { fn debugString(): String { \"${(this: Int)}\" } }
+type Version = distinct String
+impl ToString for Version { fn toString(): String { \"v{(this: String)}\" } }
+type Plain = distinct Int
+type Shape = enum Int
+type Shape::Dot = Int
+impl ToString for Shape { fn toString(): String { \"a shape\" } }
+type Outer = distinct Version
+let m = Money{ 3 }
+let held: Any = m
+let version: Any = Version{ \"1.2\" }
+print(m)
+print(held)
+print([m])
+print(Version{ \"1.2\" })
+print(version)
+print(Plain{ 4 })
+print(Shape::Dot{ 5 })
+print(Outer{ Version{ \"2\" } })
+print(\"text\")
+print(7)
+print(2.5)
+print(true)
+try { throw \"boom\" } catch error { else => print(error) }
+eprint(m)
+1",
+    );
+    assert!(
+        outcome.diagnostics.is_empty(),
+        "{}",
+        render(&outcome.diagnostics, &sources, Color::Never)
+    );
+    // A distinct type over `Int` has `Int`'s `ToString` only through its
+    // payload, so `Money` is shown by its own `Debug`, held as `Any` too;
+    // `Plain`, with neither, by the language's form; `Outer` too, though
+    // its payload has one of its own. An `impl` for an enum is its
+    // members' own. A thrown message is shown as its message.
+    assert_eq!(
+        outcome.stdout,
+        "$3\n$3\n[$3]\nv1.2\nv1.2\nPlain{ 4 }\na shape\nOuter{ Version{ \"2\" } }\ntext\n7\n2.5\ntrue\nboom\n"
+    );
+    assert_eq!(outcome.stderr, "$3\n");
+    // A program with no `ToString` of its own.
+    let outcome = run(
+        &mut sources,
+        "input",
+        "type Plain = distinct Int\nlet held: Any = Plain{ 4 }\nprint(Plain{ 4 })\nprint(held)\nprint(4)\n1",
+    );
+    assert_eq!(outcome.stdout, "Plain{ 4 }\nPlain{ 4 }\n4\n");
+}
+
+#[test]
+fn and_or_and_not_for_a_type_other_than_bool() {
+    values(&[(
+        "type Flags = distinct Int
+impl And<Flags, Flags> for Flags { fn both(other: Flags): Flags { Flags{ (this: Int) * other } } }
+impl Or<Flags, Flags> for Flags { fn either(other: Flags): Flags { Flags{ (this: Int) + other } } }
+impl Not<Flags> for Flags { fn invert(): Flags { Flags{ 1 - this } } }
+[Flags{ 1 } and Flags{ 0 }, Flags{ 1 } or Flags{ 1 }, not Flags{ 1 }]",
+        "[Flags{ 0 }, Flags{ 2 }, Flags{ 0 }]",
+    )]);
+}
+
+#[test]
+fn this_in_an_impl_for_a_distinct_type_fits_the_type() {
+    values(&[(
+        "type Same = trait { fn same(): Version }\ntype Version = distinct String\nimpl Same for Version { fn same(): Version { this } }\nVersion{ \"1\" }.same()",
+        "Version{ \"1\" }",
+    )]);
+}
+
+const DESCRIBE: &str = "type Describe = trait { fn describe(): String }
+default impl Describe for Any { fn describe(): String { \"a value\" } }
+impl Describe for Int { fn describe(): String { \"an Int\" } }
+fn either(flag: Bool): Int | String { if flag { 1 } else { \"s\" } }
+";
+
+#[test]
+fn an_ordinary_impl_wins_over_a_default_one() {
+    values(&[
+        (&format!("{DESCRIBE}1.describe()"), "\"an Int\""),
+        (&format!("{DESCRIBE}\"s\".describe()"), "\"a value\""),
+        // Found while the program runs: the ordinary one first.
+        (
+            &format!("{DESCRIBE}[either(true).describe(), either(false).describe()]"),
+            "[\"an Int\", \"a value\"]",
+        ),
+        (
+            &format!("{DESCRIBE}fn f(x: Describe): String {{ x.describe() }}\n[f(1), f([1])]"),
+            "[\"an Int\", \"a value\"]",
+        ),
+    ]);
+}
+
+#[test]
+fn two_default_impls_can_overlap_where_an_ordinary_one_covers_them() {
+    values(&[
+        (
+            "type Describe = trait { fn describe(): String }
+default impl Describe for Any { fn describe(): String { \"a value\" } }
+default impl Describe for List<Any> { fn describe(): String { \"a list\" } }
+impl Describe for List<Any> { fn describe(): String { \"mine\" } }
+[1].describe()",
+            "\"mine\"",
+        ),
+        (
+            "type Describe = trait { fn describe(): String }
+default impl Describe for { a: Int } { fn describe(): String { \"a\" } }
+default impl Describe for { b: Int } { fn describe(): String { \"b\" } }
+impl Describe for { a: Int; b: Int } { fn describe(): String { \"both\" } }
+[{ a = 1 }.describe(), { b = 1 }.describe(), { a = 1; b = 2 }.describe()]",
+            "[\"a\", \"b\", \"both\"]",
+        ),
+    ]);
+}
+
+#[test]
+fn a_distinct_type_can_give_its_own_debug_form() {
+    let version = "type Version = distinct String
+impl Debug for Version { fn debugString(): String { \"v{this}\" } }
+fn either(flag: Bool): Int | Version { if flag { 1 } else { Version{ \"2\" } } }
+";
+    values(&[
+        (
+            &format!("{version}Version{{ \"1\" }}.debugString()"),
+            "\"v1\"",
+        ),
+        // Every other value keeps the language's form.
+        (&format!("{version}3.debugString()"), "\"3\""),
+        (
+            &format!("{version}[either(false).debugString(), either(true).debugString()]"),
+            "[\"v2\", \"1\"]",
+        ),
+        // So does a member of an enum.
+        (
+            "type Shape = enum {}\ntype Shape::Dot = {}\nimpl Debug for Shape::Dot { fn debugString(): String { \"•\" } }\nShape::Dot{}.debugString()",
+            "\"•\"",
+        ),
+    ]);
+}
+
 macro_rules! failures {
     ($($name:ident: $text:expr,)*) => {
         $(
@@ -481,5 +1219,25 @@ failures! {
     constructing_a_trait: "ToString{ 3 }",
     type_given_in_a_declaration_that_does_not_implement_a_bound: "type Box<T: ToString> = { v: T }\ntype B = Box<{ a: Int }>\ntype C = Box<Int>\nlet c: C = { v = 1 }\nc",
     trait_whose_impls_are_for_itself: "type A = trait { fn a(): Int }\ntype B = trait { fn b(): Int }\nimpl A for B { fn a(): Int { 1 } }\nimpl B for A { fn b(): Int { 2 } }\n1",
+    impls_that_differ_only_in_an_output: "type Source<Item> = trait { fn first(): Item }\ntype Box = distinct Int\nimpl Source<Int> for Box { fn first(): Int { 1 } }\nimpl Source<String> for Box { fn first(): String { \"\" } }\n1",
+    impls_whose_inputs_overlap: "type Sink<Item> = trait { fn put(item: Item): Int }\ntype Box = distinct Int\nimpl Sink<Int> for Box { fn put(_item: Int): Int { 1 } }\nimpl Sink<Int | Bool> for Box { fn put(_item: Int | Bool): Int { 2 } }\n1",
+    impl_type_parameter_nothing_fixes: "type Source<Item> = trait { fn first(): Item }\ntype Box = distinct Int\nimpl<T> Source<T> for Box { fn first(): T { this.first() } }\n1",
+    trait_argument_that_does_not_fit: "type Source<Item> = trait { fn first(): Item }\ntype Box = distinct Int\nimpl Source<Int> for Box { fn first(): Int { 1 } }\nfn f(s: Source<String>): String { s.first() }\nf(Box{ 1 })",
+    trait_argument_taken_in_does_not_widen: "type Sink<Item> = trait { fn put(item: Item): Int }\ntype Box = distinct Int\nimpl Sink<Int> for Box { fn put(item: Int): Int { item } }\nfn f(s: Sink<Int | String>): Int { s.put(1) }\nf(Box{ 1 })",
+    trait_used_without_its_arguments: "type Source<Item> = trait { fn first(): Item }\nfn f(s: Source): Int { 1 }\n1",
+    overloaded_method_read_without_a_call: "type Sink<Item> = trait { fn put(item: Item): Int }\ntype Box = distinct Int\nimpl Sink<Int> for Box { fn put(item: Int): Int { item } }\nimpl Sink<String> for Box { fn put(_item: String): Int { 0 } }\nlet f = Box{ 1 }.put\n1",
+    overloaded_method_given_what_none_takes: "type Sink<Item> = trait { fn put(item: Item): Int }\ntype Box = distinct Int\nimpl Sink<Int> for Box { fn put(item: Int): Int { item } }\nimpl Sink<String> for Box { fn put(_item: String): Int { 0 } }\nBox{ 1 }.put(true)",
+    enum_bounded_by_a_trait_with_type_parameters: "type Source<Item> = trait { fn first(): Item }\ntype E = enum Source<Int>\n1",
+    traits_with_type_parameters_whose_impls_are_for_each_other: "type A<T> = trait { fn a(): T }\ntype B<T> = trait { fn b(): T }\nimpl<T> A<T> for B<T> { fn a(): T { this.b() } }\nimpl<T> B<T> for A<T> { fn b(): T { this.a() } }\nfn f(x: A<Int>): Int { x.a() }\nf(1)",
+    impl_for_a_type_that_refers_to_its_trait_with_growing_arguments: "type A<T> = trait { fn a(): T }\nimpl<T> A<T> for { next: A<List<T>>? } { fn a(): T { this.a() } }\nfn f(x: A<Int>): Int { x.a() }\nf({ next = none })",
+    trait_member_of_the_wrong_type_given_the_impls_arguments: "type Source<Item> = trait { fn first(): Item }\nimpl Source<Int> for Bool { fn first(): String { \"\" } }\n1",
+    two_default_impls_that_overlap: "type Describe = trait { fn describe(): String }\ndefault impl Describe for Any { fn describe(): String { \"a value\" } }\ndefault impl Describe for List<Any> { fn describe(): String { \"a list\" } }\n1",
+    two_default_impls_whose_overlap_cannot_be_said: "type Describe = trait { fn describe(): String }\ndefault impl Describe for { a: Int; [String]: Int } { fn describe(): String { \"a\" } }\ndefault impl Describe for { b: Int } { fn describe(): String { \"b\" } }\nimpl Describe for { a: Int; b: Int } { fn describe(): String { \"both\" } }\n1",
+    default_impl_without_a_trait: "default impl Int { fn twice(): Int { this * 2 } }\n1",
+    implementing_debug_for_an_object_type: "impl Debug for { x: Int } { fn debugString(): String { \"\" } }\n1",
+    operator_given_what_its_impl_does_not_take: "type Duration = distinct Int\nimpl Add<Duration, Duration> for Duration { fn add(other: Duration): Duration { Duration{ (this: Int) + other } } }\nDuration{ 1 } + \"x\"",
+    operator_on_a_type_parameter_without_a_bound: "fn f<T>(x: T) { x + 1 }\nf(1)",
+    equal_by_that_leads_back_to_its_own_type: "type Loop = distinct Int\nimpl Equatable for Loop { fn equalBy(): Any { this } }\nLoop{ 1 } == Loop{ 1 }",
+    implementing_equatable_for_an_object_type: "impl Equatable for { x: Int } { fn equalBy(): Any { this.x } }\n1",
     method_that_takes_this_read_without_a_call: "type Ordered = trait { fn compare(other: This): Int }\nimpl Ordered for Int { fn compare(_other: This): Int { 0 } }\nimpl Ordered for String { fn compare(_other: This): Int { 0 } }\nfn f<T: Ordered>(a: T) { a.compare }\nf(1)",
 }

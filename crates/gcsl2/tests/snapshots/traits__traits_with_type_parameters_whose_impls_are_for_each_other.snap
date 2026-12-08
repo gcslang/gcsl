@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"type A<T> = trait { fn a(): T }\\ntype B<T> = trait { fn b(): T }\\nimpl<T> A<T> for B<T> { fn a(): T { this.b() } }\\nimpl<T> B<T> for A<T> { fn b(): T { this.a() } }\\nfn f(x: A<Int>): Int { x.a() }\\nf(1)\")"
+---
+error: the `impl`s of `A` are for itself
+  ╭▸ input:1:6
+  │
+1 │ type A<T> = trait { fn a(): T }
+  │      ━
+  │
+  ╰ note: a trait is the union of the types its `impl`s are for, so an `impl` of a trait for itself, directly or through other traits, names nothing

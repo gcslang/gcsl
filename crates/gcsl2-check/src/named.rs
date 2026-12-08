@@ -356,7 +356,6 @@ impl Checker<'_> {
             seen.insert(key, span);
             let unparameterized = match kind {
                 DefKind::Enum { .. } => Some("an enum"),
-                DefKind::Trait => Some("a trait"),
                 DefKind::Extern => Some("an `extern type`"),
                 _ => None,
             };
@@ -495,7 +494,7 @@ impl Checker<'_> {
             if def.is_trait() {
                 // A trait means the union of its `impl`s' types, which is
                 // known once they are.
-                self.resolve_trait(def);
+                self.resolve_trait(def, decl.type_params().as_ref());
                 traits_declared.push(def.clone());
                 continue;
             }
@@ -524,9 +523,21 @@ impl Checker<'_> {
                 .map_or_else(|| self.span(decl.syntax()), |name| self.span(name.syntax()));
             let bound_trait = match (inline_traits.get(def.id()), &target) {
                 (Some(bound), _) => {
-                    self.resolve_trait(bound);
+                    self.resolve_trait(bound, None);
                     traits_declared.push(bound.clone());
                     Some(bound.clone())
+                }
+                (None, Ty::Named(named))
+                    if named.def.is_trait()
+                        && !named.args.is_empty()
+                        && matches!(def.kind, DefKind::Enum { .. }) =>
+                {
+                    self.report(Diagnostic::error(
+                        "an enum cannot be bounded by a trait with type parameters yet",
+                        span,
+                    ));
+                    def.set_target(Ty::Error);
+                    continue;
                 }
                 (None, Ty::Named(named)) if named.def.is_trait() => Some(named.def.clone()),
                 _ => None,
@@ -1867,6 +1878,41 @@ fn growing_reference(ty: &Ty, def: &TypeDef) -> Option<Ty> {
                 .args
                 .iter()
                 .any(|arg| !own(arg) && holds_param(arg, &def.params))
+        {
+            found = Some(Ty::Named(named.clone()));
+            return true;
+        }
+        false
+    });
+    found
+}
+
+/// A use, in `ty`, the type an `impl` of the trait `def` with type
+/// parameters is for, of a type that refers back to `def`, whose arguments
+/// would make each step into the trait's meaning a new type: one holds a
+/// type parameter of the `impl`, among `vars`, without being that
+/// parameter as it is, as `A<List<T>>` in `impl<T> A<T> for { next:
+/// A<List<T>>? }` does. It is the rule [`growing_reference`] keeps for a
+/// generic type, for the `impl`s a trait means.
+pub(crate) fn growing_head(ty: &Ty, def: &TypeDef, vars: &[Arc<crate::ty::TypeVar>]) -> Option<Ty> {
+    if vars.is_empty() {
+        return None;
+    }
+    let own = |arg: &Ty| matches!(arg, Ty::Var(var) if vars.contains(var));
+    let mut found = None;
+    each_named(ty, &mut |named| {
+        let back = named.def.id() == def.id()
+            || (named.def.is_resolved()
+                && refers_to(
+                    &named.def.target(),
+                    def.id(),
+                    &mut vec![named.def.id().clone()],
+                ));
+        if back
+            && named
+                .args
+                .iter()
+                .any(|arg| !own(arg) && holds_param(arg, vars))
         {
             found = Some(Ty::Named(named.clone()));
             return true;

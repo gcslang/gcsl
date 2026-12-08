@@ -292,6 +292,22 @@ The arms of a `match` narrow the matched name the same way. After an `if`
 whose branch always leaves a loop, what the other branch was told holds
 for the rest of the block.
 
+A value of a distinct type narrowed to a built-in type is converted to it,
+as passing it to a parameter of that type converts it: it loses its mark,
+and has the built-in type's methods. Narrowed to its own type, a union
+that names it, or a trait, it keeps its mark and its own methods:
+
+```gcsl
+type Version = distinct String
+impl ToString for Version { fn toString(): String { "v{(this: String)}" } }
+
+let value: Any = Version{ "1.2" }
+[
+    if value is String { value.toString() } else { "" },
+    if value is Version { value.toString() } else { "" },
+]    # ["1.2", "v1.2"]
+```
+
 A value narrowed to nothing, as `port` is when it is always `none` but the
 code tests for something else, has the type `Never`. Code that uses it
 never runs, so it isn't checked:

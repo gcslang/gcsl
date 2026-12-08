@@ -111,7 +111,7 @@ use crate::operation::{
     CallId, CallKey, Given, LazyValue, Line, Need, Pending, RawAnswer, RawCall, RawDemand, Settle,
 };
 use crate::types::{RtType, TypeDefKind};
-use crate::value::{FieldName, Function, List, Marked, Object, Range, Shape, Value};
+use crate::value::{FieldName, Function, List, MarkId, Marked, Object, Range, Shape, Value};
 
 /// Evaluates `program`, and computes its value in full: every field of an
 /// object it gives, however deeply nested, is computed before it returns.
@@ -381,6 +381,16 @@ enum Task {
     LoopStart(NodeId),
     /// Run a loop's next iteration, or finish it if there are none.
     LoopNext(Box<Looping>),
+    /// Take what a loop's `pull` gave off the value stack, and run the
+    /// iteration it gives an item for, or finish the loop.
+    LoopPulled(Box<Looping>),
+    /// Take the value the show node `NodeId` shows, computed in full, and
+    /// the function that gives a form under it, off the value stack, and
+    /// give the form of each value in it with a form of its own.
+    Show(NodeId),
+    /// Take the forms of the values with their own forms off the value
+    /// stack, and push the debug form of the value they are in.
+    ShowRender(Box<Showing>),
     /// Take the exit the iteration with these slots took off the value
     /// stack, and go on as it says.
     LoopExit(Box<Looping>, Box<[Lazy]>),
@@ -547,6 +557,19 @@ enum Items {
         /// The keys the loop takes.
         keys: Option<Arc<KeyFilter>>,
     },
+    /// What is left of an iterator, or a stream, whose items are pulled by
+    /// calling `pull` with it: see [`Iterate::Pull`].
+    Pull {
+        state: Lazy,
+        pull: Function,
+        /// Whether each item is given after its position.
+        positions: bool,
+        /// The position of the next item.
+        next: usize,
+        /// Whether it is a stream, whose `pull` gives only the item, and
+        /// which stays as it is.
+        stream: bool,
+    },
 }
 
 impl Items {
@@ -607,8 +630,16 @@ impl Items {
                     break Some(vec![Lazy::done(key.to_value()), field]);
                 }
             },
+            Items::Pull { .. } => unreachable!("a pulled item is pulled by a call"),
         }
     }
+}
+
+/// A value whose debug form is being made, and the values in it that have
+/// forms of their own, whose forms are given in this order.
+struct Showing {
+    value: Value,
+    own: Vec<Arc<Marked>>,
 }
 
 /// Pairs of values still to compare for equality.
@@ -617,6 +648,38 @@ struct Equal {
     pairs: Vec<(Lazy, Lazy)>,
     /// Whether to push the opposite of the answer, as for `!=`.
     negate: bool,
+    /// How values of types that say what they are compared by are
+    /// compared, if any can be met.
+    by: Option<Arc<Projection>>,
+    /// The marks whose values' projections are being compared, each with
+    /// the number of pairs there were below its projections: a pair met
+    /// above them is part of comparing them.
+    projecting: Vec<(MarkId, usize)>,
+}
+
+impl Equal {
+    /// A comparison of `pairs`, pushing the opposite of the answer if
+    /// `negate` is set, comparing values of types that say what they are
+    /// compared by as `by` says.
+    fn new(pairs: Vec<(Lazy, Lazy)>, negate: bool, by: Option<Arc<Projection>>) -> Self {
+        Equal {
+            pairs,
+            negate,
+            by,
+            projecting: Vec::new(),
+        }
+    }
+}
+
+/// How an equality compares two values that carry the mark of a type with
+/// an `impl` of `Equatable`: by what `project` gives for each, their
+/// `equalBy()`. See [`ir::EqualBy`](crate::ir::EqualBy).
+struct Projection {
+    project: Function,
+    /// The tests a value passes if it carries such a mark.
+    tests: Arc<[TypeTest]>,
+    /// Where the comparison is written.
+    span: Span,
 }
 
 /// The fields of the items of a list a block spreads, merged.
@@ -635,6 +698,9 @@ struct Contains {
     index: usize,
     /// Whether to push the opposite of the answer, as for `not in`.
     negate: bool,
+    /// How items of types that say what they are compared by are
+    /// compared, if any can be met.
+    by: Option<Arc<Projection>>,
 }
 
 /// How many calls can be under way at once. A program that recurses
@@ -1491,18 +1557,25 @@ impl<'p> Machine<'p> {
                 }
             }
             Task::Equality(id) => {
-                let NodeKind::Compare(op, _, _, _) = self.code().node(id).kind else {
-                    unreachable!("only comparisons compare for equality");
+                let node = self.code().node(id);
+                let (negate, tests) = match &node.kind {
+                    NodeKind::Compare(op, ..) => (*op == CmpOp::Ne, None),
+                    NodeKind::EqualBy { negate, by, .. } => (*negate, Some(by.tests.clone())),
+                    _ => unreachable!("only comparisons compare for equality"),
                 };
+                let span = node.span;
                 let right = Lazy::done(self.pop());
                 let left = Lazy::done(self.pop());
-                self.tasks.push(Task::Equal(Equal {
-                    pairs: vec![(left, right)],
-                    negate: op == CmpOp::Ne,
-                }));
+                let by = tests.map(|tests| self.projection(tests, span));
+                self.tasks
+                    .push(Task::Equal(Equal::new(vec![(left, right)], negate, by)));
             }
             Task::Equal(mut equal) => match equal.pairs.pop() {
                 Some((left, right)) => {
+                    // The projections whose pairs are all compared are
+                    // done with.
+                    let below = equal.pairs.len();
+                    equal.projecting.retain(|(_, under)| *under <= below);
                     self.tasks.push(Task::EqualStep(equal));
                     // Forced in order, so the right is on top.
                     self.force_later(right);
@@ -1512,18 +1585,23 @@ impl<'p> Machine<'p> {
             },
             Task::EqualStep(equal) => self.equal_step(equal),
             Task::Contains(id) => {
-                let NodeKind::Contains { negate, .. } = self.code().node(id).kind else {
+                let node = self.code().node(id);
+                let NodeKind::Contains { negate, by, .. } = &node.kind else {
                     unreachable!("only `in` looks in lists");
                 };
+                let (negate, tests, span) =
+                    (*negate, by.as_ref().map(|by| by.tests.clone()), node.span);
                 let Value::List(items) = self.pop().plain() else {
                     unreachable!("the checker guarantees a list");
                 };
                 let needle = Lazy::done(self.pop());
+                let by = tests.map(|tests| self.projection(tests, span));
                 self.tasks.push(Task::ContainsNext(Contains {
                     needle,
                     items,
                     index: 0,
                     negate,
+                    by,
                 }));
             }
             Task::SpreadItems => {
@@ -1580,14 +1658,34 @@ impl<'p> Machine<'p> {
                     return Ok(());
                 };
                 let pair = (contains.needle.clone(), item);
+                let by = contains.by.clone();
                 self.tasks.push(Task::ContainsCheck(contains));
-                self.tasks.push(Task::Equal(Equal {
-                    pairs: vec![pair],
-                    negate: false,
-                }));
+                self.tasks
+                    .push(Task::Equal(Equal::new(vec![pair], false, by)));
             }
             Task::LoopStart(id) => self.loop_start(id),
             Task::LoopNext(looping) => self.loop_next(looping),
+            Task::LoopPulled(looping) => self.loop_pulled(looping),
+            Task::Show(id) => self.show(id),
+            Task::ShowRender(showing) => {
+                let mut forms: Vec<Arc<str>> = (0..showing.own.len())
+                    .map(|_| match self.pop().plain() {
+                        Value::String(text) => text,
+                        _ => unreachable!("the checker guarantees `debugString` gives a string"),
+                    })
+                    .collect();
+                forms.reverse();
+                let mut text = String::new();
+                crate::value::write_shown(&mut text, &showing.value, &|marked| {
+                    showing
+                        .own
+                        .iter()
+                        .position(|own| Arc::ptr_eq(own, marked))
+                        .map(|at| forms[at].clone())
+                })
+                .expect("writing to a string cannot fail");
+                self.values.push(Value::String(text.into()));
+            }
             Task::LoopExit(looping, slots) => self.loop_exit(looping, &slots),
             Task::ContainsCheck(mut contains) => {
                 if boolean(self.pop()) {
@@ -1843,21 +1941,125 @@ impl<'p> Machine<'p> {
 
     /// Compares the values of the pair `equal` last took, which are on the
     /// top of the value stack, then goes on with the rest.
+    /// Starts showing the value of show node `id`, computed in full on the
+    /// top of the value stack, with the function that gives a form under
+    /// it: each value in it whose type has a form of its own, which its
+    /// marks tell, is given its form by a call, and none inside it is
+    /// looked at; [`Task::ShowRender`] then writes the whole.
+    fn show(&mut self, id: NodeId) {
+        let node = self.code().node(id);
+        let NodeKind::ShowBy { by, .. } = &node.kind else {
+            unreachable!("only a show node shows");
+        };
+        let (tests, span) = (by.tests.clone(), node.span);
+        let value = self.pop();
+        let Value::Function(project) = self.pop().plain() else {
+            unreachable!("the checker gives a show node a function that gives forms");
+        };
+        let mut own: Vec<Arc<Marked>> = Vec::new();
+        let mut pending = vec![value.clone()];
+        while let Some(part) = pending.pop() {
+            match &part {
+                Value::Marked(marked) => {
+                    if tests.iter().any(|test| passes(self.program, test, &part)) {
+                        if !own.iter().any(|seen| Arc::ptr_eq(seen, marked)) {
+                            own.push(marked.clone());
+                        }
+                    } else {
+                        pending.push(marked.value.clone());
+                    }
+                }
+                Value::List(list) => pending.extend(list.items().iter().filter_map(Lazy::value)),
+                Value::Object(object) => {
+                    pending.extend(object.fields().iter().filter_map(Lazy::value));
+                }
+                _ => {}
+            }
+        }
+        let forms: Vec<Lazy> = own
+            .iter()
+            .map(|marked| {
+                Lazy::call(
+                    project.clone(),
+                    vec![Some(Lazy::done(Value::Marked(marked.clone())))],
+                    span,
+                    self.context.clone(),
+                    true,
+                )
+            })
+            .collect();
+        self.tasks
+            .push(Task::ShowRender(Box::new(Showing { value, own })));
+        // The first is forced first, and so is deepest on the value stack.
+        for form in forms.into_iter().rev() {
+            self.force_later(form);
+        }
+    }
+
+    /// How a comparison at `span` compares values of types that say what
+    /// they are compared by, which carry the marks `tests` test for: by the
+    /// function on the top of the value stack, which it takes off.
+    fn projection(&mut self, tests: Arc<[TypeTest]>, span: Span) -> Arc<Projection> {
+        let Value::Function(project) = self.pop().plain() else {
+            unreachable!("the checker gives a comparison a function that projects");
+        };
+        Arc::new(Projection {
+            project,
+            tests,
+            span,
+        })
+    }
+
     fn equal_step(&mut self, mut equal: Equal) {
         let right = self.pop();
         let left = self.pop();
         let same = match (&left, &right) {
             // Marked values are equal when they are of the same type and
-            // their payloads are equal.
-            (Value::Marked(left), Value::Marked(right)) => {
-                if left.mark.id == right.mark.id {
-                    equal.pairs.push((
-                        Lazy::done(left.value.clone()),
-                        Lazy::done(right.value.clone()),
-                    ));
+            // their payloads are equal; or, for a type that says what it is
+            // compared by, what it says for each.
+            (Value::Marked(marked), Value::Marked(other)) => {
+                if marked.mark.id != other.mark.id {
+                    false
+                } else if let Some(by) = equal.by.clone()
+                    && by
+                        .tests
+                        .iter()
+                        .any(|test| passes(self.program, test, &left))
+                {
+                    // A projection that leads back to a value of a type
+                    // whose projection is being compared would go on
+                    // without end.
+                    let id = marked.mark.id.clone();
+                    if equal
+                        .projecting
+                        .iter()
+                        .any(|(projecting, _)| *projecting == id)
+                    {
+                        let kind = ErrorKind::EqualityLoop {
+                            name: marked.mark.shown.clone(),
+                        };
+                        self.tasks
+                            .push(Task::Fail(Box::new(EvalError::new(kind, by.span))));
+                        return;
+                    }
+                    equal.projecting.push((id, equal.pairs.len()));
+                    let project = |value: &Value| {
+                        Lazy::call(
+                            by.project.clone(),
+                            vec![Some(Lazy::done(value.clone()))],
+                            by.span,
+                            self.context.clone(),
+                            true,
+                        )
+                    };
+                    equal.pairs.push((project(&left), project(&right)));
                     true
                 } else {
-                    false
+                    equal.pairs.push((
+                        Lazy::done(marked.value.clone()),
+                        Lazy::done(other.value.clone()),
+                    ));
+                    true
                 }
             }
             (Value::Marked(_), _) | (_, Value::Marked(_)) => false,
@@ -2604,6 +2806,14 @@ impl<'p> Machine<'p> {
         };
         let items = match node.iterate {
             Iterate::Nothing => Items::Nothing,
+            // An iterator keeps its marks: its `next` is found by them.
+            iterate @ (Iterate::Pull { .. } | Iterate::Stream) => {
+                let value = self.pop();
+                let Value::Function(pull) = self.pop().plain() else {
+                    unreachable!("the checker gives a loop that pulls a function to pull with");
+                };
+                pulled_items(iterate, value, pull)
+            }
             iterate => match (iterate, self.pop().plain()) {
                 (Iterate::List { positions }, Value::List(list)) => Items::List {
                     list,
@@ -2648,16 +2858,92 @@ impl<'p> Machine<'p> {
         })));
     }
 
-    /// Runs a loop's next iteration, or finishes it.
+    /// Runs a loop's next iteration, or finishes it. An item that is pulled
+    /// is first pulled, by a call whose result [`loop_pulled`] takes.
+    ///
+    /// [`loop_pulled`]: Self::loop_pulled
     fn loop_next(&mut self, mut looping: Box<Looping>) {
+        if let Items::Pull { state, pull, .. } = &looping.items {
+            let span = self.code().node(looping.id).span;
+            let call = Lazy::call(
+                pull.clone(),
+                vec![Some(state.clone())],
+                span,
+                self.context.clone(),
+                true,
+            );
+            self.tasks.push(Task::LoopPulled(looping));
+            self.force_later(call);
+            return;
+        }
+        let Some(inputs) = looping.items.next(self.program) else {
+            self.loop_finish(*looping);
+            return;
+        };
+        self.loop_iterate(looping, inputs);
+    }
+
+    /// Goes on with what a loop's `pull` gave, on the top of the value
+    /// stack: the next item and the rest, or `none`, or for a stream the
+    /// next item, or `none`. A rest that is a list, a range or a string is
+    /// iterated as one from there.
+    fn loop_pulled(&mut self, mut looping: Box<Looping>) {
+        let given = self.pop().plain();
+        let Items::Pull {
+            state,
+            pull,
+            positions,
+            next,
+            stream,
+        } = &mut looping.items
+        else {
+            unreachable!("only a loop that pulls is given what it pulled");
+        };
+        let item = match (given, *stream) {
+            (Value::None, _) => {
+                self.loop_finish(*looping);
+                return;
+            }
+            (item, true) => Lazy::done(item),
+            (Value::List(pair), false) => {
+                let [item, rest] = pair.items() else {
+                    unreachable!("the checker guarantees an iterator gives an item and the rest");
+                };
+                *state = rest.clone();
+                item.clone()
+            }
+            _ => unreachable!("the checker guarantees what an iterator gives"),
+        };
+        let position = *next;
+        *next += 1;
+        let inputs = if *positions {
+            let position =
+                Int::from(i64::try_from(position).expect("loops run fewer than 2 ** 63 times"));
+            vec![Lazy::done(Value::Int(position)), item]
+        } else {
+            vec![item]
+        };
+        // A rest that is already computed and is a built-in sequence is
+        // iterated as one from here, without calling `next` for each item,
+        // unless positions are counted, which go on from this loop's.
+        if !*stream
+            && !*positions
+            && let Some(rest) = state.value()
+        {
+            let native = pulled_items(Iterate::Pull { positions: false }, rest, pull.clone());
+            if !matches!(native, Items::Pull { .. }) {
+                looping.items = native;
+            }
+        }
+        self.loop_iterate(looping, inputs);
+    }
+
+    /// Runs an iteration of `looping` given `inputs` for its item.
+    fn loop_iterate(&mut self, looping: Box<Looping>, mut inputs: Vec<Lazy>) {
         let program = self.program;
         let fragment = self.env().fragment;
         let NodeKind::Loop(node) = &self.code().node(looping.id).kind else {
             unreachable!("only a loop runs iterations");
-        };
-        let Some(mut inputs) = looping.items.next(program) else {
-            self.loop_finish(*looping);
-            return;
         };
         inputs.extend(looping.carried.iter().cloned());
         let inputs = inputs.into_iter().map(Some).collect();
@@ -3357,8 +3643,10 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::Eval(value));
             }
             NodeKind::Loop(node) => {
+                // The function that pulls, if any, under what it iterates.
                 self.tasks.push(Task::LoopStart(id));
                 self.tasks.extend(node.iterable.map(Task::Eval));
+                self.tasks.extend(node.pull.map(Task::Eval));
             }
             &NodeKind::Index(Sequence::List, base, index) => {
                 self.tasks.push(Task::GetItem(id));
@@ -3370,15 +3658,34 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::Eval(right));
                 self.tasks.push(Task::Eval(left));
             }
-            &NodeKind::Contains {
+            // The function that gives a form, under the value in full.
+            NodeKind::ShowBy { value, by } => {
+                self.tasks.push(Task::Show(id));
+                self.tasks.push(Task::Complete);
+                self.tasks.push(Task::Eval(*value));
+                self.tasks.push(Task::Eval(by.project));
+            }
+            // The function that projects, under the operands.
+            NodeKind::EqualBy {
+                left, right, by, ..
+            } => {
+                self.tasks.push(Task::Equality(id));
+                self.tasks.push(Task::Eval(*right));
+                self.tasks.push(Task::Eval(*left));
+                self.tasks.push(Task::Eval(by.project));
+            }
+            NodeKind::Contains {
                 kind: ContainsKind::Item,
                 needle,
                 haystack,
+                by,
                 ..
             } => {
                 self.tasks.push(Task::Contains(id));
-                self.tasks.push(Task::Eval(haystack));
-                self.tasks.push(Task::Eval(needle));
+                self.tasks.push(Task::Eval(*haystack));
+                self.tasks.push(Task::Eval(*needle));
+                self.tasks
+                    .extend(by.as_ref().map(|by| Task::Eval(by.project)));
             }
             // Its keys are computed in full before it is made.
             NodeKind::Object(object) if !object.keys.is_empty() => {
@@ -3581,6 +3888,8 @@ impl<'p> Machine<'p> {
                 kind: ContainsKind::Item,
                 ..
             }
+            | NodeKind::EqualBy { .. }
+            | NodeKind::ShowBy { .. }
             | NodeKind::Operation { .. } => {
                 unreachable!("evaluated without `Apply`")
             }
@@ -3740,6 +4049,20 @@ impl<'p> Machine<'p> {
                 Ok(Value::Bool(
                     tests.iter().any(|test| passes(program, test, &value)),
                 ))
+            }
+            NodeKind::OutermostIs(tests, _) => {
+                let value = self.pop();
+                Ok(Value::Bool(match value.marks().next() {
+                    None => true,
+                    Some(mark) => tests.iter().any(|test| match test {
+                        TypeTest::Mark(id) => mark.id == *id,
+                        TypeTest::Family(family) => matches!(
+                            &mark.id,
+                            crate::value::MarkId::Member { family: of, .. } if of == family
+                        ),
+                        _ => false,
+                    }),
+                }))
             }
             NodeKind::Object(object) => {
                 let keys = self.values.split_off(self.values.len() - object.keys.len());
@@ -5105,6 +5428,47 @@ fn field_index(object: &Object, key: &Key, hint: u32) -> Option<usize> {
         return Some(hint);
     }
     fields.iter().position(|field| field.key.same(key))
+}
+
+/// What a loop that pulls its items with `pull`, as `iterate` says, has to
+/// iterate when it starts at `value`: a list, a range with both its ends,
+/// or a string, without a mark, as one, without calling `pull` for each
+/// item; a range or a string only when positions are not counted, which
+/// they do not keep. Anything else, a value with a mark among them, whose
+/// own `next` is found by it, and a stream, is pulled.
+fn pulled_items(iterate: Iterate, value: Value, pull: Function) -> Items {
+    let positions = matches!(iterate, Iterate::Pull { positions: true });
+    if iterate == Iterate::Stream {
+        return Items::Pull {
+            state: Lazy::done(value),
+            pull,
+            positions,
+            next: 0,
+            stream: true,
+        };
+    }
+    match value {
+        Value::List(list) => Items::List {
+            list,
+            next: 0,
+            positions,
+        },
+        Value::Range(range) if !positions && range.start.is_some() && range.end.is_some() => {
+            Items::Range {
+                next: range.start.expect("checked above"),
+                end: range.end.expect("checked above"),
+                inclusive: range.inclusive,
+            }
+        }
+        Value::String(text) if !positions => Items::String { text, offset: 0 },
+        value => Items::Pull {
+            state: Lazy::done(value),
+            pull,
+            positions,
+            next: 0,
+            stream: false,
+        },
+    }
 }
 
 /// Whether a read through a computed key, or a loop, finds `key`: whether

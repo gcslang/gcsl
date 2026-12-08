@@ -513,6 +513,108 @@ fn a_written_claim_is_checked() {
 }
 
 #[test]
+fn a_definition_does_not_throw_what_its_try_catches() {
+    // Whether its errors are written or not, and whether what it calls
+    // can throw anything, as a method of a trait can, or a member.
+    for callee in [
+        "fn inner(value: ToString): String { value.toString() }",
+        "fn inner(value: ToString): String { if value is Int { throw \"big\" }; \"s\" }",
+    ] {
+        for (clause, handler) in [
+            ("", "\"caught\""),
+            ("throws Never", "\"caught\""),
+            ("", "abort error"),
+        ] {
+            let text = format!(
+                "{callee}
+fn show(): String {clause} {{ try {{ inner(2) }} catch error {{ else => {handler} }} }}
+fn announce(): String throws Never {{ show() }}
+announce()"
+            );
+            // It is checked; one that aborts aborts while it runs.
+            let mut sources = SourceMap::new();
+            let outcome = run(&mut sources, "input", &text);
+            let rendered = render(&outcome.diagnostics, &sources, Color::Never);
+            assert!(
+                outcome.value.is_some() || rendered.contains("this aborted the evaluation"),
+                "`{text}`:\n{rendered}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_definition_throws_what_its_catch_throws() {
+    // Thrown in the `catch`, or by a definition it calls.
+    for handler in ["throw \"again\"", "inner(2)"] {
+        let rendered = failure(&format!(
+            "fn inner(value: Int): String {{ if value > 1 {{ throw \"big\" }}; \"s\" }}
+fn show(): String throws Never {{ try {{ throw \"first\" }} catch error {{ else => {handler} }} }}
+show()"
+        ));
+        assert!(
+            rendered.contains("this definition can also throw `Error::Message`"),
+            "{rendered}"
+        );
+    }
+    // And a definition that does not say what it throws throws it too.
+    let rendered = failure(
+        "fn show(): String { try { throw \"first\" } catch error { else => throw \"again\" } }
+fn announce(): String throws Never { show() }
+announce()",
+    );
+    assert!(
+        rendered.contains("this definition can also throw `Error::Message`"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn what_mutual_recursion_finds_after_a_claim_was_checked_still_counts() {
+    // `f` is checked while `h` is, so what `g` throws through `h` is
+    // found only after `f`'s body: the `catch` in `f` has no arm for it,
+    // and it escapes, whether `f` says what it throws or not, and with no
+    // `try` at all.
+    let cycle = |f: &str, g: &str, check: &str| {
+        format!(
+            "fn h(n: Int): Int {{ if n > 3 {{ throw \"deep\" }}; f(n + 1) }}
+{f}
+fn g(n: Int): Int {{ if n == 0 {{ {g} }} else {{ h(n) }} }}
+{check}
+check()"
+        )
+    };
+    let caught = "{ try { g(n) } catch error { Error::DivisionByZero => 0 } }";
+    for (f, g, check, line) in [
+        (
+            format!("fn f(n: Int): Int {caught}"),
+            "1 // n",
+            "fn check(): Int throws Never { f(1) }",
+            4,
+        ),
+        (
+            format!("fn f(n: Int): Int throws Never {caught}"),
+            "1 // n",
+            "fn check(): Int { f(1) }",
+            2,
+        ),
+        (
+            "fn f(n: Int): Int throws Never { g(n) }".to_string(),
+            "0",
+            "fn check(): Int { f(1) }",
+            2,
+        ),
+    ] {
+        let rendered = failure(&cycle(&f, g, check));
+        assert!(
+            rendered.contains("this definition can also throw `Error::Message`")
+                && rendered.contains(&format!("input:{line}:")),
+            "{rendered}"
+        );
+    }
+}
+
+#[test]
 fn a_try_cannot_change_or_leave_the_code_around_it() {
     insta::assert_snapshot!(failure(
         "mut x = 1\ny = try { x := 2 } catch {}\nfn f(): Int { try { return 1 } catch 2 }"

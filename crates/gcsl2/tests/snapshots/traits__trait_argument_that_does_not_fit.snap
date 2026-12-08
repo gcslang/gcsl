@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"type Source<Item> = trait { fn first(): Item }\\ntype Box = distinct Int\\nimpl Source<Int> for Box { fn first(): Int { 1 } }\\nfn f(s: Source<String>): String { s.first() }\\nf(Box{ 1 })\")"
+---
+error: this is a `Box`, but the parameter `s` is `Source<String>`
+  ╭▸ input:5:3
+  │
+5 │ f(Box{ 1 })
+  ╰╴  ━━━━━━━━ this is a `Box`

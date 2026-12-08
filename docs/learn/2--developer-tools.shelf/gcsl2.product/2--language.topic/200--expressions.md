@@ -135,6 +135,12 @@ negated: `2.0 ** -1` is `0.5`.
 
 Right-to-left grouping means `2 ** 3 ** 2` is `2 ** 9`, which is `512`.
 
+A type of your own can give an operator a meaning with an `impl` of its
+trait, such as `Add` for `+`, and so can `in`, `[…]`, and the
+comparisons. The left operand's type, or for `in` the right's, decides.
+See
+[Traits and methods](~gcsl2/language/traits-and-methods#the-languages-behaviors).
+
 ## Comparisons
 
 A comparison gives a `Bool`.
@@ -143,8 +149,11 @@ A comparison gives a `Bool`.
 - Strings compare with strings, by code point. See
   [Strings](~gcsl2/language/strings).
 - Booleans compare with booleans, for equality only: `==` and `!=`.
-- Lists compare for equality, item by item. See
+- Lists compare item by item, for equality and for order. See
   [Lists and Ranges](~gcsl2/language/lists-and-ranges).
+- A value of a type with an `impl` of `Comparable` is ordered by its
+  `compare()`, and one of a distinct type with an `impl` of `Equatable` is
+  compared for equality by its `equalBy()`.
 - `none` equals only `none`, and can be compared with any value whose type
   includes `None`.
 - Two values whose types share no values, such as a number and a boolean,
@@ -168,8 +177,9 @@ three differ. Compare each pair separately, and join the comparisons with
 
 ## Logical operators
 
-`and`, `or`, and `not` work on booleans only. A number is never treated as
-true or false, so `1 and true` is an error.
+`and`, `or`, and `not` work on booleans, and on values of a type with an
+`impl` of `And`, `Or`, or `Not`. A number is never treated as true or
+false, so `1 and true` is an error.
 
 `and` and `or` compute their second operand only when the result depends on
 it. In `false and x`, `x` is never computed, so an expression that would

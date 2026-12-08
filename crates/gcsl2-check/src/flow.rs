@@ -174,6 +174,69 @@ impl Checker<'_> {
             )
     }
 
+    /// A read at `span` of binding `id`, from `slot`, narrowed to `ty`, and
+    /// converted to it as a parameter of that type converts its argument:
+    /// a value narrowed to a built-in type, as by `is String`, loses its
+    /// marks, and so does one narrowed to a union of built-in and distinct
+    /// types that carries the mark of none of the distinct ones. A value
+    /// narrowed to a distinct type, a trait or `Any` keeps them, as does
+    /// one whose binding's type holds no marked value.
+    pub(crate) fn narrowed_load(
+        &mut self,
+        id: BindingId,
+        ty: &Ty,
+        slot: SlotAt,
+        span: Span,
+    ) -> NodeId {
+        use gcsl2_runtime::ir::Coercion;
+        let load = self.load(slot, span);
+        let base = &self.scopes.bindings[id.0].current.ty;
+        let marked = |member: &Ty| match member {
+            Ty::Any | Ty::Var(_) => true,
+            Ty::Named(named) => !named.def.is_alias() || named.def.is_trait(),
+            _ => false,
+        };
+        if *base == *ty || !written_members(base).iter().any(marked) {
+            return load;
+        }
+        let mut tests = Vec::new();
+        let mut plain = false;
+        for member in &written_members(ty) {
+            match member {
+                Ty::Any | Ty::Var(_) => return load,
+                Ty::Named(named) if named.def.is_trait() => return load,
+                Ty::Named(named) if !named.def.is_alias() => tests.push(named.mark_test()),
+                Ty::Never | Ty::Error => {}
+                _ => plain = true,
+            }
+        }
+        if !plain {
+            return load;
+        }
+        let strip = |this: &mut Self, value: NodeId| {
+            this.add(
+                NodeKind::Coerce(value, Arc::new(Coercion::Plain(None))),
+                span,
+            )
+        };
+        if tests.is_empty() {
+            return strip(self, load);
+        }
+        // One that carries the mark of a distinct type it names, as a
+        // distinct type over that one does, is of that type, and keeps it.
+        let condition = self.add(NodeKind::Is(tests, load), span);
+        let kept = self.load(slot, span);
+        let value = self.load(slot, span);
+        let stripped = strip(self, value);
+        self.add(
+            NodeKind::If {
+                condition,
+                branches: [kept, stripped],
+            },
+            span,
+        )
+    }
+
     /// Takes `facts` as known from here on. Each holds while its binding
     /// keeps the version it is about, so a fact about a binding that has
     /// changed since it was learned tells nothing.
@@ -1109,6 +1172,23 @@ fn narrow_path(ty: &Ty, path: &[String], narrow: &dyn Fn(&Ty) -> Ty) -> Ty {
         other => Some(other.clone()),
     });
     Ty::union(members.collect::<Vec<_>>())
+}
+
+/// The members of `ty` as written: those of the types aliases name, but
+/// a trait as itself rather than the types of its `impl`s.
+fn written_members(ty: &Ty) -> Vec<Ty> {
+    let mut members = Vec::new();
+    let mut pending = vec![ty.clone()];
+    while let Some(ty) = pending.pop() {
+        match ty {
+            Ty::Union(inner) => pending.extend(inner.iter().rev().cloned()),
+            Ty::Named(named) if named.def.is_alias() && !named.def.is_trait() => {
+                pending.push(named.payload().clone());
+            }
+            other => members.push(other),
+        }
+    }
+    members
 }
 
 /// The literal type a token of `kind` and `text` stands for, negated if

@@ -480,18 +480,13 @@ impl Checker<'_> {
         written: &Throws,
         span: Span,
     ) -> bool {
-        let outside = inferred.errors.subtract(&written.errors);
-        if outside == Ty::Never || inferred.errors.fits(&written.errors) {
-            return true;
+        match throws_claim_broken(inferred, written, span) {
+            Some(diagnostic) => {
+                self.report(diagnostic);
+                false
+            }
+            None => true,
         }
-        self.report(
-            Diagnostic::error(format!("this definition can also throw `{outside}`"), span)
-                .with_primary_label(format!("it is written to throw `{}`", written.errors))
-                .with_help(format!(
-                    "add `{outside}` to what it is written to throw, or catch it in the body"
-                )),
-        );
-        false
     }
 
     // What can fail while the program runs.
@@ -543,6 +538,19 @@ impl Checker<'_> {
                 ErrorKind::DependsOnItself => vec!["DependsOnItself"],
                 _ => Vec::new(),
             },
+            // A comparison through `equalBy()`, which can throw what any
+            // method can, and can lead back to a value of its own type.
+            NodeKind::EqualBy { .. } | NodeKind::Contains { by: Some(_), .. } => {
+                self.throws_anything();
+                vec!["EqualityLoop"]
+            }
+            // A debug form through a type's own `debugString()`, which can
+            // throw what any method can.
+            NodeKind::ShowBy { .. } => {
+                fails = true;
+                self.throws_anything();
+                Vec::new()
+            }
             _ => Vec::new(),
         };
         for name in own {
@@ -918,7 +926,7 @@ impl Checker<'_> {
         let body_expr = expr.body();
         let mark = self.steps_mark();
         // Each side's steps run before it gives its value.
-        let (body, value, errors) = self.isolated(0, BodyKind::Try, |this| {
+        let (body, value, errors) = self.isolated(0, BodyKind::Try, true, |this| {
             this.lazily(false, span, |this| {
                 body_expr
                     .as_ref()
@@ -961,21 +969,23 @@ impl Checker<'_> {
         let (catch, ty) = match &catch_clause {
             None => (None, Ty::union([value.ty.clone(), caught.clone()])),
             Some(clause) if clause.has_arms() => {
-                let (catch, typed, _) = self.isolated(1, BodyKind::Try, |this| {
+                let (catch, typed, errors) = self.isolated(1, BodyKind::Try, false, |this| {
                     this.lazily(false, span, |this| this.catch_arms(clause, &caught, span))
                 });
+                self.catch_throws(errors);
                 let ty = Ty::union([value.ty.clone(), typed.ty.clone()]);
                 (typed.node.map(|_| catch), ty)
             }
             Some(clause) => {
                 let fallback = clause.value();
-                let (catch, typed, _) = self.isolated(1, BodyKind::Try, |this| {
+                let (catch, typed, errors) = self.isolated(1, BodyKind::Try, false, |this| {
                     this.lazily(false, span, |this| {
                         fallback
                             .as_ref()
                             .map_or(Typed::ERROR, |value| this.expr(value))
                     })
                 });
+                self.catch_throws(errors);
                 let ty = Ty::union([value.ty.clone(), typed.ty.clone()]);
                 (typed.node.map(|_| catch), ty)
             }
@@ -989,6 +999,15 @@ impl Checker<'_> {
         let node = self.add(NodeKind::Try(Box::new(TryNode { body, catch })), span);
         // A `try` with ordered code in it runs where it is written.
         self.step_if_stepped(mark, Typed::new(node, ty), span)
+    }
+
+    /// Adds `errors`, what a `catch` throws, to those of the code around
+    /// it. Its ordered steps were added where it was checked.
+    fn catch_throws(&mut self, errors: Errors) {
+        self.throws(&errors.ty);
+        for param in errors.params {
+            self.throws_param(param);
+        }
     }
 
     /// Whether the body's result explicitly aborts along every branch.
@@ -1009,11 +1028,13 @@ impl Checker<'_> {
     /// `inputs` inputs, in a scope of its own: it can read the bindings
     /// around it, but not change them, and cannot leave the code around it
     /// with `return`, `break` or `continue`. Gives the body, its value and
-    /// the errors it can throw, which the code around it does not.
+    /// the errors it can throw, which the code around it does not. A
+    /// `try`'s body `catches` them.
     pub(crate) fn isolated(
         &mut self,
         inputs: usize,
         kind: BodyKind,
+        catches: bool,
         check: impl FnOnce(&mut Self) -> Typed,
     ) -> (BodyId, Typed, Errors) {
         let body = self.builder.begin_body(inputs);
@@ -1021,7 +1042,7 @@ impl Checker<'_> {
         self.scopes.push();
         let scope = self.scopes.scopes.len() - 1;
         self.callables
-            .push(crate::function::Callable::barrier(scope));
+            .push(crate::function::Callable::barrier(scope, catches));
         let loops = std::mem::take(&mut self.loops);
         let trying = std::mem::replace(&mut self.trying, true);
         let diverging = std::mem::take(&mut self.diverging);
@@ -1083,6 +1104,26 @@ impl Checker<'_> {
     }
 }
 
+/// The error that a definition whose body throws `inferred` throws more
+/// than it is `written` to, at `span`, if it does.
+pub(crate) fn throws_claim_broken(
+    inferred: &Throws,
+    written: &Throws,
+    span: Span,
+) -> Option<Diagnostic> {
+    let outside = inferred.errors.subtract(&written.errors);
+    if outside == Ty::Never || inferred.errors.fits(&written.errors) {
+        return None;
+    }
+    Some(
+        Diagnostic::error(format!("this definition can also throw `{outside}`"), span)
+            .with_primary_label(format!("it is written to throw `{}`", written.errors))
+            .with_help(format!(
+                "add `{outside}` to what it is written to throw, or catch it in the body"
+            )),
+    )
+}
+
 /// Whether `coercion` converts an integer to a float anywhere.
 fn converts_to_float(coercion: &Coercion) -> bool {
     match coercion {
@@ -1122,4 +1163,5 @@ pub(crate) const LANGUAGE_MEMBERS: &[&str] = &[
     "WrongThis",
     "DependsOnItself",
     "Assertion",
+    "EqualityLoop",
 ];

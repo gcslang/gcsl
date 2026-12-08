@@ -511,6 +511,18 @@ pub enum ContainsKind {
     Key,
 }
 
+/// How equality compares the values of the types that say what they are
+/// compared by, with an `impl` of `Equatable`: two values that carry one
+/// such type's mark are compared by what `project` gives for each, their
+/// `equalBy()`, rather than by their payloads.
+#[derive(Clone, Debug)]
+pub struct EqualBy {
+    /// A function that gives a value's `equalBy()`.
+    pub project: NodeId,
+    /// The tests a value passes if it carries the mark of such a type.
+    pub tests: Arc<[TypeTest]>,
+}
+
 /// What a loop iterates, and so what each iteration of its body is given
 /// first among its inputs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -530,6 +542,19 @@ pub enum Iterate {
     /// The fields of an object: each iteration is given the field's name,
     /// then its value.
     Object,
+    /// The items of an iterator, each pulled by calling the loop's `pull`
+    /// function with what is left, which gives the item and the rest, or
+    /// `none`: each iteration is given the item, after its position if
+    /// `positions` is set. An iterator that is a list, a range or a string
+    /// is iterated as one, at its start.
+    Pull {
+        /// Whether the position comes first.
+        positions: bool,
+    },
+    /// The items of a stream, each pulled by calling the loop's `pull`
+    /// function, an ordered one, with the stream, which gives the item, or
+    /// `none` at its end: each iteration is given the item.
+    Stream,
 }
 
 impl Iterate {
@@ -537,9 +562,20 @@ impl Iterate {
     pub fn inputs(self) -> usize {
         match self {
             Iterate::Nothing => 0,
-            Iterate::List { positions: false } | Iterate::Range | Iterate::String => 1,
-            Iterate::List { positions: true } | Iterate::Object => 2,
+            Iterate::List { positions: false }
+            | Iterate::Range
+            | Iterate::String
+            | Iterate::Pull { positions: false }
+            | Iterate::Stream => 1,
+            Iterate::List { positions: true }
+            | Iterate::Object
+            | Iterate::Pull { positions: true } => 2,
         }
+    }
+
+    /// Whether each item is pulled by calling a function.
+    pub fn pulls(self) -> bool {
+        matches!(self, Iterate::Pull { .. } | Iterate::Stream)
     }
 }
 
@@ -592,6 +628,9 @@ pub struct LoopNode {
     pub iterate: Iterate,
     /// The value it iterates, unless it iterates nothing.
     pub iterable: Option<NodeId>,
+    /// The function that pulls each item, if it pulls them: see
+    /// [`Iterate::Pull`] and [`Iterate::Stream`].
+    pub pull: Option<NodeId>,
     /// The body run for each iteration.
     pub body: BodyId,
     /// The carried bindings' values before the loop: slots of the run
@@ -980,6 +1019,34 @@ pub enum NodeKind {
         needle: NodeId,
         /// What it is looked for in.
         haystack: NodeId,
+        /// For an item looked for in a list, how values of types that say
+        /// what they are compared by are compared, if any can be met.
+        by: Option<Box<EqualBy>>,
+    },
+    /// Whether two values are equal, as `==` and `!=` compare them deeply,
+    /// where values of types that say what they are compared by can be
+    /// met: see [`EqualBy`].
+    EqualBy {
+        /// Whether the answer is negated, as for `!=`.
+        negate: bool,
+        /// The left operand.
+        left: NodeId,
+        /// The right operand.
+        right: NodeId,
+        /// How values of types that say what they are compared by are
+        /// compared.
+        by: Box<EqualBy>,
+    },
+    /// A value's debug form, where values of types with an `impl` of
+    /// `Debug` of their own can be met: each such value, wherever it is in
+    /// the value, is shown by what `by.project` gives for it, its own
+    /// `debugString()`, and the rest as the language shows it.
+    ShowBy {
+        /// The value shown.
+        value: NodeId,
+        /// The function that gives such a value's form, and the tests a
+        /// value passes if it carries the mark of such a type.
+        by: Box<EqualBy>,
     },
     /// The value of the first branch if the condition is `true`, otherwise
     /// that of the second. Only the branch chosen is computed.
@@ -991,6 +1058,11 @@ pub enum NodeKind {
     },
     /// Whether a value passes any of the tests.
     Is(Vec<TypeTest>, NodeId),
+    /// Whether a value carries no mark, or the outermost mark it carries
+    /// passes any of the tests, each a [`TypeTest::Mark`] or a
+    /// [`TypeTest::Family`]: whether the type it is of, rather than its
+    /// payload's, is one the tests name.
+    OutermostIs(Vec<TypeTest>, NodeId),
     /// The value of the first arm whose test the scrutinee passes. Only
     /// that arm is computed, and only the guards of the arms up to it. The
     /// checker guarantees that some arm takes every value.
@@ -1200,6 +1272,7 @@ impl NodeKind {
             | NodeKind::Abort(operand)
             | NodeKind::Not(operand)
             | NodeKind::Is(_, operand)
+            | NodeKind::OutermostIs(_, operand)
             | NodeKind::CheckLength { list: operand, .. }
             | NodeKind::HasLength { list: operand, .. }
             | NodeKind::Coerce(operand, _)
@@ -1226,11 +1299,25 @@ impl NodeKind {
             | NodeKind::Contains {
                 needle: lhs,
                 haystack: rhs,
+                by: None,
                 ..
             } => (Some(*lhs), Some(*rhs), &[]),
+            NodeKind::Contains {
+                needle: lhs,
+                haystack: rhs,
+                by: Some(by),
+                ..
+            }
+            | NodeKind::EqualBy {
+                left: lhs,
+                right: rhs,
+                by,
+                ..
+            } => (Some(*lhs), Some(*rhs), std::slice::from_ref(&by.project)),
+            NodeKind::ShowBy { value, by } => (Some(*value), Some(by.project), &[]),
             NodeKind::Range { start, end, .. } => (*start, *end, &[]),
             NodeKind::List(list) => (None, None, &list.spreads),
-            NodeKind::Loop(node) => (node.iterable, None, &[]),
+            NodeKind::Loop(node) => (node.iterable, node.pull, &[]),
             NodeKind::Chain(operands, _)
             | NodeKind::Diverge(operands)
             | NodeKind::Guarded(operands) => (None, None, operands),
@@ -1252,7 +1339,9 @@ impl NodeKind {
     fn retable(&mut self, types: &[u32], coercions: &[u32], operations: &[u32]) {
         match self {
             NodeKind::Const(Value::Type(ty)) => *ty = Arc::new(ty.retabled(types)),
-            NodeKind::Is(tests, _) => *tests = retabled_tests(tests, types),
+            NodeKind::Is(tests, _) | NodeKind::OutermostIs(tests, _) => {
+                *tests = retabled_tests(tests, types);
+            }
             NodeKind::Match { tests, .. } => {
                 for test in tests {
                     if let ArmTest::Kind(kinds) = test {
@@ -1265,6 +1354,11 @@ impl NodeKind {
                 if let Some(keys) = &mut looping.keys {
                     *keys = Arc::new(retabled_filter(keys, types));
                 }
+            }
+            NodeKind::Contains { by: Some(by), .. }
+            | NodeKind::EqualBy { by, .. }
+            | NodeKind::ShowBy { by, .. } => {
+                by.tests = retabled_tests(&by.tests, types).into();
             }
             NodeKind::Coerce(_, coercion) => {
                 *coercion = Arc::new(coercion.retabled(types, coercions));
@@ -1339,6 +1433,7 @@ impl NodeKind {
             | NodeKind::Not(a)
             | NodeKind::Field(a, _)
             | NodeKind::Is(_, a)
+            | NodeKind::OutermostIs(_, a)
             | NodeKind::Coerce(a, _)
             | NodeKind::Mark(a, _)
             | NodeKind::Bind(a, _)
@@ -1359,6 +1454,7 @@ impl NodeKind {
             | NodeKind::Contains {
                 needle: a,
                 haystack: b,
+                by: None,
                 ..
             }
             | NodeKind::Lookup {
@@ -1368,6 +1464,26 @@ impl NodeKind {
             | NodeKind::TypeUnion(a, b) => {
                 *a = node(*a);
                 *b = node(*b);
+            }
+            NodeKind::Contains {
+                needle: a,
+                haystack: b,
+                by: Some(by),
+                ..
+            }
+            | NodeKind::EqualBy {
+                left: a,
+                right: b,
+                by,
+                ..
+            } => {
+                *a = node(*a);
+                *b = node(*b);
+                by.project = node(by.project);
+            }
+            NodeKind::ShowBy { value, by } => {
+                *value = node(*value);
+                by.project = node(by.project);
             }
             NodeKind::Chain(operands, _)
             | NodeKind::Guarded(operands)
@@ -1387,6 +1503,7 @@ impl NodeKind {
             NodeKind::List(list) => each(&mut list.spreads),
             NodeKind::Loop(looping) => {
                 looping.iterable = looping.iterable.map(node);
+                looping.pull = looping.pull.map(node);
                 looping.body = body(looping.body);
                 looping.control = node(looping.control);
             }
@@ -2175,6 +2292,11 @@ impl ProgramBuilder {
             node.iterable.is_some(),
             node.iterate != Iterate::Nothing,
             "a loop has a value to iterate if it iterates something"
+        );
+        assert_eq!(
+            node.pull.is_some(),
+            node.iterate.pulls(),
+            "a loop has a function to pull with if it pulls its items"
         );
         for slot in &node.initial {
             self.check_slot(*slot);

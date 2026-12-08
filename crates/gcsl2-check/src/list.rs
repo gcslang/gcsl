@@ -49,6 +49,8 @@ impl Checker<'_> {
                         continue;
                     };
                     let typed = self.expr(&value);
+                    let value_span = self.span(value.syntax());
+                    let typed = self.spread_iterable(typed, value_span);
                     match (&typed.ty, typed.ty.as_list()) {
                         (Ty::Tuple(spread_items), _) => {
                             element_types.extend(spread_items.iter().cloned());
@@ -154,6 +156,43 @@ impl Checker<'_> {
         typed.node
     }
 
+    /// What a spread of `typed`, at `span`, in a list copies: the value
+    /// itself, if it is a list the language's own rules spread, or else,
+    /// for a type of its own with its own `Iterable` and for any other type
+    /// `Iterable` gives items to, the list of its items, which a call of
+    /// the prelude's `collectItems` makes.
+    fn spread_iterable(&mut self, typed: Typed, span: Span) -> Typed {
+        let Some(node) = typed.node else {
+            return typed;
+        };
+        if typed.ty == Ty::Error {
+            return typed;
+        }
+        let through_trait = if typed.ty.as_list().is_some() {
+            self.has_own_behavior(&typed.ty, "Iterable", "iterate")
+        } else {
+            self.behavior_found(&typed.ty, "Iterable", "iterate")
+        };
+        let Some(collect) = self.prelude.collect_items.filter(|_| through_trait) else {
+            return typed;
+        };
+        let item = self.trait_argument("Iterable", &typed.ty, span);
+        let Some(callee) = self.def_ref(collect, span).node else {
+            return typed;
+        };
+        let slot = self.slot(node);
+        let arg = self.slot_ref(slot);
+        let call = self.add(
+            NodeKind::Call {
+                callee,
+                args: vec![Some(arg)],
+            },
+            span,
+        );
+        self.mark_fails(call, true);
+        Typed::new(call, Ty::List(Arc::new(item)))
+    }
+
     /// `xs[i]`, or `xs[a..b]`, a slice.
     pub(crate) fn index(&mut self, expr: &IndexExpr) -> Typed {
         let span = self.span(expr.syntax());
@@ -170,6 +209,40 @@ impl Checker<'_> {
                 return Typed::ERROR;
             };
             return self.diverge(&[base.node, index], span);
+        }
+        // A type of its own with its own `Index` takes over the brackets,
+        // before the language's own rules for lists, strings and objects;
+        // and a type those rules do not read from is read by its `Index`.
+        let fixed = Self::fixed_behavior(&base.ty);
+        if !fixed && let Some(node) = index.node {
+            let reads = match (base.ty.as_list(), base.ty.operational().widen()) {
+                (Some(_), _) | (None, Ty::String | Ty::Error) => false,
+                (None, _) => !base.ty.is_object(),
+            };
+            let through_trait = if reads {
+                self.behavior_applies_with(&base.ty, "Index", "at", true)
+            } else {
+                self.has_own_behavior(&base.ty, "Index", "at")
+            };
+            let key = Operand {
+                node,
+                ty: index.ty.clone(),
+                span: index_expr
+                    .as_ref()
+                    .map_or(span, |index| self.span(index.syntax())),
+            };
+            if through_trait
+                && let Some(typed) = self.behavior_call(
+                    "Index",
+                    "at",
+                    &base,
+                    std::slice::from_ref(&key),
+                    "`[…]`",
+                    span,
+                )
+            {
+                return typed;
+            }
         }
         let tuple = match &base.ty {
             Ty::Tuple(items) => Some(items.clone()),
@@ -278,6 +351,15 @@ impl Checker<'_> {
     pub(crate) fn contains(&mut self, op: BinaryOp, operands: &Operands, span: Span) -> Typed {
         let (needle, haystack) = (&operands.left, &operands.right);
         let symbol = op.symbol();
+        // A type of its own with its own `Contains` answers by it, before
+        // the language's own rules for lists, strings and objects.
+        let fixed = Self::fixed_behavior(&haystack.ty);
+        if !fixed
+            && self.has_own_behavior(&haystack.ty, "Contains", "contains")
+            && let Some(typed) = self.contains_call(op, operands, span)
+        {
+            return typed;
+        }
         let kind = match haystack.ty.as_list().map_or_else(
             || match haystack.ty.as_object() {
                 Some(object) => Ty::Object(object),
@@ -326,6 +408,14 @@ impl Checker<'_> {
                 ContainsKind::Key
             }
             Ty::Error => return Typed::ERROR,
+            // A range, or another type the language's own rules do not look
+            // in, answers by its `Contains`.
+            _ if !fixed
+                && self.behavior_applies_with(&haystack.ty, "Contains", "contains", true)
+                && let Some(typed) = self.contains_call(op, operands, span) =>
+            {
+                return typed;
+            }
             other => {
                 let diagnostic = Diagnostic::error(
                     format!(
@@ -339,16 +429,45 @@ impl Checker<'_> {
                 return Typed::ERROR;
             }
         };
+        // An item is looked for by `==`, which a type can say what it is
+        // compared by.
+        let by = match kind {
+            ContainsKind::Item => self.equal_by(span),
+            _ => None,
+        };
         let node = self.add(
             NodeKind::Contains {
                 kind,
                 negate: op == BinaryOp::NotIn,
                 needle: needle.node,
                 haystack: haystack.node,
+                by,
             },
             span,
         );
         Typed::new(node, Ty::Bool)
+    }
+
+    /// `x in xs` or `x not in xs`, at `span`, as a call of the `contains`
+    /// of the right operand's `Contains`, with the left operand: `None` if
+    /// no `impl` gives every value of its type the method.
+    fn contains_call(&mut self, op: BinaryOp, operands: &Operands, span: Span) -> Option<Typed> {
+        let shown = format!("`{}`", op.symbol());
+        let call = self.behavior_call(
+            "Contains",
+            "contains",
+            &operands.right,
+            std::slice::from_ref(&operands.left),
+            &shown,
+            span,
+        )?;
+        if op != BinaryOp::NotIn {
+            return Some(call);
+        }
+        let Some(node) = call.node else {
+            return Some(call);
+        };
+        Some(Typed::new(self.add(NodeKind::Not(node), span), Ty::Bool))
     }
 
     /// Reports that `in` looked for `needle`, which is not a string, in

@@ -921,6 +921,9 @@ impl CodeIdentities {
                     Iterate::Range => 3,
                     Iterate::String => 4,
                     Iterate::Object => 5,
+                    Iterate::Pull { positions: false } => 6,
+                    Iterate::Pull { positions: true } => 7,
+                    Iterate::Stream => 8,
                 });
                 number(out, looping.exits.len());
                 for exit in &looping.exits {
@@ -954,6 +957,8 @@ impl CodeIdentities {
                 let out = &mut frame.out;
                 flag(out, looping.iterable.is_some());
                 next.extend(looping.iterable.map(Work::Node));
+                flag(out, looping.pull.is_some());
+                next.extend(looping.pull.map(Work::Node));
                 next.push(Work::Item(Item::Loop(
                     fragment,
                     looping.body,
@@ -1012,6 +1017,7 @@ impl CodeIdentities {
                 negate,
                 needle,
                 haystack,
+                by,
             } => {
                 out.push(24);
                 out.push(match kind {
@@ -1021,6 +1027,27 @@ impl CodeIdentities {
                 });
                 flag(out, *negate);
                 nodes(&mut next, &[*needle, *haystack]);
+                flag(&mut frame.out, by.is_some());
+                if let Some(by) = by {
+                    self.type_tests(frame, &by.tests);
+                    next.push(Work::Node(by.project));
+                }
+            }
+            NodeKind::EqualBy {
+                negate,
+                left,
+                right,
+                by,
+            } => {
+                out.push(50);
+                flag(out, *negate);
+                self.type_tests(frame, &by.tests);
+                nodes(&mut next, &[*left, *right, by.project]);
+            }
+            NodeKind::ShowBy { value, by } => {
+                out.push(51);
+                self.type_tests(frame, &by.tests);
+                nodes(&mut next, &[*value, by.project]);
             }
             NodeKind::If {
                 condition,
@@ -1031,6 +1058,11 @@ impl CodeIdentities {
             }
             NodeKind::Is(tests, operand) => {
                 out.push(26);
+                self.type_tests(frame, tests);
+                next.push(Work::Node(*operand));
+            }
+            NodeKind::OutermostIs(tests, operand) => {
+                out.push(52);
                 self.type_tests(frame, tests);
                 next.push(Work::Node(*operand));
             }
@@ -1640,6 +1672,10 @@ impl CodeIdentities {
                 out.push(6);
                 text(out, method);
                 text(out, expected);
+            }
+            ErrorKind::EqualityLoop { name } => {
+                out.push(14);
+                text(out, name);
             }
             ErrorKind::SliceOutOfRange {
                 range,

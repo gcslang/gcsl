@@ -537,6 +537,77 @@ d = Circle{ { r = 1 } }.describe()
 }
 
 #[test]
+fn a_trait_with_type_parameters_and_its_impls() {
+    let a = one("type Source<Item> = trait {
+    fn first(): Item
+    fn both(): [Item, Item] { [this.first(), this.first()] }
+}
+type Counter = distinct Int
+type Pair<T> = distinct { a: T; b: T }
+impl Source<Int> for Counter { fn first(): Int { this + 1 } }
+impl<T> Source<T> for Pair<T> { fn first(): T { this.a } }
+fn take<V>(s: Source<V>): V { s.first() }
+n = take(Counter{ 1 })
+");
+    let item = a.symbol(MOD, "Source<Item>", "Item");
+    assert_eq!(a.analysis.symbol(item).role, Role::TypeParameter);
+    assert_eq!(a.at(MOD, "fn first(): Item", "Item"), (item, Access::Read));
+    assert_eq!(a.at(MOD, "[Item, Item]", "Item"), (item, Access::Read));
+    // An `impl`'s type parameter, in its trait's arguments and its methods.
+    let t = a.symbol(MOD, "impl<T>", "T");
+    assert_eq!(a.at(MOD, "Source<T> for", "T"), (t, Access::Read));
+    assert_eq!(a.at(MOD, "fn first(): T", "T"), (t, Access::Read));
+    let source = a.symbol(MOD, "type Source", "Source");
+    assert_eq!(a.analysis.symbol(source).role, Role::Trait);
+    assert_eq!(
+        a.at(MOD, "impl Source<Int>", "Source"),
+        (source, Access::Read)
+    );
+    let shown: Vec<String> = a
+        .analysis
+        .implementations(source)
+        .iter()
+        .map(|found| a.shown(found.span))
+        .collect();
+    assert_eq!(shown, ["/proj/mod.gcsl:7:1", "/proj/mod.gcsl:8:1"]);
+    // A member called through a use of the trait, and its argument
+    // inferred through an `impl`.
+    let member = a.symbol(MOD, "    fn first(): Item", "first");
+    assert_eq!(a.at(MOD, "s.first()", "first"), (member, Access::Call));
+    assert_eq!(
+        a.ty(MOD, "n = take(Counter{ 1 })", "take(Counter{ 1 })"),
+        "Int"
+    );
+}
+
+#[test]
+fn an_impl_of_a_behavior_trait() {
+    let a = one("type Version = distinct String
+impl Comparable for Version {
+    fn compare(other: Version): Int { (this: String).len() - (other: String).len() }
+}
+fn newer(a: Version, b: Version): Bool { a.compare(b) > 0 }
+r = newer(Version{ \"1.10\" }, Version{ \"1.2\" })
+");
+    let compare = a.symbol(MOD, "fn compare", "compare");
+    assert_eq!(a.analysis.symbol(compare).role, Role::Method);
+    assert_eq!(
+        a.at(MOD, "a.compare(b)", "compare"),
+        (compare, Access::Call)
+    );
+    let comparable = a.symbol(MOD, "impl Comparable", "Comparable");
+    assert_eq!(a.analysis.symbol(comparable).role, Role::Trait);
+    let shown: Vec<String> = a
+        .analysis
+        .implementations(comparable)
+        .iter()
+        .map(|found| a.shown(found.span))
+        .filter(|place| place.starts_with(MOD))
+        .collect();
+    assert_eq!(shown, ["/proj/mod.gcsl:2:1"]);
+}
+
+#[test]
 fn generics_and_type_parameters() {
     let a = one("fn first<T>(xs: List<T>): T { xs[0] }
 type Box<V> = { value: V }

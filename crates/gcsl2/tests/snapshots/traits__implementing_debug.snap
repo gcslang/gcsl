@@ -2,10 +2,11 @@
 source: crates/gcsl2/tests/traits.rs
 expression: "failure(\"impl Debug for Int { fn debugString(): String { \\\"\\\" } }\\n1\")"
 ---
-error: `Debug` cannot be implemented
+error: `Debug` is for a distinct type or an enum's member
   ╭▸ input:1:1
   │
 1 │ impl Debug for Int { fn debugString(): String { "" } }
   │ ━━━━━━━━━━━━━━━━━━
   │
-  ╰ note: the language gives every value its debug form, which `debugString()` gives
+  ├ note: a value's debug form is chosen by the type it carries while the program runs, and the values of `Int` carry no type of their own
+  ╰ help: make the type distinct, as in `type Size = distinct { … }`

@@ -153,6 +153,50 @@ fn an_abort_has_the_type_never_in_analysis() {
     assert_eq!(ty.full.as_ref(), "Never");
 }
 
+/// A member of a trait with type parameters is offered with the type its
+/// use gives it: through a bound, `T: Source<Int>`, `first` gives an `Int`.
+#[test]
+fn a_member_of_a_trait_with_type_parameters_has_its_arguments() {
+    let asked = one("type Source<Item> = trait {
+    fn first(): Item
+    fn both(): [Item, Item] { [this.first(), this.first()] }
+}
+fn f<T: Source<Int>>(s: T): Int {
+    let n = s.‸
+    1
+}");
+    let found = asked.completions();
+    let first = named(&found, "first");
+    assert_eq!(first.ty.as_ref().map(|ty| &*ty.full), Some("(): Int"));
+    let both = named(&found, "both");
+    assert_eq!(both.ty.as_ref().map(|ty| &*ty.full), Some("(): [Int, Int]"));
+}
+
+/// The members of the language's behavior traits are offered with their
+/// arguments: through `T: Iterable<Int>`, `iterate` gives an
+/// `Iterator<Int>`; and a built-in type offers the methods of the traits it
+/// implements.
+#[test]
+fn members_of_the_behavior_traits_are_offered() {
+    let generic = one("fn f<T: Iterable<Int>>(xs: T): Int {
+    let n = xs.‸
+    1
+}")
+    .completions();
+    assert_eq!(
+        named(&generic, "iterate").ty.as_ref().map(|ty| &*ty.full),
+        Some("(): Iterator<Int>")
+    );
+    let numbers = one("value = 3.‸").completions();
+    for name in ["add", "compare", "multiply", "negate"] {
+        assert!(offers(&numbers, name), "{name}");
+    }
+    let ranges = one("value = (1..3).‸").completions();
+    for name in ["contains", "next", "iterate", "hasStart", "hasEnd"] {
+        assert!(offers(&ranges, name), "{name}");
+    }
+}
+
 /// The text of the part of a name typed at the place.
 fn typed(asked: &Asked, completions: &Completions) -> String {
     let text = asked.sources.file(asked.file).text();
