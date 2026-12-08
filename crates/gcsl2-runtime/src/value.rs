@@ -460,12 +460,23 @@ impl FieldName {
 
 /// The keys of an object's fields, in order. Objects of one type share one
 /// shape.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct Shape {
     fields: Box<[FieldName]>,
     /// For a shape of more than [`SEARCHED`] fields, where each key is,
     /// made the first time a key is looked for.
     index: OnceLock<KeyIndex>,
+    /// A few key filters found to keep every key it has, so that a view of
+    /// an object of it through one is the object itself: an object a
+    /// method is called on many times is looked through once.
+    whole_for: std::sync::Mutex<Vec<Arc<crate::key::KeyFilter>>>,
+}
+
+impl Clone for Shape {
+    /// The same keys, with what was found about them found again.
+    fn clone(&self) -> Self {
+        Self::new(self.fields.clone())
+    }
 }
 
 /// The most fields a shape, or an object being made, finds a key among by
@@ -507,12 +518,37 @@ impl Shape {
         Self {
             fields: fields.into(),
             index: OnceLock::new(),
+            whole_for: std::sync::Mutex::default(),
         }
     }
 
     /// The fields' keys, in order.
     pub fn fields(&self) -> &[FieldName] {
         &self.fields
+    }
+
+    /// Whether `filter` keeps every key it has, as `keeps` says of each,
+    /// remembering a yes: see [`Shape::whole_for`].
+    pub(crate) fn kept_whole(
+        &self,
+        filter: &Arc<crate::key::KeyFilter>,
+        keeps: impl Fn(&Key) -> bool,
+    ) -> bool {
+        /// The most filters a shape remembers.
+        const REMEMBERED: usize = 8;
+        let known = self.whole_for.lock().expect("never poisoned");
+        if known.iter().any(|seen| Arc::ptr_eq(seen, filter)) {
+            return true;
+        }
+        drop(known);
+        let whole = self.fields.iter().all(|field| keeps(&field.key));
+        if whole {
+            let mut known = self.whole_for.lock().expect("never poisoned");
+            if known.len() < REMEMBERED {
+                known.push(filter.clone());
+            }
+        }
+        whole
     }
 
     /// Where the field whose key is `key` is.

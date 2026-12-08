@@ -4266,10 +4266,13 @@ impl<'p> Machine<'p> {
                 let Value::Object(object) = value.plain_ref() else {
                     unreachable!("the checker guarantees an object");
                 };
-                let names = object.shape().fields();
-                if names.iter().all(|name| finds(program, filter, &name.key)) {
+                if object
+                    .shape()
+                    .kept_whole(filter, |key| finds(program, filter, key))
+                {
                     return Ok(value);
                 }
+                let names = object.shape().fields();
                 let original = Lazy::done(Value::Object(object.clone()));
                 let (names, fields): (Vec<FieldName>, Vec<Lazy>) = names
                     .iter()
