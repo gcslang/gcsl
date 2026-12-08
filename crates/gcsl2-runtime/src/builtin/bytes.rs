@@ -139,9 +139,11 @@ pub(super) fn hash(args: &[Value]) -> Answer {
 const STANDARD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const URL_SAFE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-/// Base64, padded, in the standard alphabet or the url-safe one.
+/// Base64 in the standard alphabet, padded, or in the url-safe one,
+/// unpadded, as URLs and tokens write it.
 pub(super) fn base64(args: &[Value]) -> Answer {
-    let alphabet = if flag(&args[1]) { URL_SAFE } else { STANDARD };
+    let url_safe = flag(&args[1]);
+    let alphabet = if url_safe { URL_SAFE } else { STANDARD };
     let bytes = bytes(&args[0]);
     let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -152,7 +154,7 @@ pub(super) fn base64(args: &[Value]) -> Answer {
             if at <= chunk.len() {
                 let sextet = (group >> (18 - 6 * at)) & 0x3f;
                 text.push(char::from(alphabet[sextet as usize]));
-            } else {
+            } else if !url_safe {
                 text.push('=');
             }
         }

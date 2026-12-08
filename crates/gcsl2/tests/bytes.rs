@@ -95,7 +95,11 @@ fn bytes_are_read_as_text_hex_and_base64() {
         ),
         (
             r#"[Bytes.of([251, 255]).base64(), Bytes.of([251, 255]).base64(urlSafe = true)]"#,
-            r#"["+/8=", "-_8="]"#,
+            r#"["+/8=", "-_8"]"#,
+        ),
+        (
+            r#"[Bytes.of([104]).base64(urlSafe = true), Bytes.of([104, 105]).base64(urlSafe = true), Bytes.of([104, 105, 33]).base64(urlSafe = true)]"#,
+            r#"["aA", "aGk", "aGkh"]"#,
         ),
         (
             r#"{ let b = Bytes.of([0, 1, 2, 250, 251, 252, 253, 254, 255]); Bytes.fromBase64(b.base64()) == b and Bytes.fromBase64(b.base64(urlSafe = true)) == b and Bytes.fromHex(b.hex()) == b }"#,

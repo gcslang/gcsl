@@ -48,7 +48,7 @@ is rejected too, so each text stands for one value:
 
 | Method | Result | Example | Gives |
 | --- | --- | --- | --- |
-| `base64(urlSafe = false)` | Padded base64, in the URL-safe alphabet if `urlSafe` is `true`. | `Bytes.of([251, 255]).base64(urlSafe = true)` | `"-_8="` |
+| `base64(urlSafe = false)` | Padded base64, or unpadded base64 in the URL-safe alphabet if `urlSafe` is `true`. | `Bytes.of([251, 255]).base64(urlSafe = true)` | `"-_8"` |
 | `hash(algorithm = "sha256")` | The digest, in lowercase hex. | `"abc".toBytes().hash("md5")` | `"900150983cd24fb0d6963f7d28e17f72"` |
 | `hex()` | Lowercase hex, two digits for each byte. | `Bytes.of([0, 255]).hex()` | `"00ff"` |
 | `isEmpty()` | Whether there are no bytes. | `Bytes.of([]).isEmpty()` | `true` |

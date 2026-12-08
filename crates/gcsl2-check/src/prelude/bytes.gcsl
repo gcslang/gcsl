@@ -44,7 +44,8 @@ impl Bytes {
     # Gives the bytes in lower-case hex, two digits for each.
     fn hex(): String { bytesHex(this) }
 
-    # Gives the bytes in padded base64, in the url-safe alphabet if asked.
+    # Gives the bytes in base64: padded, or in the url-safe alphabet and
+    # unpadded if asked.
     fn base64(urlSafe = false): String { bytesBase64(this, urlSafe) }
 
     # Gives the bytes' digest, in lower-case hex.

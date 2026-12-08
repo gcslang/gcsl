@@ -202,7 +202,7 @@ primitives! {
     BytesHex: "bytesHex"(Bytes) -> StringType, &[], bytes::hex;
     /// The bytes hex text stands for, if it is hex.
     BytesFromHex: "bytesFromHex"(StringType) -> optional(Bytes), &[], bytes::from_hex;
-    /// The bytes in padded base64, url-safe or standard.
+    /// The bytes in base64, standard and padded, or url-safe and unpadded.
     BytesBase64: "bytesBase64"(Bytes, Bool) -> StringType, &[], bytes::base64;
     /// The bytes base64 text stands for, if it is base64.
     BytesFromBase64: "bytesFromBase64"(StringType) -> optional(Bytes), &[], bytes::from_base64;
