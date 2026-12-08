@@ -2054,6 +2054,28 @@ impl Checker<'_> {
         }
     }
 
+    /// Whether `candidates`, the methods of one name values of a type
+    /// have, hold an overload set for some type of value: two methods for
+    /// one type of value from `impl`s of one trait that differ in their
+    /// inputs, among which a call chooses by its arguments.
+    pub(crate) fn has_overload(&self, candidates: &[Candidate]) -> bool {
+        candidates.iter().enumerate().any(|(at, a)| {
+            candidates[at + 1..].iter().any(|b| {
+                let (x, y) = (&self.impls[a.index], &self.impls[b.index]);
+                a.index != b.index
+                    && x.bounded.same_as(&y.bounded)
+                    && match (&x.trait_def, &y.trait_def) {
+                        (Some(p), Some(q)) => {
+                            p.id() == q.id()
+                                && !p.params.is_empty()
+                                && !inputs_overlap(x, y, &p.variance())
+                        }
+                        _ => false,
+                    }
+            })
+        })
+    }
+
     /// Whether `candidates`, more than one, are an overload set: methods of
     /// `impl`s of one trait with type parameters, no two of which a use of
     /// the trait could choose alike, since their inputs differ, as
@@ -2155,7 +2177,7 @@ impl Checker<'_> {
         };
         match lookup {
             Lookup::None => self.read_field(object, name, name_ref, span),
-            Lookup::Found(candidates) if self.is_overload(&candidates) => {
+            Lookup::Found(candidates) if self.has_overload(&candidates) => {
                 self.overloaded(object, name, candidates, span)
             }
             Lookup::Found(candidates) => {
@@ -2256,7 +2278,7 @@ impl Checker<'_> {
                 && applies_to_use(info, &args, &variance)
         });
         match lookup {
-            Lookup::Found(candidates) if self.is_overload(&candidates) => {
+            Lookup::Found(candidates) if self.has_overload(&candidates) => {
                 self.overloaded(object, name, candidates, span)
             }
             Lookup::Found(candidates) => {
@@ -3024,9 +3046,30 @@ impl Checker<'_> {
             name,
             candidates,
         } = overload;
+        // The candidates by the type of value they are for, in order: the
+        // value's type chooses a group, and the arguments a method in it.
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for (index, candidate) in candidates.iter().enumerate() {
+            let bounded = &self.impls[candidate.index].bounded;
+            match groups.iter_mut().find(|group| {
+                self.impls[candidates[group[0]].index]
+                    .bounded
+                    .same_as(bounded)
+            }) {
+                Some(group) => group.push(index),
+                None => groups.push(vec![index]),
+            }
+        }
         let mut types: Vec<Arc<FnTy>> = Vec::with_capacity(candidates.len());
         for candidate in &candidates {
-            let Some(ty) = self.candidate_type(*candidate, &object.ty, span) else {
+            // Each on the type of value its group is for, when there are
+            // several.
+            let receiver = if groups.len() == 1 {
+                object.ty.clone()
+            } else {
+                self.impls[candidate.index].bounded.clone()
+            };
+            let Some(ty) = self.candidate_type(*candidate, &receiver, span) else {
                 return self.call_value(
                     Typed::ERROR,
                     callee_span,
@@ -3075,7 +3118,11 @@ impl Checker<'_> {
                 continue;
             };
             let arg_span = self.span(expr.syntax());
-            let typed = self.expr(&expr);
+            // An operand an operator checked already is taken as it is.
+            let typed = match self.take_prechecked(expr.syntax().text_range()) {
+                Some(typed) => typed,
+                None => self.expr(&expr),
+            };
             let Some(node) = typed.node else {
                 return self.call_value(
                     Typed::ERROR,
@@ -3095,27 +3142,125 @@ impl Checker<'_> {
             ));
             given.push((at, typed.ty, slot, arg_span));
         }
+        let set = OverloadSet {
+            object: &object,
+            name: &name,
+            candidates: &candidates,
+            types: &types,
+        };
+        let callee = if let [group] = &groups[..] {
+            self.choose_in_group(&set, group, &given, span)
+        } else {
+            self.choose_by_receiver(&set, &groups, &given, span)
+        };
+        let callee = callee.unwrap_or(Typed::ERROR);
+        self.call_value(callee, callee_span, args, trailing, None, None, span)
+    }
+
+    /// The value of the method of `set` for its object's value, chosen
+    /// while the program runs among `groups`, each the places of the
+    /// candidates for one type of value, most specific first: a test of
+    /// the object against each group's type in turn, the last taking every
+    /// value left, and in each, the method its arguments, `given`, choose.
+    fn choose_by_receiver(
+        &mut self,
+        set: &OverloadSet,
+        groups: &[Vec<usize>],
+        given: &[(usize, Ty, SlotAt, Span)],
+        span: Span,
+    ) -> Option<Typed> {
+        let receiver = self.slot(set.object.node);
+        let count = groups.len();
+        let mut tests = Vec::with_capacity(count);
+        let mut arms = Vec::with_capacity(count);
+        let mut guards = Vec::new();
+        let mut functions: Vec<Arc<FnTy>> = Vec::with_capacity(count);
+        for (position, group) in groups.iter().enumerate() {
+            let bounded = self.impls[set.candidates[group[0]].index].bounded.clone();
+            let test = if position + 1 == count {
+                ArmTest::Any
+            } else {
+                if self.report_indistinct(&set.object.ty, &bounded, span) {
+                    return None;
+                }
+                match self.type_test(receiver, &bounded, span) {
+                    Test::Any => ArmTest::Any,
+                    Test::Kind(tests) => ArmTest::Kind(tests),
+                    Test::Node(node) => {
+                        let index =
+                            u32::try_from(guards.len()).expect("fewer than 2 ** 32 methods");
+                        guards.push(node);
+                        ArmTest::Guard(index)
+                    }
+                }
+            };
+            let value = self.choose_in_group(set, group, given, span)?;
+            let Ty::Function(function) = &value.ty else {
+                return None;
+            };
+            functions.push(function.clone());
+            tests.push(test);
+            arms.push(value.node?);
+        }
+        let scrutinee = self.load(receiver, span);
+        let node = self.add(
+            NodeKind::Match {
+                scrutinee,
+                tests,
+                arms,
+                guards,
+            },
+            span,
+        );
+        // It takes what each argument is given, and gives what any of
+        // them gives.
+        let mut params = functions[0].params.clone();
+        for (at, ty, ..) in given {
+            if let Some(param) = params.get_mut(*at) {
+                param.ty = ty.clone();
+            }
+        }
+        let function = FnTy {
+            params,
+            result: Ty::union(functions.iter().map(|function| function.result.clone())),
+            ..(*functions[0]).clone()
+        };
+        Some(Typed::new(node, Ty::Function(Arc::new(function))))
+    }
+
+    /// The value of the method of `set` that its arguments, `given`,
+    /// choose among `group`, the places of the candidates for one type of
+    /// value: the one each argument's type fits, the most specific; while
+    /// the program runs, if one argument's type spans several. `None`,
+    /// having reported it, if none takes the arguments.
+    fn choose_in_group(
+        &mut self,
+        set: &OverloadSet,
+        group: &[usize],
+        given: &[(usize, Ty, SlotAt, Span)],
+        span: Span,
+    ) -> Option<Typed> {
+        let types = set.types;
         let takes = |index: usize, at: usize, ty: &Ty| {
             types[index]
                 .params
                 .get(at)
                 .is_some_and(|param| ty.fits(&param.ty))
         };
-        // Those every argument fits, less those another for the same type
-        // takes more specifically, as a parameter of a distinct type is
-        // more specific than one of its payload's.
-        let fitting: Vec<usize> = (0..candidates.len())
+        // Those every argument fits, less those another takes more
+        // specifically, as a parameter of a distinct type is more specific
+        // than one of its payload's.
+        let narrower = |a: usize, b: usize| {
+            given.iter().all(|(at, ..)| {
+                let (mine, theirs) = (&types[a].params[*at].ty, &types[b].params[*at].ty);
+                mine.fits(theirs) && !theirs.fits(mine)
+            })
+        };
+        let fitting: Vec<usize> = group
+            .iter()
+            .copied()
             .filter(|&index| given.iter().all(|(at, ty, ..)| takes(index, *at, ty)))
             .collect();
-        let narrower = |a: usize, b: usize| {
-            self.impls[candidates[a].index]
-                .bounded
-                .same_as(&self.impls[candidates[b].index].bounded)
-                && given.iter().all(|(at, ..)| {
-                    let (mine, theirs) = (&types[a].params[*at].ty, &types[b].params[*at].ty);
-                    mine.fits(theirs) && !theirs.fits(mine)
-                })
-        };
         let fitting: Vec<usize> = fitting
             .iter()
             .copied()
@@ -3126,7 +3271,7 @@ impl Checker<'_> {
         // `Duration`s go to the method that takes a `Duration`. Then the
         // values choose.
         let narrower_takes_some = fitting.iter().any(|&index| {
-            (0..candidates.len()).any(|other| {
+            group.iter().any(|&other| {
                 other != index
                     && narrower(other, index)
                     && given
@@ -3134,126 +3279,63 @@ impl Checker<'_> {
                         .all(|(at, ty, ..)| may_overlap(ty, &types[other].params[*at].ty))
             })
         });
-        let fitting = if narrower_takes_some && given.len() == 1 {
-            Vec::new()
-        } else {
-            fitting
-        };
+        let values_choose = narrower_takes_some && given.len() == 1;
+        if !fitting.is_empty() && !values_choose {
+            // Several only if an argument's type fits all, as an error's
+            // does: the first is taken.
+            return self.overload_callee(set, fitting[0], span);
+        }
+        let picked: Vec<Candidate> = group.iter().map(|index| set.candidates[*index]).collect();
         let shown = format!(
             "{}.{}",
-            self.common_trait(&candidates)
+            self.common_trait(&picked)
                 .map_or_else(String::new, |def| shown_name(&def.name).to_string()),
-            name::display(&name)
+            name::display(set.name)
         );
-        let set = OverloadSet {
-            object: &object,
-            name: &name,
-            candidates: &candidates,
-            types: &types,
-        };
-        let callee = if !fitting.is_empty() {
-            self.overload_callee(&set, &fitting, None, span)
-        } else if let [(at, ty, slot, arg_span)] = &given[..] {
-            // One argument whose type spans several: each of its members
-            // must fit one.
-            let members: Vec<Ty> = ty.members().to_vec();
-            let lacking: Vec<Ty> = members
-                .iter()
-                .filter(|member| (0..candidates.len()).all(|index| !takes(index, *at, member)))
-                .cloned()
-                .collect();
-            if members.is_empty() || !lacking.is_empty() {
-                self.report_no_overload(&shown, &candidates, ty, *arg_span);
-                None
-            } else {
-                self.overload_choice(&set, (*at, ty, *slot), span)
-            }
-        } else {
+        let [(at, ty, slot, arg_span)] = given else {
             if let Some((_, ty, _, arg_span)) = given.first() {
-                self.report_no_overload(&shown, &candidates, ty, *arg_span);
+                self.report_no_overload(&shown, &picked, ty, *arg_span);
             }
-            None
+            return None;
         };
-        let callee = callee.unwrap_or(Typed::ERROR);
-        self.call_value(callee, callee_span, args, trailing, None, None, span)
-    }
-
-    /// The value of the method of `set` that `chosen`, places among its
-    /// candidates, give: the one for the object's type, found while the
-    /// program runs if its type has several members. Its type takes
-    /// `argument` for the parameter at its place, if it is given, and
-    /// gives the union of their results. `None`, having reported it, if a
-    /// member of the object's type has none of them.
-    fn overload_callee(
-        &mut self,
-        set: &OverloadSet,
-        chosen: &[usize],
-        argument: Option<(usize, &Ty)>,
-        span: Span,
-    ) -> Option<Typed> {
-        let OverloadSet {
-            object,
-            name,
-            candidates,
-            types,
-        } = *set;
-        let picked: Vec<Candidate> = chosen.iter().map(|index| candidates[*index]).collect();
-        let lacking: Vec<Ty> = receiver_members(&object.ty)
-            .into_iter()
-            .filter(|member| {
-                !picked
-                    .iter()
-                    .any(|candidate| member.fits(&self.impls[candidate.index].bounded))
-            })
-            .collect();
-        if !lacking.is_empty() {
-            let diagnostic = Diagnostic::error(
-                format!(
-                    "not every value this can be has a method {} that takes this",
-                    quoted(name)
-                ),
-                object.span,
-            )
-            .with_primary_label(format!("this can be {}", Ty::union(lacking).with_article()))
-            .with_help("narrow the value first, with `is` or `match`");
-            self.report(self.blame(diagnostic, &[object.span]));
+        // One argument whose type spans several: each of its members must
+        // fit one.
+        let members: Vec<Ty> = ty.members().to_vec();
+        let lacking = members
+            .iter()
+            .any(|member| group.iter().all(|&index| !takes(index, *at, member)));
+        if members.is_empty() || lacking {
+            self.report_no_overload(&shown, &picked, ty, *arg_span);
             return None;
         }
-        let first = &types[chosen[0]];
-        let mut params = first.params.clone();
-        if let Some((at, ty)) = argument
-            && let Some(param) = params.get_mut(at)
-        {
-            param.ty = ty.clone();
-        }
-        let ty = Arc::new(FnTy {
-            params,
-            result: Ty::union(chosen.iter().map(|index| types[*index].result.clone())),
-            ..(**first).clone()
-        });
-        let ty = if chosen.len() == 1 {
-            types[chosen[0]].clone()
-        } else {
-            ty
-        };
-        self.method_value_typed(object, name, &picked, Some(ty), span)
+        self.overload_choice(set, group, (*at, ty, *slot), span)
+    }
+
+    /// The value of the method of `set` at `index` among its candidates,
+    /// bound to the object, of its type on the object.
+    fn overload_callee(&mut self, set: &OverloadSet, index: usize, span: Span) -> Option<Typed> {
+        let candidate = [set.candidates[index]];
+        let ty = set.types[index].clone();
+        self.method_value_typed(set.object, set.name, &candidate, Some(ty), span)
     }
 
     /// The value of the method of `set`, chosen while the program runs
-    /// among its candidates by the value of the argument for the parameter
-    /// at `at`, of type `ty`, in `slot`: a test of it against each method's
-    /// parameter in turn, the most specific first, the last taking every
-    /// value left.
+    /// among `group`, the places of its candidates for one type of value,
+    /// by the value of the argument for the parameter at `at`, of type
+    /// `ty`, in `slot`: a test of it against each method's parameter in
+    /// turn, the most specific first, the last taking every value left.
     fn overload_choice(
         &mut self,
         set: &OverloadSet,
+        group: &[usize],
         (at, ty, slot): (usize, &Ty, SlotAt),
         span: Span,
     ) -> Option<Typed> {
         let types = set.types;
         // Those that take some of the argument's values, in order.
         let mut arms: Vec<(Ty, Vec<usize>)> = Vec::new();
-        for (index, function) in types.iter().enumerate() {
+        for &index in group {
+            let function = &types[index];
             let Some(param) = function.params.get(at) else {
                 continue;
             };
@@ -3303,7 +3385,7 @@ impl Checker<'_> {
                     }
                 }
             };
-            let value = self.overload_callee(set, chosen, Some((at, taken)), span)?;
+            let value = self.overload_callee(set, chosen[0], span)?;
             let Ty::Function(function) = &value.ty else {
                 return None;
             };

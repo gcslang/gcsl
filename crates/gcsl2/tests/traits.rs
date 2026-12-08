@@ -559,6 +559,28 @@ fn impls_that_differ_in_an_input_are_chosen_by_the_argument() {
 }
 
 #[test]
+fn the_value_chooses_its_type_s_impls_then_the_argument_chooses_among_them() {
+    let sinks = "type Sink<Item> = trait { fn put(item: Item): String }
+type Box = distinct Int
+type Other = distinct String
+impl Sink<Int> for Box { fn put(_item: Int): String { \"box int\" } }
+impl Sink<String> for Box { fn put(_item: String): String { \"box string\" } }
+impl Sink<Int | Bool> for Other { fn put(_item: Int | Bool): String { \"other\" } }
+fn f(flag: Bool): Box | Other { if flag { Box{ 1 } } else { Other{ \"x\" } } }
+";
+    values(&[(
+        &format!("{sinks}[f(true).put(1), f(false).put(1), Box{{ 2 }}.put(\"s\")]"),
+        "[\"box int\", \"other\", \"box string\"]",
+    )]);
+    // `Other` takes no `String`, and the value can be an `Other`.
+    let rendered = failure(&format!("{sinks}f(true).put(\"s\")"));
+    assert!(
+        rendered.starts_with("error: no `impl` of `Sink.put` here takes a `String`"),
+        "{rendered}"
+    );
+}
+
+#[test]
 fn an_input_of_a_distinct_type_is_more_specific_than_its_payloads() {
     let scale = "type Scale<Other, Result> = trait { fn scale(other: Other): Result }
 type Duration = distinct Int
