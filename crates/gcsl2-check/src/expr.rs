@@ -1033,15 +1033,37 @@ impl Checker<'_> {
             }
         }
         let mut comparisons = Vec::with_capacity(ops.len());
+        // Whether each comparison calls the left operand's `compare`,
+        // rather than following the language's own rules.
+        let mut through_trait = Vec::with_capacity(ops.len());
         for (index, op) in ops.iter().enumerate() {
             let (left, right) = (&operands[index], &operands[index + 1]);
             // A later comparison with an operand that never gives a value
             // is never made, so how it would compare does not matter.
             if right.ty == Ty::Never {
                 comparisons.push((cmp_op(*op), CmpKind::Deep));
+                through_trait.push(false);
                 continue;
             }
-            let Some(kind) = cmp_kind(cmp_op(*op), &left.ty, &right.ty) else {
+            // An ordering of a type of its own with its own `Comparable`,
+            // or of a type the language's own rules do not order, such as
+            // a list or a type parameter, calls `compare`.
+            let ordering = !matches!(cmp_op(*op), CmpOp::Eq | CmpOp::Ne);
+            let fixed = Self::fixed_behavior(&left.ty);
+            let kind = cmp_kind(cmp_op(*op), &left.ty, &right.ty);
+            let compare = ordering
+                && !fixed
+                && if kind.is_some() {
+                    self.has_own_behavior(&left.ty, "Comparable", "compare")
+                } else {
+                    self.behavior_applies_with(&left.ty, "Comparable", "compare", true)
+                };
+            if compare {
+                comparisons.push((cmp_op(*op), CmpKind::Int));
+                through_trait.push(true);
+                continue;
+            }
+            let Some(kind) = kind else {
                 // Only the first pair at fault: an operand is in two pairs,
                 // and one mistake is reported once.
                 let pair = Operands {
@@ -1052,6 +1074,14 @@ impl Checker<'_> {
                 return Typed::ERROR;
             };
             comparisons.push((cmp_op(*op), kind));
+            through_trait.push(false);
+        }
+        if through_trait.contains(&true) {
+            let typed = self.trait_comparison(&operands, &comparisons, &through_trait, &ops, span);
+            if later_stepped {
+                return self.step(typed, span);
+            }
+            return typed;
         }
 
         let node = if let [(op, kind)] = comparisons[..] {
@@ -1067,6 +1097,64 @@ impl Checker<'_> {
             return self.step(typed, span);
         }
         typed
+    }
+
+    /// A comparison, or a chain of them, at `span`, of `operands`, some of
+    /// which call the left operand's `compare`, as `through_trait` says:
+    /// each comparison made in turn, `a < b < c` as `a < b and b < c`, with
+    /// each operand computed once, and one that calls `compare` comparing
+    /// its result with zero. `comparisons` holds each one's operator, and
+    /// how the others compare.
+    fn trait_comparison(
+        &mut self,
+        operands: &[Operand],
+        comparisons: &[(CmpOp, CmpKind)],
+        through_trait: &[bool],
+        ops: &[CompareOp],
+        span: Span,
+    ) -> Typed {
+        let slots: Vec<crate::SlotAt> = operands
+            .iter()
+            .map(|operand| self.slot(operand.node))
+            .collect();
+        let mut tests: Vec<NodeId> = Vec::with_capacity(comparisons.len());
+        for (index, (&(op, kind), &trait_call)) in comparisons.iter().zip(through_trait).enumerate()
+        {
+            let read = |this: &mut Self, at: usize| Operand {
+                node: this.load(slots[at], operands[at].span),
+                ty: operands[at].ty.clone(),
+                span: operands[at].span,
+            };
+            let (left, right) = (read(self, index), read(self, index + 1));
+            let test = if trait_call {
+                let shown = format!("`{}`", ops[index].symbol());
+                let Some(call) = self.behavior_call(
+                    "Comparable",
+                    "compare",
+                    &left,
+                    std::slice::from_ref(&right),
+                    &shown,
+                    span,
+                ) else {
+                    return Typed::ERROR;
+                };
+                let Some(call) = call.node else {
+                    return Typed::ERROR;
+                };
+                let zero = self.add(NodeKind::Const(Value::Int(Int::from(0))), span);
+                self.add(NodeKind::Compare(op, CmpKind::Int, call, zero), span)
+            } else {
+                self.add(NodeKind::Compare(op, kind, left.node, right.node), span)
+            };
+            tests.push(test);
+        }
+        // Each comparison is made only if those before it hold.
+        let last = tests.pop().expect("a comparison has a test");
+        let node = tests
+            .into_iter()
+            .rev()
+            .fold(last, |rest, test| self.add(NodeKind::And(test, rest), span));
+        Typed::new(node, Ty::Bool)
     }
 
     /// Arithmetic. Integers stay integers, except under `/`; otherwise any

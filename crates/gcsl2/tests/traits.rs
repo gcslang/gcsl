@@ -713,6 +713,45 @@ fn operators_on_a_type_parameter_go_through_its_bound() {
 }
 
 #[test]
+fn orderings_go_through_comparable() {
+    let version = "type Version = distinct String
+impl Comparable for Version {
+    fn compare(other: Version): Int { (this: String).len() - (other: String).len() }
+}
+fn biggest<T: Comparable>(a: T, b: T): T { if a > b { a } else { b } }
+fn a(): Version { Version{ \"1.2\" } }
+fn b(): Version { Version{ \"1.10\" } }
+";
+    values(&[
+        // Lists, item by item.
+        (
+            "[[1, 2] < [1, 3], [2] > [1, 9], [[1], [2]] <= [[1], [2]], [1] < [1, 0]]",
+            "[true, true, true, true]",
+        ),
+        // A distinct type's own `Comparable` wins over its payload's order.
+        (
+            &format!("{version}[a() < b(), b() < a(), Version{{ \"b\" }} < Version{{ \"a\" }}]"),
+            "[true, false, false]",
+        ),
+        // A chain makes each comparison in turn.
+        (
+            &format!("{version}[a() < b() <= b(), b() < a() < b(), 1 < 2 < 3]"),
+            "[true, false, true]",
+        ),
+        // Through a bound.
+        (
+            &format!("{version}[biggest(1, 5), biggest(\"z\", \"b\")]"),
+            "[5, \"z\"]",
+        ),
+        (
+            &format!("{version}[biggest(a(), b())]"),
+            "[Version{ \"1.10\" }]",
+        ),
+        (&format!("{version}biggest([1], [0, 9])"), "[1]"),
+    ]);
+}
+
+#[test]
 fn and_or_and_not_for_a_type_other_than_bool() {
     values(&[(
         "type Flags = distinct Int

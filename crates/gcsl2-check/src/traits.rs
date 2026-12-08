@@ -3159,11 +3159,7 @@ impl Checker<'_> {
     /// order, each group as places among them, and each candidate's type
     /// on the object: on the type of value its group is for, when there
     /// are several. `None`, having reported it, if a method is wrong.
-    fn overload_types(
-        &mut self,
-        overload: &Overload,
-        span: Span,
-    ) -> Option<OverloadTypes> {
+    fn overload_types(&mut self, overload: &Overload, span: Span) -> Option<OverloadTypes> {
         let candidates = &overload.candidates;
         // The value's type chooses a group, and the arguments a method in
         // it.
@@ -3540,19 +3536,41 @@ impl Checker<'_> {
     /// apply, the language's own rules already said what they take, and
     /// their diagnostic says it better.
     pub(crate) fn behavior_applies(&self, ty: &Ty, trait_name: &str, method: &str) -> bool {
+        self.behavior_applies_with(ty, trait_name, method, false)
+    }
+
+    /// Whether an operation on a value of type `ty` goes through the
+    /// prelude's trait `trait_name`, as [`behavior_applies`] says, or, if
+    /// `prelude` is set, because the prelude's `impl`s are the only way
+    /// the operation takes a value of none of the built-in types the
+    /// language reasons with: a list is ordered by `Comparable`, and a
+    /// range answers `in` by `Contains`.
+    ///
+    /// [`behavior_applies`]: Self::behavior_applies
+    pub(crate) fn behavior_applies_with(
+        &self,
+        ty: &Ty,
+        trait_name: &str,
+        method: &str,
+        prelude: bool,
+    ) -> bool {
         let Some(trait_def) = self.prelude.behaviors.get(trait_name) else {
             return false;
         };
-        let generic = ty
-            .members()
-            .iter()
-            .any(|member| matches!(member, Ty::Var(_)));
+        let members = ty.members();
+        let generic = members.iter().any(|member| matches!(member, Ty::Var(_)));
+        let unfixed = prelude
+            && !members.is_empty()
+            && members
+                .iter()
+                .all(|member| !Self::fixed_behavior(member) && *member != Ty::Any);
         let id = trait_def.id();
         match self.find_methods(ty, method, &|info| {
             info.trait_def.as_ref().is_some_and(|def| def.id() == id)
         }) {
             Lookup::Found(candidates) => {
                 generic
+                    || unfixed
                     || candidates
                         .iter()
                         .any(|candidate| !self.impls[candidate.index].prelude)
