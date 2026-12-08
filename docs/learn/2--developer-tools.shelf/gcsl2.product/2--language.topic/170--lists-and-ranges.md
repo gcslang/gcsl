@@ -6,6 +6,7 @@ description: How GCSL 2 makes lists and ranges, what a list literal's type
   an item with in, the list methods such as map and filter, and why a list
   computes only as much of its items and its length as is asked of it.
 related:
+  - gcsl2/language/iterable-methods
   - gcsl2/language/strings
   - gcsl2/language/loops
   - gcsl2/language/when-values-are-computed
@@ -107,14 +108,17 @@ costs the same however long the list is.
 
 ## List methods
 
-These methods give a new list, and compute no item to make it.
+A list has every method of an iterable, which
+[Iterable Methods](~gcsl2/language/iterable-methods) lists, with `repeat`,
+`without` and `compare` of its own. These give a new list, and compute no
+item to make it.
 
 | Method | Gives | Example | Value |
 |---|---|---|---|
 | `len()` | How many items there are. | `[1, 2, 3].len()` | `3` |
 | `map(f)` | `f` of each item, each computed when it is needed. | `[1, 2].map(n => n * 10)` | `[10, 20]` |
 | `filter(test)` | The items for which `test` gives `true`. | `[1, 2, 3, 4].filter(n => n % 2 == 0)` | `[2, 4]` |
-| `first()` | The first item, or `none` if there are none. | `[5, 6].first()` | `5` |
+| `first(test = none)` | The first item, or the first that passes `test`, or `none` if there is none. | `[5, 6].first()` | `5` |
 | `skip(count)` | The items after the first `count`. | `[1, 2, 3].skip(1)` | `[2, 3]` |
 | `take(count)` | The first `count` items, or fewer. | `[1, 2, 3].take(2)` | `[1, 2]` |
 | `chunk(size)` | Lists of `size` items in turn. The last can be shorter. | `[1, 2, 3].chunk(2)` | `[[1, 2], [3]]` |

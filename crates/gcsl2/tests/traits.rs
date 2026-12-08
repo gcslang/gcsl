@@ -1171,6 +1171,173 @@ fn either(flag: Bool): Int | Version { if flag { 1 } else { Version{ \"2\" } } }
     ]);
 }
 
+#[test]
+fn a_loop_over_an_iterable_through_a_type_parameter_takes_its_item_type() {
+    values(&[(
+        "fn all<T>(xs: Iterable<T>): List<T> { for x in xs { x } }
+fn pulled<T>(xs: Iterator<T>): List<T> { for x in xs { x } }
+let a: List<Int> = all(1..3)
+let b: List<String> = pulled(\"ab\")
+[a, b]",
+        r#"[[1, 2], ["a", "b"]]"#,
+    )]);
+}
+
+/// The rendered diagnostics for `text`, which must run.
+fn warnings(text: &str) -> String {
+    let mut sources = SourceMap::new();
+    let outcome = run(&mut sources, "input", text);
+    assert!(outcome.value.is_some(), "`{text}` should run");
+    render(&outcome.diagnostics, &sources, Color::Never)
+}
+
+const SHAPES: &str = "type Shape = trait {
+    fn area(): Int
+    fn double(): Int { this.area() * 2 }
+    fn quadruple(): Int { this.double() * 2 }
+}
+type Square = distinct Int
+impl Shape for Square { fn area(): Int { (this: Int) * (this: Int) } }
+";
+
+#[test]
+fn a_call_through_a_trait_throws_what_its_impls_throw() {
+    // No `impl` can throw, so neither can a call through the trait, nor a
+    // default method that makes one.
+    // So can a default method that calls another default.
+    values(&[(
+        &format!(
+            "{SHAPES}fn area(s: Shape): Int throws Never {{ s.area() }}
+fn double(s: Square): Int throws Never {{ s.double() }}
+fn total<T: Shape>(s: T): Int throws Never {{ s.area() + s.double() }}
+fn quadruple(s: Shape): Int throws Never {{ s.quadruple() }}
+[area(Square{{ 2 }}), double(Square{{ 3 }}), total(Square{{ 1 }}), quadruple(Square{{ 1 }})]"
+        ),
+        "[4, 18, 3, 4]",
+    )]);
+    // A `try` around one is reported as needless.
+    let shown = warnings(&format!(
+        "{SHAPES}let a = try Square{{ 2 }}.quadruple() catch e {{ else => 0 }}\na"
+    ));
+    assert!(
+        shown.contains("this `try` is around code that cannot fail"),
+        "{shown}"
+    );
+    // One that can makes them throw what it throws, and no more.
+    let risky = format!(
+        "{SHAPES}type Odd = distinct Int\nimpl Shape for Odd {{ fn area(): Int {{ throw Error::InvalidArgument{{ parameter = \"side\"; reason = \"odd\" }} }} }}\n"
+    );
+    values(&[(
+        &format!(
+            "{risky}fn area(s: Shape): Int throws Error::InvalidArgument {{ s.area() }}
+fn double(s: Square): Int throws Error::InvalidArgument {{ s.double() }}
+let caught = try area(Odd{{ 1 }}) catch e {{ Error::InvalidArgument => 0 }}
+[area(Square{{ 2 }}), double(Square{{ 3 }}), caught]"
+        ),
+        "[4, 18, 0]",
+    )]);
+    for call in ["s.area()", "s.quadruple()"] {
+        let shown = failure(&format!(
+            "{risky}fn area(s: Shape): Int throws Never {{ {call} }}\narea(Square{{ 2 }})"
+        ));
+        assert!(
+            shown.contains("this definition can also throw `Error::InvalidArgument`"),
+            "{shown}"
+        );
+    }
+    // A member that says what it throws keeps it.
+    values(&[(
+        "type Named = trait { fn name(): String throws Error }
+impl Named for Int { fn name(): String { \"int\" } }
+fn name(n: Named): String { try n.name() catch e { else => \"failed\" } }
+name(1)",
+        r#""int""#,
+    )]);
+}
+
+const PARITY: &str = "type Parity = trait {
+    fn even(n: Int): Bool { if n == 0 { true } else { this.odd(n - 1) } }
+    fn odd(n: Int): Bool { if n == 0 { false } else { this.even(n - 1) } }
+}
+type Plain = distinct Int
+impl Parity for Plain {}
+";
+
+#[test]
+fn what_mutual_recursion_through_a_trait_finds_later_still_counts() {
+    // Each default is checked while the other is: neither can throw.
+    values(&[(
+        &format!(
+            "{PARITY}fn even(p: Parity): Bool throws Never {{ p.even(4) }}\n[even(Plain{{ 0 }}), Plain{{ 0 }}.odd(3)]"
+        ),
+        "[true, true]",
+    )]);
+    // An `impl` that overrides one with a method that can throw makes both
+    // throw, through each other, wherever the call is checked from.
+    let deep = format!(
+        "{PARITY}type Deep = distinct Int\nimpl Parity for Deep {{ fn odd(n: Int): Bool {{ if n > 5 {{ throw \"deep\" }}; n % 2 == 1 }} }}\n"
+    );
+    for call in ["p.even(4)", "p.odd(3)", "Plain{ 0 }.even(2)"] {
+        let shown = failure(&format!(
+            "{deep}fn f(p: Parity): Bool throws Never {{ {call} }}\nf(Plain{{ 0 }})"
+        ));
+        assert!(
+            shown.contains("this definition can also throw `Error::Message`"),
+            "{call}: {shown}"
+        );
+    }
+    values(&[(
+        &format!(
+            "{deep}fn f(p: Parity): Bool throws Error::Message {{ p.even(8) }}\nlet r = try f(Deep{{ 0 }}) catch e {{ Error::Message => false }}\n[r, f(Plain{{ 0 }})]"
+        ),
+        "[false, true]",
+    )]);
+}
+
+#[test]
+fn a_type_parameter_that_stands_for_a_callable_is_given_it_as_a_value() {
+    // `g` is not call-only: `apply` calls `f` with one argument. It
+    // panicked while the program ran.
+    values(&[(
+        "fn apply<T>(f: (T): Int, x: T): Int { f(x) }\napply<(): Int>(g => g(), () => 1)",
+        "1",
+    )]);
+}
+
+#[test]
+fn generic_definitions_can_call_each_other_before_either_is_checked() {
+    values(&[(
+        "let fn even<T>(items: List<T>, n: Int): List<T> { if n == 0 { items } else { odd(items, n - 1) } }
+let fn odd<T>(items: List<T>, n: Int): List<T> { if n == 0 { [] } else { even(items, n - 1) } }
+[even([1], 4), even([1], 3)]",
+        "[[1], []]",
+    )]);
+}
+
+#[test]
+fn an_item_of_a_tuple_known_to_be_there_cannot_fail() {
+    values(&[(
+        "fn a(p: [Int, String]): Int throws Never { p[0] + p[-2] }
+fn b(p: [Int, String]?): Int throws Never { if p is None { 0 } else { let [n, _s] = p; n } }
+[a([1, \"x\"]), b([2, \"y\"]), b(none)]",
+        "[2, 2, 0]",
+    )]);
+    // An index not known before the program runs, and a pattern of a list
+    // whose length is not, can still fail.
+    let shown = failure(
+        "fn a(p: [Int, String], i: Int): Int | String throws Never { p[i] }\na([1, \"x\"], 0)",
+    );
+    assert!(
+        shown.contains("this definition can also throw `Error::IndexOutOfRange`"),
+        "{shown}"
+    );
+    let shown = failure("fn b(p: List<Int>): Int throws Never { let [n, _m] = p; n }\nb([1, 2])");
+    assert!(
+        shown.contains("this definition can also throw `Error::PatternLength`"),
+        "{shown}"
+    );
+}
+
 macro_rules! failures {
     ($($name:ident: $text:expr,)*) => {
         $(

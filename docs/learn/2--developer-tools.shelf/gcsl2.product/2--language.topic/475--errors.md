@@ -183,9 +183,22 @@ try apply(n => n // 0, 1) catch err { Error::DivisionByZero => 0 }    # 0
 ```
 
 Where the checker can't know, the errors are `Error`, meaning any member,
-and a `catch` with arms needs an `else`. That is the case for a call
-through a trait, and for a callable whose type doesn't say what it throws,
-other than a callable parameter.
+and a `catch` with arms needs an `else`. That is the case for a callable
+whose type doesn't say what it throws, other than a callable parameter.
+
+A call of a trait's method through the trait, or through a type parameter
+bounded by it, throws what the methods of the trait's `impl`s can throw,
+since every `impl` is known before the program runs. A method that the
+trait declares with a `throws` throws what it says:
+
+```gcsl
+type Shape = trait { fn area(): Int }
+type Square = distinct Int
+impl Shape for Square { fn area(): Int { (this: Int) * (this: Int) } }
+fn area(s: Shape): Int throws Never { s.area() }
+
+area(Square{ 3 })    # 9
+```
 
 A local that nothing uses never runs, but its errors still count.
 

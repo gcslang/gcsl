@@ -1806,8 +1806,12 @@ impl Checker<'_> {
                                 let list = self.load(checked, item_span);
                                 let index = self
                                     .add(NodeKind::Const(Value::Int(Int::from(index))), item_span);
-                                let node = self
-                                    .add(NodeKind::Index(Sequence::List, list, index), item_span);
+                                // The list's length is known, or checked
+                                // above, so the item is there.
+                                let node = self.add_known_index(
+                                    NodeKind::Index(Sequence::List, list, index),
+                                    item_span,
+                                );
                                 self.slot(node)
                             });
                             let item_ty = match &tuple {
@@ -2743,10 +2747,13 @@ impl Checker<'_> {
         }
         if let Some(def) = self.scopes.bindings[id.0].def {
             self.scopes.bindings[id.0].read = true;
+            // Whether it is called, as it was before the definition was
+            // checked, which can check calls of its own.
+            let generic_ok = self.generic_ok == Some(span.range);
             let typed = self.def_ref(def, span);
             if let Ty::Function(function) = &typed.ty
                 && !function.type_params.is_empty()
-                && self.generic_ok != Some(span.range)
+                && !generic_ok
             {
                 self.report(
                     Diagnostic::error(

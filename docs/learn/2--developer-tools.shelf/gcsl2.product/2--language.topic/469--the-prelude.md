@@ -146,7 +146,10 @@ such as `T: Add<T, T>` takes an `Int`.
 The language's own rules for numbers, strings, and booleans come first:
 `1 + 2` never calls `add`. Every iterator is iterable, giving itself, and
 every iterable implements `Contains`, by default `impl`s. Lists, ranges,
-and strings are iterators. See
+and strings are iterators. `Iterable` has default methods, such as `map`,
+`isAny` and `sort`, which every iterable has, a type of your own with an
+`impl` of it included: see
+[Iterable Methods](~gcsl2/language/iterable-methods). See
 [Traits and methods](~gcsl2/language/traits-and-methods#the-languages-behaviors)
 for implementing them.
 

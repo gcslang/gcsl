@@ -1537,9 +1537,20 @@ impl Ty {
                 params: function
                     .params
                     .iter()
-                    .map(|param| ParamTy {
-                        ty: each(&param.ty),
-                        ..param.clone()
+                    .map(|param| {
+                        let ty = each(&param.ty);
+                        // A parameter written as a type parameter is given
+                        // its argument as a value, whatever it stands for:
+                        // a callable it stands for is not call-only, so a
+                        // lambda given for it takes no state.
+                        let escaping = param.escaping
+                            || (!matches!(param.ty, Ty::Function(_))
+                                && matches!(ty, Ty::Function(_)));
+                        ParamTy {
+                            ty,
+                            escaping,
+                            ..param.clone()
+                        }
                     })
                     .collect(),
                 result: each(&function.result),
@@ -1785,6 +1796,22 @@ impl Ty {
             assumed: Vec::new(),
         }
         .fits(self, other)
+    }
+
+    /// The type with its literal types widened to their bases, keeping its
+    /// tuples, as a type worked out from a value is when something is to be
+    /// given to it: `1 | 2` becomes `Int`, and `[1, "a"]` becomes
+    /// `[Int, String]`. An object is widened as [`widen`](Self::widen)
+    /// widens it.
+    pub(crate) fn widen_literals(&self) -> Ty {
+        match self {
+            Ty::Literal(literal) => literal.base(),
+            Ty::List(element) => Ty::List(Arc::new(element.widen_literals())),
+            Ty::Tuple(items) => Ty::Tuple(items.iter().map(Ty::widen_literals).collect()),
+            Ty::Union(members) => Ty::union(members.iter().map(Ty::widen_literals)),
+            Ty::Object(_) => self.widen(),
+            _ => self.clone(),
+        }
     }
 
     /// The type with its literal types widened to their bases, as a value

@@ -155,14 +155,17 @@ pub const PRELUDE_FILE: PreludeFile = prelude_file!("prelude.gcsl");
 pub const PRELUDE: &str = PRELUDE_FILE.text;
 
 /// The prelude's other files, which the library writes over its standard
-/// modules: `print.gcsl`, with `print` and `eprint`, which import `io`,
-/// `debug.gcsl`, and `bytes.gcsl`, with `Bytes`. A program loads one only
-/// if it can use a name it declares, or always if it declares an `impl`,
-/// whose methods can be used without naming anything in it.
+/// modules: `iterable.gcsl`, with the methods of every iterable beyond
+/// `Iterable`'s own, `bytes.gcsl`, with `Bytes`, `print.gcsl`, with `print`
+/// and `eprint`, which import `io`, and `debug.gcsl`. A program loads one
+/// only if it can use a name it declares, or always if it declares an
+/// `impl`, whose methods can be used without naming anything in it. Those
+/// always loaded come first.
 pub const PRELUDE_LIBRARY: &[PreludeFile] = &[
+    prelude_file!("iterable.gcsl"),
+    prelude_file!("bytes.gcsl"),
     prelude_file!("print.gcsl"),
     prelude_file!("debug.gcsl"),
-    prelude_file!("bytes.gcsl"),
 ];
 
 #[cfg(test)]
@@ -2850,6 +2853,18 @@ impl Checker<'_> {
 
     fn add(&mut self, kind: NodeKind, span: Span) -> NodeId {
         let fails = self.failing(&kind);
+        let node = self.builder.add(kind, span);
+        if fails {
+            self.builder.set_fails(node, true);
+            self.note_fails();
+        }
+        node
+    }
+
+    /// `kind`, an index of a tuple known before the program runs to be in
+    /// range, at `span`: it fails only if what it reads does.
+    fn add_known_index(&mut self, kind: NodeKind, span: Span) -> NodeId {
+        let fails = kind.operands().any(|operand| self.builder.fails(operand));
         let node = self.builder.add(kind, span);
         if fails {
             self.builder.set_fails(node, true);

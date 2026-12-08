@@ -581,9 +581,153 @@ type Index<Key, Value> = trait {
     fn at(key: Key): Value
 }
 
-# What `for` and a spread into a list go through.
+# What `for` and a spread into a list go through. Every iterable has these
+# methods: a type's own `impl` can give its own, as a list's does. One that
+# gives a sequence gives a list, found as it is read, and keeps the callable
+# it was given, so a lambda given to it cannot change its caller's
+# bindings. The rest of what iterables have is in `prelude/iterable.gcsl`.
 type Iterable<Item> = trait {
     fn iterate(): Iterator<Item>
+
+    # Gives a list of the items.
+    fn toList(): List<Item> { [...this] }
+
+    # Gives `f` of each item.
+    fn map<U>(escaping f: (Item): U): List<U> { this.toList().map(f) }
+
+    # Gives the items that pass `test`.
+    fn filter(escaping test: (Item): Bool): List<Item> { this.toList().filter(test) }
+
+    # Gives the items of `f` of each item: `map`, then `flatten`.
+    fn flatMap<U>(escaping f: (Item): Iterable<U>): List<U> { this.toList().flatMap(f) }
+
+    # Gives the first `count` items, or fewer.
+    fn take(count: Int): List<Item> { this.toList().take(count) }
+
+    # Gives everything after the first `count` items.
+    fn skip(count: Int): List<Item> { this.toList().skip(count) }
+
+    # Gives the items until the first that fails `test`.
+    fn takeWhile(escaping test: (Item): Bool): List<Item> { this.toList().takeWhile(test) }
+
+    # Gives the items from the first that fails `test`.
+    fn skipWhile(escaping test: (Item): Bool): List<Item> { this.toList().skipWhile(test) }
+
+    # Gives each item paired with the item of `other` at its position. Stops when either side ends.
+    fn zip<U>(other: Iterable<U>): List<[Item, U]> { this.toList().zip(other) }
+
+    # Gives each item with its position.
+    fn enumerate(): List<[Int, Item]> { this.toList().enumerate() }
+
+    # Gives lists of `size` items, in order. The last can be shorter.
+    fn chunk(size: Int): List<List<Item>> throws Error::InvalidArgument { this.toList().chunk(size) }
+
+    # Gives every run of `size` neighbouring items.
+    fn windows(size: Int): List<List<Item>> throws Error::InvalidArgument { this.toList().windows(size) }
+
+    # Keeps the first of each group of items whose keys are equal, as `==` says.
+    fn unique(escaping by: (Item): Any = (item) => item): List<Item> { this.toList().unique(by) }
+
+    # Gives the items, then those of `other`.
+    fn concat<U>(other: Iterable<U>): List<Item | U> { this.toList().concat(other) }
+
+    # Gives the number of items. Never returns for an endless iterator.
+    fn len(): Int {
+        let mut count = 0
+        for _item in this { count += 1 }
+        count
+    }
+
+    # Asks whether there are no items. Looks at one item at most.
+    fn isEmpty(): Bool {
+        for _item in this { return false }
+        true
+    }
+
+    # Asks whether any item passes `test`. Stops at the first that does.
+    fn isAny(test: (Item): Bool): Bool {
+        for item in this {
+            if test(item) { return true }
+        }
+        false
+    }
+
+    # Asks whether every item passes `test`. Stops at the first that fails.
+    fn isAll(test: (Item): Bool): Bool {
+        for item in this {
+            if not test(item) { return false }
+        }
+        true
+    }
+
+    # Counts the items that pass `test`.
+    fn count(test: (Item): Bool): Int {
+        let mut passed = 0
+        for item in this {
+            if test(item) { passed += 1 }
+        }
+        passed
+    }
+
+    # Gives the first item, or the first that passes `test`.
+    fn first(test: ((Item): Bool)? = none): Item? {
+        for item in this {
+            if test is None or test(item) { return item }
+        }
+        none
+    }
+
+    # Gives the last item, or the last that passes `test`.
+    fn last(test: ((Item): Bool)? = none): Item? {
+        let mut found: Item? = none
+        for item in this {
+            if test is None or test(item) { found := item }
+        }
+        found
+    }
+
+    # Gives the item at `index`, or `none`. A negative index counts from the end.
+    fn get(index: Int): Item? {
+        if index < 0 { return this.toList().get(index) }
+        for at, item in this {
+            if at == index { return item }
+        }
+        none
+    }
+
+    # Gives the position of the first item that passes `test`.
+    fn findIndex(test: (Item): Bool): Int? {
+        for at, item in this {
+            if test(item) { return at }
+        }
+        none
+    }
+
+    # Gives the position of the first item equal to `item`.
+    fn indexOf(item: Any): Int? {
+        for at, each in this {
+            if each == item { return at }
+        }
+        none
+    }
+
+    # Combines the items in order with `f`, starting from `start`.
+    fn fold<A>(start: A, f: (A, Item): A): A {
+        let mut value = start
+        for item in this { value := f(value, item) }
+        value
+    }
+
+    # Gives the items in reverse order.
+    fn reverse(): List<Item> { this.toList().reverse() }
+
+    # Gives those that pass `test`, then those that fail.
+    fn partition(escaping test: (Item): Bool): [List<Item>, List<Item>] { this.toList().partition(test) }
+
+    # Runs `body` for each item, in order.
+    fn each(body: (Item) -> {}): {} {
+        for item in this { body(item) }
+    }
 }
 
 # A sequence that is computed: the next item and the rest, or `none`. The
@@ -843,10 +987,16 @@ impl<T> List<T> {
     # when the list is needed as far as it.
     extern "builtin" fn filter(test: (T): Bool): List<T>
 
-    # Gives the first item, or `none` if there are none.
-    fn first(): T? {
-        let step = listNext(this)
-        if step is None { none } else { step[0] }
+    # Gives the first item, or the first that passes `test`.
+    fn first(test: ((T): Bool)? = none): T? {
+        if test is None {
+            let step = listNext(this)
+            return if step is None { none } else { step[0] }
+        }
+        for item in this {
+            if test(item) { return item }
+        }
+        none
     }
 
     # Gives the items after the first `count`.

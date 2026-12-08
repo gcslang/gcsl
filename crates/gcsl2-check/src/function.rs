@@ -1471,13 +1471,19 @@ impl Checker<'_> {
     }
 
     /// Reads a bundled method's written signature for completion without
-    /// checking its body or evaluating any defaults.
+    /// checking its body or evaluating any defaults: a method of one of the
+    /// prelude's `impl`s, or a default method of one of its traits.
     pub(crate) fn prelude_signature(&mut self, id: DefId) -> Option<Arc<FnTy>> {
         let def = &self.defs[id.0];
-        let owner @ Owner::Impl { index, .. } = def.owner.clone()? else {
-            return None;
+        let owner = def.owner.clone()?;
+        let bundled = match &owner {
+            Owner::Impl { index, .. } => self.impls[*index].prelude,
+            Owner::Trait(_) => {
+                let prelude = self._declared.as_ref().map(|declared| declared.file);
+                Some(def.file) == prelude || self.modules.is_prelude_file(def.file)
+            }
         };
-        if !self.impls[index].prelude {
+        if !bundled {
             return None;
         }
         let scope = def.scope;
