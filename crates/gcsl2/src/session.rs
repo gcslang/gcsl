@@ -418,6 +418,17 @@ impl Session {
             front,
         };
         let checked = declared.check_program(loaded.entry, loaded.file, Some(&request));
+        #[cfg(feature = "path-check")]
+        if crate::path_check::enabled() {
+            crate::path_check::compare_run(
+                front,
+                &declared,
+                &answers,
+                loaded.entry,
+                loaded.file,
+                &checked,
+            );
+        }
         phases.end(front.env(), "statements");
         let mut order = loaded.order;
         order.push(prelude_file);
@@ -484,6 +495,10 @@ impl Session {
                 front,
             };
             let (found, learned) = declared.analyze_units(&loaded.units, Some(&request));
+            #[cfg(feature = "path-check")]
+            if crate::path_check::enabled() {
+                crate::path_check::compare_module(&declared, &answers, &loaded.units, &found);
+            }
             phases.end(front.env(), "statements");
             diagnostics.extend(found);
             facts = learned;
