@@ -93,6 +93,41 @@ A `try` leaves some parts alone, and they stay lazy:
   wherever that is.
 - **Locals that nothing refers to.** They are never computed at all.
 
+### A try finds the length of a list it made
+
+A list's length is a part of it that can fail, when the list is made by a
+`filter` whose test can fail. So a `try` whose result is such a list runs
+the test on every item before it chooses a side, even if nothing reads
+more than the first item afterward:
+
+```gcsl
+fn check(n: Int): Bool {
+    if n == 3 { throw "three" }
+    n > 1
+}
+
+let found = try [1, 2, 3, 4].filter(check) catch []
+found    # [], because the test failed on 3
+```
+
+Without this, the `try` would give the list, and a failure found later,
+when something read as far as the third item, would escape it. A `try`
+whose result is not the list, but an item of it, tests only as far as
+that item:
+
+```gcsl
+fn check(n: Int): Bool {
+    if n == 3 { throw "three" }
+    n > 1
+}
+
+let first = try [1, 2, 3, 4].filter(check).first() catch none
+first    # 2: the test never reached 3
+```
+
+So a `try` around a lazy list whose test can fail makes it eager. A test
+that can't fail, such as `n => n > 1`, leaves the list lazy.
+
 ## A failure in a value nobody needs never happens
 
 This is the one way a program differs from a strict one. A local that
@@ -113,6 +148,20 @@ result: see [Assertions and Guards](~gcsl2/language/assertions-and-guards).
 A value whose computation fails is not computed again. Needing it a second
 time gives the same error, with the same trace, so a failure is reported
 the same way however many things need the value.
+
+The same holds for a list whose length fails part of the way through. The
+items found before the failure can be read, and anything that needs the
+list past it gives the same failure, where the list was made:
+
+```gcsl
+fn check(n: Int): Bool {
+    if n == 3 { throw "three" }
+    n > 1
+}
+
+let found = [1, 2, 3, 4].filter(check)
+found[0]    # 2; `found.len()` fails with "three"
+```
 
 ## Callables made inside a try
 

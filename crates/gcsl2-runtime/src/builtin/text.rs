@@ -250,7 +250,7 @@ pub(super) fn from_code_points(args: &[Value]) -> Answer {
     };
     let mut text = String::new();
     let mut bytes = [0; 4];
-    for point in points.items() {
+    for point in points.finished().expect("the list is complete") {
         let point = point.value().expect("the list is complete");
         let Some(ch) = integer(&point)
             .to_i64()

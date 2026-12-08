@@ -66,10 +66,12 @@ because it would never be computed. See
 **A value used twice is computed once.** A spread copies the fields of an
 object without computing them, and the copy shares them with the original.
 
-**A list's items are computed one by one.** Each item is computed the first
-time something needs it, so `[1 // 0, 2][1]` gives `2`. Joining, slicing,
-and spreading lists share their items. See
-[Lists and Ranges](~gcsl2/language/lists-and-ranges).
+**A list's items, and its length, are computed as far as they are
+needed.** Each item is computed the first time something needs it, so
+`[1 // 0, 2][1]` gives `2`. A list made by `filter` tests its items only
+as far as something reads it: `xs.filter(test).first()` stops at the first
+item that passes. Joining, slicing, and spreading lists share their items.
+See [Lists and Ranges](~gcsl2/language/lists-and-ranges).
 
 **Only the branch chosen is computed.** An `if` or a `match` computes its
 condition, or the value it matches, then the branch it chooses, and

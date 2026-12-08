@@ -825,12 +825,18 @@ impl Checker<'_> {
         id: DefId,
         used: Option<Span>,
     ) -> Option<(DefBody, Arc<FnTy>)> {
-        if let Some(at) = used
-            && self.defs[id.0].provider == Some(crate::operation::Provider::Host)
-        {
-            let binding = self.defs[id.0].binding;
-            self.note_extern_use(crate::ExternKind::Fn, binding, at);
-            self.operation_used = Some(at);
+        if let Some(at) = used {
+            match self.defs[id.0].provider {
+                Some(provider @ crate::operation::Provider::Host) => {
+                    let binding = self.defs[id.0].binding;
+                    self.note_extern_use(crate::ExternKind::Fn, binding, at);
+                    self.operation_used = Some((at, provider));
+                }
+                Some(provider @ crate::operation::Provider::Builtin) => {
+                    self.operation_used = Some((at, provider));
+                }
+                _ => {}
+            }
         }
         match self.defs[id.0].state.clone() {
             DefState::Checked { body, ty } => Some((body, ty)),
@@ -2090,6 +2096,11 @@ impl Checker<'_> {
                         .expect("this callable")
                         .params
                         .push((binding, index));
+                    // A primitive given a callable calls it, so a call of
+                    // the primitive throws what its argument throws.
+                    if builtin && matches!(ty, Ty::Function(_)) {
+                        this.throws_param(binding);
+                    }
                     if let (true, Some(probe), Pattern::Name(_)) = (probed, &mut this.probe, &pattern) {
                         probe.params.push((index, binding, None));
                     }
@@ -2989,10 +3000,15 @@ impl Checker<'_> {
             Expr::Field(field) => field.field().map(|name| name.syntax().text_range()),
             _ => None,
         };
-        self.callee_operation = self.operation_used.take().is_some_and(|at| {
-            callee_name
-                .is_some_and(|name| at.range.contains_range(name) && at.range.end() == name.end())
-        });
+        self.callee_operation = self
+            .operation_used
+            .take()
+            .filter(|(at, _)| {
+                callee_name.is_some_and(|name| {
+                    at.range.contains_range(name) && at.range.end() == name.end()
+                })
+            })
+            .map(|(_, provider)| provider);
         if self.recorder.is_some() {
             self.note_callee(&callee_expr);
         }
@@ -3289,21 +3305,31 @@ impl Checker<'_> {
             };
             let (slot, mut fine, left_out) =
                 self.give(param, given, &mut spreads, call_only, &mut state);
-            // A host runs a callable it is given by a request of its own, so
-            // a change it made to its caller's bindings could not come back.
-            if callee_operation && let (StateArg::Changes(changed), Some(at)) = (&state, given_span)
+            // A host runs a callable it is given by a request of its own, and
+            // a primitive of the runtime, such as a list's `filter`, keeps it
+            // to call later, so a change it made to its caller's bindings
+            // could not come back.
+            if let Some(provider) = callee_operation
+                && let (StateArg::Changes(changed), Some(at)) = (&state, given_span)
             {
                 let names: Vec<String> = changed
                     .iter()
                     .map(|(id, _)| quoted(&self.scopes.bindings[id.0].name))
                     .collect();
-                self.report(
-                    Diagnostic::error(
+                let (message, note) = match provider {
+                    crate::operation::Provider::Builtin => (
+                        "a lambda that changes its caller's bindings cannot be given to a method that makes a lazy list",
+                        "the list keeps the lambda and calls it as its items are needed, so what the lambda changes could not come back",
+                    ),
+                    _ => (
                         "a lambda that changes its caller's bindings cannot be given to an operation",
-                        at,
-                    )
-                    .with_primary_label(format!("this changes {}", names.join(", ")))
-                    .with_note("a host runs a callable it is given by a request of its own, so what the lambda changes could not come back"),
+                        "a host runs a callable it is given by a request of its own, so what the lambda changes could not come back",
+                    ),
+                };
+                self.report(
+                    Diagnostic::error(message, at)
+                        .with_primary_label(format!("this changes {}", names.join(", ")))
+                        .with_note(note),
                 );
                 fine = false;
             }

@@ -40,7 +40,8 @@ use crate::ir::{BodyId, FragmentId, NodeKind, Program, Slot};
 use crate::key::Key;
 use crate::lazy::{Kept, Lazy, Made, State, StateGuard};
 use crate::operation::Need;
-use crate::value::{Function, Mark, Value};
+use crate::rest::Step;
+use crate::value::{Function, List, Mark, Value};
 
 /// The version of the encoding of values, after the tag `v`: see
 /// [`Recipe::new`].
@@ -144,6 +145,17 @@ impl Recipe {
         if let Some(value) = value {
             self.input(value);
         }
+    }
+
+    /// A list by how it is made, which never changes: its known items and
+    /// its rest, each by how it was made. It computes nothing.
+    fn list(&mut self, list: &List) {
+        self.hash.write(b"q");
+        self.count(list.known().len());
+        for item in list.known() {
+            self.input(item);
+        }
+        self.optional(list.rest());
     }
 }
 
@@ -299,6 +311,7 @@ impl ValueIdentities {
                 object: object.clone(),
                 span: *span,
             })),
+            State::Rest(making) => Kept::Other(Box::new(State::Rest(making.clone()))),
             // An answer a host gives is hashed now: there are few, the
             // identities of their arguments were found for the call's key,
             // and the answer, cached, should not keep its arguments.
@@ -435,7 +448,15 @@ impl ValueIdentities {
         if let Some(hash) = value.fingerprint(need) {
             return Some(Source::Known(hash));
         }
-        Some(Source::Read(self.contents(value.computed()?, need)))
+        let computed = value.computed()?;
+        // A list's own value includes its length: until its end has been
+        // reached, it is not computed as far as this need asks.
+        if let Value::List(list) = computed.plain_ref()
+            && list.finished().is_none()
+        {
+            return None;
+        }
+        Some(Source::Read(self.contents(computed, need)))
     }
 
     fn entry(&self) -> Recipe {
@@ -531,9 +552,13 @@ impl ValueIdentities {
                 }
                 recipe
             }
+            State::Rest(making) => self.rest(&making.step),
+            // `Need::Lazy` encodes what `Need::Look` does, but for a list
+            // with a rest, which it encodes by how it is made: see
+            // [`ValueIdentities::contents`].
             State::Done => self.contents(
                 value.computed().expect("a done value has contents"),
-                Need::Look,
+                Need::Lazy,
             ),
             State::Running { .. }
             | State::Suspended { .. }
@@ -581,13 +606,29 @@ impl ValueIdentities {
                 }
                 recipe.hash.write(&[u8::from(range.inclusive)]);
             }
-            Value::List(list) => {
-                recipe.hash.write(b"l");
-                recipe.count(list.len());
-                recipe
-                    .inputs
-                    .extend(list.items().iter().cloned().map(|input| (input, part)));
-            }
+            // A list whose length is known, or found because the need asked
+            // for its own value, is its items. A list with a rest, at
+            // `Need::Lazy`, which is how a value made already computed is
+            // identified, is its known items and its rest, however far the
+            // rest has been computed: so its identity never depends on how
+            // much of it was asked for first, and never computes it.
+            Value::List(list) => match list.finished().filter(|_| need != Need::Lazy) {
+                Some(items) => {
+                    recipe.hash.write(b"l");
+                    recipe.count(items.len());
+                    recipe
+                        .inputs
+                        .extend(items.iter().cloned().map(|input| (input, part)));
+                }
+                None if list.rest().is_none() => {
+                    recipe.hash.write(b"l");
+                    recipe.count(list.known().len());
+                    recipe
+                        .inputs
+                        .extend(list.known().iter().cloned().map(|input| (input, part)));
+                }
+                None => recipe.list(list),
+            },
             Value::Object(object) => {
                 recipe.hash.write(b"o");
                 recipe.count(object.fields().len());
@@ -621,6 +662,69 @@ impl ValueIdentities {
                 recipe.text(host.identity().as_bytes());
             }
             Value::Marked(_) => unreachable!("marks are encoded above"),
+        }
+        recipe
+    }
+
+    /// The recipe of a list's rest: its step, what the step reads, and the
+    /// numbers it was made with.
+    fn rest(&self, step: &Step) -> Recipe {
+        let mut recipe = Recipe::new(b'L');
+        match step {
+            Step::Map { source, f } => {
+                recipe.hash.write(b"m");
+                recipe.input(source);
+                self.function(&mut recipe, f);
+            }
+            Step::Filter { source, from, test } => {
+                recipe.hash.write(b"f");
+                recipe.list(source);
+                recipe.count(*from);
+                self.function(&mut recipe, test);
+            }
+            Step::Join { first, then } => {
+                recipe.hash.write(b"j");
+                recipe.input(first);
+                recipe.count(then.len());
+                for list in then {
+                    recipe.list(list);
+                }
+            }
+            Step::Window {
+                source,
+                from,
+                skip,
+                take,
+            } => {
+                recipe.hash.write(b"w");
+                recipe.list(source);
+                recipe.count(*from);
+                recipe.count(*skip);
+                recipe.hash.write(&[u8::from(take.is_some())]);
+                recipe.count(take.unwrap_or(0));
+            }
+            Step::Chunks {
+                source,
+                from,
+                size,
+                windows,
+            } => {
+                recipe.hash.write(b"c");
+                recipe.list(source);
+                recipe.count(*from);
+                recipe.count(*size);
+                recipe.hash.write(&[u8::from(*windows)]);
+            }
+            Step::Pull { iterator, pull } => {
+                recipe.hash.write(b"p");
+                recipe.input(iterator);
+                self.function(&mut recipe, pull);
+            }
+            Step::Convert { source, coercion } => {
+                recipe.hash.write(b"v");
+                recipe.hash.write_hash(&self.code().coercion_hash(coercion));
+                recipe.input(source);
+            }
         }
         recipe
     }

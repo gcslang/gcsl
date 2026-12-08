@@ -367,7 +367,7 @@ impl Graph {
                 Value::Object(object) => {
                     values.extend(object.fields().iter().filter_map(Lazy::computed));
                 }
-                Value::List(list) => values.extend(list.items().iter().filter_map(Lazy::computed)),
+                Value::List(list) => values.extend(list.parts().filter_map(Lazy::computed)),
                 _ => {}
             }
         }
@@ -427,6 +427,7 @@ impl Graph {
                     crate::lazy::State::Operation { args, .. } => {
                         values.extend(args.iter().map(|arg| arg.0.clone()));
                     }
+                    crate::lazy::State::Rest(making) => values.extend(making.step.inputs()),
                     crate::lazy::State::Suspended { work, .. } => {
                         work.dependencies(&mut values, &mut calls)
                     }

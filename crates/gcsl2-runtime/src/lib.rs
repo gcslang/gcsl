@@ -21,6 +21,7 @@ mod lazy;
 mod operation;
 mod purity;
 mod report;
+mod rest;
 mod run;
 pub mod types;
 mod value;

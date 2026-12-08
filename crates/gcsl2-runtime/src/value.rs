@@ -1,7 +1,8 @@
 //! Values.
 
 use std::fmt::{self, Write as _};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use crate::float::Float;
 use crate::host::ExternValue;
@@ -219,7 +220,7 @@ impl Value {
     pub fn is_host_value(&self, extern_type: impl Fn(&ExternValue) -> bool) -> bool {
         let mut values = vec![self];
         while let Some(value) = values.pop() {
-            let parts = match value {
+            let parts: Box<dyn Iterator<Item = &Lazy>> = match value {
                 Self::Function(_) | Self::Type(_) => return false,
                 Self::Extern(value) if !extern_type(value) => return false,
                 Self::Marked(marked) => {
@@ -229,8 +230,10 @@ impl Value {
                     values.push(&marked.value);
                     continue;
                 }
-                Self::Object(object) => object.fields(),
-                Self::List(list) => list.items(),
+                Self::Object(object) => Box::new(object.fields().iter()),
+                // A rest is a part: computed, it is a list of the rest of
+                // the items.
+                Self::List(list) => Box::new(list.parts()),
                 _ => continue,
             };
             for part in parts {
@@ -247,7 +250,7 @@ impl Value {
     pub(crate) fn parts(&self) -> Vec<Lazy> {
         match self {
             Self::Object(object) => object.fields().to_vec(),
-            Self::List(list) => list.items().to_vec(),
+            Self::List(list) => list.parts().cloned().collect(),
             Self::Function(function) => {
                 let mut parts = function.outer().to_vec();
                 parts.extend(function.this().cloned());
@@ -503,9 +506,32 @@ impl Value {
             Value::Object(object) => Arc::try_unwrap(object.0)
                 .map(|mut data| std::mem::take(&mut data.fields).into_vec())
                 .unwrap_or_default(),
-            Value::List(list) => Arc::try_unwrap(list.0)
-                .map(|mut data| std::mem::take(&mut data.items).into_vec())
-                .unwrap_or_default(),
+            Value::List(list) => match Arc::try_unwrap(list.0) {
+                Ok(mut data) => {
+                    let mut parts = match &mut data.known {
+                        Known::Own(items) => std::mem::take(items).into_vec(),
+                        Known::View { base, .. } => {
+                            // Let go of the base here: the view's own drop
+                            // then has nothing to do but drop the empty
+                            // list left.
+                            let base = std::mem::replace(base, List::new(Vec::new()));
+                            Value::List(base).into_parts()
+                        }
+                    };
+                    if let Some(rest) = data.rest.take() {
+                        let Rest { cell, whole } = *rest;
+                        parts.extend(
+                            whole
+                                .into_inner()
+                                .map(|whole| Value::List(whole).into_parts())
+                                .unwrap_or_default(),
+                        );
+                        parts.push(cell);
+                    }
+                    parts
+                }
+                Err(_) => Vec::new(),
+            },
             Value::Function(function) => Arc::try_unwrap(function.0)
                 .map(|mut data| {
                     let mut parts = std::mem::take(&mut data.outer).into_vec();
@@ -524,53 +550,381 @@ impl Value {
 /// A list: items in order, each holding a value that may not be computed
 /// yet.
 ///
-/// A list never changes once made. Its length is known without computing
-/// its items, and each item is computed the first time it is needed, and
-/// at most once, however many lists share it: joining or slicing lists
-/// shares their items.
+/// A list never changes once made. Each item is computed the first time it
+/// is needed, and at most once, however many lists share it: joining or
+/// slicing lists shares their items. A slice is a view of the list it is
+/// taken from: it shares that list's slots, and copies none.
+///
+/// Its length is lazy too. A list is the items known now, and, if more
+/// can follow, its rest: a lazy value whose value is the list of the items
+/// after them, which can have a rest of its own. A list whose length is
+/// known has no rest. A list's progress is its chain of rests, each a lazy
+/// value like any other, so it is computed once, shared between threads,
+/// set aside when a strand is cut, and remembers its failure. See
+/// `docs/design/lazy-lists.md`.
 #[derive(Clone, Debug)]
 pub struct List(Arc<ListData>);
 
 #[derive(Debug)]
 struct ListData {
-    items: Box<[Lazy]>,
+    known: Known,
+    /// The items after `known`, if they are not known yet.
+    rest: Option<Box<Rest>>,
+    /// For a list whose slots views share, how many recipes deep its
+    /// items' kept recipes were when a view first asked, or
+    /// [`UNKNOWN_DEPTH`]: so that a view, of which `next()` makes one for
+    /// each item, does not count its items again. See
+    /// [`List::held_depth`].
+    viewed_depth: AtomicU32,
+}
+
+/// The items of a list after those it knows.
+#[derive(Debug)]
+struct Rest {
+    /// A lazy value whose value is a list: the items after the known ones.
+    cell: Lazy,
+    /// Every item of the list, once each rest down the chain has been
+    /// computed, so that reading a finished list costs what reading one
+    /// whose length was known does.
+    whole: OnceLock<List>,
+}
+
+/// What [`ListData::viewed_depth`] holds until a view asks.
+const UNKNOWN_DEPTH: u32 = u32::MAX;
+
+/// The deepest of the depths of `items`' kept recipes.
+fn deepest(items: &[Lazy]) -> u32 {
+    items.iter().map(Lazy::depth).max().unwrap_or(0)
+}
+
+/// A list's items.
+#[derive(Debug)]
+enum Known {
+    /// Slots of its own.
+    Own(Box<[Lazy]>),
+    /// Slots `from..to` of `base`'s, which are its own: a view.
+    View { base: List, from: u32, to: u32 },
 }
 
 impl Drop for ListData {
     fn drop(&mut self) {
-        dismantle(std::mem::take(&mut self.items).into_vec());
+        let mut parts = match &mut self.known {
+            Known::Own(items) => std::mem::take(items).into_vec(),
+            Known::View { .. } => Vec::new(),
+        };
+        if let Some(rest) = self.rest.take() {
+            let Rest { cell, whole } = *rest;
+            drop(whole);
+            parts.push(cell);
+        }
+        dismantle(parts);
+    }
+}
+
+/// What a [`Cursor`] finds next.
+pub(crate) enum Next {
+    /// An item.
+    Item(Lazy),
+    /// The end of the list.
+    End,
+    /// A rest that must be computed before the cursor can go on.
+    Need(Lazy),
+}
+
+/// A position in a list, which walks its chain of rests, reading each
+/// rest only once it has been computed.
+#[derive(Clone, Debug)]
+pub(crate) struct Cursor {
+    /// The part of the list the position is in.
+    part: List,
+    /// The position in that part's known items.
+    at: usize,
+    /// The position in the whole list.
+    position: usize,
+}
+
+impl Cursor {
+    /// The start of `list`.
+    pub(crate) fn new(list: &List) -> Self {
+        Self::at(list, 0)
+    }
+
+    /// Position `at` among `list`'s known items, which counts as position
+    /// 0.
+    pub(crate) fn at(list: &List, at: usize) -> Self {
+        Self {
+            part: list.clone(),
+            at,
+            position: 0,
+        }
+    }
+
+    /// The position in the whole list.
+    pub(crate) fn position(&self) -> usize {
+        self.position
+    }
+
+    /// The part of the list the cursor is in, and its position in that
+    /// part's known items.
+    pub(crate) fn part(&self) -> (&List, usize) {
+        (&self.part, self.at)
+    }
+
+    /// Moves into the next part if this one's known items are used up and
+    /// its rest is computed. Gives the rest if it must be computed first,
+    /// and `false` at the end.
+    fn settle(&mut self) -> Result<bool, Lazy> {
+        loop {
+            if self.at < self.part.known().len() {
+                return Ok(true);
+            }
+            let Some(rest) = &self.part.0.rest else {
+                return Ok(false);
+            };
+            if let Some(whole) = rest.whole.get() {
+                // The rest's items follow the known ones in the whole.
+                let at = self.part.known().len();
+                self.part = whole.clone();
+                self.at = at;
+                continue;
+            }
+            match rest.cell.computed() {
+                Some(Value::List(next)) => {
+                    self.part = next.clone();
+                    self.at = 0;
+                }
+                Some(_) => unreachable!("a list's rest is a list"),
+                None => return Err(rest.cell.clone()),
+            }
+        }
+    }
+
+    /// The next item, moving past it.
+    pub(crate) fn next(&mut self) -> Next {
+        match self.settle() {
+            Ok(true) => {
+                let item = self.part.known()[self.at].clone();
+                self.at += 1;
+                self.position += 1;
+                Next::Item(item)
+            }
+            Ok(false) => Next::End,
+            Err(rest) => Next::Need(rest),
+        }
+    }
+
+    /// Moves to position `target`, or to the end if it is sooner, without
+    /// computing an item: `Ok(true)` if there is an item at `target`,
+    /// `Ok(false)` at the end, and the rest to compute otherwise.
+    pub(crate) fn reach(&mut self, target: usize) -> Result<bool, Lazy> {
+        loop {
+            if !self.settle()? {
+                return Ok(false);
+            }
+            if self.position >= target {
+                return Ok(true);
+            }
+            let step = (self.part.known().len() - self.at).min(target - self.position);
+            self.at += step;
+            self.position += step;
+        }
     }
 }
 
 impl List {
-    /// The item at `index`, without computing it.
+    /// The item at `index`, without computing it, if the list's items up
+    /// to it have been reached.
     pub fn lazy_item(&self, index: usize) -> Option<crate::LazyValue> {
-        self.items().get(index).cloned().map(crate::LazyValue)
+        let mut cursor = Cursor::new(self);
+        match cursor.reach(index) {
+            Ok(true) => match cursor.next() {
+                Next::Item(item) => Some(crate::LazyValue(item)),
+                Next::End | Next::Need(_) => None,
+            },
+            Ok(false) | Err(_) => None,
+        }
     }
 
     pub(crate) fn new(items: impl Into<Box<[Lazy]>>) -> Self {
+        Self::with_rest(items, None)
+    }
+
+    /// A list of `items`, followed by the items of the list `rest` gives,
+    /// if any.
+    pub(crate) fn with_rest(items: impl Into<Box<[Lazy]>>, rest: Option<Lazy>) -> Self {
+        Self::made(Known::Own(items.into()), rest)
+    }
+
+    fn made(known: Known, rest: Option<Lazy>) -> Self {
         Self(Arc::new(ListData {
-            items: items.into(),
+            known,
+            rest: rest.map(|cell| {
+                Box::new(Rest {
+                    cell,
+                    whole: OnceLock::new(),
+                })
+            }),
+            viewed_depth: AtomicU32::new(UNKNOWN_DEPTH),
         }))
     }
 
-    pub(crate) fn items(&self) -> &[Lazy] {
-        &self.0.items
+    /// The known items of `self` from `from`, sharing its slots, followed
+    /// by the items of the list `rest` gives, if any.
+    pub(crate) fn known_from(&self, from: usize, rest: Option<Lazy>) -> Self {
+        self.known_range(from, self.known().len(), rest)
     }
 
-    /// How many items it has.
-    pub fn len(&self) -> usize {
-        self.0.items.len()
+    /// The known items `from..to` of `self`, sharing its slots, followed
+    /// by the items of the list `rest` gives, if any.
+    pub(crate) fn known_range(&self, from: usize, to: usize, rest: Option<Lazy>) -> Self {
+        if from == to {
+            return Self::with_rest(Vec::new(), rest);
+        }
+        let (base, from, to) = self.view_of(from, to);
+        Self::made(Known::View { base, from, to }, rest)
     }
 
-    /// Whether it has no items.
-    pub fn is_empty(&self) -> bool {
-        self.0.items.is_empty()
+    /// Its rest, if its length is not known when it was made.
+    pub(crate) fn rest(&self) -> Option<&Lazy> {
+        self.0.rest.as_ref().map(|rest| &rest.cell)
     }
 
-    /// The value of the item at `index`, if it has been computed.
+    /// The lazy values it holds: its known items, then its rest, if any.
+    pub(crate) fn parts(&self) -> impl Iterator<Item = &Lazy> {
+        self.known().iter().chain(self.rest())
+    }
+
+    /// How many recipes deep its items' kept recipes are: the deepest of
+    /// their depths. A view gives its base's, as the base's items were
+    /// when a view first asked, which counts items the view does not hold:
+    /// an approximation on the side of finding fingerprints sooner, as
+    /// [`crate::value_identity`] allows.
+    pub(crate) fn held_depth(&self) -> u32 {
+        let known = match &self.0.known {
+            Known::Own(items) => deepest(items),
+            Known::View { base, .. } => base.viewed_depth(),
+        };
+        known.max(self.rest().map_or(0, Lazy::depth))
+    }
+
+    /// How many recipes deep its items' kept recipes are, as a view of it
+    /// counts them: its slots once, when first asked. A step that finds a
+    /// rest, and holds the list it reads, counts it so, as each rest it
+    /// makes holds the same list.
+    pub(crate) fn shared_depth(&self) -> u32 {
+        let known = match &self.0.known {
+            Known::Own(_) => self.viewed_depth(),
+            Known::View { base, .. } => base.viewed_depth(),
+        };
+        known.max(self.rest().map_or(0, Lazy::depth))
+    }
+
+    /// The depth of its own slots, counted the first time it is asked.
+    fn viewed_depth(&self) -> u32 {
+        let viewed = &self.0.viewed_depth;
+        match viewed.load(Ordering::Relaxed) {
+            UNKNOWN_DEPTH => {
+                let depth = deepest(self.known()).min(UNKNOWN_DEPTH - 1);
+                viewed.store(depth, Ordering::Relaxed);
+                depth
+            }
+            depth => depth,
+        }
+    }
+
+    /// The items known when it was made: every item, if it has no rest.
+    pub(crate) fn known(&self) -> &[Lazy] {
+        match &self.0.known {
+            Known::Own(items) => items,
+            Known::View { base, from, to } => &base.known()[*from as usize..*to as usize],
+        }
+    }
+
+    /// Every item, if its length is known: it has no rest, or each rest
+    /// down its chain has been computed. Reading a finished list's items
+    /// the first time keeps them, so that later reads cost no more than
+    /// reading a list with no rest.
+    pub(crate) fn finished(&self) -> Option<&[Lazy]> {
+        let Some(rest) = &self.0.rest else {
+            return Some(self.known());
+        };
+        if let Some(whole) = rest.whole.get() {
+            return Some(whole.known());
+        }
+        // Whether every rest is computed, before copying anything.
+        let mut parts = vec![];
+        let mut next = &rest.cell;
+        loop {
+            let Some(Value::List(part)) = next.computed() else {
+                return None;
+            };
+            parts.push(part);
+            match &part.0.rest {
+                None => break,
+                Some(rest) if rest.whole.get().is_some() => break,
+                Some(rest) => next = &rest.cell,
+            }
+        }
+        let mut items = self.known().to_vec();
+        for part in parts {
+            match &part.0.rest {
+                Some(rest) if let Some(whole) = rest.whole.get() => {
+                    items.extend_from_slice(whole.known());
+                }
+                _ => items.extend_from_slice(part.known()),
+            }
+        }
+        let whole = rest.whole.get_or_init(|| List::new(items));
+        Some(whole.known())
+    }
+
+    /// The base and the positions in it of its known items `from..to`.
+    fn view_of(&self, from: usize, to: usize) -> (List, u32, u32) {
+        let (base, offset) = match &self.0.known {
+            Known::Own(_) => (self.clone(), 0),
+            Known::View { base, from, .. } => (base.clone(), *from as usize),
+        };
+        let position =
+            |at: usize| u32::try_from(offset + at).expect("lists are shorter than 2 ** 32");
+        (base, position(from), position(to))
+    }
+
+    /// Its items `from..to` of the finished list, which must be in range,
+    /// sharing its slots.
+    pub(crate) fn slice(&self, from: usize, to: usize) -> List {
+        let source = match &self.0.rest {
+            None => self,
+            Some(rest) => {
+                self.finished()
+                    .expect("a list is finished before it is sliced");
+                rest.whole.get().expect("a finished list keeps its items")
+            }
+        };
+        if from == 0 && to == source.known().len() && source.0.rest.is_none() {
+            return source.clone();
+        }
+        let (base, from, to) = source.view_of(from, to);
+        Self::made(Known::View { base, from, to }, None)
+    }
+
+    /// How many items it has, if its length is known: it has no rest, or
+    /// each rest down its chain has been computed.
+    pub fn len(&self) -> Option<usize> {
+        self.finished().map(<[Lazy]>::len)
+    }
+
+    /// Whether it has no items, if that is known without computing a rest.
+    pub fn is_empty(&self) -> Option<bool> {
+        match Cursor::new(self).reach(0) {
+            Ok(found) => Some(!found),
+            Err(_) => None,
+        }
+    }
+
+    /// The value of the item at `index`, if the list has been reached as
+    /// far as it and it has been computed.
     pub fn get(&self, index: usize) -> Option<Value> {
-        self.0.items.get(index)?.value()
+        self.lazy_item(index)?.0.value()
     }
 }
 
@@ -770,12 +1124,28 @@ pub(crate) fn write_shown(
                     }
                 }
             }
-            Value::List(list) if list.is_empty() => f.write_str("[]")?,
             Value::List(list) => {
+                // The items reached, and `…` for a rest not computed.
+                let mut items: Vec<Option<Value>> = Vec::new();
+                let mut cursor = Cursor::new(&list);
+                loop {
+                    match cursor.next() {
+                        Next::Item(item) => items.push(item.value()),
+                        Next::End => break,
+                        Next::Need(_) => {
+                            items.push(None);
+                            break;
+                        }
+                    }
+                }
+                if items.is_empty() {
+                    f.write_str("[]")?;
+                    continue;
+                }
                 // Pushed in reverse, so that they are written in order.
                 pieces.push(Piece::Text("]".to_owned()));
-                for (index, item) in list.items().iter().enumerate().rev() {
-                    pieces.push(match item.value() {
+                for (index, item) in items.into_iter().enumerate().rev() {
+                    pieces.push(match item {
                         Some(value) => Piece::Value(value),
                         None => Piece::Text("…".to_owned()),
                     });
@@ -804,4 +1174,102 @@ pub(crate) fn write_shown(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn numbers(count: i64) -> List {
+        List::new(
+            (0..count)
+                .map(|n| Lazy::done(Value::from(n)))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn a_slice_shares_its_slots_and_a_slice_of_it_shares_the_same_base() {
+        let list = numbers(10);
+        let middle = list.slice(2, 8);
+        let inner = middle.slice(1, 3);
+        assert_eq!(inner.len(), Some(2));
+        assert!(inner.known()[0].same(&list.known()[3]));
+        let Known::View { base, from, to } = &inner.0.known else {
+            panic!("a view")
+        };
+        assert!(
+            Arc::ptr_eq(&base.0, &list.0),
+            "a view of a view is a view of the base"
+        );
+        assert_eq!((*from, *to), (3, 5));
+        assert!(
+            Arc::ptr_eq(&list.slice(0, 10).0, &list.0),
+            "the whole list is itself"
+        );
+    }
+
+    #[test]
+    fn dropping_a_long_chain_of_views_does_not_recurse() {
+        let mut list = numbers(1_000_000);
+        for _ in 0..1_000_000 {
+            let rest = list.slice(1, list.known().len());
+            list = rest;
+        }
+        assert_eq!(list.is_empty(), Some(true));
+        drop(list);
+    }
+
+    /// A list of `count` numbers, each in a part of its own, every rest
+    /// computed.
+    fn chain(count: i64) -> List {
+        let mut list = List::new(Vec::new());
+        for n in (0..count).rev() {
+            let rest = Lazy::done(Value::List(list));
+            list = List::with_rest(vec![Lazy::done(Value::from(n))], Some(rest));
+        }
+        list
+    }
+
+    #[test]
+    fn a_chain_of_rests_is_read_kept_whole_and_dropped_without_recursing() {
+        let list = chain(1_000_000);
+        let mut cursor = Cursor::new(&list);
+        assert!(matches!(cursor.reach(999_999), Ok(true)));
+        assert!(matches!(cursor.next(), Next::Item(_)));
+        assert!(matches!(cursor.next(), Next::End));
+        assert_eq!(list.len(), Some(1_000_000));
+        assert_eq!(
+            list.get(123_456).map(|value| value.to_string()),
+            Some("123456".into())
+        );
+        let from = list.known_from(1, list.rest().cloned());
+        assert_eq!(from.len(), Some(999_999));
+        drop(from);
+        drop(list);
+    }
+
+    #[test]
+    fn a_rest_not_computed_stops_a_cursor_and_shows_as_more() {
+        // Any value not computed stands in for a rest.
+        let rest = Lazy::entry();
+        let list = List::with_rest(vec![Lazy::done(Value::from(1))], Some(rest.clone()));
+        let mut cursor = Cursor::new(&list);
+        assert!(matches!(cursor.next(), Next::Item(_)));
+        assert!(matches!(cursor.next(), Next::Need(found) if found.same(&rest)));
+        assert_eq!(list.len(), None);
+        assert_eq!(list.is_empty(), Some(false));
+        assert_eq!(Value::List(list).to_string(), "[1, …]");
+    }
+
+    #[test]
+    fn a_view_counts_its_base_once() {
+        let list = numbers(3);
+        let view = list.slice(1, 3);
+        assert_eq!(view.held_depth(), list.held_depth());
+        assert_eq!(
+            list.0.viewed_depth.load(Ordering::Relaxed),
+            view.held_depth()
+        );
+    }
 }

@@ -1531,7 +1531,8 @@ pub(crate) mod tests {
             };
             let made = match &call.args()[0].value().unwrap() {
                 Value::List(objects) => objects
-                    .items()
+                    .finished()
+                    .unwrap()
                     .iter()
                     .map(|object| text(object.computed().unwrap()))
                     .collect::<Vec<_>>()

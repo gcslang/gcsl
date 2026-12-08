@@ -1299,9 +1299,12 @@ impl CodeIdentities {
                 flag(&mut frame.out, range.inclusive);
             }
             Value::List(list) => {
+                // A constant of the code is a literal, whose length is
+                // known.
+                let items = list.finished().expect("a constant list has no rest");
                 frame.out.push(b'l');
-                number(&mut frame.out, list.len());
-                for item in list.items() {
+                number(&mut frame.out, items.len());
+                for item in items {
                     self.part(frame, item.computed());
                 }
             }

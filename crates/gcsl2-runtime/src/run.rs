@@ -99,15 +99,20 @@ pub enum RunStop {
 impl Run {
     /// A run that computes a value of this graph, optionally in full.
     pub fn for_value(graph: Arc<Graph>, value: LazyValue, complete: bool) -> Self {
+        let needed = Needed {
+            lazy: value.0,
+            prepare: if complete { Need::Complete } else { Need::Look },
+            need: None,
+            calls: 0,
+            below: Default::default(),
+        };
         Self {
             line: Line::new(),
-            strand: Some(Strand::needing(Needed {
-                lazy: value.0,
-                prepare: if complete { Need::Complete } else { Need::Look },
-                need: None,
-                calls: 0,
-                below: Default::default(),
-            })),
+            strand: Some(if complete {
+                Strand::needing(needed)
+            } else {
+                Strand::looking(needed)
+            }),
             #[cfg(feature = "cut-check")]
             cutting: cutting(),
             graph,

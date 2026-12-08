@@ -186,8 +186,10 @@ fn encode(value: &Value) -> Vec<u8> {
                 Value::None => made.push(tagged(b'n', &[])),
                 Value::String(text) => made.push(tagged(b's', text.as_bytes())),
                 Value::List(list) => {
-                    work.push(Work::List(list.len()));
-                    for item in list.items().iter().rev() {
+                    // A key is computed in full, every rest with it.
+                    let items = list.finished().unwrap_or(list.known());
+                    work.push(Work::List(items.len()));
+                    for item in items.iter().rev() {
                         work.push(Work::Value(item.value().unwrap_or(Value::None)));
                     }
                 }

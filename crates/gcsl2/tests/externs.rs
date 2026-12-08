@@ -119,8 +119,14 @@ fn primitive_declarations_are_checked_even_when_unreferenced() {
             r#"extern "builtin" fn stringLength(text: String): Bool"#,
             "does not fit the primitive",
         ),
+        // A type parameter stands only for the primitive's `Any`, as in
+        // `listLength<T>(xs: List<T>): Int`, which fits.
         (
-            r#"extern "builtin" fn listLength<T>(xs: List<T>): Int"#,
+            r#"extern "builtin" fn stringLength<T>(text: T): Int"#,
+            "does not fit the primitive",
+        ),
+        (
+            r#"extern "builtin" fn listLength<T>(xs: List<T>): T"#,
             "does not fit the primitive",
         ),
     ] {

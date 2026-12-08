@@ -90,6 +90,38 @@ fn primitive_type(ty: &RtType) -> Ty {
     }
 }
 
+/// Whether a declared parameter or result type fits the primitive's: the
+/// same type, where a type parameter of the declaration stands for the
+/// primitive's `Any`, and any callable type for its callable. So a list
+/// primitive can be declared generic, as `listFilter<T>(list: List<T>,
+/// test: (T): Bool): List<T>`, and checked at each call as any generic
+/// function is, while it runs on values of any type.
+fn fits_primitive(declared: &Ty, primitive: &RtType) -> bool {
+    match (declared, primitive) {
+        (Ty::Var(_), RtType::Any) => true,
+        (Ty::Function(_), RtType::AnyCallable) => true,
+        (Ty::List(item), RtType::List(primitive)) => fits_primitive(item, primitive),
+        (Ty::Tuple(items), RtType::Tuple(primitives)) => {
+            items.len() == primitives.len()
+                && items
+                    .iter()
+                    .zip(primitives.iter())
+                    .all(|(item, primitive)| fits_primitive(item, primitive))
+        }
+        (Ty::Union(_), RtType::Union(primitives)) => {
+            let members = declared.members();
+            members.len() == primitives.len()
+                && primitives.iter().all(|primitive| {
+                    members
+                        .iter()
+                        .any(|member| fits_primitive(member, primitive))
+                })
+        }
+        (_, RtType::AnyCallable | RtType::Tuple(_)) => false,
+        _ => declared.same_as(&primitive_type(primitive)),
+    }
+}
+
 /// What an `extern` declaration declares.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum ExternKind {
@@ -395,13 +427,12 @@ impl Checker<'_> {
         let input = receiver
             .iter()
             .chain(ty.params.iter().map(|param| &param.ty));
-        if !ty.type_params.is_empty()
-            || arity != params.len()
+        if arity != params.len()
             || ty.params.iter().any(|param| param.rest || param.escaping)
             || !input
                 .zip(&params)
-                .all(|(input, param)| input.same_as(&primitive_type(param)))
-            || !ty.result.same_as(&primitive_type(&result))
+                .all(|(input, param)| fits_primitive(input, param))
+            || !fits_primitive(&ty.result, &result)
         {
             let params = params
                 .iter()
