@@ -4493,6 +4493,9 @@ impl Checker<'_> {
             && members
                 .iter()
                 .all(|member| !Self::fixed_behavior(member) && *member != Ty::Any);
+        // A type the runtime provides has no operations of the language's
+        // own: the prelude's `impl`s for it are its operations.
+        let provided = !members.is_empty() && members.iter().all(|member| *member == Ty::Bytes);
         let id = trait_def.id();
         match self.find_methods(ty, method, &|info| {
             info.trait_def.as_ref().is_some_and(|def| def.id() == id)
@@ -4500,6 +4503,7 @@ impl Checker<'_> {
             Lookup::Found(candidates) => {
                 generic
                     || unfixed
+                    || provided
                     || candidates
                         .iter()
                         .any(|candidate| !self.impls[candidate.index].prelude)

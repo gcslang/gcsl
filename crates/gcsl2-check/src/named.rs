@@ -313,16 +313,20 @@ impl Checker<'_> {
             };
             let span = self.span(name_node.syntax());
             let trait_members = decl.trait_members();
+            // A type the runtime provides, which every declaration of it
+            // names: see `docs/design/bytes.md`.
+            let mut builtin = None;
             let kind = if decl.extern_token().is_some() {
                 self.check_extern_placed(decl.syntax(), "an `extern type`");
                 let provider = decl.extern_provider();
-                if self.extern_provider(provider.clone()) == crate::operation::Provider::Builtin
-                    && let Some(provider) = provider
-                {
-                    self.report(Diagnostic::error(
-                        "the runtime provides no external types",
-                        self.span(provider.syntax()),
-                    ));
+                if self.extern_provider(provider) == crate::operation::Provider::Builtin {
+                    builtin = gcsl2_runtime::BuiltinType::named(&name);
+                    if builtin.is_none() {
+                        self.report(Diagnostic::error(
+                            format!("there is no runtime type `{name}`"),
+                            span,
+                        ));
+                    }
                 }
                 DefKind::Extern
             } else if decl.word("enum").is_some() {
@@ -369,6 +373,13 @@ impl Checker<'_> {
                     format!("{what} cannot take type parameters yet"),
                     self.span(params.syntax()),
                 ));
+            }
+            if let Some(builtin) = builtin {
+                let ty = match builtin {
+                    gcsl2_runtime::BuiltinType::Bytes => Ty::Bytes,
+                };
+                self.declare_type_binding_in(name, span, TypeBinding::Plain(ty), private);
+                continue;
             }
             let params = if unparameterized.is_some() {
                 Vec::new()

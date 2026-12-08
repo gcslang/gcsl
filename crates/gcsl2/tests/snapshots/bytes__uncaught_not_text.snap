@@ -1,0 +1,10 @@
+---
+source: crates/gcsl2/tests/bytes.rs
+assertion_line: 279
+expression: "problems(\"Bytes.of([104, 255]).toText()\")"
+---
+error: the bytes are not UTF-8 text, from the byte at 1
+  ╭▸ bytes:1:1
+  │
+1 │ Bytes.of([104, 255]).toText()
+  ╰╴━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ `Bytes.toText` threw this

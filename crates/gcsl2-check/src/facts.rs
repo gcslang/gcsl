@@ -2674,6 +2674,8 @@ impl Checker<'_> {
             }
             Some(TypeBinding::Plain(Ty::Var(_))) => return Role::TypeParameter,
             Some(_) if binding.name_span.range.is_empty() => return Role::BuiltIn,
+            // A runtime type, declared with `extern "builtin" type`.
+            Some(TypeBinding::Plain(Ty::Bytes)) => return Role::Type,
             Some(_) => return Role::TypeParameter,
             None => {}
         }

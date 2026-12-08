@@ -896,6 +896,7 @@ impl Handle {
             Value::Float(value) => View::Float(value),
             Value::Bool(value) => View::Bool(value),
             Value::String(value) => View::String(value),
+            Value::Bytes(value) => View::Bytes(value),
             Value::None => View::None,
             Value::Range(value) => View::Range(value),
             // A list's own value includes how many items it has: one whose
@@ -1003,6 +1004,8 @@ pub enum View {
     Bool(bool),
     /// Text.
     String(Arc<str>),
+    /// `Bytes`.
+    Bytes(Arc<[u8]>),
     /// The value `none`.
     None,
     /// A range.

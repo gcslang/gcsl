@@ -1,0 +1,20 @@
+---
+source: crates/gcsl2/tests/bytes.rs
+assertion_line: 213
+expression: "problems(r#\"[Bytes.of([1]) == [1], Bytes.of([1]) == \"a\"]\"#)"
+---
+error: `==` cannot compare `Bytes` with `List<Int>`
+  ╭▸ bytes:1:19
+  │
+1 │ [Bytes.of([1]) == [1], Bytes.of([1]) == "a"]
+  │  ┬────────────    ━━━ this is a list, `[1]`
+  │  │
+  ╰╴ this is `Bytes`
+
+error: `==` cannot compare `Bytes` with `String`
+  ╭▸ bytes:1:41
+  │
+1 │ [Bytes.of([1]) == [1], Bytes.of([1]) == "a"]
+  │                        ┬────────────    ━━━ this is a `String`
+  │                        │
+  ╰╴                       this is `Bytes`

@@ -1,0 +1,10 @@
+---
+source: crates/gcsl2/tests/bytes.rs
+assertion_line: 274
+expression: "problems(r#\"Bytes.fromHex(\"abc\")\"#)"
+---
+error: expected hex, two digits for each byte, got "abc"
+  ╭▸ bytes:1:1
+  │
+1 │ Bytes.fromHex("abc")
+  ╰╴━━━━━━━━━━━━━━━━━━━━ `Bytes.fromHex` threw this
