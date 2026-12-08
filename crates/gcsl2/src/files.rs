@@ -15,8 +15,10 @@
 //!   can be parsed on several threads at once.
 //!
 //! The prelude's files are files too, the language's, [`Source::Language`],
-//! and the library's, [`Source::PreludeFile`], so an engine parses each
-//! once however many requests it serves: [`language_prelude`]. Declaring
+//! and the library's, [`Source::PreludeFile`], so an engine builds each
+//! one's tree once however many requests it serves: [`language_prelude`].
+//! It is not parsed: its tree was prepared when `gcsl2` was built (see
+//! [`gcsl2_check::PreludeFile`]). Declaring
 //! them is still each request's: see plan step 6 in
 //! `docs/design/checker-on-the-engine.md`, and `docs/design/prelude-and-statements.md`.
 //!
@@ -52,7 +54,8 @@ pub(crate) enum Source {
     /// The prelude of the extension at this place in the options.
     Prelude(usize),
     /// The language's prelude, [`gcsl2_check::PRELUDE`], which every file
-    /// sees: parsed once for each engine, however many requests it serves.
+    /// sees: its tree built once for each engine, however many requests it
+    /// serves.
     Language,
     /// A file of the prelude's module written in the library, by name, as
     /// `print.gcsl`: see [`gcsl2_check::PRELUDE_LIBRARY`].
@@ -317,12 +320,9 @@ impl Question<Env> for Text {
                 .as_deref()
                 .unwrap_or_default()
                 .into()),
-            Source::Language => Ok(gcsl2_check::PRELUDE.into()),
-            Source::PreludeFile(name) => Ok(gcsl2_check::PRELUDE_LIBRARY
-                .iter()
-                .find(|(file, _)| file == name)
-                .map(|(_, text)| *text)
+            Source::Language | Source::PreludeFile(_) => Ok(prelude_file(&self.0)
                 .expect("a file of the prelude's module")
+                .text
                 .into()),
             Source::Standard(name) => Ok(crate::standard::module(name).unwrap().1.into()),
         })
@@ -338,6 +338,19 @@ impl Question<Env> for Text {
 }
 
 impl Input<Env> for Text {}
+
+/// The file of the prelude's module that `source` is, if it is one: the
+/// language's or one of the library's, each with its tree, prepared when
+/// `gcsl2` was built.
+fn prelude_file(source: &Source) -> Option<&'static gcsl2_check::PreludeFile> {
+    match source {
+        Source::Language => Some(&gcsl2_check::PRELUDE_FILE),
+        Source::PreludeFile(name) => gcsl2_check::PRELUDE_LIBRARY
+            .iter()
+            .find(|file| file.name == *name),
+        _ => None,
+    }
+}
 
 /// The error reading a file gave, to give again.
 pub(crate) fn io_error(error: &io::Error) -> io::Error {
@@ -432,9 +445,19 @@ impl Question<Env> for Parsed {
 
     fn compute(&self, cx: &Cx<'_, Env>) -> Result<Arc<Parse>, CutShort> {
         computing::<Self>(cx);
+        let source = cx.env().source(self.0);
         let text = cx
-            .ask(&Text(cx.env().source(self.0)))?
+            .ask(&Text(source.clone()))?
             .unwrap_or_else(|_| Arc::from(""));
+        // A file of the prelude whose text is the one it was built with is
+        // its tree as prepared from that text. Comparing costs about a
+        // microsecond; no one sets a prelude's text today, but if one were
+        // set, it would be parsed as any file's.
+        if let Some(prelude) = prelude_file(&source)
+            && *text == *prelude.text
+        {
+            return Ok(Arc::new(prelude.parse(self.0)));
+        }
         Ok(Arc::new(gcsl2_syntax::parse(self.0, &text)))
     }
 

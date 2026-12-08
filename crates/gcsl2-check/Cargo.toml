@@ -12,5 +12,11 @@ gcsl2-diagnostics = { path = "../gcsl2-diagnostics" }
 gcsl2-runtime = { path = "../gcsl2-runtime" }
 gcsl2-syntax = { path = "../gcsl2-syntax" }
 
+# The prelude's syntax trees are prepared when the crate is built: see
+# `build.rs`.
+[build-dependencies]
+gcsl2-diagnostics = { path = "../gcsl2-diagnostics" }
+gcsl2-syntax = { path = "../gcsl2-syntax" }
+
 [lints]
 workspace = true

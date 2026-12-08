@@ -876,15 +876,15 @@ type LibraryFile = (&'static str, HashSet<Arc<str>>, HashSet<Arc<str>>);
 
 /// For each file of the prelude's library, by name, the names it declares
 /// publicly and the names it reads, found once in each process from its
-/// text: see [`Loader::load_prelude`].
+/// tree: see [`Loader::load_prelude`].
 fn library_names() -> &'static [LibraryFile] {
     static NAMES: std::sync::OnceLock<Vec<LibraryFile>> = std::sync::OnceLock::new();
     NAMES.get_or_init(|| {
         gcsl2_check::PRELUDE_LIBRARY
             .iter()
-            .map(|(name, text)| {
+            .map(|prelude| {
                 let file = FileId::from_index(u32::MAX);
-                let parse = gcsl2_syntax::parse(file, text);
+                let parse = prelude.parse(file);
                 let declared = gcsl2_check::prelude_declarations(&[(file, &parse)]);
                 let public = declared.public_names().cloned().collect();
                 let reads = parse
@@ -896,7 +896,7 @@ fn library_names() -> &'static [LibraryFile] {
                         name::text(token.kind(), token.text()).ok().map(Arc::from)
                     })
                     .collect();
-                (*name, public, reads)
+                (prelude.name, public, reads)
             })
             .collect()
     })

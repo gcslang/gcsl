@@ -108,17 +108,79 @@ use crate::flow::{Narrowing, Read};
 /// runs before checking and for the deepest expression's own work.
 pub const MAX_CHECK_DEPTH: usize = 1100;
 
+/// A file of the prelude, as `gcsl2` was built with it: its text, and its
+/// syntax tree, prepared when it was built from that same text, so that a
+/// process builds the tree without parsing it. See `build.rs`.
+#[derive(Clone, Copy, Debug)]
+pub struct PreludeFile {
+    /// Its name, as `print.gcsl`.
+    pub name: &'static str,
+    /// Its text.
+    pub text: &'static str,
+    /// Its tree, as [`gcsl2_syntax::prepared::prepare`] writes it, or
+    /// nothing if its text did not parse cleanly.
+    prepared: &'static [u8],
+}
+
+impl PreludeFile {
+    /// Its syntax tree, as the file `file`: the tree prepared when `gcsl2`
+    /// was built, or, if its text did not parse cleanly, its text parsed,
+    /// with the problems found.
+    pub fn parse(&self, file: FileId) -> Parse {
+        if self.prepared.is_empty() {
+            gcsl2_syntax::parse(file, self.text)
+        } else {
+            gcsl2_syntax::prepared::rebuild(self.text, self.prepared)
+        }
+    }
+}
+
+/// The file `$name` of the prelude, with its tree, both as the build
+/// script wrote them.
+macro_rules! prelude_file {
+    ($name:literal) => {
+        PreludeFile {
+            name: $name,
+            text: include_str!(concat!(env!("OUT_DIR"), "/prelude/", $name)),
+            prepared: include_bytes!(concat!(env!("OUT_DIR"), "/prelude/", $name, ".tree")),
+        }
+    };
+}
+
+/// The language's file of the prelude, `prelude.gcsl`: see [`PRELUDE`].
+pub const PRELUDE_FILE: PreludeFile = prelude_file!("prelude.gcsl");
+
 /// The prelude: GCSL that every file sees, around its own scope. It is
 /// the first file of the prelude's module: see [`Modules::set_prelude`].
-pub const PRELUDE: &str = include_str!("prelude.gcsl");
+pub const PRELUDE: &str = PRELUDE_FILE.text;
 
 /// The prelude's other files, which the library writes over its standard
-/// modules, by name: `print` and `eprint`, which import `io`, and `debug`.
-/// A program loads one only if it can use a name it declares.
-pub const PRELUDE_LIBRARY: &[(&str, &str)] = &[
-    ("print.gcsl", include_str!("prelude/print.gcsl")),
-    ("debug.gcsl", include_str!("prelude/debug.gcsl")),
-];
+/// modules: `print.gcsl`, with `print` and `eprint`, which import `io`, and
+/// `debug.gcsl`. A program loads one only if it can use a name it declares.
+pub const PRELUDE_LIBRARY: &[PreludeFile] =
+    &[prelude_file!("print.gcsl"), prelude_file!("debug.gcsl")];
+
+#[cfg(test)]
+#[test]
+fn each_file_of_the_prelude_is_prepared_as_its_text_parses() {
+    for prelude in std::iter::once(&PRELUDE_FILE).chain(PRELUDE_LIBRARY) {
+        assert!(!prelude.prepared.is_empty(), "{} is prepared", prelude.name);
+        let file = FileId::from_index(0);
+        let parsed = gcsl2_syntax::parse(file, prelude.text);
+        assert_eq!(
+            prelude.parse(file).green(),
+            parsed.green(),
+            "{}",
+            prelude.name
+        );
+    }
+    let on_disk = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/prelude.gcsl"));
+    assert_eq!(
+        on_disk.as_deref().ok(),
+        Some(PRELUDE),
+        "the prelude is the file's text"
+    );
+}
 
 #[cfg(test)]
 #[test]

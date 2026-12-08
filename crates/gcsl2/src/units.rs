@@ -139,8 +139,8 @@ impl Question<Env> for UnitFiles {
                 // The language's file, and those of the library the program
                 // loaded.
                 let mut files = vec![(cx.env().found_file(&Source::Language), PathBuf::new())];
-                for (name, _) in gcsl2_check::PRELUDE_LIBRARY {
-                    if let Some(file) = cx.env().known_file(&Source::PreludeFile(name)) {
+                for prelude in gcsl2_check::PRELUDE_LIBRARY {
+                    if let Some(file) = cx.env().known_file(&Source::PreludeFile(prelude.name)) {
                         files.push((file, PathBuf::new()));
                     }
                 }
