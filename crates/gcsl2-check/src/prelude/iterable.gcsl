@@ -1,0 +1,343 @@
+# What every iterable has beyond the default methods of `Iterable`, which
+# the language's file declares: a list's and a range's own, and those that
+# need something of the items.
+
+# Methods that need something of the items, or whose type would make
+# `Iterable`'s item type invariant if they were among its members.
+
+impl<T> Iterable<Iterable<T>> {
+    # Gives the items of each item, in order. One level.
+    fn flatten(): List<T> { this.toList().flatten() }
+}
+
+impl<T> Iterable<T> {
+    # Combines the items with `f`, each with the result so far. `none` when empty.
+    fn reduce(f: (T, T): T): T? {
+        let started = listNext(this.toList())
+        if started is None { return none }
+        let [head, rest] = started
+        let mut value = head
+        for item in rest { value := f(value, item) }
+        value
+    }
+}
+
+# The orderings of an iterable's items by keys, and by the items themselves
+# where they are comparable. Each is a `default impl`, so that a type's own
+# method of the same name wins, as a number's `min` does for a distinct
+# type over `Int` that is also an iterator.
+let type Ordering<Item> = trait {
+    fn min(by: (Item): Comparable): Item?
+    fn max(by: (Item): Comparable): Item?
+    fn sort(by: (Item): Comparable, descending: Bool): List<Item>
+}
+
+let type ComparableOrdering<Item> = trait {
+    fn min(by: (Item): Comparable): Item?
+    fn max(by: (Item): Comparable): Item?
+    fn sort(by: (Item): Comparable, descending: Bool): List<Item>
+}
+
+default impl<T> Ordering<T> for Iterable<T> {
+    # Gives the item whose key `by` gives is least, the first of equals. `none` when empty.
+    fn min(by: (T): Comparable): T? { extreme(for item in this { { key = by(item); item = item } }, 1) }
+
+    # Gives the item whose key `by` gives is greatest, the first of equals. `none` when empty.
+    fn max(by: (T): Comparable): T? { extreme(for item in this { { key = by(item); item = item } }, -1) }
+
+    # Gives the items in order of the keys `by` gives. Equal items keep their order.
+    fn sort(by: (T): Comparable, descending: Bool = false): List<T> {
+        sorted(for item in this { { key = by(item); item = item } }, descending)
+    }
+}
+
+default impl<T: Comparable> ComparableOrdering<T> for Iterable<T> {
+    # Gives the least item, or the one whose key `by` gives is least, the first of equals. `none` when empty.
+    fn min(by: (T): Comparable = (item) => item): T? {
+        extreme(for item in this { { key = by(item); item = item } }, 1)
+    }
+
+    # Gives the greatest item, or the one whose key `by` gives is greatest, the first of equals. `none` when empty.
+    fn max(by: (T): Comparable = (item) => item): T? {
+        extreme(for item in this { { key = by(item); item = item } }, -1)
+    }
+
+    # Gives the items in order, or in order of the keys `by` gives. Equal items keep their order.
+    fn sort(by: (T): Comparable = (item) => item, descending: Bool = false): List<T> {
+        sorted(for item in this { { key = by(item); item = item } }, descending)
+    }
+}
+
+impl Iterable<Int> {
+    # Adds the items. `0` when empty.
+    fn sum(): Int {
+        let mut total = 0
+        for item in this { total += item }
+        total
+    }
+
+    # Multiplies the items. `1` when empty.
+    fn product(): Int {
+        let mut total = 1
+        for item in this { total *= item }
+        total
+    }
+}
+
+impl Iterable<Int | Float> {
+    # Adds the items. `0` when empty.
+    fn sum(): Int | Float {
+        let mut total: Int | Float = 0
+        for item in this { total += item }
+        total
+    }
+
+    # Multiplies the items. `1` when empty.
+    fn product(): Int | Float {
+        let mut total: Int | Float = 1
+        for item in this { total *= item }
+        total
+    }
+}
+
+impl Iterable<ToString> {
+    # Joins the items' text, with `separator` between each two.
+    fn join(separator: String = ""): String {
+        joined(for item in this { item.toString() }, separator)
+    }
+}
+
+# A list's own: each gives a list, found as it is needed.
+impl<T> List<T> {
+    # Gives the items of `f` of each item: `map`, then `flatten`.
+    fn flatMap<U>(escaping f: (T): Iterable<U>): List<U> { this.map(f).flatten() }
+
+    # Gives the items until the first that fails `test`.
+    fn takeWhile(escaping test: (T): Bool): List<T> {
+        listPulled({ rest = this }, (state: { rest: List<T> }) => {
+            let step = listNext(state.rest)
+            if step is None { return none }
+            let [item, rest] = step
+            if test(item) { [item, { rest = rest }] } else { none }
+        })
+    }
+
+    # Gives the items from the first that fails `test`.
+    fn skipWhile(escaping test: (T): Bool): List<T> {
+        listPulled({ rest = this; skipping = true }, (state: { rest: List<T>; skipping: Bool }) => {
+            let mut step: [T, List<T>]? = listNext(state.rest)
+            let mut skipping = state.skipping
+            while skipping and step != none {
+                let [item, rest] = step
+                if test(item) { step := listNext(rest) } else { skipping := false }
+            }
+            if step is None { return none }
+            let [item, rest] = step
+            [item, { rest = rest; skipping = false }]
+        })
+    }
+
+    # Gives each item paired with the item of `other` at its position. Stops when either side ends.
+    fn zip<U>(other: Iterable<U>): List<[T, U]> {
+        listPulled({ left = this; right = other.toList() }, (state: { left: List<T>; right: List<U> }) => {
+            let mine = listNext(state.left)
+            let theirs = listNext(state.right)
+            if mine is None or theirs is None { return none }
+            let [a, left] = mine
+            let [b, right] = theirs
+            [[a, b], { left = left; right = right }]
+        })
+    }
+
+    # Gives each item with its position.
+    fn enumerate(): List<[Int, T]> {
+        listPulled({ rest = this; at = 0 }, (state: { rest: List<T>; at: Int }) => {
+            let step = listNext(state.rest)
+            if step is None { return none }
+            let [item, rest] = step
+            [[state.at, item], { rest = rest; at = state.at + 1 }]
+        })
+    }
+
+    # Keeps the first of each group of items whose keys are equal, as `==` says.
+    fn unique(escaping by: (T): Any = (item) => item): List<T> {
+        listPulled({ rest = this; seen = ([]: List<Any>) }, (state: { rest: List<T>; seen: List<Any> }) => {
+            let mut step: [T, List<T>]? = listNext(state.rest)
+            let mut key: Any = none
+            let mut seen = true
+            while seen and step != none {
+                let [item, after] = step
+                key := by(item)
+                seen := key in state.seen
+                if seen { step := listNext(after) }
+            }
+            if step is None { return none }
+            let [item, rest] = step
+            [item, { rest = rest; seen = state.seen + [key] }]
+        })
+    }
+
+    # Gives the items, then those of `other`.
+    fn concat<U>(other: Iterable<U>): List<T | U> { [...this, ...other] }
+
+    # Gives the items in reverse order.
+    fn reverse(): List<T> {
+        let count = this.len()
+        for at in 0..count {
+            let [item, _rest] = listNext(listSkip(this, count - 1 - at)) ?? (abort "the list has this item")
+            item
+        }
+    }
+
+    # Gives those that pass `test`, then those that fail. Each item is tested once.
+    fn partition(escaping test: (T): Bool): [List<T>, List<T>] {
+        let passed = this.map(test)
+        [picked(this, passed, true), picked(this, passed, false)]
+    }
+
+    # Gives the item at `index`, or `none`. A negative index counts from the end.
+    fn get(index: Int): T? {
+        let at = if index < 0 { this.len() + index } else { index }
+        if at < 0 { return none }
+        let step = listNext(listSkip(this, at))
+        if step is None { none } else { step[0] }
+    }
+
+    # Gives the items `count` times over.
+    fn repeat(count: Int): List<T> throws Error::InvalidArgument {
+        if count < 0 { throw Error::InvalidArgument{ parameter = "count"; reason = "must be non-negative" } }
+        repeated(this, count)
+    }
+
+    # Gives every item not equal to `item`.
+    fn without(item: T): List<T> { this.filter(each => each != item) }
+}
+
+impl<T> List<Iterable<T>> {
+    # Gives the items of each item, in order. One level.
+    fn flatten(): List<T> {
+        listPulled({ outer = this; inner = ([]: List<T>) }, (state: { outer: List<Iterable<T>>; inner: List<T> }) => {
+            let mut outer = state.outer
+            let mut step: [T, List<T>]? = listNext(state.inner)
+            while step == none {
+                let next = listNext(outer)
+                if next is None { return none }
+                let [items, after] = next
+                outer := after
+                step := listNext(items.toList())
+            }
+            let [item, rest] = step ?? (abort "a step was found")
+            [item, { outer = outer; inner = rest }]
+        })
+    }
+}
+
+# A range's own, worked out from its bounds.
+impl Range {
+    # Gives the number of integers in the range.
+    fn len(): Int {
+        let count = this.end() - this.start() + (if this.includesEnd() { 1 } else { 0 })
+        if count < 0 { 0 } else { count }
+    }
+
+    # Gives the last integer, or the last that passes `test`.
+    fn last(test: ((Int): Bool)? = none): Int? {
+        let mut at = if this.includesEnd() { this.end() } else { this.end() - 1 }
+        while at >= this.start() {
+            if test is None or test(at) { return at }
+            at -= 1
+        }
+        none
+    }
+
+    # Gives the integer at `index`, or `none`. A negative index counts from the end.
+    fn get(index: Int): Int? {
+        let count = this.len()
+        let at = if index < 0 { count + index } else { index }
+        if at < 0 or at >= count { none } else { this.start() + at }
+    }
+}
+
+# The item of the least key for `sign` 1, or of the greatest for -1: the
+# first of equals, or `none` if there are none.
+let fn extreme<T>(keyed: List<{ key: Comparable; item: T }>, sign: Int): T? {
+    let started = listNext(keyed)
+    if started is None { return none }
+    let [head, rest] = started
+    let mut best: { key: Comparable; item: T } = head
+    for each in rest {
+        if each.key.compare(best.key) * sign < 0 { best := each }
+    }
+    best.item
+}
+
+# The items in order of their keys, equal keys keeping their order.
+let fn sorted<T>(keyed: List<{ key: Comparable; item: T }>, descending: Bool): List<T> {
+    mergeSorted(keyed, if descending { -1 } else { 1 }).map(each => each.item)
+}
+
+let fn mergeSorted<T>(items: List<{ key: Comparable; item: T }>, sign: Int): List<{ key: Comparable; item: T }> {
+    let count = items.len()
+    if count < 2 { return items }
+    let half = count // 2
+    merged(mergeSorted(listTake(items, half), sign), mergeSorted(listSkip(items, half), sign), sign)
+}
+
+# Two lists in order, merged in order: an item of `right` goes first only if
+# its key comes strictly first.
+let fn merged<T>(left: List<{ key: Comparable; item: T }>, right: List<{ key: Comparable; item: T }>, sign: Int): List<{ key: Comparable; item: T }> {
+    listPulled({ left = left; right = right }, (state: { left: List<{ key: Comparable; item: T }>; right: List<{ key: Comparable; item: T }> }) => {
+        let mine = listNext(state.left)
+        let theirs = listNext(state.right)
+        if mine is None and theirs is None { return none }
+        if mine is None {
+            let [b, right] = theirs ?? (abort "the right side has an item")
+            return [b, { left = state.left; right = right }]
+        }
+        let [a, left] = mine
+        if theirs is None { return [a, { left = left; right = state.right }] }
+        let [b, right] = theirs
+        if b.key.compare(a.key) * sign < 0 { [b, { left = state.left; right = right }] } else { [a, { left = left; right = state.right }] }
+    })
+}
+
+# The items of `items` whose places in `passed` are `wanted`.
+let fn picked<T>(items: List<T>, passed: List<Bool>, wanted: Bool): List<T> {
+    listPulled({ items = items; passed = passed }, (state: { items: List<T>; passed: List<Bool> }) => {
+        let mut items: [T, List<T>]? = listNext(state.items)
+        let mut passed: [Bool, List<Bool>]? = listNext(state.passed)
+        while items != none and passed != none and passed[0] != wanted {
+            items := listNext(items[1])
+            passed := listNext(passed[1])
+        }
+        if items is None or passed is None { return none }
+        [items[0], { items = items[1]; passed = passed[1] }]
+    })
+}
+
+# `items` `count` times over, by halves, so that each copy shares its items
+# and the length is known when `items`' is.
+let fn repeated<T>(items: List<T>, count: Int): List<T> {
+    if count == 0 { return [] }
+    if count == 1 { return items }
+    let half = repeated(items, count // 2)
+    if count % 2 == 0 { [...half, ...half] } else { [...half, ...half, ...items] }
+}
+
+# `parts` joined with `separator` between each two, halving so that the
+# text is copied only as often as the parts can be halved.
+let fn joined(parts: List<String>, separator: String): String {
+    let count = parts.len()
+    if count == 0 { return "" }
+    if count == 1 {
+        let step = listNext(parts)
+        return if step is None { "" } else { step[0] }
+    }
+    let half = count // 2
+    joined(listTake(parts, half), separator) + separator + joined(listSkip(parts, half), separator)
+}
+
+let extern "builtin" fn listNext<T>(list: List<T>): [T, List<T>]?
+let extern "builtin" fn listSkip<T>(list: List<T>, count: Int): List<T>
+let extern "builtin" fn listTake<T>(list: List<T>, count: Int): List<T>
+let extern "builtin" fn listPulled<S, T>(state: S, step: (S): [T, S]?): List<T>

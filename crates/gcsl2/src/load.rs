@@ -439,14 +439,19 @@ impl<'a> Loader<'a> {
     /// above it declares. So a program that never prints loads neither
     /// `print.gcsl` nor `io`, which it imports. A name read in a body that
     /// declares it itself still loads the file: that costs a load, never a
-    /// different answer. Then what the prelude imports is loaded, as any
+    /// different answer. A file that declares an `impl` is always loaded,
+    /// since its methods are found through the values they are called on,
+    /// not by a name. Then what the prelude imports is loaded, as any
     /// unit's imports are.
     fn load_prelude(&mut self) {
         let library = library_names();
-        let mut wanted: Vec<bool> = vec![self.whole_prelude; library.len()];
+        let mut wanted: Vec<bool> = library
+            .iter()
+            .map(|(_, _, _, impls)| self.whole_prelude || *impls)
+            .collect();
         loop {
             let mut more = false;
-            for (index, (_, public, _)) in library.iter().enumerate() {
+            for (index, (_, public, _, _)) in library.iter().enumerate() {
                 if wanted[index] {
                     continue;
                 }
@@ -455,9 +460,12 @@ impl<'a> Loader<'a> {
                         .iter()
                         .any(|name| public.contains(name) && !self.declares_above(unit, name))
                 });
-                let by_library = library.iter().zip(&wanted).any(|((_, _, reads), wanted)| {
-                    *wanted && reads.iter().any(|name| public.contains(name))
-                });
+                let by_library = library
+                    .iter()
+                    .zip(&wanted)
+                    .any(|((_, _, reads, _), wanted)| {
+                        *wanted && reads.iter().any(|name| public.contains(name))
+                    });
                 if by_units || by_library {
                     wanted[index] = true;
                     more = true;
@@ -473,7 +481,7 @@ impl<'a> Loader<'a> {
                 .iter()
                 .zip(&wanted)
                 .filter(|(_, wanted)| **wanted)
-                .map(|((name, _, _), _)| Source::PreludeFile(name)),
+                .map(|((name, _, _, _), _)| Source::PreludeFile(name)),
         );
         let files: Vec<UnitFile> = sources
             .iter()
@@ -865,18 +873,18 @@ fn library_declared() -> &'static HashSet<Arc<str>> {
     NAMES.get_or_init(|| {
         library_names()
             .iter()
-            .flat_map(|(_, public, _)| public.iter().cloned())
+            .flat_map(|(_, public, _, _)| public.iter().cloned())
             .collect()
     })
 }
 
 /// A file of the prelude's library, by name, with the names it declares
-/// publicly and the names it reads.
-type LibraryFile = (&'static str, HashSet<Arc<str>>, HashSet<Arc<str>>);
+/// publicly, the names it reads, and whether it declares an `impl`.
+type LibraryFile = (&'static str, HashSet<Arc<str>>, HashSet<Arc<str>>, bool);
 
 /// For each file of the prelude's library, by name, the names it declares
-/// publicly and the names it reads, found once in each process from its
-/// tree: see [`Loader::load_prelude`].
+/// publicly, the names it reads, and whether it declares an `impl`, found
+/// once in each process from its tree: see [`Loader::load_prelude`].
 fn library_names() -> &'static [LibraryFile] {
     static NAMES: std::sync::OnceLock<Vec<LibraryFile>> = std::sync::OnceLock::new();
     NAMES.get_or_init(|| {
@@ -896,7 +904,11 @@ fn library_names() -> &'static [LibraryFile] {
                         name::text(token.kind(), token.text()).ok().map(Arc::from)
                     })
                     .collect();
-                (prelude.name, public, reads)
+                let impls = parse
+                    .syntax()
+                    .children()
+                    .any(|node| node.kind() == SyntaxKind::ImplDecl);
+                (prelude.name, public, reads, impls)
             })
             .collect()
     })

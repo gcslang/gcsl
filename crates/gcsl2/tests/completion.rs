@@ -957,6 +957,84 @@ fn bundled_methods_offer_signatures_and_documentation_without_a_call() {
 }
 
 #[test]
+fn iterable_methods_offer_signatures_and_documentation() {
+    for source in ["value = [1, 2].‸", "value = (1..3).‸", r#"value = "ab".‸"#] {
+        let methods = one(source).completions();
+        for name in [
+            "toList",
+            "map",
+            "filter",
+            "flatMap",
+            "take",
+            "skip",
+            "takeWhile",
+            "skipWhile",
+            "zip",
+            "enumerate",
+            "chunk",
+            "windows",
+            "unique",
+            "concat",
+            "len",
+            "isEmpty",
+            "contains",
+            "isAny",
+            "isAll",
+            "count",
+            "first",
+            "last",
+            "get",
+            "findIndex",
+            "indexOf",
+            "min",
+            "max",
+            "reduce",
+            "fold",
+            "join",
+            "sort",
+            "reverse",
+            "partition",
+            "each",
+        ] {
+            let method = named(&methods, name);
+            assert_eq!(method.role, Some(Role::Method), "{source} {name}");
+            assert!(method.signature.is_some(), "{source} {name}");
+            // A list's own `len()`, written before these methods, has none.
+            if !(name == "len" && source.contains('[')) {
+                assert!(method.documentation.is_some(), "{source} {name}");
+            }
+        }
+    }
+    // Numbers only.
+    for source in ["value = [1, 2.5].‸", "value = (1..3).‸"] {
+        let methods = one(source).completions();
+        for name in ["sum", "product"] {
+            assert!(
+                named(&methods, name).documentation.is_some(),
+                "{source} {name}"
+            );
+        }
+    }
+    assert!(!offers(&one(r#"value = "ab".‸"#).completions(), "sum"));
+    let lists = one("value = [[1], [2]].‸").completions();
+    for name in ["flatten", "repeat", "without", "compare"] {
+        let method = named(&lists, name);
+        assert!(method.signature.is_some(), "{name}");
+        assert!(method.documentation.is_some(), "{name}");
+    }
+    let take_while = named(&lists, "takeWhile").signature.as_ref().unwrap();
+    assert_eq!(&*take_while.result.full, "List<[1] | [2]>");
+    let first = named(&lists, "first").signature.as_ref().unwrap();
+    assert_eq!(first.params[0].name.as_deref(), Some("test"));
+    assert_eq!(first.params[0].default.as_deref(), Some("none"));
+    let repeat = named(&lists, "repeat").signature.as_ref().unwrap();
+    assert_eq!(
+        &*repeat.throws.as_ref().unwrap().errors,
+        "Error::InvalidArgument"
+    );
+}
+
+#[test]
 fn range_methods_offer_signatures_and_documentation() {
     let methods = one("value = (1..3).‸").completions();
     for (name, result) in [("start", "Int"), ("end", "Int"), ("includesEnd", "Bool")] {

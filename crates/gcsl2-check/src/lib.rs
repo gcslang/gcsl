@@ -155,10 +155,17 @@ pub const PRELUDE_FILE: PreludeFile = prelude_file!("prelude.gcsl");
 pub const PRELUDE: &str = PRELUDE_FILE.text;
 
 /// The prelude's other files, which the library writes over its standard
-/// modules: `print.gcsl`, with `print` and `eprint`, which import `io`, and
-/// `debug.gcsl`. A program loads one only if it can use a name it declares.
-pub const PRELUDE_LIBRARY: &[PreludeFile] =
-    &[prelude_file!("print.gcsl"), prelude_file!("debug.gcsl")];
+/// modules: `iterable.gcsl`, with `Iterable` and the methods of every
+/// iterable; `print.gcsl`, with `print` and `eprint`, which import `io`;
+/// and `debug.gcsl`. A program loads one only if it can use a name it
+/// declares, or, as `iterable.gcsl`, it declares an `impl`. Those that are
+/// always loaded come first, so that a file's place among those a program
+/// loads is the same whichever were loaded before it.
+pub const PRELUDE_LIBRARY: &[PreludeFile] = &[
+    prelude_file!("iterable.gcsl"),
+    prelude_file!("print.gcsl"),
+    prelude_file!("debug.gcsl"),
+];
 
 #[cfg(test)]
 #[test]

@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/iterables.rs
+expression: "uncaught(\"[1, 2].repeat(-1)\")"
+---
+error: invalid argument count: must be non-negative
+  ╭▸ iterables:1:1
+  │
+1 │ [1, 2].repeat(-1)
+  ╰╴━━━━━━━━━━━━━━━━━ `List<T>.repeat` threw this
