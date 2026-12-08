@@ -3094,6 +3094,8 @@ impl Checker<'_> {
         span: Span,
     ) -> Typed {
         use gcsl2_syntax::ast::Arg;
+        // What the value given was, only while this call is checked.
+        self.through_given = None;
         let shown = through.shown();
         let receiver = match args.first() {
             None => {
