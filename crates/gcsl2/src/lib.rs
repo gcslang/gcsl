@@ -39,6 +39,8 @@ mod host;
 mod load;
 #[cfg(test)]
 mod memory;
+#[cfg(feature = "path-check")]
+mod path_check;
 mod program;
 mod request;
 mod session;
