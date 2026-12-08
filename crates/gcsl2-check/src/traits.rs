@@ -1041,6 +1041,37 @@ impl Checker<'_> {
         }
         for id in &generic {
             let def = self.traits[id].def.clone();
+            // An `impl` whose type refers back to its trait with arguments
+            // that grow would make its meaning unfold without end.
+            for index in 0..self.impls.len() {
+                let info = &self.impls[index];
+                if info.broken
+                    || info
+                        .trait_def
+                        .as_ref()
+                        .is_none_or(|trait_def| trait_def.id() != id)
+                {
+                    continue;
+                }
+                let Some(growing) = crate::named::growing_head(&info.ty, &def, &info.vars) else {
+                    continue;
+                };
+                let span = info.span;
+                let name = shown_name(&def.name);
+                self.report(
+                    Diagnostic::error(
+                        format!("this `impl` of `{name}` is for a type that refers to `{name}` without end"),
+                        span,
+                    )
+                    .with_note(format!(
+                        "`{growing}` refers back to `{name}` with an argument made from this `impl`'s type parameters, so each step into it would be a new type"
+                    ))
+                    .with_note(
+                        "an argument that refers back must be one of the `impl`'s type parameters, unchanged, or a type that holds none of them",
+                    ),
+                );
+                self.impls[index].broken = true;
+            }
             let heads = self
                 .impls
                 .iter()
@@ -1049,6 +1080,7 @@ impl Checker<'_> {
                         .as_ref()
                         .is_some_and(|trait_def| trait_def.id() == id)
                         && info.trait_args.len() == def.params.len()
+                        && !info.broken
                 })
                 .map(|info| Head {
                     vars: info.vars.clone(),

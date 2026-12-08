@@ -1887,6 +1887,41 @@ fn growing_reference(ty: &Ty, def: &TypeDef) -> Option<Ty> {
     found
 }
 
+/// A use, in `ty`, the type an `impl` of the trait `def` with type
+/// parameters is for, of a type that refers back to `def`, whose arguments
+/// would make each step into the trait's meaning a new type: one holds a
+/// type parameter of the `impl`, among `vars`, without being that
+/// parameter as it is, as `A<List<T>>` in `impl<T> A<T> for { next:
+/// A<List<T>>? }` does. It is the rule [`growing_reference`] keeps for a
+/// generic type, for the `impl`s a trait means.
+pub(crate) fn growing_head(ty: &Ty, def: &TypeDef, vars: &[Arc<crate::ty::TypeVar>]) -> Option<Ty> {
+    if vars.is_empty() {
+        return None;
+    }
+    let own = |arg: &Ty| matches!(arg, Ty::Var(var) if vars.contains(var));
+    let mut found = None;
+    each_named(ty, &mut |named| {
+        let back = named.def.id() == def.id()
+            || (named.def.is_resolved()
+                && refers_to(
+                    &named.def.target(),
+                    def.id(),
+                    &mut vec![named.def.id().clone()],
+                ));
+        if back
+            && named
+                .args
+                .iter()
+                .any(|arg| !own(arg) && holds_param(arg, vars))
+        {
+            found = Some(Ty::Named(named.clone()));
+            return true;
+        }
+        false
+    });
+    found
+}
+
 /// Whether `ty` holds one of `params`.
 fn holds_param(ty: &Ty, params: &[Arc<crate::ty::TypeVar>]) -> bool {
     let each = |ty: &Ty| holds_param(ty, params);

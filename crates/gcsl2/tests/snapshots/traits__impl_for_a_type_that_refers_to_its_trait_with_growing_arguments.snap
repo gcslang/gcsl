@@ -1,0 +1,29 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"type A<T> = trait { fn a(): T }\\nimpl<T> A<T> for { next: A<List<T>>? } { fn a(): T { this.a() } }\\nfn f(x: A<Int>): Int { x.a() }\\nf({ next = none })\")"
+---
+error: this `impl` of `A` is for a type that refers to `A` without end
+  ╭▸ input:2:1
+  │
+2 │ impl<T> A<T> for { next: A<List<T>>? } { fn a(): T { this.a() } }
+  │ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  │
+  ├ note: `A<List<T>>` refers back to `A` with an argument made from this `impl`'s type parameters, so each step into it would be a new type
+  ╰ note: an argument that refers back must be one of the `impl`'s type parameters, unchanged, or a type that holds none of them
+
+error: this object has no field `a`
+  ╭▸ input:2:59
+  │
+2 │ impl<T> A<T> for { next: A<List<T>>? } { fn a(): T { this.a() } }
+  │                                                      ┬─── ━
+  │                                                      │
+  ╰╴                                                     this is `This`
+
+error: `next` is not a field of the parameter `x`, so it is most likely a typo
+  ╭▸ input:4:5
+  │
+4 │ f({ next = none })
+  │     ━━━━
+  │
+  ├ note: the parameter `x` is `A<Int>`
+  ╰ note: an object written out in a call would lose the field, so it is reported

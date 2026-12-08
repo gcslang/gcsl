@@ -576,6 +576,19 @@ let d = Duration{ 3 }
 }
 
 #[test]
+fn an_impl_for_a_type_that_refers_to_its_trait_with_the_same_arguments() {
+    values(&[(
+        "type A<T> = trait { fn a(): T }
+type Node<T> = distinct { value: T; next: A<T>? }
+impl<T> A<T> for Node<T> { fn a(): T { this.value } }
+fn f(x: A<Int>): Int { x.a() }
+let n = Node<Int>{ value = 1; next = Node<Int>{ value = 2; next = none } }
+[f(n), n.a()]",
+        "[1, 1]",
+    )]);
+}
+
+#[test]
 fn this_in_an_impl_for_a_distinct_type_fits_the_type() {
     values(&[(
         "type Same = trait { fn same(): Version }\ntype Version = distinct String\nimpl Same for Version { fn same(): Version { this } }\nVersion{ \"1\" }.same()",
@@ -699,6 +712,8 @@ failures! {
     overloaded_method_read_without_a_call: "type Sink<Item> = trait { fn put(item: Item): Int }\ntype Box = distinct Int\nimpl Sink<Int> for Box { fn put(item: Int): Int { item } }\nimpl Sink<String> for Box { fn put(_item: String): Int { 0 } }\nlet f = Box{ 1 }.put\n1",
     overloaded_method_given_what_none_takes: "type Sink<Item> = trait { fn put(item: Item): Int }\ntype Box = distinct Int\nimpl Sink<Int> for Box { fn put(item: Int): Int { item } }\nimpl Sink<String> for Box { fn put(_item: String): Int { 0 } }\nBox{ 1 }.put(true)",
     enum_bounded_by_a_trait_with_type_parameters: "type Source<Item> = trait { fn first(): Item }\ntype E = enum Source<Int>\n1",
+    traits_with_type_parameters_whose_impls_are_for_each_other: "type A<T> = trait { fn a(): T }\ntype B<T> = trait { fn b(): T }\nimpl<T> A<T> for B<T> { fn a(): T { this.b() } }\nimpl<T> B<T> for A<T> { fn b(): T { this.a() } }\nfn f(x: A<Int>): Int { x.a() }\nf(1)",
+    impl_for_a_type_that_refers_to_its_trait_with_growing_arguments: "type A<T> = trait { fn a(): T }\nimpl<T> A<T> for { next: A<List<T>>? } { fn a(): T { this.a() } }\nfn f(x: A<Int>): Int { x.a() }\nf({ next = none })",
     trait_member_of_the_wrong_type_given_the_impls_arguments: "type Source<Item> = trait { fn first(): Item }\nimpl Source<Int> for Bool { fn first(): String { \"\" } }\n1",
     two_default_impls_that_overlap: "type Describe = trait { fn describe(): String }\ndefault impl Describe for Any { fn describe(): String { \"a value\" } }\ndefault impl Describe for List<Any> { fn describe(): String { \"a list\" } }\n1",
     two_default_impls_whose_overlap_cannot_be_said: "type Describe = trait { fn describe(): String }\ndefault impl Describe for { a: Int; [String]: Int } { fn describe(): String { \"a\" } }\ndefault impl Describe for { b: Int } { fn describe(): String { \"b\" } }\nimpl Describe for { a: Int; b: Int } { fn describe(): String { \"both\" } }\n1",

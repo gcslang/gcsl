@@ -404,6 +404,11 @@ impl TypeDef {
         let Some(shape) = self.shape() else {
             return self.target();
         };
+        // A trait whose `impl`s are for itself means an error, which ends
+        // every unfolding of it, as for a trait without parameters.
+        if self.target() == Ty::Error {
+            return Ty::Error;
+        }
         Ty::written_union(
             shape
                 .heads
