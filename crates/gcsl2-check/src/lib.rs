@@ -2749,6 +2749,7 @@ impl Checker<'_> {
         self.prelude.pull_stream = private(self, "pullStream");
         self.prelude.collect_items = private(self, "collectItems");
         self.prelude.equal_by_of = private(self, "equalByOf");
+        self.prelude.debug_string_of = private(self, "debugStringOf");
         self.collect_impls_in(&statements, Some(&statement_files));
         self.in_prelude = false;
         self.switch_file(file);

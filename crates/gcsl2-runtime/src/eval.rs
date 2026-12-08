@@ -384,6 +384,13 @@ enum Task {
     /// Take what a loop's `pull` gave off the value stack, and run the
     /// iteration it gives an item for, or finish the loop.
     LoopPulled(Box<Looping>),
+    /// Take the value the show node `NodeId` shows, computed in full, and
+    /// the function that gives a form under it, off the value stack, and
+    /// give the form of each value in it with a form of its own.
+    Show(NodeId),
+    /// Take the forms of the values with their own forms off the value
+    /// stack, and push the debug form of the value they are in.
+    ShowRender(Box<Showing>),
     /// Take the exit the iteration with these slots took off the value
     /// stack, and go on as it says.
     LoopExit(Box<Looping>, Box<[Lazy]>),
@@ -626,6 +633,13 @@ impl Items {
             Items::Pull { .. } => unreachable!("a pulled item is pulled by a call"),
         }
     }
+}
+
+/// A value whose debug form is being made, and the values in it that have
+/// forms of their own, whose forms are given in this order.
+struct Showing {
+    value: Value,
+    own: Vec<Arc<Marked>>,
 }
 
 /// Pairs of values still to compare for equality.
@@ -1652,6 +1666,26 @@ impl<'p> Machine<'p> {
             Task::LoopStart(id) => self.loop_start(id),
             Task::LoopNext(looping) => self.loop_next(looping),
             Task::LoopPulled(looping) => self.loop_pulled(looping),
+            Task::Show(id) => self.show(id),
+            Task::ShowRender(showing) => {
+                let mut forms: Vec<Arc<str>> = (0..showing.own.len())
+                    .map(|_| match self.pop().plain() {
+                        Value::String(text) => text,
+                        _ => unreachable!("the checker guarantees `debugString` gives a string"),
+                    })
+                    .collect();
+                forms.reverse();
+                let mut text = String::new();
+                crate::value::write_shown(&mut text, &showing.value, &|marked| {
+                    showing
+                        .own
+                        .iter()
+                        .position(|own| Arc::ptr_eq(own, marked))
+                        .map(|at| forms[at].clone())
+                })
+                .expect("writing to a string cannot fail");
+                self.values.push(Value::String(text.into()));
+            }
             Task::LoopExit(looping, slots) => self.loop_exit(looping, &slots),
             Task::ContainsCheck(mut contains) => {
                 if boolean(self.pop()) {
@@ -1907,6 +1941,61 @@ impl<'p> Machine<'p> {
 
     /// Compares the values of the pair `equal` last took, which are on the
     /// top of the value stack, then goes on with the rest.
+    /// Starts showing the value of show node `id`, computed in full on the
+    /// top of the value stack, with the function that gives a form under
+    /// it: each value in it whose type has a form of its own, which its
+    /// marks tell, is given its form by a call, and none inside it is
+    /// looked at; [`Task::ShowRender`] then writes the whole.
+    fn show(&mut self, id: NodeId) {
+        let node = self.code().node(id);
+        let NodeKind::ShowBy { by, .. } = &node.kind else {
+            unreachable!("only a show node shows");
+        };
+        let (tests, span) = (by.tests.clone(), node.span);
+        let value = self.pop();
+        let Value::Function(project) = self.pop().plain() else {
+            unreachable!("the checker gives a show node a function that gives forms");
+        };
+        let mut own: Vec<Arc<Marked>> = Vec::new();
+        let mut pending = vec![value.clone()];
+        while let Some(part) = pending.pop() {
+            match &part {
+                Value::Marked(marked) => {
+                    if tests.iter().any(|test| passes(self.program, test, &part)) {
+                        if !own.iter().any(|seen| Arc::ptr_eq(seen, marked)) {
+                            own.push(marked.clone());
+                        }
+                    } else {
+                        pending.push(marked.value.clone());
+                    }
+                }
+                Value::List(list) => pending.extend(list.items().iter().filter_map(Lazy::value)),
+                Value::Object(object) => {
+                    pending.extend(object.fields().iter().filter_map(Lazy::value));
+                }
+                _ => {}
+            }
+        }
+        let forms: Vec<Lazy> = own
+            .iter()
+            .map(|marked| {
+                Lazy::call(
+                    project.clone(),
+                    vec![Some(Lazy::done(Value::Marked(marked.clone())))],
+                    span,
+                    self.context.clone(),
+                    true,
+                )
+            })
+            .collect();
+        self.tasks
+            .push(Task::ShowRender(Box::new(Showing { value, own })));
+        // The first is forced first, and so is deepest on the value stack.
+        for form in forms.into_iter().rev() {
+            self.force_later(form);
+        }
+    }
+
     /// How a comparison at `span` compares values of types that say what
     /// they are compared by, which carry the marks `tests` test for: by the
     /// function on the top of the value stack, which it takes off.
@@ -3569,6 +3658,13 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::Eval(right));
                 self.tasks.push(Task::Eval(left));
             }
+            // The function that gives a form, under the value in full.
+            NodeKind::ShowBy { value, by } => {
+                self.tasks.push(Task::Show(id));
+                self.tasks.push(Task::Complete);
+                self.tasks.push(Task::Eval(*value));
+                self.tasks.push(Task::Eval(by.project));
+            }
             // The function that projects, under the operands.
             NodeKind::EqualBy {
                 left, right, by, ..
@@ -3793,6 +3889,7 @@ impl<'p> Machine<'p> {
                 ..
             }
             | NodeKind::EqualBy { .. }
+            | NodeKind::ShowBy { .. }
             | NodeKind::Operation { .. } => {
                 unreachable!("evaluated without `Apply`")
             }

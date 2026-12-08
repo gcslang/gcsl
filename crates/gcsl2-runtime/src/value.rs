@@ -718,78 +718,90 @@ fn write_string_literal(f: &mut impl fmt::Write, text: &str) -> fmt::Result {
 /// [`evaluate`]: crate::evaluate
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        /// What is left to write, last first.
-        enum Piece {
-            Value(Value),
-            Text(String),
-        }
+        write_shown(f, self, &|_| None)
+    }
+}
 
-        let mut pieces = vec![Piece::Value(self.clone())];
-        while let Some(piece) = pieces.pop() {
-            let value = match piece {
-                Piece::Text(text) => {
-                    f.write_str(&text)?;
-                    continue;
-                }
-                Piece::Value(value) => value,
-            };
-            match value {
-                Value::Int(value) => write!(f, "{value}")?,
-                Value::Float(value) => write!(f, "{value}")?,
-                Value::Bool(value) => write!(f, "{value}")?,
-                Value::String(text) => write_string_literal(f, &text)?,
-                Value::None => f.write_str("none")?,
-                Value::Range(range) => write!(f, "{range}")?,
-                Value::Function(function) => write!(f, "<fn {}>", function.name())?,
-                Value::Type(ty) => write!(f, "{ty}")?,
-                // As its host shows it.
-                Value::Extern(host) => f.write_str(&host.data().debug())?,
-                // As it is made: `Version{ "1.3" }`, `Rectangle{ width = 3 }`.
-                Value::Marked(marked) => {
-                    f.write_str(marked.mark.display_name())?;
-                    match &marked.value {
-                        Value::Object(object) if object.is_empty() => f.write_str("{}")?,
-                        Value::Object(_) => pieces.push(Piece::Value(marked.value.clone())),
-                        inner => {
-                            pieces.push(Piece::Text(" }".to_owned()));
-                            pieces.push(Piece::Value(inner.clone()));
-                            pieces.push(Piece::Text("{ ".to_owned()));
-                        }
-                    }
-                }
-                Value::List(list) if list.is_empty() => f.write_str("[]")?,
-                Value::List(list) => {
-                    // Pushed in reverse, so that they are written in order.
-                    pieces.push(Piece::Text("]".to_owned()));
-                    for (index, item) in list.items().iter().enumerate().rev() {
-                        pieces.push(match item.value() {
-                            Some(value) => Piece::Value(value),
-                            None => Piece::Text("…".to_owned()),
-                        });
-                        if index > 0 {
-                            pieces.push(Piece::Text(", ".to_owned()));
-                        }
-                    }
-                    pieces.push(Piece::Text("[".to_owned()));
-                }
-                Value::Object(object) if object.is_empty() => f.write_str("{}")?,
-                Value::Object(object) => {
-                    // Pushed in reverse, so that they are written in order.
-                    pieces.push(Piece::Text(" }".to_owned()));
-                    let fields = object.shape().fields().iter().zip(object.fields());
-                    for (index, (name, field)) in fields.enumerate().rev() {
-                        pieces.push(match field.value() {
-                            Some(value) => Piece::Value(value),
-                            None => Piece::Text("…".to_owned()),
-                        });
-                        let separator = if index == 0 { "{ " } else { "; " };
-                        let mut label = separator.to_owned();
-                        write!(label, "{} = ", name.written)?;
-                        pieces.push(Piece::Text(label));
+/// The debug form of `value`, as [`Value`]'s `Display` writes it, but with
+/// the form `own` gives for a marked value in place of the language's: the
+/// form a type with an `impl` of `Debug` of its own gives.
+pub(crate) fn write_shown(
+    f: &mut impl fmt::Write,
+    value: &Value,
+    own: &dyn Fn(&Arc<Marked>) -> Option<Arc<str>>,
+) -> fmt::Result {
+    /// What is left to write, last first.
+    enum Piece {
+        Value(Value),
+        Text(String),
+    }
+
+    let mut pieces = vec![Piece::Value(value.clone())];
+    while let Some(piece) = pieces.pop() {
+        let value = match piece {
+            Piece::Text(text) => {
+                f.write_str(&text)?;
+                continue;
+            }
+            Piece::Value(value) => value,
+        };
+        match value {
+            Value::Marked(marked) if let Some(text) = own(&marked) => f.write_str(&text)?,
+            Value::Int(value) => write!(f, "{value}")?,
+            Value::Float(value) => write!(f, "{value}")?,
+            Value::Bool(value) => write!(f, "{value}")?,
+            Value::String(text) => write_string_literal(f, &text)?,
+            Value::None => f.write_str("none")?,
+            Value::Range(range) => write!(f, "{range}")?,
+            Value::Function(function) => write!(f, "<fn {}>", function.name())?,
+            Value::Type(ty) => write!(f, "{ty}")?,
+            // As its host shows it.
+            Value::Extern(host) => f.write_str(&host.data().debug())?,
+            // As it is made: `Version{ "1.3" }`, `Rectangle{ width = 3 }`.
+            Value::Marked(marked) => {
+                f.write_str(marked.mark.display_name())?;
+                match &marked.value {
+                    Value::Object(object) if object.is_empty() => f.write_str("{}")?,
+                    Value::Object(_) => pieces.push(Piece::Value(marked.value.clone())),
+                    inner => {
+                        pieces.push(Piece::Text(" }".to_owned()));
+                        pieces.push(Piece::Value(inner.clone()));
+                        pieces.push(Piece::Text("{ ".to_owned()));
                     }
                 }
             }
+            Value::List(list) if list.is_empty() => f.write_str("[]")?,
+            Value::List(list) => {
+                // Pushed in reverse, so that they are written in order.
+                pieces.push(Piece::Text("]".to_owned()));
+                for (index, item) in list.items().iter().enumerate().rev() {
+                    pieces.push(match item.value() {
+                        Some(value) => Piece::Value(value),
+                        None => Piece::Text("…".to_owned()),
+                    });
+                    if index > 0 {
+                        pieces.push(Piece::Text(", ".to_owned()));
+                    }
+                }
+                pieces.push(Piece::Text("[".to_owned()));
+            }
+            Value::Object(object) if object.is_empty() => f.write_str("{}")?,
+            Value::Object(object) => {
+                // Pushed in reverse, so that they are written in order.
+                pieces.push(Piece::Text(" }".to_owned()));
+                let fields = object.shape().fields().iter().zip(object.fields());
+                for (index, (name, field)) in fields.enumerate().rev() {
+                    pieces.push(match field.value() {
+                        Some(value) => Piece::Value(value),
+                        None => Piece::Text("…".to_owned()),
+                    });
+                    let separator = if index == 0 { "{ " } else { "; " };
+                    let mut label = separator.to_owned();
+                    write!(label, "{} = ", name.written)?;
+                    pieces.push(Piece::Text(label));
+                }
+            }
         }
-        Ok(())
     }
+    Ok(())
 }

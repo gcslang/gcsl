@@ -549,6 +549,13 @@ impl Checker<'_> {
                 self.throws_anything();
                 vec!["EqualityLoop"]
             }
+            // A debug form through a type's own `debugString()`, which can
+            // throw what any method can.
+            NodeKind::ShowBy { .. } => {
+                fails = true;
+                self.throws_anything();
+                Vec::new()
+            }
             _ => Vec::new(),
         };
         for name in own {

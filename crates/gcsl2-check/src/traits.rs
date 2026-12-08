@@ -398,6 +398,8 @@ pub(crate) struct Prelude {
     pub(crate) collect_items: Option<DefId>,
     /// The function `==` gives a value's `equalBy()` with.
     pub(crate) equal_by_of: Option<DefId>,
+    /// The function a debug form gives a value's own `debugString()` with.
+    pub(crate) debug_string_of: Option<DefId>,
 }
 
 /// The prelude's traits that the language's operations go through, where
@@ -3549,6 +3551,41 @@ impl Checker<'_> {
             return None;
         }
         let project = self.def_ref(self.prelude.equal_by_of?, span).node?;
+        Some(Box::new(gcsl2_runtime::ir::EqualBy {
+            project,
+            tests: tests.into(),
+        }))
+    }
+
+    /// How a debug form made at `span` shows values of a type with an
+    /// `impl` of `Debug` of its own: by their own `debugString()`, which the
+    /// prelude's `debugStringOf` gives, wherever they are in the value
+    /// shown. `None` if the program has none, which is most, and the form
+    /// is the language's own.
+    pub(crate) fn show_by(&mut self, span: Span) -> Option<Box<gcsl2_runtime::ir::EqualBy>> {
+        let debug = self.prelude.debug.as_ref()?.id().clone();
+        let candidates = self.methods.get("debugString")?;
+        let mut tests: Vec<gcsl2_runtime::ir::TypeTest> = Vec::new();
+        for candidate in candidates {
+            let info = &self.impls[candidate.index];
+            if info.prelude
+                || info.broken
+                || info.trait_def.as_ref().is_none_or(|def| def.id() != &debug)
+            {
+                continue;
+            }
+            for member in info.bounded.members().iter() {
+                if let Ty::Named(named) = member
+                    && !named.def.is_alias()
+                {
+                    tests.push(named.mark_test());
+                }
+            }
+        }
+        if tests.is_empty() {
+            return None;
+        }
+        let project = self.def_ref(self.prelude.debug_string_of?, span).node?;
         Some(Box::new(gcsl2_runtime::ir::EqualBy {
             project,
             tests: tests.into(),

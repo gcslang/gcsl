@@ -801,6 +801,9 @@ let fn collectItems(items: Iterable<Any>): List<Any> { for item in items { item 
 # by.
 let fn equalByOf(value: Equatable): Any { value.equalBy() }
 
+# What a debug form shows a value of a type with a `Debug` of its own as.
+let fn debugStringOf(value: Debug): String { value.debugString() }
+
 # Comparing two values of a type through `equalBy()` led back to a value of
 # that type, whose `equalBy()` would be compared in turn, without end.
 type Error::EqualityLoop = { name: String }

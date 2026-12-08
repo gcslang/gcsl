@@ -1044,6 +1044,11 @@ impl CodeIdentities {
                 self.type_tests(frame, &by.tests);
                 nodes(&mut next, &[*left, *right, by.project]);
             }
+            NodeKind::ShowBy { value, by } => {
+                out.push(51);
+                self.type_tests(frame, &by.tests);
+                nodes(&mut next, &[*value, by.project]);
+            }
             NodeKind::If {
                 condition,
                 branches,

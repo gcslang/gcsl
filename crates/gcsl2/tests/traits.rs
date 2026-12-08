@@ -938,6 +938,31 @@ fn b(): Version { Version{ \"1\" } }
 }
 
 #[test]
+fn a_types_own_debug_form_is_used_inside_values() {
+    let version = "type Version = distinct String
+impl Debug for Version { fn debugString(): String { \"v{(this: String)}\" } }
+fn v(): Version { Version{ \"1.2\" } }
+";
+    values(&[
+        (&format!("{version}[v()].debugString()"), "\"[v1.2]\""),
+        (
+            &format!("{version}{{ version = v(); name = \"zlib\" }}.debugString()"),
+            "\"{{ version = v1.2; name = \\\"zlib\\\" }}\"",
+        ),
+        (
+            &format!("{version}let x: Any = [v(), 3]\nx.debugString()"),
+            "\"[v1.2, 3]\"",
+        ),
+    ]);
+    // `print`, and an assertion's report.
+    let mut sources = SourceMap::new();
+    let outcome = run(&mut sources, "input", &format!("{version}print([v()])\n1"));
+    assert_eq!(outcome.stdout, "[v1.2]\n");
+    let rendered = failure(&format!("{version}assert [v()] == [Version{{ \"1.3\" }}]"));
+    assert!(rendered.contains("[v()] is [v1.2]"), "{rendered}");
+}
+
+#[test]
 fn and_or_and_not_for_a_type_other_than_bool() {
     values(&[(
         "type Flags = distinct Int

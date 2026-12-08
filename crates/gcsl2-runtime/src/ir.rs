@@ -1037,6 +1037,17 @@ pub enum NodeKind {
         /// compared.
         by: Box<EqualBy>,
     },
+    /// A value's debug form, where values of types with an `impl` of
+    /// `Debug` of their own can be met: each such value, wherever it is in
+    /// the value, is shown by what `by.project` gives for it, its own
+    /// `debugString()`, and the rest as the language shows it.
+    ShowBy {
+        /// The value shown.
+        value: NodeId,
+        /// The function that gives such a value's form, and the tests a
+        /// value passes if it carries the mark of such a type.
+        by: Box<EqualBy>,
+    },
     /// The value of the first branch if the condition is `true`, otherwise
     /// that of the second. Only the branch chosen is computed.
     If {
@@ -1297,6 +1308,7 @@ impl NodeKind {
                 by,
                 ..
             } => (Some(*lhs), Some(*rhs), std::slice::from_ref(&by.project)),
+            NodeKind::ShowBy { value, by } => (Some(*value), Some(by.project), &[]),
             NodeKind::Range { start, end, .. } => (*start, *end, &[]),
             NodeKind::List(list) => (None, None, &list.spreads),
             NodeKind::Loop(node) => (node.iterable, node.pull, &[]),
@@ -1335,7 +1347,9 @@ impl NodeKind {
                     *keys = Arc::new(retabled_filter(keys, types));
                 }
             }
-            NodeKind::Contains { by: Some(by), .. } | NodeKind::EqualBy { by, .. } => {
+            NodeKind::Contains { by: Some(by), .. }
+            | NodeKind::EqualBy { by, .. }
+            | NodeKind::ShowBy { by, .. } => {
                 by.tests = retabled_tests(&by.tests, types).into();
             }
             NodeKind::Coerce(_, coercion) => {
@@ -1456,6 +1470,10 @@ impl NodeKind {
             } => {
                 *a = node(*a);
                 *b = node(*b);
+                by.project = node(by.project);
+            }
+            NodeKind::ShowBy { value, by } => {
+                *value = node(*value);
                 by.project = node(by.project);
             }
             NodeKind::Chain(operands, _)

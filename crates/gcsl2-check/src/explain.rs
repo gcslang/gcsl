@@ -278,10 +278,11 @@ impl Checker<'_> {
             .iter()
             .map(|(_, slot)| {
                 let load = self.load(*slot, span);
-                self.add(
-                    NodeKind::Builtin(gcsl2_runtime::Builtin::DebugString, load),
-                    span,
-                )
+                let kind = match self.show_by(span) {
+                    Some(by) => NodeKind::ShowBy { value: load, by },
+                    None => NodeKind::Builtin(gcsl2_runtime::Builtin::DebugString, load),
+                };
+                self.add(kind, span)
             })
             .collect();
         let detail_slot = detail.map(|node| self.slot(node));
