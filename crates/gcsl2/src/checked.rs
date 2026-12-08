@@ -90,6 +90,10 @@ pub(crate) struct Loaded {
     /// [`Session`](crate::Session) does, never gives one what was declared
     /// for the other.
     pub(crate) analyze: bool,
+    /// Whether the request links a program from what is checked: not
+    /// checking a whole module, whose answers then build no fragments. Part
+    /// of the program, as `analyze` is.
+    pub(crate) link: bool,
 }
 
 impl Question<Env> for Program {
@@ -114,6 +118,7 @@ impl Question<Env> for Program {
             (None, None) => true,
             (Some(old), Some(new)) => {
                 old.analyze == new.analyze
+                    && old.link == new.link
                     && old.prelude.0 == new.prelude.0
                     && Arc::ptr_eq(&old.prelude.1, &new.prelude.1)
                     && old.modules.same(&new.modules)
@@ -145,10 +150,11 @@ impl Question<Env> for ProgramDeclared {
         } else {
             Declared::new
         };
-        Ok(Arc::new(declare(
-            loaded.modules.clone(),
-            (*prelude_file, prelude),
-        )))
+        let mut declared = declare(loaded.modules.clone(), (*prelude_file, prelude));
+        if !loaded.link {
+            declared.set_unlinked();
+        }
+        Ok(Arc::new(declared))
     }
 
     fn recover(&self, _: &Cycle) -> Self::Answer {
@@ -679,6 +685,7 @@ mod tests {
                 modules: loaded.modules,
                 prelude,
                 analyze: false,
+                link: true,
             })),
         );
         front

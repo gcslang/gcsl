@@ -572,6 +572,7 @@ pub fn check_definitions(
             modules: loaded.modules,
             prelude,
             analyze: false,
+            link: true,
         })),
     );
     let questions: Vec<checked::CheckDefinition> = front

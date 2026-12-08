@@ -432,6 +432,8 @@ pub(crate) struct UnitState {
     /// is in and its place among that file's statements: see
     /// [`Checker::unit_statements`].
     pub(crate) statements: Vec<(FileId, u32)>,
+    /// The names its statements that are not definitions read.
+    pub(crate) reads: Arc<[Arc<str>]>,
     /// The guards at its top level, which run before its object is given,
     /// once it is checked.
     pub(crate) guards: Vec<SlotAt>,
@@ -515,7 +517,7 @@ pub(crate) struct Suspended {
 ///
 /// Each is given by its file's place among `files`, and its place among
 /// that file's statements.
-pub(crate) fn order(files: &[(FileId, Vec<Stmt>)]) -> Vec<(u32, u32)> {
+pub(crate) fn order(files: &[(FileId, Vec<Stmt>)]) -> (Vec<(u32, u32)>, Vec<Arc<str>>) {
     // The names each file's definitions read, for those that name them.
     let mut def_reads: HashMap<Arc<str>, HashSet<Arc<str>>> = HashMap::new();
     for (_, statements) in files {
@@ -556,6 +558,9 @@ pub(crate) fn order(files: &[(FileId, Vec<Stmt>)]) -> Vec<(u32, u32)> {
             }
         }
     }
+    // The names the statements that are not definitions read, each once.
+    let mut read: Vec<Arc<str>> = Vec::new();
+    let mut read_set: HashSet<Arc<str>> = HashSet::new();
     // What each statement needs first, from other files.
     let needs: Vec<Vec<Vec<(usize, usize)>>> = files
         .iter()
@@ -565,6 +570,16 @@ pub(crate) fn order(files: &[(FileId, Vec<Stmt>)]) -> Vec<(u32, u32)> {
                 .iter()
                 .map(|statement| {
                     let mut reads = names_read(statement.syntax());
+                    if !matches!(
+                        statement,
+                        Stmt::FnDef(_) | Stmt::Impl(_) | Stmt::TypeDecl(_)
+                    ) {
+                        for name in &reads {
+                            if read_set.insert(name.clone()) {
+                                read.push(name.clone());
+                            }
+                        }
+                    }
                     let mut pending: Vec<Arc<str>> = reads.iter().cloned().collect();
                     while let Some(name) = pending.pop() {
                         for read in def_reads.get(&name).into_iter().flatten() {
@@ -604,7 +619,7 @@ pub(crate) fn order(files: &[(FileId, Vec<Stmt>)]) -> Vec<(u32, u32)> {
         ordered.push((place(file), place(next[file])));
         next[file] += 1;
     }
-    ordered
+    (ordered, read)
 }
 
 /// `index` as a place in a list.
@@ -627,6 +642,9 @@ pub struct Declarations {
     /// Whether any of its statements is an `export`, so that it may share
     /// more than it declares: see [`shared`](crate::shared).
     pub(crate) exports: bool,
+    /// The names its statements that are not definitions read, each once,
+    /// in the order first read: see `Declared::units_read`.
+    pub(crate) reads: Vec<Arc<str>>,
 }
 
 impl Declarations {
@@ -668,9 +686,11 @@ pub fn declarations(files: &[(FileId, &Parse)]) -> Declarations {
             .iter()
             .any(|statement| matches!(statement, Stmt::Import(import) if import.is_export()))
     });
+    let (order, reads) = order(&files);
     Declarations {
         public,
-        order: order(&files),
+        order,
+        reads,
         exports,
     }
 }
@@ -1050,7 +1070,18 @@ impl Checker<'_> {
     ) -> Vec<SlotAt> {
         let span = self.unit_span(id);
         let mut slots: HashMap<gcsl2_runtime::ir::Slot, SlotAt> = HashMap::new();
+        // A request that links no program needs only what each slot is: one
+        // of each kind stands for all.
+        let unlinked = self
+            ._declared
+            .as_ref()
+            .is_some_and(|declared| declared.unlinked);
+        let mut kinds: HashMap<(bool, bool), SlotAt> = HashMap::new();
         for &(slot, fails, step) in &answer.slots {
+            if unlinked && let Some(at) = kinds.get(&(fails, step)) {
+                slots.insert(slot, *at);
+                continue;
+            }
             let global = self.builder.external_global();
             self.linked_units.insert(global, (Arc::clone(answer), slot));
             let node = self.add(gcsl2_runtime::ir::NodeKind::Global(global), span);
@@ -1059,6 +1090,7 @@ impl Checker<'_> {
             if step {
                 self.builder.set_step(at.body, at.slot);
             }
+            kinds.insert((fails, step), at);
             slots.insert(slot, at);
         }
         let slot = |at: SlotAt| slots[&at.slot];
@@ -1644,6 +1676,7 @@ impl Checker<'_> {
                 public,
                 declared,
                 bound: std::sync::OnceLock::new(),
+                reads: found.reads.clone().into(),
                 statements,
                 guards: Vec::new(),
                 exports: Vec::new(),

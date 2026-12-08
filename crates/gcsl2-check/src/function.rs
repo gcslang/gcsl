@@ -4138,11 +4138,11 @@ const MAX_CALLEE_METHODS: usize = 8;
 
 impl crate::Declared {
     /// The other units unit `unit`'s statements may read a field of, found
-    /// from their syntax alone, without checking them: a unit read through
-    /// an import of it, as in `near.total`, and a directory above whose
-    /// statements bind a name they read. In the order first named. Its
-    /// definitions' bodies are not looked at: they have callees of their
-    /// own. A computation that checks the statements alone asks for these
+    /// from the names they read, which declaring found, without checking
+    /// them: a unit read through an import of it, as in `near.total`, and a
+    /// directory above whose statements bind a name they read. In the order
+    /// first named. Its definitions' bodies are not looked at: they have
+    /// callees of their own. A computation that checks the statements alone asks for these
     /// units' answers first, so that one not known yet costs it no checking.
     pub fn units_read(&self, unit: UnitId) -> Vec<UnitId> {
         let mut found = Vec::new();
@@ -4157,48 +4157,35 @@ impl crate::Declared {
                 found.push(other);
             }
         };
-        for unit_file in &self.modules.unit(unit).files {
-            let file = unit_file.file;
-            let root = self.files[&file].syntax();
-            for statement in root.children().filter_map(Stmt::cast) {
-                if matches!(
-                    statement,
-                    Stmt::FnDef(_) | Stmt::Impl(_) | Stmt::TypeDecl(_)
-                ) {
-                    continue;
-                }
-                for node in statement.syntax().descendants() {
-                    let Some(name) = (match node.kind() {
-                        gcsl2_syntax::SyntaxKind::NameRef => node.first_token().and_then(|token| {
-                            name::text(token.kind(), token.text())
-                                .ok()
-                                .map(Arc::<str>::from)
-                        }),
-                        _ => None,
-                    }) else {
-                        continue;
-                    };
-                    for &owner in &chain {
-                        let state = &self.units[owner.index()];
-                        let scope = state.scope.as_ref();
-                        let private = scope
-                            .and_then(|scope| scope.private.get(&file))
-                            .and_then(|names| names.get(&*name));
-                        let binding =
-                            private.or_else(|| scope.and_then(|scope| scope.names.get(&*name)));
-                        if let Some(binding) = binding {
-                            if let Some(crate::module::Imported::Unit(imported)) =
-                                self.imported.get(binding)
-                            {
-                                add(*imported);
-                            }
-                            break;
-                        }
-                        if state.public.contains_key(&*name) {
-                            add(owner);
-                            break;
-                        }
+        let files: Vec<gcsl2_diagnostics::FileId> = self
+            .modules
+            .unit(unit)
+            .files
+            .iter()
+            .map(|file| file.file)
+            .collect();
+        for name in self.units[unit.index()].reads.iter() {
+            for &owner in &chain {
+                let state = &self.units[owner.index()];
+                let scope = state.scope.as_ref();
+                // Privately to any of its files, or publicly.
+                let private = scope.and_then(|scope| {
+                    files
+                        .iter()
+                        .find_map(|file| scope.private.get(file)?.get(name))
+                });
+                let binding = private.or_else(|| scope.and_then(|scope| scope.names.get(name)));
+                if let Some(binding) = binding {
+                    if let Some(crate::module::Imported::Unit(imported)) =
+                        self.imported.get(binding)
+                    {
+                        add(*imported);
                     }
+                    break;
+                }
+                if state.public.contains_key(name) {
+                    add(owner);
+                    break;
                 }
             }
         }

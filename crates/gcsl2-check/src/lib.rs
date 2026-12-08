@@ -190,6 +190,8 @@ pub struct Checked {
 /// built-in types, the prelude, then the units, in the order given.
 pub struct Declared {
     standard_host_only: bool,
+    /// Whether no program is linked from it: see [`Declared::set_unlinked`].
+    unlinked: bool,
     /// The language's prelude's file, which a computation over it starts
     /// in, whatever file a request starts in.
     file: FileId,
@@ -246,6 +248,13 @@ impl Declared {
     /// alone, not on which file a request starts in.
     pub fn new(modules: Modules, prelude: (FileId, &Parse)) -> Self {
         Checker::start(modules, prelude, false).into_declared()
+    }
+
+    /// Makes the computations over it build no fragment for what they
+    /// answer: for a request that links no program, as checking a whole
+    /// module does, which then never pays for it.
+    pub fn set_unlinked(&mut self) {
+        self.unlinked = true;
     }
 
     /// Declares a program that will only call the standard host. Ordinary
@@ -488,7 +497,9 @@ impl Declared {
         } else {
             Vec::new()
         };
-        let part = root.and_then(|node| std::mem::take(&mut checker.builder).finish_apart(node));
+        let part = root
+            .filter(|_| !self.unlinked)
+            .and_then(|node| std::mem::take(&mut checker.builder).finish_apart(node));
         let part = part.map(Arc::new);
         // What is at each place of its own tables, which a program that
         // links its fragment puts in its own: its builder's started empty.
@@ -632,14 +643,9 @@ impl Declared {
             .expect("a unit's scope is kept once it is checked");
         let guards = checker.units[unit.index()].guards.clone();
         let exports = checker.units[unit.index()].exports.clone();
-        Ok(Self::unit_answer(
-            &mut checker,
-            unit,
-            None,
-            scope,
-            guards,
-            exports,
-        ))
+        let answer = Self::unit_answer(&mut checker, unit, None, scope, guards, exports);
+        drop(checker);
+        Ok(answer)
     }
 
     /// Checks statement `index` of unit `unit` alone, as checking the
@@ -816,7 +822,7 @@ impl Declared {
         }
         // What each of its globals reads, in the order made.
         let links: Vec<Link> = checker.answer_links();
-        let part = if slots.is_empty() {
+        let part = if slots.is_empty() || declared.unlinked {
             None
         } else {
             let root = checker.builder.add(
@@ -1701,6 +1707,7 @@ impl Checker<'_> {
         );
         Declared {
             standard_host_only: false,
+            unlinked: false,
             file: self.file,
             files: self.files,
             syntax_errors: self.syntax_errors,
