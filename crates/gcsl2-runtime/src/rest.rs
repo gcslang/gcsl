@@ -102,12 +102,14 @@ impl Step {
         let held = match self {
             Step::Map { source, .. } | Step::Convert { source, .. } => source.depth(),
             Step::Pull { iterator, .. } => iterator.depth(),
+            // Each rest a step makes holds the same list, so its slots are
+            // counted once, not by each rest: see `List::shared_depth`.
             Step::Filter { source, .. }
             | Step::Window { source, .. }
-            | Step::Chunks { source, .. } => source.held_depth(),
+            | Step::Chunks { source, .. } => source.shared_depth(),
             Step::Join { first, then } => then
                 .iter()
-                .map(List::held_depth)
+                .map(List::shared_depth)
                 .max()
                 .unwrap_or(0)
                 .max(first.depth()),

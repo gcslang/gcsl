@@ -592,6 +592,11 @@ struct Rest {
 /// What [`ListData::viewed_depth`] holds until a view asks.
 const UNKNOWN_DEPTH: u32 = u32::MAX;
 
+/// The deepest of the depths of `items`' kept recipes.
+fn deepest(items: &[Lazy]) -> u32 {
+    items.iter().map(Lazy::depth).max().unwrap_or(0)
+}
+
 /// A list's items.
 #[derive(Debug)]
 enum Known {
@@ -795,24 +800,36 @@ impl List {
     /// an approximation on the side of finding fingerprints sooner, as
     /// [`crate::value_identity`] allows.
     pub(crate) fn held_depth(&self) -> u32 {
-        fn deepest(items: &[Lazy]) -> u32 {
-            items.iter().map(Lazy::depth).max().unwrap_or(0)
-        }
         let known = match &self.0.known {
             Known::Own(items) => deepest(items),
-            Known::View { base, .. } => {
-                let viewed = &base.0.viewed_depth;
-                match viewed.load(Ordering::Relaxed) {
-                    UNKNOWN_DEPTH => {
-                        let depth = deepest(base.known()).min(UNKNOWN_DEPTH - 1);
-                        viewed.store(depth, Ordering::Relaxed);
-                        depth
-                    }
-                    depth => depth,
-                }
-            }
+            Known::View { base, .. } => base.viewed_depth(),
         };
         known.max(self.rest().map_or(0, Lazy::depth))
+    }
+
+    /// How many recipes deep its items' kept recipes are, as a view of it
+    /// counts them: its slots once, when first asked. A step that finds a
+    /// rest, and holds the list it reads, counts it so, as each rest it
+    /// makes holds the same list.
+    pub(crate) fn shared_depth(&self) -> u32 {
+        let known = match &self.0.known {
+            Known::Own(_) => self.viewed_depth(),
+            Known::View { base, .. } => base.viewed_depth(),
+        };
+        known.max(self.rest().map_or(0, Lazy::depth))
+    }
+
+    /// The depth of its own slots, counted the first time it is asked.
+    fn viewed_depth(&self) -> u32 {
+        let viewed = &self.0.viewed_depth;
+        match viewed.load(Ordering::Relaxed) {
+            UNKNOWN_DEPTH => {
+                let depth = deepest(self.known()).min(UNKNOWN_DEPTH - 1);
+                viewed.store(depth, Ordering::Relaxed);
+                depth
+            }
+            depth => depth,
+        }
     }
 
     /// The items known when it was made: every item, if it has no rest.

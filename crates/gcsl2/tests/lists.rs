@@ -361,6 +361,14 @@ fn chains_of_methods_take_time_in_proportion_to_their_length() {
 }
 
 #[test]
+fn a_filter_that_keeps_every_item_of_a_long_list_takes_time_in_proportion() {
+    // Each item found is a rest of its own, which holds the list it reads:
+    // counting that list's items again for each would take hours here.
+    let text = numbers(200_000) + "let ys = xs.filter(x => x >= 0)\n[ys.len(), ys[-1]]";
+    assert_eq!(value(&text), "[200000, 199999]");
+}
+
+#[test]
 fn a_long_chain_of_lazy_lists_is_computed_and_dropped_without_recursing() {
     let text = numbers(10)
         + "let mut ys = xs\nfor _ in 0..20000 { ys := ys.filter(x => x > 0) }\n[ys.first(), ys.len()]";
