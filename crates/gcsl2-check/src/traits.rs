@@ -736,6 +736,7 @@ impl Checker<'_> {
             result,
             ordered: syntax.arrow().is_some(),
             throws,
+            thunk: false,
         })
     }
 

@@ -1,0 +1,63 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"defkind test<R>(name: String, body: () -> R) -> R { body() }\")"
+---
+Root@0..60
+  KindDef@0..60
+    Ident@0..7 "defkind"
+    Whitespace@7..8 " "
+    Name@8..12
+      Ident@8..12 "test"
+    TypeParamList@12..15
+      Lt@12..13 "<"
+      TypeParam@13..14
+        Name@13..14
+          Ident@13..14 "R"
+      Gt@14..15 ">"
+    ParamList@15..44
+      LParen@15..16 "("
+      Param@16..28
+        Name@16..20
+          Ident@16..20 "name"
+        TypeAnnotation@20..28
+          Colon@20..21 ":"
+          Whitespace@21..22 " "
+          NameRef@22..28
+            Ident@22..28 "String"
+      Comma@28..29 ","
+      Whitespace@29..30 " "
+      Param@30..43
+        Name@30..34
+          Ident@30..34 "body"
+        TypeAnnotation@34..43
+          Colon@34..35 ":"
+          Whitespace@35..36 " "
+          CallableType@36..43
+            ParenType@36..38
+              LParen@36..37 "("
+              TypeList@37..37
+              RParen@37..38 ")"
+            Whitespace@38..39 " "
+            Arrow@39..41 "->"
+            Whitespace@41..42 " "
+            NameRef@42..43
+              Ident@42..43 "R"
+      RParen@43..44 ")"
+    Whitespace@44..45 " "
+    Arrow@45..47 "->"
+    Whitespace@47..48 " "
+    NameRef@48..49
+      Ident@48..49 "R"
+    Whitespace@49..50 " "
+    BlockExpr@50..60
+      LBrace@50..51 "{"
+      Whitespace@51..52 " "
+      ExprStmt@52..58
+        CallExpr@52..58
+          NameRef@52..56
+            Ident@52..56 "body"
+          ArgList@56..58
+            LParen@56..57 "("
+            RParen@57..58 ")"
+      Whitespace@58..59 " "
+      RBrace@59..60 "}"

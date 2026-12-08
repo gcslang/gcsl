@@ -855,7 +855,10 @@ pub(crate) fn declares_fields(statements: &[Stmt]) -> bool {
         | Stmt::TypeDecl(_)
         | Stmt::Assignment(_)
         | Stmt::Impl(_)
-        | Stmt::Expr(_) => false,
+        | Stmt::Expr(_)
+        | Stmt::KindDef(_)
+        | Stmt::KindedDef(_)
+        | Stmt::Property(_) => false,
     })
 }
 

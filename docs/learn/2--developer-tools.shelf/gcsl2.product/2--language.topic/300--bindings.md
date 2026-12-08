@@ -223,7 +223,7 @@ A name starts with a letter or `_`, and continues with letters, digits,
 `a-b` is a name, and `a - b` a subtraction.
 
 Any other name can be written in backticks, which allow anything except a
-backtick or a line break:
+backtick, a line break or `@`:
 
 ```gcsl
 `rust-1.83` = 1
@@ -233,7 +233,8 @@ backtick or a line break:
 Backticks change only how a name is written: `` `zlib` `` and `zlib` are the
 same name. A name that is also a keyword, such as `let`, needs them.
 
-`$` is reserved for names computed from values.
+`$` is reserved for names computed from values, and `@` for naming a
+definition by its kind, as in `test@boots`.
 
 ### Names that are not defined
 

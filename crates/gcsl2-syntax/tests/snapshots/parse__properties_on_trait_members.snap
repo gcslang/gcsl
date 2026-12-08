@@ -1,0 +1,39 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"type T = trait { #[a] fn f(): Int }\")"
+---
+Root@0..35
+  TypeDecl@0..35
+    Ident@0..4 "type"
+    Whitespace@4..5 " "
+    Name@5..6
+      Ident@5..6 "T"
+    Whitespace@6..7 " "
+    Eq@7..8 "="
+    Whitespace@8..9 " "
+    Ident@9..14 "trait"
+    Whitespace@14..15 " "
+    MemberList@15..35
+      LBrace@15..16 "{"
+      Whitespace@16..17 " "
+      FnDef@17..33
+        PropertyUse@17..21
+          Pound@17..18 "#"
+          LBracket@18..19 "["
+          NameRef@19..20
+            Ident@19..20 "a"
+          RBracket@20..21 "]"
+        Whitespace@21..22 " "
+        FnKw@22..24 "fn"
+        Whitespace@24..25 " "
+        Name@25..26
+          Ident@25..26 "f"
+        ParamList@26..28
+          LParen@26..27 "("
+          RParen@27..28 ")"
+        Colon@28..29 ":"
+        Whitespace@29..30 " "
+        NameRef@30..33
+          Ident@30..33 "Int"
+      Whitespace@33..34 " "
+      RBrace@34..35 "}"

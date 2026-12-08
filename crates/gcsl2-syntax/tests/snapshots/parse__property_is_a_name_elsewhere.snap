@@ -1,0 +1,21 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"property = 1\\nx.property\")"
+---
+Root@0..23
+  Binding@0..12
+    Name@0..8
+      Ident@0..8 "property"
+    Whitespace@8..9 " "
+    Eq@9..10 "="
+    Whitespace@10..11 " "
+    Literal@11..12
+      IntNumber@11..12 "1"
+  Whitespace@12..13 "\n"
+  ExprStmt@13..23
+    FieldExpr@13..23
+      NameRef@13..14
+        Ident@13..14 "x"
+      Dot@14..15 "."
+      NameRef@15..23
+        Ident@15..23 "property"

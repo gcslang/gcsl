@@ -1,0 +1,15 @@
+---
+source: crates/gcsl2/tests/thunks.rs
+expression: "failure(\"fn keep(body: Thunk<Int>): List<Thunk<Int>> { [body] }\\nkeep(1)\")"
+---
+error: `body` can only be called
+  ╭▸ input:1:48
+  │
+1 │ fn keep(body: Thunk<Int>): List<Thunk<Int>> { [body] }
+  │         ──── `body` is a call-only parameter   ━━━━
+  │
+  ╰ note: a callable parameter can only be called, or given to another call-only parameter: it cannot be stored, returned, or given to an `escaping` parameter
+help: to let it be stored, declare it `escaping`
+  ╭╴
+1 │ fn keep(escaping body: Thunk<Int>): List<Thunk<Int>> { [body] }
+  ╰╴        ++++++++

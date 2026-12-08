@@ -1071,7 +1071,10 @@ pub(crate) fn field_name(name: &Arc<str>) -> FieldName {
 
 /// The type of a callable: its parameters, its result, and whether it is
 /// ordered, and, for a generic definition, its type parameters.
-#[derive(Clone, PartialEq, Eq, Debug)]
+///
+/// Two callable types are equal whether or not either was written
+/// `Thunk<R>`: see [`FnTy::thunk`].
+#[derive(Clone, Debug)]
 pub struct FnTy {
     /// The type parameters, which each call gives types.
     pub type_params: Vec<Arc<TypeVar>>,
@@ -1087,7 +1090,24 @@ pub struct FnTy {
     /// type throws what its argument throws, and any other value of it can
     /// throw anything.
     pub throws: Option<Arc<Throws>>,
+    /// Whether it was written `Thunk<R>`, which means `(): R`. It is the
+    /// same type as `(): R` in every way but one: an argument given to a
+    /// parameter of it is wrapped, not evaluated, unless it is a thunk
+    /// already. See [`crate::function`].
+    pub thunk: bool,
 }
+
+impl PartialEq for FnTy {
+    fn eq(&self, other: &Self) -> bool {
+        self.type_params == other.type_params
+            && self.params == other.params
+            && self.result == other.result
+            && self.ordered == other.ordered
+            && self.throws == other.throws
+    }
+}
+
+impl Eq for FnTy {}
 
 /// What a call of a callable can throw.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -1171,6 +1191,28 @@ pub(crate) fn parameter_allows_position(index: usize, default: bool, rest: bool)
 }
 
 impl FnTy {
+    /// `Thunk<R>`, where `result` is `R`: `(): R`, written as a thunk.
+    pub(crate) fn thunk(result: Ty) -> Self {
+        Self {
+            type_params: Vec::new(),
+            params: Vec::new(),
+            result,
+            ordered: false,
+            throws: None,
+            thunk: true,
+        }
+    }
+
+    /// Whether it is `Thunk<R>` as written: written so, and still what
+    /// that means.
+    pub(crate) fn is_written_thunk(&self) -> bool {
+        self.thunk
+            && self.type_params.is_empty()
+            && self.params.is_empty()
+            && !self.ordered
+            && self.throws.is_none()
+    }
+
     /// Whether a callable of this type can be used where one of type
     /// `other` is expected. Parameters fit the other way round: every
     /// argument the other takes must fit this one's parameter. This one
@@ -1556,6 +1598,7 @@ impl Ty {
                 result: each(&function.result),
                 ordered: function.ordered,
                 throws: function.throws.clone(),
+                thunk: function.thunk,
             })),
             Ty::Union(members) => Ty::written_union(members.iter().map(each)),
             Ty::Named(named) if !named.args.is_empty() => Ty::Named(Arc::new(NamedTy::new(
@@ -1627,6 +1670,7 @@ impl Ty {
                         params: throws.params.clone(),
                     })
                 }),
+                thunk: function.thunk,
             })),
             Ty::Type(inner) => Ty::Type(Arc::new(each(inner))),
             Ty::Exact(inner) => Ty::Exact(Arc::new(each(inner))),
@@ -2909,6 +2953,11 @@ fn write_args(f: &mut fmt::Formatter<'_>, args: &[Ty]) -> fmt::Result {
 
 impl fmt::Display for FnTy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // A thunk is shown as it was written, unless what was found about
+        // it since cannot be.
+        if self.is_written_thunk() {
+            return write!(f, "Thunk<{}>", self.result);
+        }
         if !self.type_params.is_empty() {
             f.write_str("<")?;
             for (index, param) in self.type_params.iter().enumerate() {
@@ -3170,6 +3219,7 @@ mod tests {
             result,
             ordered,
             throws: None,
+            thunk: false,
         }))
     }
 

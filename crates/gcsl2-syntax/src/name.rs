@@ -1,10 +1,11 @@
 //! Names, as they are written and as they are shown.
 //!
 //! A name is written plainly, as in `zlib-ng`, or in backticks, as in
-//! `` `rust-1.83` ``. Backticks allow any text except a backtick or a line
-//! break, including keywords: `` `let` `` is a name. They change only how a
-//! name is written, never what it is, so `` `zlib` `` and `zlib` are the same
-//! name.
+//! `` `rust-1.83` ``. Backticks allow any text except a backtick, a line
+//! break or `@`, including keywords: `` `let` `` is a name. They change only
+//! how a name is written, never what it is, so `` `zlib` `` and `zlib` are
+//! the same name. `@` is left out so that `test@boots` always means a
+//! definition `boots` of the kind `test`.
 
 use std::borrow::Cow;
 
@@ -34,6 +35,8 @@ pub enum QuotedNameError {
     Unclosed,
     /// There is nothing between the backticks.
     Empty,
+    /// It holds `@`, which separates a kind from a definition's name.
+    At,
 }
 
 /// The name a token of `kind` with `text` stands for, or why it is
@@ -41,7 +44,7 @@ pub enum QuotedNameError {
 ///
 /// # Errors
 ///
-/// If a name in backticks is unclosed or empty.
+/// If a name in backticks is unclosed or empty, or holds `@`.
 pub fn text(kind: SyntaxKind, text: &str) -> Result<&str, QuotedNameError> {
     debug_assert!(kind.is_name(), "{kind:?} is not a name");
     if kind == SyntaxKind::Ident {
@@ -53,6 +56,9 @@ pub fn text(kind: SyntaxKind, text: &str) -> Result<&str, QuotedNameError> {
         .ok_or(QuotedNameError::Unclosed)?;
     if inner.is_empty() {
         return Err(QuotedNameError::Empty);
+    }
+    if inner.contains('@') {
+        return Err(QuotedNameError::At);
     }
     Ok(inner)
 }
@@ -88,6 +94,7 @@ mod tests {
         assert_eq!(text(quoted, "`abc"), Err(QuotedNameError::Unclosed));
         assert_eq!(text(quoted, "`"), Err(QuotedNameError::Unclosed));
         assert_eq!(text(quoted, "``"), Err(QuotedNameError::Empty));
+        assert_eq!(text(quoted, "`test@boots`"), Err(QuotedNameError::At));
         assert_eq!(text(SyntaxKind::Ident, "x"), Ok("x"));
     }
 }

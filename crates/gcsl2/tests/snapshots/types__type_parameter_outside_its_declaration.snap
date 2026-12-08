@@ -8,4 +8,4 @@ error: there is no type `T`
 2 │ let _x: T = 1
   │         ━
   │
-  ╰ note: the built-in types are `Int`, `Float`, `Bool`, `String`, `None`, `Any`, `Never`, `Range`, `List<T>` and `Type<T>`
+  ╰ note: the built-in types are `Int`, `Float`, `Bool`, `String`, `None`, `Any`, `Never`, `Range`, `List<T>`, `Type<T>` and `Thunk<R>`

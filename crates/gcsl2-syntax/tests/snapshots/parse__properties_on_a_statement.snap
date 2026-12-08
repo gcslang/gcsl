@@ -1,0 +1,28 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"#[x] y := 1\")"
+---
+Root@0..11
+  PropertyUse@0..4
+    Pound@0..1 "#"
+    LBracket@1..2 "["
+    NameRef@2..3
+      Ident@2..3 "x"
+    RBracket@3..4 "]"
+  Whitespace@4..5 " "
+  Assignment@5..11
+    NameRef@5..6
+      Ident@5..6 "y"
+    Whitespace@6..7 " "
+    ColonEq@7..9 ":="
+    Whitespace@9..10 " "
+    Literal@10..11
+      IntNumber@10..11 "1"
+
+error: a property can only be put on a declaration
+  ╭▸ input:1:6
+  │
+1 │ #[x] y := 1
+  │      ━
+  │
+  ╰ note: a property is put on a definition, a type, an `impl` or a field, not on another statement

@@ -1,0 +1,33 @@
+---
+source: crates/gcsl2/tests/kinds.rs
+expression: "failure(\"let lib = {}\\n[test@boots, lib.test@boots, Toolchain::C@gcc]\")"
+---
+warning: `lib` is never used
+  ╭▸ input:1:5
+  │
+1 │ let lib = {}
+  │     ━━━
+  │
+  ╰ note: so it is never computed
+help: if that is deliberate, start the name with `_`
+  ╭╴
+1 │ let _lib = {}
+  ╰╴    +
+
+error: definitions of a kind are not available yet
+  ╭▸ input:2:2
+  │
+2 │ [test@boots, lib.test@boots, Toolchain::C@gcc]
+  ╰╴ ━━━━━━━━━━
+
+error: definitions of a kind are not available yet
+  ╭▸ input:2:14
+  │
+2 │ [test@boots, lib.test@boots, Toolchain::C@gcc]
+  ╰╴             ━━━━━━━━━━━━━━
+
+error: definitions of a kind are not available yet
+  ╭▸ input:2:30
+  │
+2 │ [test@boots, lib.test@boots, Toolchain::C@gcc]
+  ╰╴                             ━━━━━━━━━━━━━━━━

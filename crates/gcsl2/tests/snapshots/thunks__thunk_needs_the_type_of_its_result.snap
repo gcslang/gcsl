@@ -1,0 +1,14 @@
+---
+source: crates/gcsl2/tests/thunks.rs
+expression: "failure(\"fn run(_body: Thunk): Int { 1 }\\nrun(1)\")"
+---
+error: `Thunk` needs the type of its result
+  ╭▸ input:1:15
+  │
+1 │ fn run(_body: Thunk): Int { 1 }
+  │               ━━━━━
+  ╰╴
+help: for a thunk that gives anything, write `Thunk<Any>`
+  ╭╴
+1 │ fn run(_body: Thunk<Any>): Int { 1 }
+  ╰╴                   +++++

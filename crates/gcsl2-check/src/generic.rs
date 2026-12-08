@@ -351,6 +351,7 @@ impl Checker<'_> {
             result: Ty::Any,
             ordered: false,
             throws: None,
+            thunk: false,
         };
         let mut spreads: HashMap<TextRange, Spreading> = self.spreads(args);
         if let Some(call) = site {
@@ -736,6 +737,7 @@ impl Checker<'_> {
                 // Whether it is ordered is inferred at each call too.
                 ordered: true,
                 throws: None,
+                thunk: false,
             })),
             result: None,
             ordered: false,

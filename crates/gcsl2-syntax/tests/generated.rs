@@ -183,6 +183,7 @@ const PROGRAMS: &[&str] = &[
     "fn load(path: String): Config throws Error::NotFound | Error::Parse { 1 }\nlet f: (escaping (Int): Int, Int) -> Int = g\ntype Shape = enum trait { fn area(): Float }",
     "let t: { best: Int; [String]: Int; ...T } = x\n[80] = \"http\"\n$name = 1\ny = obj.$key\nx = 1 \\ # why\n+ 2",
     "extern type Vm\nextern fn boot(image: String) -> Vm throws Error::Boot\nlet extern fn id(n: Int): Int\ntype W = trait { fn write(text: String) -> {}; fn log() -> {} { 1 } }\nimpl W for Vm { extern fn write(text: String) -> {} }",
+    "defkind test<R>(name: String, body: () -> R) -> R { body() }\nproperty repeated tag(name: String)\n#[timeout(30)] #[tag(\"vm\")]\ntest boots(n: Int) { n }\nToolchain::C gcc() { 1 }\nx = [test@boots(1), lib.test@boots, Toolchain::C@gcc]",
 ];
 
 /// A string of pieces of the language, with or without space between.

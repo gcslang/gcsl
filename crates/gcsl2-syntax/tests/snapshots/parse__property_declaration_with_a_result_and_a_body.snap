@@ -1,0 +1,50 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"property timeout(seconds: Int): Int { 1 }\")"
+---
+Root@0..41
+  PropertyDecl@0..41
+    Ident@0..8 "property"
+    Whitespace@8..9 " "
+    Name@9..16
+      Ident@9..16 "timeout"
+    ParamList@16..30
+      LParen@16..17 "("
+      Param@17..29
+        Name@17..24
+          Ident@17..24 "seconds"
+        TypeAnnotation@24..29
+          Colon@24..25 ":"
+          Whitespace@25..26 " "
+          NameRef@26..29
+            Ident@26..29 "Int"
+      RParen@29..30 ")"
+    Colon@30..31 ":"
+    Whitespace@31..32 " "
+    NameRef@32..35
+      Ident@32..35 "Int"
+    Whitespace@35..36 " "
+    BlockExpr@36..41
+      LBrace@36..37 "{"
+      Whitespace@37..38 " "
+      ExprStmt@38..39
+        Literal@38..39
+          IntNumber@38..39 "1"
+      Whitespace@39..40 " "
+      RBrace@40..41 "}"
+
+error: a property has no result
+  ╭▸ input:1:31
+  │
+1 │ property timeout(seconds: Int): Int { 1 }
+  │ ┬───────                      ━
+  │ │
+  ╰╴a property's value is an object of its arguments
+
+error: a property has no body
+  ╭▸ input:1:37
+  │
+1 │ property timeout(seconds: Int): Int { 1 }
+  │ ┬───────                            ━
+  │ │
+  ╰╴a property is declared like a function with no body

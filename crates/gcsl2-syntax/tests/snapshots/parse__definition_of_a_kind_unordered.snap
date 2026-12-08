@@ -1,0 +1,31 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"build app(): Object { compile() }\")"
+---
+Root@0..33
+  KindedDef@0..33
+    NameRef@0..5
+      Ident@0..5 "build"
+    Whitespace@5..6 " "
+    Name@6..9
+      Ident@6..9 "app"
+    ParamList@9..11
+      LParen@9..10 "("
+      RParen@10..11 ")"
+    Colon@11..12 ":"
+    Whitespace@12..13 " "
+    NameRef@13..19
+      Ident@13..19 "Object"
+    Whitespace@19..20 " "
+    BlockExpr@20..33
+      LBrace@20..21 "{"
+      Whitespace@21..22 " "
+      ExprStmt@22..31
+        CallExpr@22..31
+          NameRef@22..29
+            Ident@22..29 "compile"
+          ArgList@29..31
+            LParen@29..30 "("
+            RParen@30..31 ")"
+      Whitespace@31..32 " "
+      RBrace@32..33 "}"

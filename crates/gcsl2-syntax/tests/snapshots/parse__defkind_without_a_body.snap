@@ -1,0 +1,45 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"defkind test(name: String, body: () -> Int)\")"
+---
+Root@0..43
+  KindDef@0..43
+    Ident@0..7 "defkind"
+    Whitespace@7..8 " "
+    Name@8..12
+      Ident@8..12 "test"
+    ParamList@12..43
+      LParen@12..13 "("
+      Param@13..25
+        Name@13..17
+          Ident@13..17 "name"
+        TypeAnnotation@17..25
+          Colon@17..18 ":"
+          Whitespace@18..19 " "
+          NameRef@19..25
+            Ident@19..25 "String"
+      Comma@25..26 ","
+      Whitespace@26..27 " "
+      Param@27..42
+        Name@27..31
+          Ident@27..31 "body"
+        TypeAnnotation@31..42
+          Colon@31..32 ":"
+          Whitespace@32..33 " "
+          CallableType@33..42
+            ParenType@33..35
+              LParen@33..34 "("
+              TypeList@34..34
+              RParen@34..35 ")"
+            Whitespace@35..36 " "
+            Arrow@36..38 "->"
+            Whitespace@38..39 " "
+            NameRef@39..42
+              Ident@39..42 "Int"
+      RParen@42..43 ")"
+
+error: expected `{`, found the end of the input
+  ╭▸ input:1:44
+  │
+1 │ defkind test(name: String, body: () -> Int)
+  ╰╴─────── `defkind` needs a body in braces   ━

@@ -1,0 +1,35 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"#[jig.timeout(seconds = 30)] x = 1\")"
+---
+Root@0..34
+  Binding@0..34
+    PropertyUse@0..28
+      Pound@0..1 "#"
+      LBracket@1..2 "["
+      FieldExpr@2..13
+        NameRef@2..5
+          Ident@2..5 "jig"
+        Dot@5..6 "."
+        NameRef@6..13
+          Ident@6..13 "timeout"
+      ArgList@13..27
+        LParen@13..14 "("
+        NamedArg@14..26
+          Name@14..21
+            Ident@14..21 "seconds"
+          Whitespace@21..22 " "
+          Eq@22..23 "="
+          Whitespace@23..24 " "
+          Literal@24..26
+            IntNumber@24..26 "30"
+        RParen@26..27 ")"
+      RBracket@27..28 "]"
+    Whitespace@28..29 " "
+    Name@29..30
+      Ident@29..30 "x"
+    Whitespace@30..31 " "
+    Eq@31..32 "="
+    Whitespace@32..33 " "
+    Literal@33..34
+      IntNumber@33..34 "1"

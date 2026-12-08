@@ -1,0 +1,30 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"#[timeout(30) x = 1\")"
+---
+Root@0..19
+  PropertyUse@0..19
+    Pound@0..1 "#"
+    LBracket@1..2 "["
+    NameRef@2..9
+      Ident@2..9 "timeout"
+    ArgList@9..13
+      LParen@9..10 "("
+      Literal@10..12
+        IntNumber@10..12 "30"
+      RParen@12..13 ")"
+    Whitespace@13..14 " "
+    Error@14..19
+      Ident@14..15 "x"
+      Whitespace@15..16 " "
+      Eq@16..17 "="
+      Whitespace@17..18 " "
+      IntNumber@18..19 "1"
+
+error: expected `]`, found a name
+  ╭▸ input:1:15
+  │
+1 │ #[timeout(30) x = 1
+  │  ┬            ━
+  │  │
+  ╰╴ to close this

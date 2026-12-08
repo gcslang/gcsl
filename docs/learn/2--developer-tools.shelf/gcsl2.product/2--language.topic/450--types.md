@@ -35,6 +35,7 @@ number to a boolean are found without running anything.
 | `(Int): Int` | Unordered functions of an `Int` giving an `Int`. See [Functions](~gcsl2/language/functions). |
 | `(Int) -> Int` | Functions of an `Int` giving an `Int` that can be ordered |
 | `(Int): Int throws Error::Parse` | Unordered functions of an `Int` giving an `Int` that can throw `Error::Parse` and nothing else. See [Errors](~gcsl2/language/errors#callable-types). |
+| `Thunk<Int>` | Unordered callables that take no arguments and give an `Int`: `(): Int`. An argument given to a parameter of this type is wrapped, not computed. See [Thunk parameters](~gcsl2/language/functions#thunk-parameters). |
 | `A \| B` | The values of `A` and those of `B`. See [Unions](#unions). |
 | `T?` | `T` or `none`. See [Optional values](#optional-values). |
 | `Any` | Every value |
