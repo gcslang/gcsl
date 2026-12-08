@@ -1,0 +1,34 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"toolchains = [Toolchain::C@gcc, Toolchain::Rust@stable]\")"
+---
+Root@0..55
+  Binding@0..55
+    Name@0..10
+      Ident@0..10 "toolchains"
+    Whitespace@10..11 " "
+    Eq@11..12 "="
+    Whitespace@12..13 " "
+    ListExpr@13..55
+      LBracket@13..14 "["
+      KindedName@14..30
+        Path@14..26
+          NameRef@14..23
+            Ident@14..23 "Toolchain"
+          ColonColon@23..25 "::"
+          NameRef@25..26
+            Ident@25..26 "C"
+        At@26..27 "@"
+        Ident@27..30 "gcc"
+      Comma@30..31 ","
+      Whitespace@31..32 " "
+      KindedName@32..54
+        Path@32..47
+          NameRef@32..41
+            Ident@32..41 "Toolchain"
+          ColonColon@41..43 "::"
+          NameRef@43..47
+            Ident@43..47 "Rust"
+        At@47..48 "@"
+        Ident@48..54 "stable"
+      RBracket@54..55 "]"

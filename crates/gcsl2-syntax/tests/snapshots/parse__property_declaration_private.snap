@@ -1,0 +1,15 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"let property slow()\")"
+---
+Root@0..19
+  PropertyDecl@0..19
+    LetKw@0..3 "let"
+    Whitespace@3..4 " "
+    Ident@4..12 "property"
+    Whitespace@12..13 " "
+    Name@13..17
+      Ident@13..17 "slow"
+    ParamList@17..19
+      LParen@17..18 "("
+      RParen@18..19 ")"

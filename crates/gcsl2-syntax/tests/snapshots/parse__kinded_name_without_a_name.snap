@@ -1,0 +1,24 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"test@ + 1\")"
+---
+Root@0..9
+  ExprStmt@0..9
+    BinaryExpr@0..9
+      KindedName@0..5
+        NameRef@0..4
+          Ident@0..4 "test"
+        At@4..5 "@"
+      Whitespace@5..6 " "
+      Plus@6..7 "+"
+      Whitespace@7..8 " "
+      Literal@8..9
+        IntNumber@8..9 "1"
+
+error: expected a definition's name after `@`, found `+`
+  ╭▸ input:1:7
+  │
+1 │ test@ + 1
+  │     ┬ ━
+  │     │
+  ╰╴    `@` is written between a kind and a definition's name, as in `test@boots`

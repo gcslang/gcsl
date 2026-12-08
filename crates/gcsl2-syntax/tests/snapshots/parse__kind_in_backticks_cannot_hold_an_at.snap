@@ -1,0 +1,21 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"`test@boots` = 1\")"
+---
+Root@0..16
+  Binding@0..16
+    Name@0..12
+      QuotedIdent@0..12 "`test@boots`"
+    Whitespace@12..13 " "
+    Eq@13..14 "="
+    Whitespace@14..15 " "
+    Literal@15..16
+      IntNumber@15..16 "1"
+
+error: a name cannot hold `@`
+  ╭▸ input:1:1
+  │
+1 │ `test@boots` = 1
+  │ ━━━━━━━━━━━━
+  │
+  ╰ note: `@` separates a kind from a definition's name, as in `test@boots`, even in backticks

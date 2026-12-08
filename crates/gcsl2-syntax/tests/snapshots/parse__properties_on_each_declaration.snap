@@ -1,0 +1,195 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"#[a] let x = 1\\n#[a] type T = Int\\n#[a] impl T { #[b] fn f() { 1 }; #[c] static y = 2 }\\n#[a] extern fn g(): Int\\n#[a] defkind k(name: String, body: () -> Int) { body() }\\n#[a] property p()\")"
+---
+Root@0..184
+  Binding@0..14
+    PropertyUse@0..4
+      Pound@0..1 "#"
+      LBracket@1..2 "["
+      NameRef@2..3
+        Ident@2..3 "a"
+      RBracket@3..4 "]"
+    Whitespace@4..5 " "
+    LetKw@5..8 "let"
+    Whitespace@8..9 " "
+    Name@9..10
+      Ident@9..10 "x"
+    Whitespace@10..11 " "
+    Eq@11..12 "="
+    Whitespace@12..13 " "
+    Literal@13..14
+      IntNumber@13..14 "1"
+  Whitespace@14..15 "\n"
+  TypeDecl@15..32
+    PropertyUse@15..19
+      Pound@15..16 "#"
+      LBracket@16..17 "["
+      NameRef@17..18
+        Ident@17..18 "a"
+      RBracket@18..19 "]"
+    Whitespace@19..20 " "
+    Ident@20..24 "type"
+    Whitespace@24..25 " "
+    Name@25..26
+      Ident@25..26 "T"
+    Whitespace@26..27 " "
+    Eq@27..28 "="
+    Whitespace@28..29 " "
+    NameRef@29..32
+      Ident@29..32 "Int"
+  Whitespace@32..33 "\n"
+  ImplDecl@33..85
+    PropertyUse@33..37
+      Pound@33..34 "#"
+      LBracket@34..35 "["
+      NameRef@35..36
+        Ident@35..36 "a"
+      RBracket@36..37 "]"
+    Whitespace@37..38 " "
+    Ident@38..42 "impl"
+    Whitespace@42..43 " "
+    NameRef@43..44
+      Ident@43..44 "T"
+    Whitespace@44..45 " "
+    MemberList@45..85
+      LBrace@45..46 "{"
+      Whitespace@46..47 " "
+      FnDef@47..64
+        PropertyUse@47..51
+          Pound@47..48 "#"
+          LBracket@48..49 "["
+          NameRef@49..50
+            Ident@49..50 "b"
+          RBracket@50..51 "]"
+        Whitespace@51..52 " "
+        FnKw@52..54 "fn"
+        Whitespace@54..55 " "
+        Name@55..56
+          Ident@55..56 "f"
+        ParamList@56..58
+          LParen@56..57 "("
+          RParen@57..58 ")"
+        Whitespace@58..59 " "
+        BlockExpr@59..64
+          LBrace@59..60 "{"
+          Whitespace@60..61 " "
+          ExprStmt@61..62
+            Literal@61..62
+              IntNumber@61..62 "1"
+          Whitespace@62..63 " "
+          RBrace@63..64 "}"
+      Semicolon@64..65 ";"
+      Whitespace@65..66 " "
+      StaticValue@66..83
+        PropertyUse@66..70
+          Pound@66..67 "#"
+          LBracket@67..68 "["
+          NameRef@68..69
+            Ident@68..69 "c"
+          RBracket@69..70 "]"
+        Whitespace@70..71 " "
+        Ident@71..77 "static"
+        Whitespace@77..78 " "
+        Name@78..79
+          Ident@78..79 "y"
+        Whitespace@79..80 " "
+        Eq@80..81 "="
+        Whitespace@81..82 " "
+        Literal@82..83
+          IntNumber@82..83 "2"
+      Whitespace@83..84 " "
+      RBrace@84..85 "}"
+  Whitespace@85..86 "\n"
+  FnDef@86..109
+    PropertyUse@86..90
+      Pound@86..87 "#"
+      LBracket@87..88 "["
+      NameRef@88..89
+        Ident@88..89 "a"
+      RBracket@89..90 "]"
+    Whitespace@90..91 " "
+    Ident@91..97 "extern"
+    Whitespace@97..98 " "
+    FnKw@98..100 "fn"
+    Whitespace@100..101 " "
+    Name@101..102
+      Ident@101..102 "g"
+    ParamList@102..104
+      LParen@102..103 "("
+      RParen@103..104 ")"
+    Colon@104..105 ":"
+    Whitespace@105..106 " "
+    NameRef@106..109
+      Ident@106..109 "Int"
+  Whitespace@109..110 "\n"
+  KindDef@110..166
+    PropertyUse@110..114
+      Pound@110..111 "#"
+      LBracket@111..112 "["
+      NameRef@112..113
+        Ident@112..113 "a"
+      RBracket@113..114 "]"
+    Whitespace@114..115 " "
+    Ident@115..122 "defkind"
+    Whitespace@122..123 " "
+    Name@123..124
+      Ident@123..124 "k"
+    ParamList@124..155
+      LParen@124..125 "("
+      Param@125..137
+        Name@125..129
+          Ident@125..129 "name"
+        TypeAnnotation@129..137
+          Colon@129..130 ":"
+          Whitespace@130..131 " "
+          NameRef@131..137
+            Ident@131..137 "String"
+      Comma@137..138 ","
+      Whitespace@138..139 " "
+      Param@139..154
+        Name@139..143
+          Ident@139..143 "body"
+        TypeAnnotation@143..154
+          Colon@143..144 ":"
+          Whitespace@144..145 " "
+          CallableType@145..154
+            ParenType@145..147
+              LParen@145..146 "("
+              TypeList@146..146
+              RParen@146..147 ")"
+            Whitespace@147..148 " "
+            Arrow@148..150 "->"
+            Whitespace@150..151 " "
+            NameRef@151..154
+              Ident@151..154 "Int"
+      RParen@154..155 ")"
+    Whitespace@155..156 " "
+    BlockExpr@156..166
+      LBrace@156..157 "{"
+      Whitespace@157..158 " "
+      ExprStmt@158..164
+        CallExpr@158..164
+          NameRef@158..162
+            Ident@158..162 "body"
+          ArgList@162..164
+            LParen@162..163 "("
+            RParen@163..164 ")"
+      Whitespace@164..165 " "
+      RBrace@165..166 "}"
+  Whitespace@166..167 "\n"
+  PropertyDecl@167..184
+    PropertyUse@167..171
+      Pound@167..168 "#"
+      LBracket@168..169 "["
+      NameRef@169..170
+        Ident@169..170 "a"
+      RBracket@170..171 "]"
+    Whitespace@171..172 " "
+    Ident@172..180 "property"
+    Whitespace@180..181 " "
+    Name@181..182
+      Ident@181..182 "p"
+    ParamList@182..184
+      LParen@182..183 "("
+      RParen@183..184 ")"

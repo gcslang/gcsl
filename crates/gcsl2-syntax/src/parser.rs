@@ -192,6 +192,7 @@ pub(crate) fn parse(
         // Nothing read yet: no token is between the two.
         names_read: (1, 0, false),
         dot_left: None,
+        properties: None,
     };
     parser.check_backslashes();
     parser.root();
@@ -207,6 +208,29 @@ enum FnMode {
     TraitMember,
     /// An `extern fn`, which has no body.
     Extern,
+    /// A `defkind`, which needs a body.
+    Kind,
+    /// A definition written with its kind, `test boots() { … }`, which
+    /// needs a body.
+    Kinded,
+    /// A trait's member written with its kind, whose body is optional.
+    KindedMember,
+}
+
+impl FnMode {
+    /// The node a definition of this mode is.
+    fn node(self) -> SyntaxKind {
+        match self {
+            FnMode::Definition | FnMode::TraitMember | FnMode::Extern => SyntaxKind::FnDef,
+            FnMode::Kind => SyntaxKind::KindDef,
+            FnMode::Kinded | FnMode::KindedMember => SyntaxKind::KindedDef,
+        }
+    }
+
+    /// Whether a definition of this mode needs a body.
+    fn needs_body(self) -> bool {
+        matches!(self, FnMode::Definition | FnMode::Kind | FnMode::Kinded)
+    }
 }
 
 /// What the word `extern` starts.
@@ -272,6 +296,10 @@ struct Parser<'t> {
     /// its line without a name, by its index. The dot's error covers a
     /// `,` or closer missing before it.
     dot_left: Option<usize>,
+    /// Where the properties written before the declaration about to be
+    /// parsed start, if there are any: its node starts there, so that they
+    /// are its first children. See [`Parser::start_declaration`].
+    properties: Option<rowan::Checkpoint>,
 }
 
 /// What [`Parser::read_type_args`] found: for each `<` it passed, whether
@@ -802,6 +830,15 @@ impl Parser<'_> {
             .start_node_at(checkpoint, rowan::SyntaxKind(kind as u16));
     }
 
+    /// Starts a declaration's node, `kind`, around the properties written
+    /// before it, if there are any.
+    fn start_declaration(&mut self, kind: SyntaxKind) {
+        match self.properties.take() {
+            Some(checkpoint) => self.start_at(checkpoint, kind),
+            None => self.start(kind),
+        }
+    }
+
     fn finish(&mut self) {
         self.builder.finish_node();
     }
@@ -983,6 +1020,9 @@ impl Parser<'_> {
     /// Checks that the statement just parsed is followed by a separator or
     /// the end of its block, and skips to one if it is not.
     fn end_of_statement(&mut self) {
+        // Properties nothing took, before a statement that failed to be
+        // the declaration it began as, are not the next statement's.
+        self.properties = None;
         if self.too_deep {
             return;
         }
@@ -1042,6 +1082,9 @@ impl Parser<'_> {
             K::Ident if self.type_decl_follows(0) => self.type_decl(),
             K::LetKw if self.nth(1) == K::FnKw => self.fn_def(FnMode::Definition),
             K::LetKw if self.extern_at(1).is_some() => self.extern_declaration(1),
+            K::LetKw if self.defkind_at(1) => self.fn_def(FnMode::Kind),
+            K::LetKw if self.property_at(1) => self.property_decl(),
+            K::LetKw if self.kinded_def_at(1) => self.fn_def(FnMode::Kinded),
             K::LetKw | K::MutKw => self.binding(),
             K::Ident if self.impl_follows() => self.impl_decl(),
             K::Ident if self.import_follows() => self.import(),
@@ -1052,6 +1095,10 @@ impl Parser<'_> {
             K::Ident if self.current_text() == "static" && self.nth(1) == K::FnKw => {
                 self.fn_def(FnMode::Definition)
             }
+            K::Pound => self.with_properties(previous_end),
+            K::Ident if self.defkind_at(0) => self.fn_def(FnMode::Kind),
+            K::Ident if self.property_at(0) => self.property_decl(),
+            kind if kind.is_name() && self.kinded_def_at(0) => self.fn_def(FnMode::Kinded),
             K::Dot3 => self.spread(),
             K::LBracket if self.bracket_then_eq() => self.binding(),
             K::Dollar if self.computed_entry_follows() => self.binding(),
@@ -1071,7 +1118,7 @@ impl Parser<'_> {
     /// `x = 1`, `let x = 1`, `mut x: Int = 1` and `let mut x = 1`, and a
     /// field whose key is computed: `[80] = "http"` or `$name = 1`.
     fn binding(&mut self) -> u32 {
-        self.start(SyntaxKind::Binding);
+        self.start_declaration(SyntaxKind::Binding);
         let reported = self.diagnostics.len();
         let mut plain = true;
         if self.current() == SyntaxKind::LetKw {
@@ -1163,6 +1210,109 @@ impl Parser<'_> {
     /// in `dev.peios.installerd = …`.
     fn dotted_declaration_follows(&self, at: usize) -> bool {
         self.dotted_name_follows(at, &[SyntaxKind::Eq, SyntaxKind::Colon])
+    }
+
+    /// Whether significant token `at` is the word `defkind` starting a
+    /// `defkind`: followed on its line by a name. Anywhere else, `defkind`
+    /// is an ordinary name.
+    fn defkind_at(&self, at: usize) -> bool {
+        self.nth(at) == SyntaxKind::Ident
+            && self.nth_text(at) == "defkind"
+            && self.nth(at + 1).is_name()
+            && !self.gap_after(at).1
+    }
+
+    /// Whether significant token `at` is the word `property` starting a
+    /// property's declaration: followed on its line by a name, perhaps
+    /// after the word `repeated`, and then `(` or `<`. Anywhere else,
+    /// `property` is an ordinary name, as in `property = 1` or
+    /// `x.property`.
+    fn property_at(&self, at: usize) -> bool {
+        use SyntaxKind as K;
+        let mut ahead = self.ahead().skip(at);
+        if !ahead
+            .next()
+            .is_some_and(|first| first.kind == K::Ident && self.nth_text(at) == "property")
+        {
+            return false;
+        }
+        let Some(name) = ahead
+            .next()
+            .filter(|name| name.kind.is_name() && name.same_line)
+        else {
+            return false;
+        };
+        let mut next = ahead.next();
+        // `repeated` before a name is the word; before a bracket, it is the
+        // property's name.
+        if name.kind == K::Ident
+            && self.nth_text(at + 1) == "repeated"
+            && next.is_some_and(|next| next.kind.is_name() && next.same_line)
+        {
+            next = ahead.next();
+        }
+        // A name that ends the statement is a declaration with its
+        // parameters missing, which is reported.
+        match next {
+            Some(next) if next.same_line => matches!(next.kind, K::LParen | K::Lt | K::Semicolon),
+            _ => true,
+        }
+    }
+
+    /// Whether a definition written with its kind starts at significant
+    /// token `at`: the kind, a name or a member of an enum, as in
+    /// `Toolchain::C`, then on its line the definition's name, perhaps
+    /// dotted or computed, and `(` or `<`, as in `test boots()`. Two names
+    /// next to each other are nothing else, so reading this changes no
+    /// input that parsed without it.
+    fn kinded_def_at(&self, at: usize) -> bool {
+        use SyntaxKind as K;
+        let mut ahead = self.ahead().skip(at);
+        if !ahead.next().is_some_and(|first| first.kind.is_name()) {
+            return false;
+        }
+        let mut next = ahead.next();
+        // A kind keyed on an enum is named by its member.
+        while next.is_some_and(|colons| colons.kind == K::ColonColon && colons.same_line) {
+            if !ahead
+                .next()
+                .is_some_and(|member| member.kind.is_name() && member.same_line)
+            {
+                return false;
+            }
+            next = ahead.next();
+        }
+        let Some(name) = next.filter(|name| name.same_line) else {
+            return false;
+        };
+        match name.kind {
+            K::Dollar => {
+                if !ahead
+                    .next()
+                    .is_some_and(|name| name.kind.is_name() && name.glued)
+                {
+                    return false;
+                }
+            }
+            kind if kind.is_name() => {}
+            _ => return false,
+        }
+        loop {
+            match ahead.next() {
+                Some(dot) if dot.kind == K::Dot && dot.glued => {
+                    if !ahead
+                        .next()
+                        .is_some_and(|name| name.kind.is_name() && name.glued)
+                    {
+                        return false;
+                    }
+                }
+                Some(next) => {
+                    return matches!(next.kind, K::LParen | K::Lt) && next.same_line;
+                }
+                None => return false,
+            }
+        }
     }
 
     /// Whether the name that is next starts a type read through fields:
@@ -1353,7 +1503,7 @@ impl Parser<'_> {
     /// perhaps after `let`. Returns its depth.
     fn type_decl(&mut self) -> u32 {
         use SyntaxKind as K;
-        self.start(K::TypeDecl);
+        self.start_declaration(K::TypeDecl);
         if self.current() == K::LetKw {
             self.bump();
         }
@@ -1820,6 +1970,10 @@ impl Parser<'_> {
                         .with_note("a name in backticks ends on the line it starts")
                 }
                 QuotedNameError::Empty => Diagnostic::error("a name cannot be empty", span),
+                QuotedNameError::At => Diagnostic::error("a name cannot hold `@`", span)
+                    .with_note(
+                        "`@` separates a kind from a definition's name, as in `test@boots`, even in backticks",
+                    ),
             });
         }
         self.bump();
@@ -2161,7 +2315,16 @@ impl Parser<'_> {
             if !matches!(self.current(), SyntaxKind::Dot | SyntaxKind::QuestionDot) {
                 break;
             }
-            self.start_at(checkpoint, SyntaxKind::FieldExpr);
+            // `lib.test@boots` reads a definition of a kind.
+            let kinded = self.nth(1).is_name() && self.nth(2) == SyntaxKind::At && self.glued(2);
+            self.start_at(
+                checkpoint,
+                if kinded {
+                    SyntaxKind::KindedField
+                } else {
+                    SyntaxKind::FieldExpr
+                },
+            );
             let dot = self.current_range();
             self.bump();
             // A line that ends with the dot does not go on: the name on the
@@ -2171,6 +2334,9 @@ impl Parser<'_> {
                     self.start(SyntaxKind::NameRef);
                     self.name_token();
                     self.finish();
+                    if kinded {
+                        self.kinded_tail();
+                    }
                 }
                 SyntaxKind::Dollar if !self.line_break_before() => self.computed_name(),
                 _ => self.missing_name(dot, false),
@@ -2292,7 +2458,7 @@ impl Parser<'_> {
     /// its host makes, which has no meaning written. Returns its depth.
     fn extern_type(&mut self) -> u32 {
         use SyntaxKind as K;
-        self.start(K::TypeDecl);
+        self.start_declaration(K::TypeDecl);
         if self.current() == K::LetKw {
             self.bump();
         }
@@ -2571,7 +2737,7 @@ impl Parser<'_> {
     /// Returns its depth.
     fn impl_decl(&mut self) -> u32 {
         use SyntaxKind as K;
-        self.start(K::ImplDecl);
+        self.start_declaration(K::ImplDecl);
         // The word `default`, if it is written.
         if self.current_text() == "default" {
             self.bump();
@@ -2634,6 +2800,18 @@ impl Parser<'_> {
                         _ => {}
                     }
                     let before = parser.index;
+                    if parser.current() == K::Pound {
+                        deepest = deepest.max(parser.properties_before());
+                        if parser.properties.is_some() {
+                            let is_member = parser.current() == K::FnKw
+                                || (parser.current() == K::Ident
+                                    && matches!(parser.current_text(), "static" | "extern"))
+                                || parser.kinded_def_at(0);
+                            if !is_member {
+                                parser.properties = None;
+                            }
+                        }
+                    }
                     let is_static =
                         parser.current() == K::Ident && parser.current_text() == "static";
                     let extern_kind = parser.extern_at(0);
@@ -2645,6 +2823,13 @@ impl Parser<'_> {
                             FnMode::TraitMember
                         } else {
                             FnMode::Definition
+                        };
+                        deepest = deepest.max(parser.fn_def(mode));
+                    } else if parser.current().is_name() && parser.kinded_def_at(0) {
+                        let mode = if in_trait {
+                            FnMode::KindedMember
+                        } else {
+                            FnMode::Kinded
                         };
                         deepest = deepest.max(parser.fn_def(mode));
                     } else if is_static {
@@ -2688,7 +2873,7 @@ impl Parser<'_> {
     /// `static name = value` in an `impl`.
     fn static_value(&mut self) -> u32 {
         use SyntaxKind as K;
-        self.start(K::StaticValue);
+        self.start_declaration(K::StaticValue);
         self.bump();
         if !self.current().is_name() {
             let at = self.current_span();
@@ -2729,6 +2914,201 @@ impl Parser<'_> {
         depth + 1
     }
 
+    /// Properties, `#[timeout(30)] #[tag("vm")]`, on their line or the
+    /// lines before, then the declaration they are put on, whose node
+    /// holds them first. Something else after them is reported, and parsed
+    /// as a statement of its own. Returns the depth of the deepest.
+    fn with_properties(&mut self, previous_end: Option<TextSize>) -> u32 {
+        let depth = self.properties_before();
+        if self.properties.is_none() {
+            return depth;
+        }
+        if !self.declaration_here() {
+            self.properties = None;
+            let span = self.current_span();
+            self.report_with(|_| {
+                Diagnostic::error("a property can only be put on a declaration", span).with_note(
+                    "a property is put on a definition, a type, an `impl` or a field, not on another statement",
+                )
+            });
+        }
+        depth.max(self.statement(previous_end))
+    }
+
+    /// Whether the statement that is next is a declaration, which can hold
+    /// properties: a binding, a definition of any kind, a `defkind`, a
+    /// property's declaration, a type or an `impl`. As
+    /// [`Parser::statement`] tells them apart.
+    fn declaration_here(&self) -> bool {
+        use SyntaxKind as K;
+        match self.current() {
+            K::LetKw | K::MutKw | K::FnKw => true,
+            K::Ident if self.type_decl_follows(0) || self.impl_follows() => true,
+            K::Ident if self.import_follows() => false,
+            K::Ident if self.current_text() == "extern" && self.extern_at(0).is_some() => true,
+            K::Ident if self.current_text() == "static" => true,
+            K::Ident if self.defkind_at(0) || self.property_at(0) => true,
+            K::LBracket => self.bracket_then_eq(),
+            K::Dollar => self.computed_entry_follows(),
+            kind if kind.is_name() => {
+                self.kinded_def_at(0)
+                    || matches!(self.nth(1), K::Eq | K::Colon)
+                    || self.dotted_declaration_follows(0)
+            }
+            _ => false,
+        }
+    }
+
+    /// The properties written next, each `#[…]`, which the declaration
+    /// after them will hold: [`Parser::properties`] is set to where they
+    /// start, unless nothing follows them, which is reported. Returns the
+    /// depth of the deepest.
+    fn properties_before(&mut self) -> u32 {
+        use SyntaxKind as K;
+        self.skip_trivia();
+        let checkpoint = self.builder.checkpoint();
+        let first = self.current_range();
+        let reported = self.diagnostics.len();
+        let mut depth = 0;
+        while self.current() == K::Pound && !self.too_deep {
+            depth = depth.max(self.property_use());
+        }
+        let ends = matches!(self.current(), K::Eof | K::Semicolon)
+            || is_closing(self.current())
+            || Some(self.current()) == self.closer;
+        if !ends {
+            self.properties = Some(checkpoint);
+        } else if self.diagnostics.len() == reported {
+            // A property reported unfinished may have taken what followed
+            // it, so nothing following it is not reported.
+            let span = self.span(TextRange::new(first.start(), TextSize::new(self.offset)));
+            self.report_with(|_| {
+                Diagnostic::error("these properties are put on nothing", span)
+                    .with_note("a property is written before the declaration it is put on")
+            });
+        }
+        depth
+    }
+
+    /// `#[timeout(30)]`, `#[slow]` or `#[jig.timeout(30)]`: a property put
+    /// on the declaration after it. Returns its depth.
+    fn property_use(&mut self) -> u32 {
+        use SyntaxKind as K;
+        self.start(K::PropertyUse);
+        let pound = self.current_range();
+        self.bump();
+        // The lexer makes `#` a token of its own only before `[`.
+        let open = self.current_range();
+        self.bump();
+        let depth = self.bracketed(K::RBracket, false, |parser| {
+            parser.nested(|parser| {
+                if !parser.current().is_name() {
+                    parser.report_with(|p| {
+                        let (span, found) = p.expected_place();
+                        Diagnostic::error(format!("expected a property's name{found}"), span)
+                            .with_label(p.span(pound), "a property is written `#[name(…)]`")
+                    });
+                    return Some(0);
+                }
+                // The property's name, perhaps read through fields, as in
+                // `jig.timeout`.
+                parser.skip_trivia();
+                let checkpoint = parser.builder.checkpoint();
+                parser.start(K::NameRef);
+                parser.name_token();
+                parser.finish();
+                while parser.current() == K::Dot
+                    && parser.glued(0)
+                    && parser.nth(1).is_name()
+                    && parser.glued(1)
+                {
+                    parser.start_at(checkpoint, K::FieldExpr);
+                    parser.bump();
+                    parser.start(K::NameRef);
+                    parser.name_token();
+                    parser.finish();
+                    parser.finish();
+                }
+                if parser.current() != K::LParen {
+                    return Some(1);
+                }
+                let args = parser.current_range();
+                parser.start(K::ArgList);
+                parser.bump();
+                let inner = parser.bracketed(K::RParen, false, |parser| {
+                    parser.nested(|parser| Some(parser.args()))
+                });
+                if !parser.too_deep {
+                    parser.close(args, K::RParen);
+                }
+                parser.finish();
+                Some(inner.unwrap_or(0) + 1)
+            })
+        });
+        if !self.too_deep {
+            self.close(open, K::RBracket);
+        }
+        self.finish();
+        depth.unwrap_or(0) + 1
+    }
+
+    /// `property timeout(seconds: Int)` or `property repeated tag(name:
+    /// String)`, perhaps after `let`: a property's declaration, which has
+    /// parameters and no result or body. A result or a body is reported,
+    /// and parsed so that what follows is not. Returns its depth.
+    fn property_decl(&mut self) -> u32 {
+        use SyntaxKind as K;
+        self.start_declaration(K::PropertyDecl);
+        if self.current() == K::LetKw {
+            self.bump();
+        }
+        let keyword = self.current_range();
+        self.bump();
+        if self.current() == K::Ident && self.current_text() == "repeated" && self.nth(1).is_name()
+        {
+            self.bump();
+        }
+        self.start(K::Name);
+        self.name_token();
+        self.finish();
+        let mut depth = 0;
+        if self.current() == K::Lt {
+            depth = depth.max(self.type_param_list());
+        }
+        if self.current() == K::LParen {
+            depth = depth.max(self.param_list());
+        } else if !self.too_deep {
+            self.report_with(|p| {
+                let (span, found) = p.expected_place();
+                Diagnostic::error(format!("expected `(`{found}"), span)
+                    .with_note("a property's parameters are in parentheses, even if it has none")
+            });
+        }
+        if matches!(self.current(), K::Colon | K::Arrow) && !self.line_break_before() {
+            let at = self.current_range();
+            self.report_with(|p| {
+                Diagnostic::error("a property has no result", p.span(at)).with_label(
+                    p.span(keyword),
+                    "a property's value is an object of its arguments",
+                )
+            });
+            self.bump();
+            depth = depth.max(self.nested_type(at));
+        }
+        if self.current() == K::LBrace && !self.line_break_before() && !self.too_deep {
+            let span = self.current_span();
+            self.report_with(|p| {
+                Diagnostic::error("a property has no body", span).with_label(
+                    p.span(keyword),
+                    "a property is declared like a function with no body",
+                )
+            });
+            depth = depth.max(self.block().unwrap_or(0));
+        }
+        self.finish();
+        depth + 1
+    }
+
     /// `fn name(params): Type { … }`, with `-> Type` or `->` for a callable
     /// that may have effects, and the result's type left out if it is
     /// inferred, perhaps after `static`, or `extern`, with no body. A
@@ -2738,22 +3118,49 @@ impl Parser<'_> {
     /// String) -> {}` gives `{}`, and has no body. Returns its depth.
     fn fn_def(&mut self, mode: FnMode) -> u32 {
         use SyntaxKind as K;
-        self.start(K::FnDef);
+        self.start_declaration(mode.node());
         let reported = self.diagnostics.len();
         if self.current() == K::LetKw {
             self.bump();
         }
-        if self.current() == K::Ident {
-            // The word `static` or `extern`.
-            self.bump();
+        let keyword;
+        let mut depth = 0;
+        match mode {
+            // The kind it is of: a name, or a member of an enum.
+            FnMode::Kinded | FnMode::KindedMember => {
+                let start = self.current_range().start();
+                if self.nth(1) == K::ColonColon {
+                    self.path(false);
+                } else {
+                    self.start(K::NameRef);
+                    self.name_token();
+                    self.finish();
+                }
+                keyword = TextRange::new(start, TextSize::new(self.offset));
+            }
+            FnMode::Kind => {
+                keyword = self.current_range();
+                self.bump();
+            }
+            FnMode::Definition | FnMode::TraitMember | FnMode::Extern => {
+                if self.current() == K::Ident {
+                    // The word `static` or `extern`.
+                    self.bump();
+                }
+                if mode == FnMode::Extern {
+                    depth = self.extern_provider();
+                }
+                keyword = self.current_range();
+                self.bump();
+            }
         }
-        let mut depth = if mode == FnMode::Extern {
-            self.extern_provider()
-        } else {
-            0
+        let what = match mode {
+            FnMode::Kind => "`defkind` names the kind it defines",
+            FnMode::Kinded | FnMode::KindedMember => {
+                "a definition is written with its kind, then its name"
+            }
+            _ => "`fn` names the function it defines",
         };
-        let keyword = self.current_range();
-        self.bump();
         if self.dotted_name_follows(0, &[K::LParen, K::Lt]) {
             self.dotted_prefix();
         }
@@ -2768,7 +3175,7 @@ impl Parser<'_> {
             let found = self.current().describe();
             self.report_with(|p| {
                 Diagnostic::error(format!("expected a name, found {found}"), span)
-                    .with_label(p.span(keyword), "`fn` names the function it defines")
+                    .with_label(p.span(keyword), what)
             });
         }
         if self.current() == K::Lt {
@@ -2797,8 +3204,7 @@ impl Parser<'_> {
                 // In a definition, `-> {` starts the body, unless another
                 // `{` follows the matching `}`: then the first is an object
                 // type. Elsewhere it is always the result's type.
-                if mode != FnMode::Definition || self.current() != K::LBrace || self.brace_is_type()
-                {
+                if !mode.needs_body() || self.current() != K::LBrace || self.brace_is_type() {
                     depth = depth.max(self.nested_type(arrow));
                 }
             }
@@ -2821,15 +3227,20 @@ impl Parser<'_> {
                 });
             }
             depth = depth.max(self.block().unwrap_or(0));
-        } else if mode == FnMode::Definition
+        } else if mode.needs_body()
             && !(self.diagnostics.len() > reported && self.line_break_before())
         {
             // A head reported unfinished, with the line ending after it,
             // is not reported again for the body it has yet to have.
+            let label = match mode {
+                FnMode::Kind => "`defkind` needs a body in braces",
+                FnMode::Kinded => "a definition needs a body in braces",
+                _ => "`fn` needs a body in braces",
+            };
             self.report_with(|p| {
                 let (span, found) = p.expected_place();
                 Diagnostic::error(format!("expected `{{`{found}"), span)
-                    .with_label(p.span(keyword), "`fn` needs a body in braces")
+                    .with_label(p.span(keyword), label)
             });
         }
         self.finish();
@@ -3446,7 +3857,11 @@ impl Parser<'_> {
         match self.current() {
             // A line that starts a declaration is not the operand of the
             // line before, which is unfinished.
-            K::FnKw | K::LetKw | K::MutKw | K::Ident if self.declaration_starts_line() => None,
+            K::FnKw | K::LetKw | K::MutKw | K::Ident | K::QuotedIdent | K::Pound
+                if self.declaration_starts_line() =>
+            {
+                None
+            }
             K::IntNumber | K::FloatNumber => {
                 self.number();
                 Some(1)
@@ -3461,7 +3876,13 @@ impl Parser<'_> {
             K::Ident if self.current_text() == "type" && self.type_value_follows() => {
                 Some(self.type_value())
             }
-            kind if kind.is_name() && self.nth(1) == K::ColonColon => Some(self.path(false)),
+            kind if kind.is_name() && self.nth(1) == K::ColonColon => {
+                self.skip_trivia();
+                let checkpoint = self.builder.checkpoint();
+                let depth = self.path(false);
+                self.kinded_after(checkpoint, K::KindedName);
+                Some(depth)
+            }
             K::TypeofKw => {
                 self.start(K::TypeofExpr);
                 let keyword = self.current_range();
@@ -3476,9 +3897,12 @@ impl Parser<'_> {
                 Some(operand.unwrap_or(0) + 1)
             }
             kind if kind.is_name() => {
+                self.skip_trivia();
+                let checkpoint = self.builder.checkpoint();
                 self.start(K::NameRef);
                 self.name_token();
                 self.finish();
+                self.kinded_after(checkpoint, K::KindedName);
                 Some(1)
             }
             K::StringTag | K::StringOpen => Some(self.string()),
@@ -3548,6 +3972,50 @@ impl Parser<'_> {
             _ => {}
         }
         self.finish();
+    }
+
+    /// After what names a kind, `@` and a definition's name, as in
+    /// `test@boots`, `Toolchain::C@gcc` or `lib.test@boots`: wraps what
+    /// was parsed since `checkpoint` and them in a `node`. `@` touches the
+    /// names on each side. Nothing if `@` does not follow.
+    fn kinded_after(&mut self, checkpoint: rowan::Checkpoint, node: SyntaxKind) {
+        if self.current() != SyntaxKind::At || !self.glued(0) {
+            return;
+        }
+        self.start_at(checkpoint, node);
+        self.kinded_tail();
+        self.finish();
+    }
+
+    /// `@boots` or `@dev.peios.installerd`: `@`, then a definition's name,
+    /// whole, with the dots of a dotted one, each touching the names on its
+    /// sides.
+    fn kinded_tail(&mut self) {
+        let at = self.current_range();
+        self.bump();
+        if !(self.current().is_name() && self.glued(0)) {
+            self.report_with(|p| {
+                let (span, found) = p.expected_place();
+                Diagnostic::error(
+                    format!("expected a definition's name after `@`{found}"),
+                    span,
+                )
+                .with_label(
+                    p.span(at),
+                    "`@` is written between a kind and a definition's name, as in `test@boots`",
+                )
+            });
+            return;
+        }
+        self.name_token();
+        while self.current() == SyntaxKind::Dot
+            && self.glued(0)
+            && self.nth(1).is_name()
+            && self.glued(1)
+        {
+            self.bump();
+            self.name_token();
+        }
     }
 
     /// `A::B`: a member of an enum, named by its enum's name and its own.
@@ -4838,7 +5306,9 @@ impl Parser<'_> {
 
     /// Whether the next token starts its line and a declaration there.
     fn declaration_starts_line(&self) -> bool {
-        self.declaration_follows() && self.line_break_before()
+        // The line break first: it is remembered, and most names are not
+        // at the start of a line.
+        self.line_break_before() && self.declaration_follows()
     }
 
     /// Whether the next token starts a declaration, or a statement that
@@ -4855,8 +5325,12 @@ impl Parser<'_> {
                 "import" | "export" => self.import_follows(),
                 "impl" | "default" => self.impl_follows(),
                 "type" => self.type_decl_follows(0),
-                _ => false,
+                "defkind" => self.defkind_at(0),
+                "property" => self.property_at(0) || self.kinded_def_at(0),
+                _ => self.kinded_def_at(0),
             },
+            K::QuotedIdent => self.kinded_def_at(0),
+            K::Pound => true,
             _ => false,
         }
     }

@@ -1,0 +1,15 @@
+---
+source: crates/gcsl2/tests/kinds.rs
+expression: "failure(\"property timeout(seconds: Int)\\n#[timeout(30)]\\nfn f(): Int { 1 }\\nf()\")"
+---
+error: properties are not available yet
+  ╭▸ input:1:1
+  │
+1 │ property timeout(seconds: Int)
+  ╰╴━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+error: properties are not available yet
+  ╭▸ input:2:1
+  │
+2 │ #[timeout(30)]
+  ╰╴━━━━━━━━━━━━━━

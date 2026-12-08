@@ -1,0 +1,16 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"test\\nboots()\")"
+---
+Root@0..12
+  ExprStmt@0..4
+    NameRef@0..4
+      Ident@0..4 "test"
+  Whitespace@4..5 "\n"
+  ExprStmt@5..12
+    CallExpr@5..12
+      NameRef@5..10
+        Ident@5..10 "boots"
+      ArgList@10..12
+        LParen@10..11 "("
+        RParen@11..12 ")"

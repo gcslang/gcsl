@@ -42,6 +42,12 @@ pub enum Stmt {
     Import(Import),
     /// An expression used as a statement.
     Expr(ExprStmt),
+    /// `defkind test<R>(name: String, body: () -> R) -> R { … }`.
+    KindDef(KindDef),
+    /// `test boots() { … }`: a definition written with its kind.
+    KindedDef(KindedDef),
+    /// `property timeout(seconds: Int)`.
+    Property(PropertyDecl),
 }
 
 impl Stmt {
@@ -56,6 +62,9 @@ impl Stmt {
             SyntaxKind::ImplDecl => Stmt::Impl(ImplDecl(node)),
             SyntaxKind::Import => Stmt::Import(Import(node)),
             SyntaxKind::ExprStmt => Stmt::Expr(ExprStmt(node)),
+            SyntaxKind::KindDef => Stmt::KindDef(KindDef(node)),
+            SyntaxKind::KindedDef => Stmt::KindedDef(KindedDef(node)),
+            SyntaxKind::PropertyDecl => Stmt::Property(PropertyDecl(node)),
             _ => return None,
         })
     }
@@ -71,7 +80,15 @@ impl Stmt {
             Stmt::Impl(stmt) => &stmt.0,
             Stmt::Import(stmt) => &stmt.0,
             Stmt::Expr(stmt) => &stmt.0,
+            Stmt::KindDef(stmt) => &stmt.0,
+            Stmt::KindedDef(stmt) => &stmt.0,
+            Stmt::Property(stmt) => &stmt.0,
         }
+    }
+
+    /// The properties put on it, if it is a declaration.
+    pub fn properties(&self) -> impl Iterator<Item = PropertyUse> + use<> {
+        properties(self.syntax())
     }
 }
 
@@ -358,6 +375,10 @@ pub enum Expr {
     Try(TryExpr),
     /// `assert condition`.
     Assert(AssertExpr),
+    /// `test@boots` or `Toolchain::C@gcc`.
+    KindedName(KindedName),
+    /// `lib.test@boots`.
+    KindedField(KindedField),
 }
 
 impl Expr {
@@ -397,6 +418,8 @@ impl Expr {
             SyntaxKind::AbortExpr => Expr::Abort(AbortExpr(node)),
             SyntaxKind::TryExpr => Expr::Try(TryExpr(node)),
             SyntaxKind::AssertExpr => Expr::Assert(AssertExpr(node)),
+            SyntaxKind::KindedName => Expr::KindedName(KindedName(node)),
+            SyntaxKind::KindedField => Expr::KindedField(KindedField(node)),
             _ => return None,
         })
     }
@@ -437,6 +460,8 @@ impl Expr {
             Expr::Abort(expr) => &expr.0,
             Expr::Try(expr) => &expr.0,
             Expr::Assert(expr) => &expr.0,
+            Expr::KindedName(expr) => &expr.0,
+            Expr::KindedField(expr) => &expr.0,
         }
     }
 }
@@ -1283,6 +1308,274 @@ impl FnDef {
             _ => None,
         })
     }
+}
+
+/// `defkind test<R>(name: String, body: () -> R) -> R { … }`: a kind.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct KindDef(SyntaxNode);
+
+/// `test boots() { … }` or `Toolchain::C gcc() { … }`: a definition
+/// written with its kind.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct KindedDef(SyntaxNode);
+
+/// The parts a `defkind` and a definition written with its kind share with
+/// a function's definition.
+macro_rules! definition_parts {
+    ($($ty:ident),*) => {$(
+        impl $ty {
+            /// The name it defines. In a dotted definition, it is the last
+            /// name, after the [`prefix`](Self::prefix).
+            pub fn name(&self) -> Option<Name> {
+                self.0.children().find_map(Name::cast)
+            }
+
+            /// The names before the name it defines, as in `package
+            /// dev.peios.installerd()`.
+            pub fn prefix(&self) -> Option<DottedPrefix> {
+                self.0.children().find_map(DottedPrefix::cast)
+            }
+
+            /// Its name, if it is computed, as in `test $name()`.
+            pub fn computed(&self) -> Option<ComputedName> {
+                self.0.children().find_map(ComputedName::cast)
+            }
+
+            /// The `let` that makes it private to its file, if there is
+            /// one.
+            pub fn let_token(&self) -> Option<SyntaxToken> {
+                token(&self.0, SyntaxKind::LetKw)
+            }
+
+            /// The properties put on it.
+            pub fn properties(&self) -> impl Iterator<Item = PropertyUse> {
+                properties(&self.0)
+            }
+
+            /// Its type parameters, if it has any.
+            pub fn type_params(&self) -> Option<TypeParamList> {
+                self.0.children().find_map(TypeParamList::cast)
+            }
+
+            /// Its parameters.
+            pub fn params(&self) -> Option<ParamList> {
+                self.0.children().find_map(ParamList::cast)
+            }
+
+            /// The type written for its result, if any: after its
+            /// parameters.
+            pub fn result(&self) -> Option<TypeExpr> {
+                let params = self.params()?.syntax().text_range().end();
+                self.0
+                    .children()
+                    .filter(|node| node.text_range().start() >= params)
+                    .find_map(TypeExpr::cast)
+            }
+
+            /// The `->` that marks it as ordered, if any.
+            pub fn arrow(&self) -> Option<SyntaxToken> {
+                token(&self.0, SyntaxKind::Arrow)
+            }
+
+            /// The errors it is written to throw, if they are.
+            pub fn throws(&self) -> Option<ThrowsClause> {
+                self.0.children().find_map(ThrowsClause::cast)
+            }
+
+            /// Its body.
+            pub fn body(&self) -> Option<BlockExpr> {
+                self.0.children().find_map(|node| match Expr::cast(node)? {
+                    Expr::Block(block) => Some(block),
+                    _ => None,
+                })
+            }
+        }
+    )*};
+}
+
+definition_parts!(KindDef, KindedDef);
+
+impl KindDef {
+    /// The word `defkind`.
+    pub fn defkind_token(&self) -> Option<SyntaxToken> {
+        tokens(&self.0).find(|token| token.kind() == SyntaxKind::Ident && token.text() == "defkind")
+    }
+}
+
+impl KindedDef {
+    /// The kind it is written with: a name, as `test`, or a member of an
+    /// enum keyed kind, as `Toolchain::C`.
+    pub fn kind(&self) -> Option<KindHead> {
+        self.0.children().find_map(|node| match node.kind() {
+            SyntaxKind::NameRef => Some(KindHead::Name(NameRef(node))),
+            SyntaxKind::Path => Some(KindHead::Member(Path(node))),
+            _ => None,
+        })
+    }
+}
+
+/// What names a kind: its name, or a member of the enum it is keyed on.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum KindHead {
+    /// `test`, in `test boots()` or `test@boots`.
+    Name(NameRef),
+    /// `Toolchain::C`, in `Toolchain::C gcc()` or `Toolchain::C@gcc`.
+    Member(Path),
+}
+
+impl KindHead {
+    /// The underlying node.
+    pub fn syntax(&self) -> &SyntaxNode {
+        match self {
+            KindHead::Name(name) => name.syntax(),
+            KindHead::Member(path) => path.syntax(),
+        }
+    }
+}
+
+/// `property timeout(seconds: Int)` or `property repeated tag(name:
+/// String)`: a property's declaration.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct PropertyDecl(SyntaxNode);
+
+impl PropertyDecl {
+    /// The name it declares.
+    pub fn name(&self) -> Option<Name> {
+        self.0.children().find_map(Name::cast)
+    }
+
+    /// The `let` that makes it private to its file, if there is one.
+    pub fn let_token(&self) -> Option<SyntaxToken> {
+        token(&self.0, SyntaxKind::LetKw)
+    }
+
+    /// The word `repeated`, if it is written: a property that can be put
+    /// on a declaration more than once.
+    pub fn repeated_token(&self) -> Option<SyntaxToken> {
+        let name = self.name()?.syntax().text_range().start();
+        tokens(&self.0).find(|token| {
+            token.kind() == SyntaxKind::Ident
+                && token.text() == "repeated"
+                && token.text_range().end() <= name
+        })
+    }
+
+    /// The properties put on it.
+    pub fn properties(&self) -> impl Iterator<Item = PropertyUse> {
+        properties(&self.0)
+    }
+
+    /// Its type parameters, which a property cannot have, if written.
+    pub fn type_params(&self) -> Option<TypeParamList> {
+        self.0.children().find_map(TypeParamList::cast)
+    }
+
+    /// Its parameters.
+    pub fn params(&self) -> Option<ParamList> {
+        self.0.children().find_map(ParamList::cast)
+    }
+}
+
+/// `#[timeout(30)]` or `#[slow]`: a property put on the declaration it is
+/// part of.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct PropertyUse(SyntaxNode);
+
+impl PropertyUse {
+    fn cast(node: SyntaxNode) -> Option<Self> {
+        (node.kind() == SyntaxKind::PropertyUse).then_some(Self(node))
+    }
+
+    /// The property, by its name, perhaps read through fields, as in
+    /// `jig.timeout`.
+    pub fn property(&self) -> Option<Expr> {
+        self.0.children().find_map(|node| match node.kind() {
+            SyntaxKind::NameRef | SyntaxKind::FieldExpr => Expr::cast(node),
+            _ => None,
+        })
+    }
+
+    /// Its arguments, unless it is written without brackets, as `#[slow]`.
+    pub fn args(&self) -> Option<ArgList> {
+        self.0
+            .children()
+            .find(|node| node.kind() == SyntaxKind::ArgList)
+            .map(ArgList)
+    }
+}
+
+/// The properties put on the declaration `node`: a statement's, or a
+/// member's of a trait or an `impl`.
+pub fn properties(node: &SyntaxNode) -> impl Iterator<Item = PropertyUse> + use<> {
+    node.children().filter_map(PropertyUse::cast)
+}
+
+/// `test@boots` or `Toolchain::C@gcc`: a definition of a kind, by its
+/// kind's name and its own.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct KindedName(SyntaxNode);
+
+impl KindedName {
+    /// The kind: its name, or a member of the enum it is keyed on.
+    pub fn kind(&self) -> Option<KindHead> {
+        self.0.children().find_map(|node| match node.kind() {
+            SyntaxKind::NameRef => Some(KindHead::Name(NameRef(node))),
+            SyntaxKind::Path => Some(KindHead::Member(Path(node))),
+            _ => None,
+        })
+    }
+
+    /// The `@`.
+    pub fn at_token(&self) -> Option<SyntaxToken> {
+        token(&self.0, SyntaxKind::At)
+    }
+
+    /// The definition's name, whole, as `boots` or
+    /// `dev.peios.installerd`, if it is written well.
+    pub fn name(&self) -> Option<String> {
+        kinded_name(&self.0)
+    }
+}
+
+/// `lib.test@boots`: a definition of a kind, read from an object.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct KindedField(SyntaxNode);
+
+impl KindedField {
+    /// The object it is read from.
+    pub fn object(&self) -> Option<Expr> {
+        self.0.children().find_map(Expr::cast)
+    }
+
+    /// The kind's name, after the dot.
+    pub fn kind(&self) -> Option<NameRef> {
+        self.0.children().filter_map(NameRef::cast).last()
+    }
+
+    /// The `@`.
+    pub fn at_token(&self) -> Option<SyntaxToken> {
+        token(&self.0, SyntaxKind::At)
+    }
+
+    /// The definition's name, whole, if it is written well.
+    pub fn name(&self) -> Option<String> {
+        kinded_name(&self.0)
+    }
+}
+
+/// The name after the `@` among the tokens of `node`, with the dots of a
+/// dotted one.
+fn kinded_name(node: &SyntaxNode) -> Option<String> {
+    let at = token(node, SyntaxKind::At)?.text_range().end();
+    let mut name = String::new();
+    for token in tokens(node).filter(|token| token.text_range().start() >= at) {
+        match token.kind() {
+            SyntaxKind::Dot => name.push('.'),
+            kind if kind.is_name() => name.push_str(crate::name::text(kind, token.text()).ok()?),
+            _ => {}
+        }
+    }
+    (!name.is_empty()).then_some(name)
 }
 
 /// `(a: Int, b = 1)`: the parameters of a definition, a lambda or a
@@ -2530,5 +2823,11 @@ syntax_accessors!(
     Import,
     ImportPath,
     ImportItem,
-    DottedPrefix
+    DottedPrefix,
+    KindDef,
+    KindedDef,
+    PropertyDecl,
+    PropertyUse,
+    KindedName,
+    KindedField
 );

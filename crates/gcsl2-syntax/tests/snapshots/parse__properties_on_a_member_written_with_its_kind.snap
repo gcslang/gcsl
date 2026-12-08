@@ -1,0 +1,41 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"impl T { #[a] test check() { 1 } }\")"
+---
+Root@0..34
+  ImplDecl@0..34
+    Ident@0..4 "impl"
+    Whitespace@4..5 " "
+    NameRef@5..6
+      Ident@5..6 "T"
+    Whitespace@6..7 " "
+    MemberList@7..34
+      LBrace@7..8 "{"
+      Whitespace@8..9 " "
+      KindedDef@9..32
+        PropertyUse@9..13
+          Pound@9..10 "#"
+          LBracket@10..11 "["
+          NameRef@11..12
+            Ident@11..12 "a"
+          RBracket@12..13 "]"
+        Whitespace@13..14 " "
+        NameRef@14..18
+          Ident@14..18 "test"
+        Whitespace@18..19 " "
+        Name@19..24
+          Ident@19..24 "check"
+        ParamList@24..26
+          LParen@24..25 "("
+          RParen@25..26 ")"
+        Whitespace@26..27 " "
+        BlockExpr@27..32
+          LBrace@27..28 "{"
+          Whitespace@28..29 " "
+          ExprStmt@29..30
+            Literal@29..30
+              IntNumber@29..30 "1"
+          Whitespace@30..31 " "
+          RBrace@31..32 "}"
+      Whitespace@32..33 " "
+      RBrace@33..34 "}"

@@ -1,0 +1,84 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"let defkind Toolchain<T: Toolchain>(name: String, member: Type<T>, body: Thunk<Def<T>>) { body() }\")"
+---
+Root@0..98
+  KindDef@0..98
+    LetKw@0..3 "let"
+    Whitespace@3..4 " "
+    Ident@4..11 "defkind"
+    Whitespace@11..12 " "
+    Name@12..21
+      Ident@12..21 "Toolchain"
+    TypeParamList@21..35
+      Lt@21..22 "<"
+      TypeParam@22..34
+        Name@22..23
+          Ident@22..23 "T"
+        Colon@23..24 ":"
+        Whitespace@24..25 " "
+        NameRef@25..34
+          Ident@25..34 "Toolchain"
+      Gt@34..35 ">"
+    ParamList@35..87
+      LParen@35..36 "("
+      Param@36..48
+        Name@36..40
+          Ident@36..40 "name"
+        TypeAnnotation@40..48
+          Colon@40..41 ":"
+          Whitespace@41..42 " "
+          NameRef@42..48
+            Ident@42..48 "String"
+      Comma@48..49 ","
+      Whitespace@49..50 " "
+      Param@50..65
+        Name@50..56
+          Ident@50..56 "member"
+        TypeAnnotation@56..65
+          Colon@56..57 ":"
+          Whitespace@57..58 " "
+          GenericType@58..65
+            NameRef@58..62
+              Ident@58..62 "Type"
+            Lt@62..63 "<"
+            TypeList@63..64
+              NameRef@63..64
+                Ident@63..64 "T"
+            Gt@64..65 ">"
+      Comma@65..66 ","
+      Whitespace@66..67 " "
+      Param@67..86
+        Name@67..71
+          Ident@67..71 "body"
+        TypeAnnotation@71..86
+          Colon@71..72 ":"
+          Whitespace@72..73 " "
+          GenericType@73..86
+            NameRef@73..78
+              Ident@73..78 "Thunk"
+            Lt@78..79 "<"
+            TypeList@79..85
+              GenericType@79..85
+                NameRef@79..82
+                  Ident@79..82 "Def"
+                Lt@82..83 "<"
+                TypeList@83..84
+                  NameRef@83..84
+                    Ident@83..84 "T"
+                Gt@84..85 ">"
+            Gt@85..86 ">"
+      RParen@86..87 ")"
+    Whitespace@87..88 " "
+    BlockExpr@88..98
+      LBrace@88..89 "{"
+      Whitespace@89..90 " "
+      ExprStmt@90..96
+        CallExpr@90..96
+          NameRef@90..94
+            Ident@90..94 "body"
+          ArgList@94..96
+            LParen@94..95 "("
+            RParen@95..96 ")"
+      Whitespace@96..97 " "
+      RBrace@97..98 "}"

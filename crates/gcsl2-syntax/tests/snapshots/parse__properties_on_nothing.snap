@@ -1,0 +1,25 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"{ #[x] }\")"
+---
+Root@0..8
+  ExprStmt@0..8
+    BlockExpr@0..8
+      LBrace@0..1 "{"
+      Whitespace@1..2 " "
+      PropertyUse@2..6
+        Pound@2..3 "#"
+        LBracket@3..4 "["
+        NameRef@4..5
+          Ident@4..5 "x"
+        RBracket@5..6 "]"
+      Whitespace@6..7 " "
+      RBrace@7..8 "}"
+
+error: these properties are put on nothing
+  ╭▸ input:1:3
+  │
+1 │ { #[x] }
+  │   ━━━━
+  │
+  ╰ note: a property is written before the declaration it is put on

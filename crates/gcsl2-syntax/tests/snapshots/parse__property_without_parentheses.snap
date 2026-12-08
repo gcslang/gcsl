@@ -1,0 +1,27 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"property timeout\\nx = 1\")"
+---
+Root@0..22
+  PropertyDecl@0..16
+    Ident@0..8 "property"
+    Whitespace@8..9 " "
+    Name@9..16
+      Ident@9..16 "timeout"
+  Whitespace@16..17 "\n"
+  Binding@17..22
+    Name@17..18
+      Ident@17..18 "x"
+    Whitespace@18..19 " "
+    Eq@19..20 "="
+    Whitespace@20..21 " "
+    Literal@21..22
+      IntNumber@21..22 "1"
+
+error: expected `(`
+  ╭▸ input:1:17
+  │
+1 │ property timeout
+  │                 ━
+  │
+  ╰ note: a property's parameters are in parentheses, even if it has none

@@ -1,0 +1,15 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"test@boots()\")"
+---
+Root@0..12
+  ExprStmt@0..12
+    CallExpr@0..12
+      KindedName@0..10
+        NameRef@0..4
+          Ident@0..4 "test"
+        At@4..5 "@"
+        Ident@5..10 "boots"
+      ArgList@10..12
+        LParen@10..11 "("
+        RParen@11..12 ")"

@@ -1,0 +1,46 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"test boots(n: Int) -> Int throws Error::Parse { n }\")"
+---
+Root@0..51
+  KindedDef@0..51
+    NameRef@0..4
+      Ident@0..4 "test"
+    Whitespace@4..5 " "
+    Name@5..10
+      Ident@5..10 "boots"
+    ParamList@10..18
+      LParen@10..11 "("
+      Param@11..17
+        Name@11..12
+          Ident@11..12 "n"
+        TypeAnnotation@12..17
+          Colon@12..13 ":"
+          Whitespace@13..14 " "
+          NameRef@14..17
+            Ident@14..17 "Int"
+      RParen@17..18 ")"
+    Whitespace@18..19 " "
+    Arrow@19..21 "->"
+    Whitespace@21..22 " "
+    NameRef@22..25
+      Ident@22..25 "Int"
+    Whitespace@25..26 " "
+    ThrowsClause@26..45
+      Ident@26..32 "throws"
+      Whitespace@32..33 " "
+      Path@33..45
+        NameRef@33..38
+          Ident@33..38 "Error"
+        ColonColon@38..40 "::"
+        NameRef@40..45
+          Ident@40..45 "Parse"
+    Whitespace@45..46 " "
+    BlockExpr@46..51
+      LBrace@46..47 "{"
+      Whitespace@47..48 " "
+      ExprStmt@48..49
+        NameRef@48..49
+          Ident@48..49 "n"
+      Whitespace@49..50 " "
+      RBrace@50..51 "}"

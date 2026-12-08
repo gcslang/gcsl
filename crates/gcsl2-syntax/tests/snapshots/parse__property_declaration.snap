@@ -1,0 +1,21 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"property timeout(seconds: Int)\")"
+---
+Root@0..30
+  PropertyDecl@0..30
+    Ident@0..8 "property"
+    Whitespace@8..9 " "
+    Name@9..16
+      Ident@9..16 "timeout"
+    ParamList@16..30
+      LParen@16..17 "("
+      Param@17..29
+        Name@17..24
+          Ident@17..24 "seconds"
+        TypeAnnotation@24..29
+          Colon@24..25 ":"
+          Whitespace@25..26 " "
+          NameRef@26..29
+            Ident@26..29 "Int"
+      RParen@29..30 ")"

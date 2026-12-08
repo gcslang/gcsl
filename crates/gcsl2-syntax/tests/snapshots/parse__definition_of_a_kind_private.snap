@@ -1,0 +1,25 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"let test boots() { 1 }\")"
+---
+Root@0..22
+  KindedDef@0..22
+    LetKw@0..3 "let"
+    Whitespace@3..4 " "
+    NameRef@4..8
+      Ident@4..8 "test"
+    Whitespace@8..9 " "
+    Name@9..14
+      Ident@9..14 "boots"
+    ParamList@14..16
+      LParen@14..15 "("
+      RParen@15..16 ")"
+    Whitespace@16..17 " "
+    BlockExpr@17..22
+      LBrace@17..18 "{"
+      Whitespace@18..19 " "
+      ExprStmt@19..20
+        Literal@19..20
+          IntNumber@19..20 "1"
+      Whitespace@20..21 " "
+      RBrace@21..22 "}"

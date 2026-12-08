@@ -1,0 +1,31 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"test boots()\\nx = 1\")"
+---
+Root@0..18
+  KindedDef@0..12
+    NameRef@0..4
+      Ident@0..4 "test"
+    Whitespace@4..5 " "
+    Name@5..10
+      Ident@5..10 "boots"
+    ParamList@10..12
+      LParen@10..11 "("
+      RParen@11..12 ")"
+  Whitespace@12..13 "\n"
+  Binding@13..18
+    Name@13..14
+      Ident@13..14 "x"
+    Whitespace@14..15 " "
+    Eq@15..16 "="
+    Whitespace@16..17 " "
+    Literal@17..18
+      IntNumber@17..18 "1"
+
+error: expected `{`
+  ╭▸ input:1:13
+  │
+1 │ test boots()
+  │ ┬───        ━
+  │ │
+  ╰╴a definition needs a body in braces

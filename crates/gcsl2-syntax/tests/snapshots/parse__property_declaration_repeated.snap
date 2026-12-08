@@ -1,0 +1,23 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"property repeated tag(name: String)\")"
+---
+Root@0..35
+  PropertyDecl@0..35
+    Ident@0..8 "property"
+    Whitespace@8..9 " "
+    Ident@9..17 "repeated"
+    Whitespace@17..18 " "
+    Name@18..21
+      Ident@18..21 "tag"
+    ParamList@21..35
+      LParen@21..22 "("
+      Param@22..34
+        Name@22..26
+          Ident@22..26 "name"
+        TypeAnnotation@26..34
+          Colon@26..27 ":"
+          Whitespace@27..28 " "
+          NameRef@28..34
+            Ident@28..34 "String"
+      RParen@34..35 ")"
