@@ -294,6 +294,7 @@ impl State {
                 deepest(source.iter().chain(std::iter::once(object)))
             }
             State::Operation { args, .. } => deepest(args.iter().map(|arg| &arg.0)),
+            State::Rest(making) => making.step.inputs_depth(),
             State::Entry
             | State::Running { .. }
             | State::Suspended { .. }
@@ -413,6 +414,9 @@ pub(crate) enum State {
         object: Lazy,
         span: Span,
     },
+    /// Not computed: the rest of a list, a list itself, which `making`
+    /// finds. See [`crate::rest`].
+    Rest(Box<crate::rest::Making>),
     /// Not issued: the answer of a call of operation `op` with `args`,
     /// written at `place`. See [`crate::operation`].
     Operation {
@@ -484,6 +488,7 @@ impl State {
                 taken.extend(std::mem::take(args).into_iter().map(|arg| arg.0));
             }
             State::Suspended { work, .. } => taken.extend(work.take_next()),
+            State::Rest(making) => taken.extend(making.step.take_inputs()),
             State::Entry
             | State::Running { .. }
             | State::Done
@@ -516,6 +521,7 @@ impl Drop for State {
                 dismantle(std::mem::take(args).into_iter().map(|arg| arg.0).collect());
             }
             State::Suspended { work, .. } => dismantle(work.take_next()),
+            State::Rest(making) => dismantle(making.step.take_inputs()),
             State::Entry
             | State::Running { .. }
             | State::Done
@@ -678,6 +684,17 @@ impl Lazy {
                 inputs,
                 span,
             },
+            context,
+            fails,
+        )
+    }
+
+    /// The rest of a list, which `step` finds when it is first needed,
+    /// reported at `span`. Made in `context`, the context of the code that
+    /// made the list; `fails` says whether finding it can fail.
+    pub(crate) fn rest(step: crate::rest::Step, span: Span, context: Context, fails: bool) -> Self {
+        Self::new(
+            State::Rest(Box::new(crate::rest::Making { step, span })),
             context,
             fails,
         )
@@ -1032,6 +1049,7 @@ impl fmt::Debug for Lazy {
             Ok(State::HostCall { .. }) => f.write_str("Lazy(host call)"),
             Ok(State::Bind { .. }) => f.write_str("Lazy(binding)"),
             Ok(State::Operation { .. }) => f.write_str("Lazy(not issued)"),
+            Ok(State::Rest(_)) => f.write_str("Lazy(rest)"),
             Ok(State::Running { .. }) => f.write_str("Lazy(running)"),
             Ok(State::Suspended { .. }) => f.write_str("Lazy(suspended)"),
             Ok(State::Failed(_)) => f.write_str("Lazy(failed)"),
@@ -1078,6 +1096,7 @@ pub(crate) fn dismantle(mut values: Vec<Lazy>) {
                 values.extend(std::mem::take(args).into_iter().map(|arg| arg.0));
             }
             State::Suspended { work, .. } => values.extend(work.take_next()),
+            State::Rest(making) => values.extend(making.step.take_inputs()),
             State::Entry
             | State::Done
             | State::Running { .. }
@@ -1219,6 +1238,22 @@ pub mod count {
     thread_local! {
         static LIVE: Cell<usize> = const { Cell::new(0) };
         static PEAK: Cell<usize> = const { Cell::new(0) };
+        static CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Counts a call, made when its result was first needed, that this
+    /// thread began computing.
+    pub(crate) fn call_begun() {
+        CALLS.with(|calls| calls.set(calls.get() + 1));
+    }
+
+    /// How many calls made when their results were first needed, such as
+    /// the calls of a list's `filter` test, this thread has begun
+    /// computing. Each lazy value is computed once, so this counts how
+    /// often such work was done, whichever thread did it.
+    #[cfg(feature = "count-cells")]
+    pub fn calls() -> usize {
+        CALLS.with(Cell::get)
     }
 
     pub(super) fn made() {

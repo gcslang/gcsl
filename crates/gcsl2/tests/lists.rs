@@ -5,8 +5,10 @@ use std::sync::Arc;
 
 use gcsl2::diagnostics::{Color, render};
 use gcsl2::{
-    Bindings, Handle, Load, MemoryHost, Options, Sequential, SourceMap, Stop, View, Want, run,
+    Answer, Bindings, Handle, Load, MemoryHost, OperationCall, Options, Sequential, SourceMap,
+    Stop, View, Want, run,
 };
+use gcsl2_runtime::count;
 
 /// The value of `text`, as it is shown. The program must run without any
 /// diagnostic, not even a warning.
@@ -20,6 +22,38 @@ fn value(text: &str) -> String {
             render(&outcome.diagnostics, &sources, Color::Never)
         ),
     }
+}
+
+/// The value of `text`, as it is shown, and how many calls made when
+/// their results were first needed it computed: each test of a `filter`,
+/// each item of a `map` that was needed.
+fn counted(text: &str) -> (String, usize) {
+    // How many times a program is run: more than once under the path
+    // check, which runs it each way it can be checked.
+    let before = count::calls();
+    value("[1].map(x => x + 1)[0]");
+    let runs = count::calls() - before;
+    let before = count::calls();
+    let shown = value(text);
+    let calls = count::calls() - before;
+    assert_eq!(calls % runs, 0, "each run makes the same calls");
+    (shown, calls / runs)
+}
+
+/// The rendered diagnostics for `text`, which must fail.
+fn failure(text: &str) -> String {
+    let mut sources = SourceMap::new();
+    let outcome = run(&mut sources, "input", text);
+    match outcome.value {
+        Some(value) => panic!("`{text}` should fail, but gave {value}"),
+        None => render(&outcome.diagnostics, &sources, Color::Never),
+    }
+}
+
+/// A list of the integers `0..count`, made by a loop, so that its items
+/// are computed and no call is made to make it.
+fn numbers(count: usize) -> String {
+    format!("let xs = for i in 0..{count} {{ i }}\n")
 }
 
 fn load(text: &str) -> gcsl2::Program {
@@ -95,4 +129,334 @@ fn slices_of_slices_read_the_items_of_the_list_they_were_taken_from() {
         ),
         "[[3, 4, 5], 5, [2, 3], [4, 5], []]"
     );
+}
+
+#[test]
+fn a_try_finds_the_length_of_a_list_filtered_by_an_operation_that_can_throw() {
+    let mut bindings = Bindings::new();
+    bindings.function("lists:check", |call: &OperationCall<'_>, n: i64| {
+        if n == 3 {
+            let error = call
+                .program()
+                .make(
+                    "lists:Error::Three",
+                    gcsl2::Value::object([("n", n.into())]),
+                )
+                .unwrap();
+            Answer::Error(error)
+        } else {
+            Answer::Value(gcsl2::Value::Bool(n > 1))
+        }
+    });
+    let loaded = gcsl2::Program::load_text(
+        Load {
+            files: Arc::new(MemoryHost::new()),
+            options: Options::new(),
+            module_name: Some("lists"),
+            jobs: &Sequential,
+            bindings,
+        },
+        "lists.gcsls",
+        "type Error::Three = { n: Int }\nextern fn check(n: Int): Bool throws Error::Three\nys = try [1, 2, 3, 4].filter(check) catch []\nfirst = try [1, 2, 3, 4].filter(check).first() catch none",
+    );
+    assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+    let program = loaded.program.unwrap();
+    let root = request(&program, Want::Complete(program.root()));
+    let shown = <gcsl2::Value as gcsl2::FromGcsl>::from_gcsl(&root).unwrap();
+    assert_eq!(
+        shown.to_string(),
+        "{ check = <fn check>; ys = []; first = 2 }"
+    );
+}
+
+// Section 11 of the language design: a list computes only as much as is
+// asked of it.
+
+#[test]
+fn filter_then_first_tests_items_until_one_passes_and_stops() {
+    let text = numbers(1000) + "xs.filter(x => x > 2).first()";
+    assert_eq!(counted(&text), ("3".into(), 4));
+}
+
+#[test]
+fn a_filter_remembers_its_progress_and_tests_each_item_once() {
+    let text = numbers(1000)
+        + "let ys = xs.filter(x => x % 2 == 0)\n[ys.first(), ys[3], ys.len(), ys.len(), ys[-1], ys == ys]";
+    assert_eq!(counted(&text), ("[0, 6, 500, 500, 998, true]".into(), 1000));
+}
+
+#[test]
+fn the_length_of_a_literal_or_a_map_is_known_with_no_work() {
+    let text = numbers(1000) + "let ys = xs.map(x => x * 2)\n[ys.len(), [1, 2, 3].len(), ys[10]]";
+    // Only the item asked for is computed.
+    assert_eq!(counted(&text), ("[1000, 3, 20]".into(), 1));
+}
+
+#[test]
+fn skip_take_chunk_and_windows_of_a_known_length_compute_no_item() {
+    let text = numbers(10)
+        + "let ys = xs.map(x => x * 2)\n[ys.skip(2).take(3).len(), ys.chunk(3).len(), ys.windows(4).len(), ys.chunk(3)[3].len()]";
+    assert_eq!(counted(&text), ("[3, 4, 7, 1]".into(), 0));
+}
+
+#[test]
+fn skip_take_chunk_and_windows_give_what_they_say() {
+    assert_eq!(
+        value(
+            "let xs = [1, 2, 3, 4, 5]\nlet ys = xs.filter(x => x > 0)\n[xs.skip(2), xs.take(2), xs.skip(9), xs.take(-1), xs.chunk(2), xs.windows(2), xs.windows(6), ys.skip(2), ys.take(2), ys.skip(9), ys.chunk(2), ys.windows(2), ys.windows(6)]"
+        ),
+        "[[3, 4, 5], [1, 2], [], [], [[1, 2], [3, 4], [5]], [[1, 2], [2, 3], [3, 4], [4, 5]], [], [3, 4, 5], [1, 2], [], [[1, 2], [3, 4], [5]], [[1, 2], [2, 3], [3, 4], [4, 5]], []]"
+    );
+    assert!(failure("[1, 2].chunk(0)").contains("expected at least one item"));
+    assert!(failure("[1, 2].windows(0)").contains("expected at least one item"));
+}
+
+#[test]
+fn methods_on_a_filter_result_reach_only_as_far_as_they_need() {
+    let cases = [
+        // `take` and `skip` reach as far as they give.
+        ("xs.filter(x => x > 0).take(2).len()", "2", 3),
+        ("xs.filter(x => x > 0).skip(2).first()", "3", 4),
+        ("xs.filter(x => x > 0).chunk(2).first()", "[1, 2]", 3),
+        ("xs.filter(x => x > 0).windows(3).first()", "[1, 2, 3]", 4),
+        // A map of a filter maps what the filter has found.
+        ("xs.filter(x => x > 0).map(x => x * 10).first()", "10", 3),
+        (
+            "xs.filter(x => x > 0).filter(x => x % 5 == 0).first()",
+            "5",
+            11,
+        ),
+        ("xs.filter(x => x > 0).toList().first()", "1", 2),
+    ];
+    for (expression, shown, calls) in cases {
+        let text = numbers(1000) + expression;
+        assert_eq!(counted(&text), (shown.into(), calls), "{expression}");
+    }
+}
+
+#[test]
+fn reading_a_filter_result_reaches_only_as_far_as_it_reads() {
+    let cases = [
+        ("ys[2]", "4", 5),
+        ("ys[1..3]", "[2, 4]", 5),
+        ("ys[2..].first()", "4", 5),
+        ("[...ys, -1].first()", "0", 1),
+        ("[-1, ...ys][1]", "0", 1),
+        ("(ys + [-1]).first()", "0", 1),
+        ("([-1] + ys)[1]", "0", 1),
+        ("4 in ys", "true", 5),
+        ("for y in ys { if y > 3 { break }; y }", "[0, 2]", 5),
+        ("ys.next() is None", "false", 1),
+        ("ys == []", "false", 1),
+    ];
+    for (expression, shown, calls) in cases {
+        let text = numbers(1000) + "let ys = xs.filter(x => x % 2 == 0)\n" + expression;
+        assert_eq!(counted(&text), (shown.into(), calls), "{expression}");
+    }
+}
+
+#[test]
+fn patterns_reach_a_list_only_as_far_as_their_items() {
+    let text = numbers(1000)
+        + "let ys = xs.filter(x => x % 2 == 0)\nlet [a, b, ...rest] = ys\n[a, b, rest.first()]";
+    assert_eq!(counted(&text), ("[0, 2, 4]".into(), 5));
+    let matched = numbers(1000)
+        + "let ys = xs.filter(x => x % 2 == 0)\nmatch ys { [Int, Int] => \"two\"; else => \"more\" }";
+    assert_eq!(counted(&matched), ("\"more\"".into(), 5));
+}
+
+#[test]
+fn equality_compares_lengths_first() {
+    // The lengths differ, so no item is compared.
+    assert_eq!(
+        value(
+            "fn boom(): Int { throw \"boom\" }\nlet ys = [1, 2, 3].filter(x => x > 0)\n[[boom(), 9] == ys, ys == [boom(), 2, 3, 4], ys != [1, 2], ys == [1, 2, 3], [1, 2, 3] == ys, ys == ys.filter(x => x < 9)]"
+        ),
+        "[false, false, true, true, true, true]"
+    );
+    // A list whose length is known is not reached past.
+    let text = numbers(1000) + "xs.filter(x => x > 0) == [1, 2]";
+    assert_eq!(counted(&text), ("false".into(), 4));
+}
+
+#[test]
+fn a_whole_list_is_shown() {
+    assert_eq!(
+        value(
+            "[[1, 2, 3, 4].filter(x => x % 2 == 0), [1, 2].map(x => [x]), [1].filter(x => x > 5)]"
+        ),
+        "[[2, 4], [[1], [2]], []]"
+    );
+}
+
+#[test]
+fn a_failure_in_the_middle_fails_the_list_from_there_on() {
+    let check = "fn check(n: Int): Bool {\n    if n == 3 { throw \"three\" }\n    n > 1\n}\nlet ys = [1, 2, 3, 4].filter(check)\n";
+    assert_eq!(
+        value(&format!("{check}[ys.first(), ys[0], ys.take(1)]")),
+        "[2, 2, [2]]"
+    );
+    for expression in ["ys.len()", "ys[1]", "ys == [2, 4]", "4 in ys", "ys"] {
+        let shown = failure(&format!("{check}{expression}"));
+        assert!(shown.contains("error: three"), "{expression}: {shown}");
+    }
+    // A `try` around a read does not catch it: the list was made outside.
+    let shown = failure(&format!("{check}try ys.len() catch 0"));
+    assert!(shown.contains("error: three"), "{shown}");
+}
+
+#[test]
+fn a_try_finds_the_length_of_a_list_it_made_that_can_fail() {
+    let check = "fn check(n: Int): Bool {\n    if n == 3 { throw \"three\" }\n    n > 1\n}\n";
+    assert_eq!(
+        value(&format!(
+            "{check}let ys = try [1, 2, 3, 4].filter(check) catch []\nlet first = try [1, 2, 3, 4].filter(check).first() catch none\nlet zs = try [1, 2, 3, 4].map(x => if x == 3 {{ throw \"three\" }} else {{ x }}) catch []\n[ys, first, zs]"
+        )),
+        "[[], 2, []]"
+    );
+    // A lambda checked at each call runs an instance of itself, whose
+    // body is marked as able to fail.
+    assert_eq!(
+        value(
+            "let check = n => if n == 3 { throw \"three\" } else { n > 1 }\nlet ys = try [1, 2, 3, 4].filter(check) catch []\nys"
+        ),
+        "[]"
+    );
+}
+
+#[test]
+fn a_map_fails_only_in_the_items_that_fail() {
+    let text = "let ys = [1, 2, 3].map(x => if x == 2 { throw \"two\" } else { x })\n[ys.len(), ys[0], ys[2]]";
+    assert_eq!(value(text), "[3, 1, 3]");
+    assert!(
+        failure("let ys = [1, 2, 3].map(x => if x == 2 { throw \"two\" } else { x })\nys[1]")
+            .contains("error: two")
+    );
+}
+
+#[test]
+fn a_type_test_reaches_a_list_as_far_as_it_tests() {
+    assert_eq!(
+        value(
+            "let ys: Any = [1, 2, 3].filter(x => x > 1)\nlet zs: Any = [1, \"a\"].filter(x => x != 2)\n[ys is [Int, Int], ys is [Int], ys is [Int, Int, Int], zs is [Int, String], zs is [Int, Int]]"
+        ),
+        "[true, false, false, true, false]"
+    );
+}
+
+#[test]
+fn a_conversion_converts_the_items_a_list_finds() {
+    assert_eq!(
+        value("let ys: List<Float> = [1, 2, 3].filter(x => x > 1)\nys"),
+        "[2.0, 3.0]"
+    );
+}
+
+#[test]
+fn chains_of_methods_take_time_in_proportion_to_their_length() {
+    // Quadratic in the length would take minutes here.
+    let text = numbers(20_000)
+        + "let ys = xs.filter(x => x % 2 == 0).map(x => x + 1).filter(x => x % 3 == 0)\n[ys.len(), ys[-1], ys.skip(100).take(2)]";
+    assert_eq!(value(&text), "[3333, 19995, [603, 609]]");
+}
+
+#[test]
+fn a_long_chain_of_lazy_lists_is_computed_and_dropped_without_recursing() {
+    let text = numbers(10)
+        + "let mut ys = xs\nfor _ in 0..20000 { ys := ys.filter(x => x > 0) }\n[ys.first(), ys.len()]";
+    assert_eq!(value(&text), "[1, 9]");
+}
+
+#[test]
+fn spreading_an_iterator_pulls_its_items_as_they_are_needed() {
+    let naturals = "type Naturals = distinct Int\nimpl Iterator<Int> for Naturals { fn next(): [Int, Iterator<Int>]? { [(this: Int), Naturals{ (this: Int) + 1 }] } }\n";
+    assert_eq!(
+        value(&format!(
+            "{naturals}let all = [...Naturals{{ 0 }}]\n[all.first(), all.take(3), all[10]]"
+        )),
+        "[0, [0, 1, 2], 10]"
+    );
+}
+
+#[test]
+fn a_lambda_that_changes_bindings_cannot_be_given_to_filter_or_map() {
+    let shown = failure(
+        "let mut seen = 0\nlet big = [1, 2, 3].filter(x => { seen += 1; x > 2 })\n[big.first(), seen]",
+    );
+    assert!(
+        shown.contains("cannot be given to a method that makes a lazy list"),
+        "{shown}"
+    );
+    let shown = failure("let big = [1, 2, 3].map(x => print(x))\nbig");
+    assert!(shown.contains("an unordered callable is wanted"), "{shown}");
+}
+
+#[test]
+fn looking_at_a_list_finds_its_length_and_identity() {
+    let program = load("xs = [1 + 2, 4 + 5, 6, 7]\nfound = xs.filter(x => x > 0)\ncopy = [...xs]");
+    let root = request(&program, Want::Look(program.root()));
+    let Some(View::Object(fields)) = root.view() else {
+        panic!("an object")
+    };
+    let found = fields[1].1.clone();
+    let made = found.identity();
+    let looked = request(&program, Want::Look(found.clone()));
+    let Some(View::List(items)) = looked.view() else {
+        panic!("a list whose length was found")
+    };
+    assert_eq!(items.len(), 4);
+    assert_eq!(made, found.identity(), "its made identity does not change");
+    let copy = request(&program, Want::Look(fields[2].1.clone()));
+    assert_eq!(found.contents_identity(), copy.contents_identity());
+}
+
+#[test]
+fn threads_sharing_a_graph_test_each_item_once() {
+    const THREADS: usize = 12;
+    const ITEMS: usize = 2000;
+    let program = load(&format!(
+        "xs = for i in 0..{ITEMS} {{ i }}\nys = xs.filter(x => x % 3 == 0)\nfirst = ys.first()"
+    ));
+    let root = request(&program, Want::Look(program.root()));
+    let Some(View::Object(fields)) = root.view() else {
+        panic!("an object")
+    };
+    let ys = fields[1].1.clone();
+    let barrier = std::sync::Barrier::new(THREADS);
+    let counts: Vec<usize> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..THREADS)
+            .map(|index| {
+                let (program, ys, barrier) = (&program, ys.clone(), &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    let before = count::calls();
+                    // Some threads look at the first item first, others
+                    // ask for the whole list at once.
+                    if index % 2 == 0 {
+                        let first = fields_first(program);
+                        assert_eq!(first, "0");
+                    }
+                    let whole = request(program, Want::Complete(ys));
+                    let Some(View::List(items)) = whole.view() else {
+                        panic!("a list")
+                    };
+                    assert_eq!(items.len(), ITEMS.div_ceil(3));
+                    count::calls() - before
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect()
+    });
+    assert_eq!(counts.iter().sum::<usize>(), ITEMS, "{counts:?}");
+}
+
+/// The value of the field `first` of `program`, computed.
+fn fields_first(program: &gcsl2::Program) -> String {
+    let first = fields(program)[2].clone();
+    <gcsl2::Value as gcsl2::FromGcsl>::from_gcsl(&request(program, Want::Complete(first)))
+        .unwrap()
+        .to_string()
 }

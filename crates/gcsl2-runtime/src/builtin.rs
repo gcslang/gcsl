@@ -53,11 +53,33 @@ primitives! {
     HasOwnToString: "hasOwnToString"(Any) -> Bool, &[], |args| {
         Ok(Value::Bool(args[0].marks().next().is_none()))
     };
-    /// The number of items in a list.
+    /// The number of items in a list, whose end the machine reaches
+    /// first.
     ListLength: "listLength"(list(Any)) -> IntType, &[], |args| {
         let Value::List(items) = args[0].plain_ref() else { unreachable!("a list") };
-        Ok(length(items.len()))
+        Ok(length(items.len().expect("the machine reaches a list's end first")))
     };
+    /// A list of a call of the function for each item, each made when it
+    /// is needed: a list's `map`. Run by the machine, as the other list
+    /// primitives are: they make lazy values.
+    ListMap: "map"(list(Any), RtType::AnyCallable) -> list(Any), &[], by_machine;
+    /// The items that pass the test, each tested when the list is reached
+    /// as far as it: a list's `filter`.
+    ListFilter: "filter"(list(Any), RtType::AnyCallable) -> list(Any), &[], by_machine;
+    /// The items after the first `count`.
+    ListSkip: "listSkip"(list(Any), IntType) -> list(Any), &[], by_machine;
+    /// The first `count` items, or fewer.
+    ListTake: "listTake"(list(Any), IntType) -> list(Any), &[], by_machine;
+    /// Lists of `size` items, one after another, the last perhaps shorter.
+    ListChunk: "listChunk"(list(Any), IntType) -> list(list(Any)), &[], by_machine;
+    /// Every run of `size` neighbouring items.
+    ListWindows: "listWindows"(list(Any), IntType) -> list(list(Any)), &[], by_machine;
+    /// The first item and a list of the rest, or `none` for an empty list.
+    ListNext: "listNext"(list(Any)) -> optional(RtType::Tuple([Any, list(Any)].into())),
+        &[], by_machine;
+    /// The items an iterator gives, pulled as the list is reached: the
+    /// function gives the next item and the rest, or `none`.
+    ListPulled: "listPulled"(Any, RtType::AnyCallable) -> list(Any), &[], by_machine;
     /// The number of code points in a string.
     StringLength: "stringLength"(StringType) -> IntType, &[], |args| {
         Ok(length(string(&args[0]).chars().count()))
@@ -130,7 +152,28 @@ primitives! {
     };
 }
 
+/// What a primitive the machine runs itself has in place of a function.
+fn by_machine(_: &[Value]) -> Answer {
+    unreachable!("the machine runs the list primitives itself")
+}
+
 impl Builtin {
+    /// Whether the machine runs it itself, since it makes lazy values: the
+    /// list primitives.
+    pub(crate) fn is_run_by_machine(self) -> bool {
+        matches!(
+            self,
+            Builtin::ListMap
+                | Builtin::ListFilter
+                | Builtin::ListSkip
+                | Builtin::ListTake
+                | Builtin::ListChunk
+                | Builtin::ListWindows
+                | Builtin::ListNext
+                | Builtin::ListPulled
+        )
+    }
+
     fn primitive(self) -> &'static Primitive {
         &PRIMITIVES[self as usize]
     }

@@ -752,7 +752,7 @@ impl Index<Range, String> for String {
 impl<T> Iterator<T> for List<T> {
     # Gives the first item and the rest of the list, or `none` if it is
     # empty.
-    fn next(): [T, Iterator<T>]? { if this.len() == 0 { none } else { [this[0], this[1..]] } }
+    fn next(): [T, Iterator<T>]? { listNext(this) }
 }
 
 impl Iterator<Int> for Range {
@@ -800,7 +800,7 @@ let fn pullStream(stream: Stream<Any>) -> Any? { stream.next() }
 
 # What a spread of an iterable into a list makes the list of its items
 # with.
-let fn collectItems(items: Iterable<Any>): List<Any> { for item in items { item } }
+let fn collectItems(items: Iterable<Any>): List<Any> { listPulled(items.iterate(), pullNext) }
 
 # What `==` compares two values of a type that says what it is compared by
 # by.
@@ -817,4 +817,56 @@ impl Error for Error::EqualityLoop {
     fn message(): String {
         "comparing two values of {this.name} led back to a value of {this.name}"
     }
+}
+
+let extern "builtin" fn listSkip<T>(list: List<T>, count: Int): List<T>
+let extern "builtin" fn listTake<T>(list: List<T>, count: Int): List<T>
+let extern "builtin" fn listChunk<T>(list: List<T>, size: Int): List<List<T>>
+let extern "builtin" fn listWindows<T>(list: List<T>, size: Int): List<List<T>>
+let extern "builtin" fn listNext<T>(list: List<T>): [T, List<T>]?
+let extern "builtin" fn listPulled<T>(iterator: Any, pull: (Iterator<T>): [T, Iterator<T>]?): List<T>
+
+# A list computes only as much as is asked of it: these methods give lists
+# whose items, and whose length, are found as they are needed. The list
+# keeps a callable given to `map` or `filter`, to call as its items are
+# needed, so a lambda that changes its caller's bindings cannot be given.
+impl<T> List<T> {
+    # Gives a list of `f` of each item. Its length is the list's, and each
+    # item is computed when it is needed.
+    extern "builtin" fn map<U>(f: (T): U): List<U>
+
+    # Gives the items that pass `test`. Each item is tested at most once,
+    # when the list is needed as far as it.
+    extern "builtin" fn filter(test: (T): Bool): List<T>
+
+    # Gives the first item, or `none` if there are none.
+    fn first(): T? {
+        let step = listNext(this)
+        if step is None { none } else { step[0] }
+    }
+
+    # Gives the items after the first `count`.
+    fn skip(count: Int): List<T> { listSkip(this, count) }
+
+    # Gives the first `count` items, or fewer.
+    fn take(count: Int): List<T> { listTake(this, count) }
+
+    # Gives lists of `size` items, in order. The last can be shorter.
+    fn chunk(size: Int): List<List<T>> throws Error::InvalidArgument {
+        if size < 1 {
+            throw Error::InvalidArgument{ parameter = "size"; reason = "expected at least one item" }
+        }
+        listChunk(this, size)
+    }
+
+    # Gives every run of `size` neighbouring items.
+    fn windows(size: Int): List<List<T>> throws Error::InvalidArgument {
+        if size < 1 {
+            throw Error::InvalidArgument{ parameter = "size"; reason = "expected at least one item" }
+        }
+        listWindows(this, size)
+    }
+
+    # Gives the list itself.
+    fn toList(): List<T> { this }
 }

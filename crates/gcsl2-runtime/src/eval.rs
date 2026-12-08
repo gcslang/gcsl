@@ -91,6 +91,8 @@
 //! and if one of them fails, that failure is the one caught, or the run's:
 //! the step was written first. An abort waits for nothing.
 
+mod lists;
+
 use std::cmp::Ordering;
 use std::sync::{Arc, Weak};
 
@@ -111,7 +113,9 @@ use crate::operation::{
     CallId, CallKey, Given, LazyValue, Line, Need, Pending, RawAnswer, RawCall, RawDemand, Settle,
 };
 use crate::types::{RtType, TypeDefKind};
-use crate::value::{FieldName, Function, List, MarkId, Marked, Object, Range, Shape, Value};
+use crate::value::{
+    Cursor, FieldName, Function, List, MarkId, Marked, Next, Object, Range, Shape, Value,
+};
 
 /// Evaluates `program`, and computes its value in full: every field of an
 /// object it gives, however deeply nested, is computed before it returns.
@@ -248,8 +252,20 @@ enum Task {
     /// Compute a lazy value one level, for what computing it does, and
     /// take it off again: an argument its host needs looked at, or a step
     /// of ordered code set aside, which a `try` or a run waits for. The
-    /// code at the span, if one is given, needed it.
-    Look(Lazy, Option<Span>),
+    /// code at the span, if one is given, needed it. If the `bool` says,
+    /// as for a host's look, a list's length is found too: looking at a
+    /// list includes how many items it has.
+    Look(Lazy, Option<Span>, bool),
+    /// Find the length of the list on the top of the value stack, if it is
+    /// a list whose length is not known, leaving it there.
+    Finish,
+    /// Move the cursor to the position, or to the end of its list if that
+    /// is sooner, computing the rests on the way and no item.
+    Reach(Box<Cursor>, usize),
+    /// Go on computing a list's rest: see [`crate::rest`].
+    Rest(Box<lists::RestWork>),
+    /// Go on finding two lists' lengths, to compare them.
+    EqualLengths(Box<lists::EqualLengths>),
     /// Compute a node that is a step of a block, not its value: the block
     /// does not use what it gives. A step that reads a slot is a step of
     /// ordered code the strand can run ahead of: see "Ordered calls" in
@@ -537,8 +553,9 @@ enum Items {
     /// Nothing, forever: a `while` loop, which only a `Stop` exit ends.
     Nothing,
     List {
-        list: List,
-        next: usize,
+        /// The next item: a position in the list, which reaches a rest
+        /// only when the loop does.
+        cursor: Cursor,
         positions: bool,
     },
     Range {
@@ -574,19 +591,19 @@ enum Items {
 
 impl Items {
     /// The inputs the next iteration is given for its item, if there is a
-    /// next iteration.
-    fn next(&mut self, program: &Program) -> Option<Vec<Lazy>> {
-        match self {
+    /// next iteration, or the rest of a list to compute before it is known.
+    fn next(&mut self, program: &Program) -> Result<Option<Vec<Lazy>>, Lazy> {
+        Ok(match self {
             Items::Nothing => Some(Vec::new()),
-            Items::List {
-                list,
-                next,
-                positions,
-            } => {
-                let item = list.items().get(*next)?.clone();
+            Items::List { cursor, positions } => {
+                let position = cursor.position();
+                let item = match cursor.next() {
+                    Next::Item(item) => item,
+                    Next::End => return Ok(None),
+                    Next::Need(rest) => return Err(rest),
+                };
                 let position =
-                    Int::from(i64::try_from(*next).expect("lists are shorter than 2 ** 63"));
-                *next += 1;
+                    Int::from(i64::try_from(position).expect("lists are shorter than 2 ** 63"));
                 Some(if *positions {
                     vec![Lazy::done(Value::Int(position)), item]
                 } else {
@@ -604,7 +621,7 @@ impl Items {
                     *next < *end
                 };
                 if !more {
-                    return None;
+                    return Ok(None);
                 }
                 let value = next.clone();
                 match next.add(&Int::from(1)) {
@@ -618,12 +635,16 @@ impl Items {
                 Some(vec![Lazy::done(Value::Int(value))])
             }
             Items::String { text, offset } => {
-                let c = text[*offset..].chars().next()?;
+                let Some(c) = text[*offset..].chars().next() else {
+                    return Ok(None);
+                };
                 *offset += c.len_utf8();
                 Some(vec![Lazy::done(Value::String(c.to_string().into()))])
             }
             Items::Object { object, next, keys } => loop {
-                let field = object.fields().get(*next)?.clone();
+                let Some(field) = object.fields().get(*next).cloned() else {
+                    return Ok(None);
+                };
                 let key = &object.shape().fields()[*next].key;
                 *next += 1;
                 if keys.as_ref().is_none_or(|keys| finds(program, keys, key)) {
@@ -631,7 +652,7 @@ impl Items {
                 }
             },
             Items::Pull { .. } => unreachable!("a pulled item is pulled by a call"),
-        }
+        })
     }
 }
 
@@ -684,9 +705,8 @@ struct Projection {
 
 /// The fields of the items of a list a block spreads, merged.
 struct Merge {
-    items: List,
     /// The item to add next.
-    index: usize,
+    items: Cursor,
     names: Vec<FieldName>,
     fields: Vec<Lazy>,
 }
@@ -694,8 +714,8 @@ struct Merge {
 /// A search for a value among a list's items.
 struct Contains {
     needle: Lazy,
-    items: List,
-    index: usize,
+    /// The item to look at next.
+    items: Cursor,
     /// Whether to push the opposite of the answer, as for `not in`.
     negate: bool,
     /// How items of types that say what they are compared by are
@@ -747,7 +767,7 @@ impl Strand {
                 },
                 Task::Force(value)
                 | Task::Resume(value, ..)
-                | Task::Look(value, _)
+                | Task::Look(value, ..)
                 | Task::CompleteLazy(value)
                 | Task::Prepare(value, _) => values.push(value.clone()),
                 Task::EndEntry(steps) => steps.dependencies(values),
@@ -837,6 +857,14 @@ impl Strand {
             context: None,
             entry: Weak::new(),
         }
+    }
+
+    /// A strand that computes a value a host asked to look at: its own
+    /// value, which for a list includes how many items it has.
+    pub(crate) fn looking(needed: Needed) -> Self {
+        let mut strand = Self::needing(needed);
+        strand.tasks.insert(0, Task::Finish);
+        strand
     }
 
     /// A strand that computes a value another strand certainly needs, as
@@ -937,7 +965,7 @@ fn marks(tasks: &[Task]) -> impl Iterator<Item = Mark> + '_ {
         | Task::Resume(_, Some(span), _) => Some(Mark::Step(TraceStep::Value(*span))),
         Task::Return(span) => Some(Mark::Step(TraceStep::Call(*span))),
         Task::CompleteLazy(lazy) => Some(Mark::Needed(lazy.clone(), Need::Complete, None)),
-        Task::Look(lazy, need) => Some(Mark::Needed(lazy.clone(), Need::Look, *need)),
+        Task::Look(lazy, need, _) => Some(Mark::Needed(lazy.clone(), Need::Look, *need)),
         Task::Prepare(lazy, parts) => Some(Mark::Needed(lazy.clone(), Need::Parts(parts), None)),
         Task::EndEntry(entry) => Some(Mark::Awaits(Awaiter::Entry(entry.clone()))),
         Task::TryEnd(frame) => Some(Mark::Awaits(Awaiter::Try(frame.activation.clone()))),
@@ -951,7 +979,7 @@ fn marks(tasks: &[Task]) -> impl Iterator<Item = Mark> + '_ {
 fn prepare(lazy: Lazy, need: Need) -> Option<Task> {
     match need {
         Need::Lazy => None,
-        Need::Look => Some(Task::Look(lazy, None)),
+        Need::Look => Some(Task::Look(lazy, None, true)),
         Need::Complete => Some(Task::CompleteLazy(lazy)),
         Need::Parts(parts) => Some(Task::Prepare(lazy, parts)),
     }
@@ -1180,7 +1208,7 @@ impl<'p> Machine<'p> {
                 if let Some((step, need, awaiter)) = self.overtaken(&demand) {
                     let values = self.values.len();
                     self.tasks.push(Task::Overtaking { awaiter, values });
-                    self.tasks.push(Task::Look(step, need));
+                    self.tasks.push(Task::Look(step, need, false));
                     continue;
                 }
                 // Found before cutting, which puts the tasks of each value's
@@ -1391,7 +1419,7 @@ impl<'p> Machine<'p> {
             steps
                 .into_iter()
                 .rev()
-                .map(|(step, need)| Task::Look(step, need)),
+                .map(|(step, need)| Task::Look(step, need, false)),
         );
     }
 
@@ -1460,6 +1488,9 @@ impl<'p> Machine<'p> {
         match task {
             Task::Eval(id) => self.eval(id),
             Task::Apply(id) => {
+                if self.apply_waits(id) {
+                    return Ok(());
+                }
                 let value = self.apply(id)?;
                 self.values.push(value);
             }
@@ -1542,6 +1573,17 @@ impl<'p> Machine<'p> {
                 self.calls -= 1;
             }
             Task::Convert(coercion, span) => {
+                // A list converted to a tuple, or to a union that has one,
+                // has its length found first, which chooses the tuple.
+                if let Some(Value::List(list)) = self.values.last().map(Value::plain_ref)
+                    && list.finished().is_none()
+                    && lists::converts_to_tuple(self.program, &coercion)
+                {
+                    let cursor = Box::new(Cursor::new(list));
+                    self.tasks.push(Task::Convert(coercion, span));
+                    self.tasks.push(Task::Reach(cursor, usize::MAX));
+                    return Ok(());
+                }
                 let value = self.pop();
                 let value = convert(self.program, &coercion, value, span, &self.context)?;
                 self.values.push(value);
@@ -1598,8 +1640,7 @@ impl<'p> Machine<'p> {
                 let by = tests.map(|tests| self.projection(tests, span));
                 self.tasks.push(Task::ContainsNext(Contains {
                     needle,
-                    items,
-                    index: 0,
+                    items: Cursor::new(&items),
                     negate,
                     by,
                 }));
@@ -1611,14 +1652,12 @@ impl<'p> Machine<'p> {
                         return Ok(());
                     }
                     Value::List(items) => Merge {
-                        items,
-                        index: 0,
+                        items: Cursor::new(&items),
                         names: Vec::new(),
                         fields: Vec::new(),
                     },
                     Value::None => Merge {
-                        items: List::new(Vec::new()),
-                        index: 0,
+                        items: Cursor::new(&List::new(Vec::new())),
                         names: Vec::new(),
                         fields: Vec::new(),
                     },
@@ -1626,15 +1665,20 @@ impl<'p> Machine<'p> {
                 };
                 self.tasks.push(Task::SpreadNext(merge));
             }
-            Task::SpreadNext(merge) => match merge.items.items().get(merge.index).cloned() {
-                Some(item) => {
+            Task::SpreadNext(mut merge) => match merge.items.next() {
+                Next::Item(item) => {
                     self.tasks.push(Task::SpreadStep(merge));
                     self.force_later(item);
                 }
-                None => self.values.push(Value::Object(Object::new(
+                Next::End => self.values.push(Value::Object(Object::new(
                     Arc::new(Shape::new(merge.names)),
                     merge.fields.into_boxed_slice(),
                 ))),
+                Next::Need(rest) => {
+                    self.tasks.push(Task::SpreadNext(merge));
+                    self.tasks.push(Task::Discard);
+                    self.force(&rest);
+                }
             },
             Task::SpreadStep(mut merge) => {
                 let Value::Object(item) = self.pop().plain() else {
@@ -1649,13 +1693,21 @@ impl<'p> Machine<'p> {
                         }
                     }
                 }
-                merge.index += 1;
                 self.tasks.push(Task::SpreadNext(merge));
             }
-            Task::ContainsNext(contains) => {
-                let Some(item) = contains.items.items().get(contains.index).cloned() else {
-                    self.values.push(Value::Bool(contains.negate));
-                    return Ok(());
+            Task::ContainsNext(mut contains) => {
+                let item = match contains.items.next() {
+                    Next::Item(item) => item,
+                    Next::End => {
+                        self.values.push(Value::Bool(contains.negate));
+                        return Ok(());
+                    }
+                    Next::Need(rest) => {
+                        self.tasks.push(Task::ContainsNext(contains));
+                        self.tasks.push(Task::Discard);
+                        self.force(&rest);
+                        return Ok(());
+                    }
                 };
                 let pair = (contains.needle.clone(), item);
                 let by = contains.by.clone();
@@ -1687,11 +1739,10 @@ impl<'p> Machine<'p> {
                 self.values.push(Value::String(text.into()));
             }
             Task::LoopExit(looping, slots) => self.loop_exit(looping, &slots),
-            Task::ContainsCheck(mut contains) => {
+            Task::ContainsCheck(contains) => {
                 if boolean(self.pop()) {
                     self.values.push(Value::Bool(!contains.negate));
                 } else {
-                    contains.index += 1;
                     self.tasks.push(Task::ContainsNext(contains));
                 }
             }
@@ -1826,11 +1877,14 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::CompleteValue(value.clone()));
             }
             Task::CompleteValue(value) => {
-                let parts = match value.plain_ref() {
-                    Value::Object(object) => object.fields(),
-                    Value::List(list) => list.items(),
-                    _ => &[],
+                // A list's rest is a part, computed in full after its
+                // known items.
+                let (parts, rest) = match value.plain_ref() {
+                    Value::Object(object) => (object.fields(), None),
+                    Value::List(list) => (list.known(), list.rest()),
+                    _ => (&[][..], None),
                 };
+                self.tasks.extend(rest.cloned().map(Task::CompleteLazy));
                 self.tasks
                     .extend(parts.iter().rev().cloned().map(Task::CompleteLazy));
             }
@@ -1849,11 +1903,15 @@ impl<'p> Machine<'p> {
                     .last()
                     .expect("the container was computed")
                     .plain_ref();
-                let parts = match value {
-                    Value::List(list) => list.items(),
-                    Value::Object(object) => object.fields(),
-                    _ => &[],
+                // A list's rest is the same container, continued, so it is
+                // prepared as the list is.
+                let (parts, rest) = match value {
+                    Value::List(list) => (list.known(), list.rest()),
+                    Value::Object(object) => (object.fields(), None),
+                    _ => (&[][..], None),
                 };
+                let rest = rest.cloned().map(|rest| Task::Prepare(rest, need));
+                self.tasks.extend(rest);
                 self.tasks.extend(
                     parts
                         .iter()
@@ -1862,10 +1920,31 @@ impl<'p> Machine<'p> {
                         .filter_map(|part| prepare(part, *need)),
                 );
             }
-            Task::Look(lazy, need) => {
+            Task::Look(lazy, need, finish) => {
                 self.tasks.push(Task::Discard);
+                if finish {
+                    self.tasks.push(Task::Finish);
+                }
                 self.force_at(&lazy, need);
             }
+            Task::Finish => {
+                let value = self.values.last().expect("a value was computed");
+                if let Value::List(list) = value.plain_ref()
+                    && list.finished().is_none()
+                {
+                    let cursor = Box::new(Cursor::new(list));
+                    self.tasks.push(Task::Reach(cursor, usize::MAX));
+                }
+            }
+            Task::Reach(mut cursor, target) => {
+                if let Err(rest) = cursor.reach(target) {
+                    self.tasks.push(Task::Reach(cursor, target));
+                    self.tasks.push(Task::Discard);
+                    self.force(&rest);
+                }
+            }
+            Task::Rest(work) => self.rest_step(work),
+            Task::EqualLengths(work) => self.equal_lengths(work),
             Task::CompletePopped => {
                 let value = self.pop();
                 self.tasks.push(Task::CompleteValue(value));
@@ -1878,11 +1957,16 @@ impl<'p> Machine<'p> {
                     .push(Task::SettleValue(activation, value.clone()));
             }
             Task::SettleValue(activation, value) => {
-                let parts = match value.plain_ref() {
-                    Value::Object(object) => object.fields(),
-                    Value::List(list) => list.items(),
-                    _ => &[],
+                // A list's rest is a part, settled after its known items:
+                // a `try` that made a list whose length can fail finds its
+                // length before it chooses a side.
+                let (parts, rest) = match value.plain_ref() {
+                    Value::Object(object) => (object.fields(), None),
+                    Value::List(list) => (list.known(), list.rest()),
+                    _ => (&[][..], None),
                 };
+                self.tasks
+                    .extend(rest.map(|lazy| Task::SettleLazy(activation.clone(), lazy.clone())));
                 self.tasks.extend(
                     parts
                         .iter()
@@ -1969,7 +2053,7 @@ impl<'p> Machine<'p> {
                         pending.push(marked.value.clone());
                     }
                 }
-                Value::List(list) => pending.extend(list.items().iter().filter_map(Lazy::value)),
+                Value::List(list) => pending.extend(list.parts().filter_map(Lazy::value)),
                 Value::Object(object) => {
                     pending.extend(object.fields().iter().filter_map(Lazy::value));
                 }
@@ -2087,21 +2171,30 @@ impl<'p> Machine<'p> {
                     false
                 }
             }
-            (Value::List(left), Value::List(right)) => {
-                if left.len() == right.len() {
-                    // The first items are compared first.
-                    equal.pairs.extend(
-                        left.items()
-                            .iter()
-                            .cloned()
-                            .zip(right.items().iter().cloned())
-                            .rev(),
-                    );
-                    true
-                } else {
-                    false
+            (Value::List(left), Value::List(right)) => match (left.finished(), right.finished()) {
+                (Some(left), Some(right)) => {
+                    if left.len() == right.len() {
+                        // The first items are compared first.
+                        equal
+                            .pairs
+                            .extend(left.iter().cloned().zip(right.iter().cloned()).rev());
+                        true
+                    } else {
+                        false
+                    }
                 }
-            }
+                // Lengths first, found by reaching each list's end.
+                _ => {
+                    self.tasks
+                        .push(Task::EqualLengths(Box::new(lists::EqualLengths {
+                            left: Cursor::new(left),
+                            right: Cursor::new(right),
+                            lists: (left.clone(), right.clone()),
+                            equal,
+                        })));
+                    return;
+                }
+            },
             (Value::Function(left), Value::Function(right)) => {
                 left.same(right)
                     || self.graph.identities.callable(left) == self.graph.identities.callable(right)
@@ -2686,13 +2779,21 @@ impl<'p> Machine<'p> {
                 testing.frames.push(TestFrame::Any(lazy.clone(), rest));
                 testing.frames.push(TestFrame::Test(lazy, first));
             }
+            // A list's rest is tested last, as a list of the same type, so
+            // that its items are found only as far as the test goes.
             RtType::List(element) => match value.plain_ref() {
                 Value::List(list) => {
-                    let goals: Vec<Goal> = list
-                        .items()
-                        .iter()
-                        .rev()
-                        .map(|item| Goal::Is(item.clone(), (*element).clone()))
+                    let rest = list
+                        .rest()
+                        .map(|rest| Goal::Is(rest.clone(), RtType::List(element.clone())));
+                    let goals: Vec<Goal> = rest
+                        .into_iter()
+                        .chain(
+                            list.known()
+                                .iter()
+                                .rev()
+                                .map(|item| Goal::Is(item.clone(), (*element).clone())),
+                        )
                         .collect();
                     testing.frames.push(TestFrame::All(goals));
                     answer(testing, true);
@@ -2700,13 +2801,23 @@ impl<'p> Machine<'p> {
                 _ => answer(testing, false),
             },
             RtType::Tuple(items) => match value.plain_ref() {
-                Value::List(list) if list.len() == items.len() => {
-                    let goals: Vec<Goal> = list
-                        .items()
-                        .iter()
-                        .zip(items.iter())
-                        .rev()
-                        .map(|(item, ty)| Goal::Is(item.clone(), ty.clone()))
+                Value::List(list)
+                    if list.known().len() == items.len()
+                        || (list.rest().is_some() && list.known().len() < items.len()) =>
+                {
+                    let known = list.known().len();
+                    let rest = list.rest().map(|rest| {
+                        Goal::Is(rest.clone(), RtType::Tuple(items[known..].to_vec().into()))
+                    });
+                    let goals: Vec<Goal> = rest
+                        .into_iter()
+                        .chain(
+                            list.known()
+                                .iter()
+                                .zip(items.iter())
+                                .rev()
+                                .map(|(item, ty)| Goal::Is(item.clone(), ty.clone())),
+                        )
                         .collect();
                     testing.frames.push(TestFrame::All(goals));
                     answer(testing, true);
@@ -2816,8 +2927,7 @@ impl<'p> Machine<'p> {
             }
             iterate => match (iterate, self.pop().plain()) {
                 (Iterate::List { positions }, Value::List(list)) => Items::List {
-                    list,
-                    next: 0,
+                    cursor: Cursor::new(&list),
                     positions,
                 },
                 (Iterate::Range, Value::Range(range)) => Items::Range {
@@ -2876,9 +2986,20 @@ impl<'p> Machine<'p> {
             self.force_later(call);
             return;
         }
-        let Some(inputs) = looping.items.next(self.program) else {
-            self.loop_finish(*looping);
-            return;
+        let inputs = match looping.items.next(self.program) {
+            Ok(Some(inputs)) => inputs,
+            Ok(None) => {
+                self.loop_finish(*looping);
+                return;
+            }
+            // The loop has reached a rest of its list: computed, it gives
+            // the items after, and the loop goes on.
+            Err(rest) => {
+                self.tasks.push(Task::LoopNext(looping));
+                self.tasks.push(Task::Discard);
+                self.force(&rest);
+                return;
+            }
         };
         self.loop_iterate(looping, inputs);
     }
@@ -2906,7 +3027,7 @@ impl<'p> Machine<'p> {
             }
             (item, true) => Lazy::done(item),
             (Value::List(pair), false) => {
-                let [item, rest] = pair.items() else {
+                let [item, rest] = pair.known() else {
                     unreachable!("the checker guarantees an iterator gives an item and the rest");
                 };
                 *state = rest.clone();
@@ -3028,17 +3149,38 @@ impl<'p> Machine<'p> {
         let Value::List(list) = self.pop().plain() else {
             unreachable!("the checker guarantees a list");
         };
-        let Some(at) = position(&index, list.len()) else {
+        let need = Some(self.code().node(id).span);
+        if list.rest().is_some() {
+            // Reached as far as the item, or to the end for a position
+            // counted from it.
+            let target = index
+                .to_i64()
+                .filter(|index| *index >= 0)
+                .map_or(usize::MAX, |index| {
+                    usize::try_from(index).unwrap_or(usize::MAX)
+                });
+            let restore = vec![Value::List(list.clone()), Value::Int(index.clone())];
+            if !self.reached(&list, target, restore, Task::GetItem(id)) {
+                return Ok(());
+            }
+            if list.finished().is_none() {
+                let item = list.lazy_item(target).expect("reached as far as the item");
+                self.force_at(&item.0, need);
+                return Ok(());
+            }
+        }
+        let items = list.finished().expect("its end was reached");
+        let Some(at) = position(&index, items.len()) else {
             return Err(EvalError::new(
                 ErrorKind::IndexOutOfRange {
                     index,
                     sequence: Sequence::List,
-                    len: list.len(),
+                    len: items.len(),
                 },
                 self.code().node(index_node).span,
             ));
         };
-        self.force_at(&list.items()[at], Some(self.code().node(id).span));
+        self.force_at(&items[at], need);
         Ok(())
     }
 
@@ -3152,6 +3294,15 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::CallFromHost(args, span));
                 self.force(&callable);
             }
+            State::Rest(making) => {
+                // A step holds only shared handles, so it is cheap to copy.
+                let making = (**making).clone();
+                *state = State::running(making.span, self.run);
+                drop(state);
+                self.begin_computing(lazy, need);
+                self.tasks
+                    .push(Task::Rest(Box::new(lists::RestWork::new(making))));
+            }
             State::Pending {
                 fragment,
                 body,
@@ -3222,6 +3373,8 @@ impl<'p> Machine<'p> {
                 let span = *span;
                 *state = State::running(span, self.run);
                 drop(state);
+                #[cfg(any(test, feature = "count-cells"))]
+                crate::lazy::count::call_begun();
                 self.begin_computing(lazy, need);
                 if let Err(error) = self.start_call(&function, inputs, span) {
                     self.tasks.push(Task::Fail(Box::new(error)));
@@ -3926,16 +4079,38 @@ impl<'p> Machine<'p> {
                 let spreads = self
                     .values
                     .split_off(self.values.len() - list.spreads.len());
+                let spread_list = |spread: u32| {
+                    let Value::List(spread) = spreads[spread as usize].plain_ref() else {
+                        unreachable!("the checker guarantees that spreads are lists");
+                    };
+                    spread
+                };
                 let env = self.env();
+                // A literal's length is known unless a spread's is not: then
+                // the items after that spread are joined by a rest.
+                if list.items.iter().any(|source| {
+                    matches!(*source, ListSource::Spread(spread) if spread_list(spread).rest().is_some())
+                }) {
+                    let mut parts: Vec<List> = Vec::new();
+                    let mut items: Vec<Lazy> = Vec::new();
+                    for source in &list.items {
+                        match *source {
+                            ListSource::Slot(slot) => items.push(env.slot(program, slot).clone()),
+                            ListSource::Spread(spread) => {
+                                parts.push(List::new(std::mem::take(&mut items)));
+                                parts.push(spread_list(spread).clone());
+                            }
+                        }
+                    }
+                    parts.push(List::new(items));
+                    return Ok(Value::List(lists::joined_parts(self, parts, node.span)));
+                }
                 let mut items = Vec::with_capacity(list.items.len());
                 for source in &list.items {
                     match *source {
                         ListSource::Slot(slot) => items.push(env.slot(program, slot).clone()),
                         ListSource::Spread(spread) => {
-                            let Value::List(spread) = spreads[spread as usize].plain_ref() else {
-                                unreachable!("the checker guarantees that spreads are lists");
-                            };
-                            items.extend(spread.items().iter().cloned());
+                            items.extend(spread_list(spread).known().iter().cloned());
                         }
                     }
                 }
@@ -3975,8 +4150,28 @@ impl<'p> Machine<'p> {
                     unreachable!("the checker guarantees a range");
                 };
                 let base = self.pop().plain();
+                // A list whose length is not known has been reached as far
+                // as the slice takes: see `apply_waits`.
+                if let Value::List(list) = &base
+                    && list.finished().is_none()
+                {
+                    let start = range.start.as_ref().map_or(Some(0), |start| {
+                        start.to_i64().and_then(|start| usize::try_from(start).ok())
+                    });
+                    let start = start.expect("a bound from the end reaches the end");
+                    return Ok(Value::List(match &range.end {
+                        None => lists::items_from(list, start),
+                        Some(end) => {
+                            let end = end
+                                .to_i64()
+                                .and_then(|end| usize::try_from(end).ok())
+                                .expect("a bound from the end reaches the end");
+                            lists::items_between(list, start, end + usize::from(range.inclusive))
+                        }
+                    }));
+                }
                 let len = match &base {
-                    Value::List(list) => list.len(),
+                    Value::List(list) => list.len().expect("checked above"),
                     Value::String(text) => text.chars().count(),
                     _ => unreachable!("the checker guarantees a list or a string"),
                 };
@@ -4020,16 +4215,20 @@ impl<'p> Machine<'p> {
                 let Value::List(list) = self.pop().plain() else {
                     unreachable!("the checker guarantees a list");
                 };
-                Ok(Value::Bool(list.len() == len))
+                // Reached as far as position `len`: a list whose end is not
+                // found there has an item there, so is longer.
+                Ok(Value::Bool(list.len() == Some(len)))
             }
             &NodeKind::CheckLength { count, rest, .. } => {
                 let Value::List(list) = self.pop().plain() else {
                     unreachable!("the checker guarantees a list");
                 };
-                let fits = if rest {
-                    list.len() >= count
-                } else {
-                    list.len() == count
+                // Reached as far as the pattern needs, or to the end if an
+                // exact pattern is too short for it: see `apply_waits`.
+                let fits = match list.len() {
+                    Some(len) if rest => len >= count,
+                    Some(len) => len == count,
+                    None => rest,
                 };
                 if fits {
                     Ok(Value::List(list))
@@ -4038,7 +4237,9 @@ impl<'p> Machine<'p> {
                         ErrorKind::PatternLength {
                             wanted: count,
                             rest,
-                            len: list.len(),
+                            len: list
+                                .len()
+                                .expect("a pattern that does not fit reaches the end"),
                         },
                         node.span,
                     ))
@@ -4258,6 +4459,12 @@ impl<'p> Machine<'p> {
                 Ok(Value::Function(function.with_body(*body)))
             }
             NodeKind::Not(_) => Ok(Value::Bool(!boolean(self.pop()))),
+            NodeKind::Builtin(builtin, _) if builtin.is_run_by_machine() => {
+                Ok(self.list_primitive(*builtin, 1, node.span))
+            }
+            NodeKind::BuiltinMany(builtin, arguments) if builtin.is_run_by_machine() => {
+                Ok(self.list_primitive(*builtin, arguments.len(), node.span))
+            }
             NodeKind::Builtin(builtin, _) => builtin
                 .run(&[self.pop()])
                 .map_err(|kind| EvalError::new(kind, node.span)),
@@ -4320,8 +4527,7 @@ impl<'p> Machine<'p> {
                 else {
                     unreachable!("the checker guarantees lists");
                 };
-                let items: Vec<Lazy> = left.items().iter().chain(right.items()).cloned().collect();
-                Ok(Value::List(List::new(items)))
+                Ok(Value::List(self.join(&left, &right, node.span)))
             }
         }
     }
@@ -5173,15 +5379,26 @@ fn convert(
                 fields.into_boxed_slice(),
             ))
         }
-        (Coercion::List(item), Value::List(list)) => Value::List(List::new(
-            list.items()
+        // The items known are converted as they are, each when it is
+        // needed, and the rest's as it is found.
+        (Coercion::List(item), Value::List(list)) => Value::List(List::with_rest(
+            list.known()
                 .iter()
                 .map(|lazy| coerce(program, lazy.clone(), item, span, context))
                 .collect::<Vec<_>>(),
+            list.rest()
+                .map(|rest| lists::converted_rest(rest, item, span, context)),
         )),
-        (Coercion::Tuple(items), Value::List(list)) if items.len() == list.len() => {
+        // A list converted to a tuple, or to a union with one, has its
+        // length found first: see `Task::Convert`.
+        (Coercion::Tuple(items), Value::List(list))
+            if list
+                .finished()
+                .is_some_and(|known| known.len() == items.len()) =>
+        {
             Value::List(List::new(
-                list.items()
+                list.finished()
+                    .expect("checked above")
                     .iter()
                     .zip(items)
                     .map(|(lazy, item)| match item {
@@ -5383,7 +5600,7 @@ fn choose_coercion<'c>(members: &[&'c Coercion], value: &Value) -> Option<&'c Co
             .find(|member| matches!(member, Coercion::Float)),
         Value::List(list) => members
             .clone()
-            .find(|member| matches!(member, Coercion::Tuple(items) if items.len() == list.len()))
+            .find(|member| matches!(member, Coercion::Tuple(items) if Some(items.len()) == list.len()))
             .or_else(|| {
                 members
                     .clone()
@@ -5449,8 +5666,7 @@ fn pulled_items(iterate: Iterate, value: Value, pull: Function) -> Items {
     }
     match value {
         Value::List(list) => Items::List {
-            list,
-            next: 0,
+            cursor: Cursor::new(&list),
             positions,
         },
         Value::Range(range) if !positions && range.start.is_some() && range.end.is_some() => {

@@ -898,9 +898,12 @@ impl Handle {
             Value::String(value) => View::String(value),
             Value::None => View::None,
             Value::Range(value) => View::Range(value),
+            // A list's own value includes how many items it has: one whose
+            // end has not been reached is not computed yet, as a host sees
+            // it. Looking at it reaches its end.
             Value::List(list) => {
                 let ty = self.view_type();
-                let items = (0..list.len())
+                let items = (0..list.len()?)
                     .map(|index| {
                         let ty = match &ty {
                             RtType::List(item) => (**item).clone(),

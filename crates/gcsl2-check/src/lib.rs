@@ -1837,7 +1837,7 @@ impl Checker<'_> {
             never_guards: NeverGuards::default(),
             callee_binding: None,
             operation_used: None,
-            callee_operation: false,
+            callee_operation: None,
             steps: Vec::new(),
             last_step: None,
             mentions: HashMap::new(),
@@ -2088,7 +2088,7 @@ impl Checker<'_> {
             never_guards: NeverGuards::default(),
             callee_binding: None,
             operation_used: None,
-            callee_operation: false,
+            callee_operation: None,
             steps: Vec::new(),
             last_step: None,
             mentions: HashMap::new(),
@@ -2547,10 +2547,12 @@ pub(crate) struct Checker<'a> {
     never_guards: NeverGuards,
     /// The binding a call's callee names, if it is a name.
     callee_binding: Option<block::BindingId>,
-    /// Where an `extern fn` was last used, as a call's callee is checked.
-    operation_used: Option<Span>,
-    /// Whether a call's callee is an `extern fn`, an operation.
-    callee_operation: bool,
+    /// Where an `extern fn` was last used, as a call's callee is checked,
+    /// and what provides it.
+    operation_used: Option<(Span, operation::Provider)>,
+    /// What provides a call's callee, if it is an `extern fn`: a host's
+    /// operation, or a primitive of the runtime.
+    callee_operation: Option<operation::Provider>,
     /// The stretches of code whose steps are being gathered, innermost
     /// last: see [`steps`].
     steps: Vec<steps::StepScope>,
