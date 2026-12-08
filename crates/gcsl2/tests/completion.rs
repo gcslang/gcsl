@@ -1283,3 +1283,14 @@ fn members_listed_are_exactly_those_a_lookup_finds() {
     ));
     assert!(!offers(&found, "secret"));
 }
+
+#[test]
+fn the_preludes_names_are_offered_in_a_file_that_never_mentions_them() {
+    // `print` and `eprint` are declared by a file of the prelude's module
+    // that imports `io`, and `debug` by another: offered like any name of
+    // the prelude, though nothing in the module names them.
+    let found = one("let value = pr‸").completions();
+    for name in ["print", "eprint", "debug", "ToString"] {
+        assert_eq!(named(&found, name).origin, Origin::Prelude, "{name}");
+    }
+}

@@ -177,7 +177,9 @@ pub struct Unit {
 #[derive(Clone, Debug, Default)]
 pub struct Modules {
     units: Vec<Unit>,
-    pub(crate) standard_preludes: Vec<UnitId>,
+    /// The language's prelude, a module of its own, which every file sees
+    /// around its own scope: see [`Modules::set_prelude`].
+    prelude: Option<UnitId>,
     standard_modules: Vec<UnitId>,
     pub(crate) standard_replacements: Vec<(UnitId, UnitId)>,
     /// The module's name, separately from the directory's display name.
@@ -195,9 +197,46 @@ pub struct Modules {
 }
 
 impl Modules {
-    /// Makes the library prelude's declarations visible in every file.
-    pub fn add_standard_prelude(&mut self, prelude: UnitId) {
-        self.standard_preludes.push(prelude);
+    /// Makes unit `prelude` the language's prelude: a module like any
+    /// other, which can import, whose names every file sees, around its own
+    /// scope and its directories', without an import. Its first file is
+    /// the language's own, [`PRELUDE`](crate::PRELUDE); the others are the
+    /// library's, as `print`. Its scope is around every unit's chain, and
+    /// its own chain is empty.
+    pub fn set_prelude(&mut self, prelude: UnitId) {
+        self.prelude = Some(prelude);
+    }
+
+    /// The language's prelude: see [`Modules::set_prelude`].
+    pub fn prelude(&self) -> Option<UnitId> {
+        self.prelude
+    }
+
+    /// Whether `file` is one of the prelude's files written in the
+    /// library, not its first, the language's own.
+    pub(crate) fn is_library_prelude_file(&self, file: FileId) -> bool {
+        self.prelude.is_some_and(|prelude| {
+            let files = &self.unit(prelude).files;
+            files.iter().skip(1).any(|unit_file| unit_file.file == file)
+        })
+    }
+
+    /// Whether `file` is one of the prelude's files.
+    pub(crate) fn is_prelude_file(&self, file: FileId) -> bool {
+        self.prelude.is_some_and(|prelude| {
+            self.unit(prelude)
+                .files
+                .iter()
+                .any(|unit_file| unit_file.file == file)
+        })
+    }
+
+    /// Whether unit `unit`'s definitions are the library's, the prelude's
+    /// or a standard module's, rather than the program's own: checked only
+    /// when something uses them.
+    pub(crate) fn is_library(&self, unit: UnitId) -> bool {
+        self.prelude == Some(unit)
+            || (self.standard_modules.contains(&unit) && !self.is_standard_contract(unit))
     }
 
     /// Records a standard module that programs can import.
@@ -348,7 +387,7 @@ impl Modules {
             })
             && self.targets == other.targets
             && self.names == other.names
-            && self.standard_preludes == other.standard_preludes
+            && self.prelude == other.prelude
             && self.standard_modules == other.standard_modules
             && self.standard_replacements == other.standard_replacements
             && (Arc::ptr_eq(&self.order, &other.order) || self.order.0 == other.order.0)
@@ -367,6 +406,10 @@ impl Modules {
 
     /// The units above `id`, its module's top first, then it.
     pub(crate) fn chain(&self, id: UnitId) -> Vec<UnitId> {
+        // The prelude's scope is around every chain, its own empty.
+        if self.prelude == Some(id) {
+            return Vec::new();
+        }
         let mut chain = vec![id];
         let mut at = id;
         while let Some(parent) = self.unit(at).parent {
@@ -652,6 +695,16 @@ impl Declarations {
     /// share more than its files declare.
     pub fn exports(&self) -> bool {
         self.exports
+    }
+
+    /// The names its files declare publicly at their top level.
+    pub fn public_names(&self) -> impl Iterator<Item = &Arc<str>> {
+        self.public.iter().map(|(name, _)| name)
+    }
+
+    /// Whether its files declare `name` publicly at their top level.
+    pub fn declares(&self, name: &str) -> bool {
+        self.public.iter().any(|(declared, _)| **declared == *name)
     }
 }
 
@@ -1663,16 +1716,6 @@ impl Checker<'_> {
         {
             return Some((id, CHAIN_START - 1));
         }
-        for index in 0..self.modules.standard_preludes.len() {
-            let prelude = self.modules.standard_preludes[index];
-            if prelude.index() < self.units.len()
-                && self.units[prelude.index()].public.contains_key(name)
-                && self.modules.unit_of(self.file) != Some(prelude)
-                && let Some(id) = self.unit_binding(prelude, name, check)
-            {
-                return Some((id, CHAIN_START - 1));
-            }
-        }
         found
     }
 
@@ -1706,10 +1749,25 @@ impl Checker<'_> {
             // A directory's object holds every public declaration of its
             // files, whatever they declare.
             scope.object = unit.directory;
+            // The prelude's declarations are made already, in its scope
+            // around every chain and the builder's first fragment, and it
+            // has no statements to check but its imports.
+            let prelude = modules.prelude()
+                == Some(UnitId(
+                    u32::try_from(self.units.len()).expect("fewer than 2 ** 32 units"),
+                ));
             self.units.push(UnitState {
-                root: self.builder.begin_fragment(),
+                root: if prelude {
+                    self.prelude_root
+                } else {
+                    self.builder.begin_fragment()
+                },
                 scope: Some(scope),
-                progress: Progress::Unchecked,
+                progress: if prelude {
+                    Progress::Checked
+                } else {
+                    Progress::Unchecked
+                },
                 object: None,
                 making: false,
                 public,
@@ -1730,7 +1788,7 @@ impl Checker<'_> {
         let mut ids: Vec<UnitId> = modules.units().map(|(id, _)| id).collect();
         ids.sort_by_key(|id| modules.chain(*id).len());
         let mut pending = Vec::new();
-        for &id in &ids {
+        for &id in ids.iter().filter(|id| modules.prelude() != Some(**id)) {
             let entered = self.enter_chain(id);
             let open = self.enter_fragment(id);
             self.file_scope = self.scopes.scopes.len() - 1;

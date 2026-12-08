@@ -89,21 +89,24 @@ fn what_each_kind_of_edit_computes_again() {
 /// What each analysis computed. With no edit, or one to a file the module
 /// does not load, the program is the same, and nothing of it is computed
 /// again. After any edit to a file it loads, every definition is checked
-/// again: see section 1 of the plan.
+/// again: see section 1 of the plan. An analysis loads the whole prelude,
+/// so that a tool offers every name it declares: its library's files, and
+/// `io`, which they import.
 const COUNTS: &str = "\
 cold: 0 diagnostics
   (restarts): 1
   CheckDefinition: 91
-  Declared: 32
+  Declared: 34
   DefinitionCallees: 90
   DefinitionGroups: 1
   DirUnit: 33
   Entries: 33
-  ImportTarget: 30
+  FindModule: 1
+  ImportTarget: 31
   Listing: 33
-  Parsed: 62
+  Parsed: 65
   ProgramDeclared: 1
-  Text: 62
+  Text: 65
 nothing changed: 0 diagnostics
   (restarts): 1
 a file the module does not load changed: 0 diagnostics

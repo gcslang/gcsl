@@ -369,7 +369,7 @@ impl Session {
         module_name: Option<&str>,
     ) -> io::Result<FileChecked> {
         let phases = Phases::start();
-        let loaded = load::load(&self.front, jobs, path, module_name)?;
+        let loaded = load::load(&self.front, jobs, path, module_name, analyze)?;
         Ok(self.check_loaded(jobs, loaded, analyze, phases))
     }
 
@@ -450,7 +450,7 @@ impl Session {
         let mut phases = Phases::start();
         let front = &mut self.front;
         let top = crate::module_top(front, path)?;
-        let loaded = load::load_module(front, jobs, &top);
+        let loaded = load::load_module(front, jobs, &top, analyze);
         let (prelude_file, prelude) = files::language_prelude(front);
         let mut diagnostics: Vec<Diagnostic> = loaded.diagnostics;
         for (_, unit) in loaded.modules.units() {

@@ -1215,6 +1215,35 @@ fn a_function_of_a_types_name_elsewhere_hides_it() {
 }
 
 #[test]
+fn a_hosts_prelude_can_import() {
+    // A host's prelude is a module as the language's is: it imports a
+    // standard module, and what its definitions read of it is there for
+    // every file of its extension.
+    let jig = Options::new().with_extension(gcsl2::Extension {
+        name: "jig".into(),
+        prelude: Some(
+            "import \"io\"\nfn say(text: String) -> {} { io.stdout.write(text + \"!\\n\") }".into(),
+        ),
+        member: true,
+    });
+    let files = [("/proj/MOD.jig", ""), ("/proj/build.jig", "say(\"built\")")];
+    let mut sources = SourceMap::new();
+    let outcome = run_file(
+        &mut sources,
+        Arc::new(host(&files)),
+        &jig,
+        "/proj/build.jig".as_ref(),
+    )
+    .expect("the file can be read");
+    assert!(
+        outcome.diagnostics.is_empty(),
+        "{}",
+        render(&outcome.diagnostics, &sources, Color::Never)
+    );
+    assert_eq!(outcome.stdout, "built!\n");
+}
+
+#[test]
 fn a_hosts_extension_has_its_own_prelude_and_marker() {
     let jig = Options::new().with_extension(gcsl2::Extension {
         name: "jig".into(),

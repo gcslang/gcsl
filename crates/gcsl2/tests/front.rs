@@ -374,3 +374,87 @@ fn definitions_checked_alone_on_many_threads_are_as_on_one() {
         );
     }
 }
+
+/// Jobs on twelve threads.
+struct Twelve;
+
+impl Jobs for Twelve {
+    fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        let next = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            for _ in 0..12 {
+                scope.spawn(|| {
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        if index >= count {
+                            break;
+                        }
+                        job(index);
+                    }
+                });
+            }
+        });
+    }
+}
+
+#[test]
+fn the_prelude_and_io_load_alike_whichever_is_reached_first() {
+    // `print.gcsl`, a file of the prelude, imports `io`, whose `Writer`
+    // and `Error::Io` see the prelude's `Error` by scope. One file prints,
+    // so the prelude's file is loaded and then `io`; the other imports
+    // `io` and writes without printing, so `io` is loaded first, and the
+    // prelude's file not at all. Each runs the same on one thread and on
+    // twelve.
+    let files: &[(&str, &str)] = &[
+        ("/proj/mod.gcsl", ""),
+        (
+            "/proj/printing/a.gcsl",
+            "fn show(x: Int) -> {} { print(x) }\nfn both() -> {} { show(1)\neprint(2) }\nboth()",
+        ),
+        (
+            "/proj/writing/a.gcsl",
+            "import \"io\"\nfn show(x: Int) -> {} { io.stdout.write(\"{x}\\n\") }\nshow(3)",
+        ),
+    ];
+    for (path, stdout, stderr) in [
+        ("/proj/printing/a.gcsl", "1\n", "2\n"),
+        ("/proj/writing/a.gcsl", "3\n", ""),
+    ] {
+        for round in 0..10 {
+            let jobs: Box<dyn Jobs> = if round % 2 == 0 {
+                Box::new(Sequential)
+            } else {
+                Box::new(Twelve)
+            };
+            let mut sources = SourceMap::new();
+            let outcome = run_file_with(
+                &mut sources,
+                Arc::new(Counting::new(files)),
+                &Options::new(),
+                &*jobs,
+                path.as_ref(),
+            )
+            .unwrap();
+            let shown = render(&outcome.diagnostics, &sources, Color::Never);
+            assert!(outcome.diagnostics.is_empty(), "{path}: {shown}");
+            assert_eq!(
+                (&*outcome.stdout, &*outcome.stderr),
+                (stdout, stderr),
+                "{path}"
+            );
+            let names: Vec<&str> = (0..sources.len())
+                .map(|index| {
+                    sources
+                        .file(gcsl2::FileId::from_index(u32::try_from(index).unwrap()))
+                        .name()
+                })
+                .collect();
+            assert_eq!(
+                names.contains(&"<prelude/print.gcsl>"),
+                path.contains("printing"),
+                "{path}: {names:?}"
+            );
+            assert!(names.contains(&"<standard module io>"), "{path}: {names:?}");
+        }
+    }
+}

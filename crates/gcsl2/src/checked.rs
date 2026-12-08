@@ -502,7 +502,7 @@ pub(crate) fn declare_and_answer(
             .modules
             .units()
             .map(|(unit, _)| unit)
-            .filter(|unit| Some(*unit) != entry)
+            .filter(|unit| Some(*unit) != entry && loaded.modules.prelude() != Some(*unit))
             .map(UnitStatements)
             .collect()
     };
@@ -675,7 +675,7 @@ mod tests {
     use std::thread;
 
     use gcsl2_check::Definition;
-    use gcsl2_diagnostics::SourceMap;
+    use gcsl2_diagnostics::{FileId, SourceMap};
     use gcsl2_engine::Sequential;
 
     use super::{CheckDefinition, Loaded, Program, ProgramDeclared, UnitAnswer};
@@ -712,7 +712,7 @@ mod tests {
             host.with_file(*path, *text)
         });
         let mut front = Front::new(Env::new(Arc::new(host), Options::new(), &SourceMap::new()));
-        let loaded = load::load_module(&front, &Sequential, Path::new("/proj"));
+        let loaded = load::load_module(&front, &Sequential, Path::new("/proj"), false);
         let prelude = files::language_prelude(&front);
         front.set(
             &Program,
@@ -1039,7 +1039,7 @@ mod tests {
         let declared = front.ask(&ProgramDeclared);
         let named = |wanted: &str| {
             declared
-                .definitions()
+                .all_definitions()
                 .into_iter()
                 .find(|definition| {
                     let span = declared.definition_span(*definition);
@@ -1057,6 +1057,64 @@ mod tests {
             let answer = answer.unwrap_or_else(|| panic!("`{name}` has an answer"));
             assert!(answer.diagnostics.is_empty(), "{name}: {answer:?}");
         }
+    }
+
+    /// What checking `text`, the file `/proj/app/a.gcsl`, computes: each
+    /// kind of question, and the names of the units loaded.
+    fn checking(text: &str) -> (std::collections::BTreeMap<&'static str, usize>, Vec<String>) {
+        let host = MemoryHost::new()
+            .with_file("/proj/mod.gcsl", "")
+            .with_file("/proj/app/a.gcsl", text);
+        let mut session = crate::Session::new(Arc::new(host), &Options::new());
+        let checked = session
+            .check_file(&Sequential, Path::new("/proj/app/a.gcsl"))
+            .unwrap();
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let sources = session.sources();
+        let names = (0..sources.len())
+            .map(|index| {
+                let file = FileId::from_index(u32::try_from(index).unwrap());
+                sources.file(file).name().to_owned()
+            })
+            .collect();
+        (session.computations(), names)
+    }
+
+    #[test]
+    fn a_program_that_never_prints_checks_none_of_print_and_loads_no_io() {
+        let (computed, files) =
+            checking("fn double(x: Int): Int { x * 2 }\ny = { print = 1 }.print + double(2)");
+        // `double` alone is checked alone: not `print`, though a field of
+        // that name is read.
+        assert_eq!(computed.get("CheckDefinition"), Some(&1), "{computed:?}");
+        assert!(
+            !files.iter().any(|name| name.contains("print.gcsl")),
+            "{files:?}"
+        );
+        assert!(!files.iter().any(|name| name.contains("io")), "{files:?}");
+        // A program that prints loads `print.gcsl`, and `io`, which it
+        // imports, and checks `print` alone.
+        let (computed, files) = checking("fn show() -> {} { print(1) }");
+        assert!(
+            files.iter().any(|name| name == "<prelude/print.gcsl>"),
+            "{files:?}"
+        );
+        assert!(
+            files.iter().any(|name| name == "<standard module io>"),
+            "{files:?}"
+        );
+        assert!(
+            computed
+                .get("CheckDefinition")
+                .is_some_and(|count| *count > 1),
+            "{computed:?}"
+        );
+        // A user's own `print` hides the prelude's.
+        let (_, files) = checking("fn print(x: Int): Int { x }\ny = print(1)");
+        assert!(
+            !files.iter().any(|name| name.contains("print.gcsl")),
+            "{files:?}"
+        );
     }
 
     #[test]

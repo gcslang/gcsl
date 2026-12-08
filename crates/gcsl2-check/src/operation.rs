@@ -54,7 +54,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use gcsl2_diagnostics::{Diagnostic, Span};
+use gcsl2_diagnostics::{Diagnostic, FileId, Span};
 use gcsl2_runtime::Builtin;
 use gcsl2_runtime::ir::{NodeId, NodeKind, Operation, SlotRef};
 use gcsl2_runtime::types::RtType;
@@ -135,7 +135,8 @@ pub struct HostDeclaration {
     pub sealed: bool,
     /// The parameters declared `escaping`, excluding a method receiver.
     pub escaping: Vec<bool>,
-    /// Whether the declaration belongs to the bundled library prelude.
+    /// Whether the declaration belongs to one of the prelude's library
+    /// files, as `debug` does: see [`crate::PRELUDE_LIBRARY`].
     pub standard_prelude: bool,
     /// Whether this declaration is part of a standard module or its replacement.
     pub standard_module: bool,
@@ -166,6 +167,8 @@ impl Checker<'_> {
     pub(crate) fn host_declarations(&mut self, lower: bool) -> Vec<HostDeclaration> {
         let mut declarations = Vec::new();
         let prelude = self._declared.as_ref().map(|declared| declared.file);
+        // Of the prelude, as of its first file, the language's own.
+        let in_prelude = |file: FileId| Some(file) == prelude || self.modules.is_prelude_file(file);
         let standard_host_only = self.standard_host_only();
         for index in 0..self.defs.len() {
             let def = &self.defs[index];
@@ -175,9 +178,8 @@ impl Checker<'_> {
             {
                 continue;
             }
-            let standard_prelude = def
-                .unit()
-                .is_some_and(|unit| self.modules.standard_preludes.contains(&unit));
+            let span = self.scopes.bindings[def.binding().0].name_span;
+            let standard_prelude = self.modules.is_library_prelude_file(span.file);
             let standard_module = def
                 .unit()
                 .is_some_and(|unit| self.modules.is_standard_module(unit));
@@ -185,8 +187,7 @@ impl Checker<'_> {
             {
                 continue;
             }
-            let span = self.scopes.bindings[def.binding().0].name_span;
-            if def.unit().is_some() || Some(span.file) == prelude {
+            if def.unit().is_some() || in_prelude(span.file) {
                 declarations.push(HostDeclaration {
                     name: self.host_name(
                         def.unit(),
@@ -216,7 +217,7 @@ impl Checker<'_> {
             if unit.is_some_and(|unit| self.modules.is_standard_contract(unit)) {
                 continue;
             }
-            if (unit.is_some() || Some(info.name_span.file) == prelude)
+            if (unit.is_some() || in_prelude(info.name_span.file))
                 && matches!(def.id(), crate::DeclId::At(span, _) if *span == info.name_span)
             {
                 types.push((def.clone(), unit, info.name_span));
@@ -224,8 +225,7 @@ impl Checker<'_> {
         }
         for (def, unit, span) in types {
             let external = matches!(def.kind, crate::DefKind::Extern);
-            let standard_prelude =
-                unit.is_some_and(|unit| self.modules.standard_preludes.contains(&unit));
+            let standard_prelude = self.modules.is_library_prelude_file(span.file);
             let standard_module = unit.is_some_and(|unit| self.modules.is_standard_module(unit));
             if standard_host_only && !external && !standard_prelude && !standard_module {
                 continue;
@@ -258,7 +258,9 @@ impl Checker<'_> {
     }
 
     fn host_name(&self, unit: Option<UnitId>, name: &str) -> Arc<str> {
-        let module = unit.map_or(Some("prelude"), |unit| self.modules.module_name(unit));
+        let module = unit
+            .filter(|unit| Some(*unit) != self.modules.prelude())
+            .map_or(Some("prelude"), |unit| self.modules.module_name(unit));
         format!("{}:{name}", module.unwrap_or_default()).into()
     }
 

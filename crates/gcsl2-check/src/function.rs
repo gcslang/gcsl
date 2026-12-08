@@ -648,7 +648,7 @@ impl Checker<'_> {
                 attached: type_binding.is_some(),
                 owner: None,
                 file: self.file,
-                unit: self.unit_at(self.scopes.scopes.len() - 1),
+                unit: self.declaring_unit(),
                 at: Some(at),
             });
             self.found_def(def);
@@ -700,7 +700,7 @@ impl Checker<'_> {
             attached: false,
             owner: None,
             file: self.file,
-            unit: self.unit_at(self.scopes.scopes.len() - 1),
+            unit: self.declaring_unit(),
             at: Some(at),
         });
         self.found_def(def);
@@ -1003,6 +1003,17 @@ impl Checker<'_> {
         }
         self.propagate_throws();
         true
+    }
+
+    /// The unit whose top level a definition declared here is declared
+    /// at, if it is: a unit's on the chain, or the prelude's, whose scope
+    /// is around every chain.
+    fn declaring_unit(&self) -> Option<crate::module::UnitId> {
+        let index = self.scopes.scopes.len() - 1;
+        if self.in_prelude && index == self.file_scope {
+            return self.modules.prelude();
+        }
+        self.unit_at(index)
     }
 
     /// Checks definition `id` as if where it is declared: in its block's

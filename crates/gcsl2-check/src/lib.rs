@@ -42,12 +42,14 @@
 //!
 //! # The prelude
 //!
-//! Every file sees the prelude, [`PRELUDE`], which is GCSL: a scope around
-//! the file's, whose names a file's own hide. It holds declarations only,
-//! traits and `impl` blocks, which are gathered before the file is
-//! checked, and a method of it is checked where it is first used. So
-//! nothing in it is checked or run unless a program needs it. See
-//! [`traits`](crate::traits).
+//! Every file sees the prelude, a module of GCSL files ([`PRELUDE`], the
+//! language's own, and [`PRELUDE_LIBRARY`], the library's): a scope around
+//! every unit's chain, whose names a file's own hide. It holds declarations
+//! only, traits, `impl` blocks and definitions, which are gathered before
+//! the program is checked, and each is checked where it is first used. So
+//! nothing in it is checked or run unless a program needs it. It can
+//! import, as any module can: `print` imports `io`. See
+//! [`Modules::set_prelude`] and [`traits`](crate::traits).
 //!
 //! [`ir::Program`]: gcsl2_runtime::ir::Program
 
@@ -104,8 +106,17 @@ use crate::flow::{Narrowing, Read};
 /// runs before checking and for the deepest expression's own work.
 pub const MAX_CHECK_DEPTH: usize = 1100;
 
-/// The prelude: GCSL that every file sees, around its own scope.
+/// The prelude: GCSL that every file sees, around its own scope. It is
+/// the first file of the prelude's module: see [`Modules::set_prelude`].
 pub const PRELUDE: &str = include_str!("prelude.gcsl");
+
+/// The prelude's other files, which the library writes over its standard
+/// modules, by name: `print` and `eprint`, which import `io`, and `debug`.
+/// A program loads one only if it can use a name it declares.
+pub const PRELUDE_LIBRARY: &[(&str, &str)] = &[
+    ("print.gcsl", include_str!("prelude/print.gcsl")),
+    ("debug.gcsl", include_str!("prelude/debug.gcsl")),
+];
 
 #[cfg(test)]
 #[test]
@@ -338,10 +349,30 @@ impl Declared {
 
     /// The program's top-level definitions, each declared at a unit's top
     /// level, with methods of the `impl`s and traits written there, in the
-    /// order they were declared: those [`check_definition`] can check.
+    /// order they were declared: those [`check_definition`] can check. Not
+    /// the library's, the prelude's and the standard modules', which are
+    /// checked only when something uses them: see [`all_definitions`].
     ///
     /// [`check_definition`]: Self::check_definition
+    /// [`all_definitions`]: Self::all_definitions
     pub fn definitions(&self) -> Vec<Definition> {
+        self.defs
+            .iter()
+            .enumerate()
+            .filter(|(_, def)| {
+                def.unit()
+                    .is_some_and(|unit| !self.modules.is_library(unit))
+            })
+            .map(|(index, _)| Definition(index))
+            .collect()
+    }
+
+    /// Every top-level definition, the program's own, as [`definitions`]
+    /// lists them, and the library's: the prelude's and the standard
+    /// modules', which are checked only when something uses them.
+    ///
+    /// [`definitions`]: Self::definitions
+    pub fn all_definitions(&self) -> Vec<Definition> {
         self.defs
             .iter()
             .enumerate()
@@ -622,7 +653,7 @@ impl Declared {
         unit: UnitId,
         answers: Option<&dyn Answers>,
     ) -> Result<Option<CheckedUnit>, Stopped> {
-        if self.facts.is_some() {
+        if self.facts.is_some() || self.modules.prelude() == Some(unit) {
             return Ok(None);
         }
         let mut checker = Checker::over(self, None, true);
@@ -1315,7 +1346,7 @@ impl Checker<'_> {
                 }
                 operations = self.operation_places();
                 let mut program = self.builder.finish_linked(node, linked);
-                if !self.modules.standard_preludes.is_empty()
+                if self.modules.prelude().is_some()
                     && let Some(debug) = host_declarations
                         .iter()
                         .find(|decl| decl.standard_prelude && decl.name.as_ref() == "prelude:debug")
@@ -1626,6 +1657,7 @@ impl Checker<'_> {
             members_to_check: Vec::new(),
             prelude: layered::Fixed::default(),
             in_prelude: false,
+            prelude_root: gcsl2_runtime::ir::BodyId::ROOT,
             file_scope: 0,
             root_depth: 0,
             dispatches: std::collections::HashMap::new(),
@@ -1872,6 +1904,7 @@ impl Checker<'_> {
             members_to_check: Vec::new(),
             prelude: declared.prelude.share(),
             in_prelude: false,
+            prelude_root: gcsl2_runtime::ir::BodyId::ROOT,
             file_scope: declared.file_scope,
             root_depth: declared.root_depth,
             dispatches: HashMap::new(),
@@ -2294,6 +2327,9 @@ pub(crate) struct Checker<'a> {
     prelude: layered::Fixed<traits::Prelude>,
     /// Whether the prelude's declarations are being made.
     in_prelude: bool,
+    /// The root of the prelude's fragment, the builder's first, which its
+    /// unit's is too.
+    prelude_root: gcsl2_runtime::ir::BodyId,
     /// The index of the scope of the file's top level, where `impl`s are
     /// written.
     file_scope: usize,
@@ -2459,12 +2495,39 @@ impl Checker<'_> {
     /// Declares the prelude, which `parse` holds, in a scope of its own,
     /// inside the one that is open: its types, and its `impl`s.
     fn load_prelude(&mut self, file: FileId, parse: &Parse) {
+        // Its files: those of the program's prelude unit, if it has one,
+        // the language's first, else the one given.
+        let files: Vec<(FileId, Parse)> = match self.modules.prelude() {
+            Some(unit) => self
+                .modules
+                .unit(unit)
+                .files
+                .iter()
+                .map(|unit_file| (unit_file.file, unit_file.parse.clone()))
+                .collect(),
+            None => vec![(file, parse.clone())],
+        };
+        let mut statements = Vec::new();
+        let mut statement_files = Vec::new();
+        for (file, parse) in &files {
+            for statement in parse.root().statements() {
+                statements.push(statement);
+                statement_files.push(*file);
+            }
+        }
         let file = self.switch_file(file);
         self.in_prelude = true;
         self.scopes.push();
+        // A unit's scope: what a file of it declares with `let` is its own.
+        self.scopes
+            .scopes
+            .last_mut()
+            .expect("the prelude's scope is pushed")
+            .unit = true;
         self.file_scope = self.scopes.scopes.len() - 1;
-        let statements: Vec<_> = parse.root().statements().collect();
-        self.declare_types(&statements);
+        self.prelude_root = self.builder.current_root();
+        let types = self.declare_type_names(&statements, Some(&statement_files));
+        self.declare_type_meanings(types);
         let find = |this: &Self, name: &str| match this.scopes.lookup(name) {
             Some((id, _)) => match &this.scopes.bindings[id.0].ty_binding {
                 Some(named::TypeBinding::Decl(def)) if def.is_trait() => Some(def.clone()),
@@ -2495,8 +2558,8 @@ impl Checker<'_> {
         if let Some(debug) = self.prelude.debug.clone() {
             self.prelude_span = self.traits[debug.id()].span;
         }
-        self.declare_definitions(&statements);
-        self.collect_impls(&statements);
+        self.declare_definitions_in(&statements, Some(&statement_files));
+        self.collect_impls_in(&statements, Some(&statement_files));
         self.in_prelude = false;
         self.switch_file(file);
     }
