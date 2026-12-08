@@ -1171,6 +1171,52 @@ fn either(flag: Bool): Int | Version { if flag { 1 } else { Version{ \"2\" } } }
     ]);
 }
 
+#[test]
+fn a_loop_over_an_iterable_through_a_type_parameter_takes_its_item_type() {
+    values(&[(
+        "fn all<T>(xs: Iterable<T>): List<T> { for x in xs { x } }
+fn pulled<T>(xs: Iterator<T>): List<T> { for x in xs { x } }
+let a: List<Int> = all(1..3)
+let b: List<String> = pulled(\"ab\")
+[a, b]",
+        r#"[[1, 2], ["a", "b"]]"#,
+    )]);
+}
+
+#[test]
+fn generic_definitions_can_call_each_other_before_either_is_checked() {
+    values(&[(
+        "let fn even<T>(items: List<T>, n: Int): List<T> { if n == 0 { items } else { odd(items, n - 1) } }
+let fn odd<T>(items: List<T>, n: Int): List<T> { if n == 0 { [] } else { even(items, n - 1) } }
+[even([1], 4), even([1], 3)]",
+        "[[1], []]",
+    )]);
+}
+
+#[test]
+fn an_item_of_a_tuple_known_to_be_there_cannot_fail() {
+    values(&[(
+        "fn a(p: [Int, String]): Int throws Never { p[0] + p[-2] }
+fn b(p: [Int, String]?): Int throws Never { if p is None { 0 } else { let [n, _s] = p; n } }
+[a([1, \"x\"]), b([2, \"y\"]), b(none)]",
+        "[2, 2, 0]",
+    )]);
+    // An index not known before the program runs, and a pattern of a list
+    // whose length is not, can still fail.
+    let shown = failure(
+        "fn a(p: [Int, String], i: Int): Int | String throws Never { p[i] }\na([1, \"x\"], 0)",
+    );
+    assert!(
+        shown.contains("this definition can also throw `Error::IndexOutOfRange`"),
+        "{shown}"
+    );
+    let shown = failure("fn b(p: List<Int>): Int throws Never { let [n, _m] = p; n }\nb([1, 2])");
+    assert!(
+        shown.contains("this definition can also throw `Error::PatternLength`"),
+        "{shown}"
+    );
+}
+
 macro_rules! failures {
     ($($name:ident: $text:expr,)*) => {
         $(

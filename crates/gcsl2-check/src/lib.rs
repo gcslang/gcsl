@@ -2853,6 +2853,18 @@ impl Checker<'_> {
         node
     }
 
+    /// `kind`, an index of a tuple known before the program runs to be in
+    /// range, at `span`: it fails only if what it reads does.
+    fn add_known_index(&mut self, kind: NodeKind, span: Span) -> NodeId {
+        let fails = kind.operands().any(|operand| self.builder.fails(operand));
+        let node = self.builder.add(kind, span);
+        if fails {
+            self.builder.set_fails(node, true);
+            self.note_fails();
+        }
+        node
+    }
+
     /// A new slot of the current body, whose value `node` computes.
     fn slot(&mut self, node: NodeId) -> SlotAt {
         let slot = self.builder.slot(node);

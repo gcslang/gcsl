@@ -275,6 +275,8 @@ impl Checker<'_> {
         let (Some(index_node), Some(index_expr)) = (index.node, index_expr) else {
             return Typed::ERROR;
         };
+        // Whether the index is a tuple's, known to be in range.
+        let mut known = false;
         let (kind, ty) = match index.ty.widen() {
             Ty::Range => {
                 let ty = match sequence {
@@ -289,7 +291,10 @@ impl Checker<'_> {
                 let item = match (&tuple, &index.ty) {
                     (Some(items), Ty::Literal(LiteralTy::Int(at))) => {
                         match tuple_position(at, items.len()) {
-                            Some(position) => items[position].clone(),
+                            Some(position) => {
+                                known = true;
+                                items[position].clone()
+                            }
                             None => {
                                 let index_span = self.span(index_expr.syntax());
                                 let items = match items.len() {
@@ -327,7 +332,12 @@ impl Checker<'_> {
                 return Typed::ERROR;
             }
         };
-        Typed::new(self.add(kind, span), ty)
+        let node = if known {
+            self.add_known_index(kind, span)
+        } else {
+            self.add(kind, span)
+        };
+        Typed::new(node, ty)
     }
 
     /// `+` on two lists.
