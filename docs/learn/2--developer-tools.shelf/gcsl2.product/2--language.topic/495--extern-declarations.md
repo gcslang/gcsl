@@ -32,7 +32,11 @@ explicitly.
 The standard library uses `extern "builtin"` to declare functions that
 the runtime supplies. A primitive runs without a host, is always
 unordered, and computes its arguments only as far as it needs them.
-The checker checks the declaration against the runtime's signature.
+The checker checks the declaration against the runtime's signature. A
+declaration can have type parameters, each standing where the primitive
+takes or gives a value of any type, as in `fn listNext<T>(list: List<T>):
+[T, List<T>]?`. A call of a primitive given a callable throws what the
+callable throws.
 
 ```gcsl
 import "builtins"

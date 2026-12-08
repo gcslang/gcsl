@@ -3,7 +3,8 @@ title: Lists and Ranges
 type: reference
 description: How GCSL 2 makes lists and ranges, what a list literal's type
   is, how it reads items and slices, joins and compares lists, and looks for
-  an item with in, and why an item is computed only when it is needed.
+  an item with in, the list methods such as map and filter, and why a list
+  computes only as much of its items and its length as is asked of it.
 related:
   - gcsl2/language/strings
   - gcsl2/language/loops
@@ -69,19 +70,69 @@ A list built up in a loop, and a list written with a type such as
 `List<String>`, has a list type, and its length is checked when the
 program runs. See [Types](~gcsl2/language/types).
 
-## Each item is computed when it is needed
+## A list computes only as much as is asked of it
 
-A list's length is known without computing its items, and each item is
-computed the first time something needs it, then never again. An item
-nothing needs is never computed:
+Each item is computed the first time something needs it, then never
+again. An item nothing needs is never computed:
 
 ```gcsl
 [1 // 0, 2][1]    # 2
 ```
 
+A list's length is lazy too. A list written out, or made by `map`, knows
+how many items it has without computing any of them. A list made by
+`filter` finds its items as something asks for them: it tests the items
+it is given in order, as far as it needs to, and no further. Asking for
+more goes on from where it stopped, so each item is tested at most once,
+however many times the list is read:
+
+```gcsl
+let found = (for i in 0..1000000 { i }).filter(n => n * n > 50)
+found.first()    # 8, after testing the first nine numbers
+```
+
+Reading the list reaches as far as the reading needs: `found[2]` tests
+until it has three items, `x in found` until it finds `x`, and a `for` loop
+over it until the loop stops. `found.len()`, showing the list, and
+comparing it with a list of another length reach its end.
+
 Joining, spreading, and slicing lists share their items rather than
 copying them, so an item computed through one list is computed for all of
-them.
+them. Joining or spreading a list whose length isn't known yet doesn't
+find it: `found + [0]` and `[...found, 0]` stay as lazy as `found`.
+
+A slice, and `skip`, `take`, `chunk` and `windows` on a list whose length
+is known, share the list's slots rather than copying them, so taking one
+costs the same however long the list is.
+
+## List methods
+
+These methods give a new list, and compute no item to make it.
+
+| Method | Gives | Example | Value |
+|---|---|---|---|
+| `len()` | How many items there are. | `[1, 2, 3].len()` | `3` |
+| `map(f)` | `f` of each item, each computed when it is needed. | `[1, 2].map(n => n * 10)` | `[10, 20]` |
+| `filter(test)` | The items for which `test` gives `true`. | `[1, 2, 3, 4].filter(n => n % 2 == 0)` | `[2, 4]` |
+| `first()` | The first item, or `none` if there are none. | `[5, 6].first()` | `5` |
+| `skip(count)` | The items after the first `count`. | `[1, 2, 3].skip(1)` | `[2, 3]` |
+| `take(count)` | The first `count` items, or fewer. | `[1, 2, 3].take(2)` | `[1, 2]` |
+| `chunk(size)` | Lists of `size` items in turn. The last can be shorter. | `[1, 2, 3].chunk(2)` | `[[1, 2], [3]]` |
+| `windows(size)` | Every run of `size` neighboring items. | `[1, 2, 3].windows(2)` | `[[1, 2], [2, 3]]` |
+| `toList()` | The list itself. | `[1, 2].toList()` | `[1, 2]` |
+
+`chunk` and `windows` throw `Error::InvalidArgument` for a size below one.
+A `count` below zero counts as zero.
+
+A list keeps the callable given to `map` or `filter`, and calls it as the
+list's items are needed, so the callable can't be ordered, and can't be a
+lambda that changes its caller's bindings.
+
+When the test of a `filter` fails part of the way through the list, the
+items found before the failure can still be read. Asking for anything
+after it gives the failure. A `try` around a `filter` whose test can fail
+finds the whole list before choosing a side: see
+[Failure and Laziness](~gcsl2/language/failure-and-laziness#a-try-finds-the-length-of-a-list-it-made).
 
 ## Reading items
 
@@ -127,8 +178,10 @@ Strings slice the same way, by code point; see
 `+` joins two lists: `[1, 2] + [3]` is `[1, 2, 3]`.
 
 `==` compares two lists item by item, in order. An `Int` item equals a
-`Float` item of the same value, so `[1, 2] == [1, 2.0]` is `true`. The
-first difference decides, and the items after it are never computed:
+`Float` item of the same value, so `[1, 2] == [1, 2.0]` is `true`. Lists
+of different lengths are never equal, and no item is computed to find
+that out. Otherwise the first difference decides, and the items after it
+are never computed:
 
 ```gcsl
 [1, 1 // 0] == [2, 0]    # false
