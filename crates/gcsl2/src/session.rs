@@ -369,7 +369,7 @@ impl Session {
         module_name: Option<&str>,
     ) -> io::Result<FileChecked> {
         let phases = Phases::start();
-        let loaded = load::load(&self.front, jobs, path, module_name)?;
+        let loaded = load::load(&self.front, jobs, path, module_name, analyze)?;
         Ok(self.check_loaded(jobs, loaded, analyze, phases))
     }
 
@@ -408,10 +408,16 @@ impl Session {
                 modules: loaded.modules,
                 prelude: (prelude_file, prelude),
                 analyze,
+                link: true,
             },
+            Some(loaded.entry),
             &mut phases,
         );
-        let checked = declared.check_program(loaded.entry, loaded.file, Some(&answers));
+        let request = checked::RequestAnswers {
+            found: &answers,
+            front,
+        };
+        let checked = declared.check_program(loaded.entry, loaded.file, Some(&request));
         phases.end(front.env(), "statements");
         let mut order = loaded.order;
         order.push(prelude_file);
@@ -444,7 +450,7 @@ impl Session {
         let mut phases = Phases::start();
         let front = &mut self.front;
         let top = crate::module_top(front, path)?;
-        let loaded = load::load_module(front, jobs, &top);
+        let loaded = load::load_module(front, jobs, &top, analyze);
         let (prelude_file, prelude) = files::language_prelude(front);
         let mut diagnostics: Vec<Diagnostic> = loaded.diagnostics;
         for (_, unit) in loaded.modules.units() {
@@ -468,10 +474,16 @@ impl Session {
                     modules: loaded.modules,
                     prelude: (prelude_file, prelude),
                     analyze,
+                    link: false,
                 },
+                None,
                 &mut phases,
             );
-            let (found, learned) = declared.analyze_units(&loaded.units, Some(&answers));
+            let request = checked::RequestAnswers {
+                found: &answers,
+                front,
+            };
+            let (found, learned) = declared.analyze_units(&loaded.units, Some(&request));
             phases.end(front.env(), "statements");
             diagnostics.extend(found);
             facts = learned;
@@ -483,10 +495,7 @@ impl Session {
     }
 }
 
-type CheckedRequest = (
-    Arc<gcsl2_check::Declared>,
-    std::collections::HashMap<gcsl2_check::Definition, Arc<gcsl2_check::CheckedDefinition>>,
-);
+type CheckedRequest = (Arc<gcsl2_check::Declared>, gcsl2_check::ProgramAnswers);
 
 /// A file's program, loaded and checked: what
 /// [`Session::file_checked`] gives.

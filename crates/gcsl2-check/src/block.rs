@@ -224,6 +224,159 @@ impl Scope {
             .iter()
             .position(|field| &*field.name == name && !field.hidden && field.key.is_none())
     }
+
+    /// Every binding it refers to, by name or as a field's.
+    pub(crate) fn bindings(&self) -> Vec<BindingId> {
+        let mut found: Vec<BindingId> = self.names.values().copied().collect();
+        found.extend(
+            self.private
+                .values()
+                .flat_map(|names| names.values().copied()),
+        );
+        found.extend(self.declared.iter().copied());
+        for field in &self.fields {
+            found.extend(field.binding);
+            if let Source::Binding(id) = field.source {
+                found.push(id);
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
+    /// Every slot it holds itself: of its spreads, and of its fields whose
+    /// keys are computed.
+    pub(crate) fn slots(&self) -> Vec<SlotAt> {
+        let mut found: Vec<SlotAt> = self
+            .spreads
+            .iter()
+            .filter_map(|spread| spread.slot)
+            .collect();
+        for item in &self.dynamic {
+            if let DynamicItem::Entry { key, value, .. } = item {
+                found.extend(key.iter().chain(value).copied());
+            }
+        }
+        found
+    }
+
+    /// Whether a type it holds names a lambda checked at each call, whose
+    /// instances only the computation that made it can check.
+    pub(crate) fn mentions_lambda(&self) -> bool {
+        self.fields.iter().any(|field| field.ty.mentions_lambda())
+            || self.dynamic.iter().any(|item| match item {
+                DynamicItem::Entry {
+                    key_ty, value_ty, ..
+                } => key_ty.mentions_lambda() || value_ty.mentions_lambda(),
+                DynamicItem::Spread { .. } => false,
+            })
+            || self.open_vars.iter().any(Ty::mentions_lambda)
+            || self.open_fields.iter().any(|(_, ty)| ty.mentions_lambda())
+            || self
+                .open_keyed
+                .iter()
+                .chain(&self.open_rests)
+                .any(|(key, value)| key.mentions_lambda() || value.mentions_lambda())
+    }
+
+    /// What it has that `before`, the same scope before one statement was
+    /// checked, did not: the names it made, and the fields it declared,
+    /// after those it had. `None` if the statement changed what was there,
+    /// as a spread does, which replaces fields above it.
+    pub(crate) fn added_since(&self, before: &Scope) -> Option<Scope> {
+        let unchanged = self.fields.len() >= before.fields.len()
+            && self
+                .fields
+                .iter()
+                .zip(&before.fields)
+                .all(|(now, then)| now.name == then.name && now.binding == then.binding)
+            && self.spreads.len() == before.spreads.len()
+            && self.dynamic.len() == before.dynamic.len()
+            && self.open_vars.len() == before.open_vars.len()
+            && self.open_fields.len() == before.open_fields.len()
+            && self.open_keyed.len() == before.open_keyed.len()
+            && self.open_rests.len() == before.open_rests.len()
+            && self.broken == before.broken
+            && self.declared.starts_with(&before.declared);
+        if !unchanged {
+            return None;
+        }
+        let mut added = Scope {
+            unit: self.unit,
+            object: self.object && !before.object,
+            ..Scope::default()
+        };
+        for (name, id) in &self.names {
+            if before.names.get(name) != Some(id) {
+                added.names.insert(name.clone(), *id);
+            }
+        }
+        for (file, names) in &self.private {
+            for (name, id) in names {
+                if before.private.get(file).and_then(|names| names.get(name)) != Some(id) {
+                    added
+                        .private
+                        .entry(*file)
+                        .or_default()
+                        .insert(name.clone(), *id);
+                }
+            }
+        }
+        added.declared = self.declared[before.declared.len()..].to_vec();
+        added.fields = self.fields[before.fields.len()..].to_vec();
+        added.warned = self.warned.difference(&before.warned).cloned().collect();
+        Some(added)
+    }
+
+    /// Adds what `added`, what one statement added to this unit's scope
+    /// ([`added_since`](Self::added_since)), has.
+    pub(crate) fn add(&mut self, added: Scope) {
+        self.names.extend(added.names);
+        for (file, names) in added.private {
+            self.private.entry(file).or_default().extend(names);
+        }
+        self.declared.extend(added.declared);
+        self.fields.extend(added.fields);
+        self.warned.extend(added.warned);
+        self.object |= added.object;
+    }
+
+    /// It, with each binding it refers to given by `binding`, and each slot
+    /// it holds by `slot`.
+    pub(crate) fn mapped(
+        mut self,
+        binding: &dyn Fn(BindingId) -> BindingId,
+        slot: &dyn Fn(SlotAt) -> SlotAt,
+    ) -> Self {
+        for id in self.names.values_mut() {
+            *id = binding(*id);
+        }
+        for names in self.private.values_mut() {
+            for id in names.values_mut() {
+                *id = binding(*id);
+            }
+        }
+        for id in &mut self.declared {
+            *id = binding(*id);
+        }
+        for field in &mut self.fields {
+            field.binding = field.binding.map(binding);
+            if let Source::Binding(id) = &mut field.source {
+                *id = binding(*id);
+            }
+        }
+        for spread in &mut self.spreads {
+            spread.slot = spread.slot.map(slot);
+        }
+        for item in &mut self.dynamic {
+            if let DynamicItem::Entry { key, value, .. } = item {
+                *key = key.map(slot);
+                *value = value.map(slot);
+            }
+        }
+        self
+    }
 }
 
 /// What a block's object holds that the checker cannot list.
@@ -392,23 +545,29 @@ impl Checker<'_> {
     /// `control` is set, the block is where `break` and `continue` can be
     /// used: a loop's body, or a block in one.
     pub(crate) fn block(&mut self, statements: &[Stmt], span: Span, control: bool) -> Typed {
-        self.block_with(statements, None, span, control).0
+        self.block_with(statements, None, None, span, control).0
     }
 
     /// Checks a unit's statements, each in the file paired with it, in its
     /// scope, which is the current one, and whose declarations are made
     /// already. Returns the unit's object, of every field its files
     /// declare, and each file's own value: see [`crate::module`].
+    ///
+    /// If `only` is given, only the statement at that place among them is
+    /// checked, as it would be among them, for an answer for it alone: what
+    /// it reads of the others is in the scope already. See
+    /// [`Declared::check_statement`](crate::Declared::check_statement).
     pub(crate) fn unit_block(
         &mut self,
         statements: &[(gcsl2_diagnostics::FileId, Stmt)],
         all: &[gcsl2_diagnostics::FileId],
         span: Span,
         values: bool,
+        only: Option<usize>,
     ) -> (Vec<SlotAt>, Vec<(gcsl2_diagnostics::FileId, Typed)>) {
         let (files, statements): (Vec<_>, Vec<_>) = statements.iter().cloned().unzip();
         let (_, mut file_values, guards) =
-            self.block_with(&statements, Some((&files, values)), span, false);
+            self.block_with(&statements, Some((&files, values)), only, span, false);
         if values {
             // A file with no statements gives the empty object.
             for file in all {
@@ -520,6 +679,7 @@ impl Checker<'_> {
         &mut self,
         statements: &[Stmt],
         unit: Option<(&[gcsl2_diagnostics::FileId], bool)>,
+        only: Option<usize>,
         span: Span,
         control: bool,
     ) -> (Typed, Vec<(gcsl2_diagnostics::FileId, Typed)>, Vec<SlotAt>) {
@@ -570,6 +730,9 @@ impl Checker<'_> {
         self.begin_steps(control);
         let mut lines: Vec<(gcsl2_diagnostics::FileId, crate::steps::FileLine)> = Vec::new();
         for (index, statement) in statements.iter().enumerate() {
+            if only.is_some_and(|only| only != index) {
+                continue;
+            }
             if let Some(files) = files {
                 self.switch_file(files[index]);
             }
@@ -835,9 +998,11 @@ impl Checker<'_> {
                 }
             }
             // A field that shares a method's name is reported once, when its
-            // unit is checked.
-            let fields_ty = self.fields_ty();
-            self.warn_fields_named_as_methods(&fields_ty);
+            // unit is checked: whole, not a statement alone.
+            if only.is_none() {
+                let fields_ty = self.fields_ty();
+                self.warn_fields_named_as_methods(&fields_ty);
+            }
             let values = unit.is_some_and(|(_, values)| values);
             let file_values = if values {
                 self.unit_values(&guards, file_ends, file_values)

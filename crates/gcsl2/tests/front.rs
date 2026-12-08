@@ -275,9 +275,51 @@ fn checking_a_module_on_many_threads_gives_the_same_diagnostics_each_time() {
     }
 }
 
+#[test]
+fn directories_that_read_each_other_check_alike_on_many_threads() {
+    // As `tests/modules.rs` has them: no value needs itself in the first,
+    // and two do in the second, which is reported each time.
+    let quiet: &[(&str, &str)] = &[
+        ("/proj/mod.gcsl", ""),
+        ("/proj/a/a.gcsl", "import b\nx = 1\nz = b.y + 1"),
+        ("/proj/b/b.gcsl", "import a\ny = a.x + 1"),
+    ];
+    let cycle: &[(&str, &str)] = &[
+        ("/proj/mod.gcsl", ""),
+        ("/proj/a/a.gcsl", "import b\nx = b.y"),
+        ("/proj/b/b.gcsl", "import a\ny = a.x"),
+    ];
+    for (files, reported) in [(quiet, false), (cycle, true)] {
+        for round in 0..20 {
+            let jobs: Box<dyn Jobs> = if round % 2 == 0 {
+                Box::new(Threads::new())
+            } else {
+                Box::new(Sequential)
+            };
+            let mut sources = SourceMap::new();
+            let checked = check_module(
+                &mut sources,
+                Arc::new(Counting::new(files)),
+                &Options::new(),
+                &*jobs,
+                "/proj".as_ref(),
+            )
+            .unwrap();
+            let shown = render(&checked.diagnostics, &sources, Color::Never);
+            assert_eq!(
+                shown.contains("is used before its value is made"),
+                reported,
+                "{shown}"
+            );
+            assert_eq!(checked.diagnostics.len(), usize::from(reported), "{shown}");
+        }
+    }
+}
+
 /// A module whose definitions are checked alone: `join` has a mistake,
-/// `both` calls one of another directory, and `reads` reads a field,
-/// which only checking the statements gives.
+/// `both` calls one of another directory, and `reads` reads a field of the
+/// directory above, which it takes from the answer for that directory's
+/// statements.
 const DEFINITIONS: &[(&str, &str)] = &[
     ("/proj/mod.gcsl", "base = 1"),
     (
@@ -309,7 +351,7 @@ fn definitions_checked_alone_on_many_threads_are_as_on_one() {
         )
     };
     let (checked, not_alone, expected) = check(&Sequential);
-    assert_eq!((checked, not_alone), (4, 1));
+    assert_eq!((checked, not_alone), (5, 0));
     // What each definition reports is what checking its module reports in
     // it.
     let mut sources = SourceMap::new();
@@ -330,5 +372,89 @@ fn definitions_checked_alone_on_many_threads_are_as_on_one() {
             check(&Threads::new()),
             (checked, not_alone, expected.clone())
         );
+    }
+}
+
+/// Jobs on twelve threads.
+struct Twelve;
+
+impl Jobs for Twelve {
+    fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        let next = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            for _ in 0..12 {
+                scope.spawn(|| {
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        if index >= count {
+                            break;
+                        }
+                        job(index);
+                    }
+                });
+            }
+        });
+    }
+}
+
+#[test]
+fn the_prelude_and_io_load_alike_whichever_is_reached_first() {
+    // `print.gcsl`, a file of the prelude, imports `io`, whose `Writer`
+    // and `Error::Io` see the prelude's `Error` by scope. One file prints,
+    // so the prelude's file is loaded and then `io`; the other imports
+    // `io` and writes without printing, so `io` is loaded first, and the
+    // prelude's file not at all. Each runs the same on one thread and on
+    // twelve.
+    let files: &[(&str, &str)] = &[
+        ("/proj/mod.gcsl", ""),
+        (
+            "/proj/printing/a.gcsl",
+            "fn show(x: Int) -> {} { print(x) }\nfn both() -> {} { show(1)\neprint(2) }\nboth()",
+        ),
+        (
+            "/proj/writing/a.gcsl",
+            "import \"io\"\nfn show(x: Int) -> {} { io.stdout.write(\"{x}\\n\") }\nshow(3)",
+        ),
+    ];
+    for (path, stdout, stderr) in [
+        ("/proj/printing/a.gcsl", "1\n", "2\n"),
+        ("/proj/writing/a.gcsl", "3\n", ""),
+    ] {
+        for round in 0..10 {
+            let jobs: Box<dyn Jobs> = if round % 2 == 0 {
+                Box::new(Sequential)
+            } else {
+                Box::new(Twelve)
+            };
+            let mut sources = SourceMap::new();
+            let outcome = run_file_with(
+                &mut sources,
+                Arc::new(Counting::new(files)),
+                &Options::new(),
+                &*jobs,
+                path.as_ref(),
+            )
+            .unwrap();
+            let shown = render(&outcome.diagnostics, &sources, Color::Never);
+            assert!(outcome.diagnostics.is_empty(), "{path}: {shown}");
+            assert_eq!(
+                (&*outcome.stdout, &*outcome.stderr),
+                (stdout, stderr),
+                "{path}"
+            );
+            let names: Vec<&str> = (0..sources.len())
+                .map(|index| {
+                    sources
+                        .file(gcsl2::FileId::from_index(u32::try_from(index).unwrap()))
+                        .name()
+                })
+                .collect();
+            assert_eq!(
+                names.contains(&"<prelude/print.gcsl>"),
+                path.contains("printing"),
+                "{path}: {names:?}"
+            );
+            assert!(names.contains(&"<standard module io>"), "{path}: {names:?}");
+        }
     }
 }

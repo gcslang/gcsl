@@ -19,17 +19,17 @@ note: in this call
   2 │ print(parse("zz"))
     ╰╴      ───────────
 note: needed by this
-    ╭▸ <printing prelude>:4:10
+    ╭▸ <prelude/print.gcsl>:4:10
     │
   4 │ fn print(value: Any, end = "\n", to: Writer = io.stdout) -> {} {
     ╰╴         ──────────
 note: needed by this
-    ╭▸ <printing prelude>:6:23
+    ╭▸ <prelude/print.gcsl>:6:23
     │
   6 │         let text = if value is ToString { value.toString() } else { value.debugString() }
     ╰╴                      ─────
 note: needed by this
-    ╭▸ <printing prelude>:7:18
+    ╭▸ <prelude/print.gcsl>:7:18
     │
   7 │         to.write(text + end)
     ╰╴                 ────

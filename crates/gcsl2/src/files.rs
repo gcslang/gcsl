@@ -14,10 +14,11 @@
 //! - [`Parsed`]: a file's syntax tree. Each file parses alone, so files
 //!   can be parsed on several threads at once.
 //!
-//! The language's prelude is a file too, [`Source::Language`], so an
-//! engine parses it once however many requests it serves:
-//! [`language_prelude`]. Declaring it is still each request's: see plan
-//! step 6 in `docs/design/checker-on-the-engine.md`.
+//! The prelude's files are files too, the language's, [`Source::Language`],
+//! and the library's, [`Source::PreludeFile`], so an engine parses each
+//! once however many requests it serves: [`language_prelude`]. Declaring
+//! them is still each request's: see plan step 6 in
+//! `docs/design/checker-on-the-engine.md`, and `docs/design/prelude-and-statements.md`.
 //!
 //! [`module_files`] lists every file of a module, a level of directories
 //! at a time, each level as a set of jobs, for parsing a whole module.
@@ -53,7 +54,9 @@ pub(crate) enum Source {
     /// The language's prelude, [`gcsl2_check::PRELUDE`], which every file
     /// sees: parsed once for each engine, however many requests it serves.
     Language,
-    StandardPrelude(crate::standard::Prelude),
+    /// A file of the prelude's module written in the library, by name, as
+    /// `print.gcsl`: see [`gcsl2_check::PRELUDE_LIBRARY`].
+    PreludeFile(&'static str),
     Standard(&'static str),
 }
 
@@ -155,7 +158,7 @@ impl Env {
                     format!("<prelude of .{}>", self.options.extensions[*index].name)
                 }
                 Source::Language => "<prelude>".to_owned(),
-                Source::StandardPrelude(prelude) => prelude.name().to_owned(),
+                Source::PreludeFile(name) => format!("<prelude/{name}>"),
                 Source::Standard(name) => format!("<standard module {name}>"),
             },
             str::to_owned,
@@ -164,7 +167,7 @@ impl Env {
         files.ids.insert(source.clone(), id);
         if matches!(
             source,
-            Source::Language | Source::StandardPrelude(_) | Source::Standard(_)
+            Source::Language | Source::PreludeFile(_) | Source::Standard(_)
         ) {
             files.library.push(id);
         }
@@ -315,7 +318,12 @@ impl Question<Env> for Text {
                 .unwrap_or_default()
                 .into()),
             Source::Language => Ok(gcsl2_check::PRELUDE.into()),
-            Source::StandardPrelude(prelude) => Ok(prelude.text().into()),
+            Source::PreludeFile(name) => Ok(gcsl2_check::PRELUDE_LIBRARY
+                .iter()
+                .find(|(file, _)| file == name)
+                .map(|(_, text)| *text)
+                .expect("a file of the prelude's module")
+                .into()),
             Source::Standard(name) => Ok(crate::standard::module(name).unwrap().1.into()),
         })
     }

@@ -2083,10 +2083,14 @@ impl Checker<'_> {
     }
 
     /// The facts recorded, made plain data, as of this computation's end:
-    /// those found while checking `only`, if it is given, else all of them.
-    pub(crate) fn finish_facts(&mut self, only: Option<DefId>) -> Option<Facts> {
+    /// those found while checking one of the definitions `only`, if it is
+    /// given, else all of them.
+    pub(crate) fn finish_facts(&mut self, only: Option<&[DefId]>) -> Option<Facts> {
         let recorder = *self.recorder.take()?;
-        let keep = |owner: &Within| only.is_none() || *owner == only;
+        let keep = |owner: &Within| match only {
+            None => true,
+            Some(only) => owner.is_some_and(|owner| only.contains(&owner)),
+        };
         let mut texts = Texts::default();
         // The types first, letting each go as it is shown: what they hold,
         // which would otherwise be freed already, is not kept while the

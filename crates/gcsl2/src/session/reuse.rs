@@ -89,20 +89,22 @@ fn what_each_kind_of_edit_computes_again() {
 /// What each analysis computed. With no edit, or one to a file the module
 /// does not load, the program is the same, and nothing of it is computed
 /// again. After any edit to a file it loads, every definition is checked
-/// again: see section 1 of the plan.
+/// again: see section 1 of the plan. An analysis loads the whole prelude,
+/// so that a tool offers every name it declares: its library's files, and
+/// `io`, which they import.
 const COUNTS: &str = "\
 cold: 0 diagnostics
   (restarts): 1
   CheckDefinition: 91
-  Declared: 32
-  DefinitionCallees: 90
+  Declared: 33
   DirUnit: 33
   Entries: 33
-  ImportTarget: 30
+  FindModule: 1
+  ImportTarget: 31
   Listing: 33
-  Parsed: 62
+  Parsed: 65
   ProgramDeclared: 1
-  Text: 62
+  Text: 65
 nothing changed: 0 diagnostics
   (restarts): 1
 a file the module does not load changed: 0 diagnostics
@@ -112,7 +114,6 @@ a body changed in place: 0 diagnostics
   (restarts): 1
   CheckDefinition: 91
   Declared: 1
-  DefinitionCallees: 90
   Entries: 3
   Parsed: 1
   ProgramDeclared: 1
@@ -120,28 +121,24 @@ a body changed, moving what follows: 0 diagnostics
   (restarts): 1
   CheckDefinition: 91
   Declared: 1
-  DefinitionCallees: 90
   Parsed: 1
   ProgramDeclared: 1
 a comment inserted above the declarations: 0 diagnostics
   (restarts): 1
   CheckDefinition: 91
   Declared: 1
-  DefinitionCallees: 90
   Parsed: 1
   ProgramDeclared: 1
 a signature changed: 1 diagnostics
   (restarts): 1
   CheckDefinition: 91
   Declared: 1
-  DefinitionCallees: 90
   Parsed: 1
   ProgramDeclared: 1
 a declaration added: 1 diagnostics
   (restarts): 1
   CheckDefinition: 92
   Declared: 1
-  DefinitionCallees: 91
   Entries: 3
   Parsed: 1
   ProgramDeclared: 1
@@ -149,14 +146,12 @@ an import added: 0 diagnostics
   (restarts): 1
   CheckDefinition: 92
   Declared: 1
-  DefinitionCallees: 91
   Parsed: 1
   ProgramDeclared: 1
 a file added: 0 diagnostics
   (restarts): 1
   CheckDefinition: 93
   Declared: 1
-  DefinitionCallees: 92
   DirUnit: 1
   Entries: 3
   Listing: 1

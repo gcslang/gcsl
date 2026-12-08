@@ -1,4 +1,5 @@
-//! The standard modules and the part of the prelude that uses them.
+//! The standard modules, and the host operations of them and of the
+//! prelude.
 
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -10,37 +11,6 @@ use crate::{
 
 pub(crate) const DEBUG: &str = "prelude:debug";
 const IO_ERROR: &str = "io:Error::Io";
-
-/// A group of prelude definitions that is loaded together.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub(crate) enum Prelude {
-    Printing,
-    Debug,
-}
-
-impl Prelude {
-    pub(crate) fn for_name(name: &str) -> Option<Self> {
-        match name {
-            "print" | "eprint" => Some(Self::Printing),
-            "debug" => Some(Self::Debug),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn text(self) -> &'static str {
-        match self {
-            Self::Printing => include_str!("standard/prelude.gcsl"),
-            Self::Debug => include_str!("standard/debug.gcsl"),
-        }
-    }
-
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::Printing => "<printing prelude>",
-            Self::Debug => "<debug prelude>",
-        }
-    }
-}
 
 pub(crate) fn module(name: &str) -> Option<(&'static str, &'static str)> {
     match name {

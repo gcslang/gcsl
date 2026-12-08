@@ -268,6 +268,7 @@ mod tests {
                 .collect(),
             order: Vec::new(),
             exports: true,
+            reads: Vec::new(),
         }
     }
 

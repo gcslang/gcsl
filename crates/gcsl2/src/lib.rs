@@ -549,7 +549,7 @@ pub fn check_definitions(
 ) -> std::io::Result<CheckedDefinitions> {
     let mut front = files::Front::new(files::Env::new(host, options.clone(), sources));
     let top = module_top(&front, path)?;
-    let loaded = load::load_module(&front, jobs, &top);
+    let loaded = load::load_module(&front, jobs, &top, false);
     let prelude = files::language_prelude(&front);
     files::add_files(&front, sources);
     let mut order = loaded.order;
@@ -572,6 +572,7 @@ pub fn check_definitions(
             modules: loaded.modules,
             prelude,
             analyze: false,
+            link: true,
         })),
     );
     let questions: Vec<checked::CheckDefinition> = front
