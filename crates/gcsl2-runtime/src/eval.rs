@@ -4197,15 +4197,23 @@ impl<'p> Machine<'p> {
                     _ => unreachable!("checked above"),
                 })
             }
-            &NodeKind::Contains { kind, negate, .. } => {
+            NodeKind::Contains {
+                kind, negate, keys, ..
+            } => {
+                let (kind, negate) = (*kind, *negate);
                 let haystack = self.pop().plain();
                 let needle = self.pop();
                 let found = match (kind, &haystack) {
                     (ContainsKind::Substring, Value::String(text)) => {
                         text.contains(&*string(needle))
                     }
+                    // Only a key the object's type lists, as a read finds.
                     (ContainsKind::Key, Value::Object(object)) => {
-                        object.shape().position(&Key::from_value(needle)).is_some()
+                        let key = Key::from_value(needle);
+                        object.shape().position(&key).is_some()
+                            && keys
+                                .as_ref()
+                                .is_none_or(|keys| finds(self.program, keys, &key))
                     }
                     _ => unreachable!("the checker guarantees what `in` looks in"),
                 };

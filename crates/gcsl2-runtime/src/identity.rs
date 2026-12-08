@@ -1018,6 +1018,7 @@ impl CodeIdentities {
                 needle,
                 haystack,
                 by,
+                keys,
             } => {
                 out.push(24);
                 out.push(match kind {
@@ -1031,6 +1032,14 @@ impl CodeIdentities {
                 if let Some(by) = by {
                     self.type_tests(frame, &by.tests);
                     next.push(Work::Node(by.project));
+                }
+                // Only a key looked for has them, so nothing else's
+                // identity changes.
+                if *kind == ContainsKind::Key {
+                    flag(&mut frame.out, keys.is_some());
+                    if let Some(keys) = keys {
+                        self.key_filter(frame, keys);
+                    }
                 }
             }
             NodeKind::EqualBy {

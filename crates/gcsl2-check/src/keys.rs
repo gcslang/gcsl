@@ -52,6 +52,14 @@ pub(crate) fn key_filter(object: &ObjectTy) -> KeyFilter {
     KeyFilter { keys, tests }
 }
 
+/// The keys a key looked for in an object of type `object` can find, as
+/// [`key_filter`] gives them, or `None` if it finds every key, as for
+/// `Object`.
+pub(crate) fn finding_filter(object: &ObjectTy) -> Option<Arc<KeyFilter>> {
+    let filter = key_filter(object);
+    (!filter.tests.iter().any(Option::is_none)).then(|| Arc::new(filter))
+}
+
 /// The member of `ty` that keeps a value of it from being a key, if one
 /// does: a callable, a range, a type, or `Any`, which can be any of them.
 pub(crate) fn not_a_key(ty: &Ty) -> Option<Ty> {

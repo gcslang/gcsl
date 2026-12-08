@@ -1022,6 +1022,10 @@ pub enum NodeKind {
         /// For an item looked for in a list, how values of types that say
         /// what they are compared by are compared, if any can be met.
         by: Option<Box<EqualBy>>,
+        /// For a key looked for in an object, the keys it can find, as a
+        /// read through a computed key finds them: those the object's type
+        /// lists. `None` finds every key.
+        keys: Option<Arc<KeyFilter>>,
     },
     /// Whether two values are equal, as `==` and `!=` compare them deeply,
     /// where values of types that say what they are compared by can be
@@ -1355,9 +1359,15 @@ impl NodeKind {
                     *keys = Arc::new(retabled_filter(keys, types));
                 }
             }
-            NodeKind::Contains { by: Some(by), .. }
-            | NodeKind::EqualBy { by, .. }
-            | NodeKind::ShowBy { by, .. } => {
+            NodeKind::Contains { by, keys, .. } => {
+                if let Some(by) = by {
+                    by.tests = retabled_tests(&by.tests, types).into();
+                }
+                if let Some(keys) = keys {
+                    *keys = Arc::new(retabled_filter(keys, types));
+                }
+            }
+            NodeKind::EqualBy { by, .. } | NodeKind::ShowBy { by, .. } => {
                 by.tests = retabled_tests(&by.tests, types).into();
             }
             NodeKind::Coerce(_, coercion) => {
@@ -1385,7 +1395,6 @@ impl NodeKind {
             | NodeKind::Index(..)
             | NodeKind::Slice(..)
             | NodeKind::CheckLength { .. }
-            | NodeKind::Contains { .. }
             | NodeKind::If { .. }
             | NodeKind::FieldNamed { .. }
             | NodeKind::Mark(..)

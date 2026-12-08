@@ -68,6 +68,29 @@ let r = { [k] = 1; ...m }
     ]);
 }
 
+/// `in` finds only a key the object's type lists, as a read through a
+/// computed key does: an object narrowed from `Any` can hold more.
+#[test]
+fn in_finds_only_the_keys_the_type_lists() {
+    values(&[
+        (
+            "fn get(): Any { { a = 1; b = \"s\" } }
+let x = get()
+let k: String = \"b\"
+match x { { a: Int } => [k in x, k not in x, \"a\" in x]; else => [] }",
+            "[false, true, true]",
+        ),
+        // Every key, for `Object`.
+        (
+            "fn get(): Any { { a = 1; b = \"s\" } }
+let x = get()
+let k: String = \"b\"
+match x { Object => k in x; else => false }",
+            "true",
+        ),
+    ]);
+}
+
 /// The spread that panicked at `b8c5aba`: the map's type described a field
 /// it did not replace.
 #[test]
