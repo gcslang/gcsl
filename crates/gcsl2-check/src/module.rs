@@ -1458,6 +1458,22 @@ impl Checker<'_> {
         let Some(declared) = self._declared.as_ref() else {
             return false;
         };
+        // What it can read a field of is a directory above it or one its
+        // files import: if none is being checked, it reads none that is.
+        let checking = |unit: UnitId| self.units[unit.index()].progress == Progress::Checking;
+        let above = self
+            .modules
+            .chain(id)
+            .into_iter()
+            .any(|unit| unit != id && checking(unit));
+        let imported = self.modules.unit(id).files.iter().any(|file| {
+            self.file_imports
+                .get(&file.file)
+                .is_some_and(|units| units.iter().any(|unit| checking(*unit)))
+        });
+        if !above && !imported {
+            return false;
+        }
         declared
             .units_read(id)
             .iter()
