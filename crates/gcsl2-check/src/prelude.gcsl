@@ -494,6 +494,10 @@ impl Range {
     fn hasEnd(): Bool { rangeEndpoint(this, true) != none }
 }
 
+# Every object. A method every object has is reached through it when a
+# field of the same name hides it: `Object.keys(o)`.
+type Object = { [Any]: Any }
+
 # The language's behaviors, as traits a type can implement. The checker
 # reasons with the built-in types' arithmetic, comparison and equality
 # itself; their `impl`s here make them members of the traits, so that a
