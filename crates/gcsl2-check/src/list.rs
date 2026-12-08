@@ -278,6 +278,15 @@ impl Checker<'_> {
     pub(crate) fn contains(&mut self, op: BinaryOp, operands: &Operands, span: Span) -> Typed {
         let (needle, haystack) = (&operands.left, &operands.right);
         let symbol = op.symbol();
+        // A type of its own with its own `Contains` answers by it, before
+        // the language's own rules for lists, strings and objects.
+        let fixed = Self::fixed_behavior(&haystack.ty);
+        if !fixed
+            && self.has_own_behavior(&haystack.ty, "Contains", "contains")
+            && let Some(typed) = self.contains_call(op, operands, span)
+        {
+            return typed;
+        }
         let kind = match haystack.ty.as_list().map_or_else(
             || match haystack.ty.as_object() {
                 Some(object) => Ty::Object(object),
@@ -326,6 +335,14 @@ impl Checker<'_> {
                 ContainsKind::Key
             }
             Ty::Error => return Typed::ERROR,
+            // A range, or another type the language's own rules do not look
+            // in, answers by its `Contains`.
+            _ if !fixed
+                && self.behavior_applies_with(&haystack.ty, "Contains", "contains", true)
+                && let Some(typed) = self.contains_call(op, operands, span) =>
+            {
+                return typed;
+            }
             other => {
                 let diagnostic = Diagnostic::error(
                     format!(
@@ -349,6 +366,28 @@ impl Checker<'_> {
             span,
         );
         Typed::new(node, Ty::Bool)
+    }
+
+    /// `x in xs` or `x not in xs`, at `span`, as a call of the `contains`
+    /// of the right operand's `Contains`, with the left operand: `None` if
+    /// no `impl` gives every value of its type the method.
+    fn contains_call(&mut self, op: BinaryOp, operands: &Operands, span: Span) -> Option<Typed> {
+        let shown = format!("`{}`", op.symbol());
+        let call = self.behavior_call(
+            "Contains",
+            "contains",
+            &operands.right,
+            std::slice::from_ref(&operands.left),
+            &shown,
+            span,
+        )?;
+        if op != BinaryOp::NotIn {
+            return Some(call);
+        }
+        let Some(node) = call.node else {
+            return Some(call);
+        };
+        Some(Typed::new(self.add(NodeKind::Not(node), span), Ty::Bool))
     }
 
     /// Reports that `in` looked for `needle`, which is not a string, in

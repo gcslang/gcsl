@@ -752,6 +752,36 @@ fn b(): Version { Version{ \"1.10\" } }
 }
 
 #[test]
+fn in_goes_through_contains() {
+    let bag = "type Bag = distinct List<Int>
+impl Contains<Int> for Bag { fn contains(item: Int): Bool { (item * 2) in (this: List<Int>) } }
+fn has<T: Contains<Int>>(xs: T, x: Int): Bool { x in xs }
+";
+    values(&[
+        // A range, by its bounds.
+        (
+            "[3 in 1..5, 5 in 1..5, 5 in 1..=5, 0 not in 1..5]",
+            "[true, false, true, true]",
+        ),
+        // A type of its own with its own `Contains`, before its payload's.
+        (
+            &format!("{bag}[2 in Bag{{ [4] }}, 4 in Bag{{ [4] }}, 2 not in Bag{{ [4] }}]"),
+            "[true, false, false]",
+        ),
+        // Without one, a distinct type looks in its payload.
+        (
+            "type Path = distinct String\n\"a\" in Path{ \"abc\" }",
+            "true",
+        ),
+        // Through a bound.
+        (
+            &format!("{bag}[has(1..3, 2), has(Bag{{ [2] }}, 1)]"),
+            "[true, true]",
+        ),
+    ]);
+}
+
+#[test]
 fn and_or_and_not_for_a_type_other_than_bool() {
     values(&[(
         "type Flags = distinct Int
