@@ -1066,6 +1066,24 @@ impl ObjectTy {
                 .collect::<Vec<_>>(),
         )
     }
+
+    /// The named fields it describes that may be absent, as `port?: Int`:
+    /// those a type for other fields whose keys are string literals takes,
+    /// each with its type, in order.
+    pub fn optional_fields(&self) -> Vec<(Arc<str>, Ty)> {
+        let mut found: Vec<(Arc<str>, Ty)> = Vec::new();
+        for (key, value) in &self.rests {
+            for member in key.members().iter() {
+                if let Ty::Literal(Literal::String(name)) = member
+                    && self.field(name).is_none()
+                    && !found.iter().any(|(listed, _)| listed == name)
+                {
+                    found.push((name.clone(), value.clone()));
+                }
+            }
+        }
+        found
+    }
 }
 
 /// The field whose key is the literal type `key`, as the runtime knows it.
@@ -2875,12 +2893,50 @@ impl fmt::Display for Ty {
                     first = false;
                     write!(f, "{}: {ty}", name::display(field))?;
                 }
-                for (key, ty) in object.keyed.iter().chain(&object.rests) {
+                for (key, ty) in &object.keyed {
                     if !first {
                         f.write_str("; ")?;
                     }
                     first = false;
                     write!(f, "[{key}]: {ty}")?;
+                }
+                // A type for other fields whose keys are all literals is
+                // a field of each that may be absent: `port?: Int`.
+                for (key, ty) in &object.rests {
+                    let literals: Option<Vec<Ty>> = key
+                        .members()
+                        .iter()
+                        .map(|member| match member {
+                            Ty::Literal(_) | Ty::None => Some(member.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    match literals.filter(|literals| !literals.is_empty()) {
+                        Some(literals) => {
+                            for literal in literals {
+                                if !first {
+                                    f.write_str("; ")?;
+                                }
+                                first = false;
+                                match literal {
+                                    Ty::Literal(Literal::String(name))
+                                        if !name.is_empty()
+                                            && !name.contains(['`', '\n', '\r']) =>
+                                    {
+                                        write!(f, "{}?: {ty}", name::display(&name))?;
+                                    }
+                                    other => write!(f, "[{other}]?: {ty}")?,
+                                }
+                            }
+                        }
+                        None => {
+                            if !first {
+                                f.write_str("; ")?;
+                            }
+                            first = false;
+                            write!(f, "[{key}]: {ty}")?;
+                        }
+                    }
                 }
                 f.write_str(" }")
             }

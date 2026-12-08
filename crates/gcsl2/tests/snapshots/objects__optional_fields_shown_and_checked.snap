@@ -1,0 +1,33 @@
+---
+source: crates/gcsl2/tests/objects.rs
+expression: "failure(\"type Server = { name: String; port?: Int }\nlet s: { name: String; port?: Int } = { name = \\\"s\\\" }\nlet wrong: Server = { name = \\\"w\\\"; port = \\\"x\\\" }\nlet shown: Bool = s\nlet u = if true { { a = 1 } } else { { b = \\\"b\\\" } }\nlet spread: Bool = { ...u; c = 1 }\nlet twice: { a: Int; a?: Int } = { a = 1 }\")"
+---
+error: `wrong` is declared as `Server`, but its value is an object, `{ name: "w"; port: "x" }`
+  ╭▸ input:3:21
+  │
+3 │ let wrong: Server = { name = "w"; port = "x" }
+  │            ┬─────   ━━━━━━━━━━━━━━━━━━━━━━━━━━
+  │            │
+  ╰╴           declared as `Server` here
+
+error: `shown` is declared as `Bool`, but its value is an object, `{ name: String; port?: Int }`
+  ╭▸ input:4:19
+  │
+4 │ let shown: Bool = s
+  │            ┬───   ━
+  │            │
+  ╰╴           declared as `Bool` here
+
+error: `spread` is declared as `Bool`, but its value is an object, `{ c: 1; a?: 1; b?: "b" }`
+  ╭▸ input:6:20
+  │
+6 │ let spread: Bool = { ...u; c = 1 }
+  │             ┬───   ━━━━━━━━━━━━━━━
+  │             │
+  ╰╴            declared as `Bool` here
+
+error: this type lists the field `a` twice
+  ╭▸ input:7:22
+  │
+7 │ let twice: { a: Int; a?: Int } = { a = 1 }
+  ╰╴                     ━

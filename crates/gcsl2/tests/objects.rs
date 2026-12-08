@@ -174,6 +174,50 @@ V{ \"a\" } == V{ \"a\" }"
     ));
 }
 
+/// A field can be optional: an object fits whether or not it has it, and
+/// reading it gives an optional value.
+#[test]
+fn optional_fields() {
+    values(&[
+        (
+            "type Server = { name: String; port?: Int }
+let a: Server = { name = \"a\" }
+let b: Server = { name = \"b\"; port = 80 }
+[a.port, b.port, (b.port ?? 0) + 1, a, b]",
+            "[none, 80, 81, { name = \"a\" }, { name = \"b\"; port = 80 }]",
+        ),
+        // A key that is not a name.
+        (
+            "type Ports = { [80]?: String; [443]?: String }
+let p: Ports = { [443] = \"https\" }
+p",
+            "{ [443] = \"https\" }",
+        ),
+        // Given a type, an object keeps the optional field it has.
+        (
+            "fn f(s: { port?: Int }) { s }
+let given = { port = 1; other = 2 }
+f(given)",
+            "{ port = 1 }",
+        ),
+    ]);
+}
+
+/// An optional field is shown as it is written, and a value of another
+/// type does not fit it.
+#[test]
+fn optional_fields_shown_and_checked() {
+    insta::assert_snapshot!(failure(
+        "type Server = { name: String; port?: Int }
+let s: { name: String; port?: Int } = { name = \"s\" }
+let wrong: Server = { name = \"w\"; port = \"x\" }
+let shown: Bool = s
+let u = if true { { a = 1 } } else { { b = \"b\" } }
+let spread: Bool = { ...u; c = 1 }
+let twice: { a: Int; a?: Int } = { a = 1 }"
+    ));
+}
+
 /// The spread that panicked at `b8c5aba`: the map's type described a field
 /// it did not replace.
 #[test]

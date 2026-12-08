@@ -196,7 +196,8 @@ impl Checker<'_> {
             let Ty::Object(object) = member else {
                 continue;
             };
-            for (name, ty) in object.fields() {
+            let optional = object.optional_fields();
+            for (name, ty) in object.fields().iter().chain(&optional) {
                 if fields.iter().any(|field| field.name == *name) {
                     continue;
                 }
@@ -353,6 +354,43 @@ impl Checker<'_> {
                 from: MemberFrom::Field,
                 hides,
             });
+        }
+        // Fields that may be absent, read as optional values, unless a
+        // method of the name wins over them, as over any type for other
+        // fields.
+        if objects {
+            let mut optional: Vec<(Arc<str>, Vec<Ty>)> = Vec::new();
+            for member in members.iter() {
+                if let Ty::Object(object) = member {
+                    for (name, value) in object.optional_fields() {
+                        if field_names.contains(&name) {
+                            continue;
+                        }
+                        match optional.iter_mut().find(|(listed, _)| *listed == name) {
+                            Some((_, types)) => types.push(value),
+                            None => optional.push((name, vec![value])),
+                        }
+                    }
+                }
+            }
+            for (name, types) in optional {
+                if !matches!(
+                    self.member_kind(ty, &name, span),
+                    MemberKind::Methods(Lookup::None)
+                ) {
+                    continue;
+                }
+                let field_ty = Ty::union(types.into_iter().chain([Ty::None]));
+                found.push(MemberFact {
+                    symbols: ty.field_origins(&name),
+                    ty: Some(texts.text(&field_ty)),
+                    name,
+                    role: Role::Field,
+                    signature: None,
+                    from: MemberFrom::Field,
+                    hides: None,
+                });
+            }
         }
         // Methods, `static fn`s and members of traits, by name.
         let mut names: Vec<Arc<str>> = self.methods.keys().cloned().collect();
