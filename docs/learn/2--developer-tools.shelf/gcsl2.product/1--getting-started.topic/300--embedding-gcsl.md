@@ -62,12 +62,28 @@ the source. Loading checks the Rust function's argument and result
 types against the declaration. It also reports a missing implementation
 at each use of the operation. An unused operation can stay unbound.
 
-A typed function can take up to eight GCSL arguments. Use a Rust
-`String` for a string or an `i64` for an integer within its range. Use
-`Vec<T>` for a list, `BTreeMap<String, T>` for an object of string keys,
-and `Option<T>` for an optional value. The request prepares only what
-each conversion needs. For example, a `Vec<Handle>` gives you the list's
-items so you can request individual ones later.
+A typed function can take up to eight GCSL arguments. Each argument and
+result has a Rust type that stands for a GCSL type:
+
+| GCSL type | Rust types |
+| --- | --- |
+| `Bool` | `bool` |
+| `Int` | `i64`, for an integer within its range, or `Int` |
+| `Float` | `f64` or `Float` |
+| `String` | `String` or `Arc<str>`, and `&str` as a result |
+| `Bytes` | `Vec<u8>` or `Arc<[u8]>`, and `&[u8]` as a result |
+| `List<T>` | `Vec<T>`, where `T` is a type in this table |
+| `T?` | `Option<T>` |
+| `{ [String]: T }` | `BTreeMap<String, T>` |
+| `{}` | `()`, as a result |
+| An `extern type` | `Arc<T>` for the Rust type `T` bound to it |
+| A callable | `Callable`, as an argument |
+| Anything | `Value`, or a `Handle` as an argument |
+
+A `Vec<u8>` is `Bytes`, not a list of integers: `u8` stands for no GCSL
+type of its own. The request prepares only what each conversion needs.
+For example, a `Vec<Handle>` gives you the list's items so you can
+request individual ones later.
 
 A Rust type can be narrower than the declared one: an `i64` can't hold
 every `Int`. If an argument doesn't convert, the call throws

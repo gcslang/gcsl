@@ -768,6 +768,7 @@ pub enum TypeTest {
     None,
     List,
     Range,
+    Bytes,
     Object,
     /// A callable that can be called as this shape says: see
     /// [`CallShape::fits`].
@@ -1631,6 +1632,7 @@ impl TypeTest {
             | TypeTest::None
             | TypeTest::List
             | TypeTest::Range
+            | TypeTest::Bytes
             | TypeTest::Object
             | TypeTest::Callable(_)
             | TypeTest::Literal(_)

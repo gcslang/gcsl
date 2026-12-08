@@ -101,7 +101,7 @@ fn primitive_declarations_are_checked_even_when_unreferenced() {
         ),
         (
             r#"extern "builtin" type Handle"#,
-            "the runtime provides no external types",
+            "there is no runtime type `Handle`",
         ),
         (
             r#"extern "builtin" fn missing(): Int"#,

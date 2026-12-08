@@ -54,24 +54,24 @@ impl ToString for Error::Message {
 
 # The language's own failures.
 
-# An index past either end of a list or a string.
-type Error::IndexOutOfRange = { index: Int; length: Int; sequence: "list" | "string" }
+# An index past either end of a list, a string or bytes.
+type Error::IndexOutOfRange = { index: Int; length: Int; sequence: "list" | "string" | "bytes" }
 
 impl Error for Error::IndexOutOfRange {
     fn message(): String {
-        let items = if this.sequence == "list" { "items" } else { "characters" }
-        "index {this.index} is out of range: the {this.sequence} has {this.length} {items}"
+        let has = if this.sequence == "list" { "the list has {this.length} items" } else if this.sequence == "string" { "the string has {this.length} characters" } else { "the value has {this.length} bytes" }
+        "index {this.index} is out of range: {has}"
     }
 }
 
-# A slice whose range reaches past either end of a list or a string, or
-# ends before it starts.
-type Error::SliceOutOfRange = { range: Range; length: Int; sequence: "list" | "string" }
+# A slice whose range reaches past either end of a list, a string or
+# bytes, or ends before it starts.
+type Error::SliceOutOfRange = { range: Range; length: Int; sequence: "list" | "string" | "bytes" }
 
 impl Error for Error::SliceOutOfRange {
     fn message(): String {
-        let items = if this.sequence == "list" { "items" } else { "characters" }
-        "the slice is out of range: the {this.sequence} has {this.length} {items}"
+        let has = if this.sequence == "list" { "the list has {this.length} items" } else if this.sequence == "string" { "the string has {this.length} characters" } else { "the value has {this.length} bytes" }
+        "the slice is out of range: {has}"
     }
 }
 

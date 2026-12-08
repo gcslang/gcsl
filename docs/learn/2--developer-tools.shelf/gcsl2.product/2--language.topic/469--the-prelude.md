@@ -184,9 +184,13 @@ tool offers them as it offers any name in scope.
 - `print.gcsl` holds `print` and `eprint`. It imports the standard module
   `io`, whose `stdout` and `stderr` they write to.
 - `debug.gcsl` holds `debug`.
+- `bytes.gcsl` holds [`Bytes`](~gcsl2/language/bytes), its methods, and
+  the methods of `String` that make and hash bytes.
 
 A program loads `print.gcsl` and `debug.gcsl` only if it can use a name
-they declare, so a program that never prints never loads `io`. A tool
+they declare, so a program that never prints never loads `io`. A file
+that declares an `impl`, such as `bytes.gcsl`, is always loaded, since a
+program can call its methods without naming anything it declares. A tool
 loads all of them, so that it can offer every name.
 
 A failure inside one of them, shown with the full library trace, names
