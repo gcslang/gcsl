@@ -569,9 +569,10 @@ type Iterable<Item> = trait {
     fn iterate(): Iterator<Item>
 }
 
-# A sequence that is computed: the next item and the rest, or `none`.
+# A sequence that is computed: the next item and the rest, or `none`. The
+# rest is any iterator of the same items: an iterator can give itself.
 type Iterator<Item> = trait {
-    fn next(): [Item, This]?
+    fn next(): [Item, Iterator<Item>]?
 }
 
 # Something pulled from in order, such as what a host reads. `for` over
