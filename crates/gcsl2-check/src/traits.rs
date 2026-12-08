@@ -356,6 +356,10 @@ pub(crate) struct Overload {
     ty: Option<Arc<FnTy>>,
 }
 
+/// An overload set's candidates by the type of value they are for, each
+/// group as places among them, and each candidate's type on the object.
+type OverloadTypes = (Vec<Vec<usize>>, Vec<Arc<FnTy>>);
+
 /// An overload set at its call: the method's object and name, its
 /// candidates, and each one's type on the object.
 #[derive(Clone, Copy)]
@@ -381,7 +385,31 @@ pub(crate) struct Prelude {
     pub(crate) error_message: Option<Arc<TypeDef>>,
     /// The members of `Error` for the language's own failures, by name.
     pub(crate) members: std::collections::HashMap<&'static str, Arc<TypeDef>>,
+    /// The traits behind the language's operations, by name: see
+    /// [`BEHAVIORS`].
+    pub(crate) behaviors: std::collections::HashMap<&'static str, Arc<TypeDef>>,
 }
+
+/// The prelude's traits that the language's operations go through, where
+/// its own rules for the built-in types do not apply.
+pub(crate) const BEHAVIORS: [&str; 16] = [
+    "Equatable",
+    "Comparable",
+    "Add",
+    "Subtract",
+    "Multiply",
+    "Divide",
+    "FloorDivide",
+    "Remainder",
+    "Power",
+    "And",
+    "Or",
+    "Negate",
+    "Not",
+    "Contains",
+    "Index",
+    "Iterable",
+];
 
 impl Checker<'_> {
     // Traits.
@@ -1221,6 +1249,17 @@ impl Checker<'_> {
             for earlier in earlier_ones {
                 let (a, b) = (&self.impls[earlier], &self.impls[later]);
                 if !a.kind.is_written() || !b.kind.is_written() {
+                    continue;
+                }
+                // Only `impl`s of one trait, or two without one, can
+                // conflict, and static members clash with any of one type:
+                // other pairs are not compared at all.
+                let same_trait = match (&a.trait_def, &b.trait_def) {
+                    (Some(x), Some(y)) => x.id() == y.id(),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !same_trait && !a.has_statics() && !b.has_statics() {
                     continue;
                 }
                 if !may_overlap(&a.bounded, &b.bounded) {
@@ -3047,48 +3086,9 @@ impl Checker<'_> {
         span: Span,
     ) -> Typed {
         use gcsl2_syntax::ast::Arg;
-        let Overload {
-            object,
-            name,
-            candidates,
-            ty: trait_ty,
-        } = overload;
-        // The candidates by the type of value they are for, in order: the
-        // value's type chooses a group, and the arguments a method in it.
-        let mut groups: Vec<Vec<usize>> = Vec::new();
-        for (index, candidate) in candidates.iter().enumerate() {
-            let bounded = &self.impls[candidate.index].bounded;
-            match groups.iter_mut().find(|group| {
-                self.impls[candidates[group[0]].index]
-                    .bounded
-                    .same_as(bounded)
-            }) {
-                Some(group) => group.push(index),
-                None => groups.push(vec![index]),
-            }
-        }
-        let mut types: Vec<Arc<FnTy>> = Vec::with_capacity(candidates.len());
-        for candidate in &candidates {
-            // Each on the type of value its group is for, when there are
-            // several.
-            let receiver = if groups.len() == 1 {
-                object.ty.clone()
-            } else {
-                self.impls[candidate.index].bounded.clone()
-            };
-            let Some(ty) = self.candidate_type(*candidate, &receiver, span) else {
-                return self.call_value(
-                    Typed::ERROR,
-                    callee_span,
-                    args,
-                    trailing,
-                    None,
-                    None,
-                    span,
-                );
-            };
-            types.push(ty);
-        }
+        let Some((groups, types)) = self.overload_types(&overload, span) else {
+            return self.call_value(Typed::ERROR, callee_span, args, trailing, None, None, span);
+        };
         // The parameters that choose: those whose types differ.
         let first = types[0].clone();
         let choosing: Vec<usize> = (0..first.params.len())
@@ -3149,27 +3149,81 @@ impl Checker<'_> {
             ));
             given.push((at, typed.ty, slot, arg_span));
         }
+        let callee = self
+            .overload_value(&overload, &groups, &types, &given, span)
+            .unwrap_or(Typed::ERROR);
+        self.call_value(callee, callee_span, args, trailing, None, None, span)
+    }
+
+    /// The candidates of `overload` by the type of value they are for, in
+    /// order, each group as places among them, and each candidate's type
+    /// on the object: on the type of value its group is for, when there
+    /// are several. `None`, having reported it, if a method is wrong.
+    fn overload_types(
+        &mut self,
+        overload: &Overload,
+        span: Span,
+    ) -> Option<OverloadTypes> {
+        let candidates = &overload.candidates;
+        // The value's type chooses a group, and the arguments a method in
+        // it.
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for (index, candidate) in candidates.iter().enumerate() {
+            let bounded = &self.impls[candidate.index].bounded;
+            match groups.iter_mut().find(|group| {
+                self.impls[candidates[group[0]].index]
+                    .bounded
+                    .same_as(bounded)
+            }) {
+                Some(group) => group.push(index),
+                None => groups.push(vec![index]),
+            }
+        }
+        let mut types: Vec<Arc<FnTy>> = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            let receiver = if groups.len() == 1 {
+                overload.object.ty.clone()
+            } else {
+                self.impls[candidate.index].bounded.clone()
+            };
+            types.push(self.candidate_type(*candidate, &receiver, span)?);
+        }
+        Some((groups, types))
+    }
+
+    /// The value of the method `overload` holds, chosen by the arguments
+    /// `given`, each with its parameter's place, its type, the slot that
+    /// holds it and where it is: of the type the trait gives its member,
+    /// if the object's type is the trait. `None`, having reported it, if
+    /// no method takes them.
+    fn overload_value(
+        &mut self,
+        overload: &Overload,
+        groups: &[Vec<usize>],
+        types: &[Arc<FnTy>],
+        given: &[(usize, Ty, SlotAt, Span)],
+        span: Span,
+    ) -> Option<Typed> {
         let set = OverloadSet {
-            object: &object,
-            name: &name,
-            candidates: &candidates,
-            types: &types,
+            object: &overload.object,
+            name: &overload.name,
+            candidates: &overload.candidates,
+            types,
         };
-        let callee = if let [group] = &groups[..] {
-            self.choose_in_group(&set, group, &given, span)
+        let callee = if let [group] = groups {
+            self.choose_in_group(&set, group, given, span)
         } else {
-            self.choose_by_receiver(&set, &groups, &given, span)
-        };
+            self.choose_by_receiver(&set, groups, given, span)
+        }?;
         // A trait's member the object's type has is of the type the trait
         // gives it, whichever method is found.
-        let callee = match (callee, trait_ty) {
-            (Some(callee), Some(ty)) => Typed {
+        Some(match &overload.ty {
+            Some(ty) => Typed {
                 node: callee.node,
-                ty: Ty::Function(ty),
+                ty: Ty::Function(ty.clone()),
             },
-            (callee, _) => callee.unwrap_or(Typed::ERROR),
-        };
-        self.call_value(callee, callee_span, args, trailing, None, None, span)
+            None => callee,
+        })
     }
 
     /// The value of the method of `set` for its object's value, chosen
@@ -3444,6 +3498,221 @@ impl Checker<'_> {
             diagnostic = diagnostic.with_label(info.span, "this one does not");
         }
         self.report(self.blame(diagnostic, &[span]));
+    }
+
+    // The language's operations through their traits.
+
+    /// Whether an operation on a value of type `ty` goes through the
+    /// prelude's trait `trait_name`, whose member is `method`, rather than
+    /// the language's own rules: some value of the type has a type of its
+    /// own, a distinct type, an enum's member or a host's type, whose
+    /// `impl` of the trait is not the prelude's, as `impl Add<Int, Duration>
+    /// for Duration` is beside the prelude's `Int`. A type made only of the
+    /// built-in types the language reasons with never does, so their
+    /// operations cost nothing more.
+    pub(crate) fn has_own_behavior(&self, ty: &Ty, trait_name: &str, method: &str) -> bool {
+        let Some(trait_def) = self.prelude.behaviors.get(trait_name) else {
+            return false;
+        };
+        let nominal = receiver_members(ty)
+            .iter()
+            .any(|member| matches!(member, Ty::Named(named) if !named.def.is_alias()));
+        if !nominal {
+            return false;
+        }
+        let id = trait_def.id();
+        match self.find_methods(ty, method, &|info| {
+            info.trait_def.as_ref().is_some_and(|def| def.id() == id)
+        }) {
+            Lookup::Found(candidates) => candidates
+                .iter()
+                .any(|candidate| !self.impls[candidate.index].prelude),
+            _ => false,
+        }
+    }
+
+    /// Whether an operation the language's own rules do not take, on a
+    /// value of type `ty`, goes through the prelude's trait `trait_name`,
+    /// whose member is `method`: some `impl` of it gives every value of
+    /// the type the method, and either one is not the prelude's, or the
+    /// type holds a type parameter, whose values only the trait tells
+    /// about. Where only the prelude's `impl`s for the built-in types
+    /// apply, the language's own rules already said what they take, and
+    /// their diagnostic says it better.
+    pub(crate) fn behavior_applies(&self, ty: &Ty, trait_name: &str, method: &str) -> bool {
+        let Some(trait_def) = self.prelude.behaviors.get(trait_name) else {
+            return false;
+        };
+        let generic = ty
+            .members()
+            .iter()
+            .any(|member| matches!(member, Ty::Var(_)));
+        let id = trait_def.id();
+        match self.find_methods(ty, method, &|info| {
+            info.trait_def.as_ref().is_some_and(|def| def.id() == id)
+        }) {
+            Lookup::Found(candidates) => {
+                generic
+                    || candidates
+                        .iter()
+                        .any(|candidate| !self.impls[candidate.index].prelude)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether every value of type `ty` is of a built-in type whose
+    /// operations the language's own rules decide, so that no trait need
+    /// be asked: a number, a boolean, a string, a literal of one of them,
+    /// or a value that is never made.
+    pub(crate) fn fixed_behavior(ty: &Ty) -> bool {
+        ty.members().iter().all(|member| {
+            matches!(
+                member,
+                Ty::Int | Ty::Float | Ty::Bool | Ty::String | Ty::Literal(_) | Ty::Error
+            )
+        })
+    }
+
+    /// The call of `method`, the member of the prelude's trait
+    /// `trait_name`, on `receiver`, with `args`, that an operation at
+    /// `span`, shown as `shown`, makes: the method of the `impl` of the
+    /// trait for the receiver's type, chosen among several by the
+    /// arguments' types, or while the program runs by their values. `None`
+    /// if no `impl` gives every value of the receiver's type the method,
+    /// which the operation reports as it does without one.
+    pub(crate) fn behavior_call(
+        &mut self,
+        trait_name: &str,
+        method: &str,
+        receiver: &Operand,
+        args: &[Operand],
+        shown: &str,
+        span: Span,
+    ) -> Option<Typed> {
+        let trait_def = self.prelude.behaviors.get(trait_name)?.clone();
+        let id = trait_def.id().clone();
+        // The trait's member, if the receiver's type is the trait or is
+        // bounded by it, and the arguments that use of it gives.
+        let used = self
+            .receiver_trait_use(&receiver.ty)
+            .filter(|(def, _)| def.id() == &id);
+        let trait_ty = match &used {
+            Some(_) => self.trait_member(&receiver.ty, method).map(|(_, ty)| ty),
+            None => None,
+        };
+        let use_args = used.map(|(_, args)| args).unwrap_or_default();
+        let variance = trait_def.variance();
+        let lookup = self.find_methods(&receiver.ty, method, &|info| {
+            info.trait_def.as_ref().is_some_and(|def| def.id() == &id)
+                && applies_to_use(info, &use_args, &variance)
+        });
+        let Lookup::Found(candidates) = lookup else {
+            return None;
+        };
+        let given: Vec<(usize, Ty, SlotAt, Span)> = args
+            .iter()
+            .enumerate()
+            .map(|(at, arg)| (at, arg.ty.clone(), self.slot(arg.node), arg.span))
+            .collect();
+        let (callee, dispatch) = if self.has_overload(&candidates) {
+            let overload = Overload {
+                object: receiver.clone(),
+                name: method.into(),
+                candidates,
+                ty: trait_ty,
+            };
+            let Some((groups, types)) = self.overload_types(&overload, span) else {
+                return Some(Typed::ERROR);
+            };
+            let Some(callee) = self.overload_value(&overload, &groups, &types, &given, span) else {
+                return Some(Typed::ERROR);
+            };
+            (callee, None)
+        } else {
+            let Some(callee) =
+                self.method_value_typed(receiver, method, &candidates, trait_ty, span)
+            else {
+                return Some(Typed::ERROR);
+            };
+            (callee, self.take_dispatch(span))
+        };
+        Some(self.call_with_operands(callee, &given, dispatch, shown, span))
+    }
+
+    /// The call at `span` of `callee`, a method an operation shown as
+    /// `shown` found, with the operands `given`, each converted to its
+    /// parameter's type, as a call converts its arguments.
+    fn call_with_operands(
+        &mut self,
+        callee: Typed,
+        given: &[(usize, Ty, SlotAt, Span)],
+        dispatch: Option<Dispatch>,
+        shown: &str,
+        span: Span,
+    ) -> Typed {
+        let Ty::Function(function) = callee.ty.unfold().clone() else {
+            return Typed::ERROR;
+        };
+        let Some(mut callee_node) = callee.node else {
+            return Typed {
+                node: None,
+                ty: function.result.clone(),
+            };
+        };
+        let mut slots: Vec<SlotAt> = Vec::with_capacity(given.len());
+        for (param, (_, ty, slot, at)) in function.params.iter().zip(given) {
+            let load = self.load(*slot, *at);
+            match self.convert(Typed::new(load, ty.clone()), &param.ty, *at) {
+                Some(Typed {
+                    node: Some(node), ..
+                }) => slots.push(self.slot(node)),
+                Some(_) => {
+                    return Typed {
+                        node: None,
+                        ty: function.result.clone(),
+                    };
+                }
+                None => {
+                    let diagnostic = Diagnostic::error(
+                        format!(
+                            "{shown} here takes {}, not {}",
+                            param.ty.with_article(),
+                            ty.with_article()
+                        ),
+                        *at,
+                    )
+                    .with_primary_label(format!("this is {}", ty.with_article()));
+                    self.report(self.blame(diagnostic, &[*at]));
+                    return Typed::ERROR;
+                }
+            }
+        }
+        let given_args = vec![crate::failure::GivenArg::Nothing; slots.len()];
+        let throws = self.call_throws(&function, &given_args, None);
+        let stepped = self.call_ordered(&function, &given_args, false, span);
+        let args: Vec<Option<gcsl2_runtime::ir::SlotRef>> = slots
+            .iter()
+            .map(|slot| Some(self.slot_ref(*slot)))
+            .collect();
+        let given_slots: Vec<Option<SlotAt>> = slots.iter().copied().map(Some).collect();
+        if let Some(dispatch) = dispatch {
+            callee_node = self.checked_dispatch(dispatch, &args, &given_slots, span);
+        }
+        let node = self.add(
+            NodeKind::Call {
+                callee: callee_node,
+                args,
+            },
+            span,
+        );
+        self.mark_fails(node, throws);
+        let typed = Typed::new(node, function.result.clone());
+        if stepped {
+            self.step(typed, span)
+        } else {
+            typed
+        }
     }
 
     /// The method found while the program runs that a read of a method at

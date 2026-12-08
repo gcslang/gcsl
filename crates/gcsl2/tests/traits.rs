@@ -670,6 +670,60 @@ fn a_bound_on_a_behavior_trait_takes_the_built_in_types() {
     ]);
 }
 
+const DURATION: &str = "type Duration = distinct Int
+impl Multiply<Int, Duration> for Duration { fn multiply(other: Int): Duration { Duration{ (this: Int) * other } } }
+impl Multiply<Duration, Int> for Duration { fn multiply(other: Duration): Int { (this: Int) * other } }
+impl Add<Duration, Duration> for Duration { fn add(other: Duration): Duration { Duration{ (this: Int) + other } } }
+impl Negate<Duration> for Duration { fn negate(): Duration { Duration{ -(this: Int) } } }
+fn pick(flag: Bool): Int | Duration { if flag { 2 } else { Duration{ 5 } } }
+";
+
+#[test]
+fn operators_go_through_their_traits_for_a_type_with_its_own_impl() {
+    values(&[
+        (
+            &format!("{DURATION}let d = Duration{{ 3 }}\n[d * 2, d + d, -d]"),
+            "[Duration{ 6 }, Duration{ 6 }, Duration{ -3 }]",
+        ),
+        // The right operand's type chooses, while the program runs if it
+        // can be either.
+        (
+            &format!("{DURATION}let d = Duration{{ 3 }}\n[d * d, d * pick(true), d * pick(false)]"),
+            "[9, Duration{ 6 }, 15]",
+        ),
+        // A compound assignment goes through the same trait.
+        (
+            &format!("{DURATION}let mut total = Duration{{ 1 }}\ntotal += Duration{{ 3 }}\ntotal"),
+            "Duration{ 4 }",
+        ),
+        // Without an `impl` of its own, a distinct type takes its payload's
+        // arithmetic.
+        (&format!("{DURATION}Duration{{ 2 }} - 1"), "1"),
+    ]);
+}
+
+#[test]
+fn operators_on_a_type_parameter_go_through_its_bound() {
+    values(&[(
+        &format!(
+            "{DURATION}fn double<T: Add<T, T>>(x: T): T {{ x + x }}\n[double(4), double(\"ab\"), double(Duration{{ 3 }}) * 1]"
+        ),
+        "[8, \"abab\", Duration{ 6 }]",
+    )]);
+}
+
+#[test]
+fn and_or_and_not_for_a_type_other_than_bool() {
+    values(&[(
+        "type Flags = distinct Int
+impl And<Flags, Flags> for Flags { fn both(other: Flags): Flags { Flags{ (this: Int) * other } } }
+impl Or<Flags, Flags> for Flags { fn either(other: Flags): Flags { Flags{ (this: Int) + other } } }
+impl Not<Flags> for Flags { fn invert(): Flags { Flags{ 1 - this } } }
+[Flags{ 1 } and Flags{ 0 }, Flags{ 1 } or Flags{ 1 }, not Flags{ 1 }]",
+        "[Flags{ 0 }, Flags{ 2 }, Flags{ 0 }]",
+    )]);
+}
+
 #[test]
 fn this_in_an_impl_for_a_distinct_type_fits_the_type() {
     values(&[(
@@ -801,5 +855,7 @@ failures! {
     two_default_impls_whose_overlap_cannot_be_said: "type Describe = trait { fn describe(): String }\ndefault impl Describe for { a: Int; [String]: Int } { fn describe(): String { \"a\" } }\ndefault impl Describe for { b: Int } { fn describe(): String { \"b\" } }\nimpl Describe for { a: Int; b: Int } { fn describe(): String { \"both\" } }\n1",
     default_impl_without_a_trait: "default impl Int { fn twice(): Int { this * 2 } }\n1",
     implementing_debug_for_an_object_type: "impl Debug for { x: Int } { fn debugString(): String { \"\" } }\n1",
+    operator_given_what_its_impl_does_not_take: "type Duration = distinct Int\nimpl Add<Duration, Duration> for Duration { fn add(other: Duration): Duration { Duration{ (this: Int) + other } } }\nDuration{ 1 } + \"x\"",
+    operator_on_a_type_parameter_without_a_bound: "fn f<T>(x: T) { x + 1 }\nf(1)",
     method_that_takes_this_read_without_a_call: "type Ordered = trait { fn compare(other: This): Int }\nimpl Ordered for Int { fn compare(_other: This): Int { 0 } }\nimpl Ordered for String { fn compare(_other: This): Int { 0 } }\nfn f<T: Ordered>(a: T) { a.compare }\nf(1)",
 }

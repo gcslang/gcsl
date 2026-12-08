@@ -2709,6 +2709,11 @@ impl Checker<'_> {
         };
         self.prelude.to_string = find(self, "ToString");
         self.prelude.debug = find(self, "Debug");
+        for name in traits::BEHAVIORS {
+            if let Some(def) = find(self, name) {
+                self.prelude.behaviors.insert(name, def);
+            }
+        }
         let decl = |this: &Self, name: &str| match this.scopes.lookup(name) {
             Some((id, _)) => match &this.scopes.bindings[id.0].ty_binding {
                 Some(named::TypeBinding::Decl(def)) => Some(def.clone()),

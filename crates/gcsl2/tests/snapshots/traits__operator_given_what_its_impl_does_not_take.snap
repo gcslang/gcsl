@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/traits.rs
+expression: "failure(\"type Duration = distinct Int\\nimpl Add<Duration, Duration> for Duration { fn add(other: Duration): Duration { Duration{ (this: Int) + other } } }\\nDuration{ 1 } + \\\"x\\\"\")"
+---
+error: `+` here takes a `Duration`, not a `String`
+  ╭▸ input:3:17
+  │
+3 │ Duration{ 1 } + "x"
+  ╰╴                ━━━ this is a `String`

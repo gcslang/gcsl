@@ -541,6 +541,29 @@ impl Checker<'_> {
         if operand.ty == Ty::Never {
             return self.diverge(&[operand.node], span);
         }
+        // `-x` and `not x` go through `Negate` and `Not` for a type of its
+        // own with an `impl` of its own, and where the language's own rules
+        // do not apply.
+        let (trait_name, method, shown) = match op {
+            PrefixOp::Neg => ("Negate", "negate", "`-`"),
+            PrefixOp::Not => ("Not", "invert", "`not`"),
+        };
+        let fixed = Self::fixed_behavior(&operand.ty);
+        let native = match op {
+            PrefixOp::Neg => number_kind(&operand.ty).is_some(),
+            PrefixOp::Not => operand.ty.is_bool(),
+        };
+        let through_trait = if native {
+            self.has_own_behavior(&operand.ty, trait_name, method)
+        } else {
+            self.behavior_applies(&operand.ty, trait_name, method)
+        };
+        if !fixed
+            && through_trait
+            && let Some(typed) = self.behavior_call(trait_name, method, &operand, &[], shown, span)
+        {
+            return typed;
+        }
         match (op, operand.ty.num_kind()) {
             (PrefixOp::Neg, Some(kind)) => {
                 // A negated integer literal is a literal too: `-1`.
@@ -814,6 +837,25 @@ impl Checker<'_> {
                 return Typed::ERROR;
             }
         };
+        // The language's own arithmetic, unless the left operand's type is
+        // not only built-in types and has an `impl` of its own of the
+        // operator's trait, as a distinct type can.
+        let (trait_name, method) = operator_trait(op);
+        let shown = format!("`{}`", op.symbol());
+        let fixed = Self::fixed_behavior(&left.ty);
+        if !fixed
+            && self.has_own_behavior(&left.ty, trait_name, method)
+            && let Some(typed) = self.behavior_call(
+                trait_name,
+                method,
+                left,
+                std::slice::from_ref(right),
+                &shown,
+                span,
+            )
+        {
+            return typed;
+        }
         if op == BinaryOp::Add
             && let Some(joined) = self.join_lists(operands, span)
         {
@@ -826,10 +868,26 @@ impl Checker<'_> {
             );
             return Typed::new(node, Ty::String);
         }
-        self.arith(arith, operands, span).unwrap_or_else(|| {
-            self.not_numbers(op.symbol(), operands);
-            Typed::ERROR
-        })
+        if let Some(typed) = self.arith(arith, operands, span) {
+            return typed;
+        }
+        // Where the language's own rules do not apply, the operator's
+        // trait is asked.
+        if !fixed
+            && self.behavior_applies(&left.ty, trait_name, method)
+            && let Some(typed) = self.behavior_call(
+                trait_name,
+                method,
+                left,
+                std::slice::from_ref(right),
+                &shown,
+                span,
+            )
+        {
+            return typed;
+        }
+        self.not_numbers(op.symbol(), operands);
+        Typed::ERROR
     }
 
     /// `a ?? b`: `a`, unless it is `none`, in which case `b`, which is
@@ -876,9 +934,27 @@ impl Checker<'_> {
         )
     }
 
-    /// `and` or `or`, on two booleans.
+    /// `and` or `or`, on two booleans, or for another type, a call of its
+    /// `And` or `Or`.
     fn logical(&mut self, op: BinaryOp, operands: &Operands, span: Span) -> Typed {
         let (left, right) = (&operands.left, &operands.right);
+        let (trait_name, method) = operator_trait(op);
+        if !left.ty.is_bool()
+            && !Self::fixed_behavior(&left.ty)
+            && self.behavior_applies(&left.ty, trait_name, method)
+        {
+            let shown = format!("`{}`", op.symbol());
+            if let Some(typed) = self.behavior_call(
+                trait_name,
+                method,
+                left,
+                std::slice::from_ref(right),
+                &shown,
+                span,
+            ) {
+                return typed;
+            }
+        }
         // A right operand that never gives a value may not be needed.
         let right_is_bool = right.ty.is_bool() || right.ty == Ty::Never;
         match (left.ty.is_bool(), right_is_bool) {
@@ -1159,6 +1235,23 @@ impl Checker<'_> {
 /// `name` quoted for a diagnostic's message: in backticks, as messages
 /// quote code. A name that needs backticks in source is shown with just
 /// those, which is also how it is written.
+/// The prelude's trait behind the binary operator `op`, and its member.
+fn operator_trait(op: BinaryOp) -> (&'static str, &'static str) {
+    match op {
+        BinaryOp::Add => ("Add", "add"),
+        BinaryOp::Sub => ("Subtract", "subtract"),
+        BinaryOp::Mul => ("Multiply", "multiply"),
+        BinaryOp::Div => ("Divide", "divide"),
+        BinaryOp::FloorDiv => ("FloorDivide", "floorDivide"),
+        BinaryOp::Rem => ("Remainder", "remainder"),
+        BinaryOp::Pow => ("Power", "power"),
+        BinaryOp::And => ("And", "both"),
+        BinaryOp::Or => ("Or", "either"),
+        BinaryOp::In | BinaryOp::NotIn => ("Contains", "contains"),
+        BinaryOp::Coalesce | BinaryOp::Union => ("", ""),
+    }
+}
+
 /// The kind of number every value of `ty` is: `Some(Some(kind))` if they
 /// are all numbers of one kind, and `Some(None)` if they are of type `Int |
 /// Float`, which arithmetic takes as a float.
