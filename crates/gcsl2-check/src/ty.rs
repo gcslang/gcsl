@@ -2509,6 +2509,16 @@ pub(crate) fn spread_into(base: &Ty, given: &Ty) -> Ty {
     Ty::union(made)
 }
 
+/// `{ [Any]: Any }`: every object, which the prelude names `Object`.
+pub(crate) fn every_object() -> Ty {
+    Ty::Object(Arc::new(ObjectTy::keyed(
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        vec![(Ty::Any, Ty::Any)],
+    )))
+}
+
 /// What a spread of an object whose other fields `rests` describes may
 /// replace a field with, whose key has the literal type `key`: the union
 /// of the value types of those whose key type takes it, or `None` if none

@@ -156,10 +156,17 @@ pub const PRELUDE_FILE: PreludeFile = prelude_file!("prelude.gcsl");
 pub const PRELUDE: &str = PRELUDE_FILE.text;
 
 /// The prelude's other files, which the library writes over its standard
-/// modules: `print.gcsl`, with `print` and `eprint`, which import `io`, and
-/// `debug.gcsl`. A program loads one only if it can use a name it declares.
-pub const PRELUDE_LIBRARY: &[PreludeFile] =
-    &[prelude_file!("print.gcsl"), prelude_file!("debug.gcsl")];
+/// modules: `objects.gcsl`, with the methods of every object; `print.gcsl`,
+/// with `print` and `eprint`, which import `io`; and `debug.gcsl`. A
+/// program loads one only if it can use a name it declares, or, as
+/// `objects.gcsl`, it declares an `impl`. Those that are always loaded come
+/// first, so that a file's place among those a program loads is the same
+/// whichever were loaded before it.
+pub const PRELUDE_LIBRARY: &[PreludeFile] = &[
+    prelude_file!("objects.gcsl"),
+    prelude_file!("print.gcsl"),
+    prelude_file!("debug.gcsl"),
+];
 
 #[cfg(test)]
 #[test]
@@ -1886,6 +1893,8 @@ impl Checker<'_> {
             dispatches: std::collections::HashMap::new(),
             overloads: std::collections::HashMap::new(),
             throughs: std::collections::HashMap::new(),
+            object_calls: std::collections::HashMap::new(),
+            through_given: None,
             open_type_ok: None,
             open_types: std::collections::HashMap::new(),
             prelude_span: Span::new(file, gcsl2_diagnostics::TextRange::default()),
@@ -2142,6 +2151,8 @@ impl Checker<'_> {
             dispatches: HashMap::new(),
             overloads: HashMap::new(),
             throughs: HashMap::new(),
+            object_calls: HashMap::new(),
+            through_given: None,
             open_type_ok: None,
             open_types: HashMap::new(),
             prelude_span: declared.prelude_span,
@@ -2583,6 +2594,13 @@ pub(crate) struct Checker<'a> {
     /// The methods read through a type as what a call calls, by where
     /// each is read, until the call gives the value they are called on.
     throughs: std::collections::HashMap<Span, traits::Through>,
+    /// The methods of every object, or of every iterable that make an
+    /// object, read as what a call calls, by where each is read, until the
+    /// call works out its result's type from the value it is called on.
+    object_calls: std::collections::HashMap<Span, traits::ObjectCall>,
+    /// The type of the value last given to a method read through a type,
+    /// before it was given the type named.
+    through_given: Option<Ty>,
     /// Where a generic type may be named without its type arguments: the
     /// name before a dot, whose arguments a call through it finds.
     open_type_ok: Option<gcsl2_diagnostics::TextRange>,

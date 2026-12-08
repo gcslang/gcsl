@@ -353,3 +353,233 @@ fn a_type_parameter_spread_over_an_open_field() {
 f({ b = 1; a = \"s\" }, { a = 1 })"
     ));
 }
+
+/// The diagnostics of `text`, which must run, rendered: its warnings.
+fn warnings(text: &str) -> String {
+    let mut sources = SourceMap::new();
+    let outcome = run(&mut sources, "input", text);
+    let rendered = render(&outcome.diagnostics, &sources, Color::Never);
+    assert!(outcome.value.is_some(), "`{text}` should run:\n{rendered}");
+    rendered
+}
+
+/// The type of `expr`, after `setup`, as a diagnostic shows it.
+fn type_of(setup: &str, expr: &str) -> String {
+    let text = format!("{setup}\nlet shown: Bool = {expr}\nshown");
+    let rendered = failure(&text);
+    let start = rendered
+        .find("its value is ")
+        .unwrap_or_else(|| panic!("no type in:\n{rendered}"));
+    let line = &rendered[start + "its value is ".len()..];
+    line[..line.find('\n').unwrap_or(line.len())].to_owned()
+}
+
+/// Asking an object about its fields.
+#[test]
+fn asking_an_object() {
+    values(&[
+        (
+            "let o = { a = 1; b = \"x\" }
+[o.len(), o.isEmpty(), {}.isEmpty(), o.keys(), o.values(), o.entries()]",
+            "[2, false, true, [\"a\", \"b\"], [1, \"x\"], [[\"a\", 1], [\"b\", \"x\"]]]",
+        ),
+        (
+            "let o = { a = 1; [80] = \"http\" }
+let k: String = \"a\"
+[o.has(k), o.has(80), o.has(\"zz\" + \"\"), o.get(k), o.get(\"q\" + \"\")]",
+            "[true, true, false, 1, none]",
+        ),
+        // In the order the fields were made, which is the value's.
+        (
+            "let x: { a: Int; b: Int } = { b = 1; a = 2 }\nx.keys()",
+            "[\"b\", \"a\"]",
+        ),
+        // Values are not computed by asking for them.
+        (
+            "let o = { a = 1; b = throw \"never\" }\n[o.len(), o.keys(), o.values().len()]",
+            "[2, [\"a\", \"b\"], 2]",
+        ),
+        // A method a field hides, through its type.
+        (
+            "let row = { keys = 3; b = 1 }\n[row.keys, Object.keys(row)]",
+            "[3, [\"keys\", \"b\"]]",
+        ),
+    ]);
+}
+
+/// The types of what asking an object gives.
+#[test]
+fn asking_an_object_types() {
+    let setup = "let o: { a: Int; b: String } = { a = 1; b = \"x\" }
+let m: { best: Int; [String]: Int } = { best = 1 }";
+    assert_eq!(type_of(setup, "o.keys()"), "a list, `List<\"a\" | \"b\">`");
+    assert_eq!(type_of(setup, "o.values()"), "a list, `List<Int | String>`");
+    assert_eq!(
+        type_of(setup, "o.entries()"),
+        "a list, `List<[\"a\", Int] | [\"b\", String]>`"
+    );
+    assert_eq!(type_of(setup, "m.keys()"), "a list, `List<String>`");
+    assert_eq!(type_of(setup, "o.get(\"a\")"), "`Int | None`");
+    assert_eq!(
+        type_of(setup, "Object.keys(o)"),
+        "a list, `List<\"a\" | \"b\">`"
+    );
+}
+
+/// The methods see the fields the type lists, as a loop does, except the
+/// spreads `merge` and `mergeDeep`.
+#[test]
+fn the_methods_see_the_fields_the_type_lists() {
+    values(&[
+        (
+            "fn get(): Any { { a = 1; b = \"s\" } }
+let x = get()
+match x { { a: Int } => [x.keys(), x.len(), x.has(\"b\" + \"\"), x.merge({}) == { a = 1; b = \"s\" }]; else => [] }",
+            "[[\"a\"], 1, false, true]",
+        ),
+        (
+            "fn tidy<T: { name: String; debug: Bool }>(x: T) { x.omit(\"debug\") }
+let given = { name = \"a\"; debug = true; extra = 1 }
+tidy(given)",
+            "{ name = \"a\" }",
+        ),
+    ]);
+}
+
+/// Making a new object from one's fields.
+#[test]
+fn making_an_object() {
+    values(&[
+        (
+            "let o = { a = 1; b = 2; c = 3 }
+[o.pick(\"a\", \"c\"), o.omit(\"b\"), o.filter((_k, v) => v > 1), o.mapValues(v => v * 10)]",
+            "[{ a = 1; c = 3 }, { a = 1; c = 3 }, { b = 2; c = 3 }, { a = 10; b = 20; c = 30 }]",
+        ),
+        (
+            "let o = { a = 1; b = 2 }\no.mapKeys(k => k + \"!\")",
+            "{ `a!` = 1; `b!` = 2 }",
+        ),
+        (
+            "let o = { a = 1; b = 2 }\ntry o.mapKeys(_k => \"same\") catch err { Error::DuplicateKey => err.key }",
+            "\"same\"",
+        ),
+        // A spread: `other`'s fields replace, in their place.
+        (
+            "{ a = 1; b = 2 }.merge({ b = 3; c = 4 })",
+            "{ a = 1; b = 3; c = 4 }",
+        ),
+        (
+            "let base = { build = { jobs = 1; cc = \"gcc\" }; name = \"x\" }
+base.mergeDeep({ build = { jobs = 4 } })",
+            "{ build = { jobs = 4; cc = \"gcc\" }; name = \"x\" }",
+        ),
+        // `mapValues` computes a field only when it is needed.
+        (
+            "let o = { a = 1; b = 0 }\nlet m = o.mapValues(v => 10 // v)\n[m.a, m.len()]",
+            "[10, 2]",
+        ),
+        // `each` runs its body for each field, in order.
+        (
+            "let mut seen = []\n{ a = 1; b = 2 }.each((k, _v) => { seen := seen + [k] })\nseen",
+            "[\"a\", \"b\"]",
+        ),
+    ]);
+}
+
+/// A function in an object stays bound to the object it was taken from,
+/// as a conversion keeps it, except in a spread, which binds it to the new
+/// object.
+#[test]
+fn functions_in_objects() {
+    values(&[(
+        "let shape = { width = 2; fn area(): Int { this.width * 3 } }
+let areas = for f in shape.values() { if f is (): Int { f() } else { 0 } }
+[shape.omit(\"width\").area(), shape.pick(\"area\").area(), shape.merge({ width = 5 }).area(), areas]",
+        "[6, 6, 15, [0, 6]]",
+    )]);
+}
+
+/// The types of the objects the methods make.
+#[test]
+fn making_an_object_types() {
+    let setup = "let o: { a: Int; b: String; [String]: Bool } = { a = 1; b = \"x\" }
+let name: String = \"a\"";
+    assert_eq!(type_of(setup, "o.pick(\"a\")"), "an object, `{ a: Int }`");
+    assert_eq!(
+        type_of(setup, "o.omit(\"a\")"),
+        "an object, `{ b: String; [String]: Bool }`"
+    );
+    assert_eq!(
+        type_of(setup, "o.pick(name)"),
+        "an object, `{ a?: Int; b?: String; [String]: Bool }`"
+    );
+    assert_eq!(
+        type_of(setup, "o.filter((_k, _v) => true)"),
+        "an object, `{ a?: Int; b?: String; [String]: Bool }`"
+    );
+    assert_eq!(
+        type_of(setup, "o.mapValues(v => [v])"),
+        "an object, `{ a: [Int | String | Bool]; b: [Int | String | Bool]; [String]: [Int | String | Bool] }`"
+    );
+    assert_eq!(
+        type_of("let o = { a = 1 }", "o.merge({ b = \"x\" })"),
+        "an object, `{ a: 1; b: \"x\" }`"
+    );
+}
+
+/// `merge` is typed as a spread, with its checks.
+#[test]
+fn merge_is_a_spread() {
+    insta::assert_snapshot!(failure(
+        "let _a = { mode = \"debug\" }.merge({ mode = 3 })
+let m: { [String]: String } = { x = \"y\" }
+let _b = { n = 1 }.merge(m)"
+    ));
+}
+
+/// A key a field of the type can never have is warned about.
+#[test]
+fn a_key_the_type_never_has() {
+    insta::assert_snapshot!(warnings(
+        "let o = { a = 1 }\n[o.get(\"zz\"), o.has(\"zz\"), o.pick(\"zz\")]"
+    ));
+}
+
+/// The methods of every iterable that make an object.
+#[test]
+fn iterables_that_make_objects() {
+    values(&[
+        (
+            "let pkgs = [{ name = \"a\"; kind = \"lib\" }, { name = \"b\"; kind = \"bin\" }, { name = \"c\"; kind = \"lib\" }]
+pkgs.group(p => p.kind)",
+            "{ lib = [{ name = \"a\"; kind = \"lib\" }, { name = \"c\"; kind = \"lib\" }]; bin = [{ name = \"b\"; kind = \"bin\" }] }",
+        ),
+        (
+            "[\"x\", \"yy\"].keyed(s => s.len())",
+            "{ [1] = \"x\"; [2] = \"yy\" }",
+        ),
+        (
+            "[[\"a\", 1], [\"b\", 2]].toObject()",
+            "{ a = 1; b = 2 }",
+        ),
+        (
+            "{ a = 1; b = 2 }.entries().toObject()",
+            "{ a = 1; b = 2 }",
+        ),
+        (
+            "try [1, 2].keyed(n => n % 1) catch err { Error::DuplicateKey => err.key }",
+            "\"[0]\"",
+        ),
+        (
+            "(1..4).group(n => n % 2)",
+            "{ [1] = [1, 3]; [0] = [2] }",
+        ),
+    ]);
+    assert_eq!(
+        type_of(
+            "fn kinds(pkgs: List<{ kind: \"lib\" | \"bin\" }>) { pkgs.group(p => p.kind) }",
+            "kinds([])"
+        ),
+        "an object, `{ lib?: List<{ kind: \"lib\" | \"bin\" }>; bin?: List<{ kind: \"lib\" | \"bin\" }> }`"
+    );
+}

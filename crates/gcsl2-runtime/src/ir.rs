@@ -511,6 +511,19 @@ pub enum ContainsKind {
     Key,
 }
 
+/// What an object made of pairs does with a key it meets twice: see
+/// [`NodeKind::Gather`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GatherMode {
+    /// Throws `Error::DuplicateKey`.
+    Distinct,
+    /// The later pair replaces the earlier one, key and value, in its place.
+    Replace,
+    /// Each key holds the list of its pairs' values, in order, under the
+    /// first pair's key.
+    Group,
+}
+
 /// How equality compares the values of the types that say what they are
 /// compared by, with an `impl` of `Equatable`: two values that carry one
 /// such type's mark are compared by what `project` gives for each, their
@@ -1063,6 +1076,26 @@ pub enum NodeKind {
         /// value passes if it carries the mark of such a type.
         by: Box<EqualBy>,
     },
+    /// An object made of a list of `[key, value]` pairs, each key computed
+    /// in full as an object's are, as `mode` says.
+    Gather {
+        /// The list of pairs.
+        pairs: NodeId,
+        /// What a key met twice does.
+        mode: GatherMode,
+        /// How keys follow `Equatable`, where the program can meet values
+        /// of types that say what they are compared by.
+        by: Option<Box<EqualBy>>,
+    },
+    /// An object with only the fields `filter` takes, those its type lists,
+    /// sharing their values, each function in it bound to the object it
+    /// was taken from: the object itself, if it has no other.
+    View {
+        /// The object.
+        object: NodeId,
+        /// The keys kept.
+        filter: Arc<KeyFilter>,
+    },
     /// The value of the first branch if the condition is `true`, otherwise
     /// that of the second. Only the branch chosen is computed.
     If {
@@ -1335,6 +1368,10 @@ impl NodeKind {
             NodeKind::ShowBy { value, by } | NodeKind::KeyBy { value, by } => {
                 (Some(*value), Some(by.project), &[])
             }
+            NodeKind::Gather { pairs, by, .. } => {
+                (Some(*pairs), by.as_ref().map(|by| by.project), &[])
+            }
+            NodeKind::View { object, .. } => (Some(*object), None, &[]),
             NodeKind::Range { start, end, .. } => (*start, *end, &[]),
             NodeKind::List(list) => (None, None, &list.spreads),
             NodeKind::Loop(node) => (node.iterable, node.pull, &[]),
@@ -1388,6 +1425,12 @@ impl NodeKind {
             | NodeKind::KeyBy { by, .. } => {
                 by.tests = retabled_tests(&by.tests, types).into();
             }
+            NodeKind::Gather { by, .. } => {
+                if let Some(by) = by {
+                    by.tests = retabled_tests(&by.tests, types).into();
+                }
+            }
+            NodeKind::View { filter, .. } => *filter = Arc::new(retabled_filter(filter, types)),
             NodeKind::Coerce(_, coercion) => {
                 *coercion = Arc::new(coercion.retabled(types, coercions));
             }
@@ -1512,6 +1555,13 @@ impl NodeKind {
                 *value = node(*value);
                 by.project = node(by.project);
             }
+            NodeKind::Gather { pairs, by, .. } => {
+                *pairs = node(*pairs);
+                if let Some(by) = by {
+                    by.project = node(by.project);
+                }
+            }
+            NodeKind::View { object, .. } => *object = node(*object),
             NodeKind::Chain(operands, _)
             | NodeKind::Guarded(operands)
             | NodeKind::Diverge(operands)

@@ -87,8 +87,8 @@ use crate::error::{ArithError, ErrorKind, Sequence};
 use crate::host::Identity;
 use crate::ir::{
     ArithOp, ArmTest, BodyId, CallShape, CmpKind, CmpOp, Coercion, ContainsKind, Dynamic, ExitKind,
-    FieldSource, FragmentId, Iterate, JoinKind, KeptRest, ListSource, NodeId, NodeKind, NumKind,
-    Operation, Program, Slot, SlotRef, TypeTest,
+    FieldSource, FragmentId, GatherMode, Iterate, JoinKind, KeptRest, ListSource, NodeId, NodeKind,
+    NumKind, Operation, Program, Slot, SlotRef, TypeTest,
 };
 use crate::key::{Key, KeyFilter};
 use crate::types::{RtType, TypeDefKind};
@@ -1062,6 +1062,27 @@ impl CodeIdentities {
                 out.push(53);
                 self.type_tests(frame, &by.tests);
                 nodes(&mut next, &[*value, by.project]);
+            }
+            NodeKind::Gather { pairs, mode, by } => {
+                out.push(54);
+                out.push(match mode {
+                    GatherMode::Distinct => 0,
+                    GatherMode::Replace => 1,
+                    GatherMode::Group => 2,
+                });
+                flag(out, by.is_some());
+                match by {
+                    Some(by) => {
+                        self.type_tests(frame, &by.tests);
+                        nodes(&mut next, &[*pairs, by.project]);
+                    }
+                    None => next.push(Work::Node(*pairs)),
+                }
+            }
+            NodeKind::View { object, filter } => {
+                out.push(55);
+                self.key_filter(frame, filter);
+                next.push(Work::Node(*object));
             }
             NodeKind::If {
                 condition,

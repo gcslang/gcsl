@@ -2993,6 +2993,11 @@ impl Checker<'_> {
         self.operation_used = None;
         let callee = self.expr(&callee_expr);
         self.method_callee = outer_method_callee;
+        // A method of every object works out its type from the value.
+        let callee = match method_callee.and_then(|at| self.take_object_call(at)) {
+            Some(call) => self.object_call_type(&call, callee, &args, span),
+            None => callee,
+        };
         // Whether it is an `extern fn`, used where its name is written: a
         // method's use covers the value it is read from too.
         let callee_name = match &callee_expr {

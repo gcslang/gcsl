@@ -528,6 +528,18 @@ impl Checker<'_> {
             NodeKind::Lookup {
                 optional: false, ..
             } => vec!["KeyNotFound"],
+            // An object of pairs, whose keys follow `Equatable` if `by`.
+            NodeKind::Gather { mode, by, .. } => {
+                let mut own = Vec::new();
+                if *mode == gcsl2_runtime::ir::GatherMode::Distinct {
+                    own.push("DuplicateKey");
+                }
+                if by.is_some() {
+                    self.throws_anything();
+                    own.extend(["EqualityLoop", "InvalidArgument"]);
+                }
+                own
+            }
             NodeKind::Object(object)
                 if object
                     .dynamic

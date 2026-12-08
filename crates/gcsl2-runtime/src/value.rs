@@ -565,6 +565,11 @@ impl Gathered {
         None
     }
 
+    /// The object of the fields' keys, holding `values` in their place.
+    pub(crate) fn finish_with(self, values: Vec<Lazy>) -> Object {
+        Object::new(Arc::new(Shape::new(self.names)), values.into_boxed_slice())
+    }
+
     /// The object of the fields.
     pub(crate) fn finish(self) -> Object {
         Object::new(
@@ -1087,6 +1092,11 @@ impl Object {
     /// The object's shape.
     pub fn shape(&self) -> &Shape {
         &self.0.shape
+    }
+
+    /// Its shape, to share with another object of the same keys.
+    pub(crate) fn shape_arc(&self) -> Arc<Shape> {
+        self.0.shape.clone()
     }
 
     pub(crate) fn fields(&self) -> &[Lazy] {

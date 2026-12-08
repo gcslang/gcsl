@@ -414,6 +414,21 @@ enum Task {
     KeyBy(NodeId),
     /// Take the projections a key asked for off the value stack, and go on.
     KeyStep(Box<keys::KeyWalk>),
+    /// Take a key computed in full off the value stack, find the
+    /// projections it needs, as the keys of an object being made follow
+    /// `Equatable`, and give it back.
+    WalkKey(Box<(keys::KeysBy, Span)>),
+    /// Take the list of pairs of gather node `NodeId`, and the function
+    /// that projects if it has one, off the value stack, and make its
+    /// object.
+    Gather(NodeId),
+    /// Take the next pair of an object being made of pairs.
+    GatherNext(Box<keys::Gathering>),
+    /// Take a pair, computed, off the value stack, and compute its key.
+    GatherPair(Box<keys::Gathering>),
+    /// Take a pair's key, computed in full, off the value stack, and add
+    /// the pair.
+    GatherKey(Box<keys::Gathering>),
     /// Take the exit the iteration with these slots took off the value
     /// stack, and go on as it says.
     LoopExit(Box<Looping>, Box<[Lazy]>),
@@ -1724,6 +1739,15 @@ impl<'p> Machine<'p> {
             Task::Show(id) => self.show(id),
             Task::KeyBy(id) => self.key_by(id),
             Task::KeyStep(walk) => self.key_step(walk),
+            Task::WalkKey(walking) => {
+                let (by, span) = *walking;
+                let value = self.pop();
+                self.walk_key_from(value, by, span);
+            }
+            Task::Gather(id) => self.gather(id),
+            Task::GatherNext(gathering) => self.gather_next(gathering),
+            Task::GatherPair(gathering) => self.gather_pair(gathering),
+            Task::GatherKey(gathering) => self.gather_key(gathering)?,
             Task::ShowRender(showing) => {
                 let mut forms: Vec<Arc<str>> = (0..showing.own.len())
                     .map(|_| match self.pop().plain() {
@@ -3847,6 +3871,13 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::Eval(*value));
                 self.tasks.push(Task::Eval(by.project));
             }
+            // The function that projects, if any, under the list of pairs.
+            NodeKind::Gather { pairs, by, .. } => {
+                self.tasks.push(Task::Gather(id));
+                self.tasks.push(Task::Eval(*pairs));
+                self.tasks
+                    .extend(by.as_ref().map(|by| Task::Eval(by.project)));
+            }
             // The function that projects, under the operands.
             NodeKind::EqualBy {
                 left, right, by, ..
@@ -4073,6 +4104,7 @@ impl<'p> Machine<'p> {
             | NodeKind::EqualBy { .. }
             | NodeKind::ShowBy { .. }
             | NodeKind::KeyBy { .. }
+            | NodeKind::Gather { .. }
             | NodeKind::Operation { .. } => {
                 unreachable!("evaluated without `Apply`")
             }
@@ -4226,6 +4258,37 @@ impl<'p> Machine<'p> {
                     ),
                     _ => unreachable!("checked above"),
                 })
+            }
+            // Only the fields the object's type lists, each function bound
+            // to the object it was taken from, as a conversion binds it.
+            NodeKind::View { filter, .. } => {
+                let value = self.pop();
+                let Value::Object(object) = value.plain_ref() else {
+                    unreachable!("the checker guarantees an object");
+                };
+                let names = object.shape().fields();
+                if names.iter().all(|name| finds(program, filter, &name.key)) {
+                    return Ok(value);
+                }
+                let original = Lazy::done(Value::Object(object.clone()));
+                let (names, fields): (Vec<FieldName>, Vec<Lazy>) = names
+                    .iter()
+                    .zip(object.fields())
+                    .filter(|(name, _)| finds(program, filter, &name.key))
+                    .map(|(name, field)| {
+                        let bound = Lazy::bind(
+                            field.clone(),
+                            original.clone(),
+                            node.span,
+                            self.context.clone(),
+                        );
+                        (name.clone(), bound)
+                    })
+                    .unzip();
+                Ok(Value::Object(Object::new(
+                    Arc::new(Shape::new(names)),
+                    fields.into_boxed_slice(),
+                )))
             }
             NodeKind::Contains {
                 kind, negate, keys, ..

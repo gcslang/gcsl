@@ -56,7 +56,7 @@ use std::sync::Arc;
 
 use gcsl2_diagnostics::{Diagnostic, FileId, Span};
 use gcsl2_runtime::Builtin;
-use gcsl2_runtime::ir::{NodeId, NodeKind, Operation, SlotRef};
+use gcsl2_runtime::ir::{GatherMode, NodeId, NodeKind, Operation, SlotRef};
 use gcsl2_runtime::types::RtType;
 use gcsl2_syntax::SyntaxNode;
 use gcsl2_syntax::ast::{StringExpr, StringPart};
@@ -86,6 +86,9 @@ fn primitive_type(ty: &RtType) -> Ty {
         }
         RtType::List(item) => Ty::List(Arc::new(primitive_type(item))),
         RtType::Union(types) => Ty::written_union(types.iter().map(primitive_type)),
+        RtType::Tuple(items) => Ty::Tuple(items.iter().map(primitive_type).collect()),
+        // `{ [Any]: Any }`, every object, which the prelude names `Object`.
+        RtType::Object(object) if object.fields.is_empty() => crate::ty::every_object(),
         _ => unreachable!("the primitive table uses only known types"),
     }
 }
@@ -454,6 +457,49 @@ impl Checker<'_> {
             let slot = this.builder.input(index);
             this.add(NodeKind::Load(SlotRef::local(slot)), span)
         };
+        // The object primitives whose keys follow `Equatable` are nodes of
+        // the language's own, which do.
+        let gathered = match builtin {
+            Builtin::ObjectFromPairs => Some(GatherMode::Distinct),
+            Builtin::ObjectReplacing => Some(GatherMode::Replace),
+            Builtin::ObjectGroup => Some(GatherMode::Group),
+            _ => None,
+        };
+        if let Some(mode) = gathered {
+            let pairs = load(self, 0);
+            let by = self.equal_by(span);
+            return Some(self.add(NodeKind::Gather { pairs, mode, by }, span));
+        }
+        match builtin {
+            Builtin::ObjectHas => {
+                let (haystack, needle) = (load(self, 0), load(self, 1));
+                let needle = self.key_by(needle, span);
+                let kind = NodeKind::Contains {
+                    kind: gcsl2_runtime::ir::ContainsKind::Key,
+                    negate: false,
+                    needle,
+                    haystack,
+                    by: None,
+                    keys: None,
+                };
+                return Some(self.add(kind, span));
+            }
+            Builtin::ObjectGet => {
+                let (object, key) = (load(self, 0), load(self, 1));
+                let key = self.key_by(key, span);
+                let kind = NodeKind::Lookup {
+                    object,
+                    key,
+                    filter: Arc::new(gcsl2_runtime::KeyFilter {
+                        keys: Vec::new(),
+                        tests: vec![None],
+                    }),
+                    optional: true,
+                };
+                return Some(self.add(kind, span));
+            }
+            _ => {}
+        }
         let kind = if arity == 1 {
             let value = load(self, 0);
             // A debug form shows a value of a type with a `Debug` of its

@@ -70,9 +70,11 @@ use crate::block::{BindingId, BindingInfo};
 use crate::expr::{Operand, quoted};
 use crate::function::{DefId, Owner};
 use crate::named::{TypeBinding, shown_name};
+use crate::object::{Entry, Method, Unfit};
 use crate::test::Test;
 use crate::ty::{
-    DeclId, DefKind, FnTy, Head, NamedTy, ParamTy, Role, TraitShape, TypeDef, TypeVar, Variance,
+    DeclId, DefKind, FnTy, Head, Literal, NamedTy, ParamTy, Role, TraitShape, TypeDef, TypeVar,
+    Variance,
 };
 use crate::{Checker, SlotAt, Ty, Typed};
 
@@ -330,6 +332,27 @@ pub(crate) enum MemberKind {
     /// A method of the values of the type the object is, reached through
     /// the type: a member of a trait, or methods found.
     Through(Box<MemberKind>),
+}
+
+/// A method of every object, or of every iterable that makes an object,
+/// read as what a call calls: the call works out its result's type from
+/// the value it is called on. See `object.rs`.
+pub(crate) struct ObjectCall {
+    pub(crate) method: Method,
+    /// The type of the value it is called on.
+    pub(crate) receiver: Ty,
+    /// For a method of every iterable, the type of its items.
+    pub(crate) item: Option<Ty>,
+}
+
+/// Marks each type parameter in `ty` as a type of keys: an object type the
+/// checker makes takes it as its key type.
+fn mark_keyed(ty: &Ty) {
+    for member in ty.members().iter() {
+        if let Ty::Var(var) = member {
+            var.set_keyed();
+        }
+    }
 }
 
 /// A method read through a type, as in `Version.major`, which a call gives
@@ -2737,6 +2760,327 @@ impl Checker<'_> {
         self.throughs.remove(&span)
     }
 
+    /// The method of every object, or of every iterable that makes an
+    /// object, that `candidate` is, if it is one: the prelude's, in its
+    /// `impl Object` or `impl<T> Iterable<T>`.
+    fn object_method(&self, candidate: Candidate) -> Option<Method> {
+        let info = &self.impls[candidate.index];
+        if !info.prelude || info.trait_def.is_some() {
+            return None;
+        }
+        let name = self.def_name(candidate.source);
+        // A trait is an alias of its meaning, so it is looked for first.
+        if let Ty::Named(named) = &info.ty
+            && self
+                .prelude
+                .behaviors
+                .get("Iterable")
+                .is_some_and(|iterable| iterable.id() == named.def.id())
+        {
+            return Method::of_iterable(&name);
+        }
+        match info.ty.unfold() {
+            Ty::Object(object) if is_every_object(object) => Method::of_object(&name),
+            _ => None,
+        }
+    }
+
+    /// The object `object` is, as a method of every object sees it: only the
+    /// fields its type lists, as a loop over it does. The object itself, if
+    /// its type takes every key.
+    fn object_view(&mut self, object: &Operand, span: Span) -> gcsl2_runtime::ir::NodeId {
+        let Some(members) = crate::object::object_members(&object.ty) else {
+            return object.node;
+        };
+        let mut filter = gcsl2_runtime::KeyFilter::default();
+        for member in &members {
+            let more = crate::keys::key_filter(member);
+            filter.keys.extend(more.keys);
+            filter.tests.extend(more.tests);
+        }
+        if members.is_empty() || filter.tests.iter().any(Option::is_none) {
+            return object.node;
+        }
+        self.add(
+            NodeKind::View {
+                object: object.node,
+                filter: Arc::new(filter),
+            },
+            span,
+        )
+    }
+
+    /// The method of every object read at `span` as what a call calls, if
+    /// one is: see [`object_call_type`](Self::object_call_type).
+    pub(crate) fn take_object_call(&mut self, span: Span) -> Option<ObjectCall> {
+        self.object_calls.remove(&span)
+    }
+
+    /// `callee`, the method `call` reads, with the type its call at `span`
+    /// with `args` has: its parameters' and result's types worked out from
+    /// the value it is called on, and from the keys it is given. The
+    /// arguments it reads are checked here, for the call to use.
+    pub(crate) fn object_call_type(
+        &mut self,
+        call: &ObjectCall,
+        callee: Typed,
+        args: &[gcsl2_syntax::ast::Arg],
+        span: Span,
+    ) -> Typed {
+        let Ty::Function(declared) = &callee.ty else {
+            return callee;
+        };
+        let mut function = (**declared).clone();
+        let members = if call.method.is_object() {
+            match crate::object::receiver_entries(&call.receiver) {
+                Some(members) => members,
+                None => return callee,
+            }
+        } else {
+            Vec::new()
+        };
+        let all: Vec<Entry> = members.iter().flatten().cloned().collect();
+        let (keys, values) = (crate::object::keys_of(&all), crate::object::values_of(&all));
+        // The type of a callable parameter, with its own parameters'
+        // types replaced.
+        let callable = |ty: &Ty, params: &[Ty]| -> Option<(Ty, Ty)> {
+            let Ty::Function(inner) = ty else {
+                return None;
+            };
+            let mut inner = (**inner).clone();
+            for (param, given) in inner.params.iter_mut().zip(params) {
+                param.ty = given.clone();
+            }
+            let result = inner.result.clone();
+            Some((Ty::Function(Arc::new(inner)), result))
+        };
+        match call.method {
+            Method::Len | Method::IsEmpty => {}
+            Method::Keys => function.result = Ty::List(Arc::new(keys)),
+            Method::Values => function.result = Ty::List(Arc::new(values)),
+            Method::Entries => {
+                function.result = Ty::List(Arc::new(crate::object::pairs_of(&all)));
+            }
+            Method::Each => {
+                if let Some((ty, _)) = callable(&function.params[0].ty, &[keys, values]) {
+                    function.params[0].ty = ty;
+                }
+            }
+            Method::Filter => {
+                if let Some((ty, _)) = callable(&function.params[0].ty, &[keys, values]) {
+                    function.params[0].ty = ty;
+                }
+                function.result = Ty::union(members.iter().map(|entries| {
+                    let absent: Vec<Entry> = entries
+                        .iter()
+                        .map(|entry| Entry {
+                            present: false,
+                            ..entry.clone()
+                        })
+                        .collect();
+                    crate::object::object_of(&absent)
+                }));
+            }
+            Method::MapValues => {
+                if let Some((ty, mapped)) = callable(&function.params[0].ty, &[values]) {
+                    function.params[0].ty = ty;
+                    function.result = Ty::union(members.iter().map(|entries| {
+                        let mapped: Vec<Entry> = entries
+                            .iter()
+                            .map(|entry| Entry {
+                                value: mapped.clone(),
+                                ..entry.clone()
+                            })
+                            .collect();
+                        crate::object::object_of(&mapped)
+                    }));
+                }
+            }
+            Method::MapKeys => {
+                if let Some((ty, key)) = callable(&function.params[0].ty, &[keys]) {
+                    function.params[0].ty = ty;
+                    mark_keyed(&key);
+                    function.result = crate::object::object_of(&[Entry {
+                        key,
+                        value: values,
+                        present: false,
+                    }]);
+                }
+            }
+            Method::Has | Method::Get | Method::Pick | Method::Omit => {
+                let keys = self.object_call_keys(args, &members);
+                function.result = match call.method {
+                    Method::Get => Ty::union(
+                        keys.first()
+                            .and_then(|key| crate::object::value_at(&members, key))
+                            .into_iter()
+                            .chain([Ty::None]),
+                    ),
+                    Method::Pick => crate::object::picked(&members, &keys),
+                    Method::Omit => crate::object::omitted(&members, &keys),
+                    _ => function.result,
+                };
+            }
+            Method::Merge | Method::MergeDeep => {
+                if let Some((arg, at)) = self.object_call_arg(args) {
+                    let mut unfit = Vec::new();
+                    let merged = if call.method == Method::Merge {
+                        crate::object::merged(&call.receiver, &arg, &mut unfit)
+                    } else {
+                        crate::object::merged_deep(&call.receiver, &arg, &mut unfit)
+                    };
+                    if let Some(merged) = merged {
+                        function.result = merged;
+                    }
+                    let name = if call.method == Method::Merge {
+                        "merge"
+                    } else {
+                        "mergeDeep"
+                    };
+                    for Unfit {
+                        shown,
+                        widened,
+                        value,
+                        certain,
+                    } in unfit
+                    {
+                        let verb = if certain { "replaces" } else { "could replace" };
+                        self.report(
+                            Diagnostic::error(
+                                format!(
+                                    "`{name}` {verb} {shown}, which is {}, with {}",
+                                    widened.with_article(),
+                                    value.with_article()
+                                ),
+                                at,
+                            )
+                            .with_note(
+                                "a field can only be replaced by a value of its type, as a spread replaces it",
+                            ),
+                        );
+                    }
+                }
+            }
+            Method::Group | Method::Keyed => {
+                let item = call.item.clone().unwrap_or(Ty::Any);
+                if let Some((_, key)) =
+                    callable(&function.params[0].ty, std::slice::from_ref(&item))
+                {
+                    mark_keyed(&key);
+                    let value = if call.method == Method::Group {
+                        Ty::List(Arc::new(item))
+                    } else {
+                        item
+                    };
+                    function.result = crate::object::object_of(&[Entry {
+                        key,
+                        value,
+                        present: false,
+                    }]);
+                }
+            }
+            Method::ToObject => {
+                let item = call.item.clone().unwrap_or(Ty::Any);
+                let mut pairs = Vec::new();
+                for member in item.unfold().members().iter() {
+                    match member.unfold() {
+                        Ty::Tuple(items) if items.len() == 2 => pairs.push(Entry {
+                            key: items[0].clone(),
+                            value: items[1].clone(),
+                            present: false,
+                        }),
+                        Ty::Never | Ty::Error => {}
+                        other => {
+                            self.report(Diagnostic::error(
+                                format!(
+                                    "`toObject` makes an object of `[key, value]` pairs, not of {}",
+                                    other.with_article()
+                                ),
+                                span,
+                            ));
+                            return Typed {
+                                node: callee.node,
+                                ty: Ty::Error,
+                            };
+                        }
+                    }
+                }
+                if let Some(entry) = pairs
+                    .iter()
+                    .find(|entry| crate::keys::not_a_key(&entry.key).is_some())
+                {
+                    self.report(Diagnostic::error(
+                        format!(
+                            "`toObject` makes keys of the pairs' first items, and a key is a value that can be compared, not {}",
+                            entry.key.with_article()
+                        ),
+                        span,
+                    ));
+                    return Typed {
+                        node: callee.node,
+                        ty: Ty::Error,
+                    };
+                }
+                function.result = crate::object::object_of(&pairs);
+            }
+        }
+        Typed {
+            node: callee.node,
+            ty: Ty::Function(Arc::new(function)),
+        }
+    }
+
+    /// The types of the keys a call of `has`, `get`, `pick` or `omit` is
+    /// given in `args`, each checked here for the call to use. A key that
+    /// no field of `members` can have is warned about: the call always
+    /// gives `none`, `false`, or skips it. A key spread from a list is
+    /// taken as any key.
+    fn object_call_keys(
+        &mut self,
+        args: &[gcsl2_syntax::ast::Arg],
+        members: &[Vec<Entry>],
+    ) -> Vec<Ty> {
+        use gcsl2_syntax::ast::Arg;
+        let mut keys = Vec::new();
+        for arg in args {
+            let Arg::Positional(expr) = arg else {
+                keys.push(Ty::Any);
+                continue;
+            };
+            let at = self.span(expr.syntax());
+            let typed = self.arg_value(arg, None);
+            let ty = typed.ty.clone();
+            self.prechecked.push((expr.syntax().text_range(), typed));
+            if !crate::object::never_found(members, std::slice::from_ref(&ty)).is_empty() {
+                let shown = match &ty {
+                    Ty::Literal(Literal::String(name)) => quoted(name),
+                    other => format!("`[{other}]`"),
+                };
+                self.report(
+                    Diagnostic::warning(format!("this object never has a field {shown}"), at)
+                        .with_note("its type has no field with this key"),
+                );
+            }
+            keys.push(ty);
+        }
+        keys
+    }
+
+    /// The type of the first argument of a call in `args`, checked here
+    /// for the call to use, and where it is.
+    fn object_call_arg(&mut self, args: &[gcsl2_syntax::ast::Arg]) -> Option<(Ty, Span)> {
+        use gcsl2_syntax::ast::Arg;
+        let arg = args.first()?;
+        let Arg::Positional(expr) = arg else {
+            return None;
+        };
+        let at = self.span(expr.syntax());
+        let typed = self.arg_value(arg, None);
+        let ty = typed.ty.clone();
+        self.prechecked.push((expr.syntax().text_range(), typed));
+        Some((ty, at))
+    }
+
     /// The call at `span` of `through`, a method read through a type at
     /// `callee_span`, with `args` and `trailing`: the first argument is the
     /// value it is called on, given the type named, and the others are the
@@ -2788,6 +3132,13 @@ impl Checker<'_> {
             return self.call_overload(overload, callee_span, rest, trailing, span);
         }
         let callee = callee.unwrap_or(Typed::ERROR);
+        self.through_given = None;
+        // A method of every object works out its type from the value it is
+        // given: see `method_value_typed`.
+        let callee = match self.take_object_call(callee_span) {
+            Some(call) => self.object_call_type(&call, callee, rest, span),
+            None => callee,
+        };
         self.call_value(callee, callee_span, rest, trailing, None, dispatch, span)
     }
 
@@ -2854,6 +3205,7 @@ impl Checker<'_> {
             });
         }
         let ty = typed.ty.clone();
+        self.through_given = Some(ty.clone());
         match self.convert(typed, &target, at) {
             Some(Typed {
                 node: Some(node), ..
@@ -3477,6 +3829,45 @@ impl Checker<'_> {
             None => self.dispatched_type(candidates, &object.ty, name, span)?,
         };
         if let [only] = candidates {
+            // A method of every object sees the fields its type lists, and
+            // its call works out its result's type from the value.
+            let receiver = match self.object_method(*only) {
+                Some(method) => {
+                    let item = (!method.is_object())
+                        .then(|| {
+                            let info = &self.impls[only.index];
+                            let map = type_args(info, &object.ty, span);
+                            info.vars.first().and_then(|var| map.get(var.id()).cloned())
+                        })
+                        .flatten();
+                    // Through `Object`, which takes every object as it is,
+                    // the value is seen by its own type.
+                    let seen = match &self.through_given {
+                        Some(given) if object.ty.unfold() == &crate::ty::every_object() => {
+                            Operand {
+                                ty: given.clone(),
+                                ..object.clone()
+                            }
+                        }
+                        _ => object.clone(),
+                    };
+                    self.object_calls.insert(
+                        span,
+                        ObjectCall {
+                            method,
+                            receiver: seen.ty.clone(),
+                            item,
+                        },
+                    );
+                    if method.sees_view() {
+                        let node = self.object_view(&seen, span);
+                        self.slot(node)
+                    } else {
+                        receiver
+                    }
+                }
+                None => receiver,
+            };
             let node = self.candidate_node(*only, receiver, span)?;
             return Some(Typed::new(node, Ty::Function(ty)));
         }

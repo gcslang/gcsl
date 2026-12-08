@@ -5,6 +5,8 @@ mod text;
 
 use std::sync::Arc;
 
+use crate::lazy::Lazy;
+use crate::value::List;
 use crate::{Float, Int, Need, Value, error::ErrorKind, types::RtType};
 
 type Answer = Result<Value, ErrorKind>;
@@ -150,6 +152,71 @@ primitives! {
     RangeIncludesEnd: "rangeIncludesEnd"(Range) -> Bool, &[], |args| {
         Ok(Value::from(range(&args[0]).inclusive))
     };
+    /// The number of an object's fields.
+    ObjectLength: "objectLength"(object()) -> IntType, &[], |args| {
+        Ok(length(fields_of(&args[0]).fields().len()))
+    };
+    /// An object's keys, in the order of its fields.
+    ObjectKeys: "objectKeys"(object()) -> list(Any), &[], |args| {
+        let object = fields_of(&args[0]);
+        let keys = object.shape().fields().iter().map(|field| Lazy::done(field.key.to_value()));
+        Ok(Value::List(List::new(keys.collect::<Vec<_>>())))
+    };
+    /// An object's values, in the order of its fields, none computed, each
+    /// function in it bound to the object, as a read binds it.
+    ObjectValues: "objectValues"(object()) -> list(Any), &[], by_machine;
+    /// An object's keys, each with its value, as `objectValues` gives it.
+    ObjectEntries: "objectEntries"(object()) -> list(RtType::Tuple([Any, Any].into())), &[],
+        by_machine;
+    /// The object, each function in it bound to it, as a read binds it, so
+    /// that a loop over it gives what a read does.
+    ObjectBound: "objectBound"(object()) -> object(), &[], by_machine;
+    /// Whether an object has a field with the key, as `in` looks for one:
+    /// the checker makes it a `Contains`, whose key follows `Equatable`.
+    ObjectHas: "objectHas"(object(), Any) -> Bool, &[], made_by_checker;
+    /// The field with the key, or `none`: the checker makes it a `Lookup`,
+    /// whose key follows `Equatable`.
+    ObjectGet: "objectGet"(object(), Any) -> Any, &[], made_by_checker;
+    /// An object of a list of `[key, value]` pairs, which throws
+    /// `Error::DuplicateKey` for a key twice: the checker makes it a
+    /// `Gather`.
+    ObjectFromPairs: "objectFromPairs"(list(Any)) -> object(), &[], made_by_checker;
+    /// An object of a list of `[key, value]` pairs, a later pair replacing
+    /// an earlier one with the same key: the checker makes it a `Gather`.
+    ObjectReplacing: "objectReplacing"(list(Any)) -> object(), &[], made_by_checker;
+    /// An object of a list of `[key, item]` pairs, each key holding the
+    /// list of its items: the checker makes it a `Gather`.
+    ObjectGroup: "objectGroup"(list(Any)) -> object(), &[], made_by_checker;
+    /// An object of a call of the function for each field's value, each
+    /// made when it is needed: an object's `mapValues`.
+    ObjectMapValues: "mapValues"(object(), RtType::AnyCallable) -> object(), &[], by_machine;
+    /// Whether a value is an object without a mark: one `mergeDeep` merges
+    /// into.
+    IsPlainObject: "isPlainObject"(Any) -> Bool, &[], |args| {
+        Ok(Value::Bool(matches!(args[0], Value::Object(_))))
+    };
+}
+
+/// What a primitive the checker makes into a node of its own has in place
+/// of a function.
+fn made_by_checker(_: &[Value]) -> Answer {
+    unreachable!("the checker makes a node of its own for this primitive")
+}
+
+/// Every object: `{ [Any]: Any }`.
+fn object() -> RtType {
+    RtType::Object(Arc::new(crate::types::RtObject {
+        fields: Vec::new(),
+        rests: vec![(Any, Any)],
+    }))
+}
+
+/// The object a value is, through any marks.
+fn fields_of(value: &Value) -> &crate::value::Object {
+    let Value::Object(object) = value.plain_ref() else {
+        unreachable!("an object")
+    };
+    object
 }
 
 /// What a primitive the machine runs itself has in place of a function.
@@ -171,6 +238,10 @@ impl Builtin {
                 | Builtin::ListWindows
                 | Builtin::ListNext
                 | Builtin::ListPulled
+                | Builtin::ObjectMapValues
+                | Builtin::ObjectValues
+                | Builtin::ObjectEntries
+                | Builtin::ObjectBound
         )
     }
 
