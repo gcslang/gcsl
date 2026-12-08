@@ -963,6 +963,42 @@ fn v(): Version { Version{ \"1.2\" } }
 }
 
 #[test]
+fn a_value_narrowed_from_any_keeps_its_types_methods() {
+    // `Version` sits inside `String`, but its value is narrowed to what
+    // the test names as it is written, and its `toString()` is chosen by
+    // its mark while the program runs.
+    let types = "type Version = distinct String
+impl ToString for Version { fn toString(): String { \"v{(this: String)}\" } }
+type Outer = distinct Version
+type Own = distinct Version
+impl ToString for Own { fn toString(): String { \"own\" } }
+fn trait(value: Any): Any { if value is ToString { value.toString() } else { \"no\" } }
+fn union(value: Any): Any { if value is Version | Int { value.toString() } else { \"no\" } }
+fn traitArm(value: Any): Any { match value { ToString => value.toString(); else => \"no\" } }
+fn unionArm(value: Any): Any { match value { Version | Int => value.toString(); else => \"no\" } }
+fn generic<T>(value: T): Any { if value is ToString { value.toString() } else { \"no\" } }
+";
+    let v = "let v = Version{ \"1.2\" }\n";
+    values(&[
+        (
+            &format!("{types}{v}[trait(v), union(v), traitArm(v), unionArm(v), generic(v)]"),
+            "[\"v1.2\", \"v1.2\", \"v1.2\", \"v1.2\", \"v1.2\"]",
+        ),
+        // A distinct type over `Version` has its methods, unless it has
+        // its own.
+        (
+            &format!("{types}{v}[trait(Outer{{ v }}), unionArm(Outer{{ v }}), trait(Own{{ v }})]"),
+            "[\"v1.2\", \"v1.2\", \"own\"]",
+        ),
+        // Other values are as they were.
+        (
+            &format!("{types}[trait(3), union(3), trait(\"s\"), trait([1]), traitArm(2.5)]"),
+            "[\"3\", \"3\", \"s\", \"no\", \"2.5\"]",
+        ),
+    ]);
+}
+
+#[test]
 fn print_shows_a_types_own_to_string_and_otherwise_its_debug() {
     let mut sources = SourceMap::new();
     let outcome = run(

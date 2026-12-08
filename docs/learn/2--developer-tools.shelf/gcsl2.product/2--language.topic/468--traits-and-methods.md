@@ -277,6 +277,18 @@ let value: Any = 3
 if value is ToString { "{value}" } else { "something else" }    # "3"
 ```
 
+A value narrowed this way keeps its type, so a method called on it is
+the one its type has, chosen while the program runs, as for a parameter
+of the trait's type:
+
+```gcsl
+type Version = distinct String
+impl ToString for Version { fn toString(): String { "v{(this: String)}" } }
+
+let value: Any = Version{ "1.2" }
+if value is ToString { value.toString() } else { "something else" }    # "v1.2"
+```
+
 An `impl` can be written for a trait, and then applies to every type that
 implements it:
 

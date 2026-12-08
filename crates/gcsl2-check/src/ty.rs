@@ -2005,6 +2005,15 @@ impl Ty {
         if matches!(self, Ty::Error) || matches!(pattern, Ty::Error) {
             return Ty::Error;
         }
+        // Any value's that are also `pattern`'s are `pattern`'s, kept as
+        // written: simplified, a distinct type in it would be dropped inside
+        // its payload's type, and a method called on a value of it chosen
+        // for the payload rather than by its mark.
+        match self {
+            Ty::Any => return pattern.clone(),
+            Ty::Var(var) if matches!(var.bound(), Ty::Any) => return pattern.clone(),
+            _ => {}
+        }
         let mut kept = Vec::new();
         for member in self.members().iter() {
             for part in pattern.members().iter() {
