@@ -12,6 +12,11 @@ license.workspace = true
 # measure what it computes again after an edit: see
 # `Session::computations` and the `session` example.
 count-computations = []
+# Checks every request both ways, units in place and from their answers,
+# and compares them, when `GCSL2_PATH_CHECK` is set: see `path_check`. For
+# a test run, as `GCSL2_PATH_CHECK=1 cargo test --workspace --features
+# gcsl2/path-check`. Never for a build that is measured.
+path-check = []
 
 [dependencies]
 gcsl2-check = { path = "../gcsl2-check" }
