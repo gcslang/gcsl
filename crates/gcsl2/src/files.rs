@@ -449,9 +449,13 @@ impl Question<Env> for Parsed {
         let text = cx
             .ask(&Text(source.clone()))?
             .unwrap_or_else(|_| Arc::from(""));
-        // A file of the prelude is its tree as prepared from its text, which
-        // is the text read, since no one sets it.
-        if let Some(prelude) = prelude_file(&source) {
+        // A file of the prelude whose text is the one it was built with is
+        // its tree as prepared from that text. Comparing costs about a
+        // microsecond; no one sets a prelude's text today, but if one were
+        // set, it would be parsed as any file's.
+        if let Some(prelude) = prelude_file(&source)
+            && *text == *prelude.text
+        {
             return Ok(Arc::new(prelude.parse(self.0)));
         }
         Ok(Arc::new(gcsl2_syntax::parse(self.0, &text)))
