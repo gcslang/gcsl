@@ -68,6 +68,38 @@ let r = { [k] = 1; ...m }
     ]);
 }
 
+/// An object of more fields than are searched one by one finds each key
+/// through an index, as it is made and once made.
+#[test]
+fn large_objects() {
+    values(&[
+        (
+            "let o = { ...for i in 0..100 { { [\"k{i}\"] = i } } }
+[o[\"k57\"], \"k99\" in o, \"k100\" in o, o[\"k0\"]]",
+            "[57, true, false, 0]",
+        ),
+        // A replacement keeps the first one's place.
+        (
+            "let o = { ...for i in 0..40 { { [i % 20] = i } } }
+[o[3], for k, _v in o { k }]",
+            "[23, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]]",
+        ),
+        // Equal whatever the order of their fields.
+        (
+            "let a = { ...for i in 0..50 { { [i] = i * 2 } } }
+let b = { ...for i in 0..50 { { [49 - i] = (49 - i) * 2 } } }
+[a == b, a == { ...b; [7] = 0 }]",
+            "[true, false]",
+        ),
+        // Keys of other kinds, through the index.
+        (
+            "let o = { ...for i in 0..30 { { [[i, \"x\"]] = i; [{ n = i }] = -i } } }
+[o[[12, \"x\"]], o[{ n = 12 }]]",
+            "[12, -12]",
+        ),
+    ]);
+}
+
 /// `in` finds only a key the object's type lists, as a read through a
 /// computed key does: an object narrowed from `Any` can hold more.
 #[test]

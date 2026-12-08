@@ -114,7 +114,7 @@ use crate::operation::{
 };
 use crate::types::{RtType, TypeDefKind};
 use crate::value::{
-    Cursor, FieldName, Function, List, MarkId, Marked, Next, Object, Range, Shape, Value,
+    Cursor, FieldName, Function, Gathered, List, MarkId, Marked, Next, Object, Range, Shape, Value,
 };
 
 /// Evaluates `program`, and computes its value in full: every field of an
@@ -382,10 +382,10 @@ enum Task {
     SpreadItems,
     /// Compute the next item of a list a block spreads, unless there are no
     /// more.
-    SpreadNext(Merge),
+    SpreadNext(Box<Merge>),
     /// Take the next item of a list a block spreads, computed, off the
     /// value stack, and add its fields.
-    SpreadStep(Merge),
+    SpreadStep(Box<Merge>),
     /// Compare the item at `index` with the value looked for, unless there
     /// are no more.
     ContainsNext(Contains),
@@ -707,8 +707,7 @@ struct Projection {
 struct Merge {
     /// The item to add next.
     items: Cursor,
-    names: Vec<FieldName>,
-    fields: Vec<Lazy>,
+    fields: Gathered,
 }
 
 /// A search for a value among a list's items.
@@ -1653,27 +1652,22 @@ impl<'p> Machine<'p> {
                     }
                     Value::List(items) => Merge {
                         items: Cursor::new(&items),
-                        names: Vec::new(),
-                        fields: Vec::new(),
+                        fields: Gathered::default(),
                     },
                     Value::None => Merge {
                         items: Cursor::new(&List::new(Vec::new())),
-                        names: Vec::new(),
-                        fields: Vec::new(),
+                        fields: Gathered::default(),
                     },
                     _ => unreachable!("the checker guarantees an object, a list of them, or none"),
                 };
-                self.tasks.push(Task::SpreadNext(merge));
+                self.tasks.push(Task::SpreadNext(Box::new(merge)));
             }
             Task::SpreadNext(mut merge) => match merge.items.next() {
                 Next::Item(item) => {
                     self.tasks.push(Task::SpreadStep(merge));
                     self.force_later(item);
                 }
-                Next::End => self.values.push(Value::Object(Object::new(
-                    Arc::new(Shape::new(merge.names)),
-                    merge.fields.into_boxed_slice(),
-                ))),
+                Next::End => self.values.push(Value::Object(merge.fields.finish())),
                 Next::Need(rest) => {
                     self.tasks.push(Task::SpreadNext(merge));
                     self.tasks.push(Task::Discard);
@@ -1685,13 +1679,7 @@ impl<'p> Machine<'p> {
                     unreachable!("the checker guarantees a list of objects");
                 };
                 for (name, value) in item.shape().fields().iter().zip(item.fields()) {
-                    match merge.names.iter().position(|made| made.key.same(&name.key)) {
-                        Some(index) => merge.fields[index] = value.clone(),
-                        None => {
-                            merge.names.push(name.clone());
-                            merge.fields.push(value.clone());
-                        }
-                    }
+                    merge.fields.put(name.clone(), value.clone());
                 }
                 self.tasks.push(Task::SpreadNext(merge));
             }
@@ -4311,24 +4299,24 @@ impl<'p> Machine<'p> {
                 }
                 // The fields in order: each replaces one with the same key
                 // before it, unless both are declared in the block.
-                let mut made: Vec<(FieldName, Lazy, bool)> = Vec::new();
+                let mut made = Gathered::default();
+                // Whether each field made is declared in the block.
+                let mut declared_made: Vec<bool> = Vec::new();
                 let mut put = |name: FieldName, value: Lazy, declared: bool, at: Option<NodeId>| {
-                    match made
-                        .iter_mut()
-                        .find(|(made, _, _)| made.key.same(&name.key))
+                    let before = made.position(&name.key);
+                    if let (Some(at), Some(before)) = (at, before)
+                        && declared_made[before]
                     {
-                        Some(entry) => {
-                            if let (Some(at), true) = (at, entry.2) {
-                                return Err(EvalError::new(
-                                    ErrorKind::DuplicateKey {
-                                        key: name.written.clone(),
-                                    },
-                                    code.node(at).span,
-                                ));
-                            }
-                            *entry = (name, value, declared || entry.2);
-                        }
-                        None => made.push((name, value, declared)),
+                        return Err(EvalError::new(
+                            ErrorKind::DuplicateKey {
+                                key: name.written.clone(),
+                            },
+                            code.node(at).span,
+                        ));
+                    }
+                    match made.put(name, value) {
+                        Some(position) => declared_made[position] |= declared,
+                        None => declared_made.push(declared),
                     }
                     Ok(())
                 };
@@ -4370,14 +4358,7 @@ impl<'p> Machine<'p> {
                     };
                     put(name.clone(), value, declared, None)?;
                 }
-                let (names, fields): (Vec<FieldName>, Vec<Lazy>) = made
-                    .into_iter()
-                    .map(|(name, value, _)| (name, value))
-                    .unzip();
-                Ok(Value::Object(Object::new(
-                    Arc::new(Shape::new(names)),
-                    fields.into_boxed_slice(),
-                )))
+                Ok(Value::Object(made.finish()))
             }
             NodeKind::Closure {
                 body,

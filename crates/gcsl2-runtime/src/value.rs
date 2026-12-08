@@ -451,6 +451,42 @@ impl FieldName {
 #[derive(Clone, Debug, Default)]
 pub struct Shape {
     fields: Box<[FieldName]>,
+    /// For a shape of more than [`SEARCHED`] fields, where each key is,
+    /// made the first time a key is looked for.
+    index: OnceLock<KeyIndex>,
+}
+
+/// The most fields a shape, or an object being made, finds a key among by
+/// comparing it with each: one with more keeps an index.
+pub const SEARCHED: usize = 16;
+
+/// Where each of a run of fields' keys is, by the key's hash.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct KeyIndex(std::collections::HashMap<u64, Vec<usize>>);
+
+impl KeyIndex {
+    /// An index of `fields`.
+    fn of(fields: &[FieldName]) -> Self {
+        let mut index = Self::default();
+        for (position, field) in fields.iter().enumerate() {
+            index.insert(&field.key, position);
+        }
+        index
+    }
+
+    /// Records that the field at `position` has key `key`.
+    pub(crate) fn insert(&mut self, key: &Key, position: usize) {
+        self.0.entry(key.hash_value()).or_default().push(position);
+    }
+
+    /// Where the field of `fields` whose key is `key` is.
+    pub(crate) fn find(&self, fields: &[FieldName], key: &Key) -> Option<usize> {
+        self.0
+            .get(&key.hash_value())?
+            .iter()
+            .copied()
+            .find(|&position| fields[position].key.same(key))
+    }
 }
 
 impl Shape {
@@ -458,6 +494,7 @@ impl Shape {
     pub fn new(fields: impl Into<Box<[FieldName]>>) -> Self {
         Self {
             fields: fields.into(),
+            index: OnceLock::new(),
         }
     }
 
@@ -468,7 +505,60 @@ impl Shape {
 
     /// Where the field whose key is `key` is.
     pub fn position(&self, key: &Key) -> Option<usize> {
-        self.fields.iter().position(|field| field.key.same(key))
+        if self.fields.len() <= SEARCHED {
+            return self.fields.iter().position(|field| field.key.same(key));
+        }
+        self.index
+            .get_or_init(|| KeyIndex::of(&self.fields))
+            .find(&self.fields, key)
+    }
+}
+
+/// The fields of an object being made, in order. A field whose key is the
+/// same as one already there replaces it, key and value, in its place.
+#[derive(Default)]
+pub(crate) struct Gathered {
+    names: Vec<FieldName>,
+    values: Vec<Lazy>,
+    /// Once there are more than [`SEARCHED`] fields, where each key is.
+    index: Option<KeyIndex>,
+}
+
+impl Gathered {
+    /// Where the field whose key is `key` is, if there is one.
+    pub(crate) fn position(&self, key: &Key) -> Option<usize> {
+        match &self.index {
+            Some(index) => index.find(&self.names, key),
+            None => self.names.iter().position(|made| made.key.same(key)),
+        }
+    }
+
+    /// Adds a field, or replaces the one with the same key, keeping its
+    /// place. Gives where the field it replaced was, if it did.
+    pub(crate) fn put(&mut self, name: FieldName, value: Lazy) -> Option<usize> {
+        if let Some(position) = self.position(&name.key) {
+            self.names[position] = name;
+            self.values[position] = value;
+            return Some(position);
+        }
+        let position = self.names.len();
+        if let Some(index) = &mut self.index {
+            index.insert(&name.key, position);
+        }
+        self.names.push(name);
+        self.values.push(value);
+        if self.index.is_none() && self.names.len() > SEARCHED {
+            self.index = Some(KeyIndex::of(&self.names));
+        }
+        None
+    }
+
+    /// The object of the fields.
+    pub(crate) fn finish(self) -> Object {
+        Object::new(
+            Arc::new(Shape::new(self.names)),
+            self.values.into_boxed_slice(),
+        )
     }
 }
 

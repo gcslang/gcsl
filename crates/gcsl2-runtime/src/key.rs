@@ -83,6 +83,29 @@ impl Key {
         }
     }
 
+    /// A hash of the key that agrees with [`same`](Self::same): keys that
+    /// are the same hash alike.
+    pub fn hash_value(&self) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::hash::DefaultHasher::new();
+        match self {
+            Key::Name(name) => {
+                0u8.hash(&mut hasher);
+                name.hash(&mut hasher);
+            }
+            Key::Extern(host) => {
+                1u8.hash(&mut hasher);
+                host.mark().id.hash(&mut hasher);
+                host.identity().as_bytes().hash(&mut hasher);
+            }
+            Key::Value { encoded, .. } => {
+                2u8.hash(&mut hasher);
+                encoded.hash(&mut hasher);
+            }
+        }
+        hasher.finish()
+    }
+
     /// How the key is written before `=` in an object's debug form: a name
     /// as a name, in backticks if it must be, and any other key in
     /// brackets, as in `[80]`.
