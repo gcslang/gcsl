@@ -901,6 +901,40 @@ fn definitions_that_call_each_other_across_directories_throw_what_each_throws() 
 }
 
 #[test]
+fn directories_whose_values_read_each_other_without_a_value_needing_itself() {
+    // `a` reads `b.y`, and `b` reads `a.x`, but no value needs itself:
+    // whichever file runs, each value is made after those it needs. Until
+    // top-level statements were answered one at a time, a run of `b`
+    // reported `y` as "used before its value is made".
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        ("/proj/a/a.gcsl", "import b\nx = 1\nz = b.y + 1"),
+        ("/proj/b/b.gcsl", "import a\ny = a.x + 1"),
+        ("/proj/run.gcsls", "import a\nimport b\n[a.z, b.y]"),
+    ];
+    assert_eq!(value(&files, "/proj/a/a.gcsl"), "{ x = 1; z = 3 }");
+    assert_eq!(value(&files, "/proj/b/b.gcsl"), "{ y = 2 }");
+    assert_eq!(value(&files, "/proj/run.gcsls"), "[3, 2]");
+}
+
+#[test]
+fn directories_whose_values_need_each_other_are_reported() {
+    // `x` needs `y`, which needs `x`: reported, from either file.
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        ("/proj/a/a.gcsl", "import b\nx = b.y"),
+        ("/proj/b/b.gcsl", "import a\ny = a.x"),
+    ];
+    for path in ["/proj/a/a.gcsl", "/proj/b/b.gcsl"] {
+        let shown = failure(&files, path);
+        assert!(
+            shown.contains("is used before its value is made"),
+            "{path}: {shown}"
+        );
+    }
+}
+
+#[test]
 fn paths_that_lead_nowhere_are_reported() {
     let files = [
         ("/proj/mod.gcsl", ""),

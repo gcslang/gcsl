@@ -275,6 +275,47 @@ fn checking_a_module_on_many_threads_gives_the_same_diagnostics_each_time() {
     }
 }
 
+#[test]
+fn directories_that_read_each_other_check_alike_on_many_threads() {
+    // As `tests/modules.rs` has them: no value needs itself in the first,
+    // and two do in the second, which is reported each time.
+    let quiet: &[(&str, &str)] = &[
+        ("/proj/mod.gcsl", ""),
+        ("/proj/a/a.gcsl", "import b\nx = 1\nz = b.y + 1"),
+        ("/proj/b/b.gcsl", "import a\ny = a.x + 1"),
+    ];
+    let cycle: &[(&str, &str)] = &[
+        ("/proj/mod.gcsl", ""),
+        ("/proj/a/a.gcsl", "import b\nx = b.y"),
+        ("/proj/b/b.gcsl", "import a\ny = a.x"),
+    ];
+    for (files, reported) in [(quiet, false), (cycle, true)] {
+        for round in 0..20 {
+            let jobs: Box<dyn Jobs> = if round % 2 == 0 {
+                Box::new(Threads::new())
+            } else {
+                Box::new(Sequential)
+            };
+            let mut sources = SourceMap::new();
+            let checked = check_module(
+                &mut sources,
+                Arc::new(Counting::new(files)),
+                &Options::new(),
+                &*jobs,
+                "/proj".as_ref(),
+            )
+            .unwrap();
+            let shown = render(&checked.diagnostics, &sources, Color::Never);
+            assert_eq!(
+                shown.contains("is used before its value is made"),
+                reported,
+                "{shown}"
+            );
+            assert_eq!(checked.diagnostics.len(), usize::from(reported), "{shown}");
+        }
+    }
+}
+
 /// A module whose definitions are checked alone: `join` has a mistake,
 /// `both` calls one of another directory, and `reads` reads a field of the
 /// directory above, which it takes from the answer for that directory's

@@ -630,7 +630,131 @@ impl Declared {
             .scope
             .clone()
             .expect("a unit's scope is kept once it is checked");
-        let threshold = self.bindings.len();
+        let guards = checker.units[unit.index()].guards.clone();
+        let exports = checker.units[unit.index()].exports.clone();
+        Ok(Self::unit_answer(
+            &mut checker,
+            unit,
+            None,
+            scope,
+            guards,
+            exports,
+        ))
+    }
+
+    /// Checks statement `index` of unit `unit` alone, as checking the
+    /// unit's statements would check it, from what the program declares and
+    /// from the answers for the earlier statements of the unit whose
+    /// bindings it reads, and gives what it adds to them: see
+    /// [`CheckedUnit`]. For a unit whose statements need another unit's
+    /// where no value needs itself: see [`UnitAnswer::Split`].
+    ///
+    /// `Ok(None)` if it cannot be checked alone: as for
+    /// [`check_unit_statements`](Self::check_unit_statements), if an
+    /// earlier statement it reads has no answer, or if what it reads of the
+    /// others could depend on where it is checked, as a name changed by a
+    /// statement does: see `Checker::statement_needs`.
+    ///
+    /// # Errors
+    ///
+    /// [`Stopped`] if `answers` stopped giving answers.
+    pub fn check_statement(
+        self: &Arc<Self>,
+        unit: UnitId,
+        index: usize,
+        answers: Option<&dyn Answers>,
+    ) -> Result<Option<CheckedUnit>, Stopped> {
+        if self.facts.is_some() {
+            return Ok(None);
+        }
+        let mut checker = Checker::over(self, None, true);
+        checker.answers = answers;
+        let Some(needs) = checker.statement_needs(unit, index) else {
+            return Ok(None);
+        };
+        checker.units[unit.index()].root = gcsl2_runtime::ir::BodyId::ROOT;
+        checker.answering_unit = Some(unit);
+        checker.units[unit.index()].progress = module::Progress::Checking;
+        let suspended = checker.suspend(unit);
+        let entered = checker.enter_chain(unit);
+        checker.file_scope = checker.scopes.scopes.len() - 1;
+        // What it reads of the statements before it.
+        for (_, at) in &needs {
+            let answer = match answers.map(|answers| answers.statement(unit, *at)) {
+                Some(Ok(Some(answer))) => answer,
+                Some(Err(Stopped)) => return Err(Stopped),
+                _ => return Ok(None),
+            };
+            checker.take_answer_here(unit, &answer, true);
+        }
+        let before = checker
+            .scopes
+            .scopes
+            .last()
+            .expect("the unit's chain is entered")
+            .clone();
+        let statements = checker.unit_statements(unit);
+        let all: Vec<FileId> = self
+            .modules
+            .unit(unit)
+            .files
+            .iter()
+            .map(|file| file.file)
+            .collect();
+        let span = checker.unit_span(unit);
+        let (guards, _) = checker.unit_block(&statements, &all, span, false, Some(index));
+        let added = checker
+            .scopes
+            .scopes
+            .last()
+            .expect("the unit's chain is entered")
+            .added_since(&before);
+        checker.leave_chain(entered);
+        checker.resume(suspended);
+        if checker.stopped {
+            return Err(Stopped);
+        }
+        let Some(added) = added else {
+            return Ok(None);
+        };
+        if checker.unanswerable {
+            return Ok(None);
+        }
+        let exports = checker.units[unit.index()].exports.clone();
+        Ok(Self::unit_answer(
+            &mut checker,
+            unit,
+            Some(u32::try_from(index).expect("fewer than 2 ** 32 statements")),
+            added,
+            guards,
+            exports,
+        ))
+    }
+
+    /// How many top-level statements unit `unit` has.
+    pub fn statement_count(&self, unit: UnitId) -> usize {
+        self.units[unit.index()].statements.len()
+    }
+
+    /// What `checker`, which checked unit `unit`'s statements, or, if
+    /// `statement` is given, that one of them alone, leaves for a program
+    /// to take: see [`CheckedUnit`]. `scope` is what they made of the
+    /// unit's scope, `guards` and `exports` the unit's.
+    fn unit_answer(
+        checker: &mut Checker<'_>,
+        unit: UnitId,
+        statement: Option<u32>,
+        scope: block::Scope,
+        guards: Vec<SlotAt>,
+        exports: Vec<BindingId>,
+    ) -> Option<CheckedUnit> {
+        let declared = Arc::clone(
+            checker
+                ._declared
+                .as_ref()
+                .expect("an answering computation is over what is declared"),
+        );
+        let threshold = declared.bindings.len();
         // Its own bindings, and those of the program's its statements gave a
         // value, as a definition's is given one where its statement is.
         let changed: std::collections::HashSet<usize> = checker
@@ -652,11 +776,9 @@ impl Declared {
         {
             // Step 11 of `docs/design/checker-on-the-engine.md`: its
             // instances only this computation can check.
-            return Ok(None);
+            return None;
         }
-        let guards = checker.units[unit.index()].guards.clone();
-        let exports = checker.units[unit.index()].exports.clone();
-        let files: Vec<FileId> = self
+        let files: Vec<FileId> = declared
             .modules
             .unit(unit)
             .files
@@ -700,7 +822,7 @@ impl Declared {
             let root = checker.builder.add(
                 NodeKind::Const(gcsl2_runtime::Value::None),
                 Span::new(
-                    files.first().copied().unwrap_or(self.file),
+                    files.first().copied().unwrap_or(declared.file),
                     Default::default(),
                 ),
             );
@@ -713,7 +835,7 @@ impl Declared {
         coercions.sort_by_key(|(_, index)| *index);
         let coercions: Vec<Ty> = coercions.into_iter().map(|(ty, _)| ty).collect();
         let operations = checker.operation_places();
-        let too_deep = checker.too_deep && !self.too_deep;
+        let too_deep = checker.too_deep && !declared.too_deep;
         let flags = checker
             .scopes
             .bindings
@@ -728,7 +850,7 @@ impl Declared {
                 )
             })
             .collect();
-        let externs = checker.extern_uses[self.extern_uses.len()..]
+        let externs = checker.extern_uses[declared.extern_uses.len()..]
             .iter()
             .filter(|(definition, _)| definition.is_none())
             .map(|(_, found)| found.clone())
@@ -742,7 +864,7 @@ impl Declared {
         for (diagnostic, reported_in) in std::mem::take(&mut checker.diagnostics)
             .into_iter()
             .zip(reported_in)
-            .skip(self.diagnostics.len())
+            .skip(declared.diagnostics.len())
         {
             if reported_in.is_some() {
                 continue;
@@ -752,8 +874,9 @@ impl Declared {
             }
             diagnostics.push(diagnostic);
         }
-        Ok(Some(CheckedUnit {
+        Some(CheckedUnit {
             unit,
+            statement,
             diagnostics,
             too_deep: too_deep_at,
             part,
@@ -775,7 +898,7 @@ impl Declared {
             checked: std::mem::take(&mut checker.checked_top_level),
             reached: std::mem::take(&mut checker.reached),
             _meanings: Arc::new(std::mem::take(&mut checker.type_defs)),
-        }))
+        })
     }
 }
 
@@ -786,6 +909,11 @@ impl Declared {
 pub struct CheckedUnit {
     /// The unit.
     unit: UnitId,
+    /// The statement checked alone, by its place among the unit's, if one
+    /// was: then the rest of what it holds is what that statement added to
+    /// what the statements before it made. See
+    /// [`Declared::check_statement`].
+    statement: Option<u32>,
     /// The problems found in its statements, in the order found, without
     /// those of the definitions they checked, which are those definitions'.
     pub diagnostics: Vec<Diagnostic>,
@@ -860,10 +988,36 @@ pub trait Answers {
     /// # Errors
     ///
     /// [`Stopped`], as for [`answer`](Self::answer).
-    fn unit(&self, unit: UnitId) -> Result<Option<Arc<CheckedUnit>>, Stopped> {
+    fn unit(&self, unit: UnitId) -> Result<UnitAnswer, Stopped> {
         let _ = unit;
+        Ok(UnitAnswer::None)
+    }
+
+    /// The answer for statement `index` of unit `unit`, checked alone, if it
+    /// has one: asked for only of a unit whose answer is
+    /// [`UnitAnswer::Split`]. See [`Declared::check_statement`].
+    ///
+    /// # Errors
+    ///
+    /// [`Stopped`], as for [`answer`](Self::answer).
+    fn statement(&self, unit: UnitId, index: usize) -> Result<Option<Arc<CheckedUnit>>, Stopped> {
+        let _ = (unit, index);
         Ok(None)
     }
+}
+
+/// What a computation finds for a unit's statements: see
+/// [`Answers::unit`].
+#[derive(Clone, Debug)]
+pub enum UnitAnswer {
+    /// Checked alone, together.
+    Checked(Arc<CheckedUnit>),
+    /// Checked one at a time, each alone: they and another unit's need each
+    /// other, though no value need itself, so that a field of the unit is
+    /// read from the answer for the statement that binds it.
+    Split,
+    /// Not checked alone: the computation checks them itself.
+    None,
 }
 
 /// What a global of an answer's part reads, which a program that links
@@ -889,7 +1043,10 @@ pub struct ProgramAnswers {
     /// Each top-level definition's answer, of those that have one.
     pub definitions: HashMap<Definition, Arc<CheckedDefinition>>,
     /// Each unit's statements' answer, of those that have one.
-    pub units: HashMap<UnitId, Arc<CheckedUnit>>,
+    pub units: HashMap<UnitId, UnitAnswer>,
+    /// The answer for each statement, checked alone, of the units whose
+    /// statements are answered one at a time.
+    pub statements: HashMap<(UnitId, usize), Arc<CheckedUnit>>,
 }
 
 impl Answers for ProgramAnswers {
@@ -897,8 +1054,12 @@ impl Answers for ProgramAnswers {
         Ok(self.definitions.get(&definition).cloned())
     }
 
-    fn unit(&self, unit: UnitId) -> Result<Option<Arc<CheckedUnit>>, Stopped> {
-        Ok(self.units.get(&unit).cloned())
+    fn unit(&self, unit: UnitId) -> Result<UnitAnswer, Stopped> {
+        Ok(self.units.get(&unit).cloned().unwrap_or(UnitAnswer::None))
+    }
+
+    fn statement(&self, unit: UnitId, index: usize) -> Result<Option<Arc<CheckedUnit>>, Stopped> {
+        Ok(self.statements.get(&(unit, index)).cloned())
     }
 }
 
@@ -1483,6 +1644,8 @@ impl Checker<'_> {
             checked_top_level: Vec::new(),
             answering_unit: None,
             reached: Vec::new(),
+            split_units: HashSet::new(),
+            split_taken: HashSet::new(),
             group: Vec::new(),
             retabled: HashMap::new(),
             linked_units: HashMap::new(),
@@ -1734,6 +1897,8 @@ impl Checker<'_> {
             checked_top_level: Vec::new(),
             answering_unit: None,
             reached: Vec::new(),
+            split_units: HashSet::new(),
+            split_taken: HashSet::new(),
             group: Vec::new(),
             retabled: HashMap::new(),
             linked_units: HashMap::new(),
@@ -2223,6 +2388,12 @@ pub(crate) struct Checker<'a> {
     /// checking their statements, which checking in place would have, in
     /// the order first read: see [`Checker::reach`].
     reached: Vec<UnitId>,
+    /// The units whose statements are answered one at a time, which an
+    /// answering computation takes a field of at a time: see
+    /// [`Checker::take_split_name`].
+    split_units: HashSet<UnitId>,
+    /// The statements of such units whose answers it took.
+    split_taken: HashSet<(UnitId, usize)>,
     /// The definitions of the group an answering computation answers for,
     /// if it answers for more than one: each is checked here, never taken
     /// from an answer. See [`Declared::check_group`].
@@ -2235,7 +2406,7 @@ pub(crate) struct Checker<'a> {
     /// for it reads: see [`Checker::take_unit`].
     linked_units: HashMap<gcsl2_runtime::ir::GlobalId, (Arc<CheckedUnit>, Slot)>,
     /// The field each global made for a unit taken from its answer by an
-    /// answering computation reads: see [`Checker::take_unit_here`].
+    /// answering computation reads: see [`Checker::take_answer_here`].
     linked_fields: HashMap<gcsl2_runtime::ir::GlobalId, Link>,
     /// The units an answering computation took from their answers, and the
     /// bindings it made or changed for them.
