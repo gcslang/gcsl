@@ -18,6 +18,7 @@ pub mod lexer;
 pub mod literal;
 pub mod name;
 mod parser;
+pub mod prepared;
 pub mod string;
 
 use gcsl2_diagnostics::{Diagnostic, FileId};
