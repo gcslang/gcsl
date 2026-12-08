@@ -315,13 +315,15 @@ let fn picked<T>(items: List<T>, passed: List<Bool>, wanted: Bool): List<T> {
     })
 }
 
-# `items` `count` times over, by halves, so that each copy shares its items
-# and the length is known when `items`' is.
+# `items` `count` times over, each copy made as it is reached, so that a
+# large count costs only what is read. An empty list's copies are never
+# gone through.
 let fn repeated<T>(items: List<T>, count: Int): List<T> {
-    if count == 0 { return [] }
-    if count == 1 { return items }
-    let half = repeated(items, count // 2)
-    if count % 2 == 0 { [...half, ...half] } else { [...half, ...half, ...items] }
+    if items.isEmpty() { return [] }
+    let copies = listPulled({ left = count }, (state: { left: Int }) => {
+        if state.left == 0 { none } else { [items, { left = state.left - 1 }] }
+    })
+    copies.flatten()
 }
 
 # `parts` joined with `separator` between each two, halving so that the

@@ -158,8 +158,8 @@ fn methods_that_collect_give_what_they_say() {
         ("[[1, 2, 3].reverse(), [].reverse()]", "[[3, 2, 1], []]"),
         ("[1, 5, 2].partition(n => n > 1)", "[[5, 2], [1]]"),
         (
-            "[[1, 2].repeat(2), [1].repeat(0), [].repeat(1000000000)]",
-            "[[1, 2, 1, 2], [], []]",
+            "[[1, 2].repeat(2), [1].repeat(0), [].repeat(1000000000), [1, 2].repeat(10 ** 12).take(3)]",
+            "[[1, 2, 1, 2], [], [], [1, 2, 1]]",
         ),
         ("[1, 2, 1].without(1)", "[2]"),
         ("[3, 1].toList()", "[3, 1]"),
@@ -187,6 +187,18 @@ fn ranges_strings_and_own_iterables_have_every_method() {
             "{BAG}[bag.sort(), bag.len(), bag.sum(), bag.max(), bag.map(n => n * 2), bag.first(n => n < 3), bag.join(\"-\"), bag.reverse(), bag.isEmpty()]"
         )),
         r#"[[1, 2, 3], 3, 6, 3, [6, 2, 4], 1, "3-1-2", [2, 1, 3], false]"#
+    );
+}
+
+#[test]
+fn iterable_stays_covariant_in_its_items() {
+    // Its default methods take items only in the parameters of a callable
+    // parameter, so a range is an `Iterable<Int | String>`.
+    assert_eq!(
+        value(
+            "fn show(xs: Iterable<Int | String>): Int { xs.len() }\n[show(1..3), show(\"ab\"), show([1, \"a\"])]"
+        ),
+        "[2, 2, 2]"
     );
 }
 
@@ -388,7 +400,9 @@ fn sequences_test_each_item_at_most_once_and_only_as_far_as_they_are_read() {
         ("xs.map(x => x + 1).enumerate()[2]", "[2, 3]", 3 + 1),
         // Only the item shown.
         ("xs.map(x => x * 2).reverse()[0]", "1998", 1),
-        ("xs.map(x => x * 2).repeat(3)[1500]", "1000", 1),
+        // A step for the first copy and its `toList()`, one for each of
+        // three items, and the last shown.
+        ("xs.map(x => x * 2).repeat(3)[2]", "4", 1 + 1 + 3 + 1),
     ];
     for (expression, shown, calls) in cases {
         let text = numbers(1000) + expression;
