@@ -167,6 +167,8 @@ throw, so that a `catch` knows what it must handle:
   can't.
 - A call throws what its callee throws, and what any callable given to it
   throws, if the callee calls it.
+- A `try` throws what its `catch` throws, and nothing its body throws,
+  which the `catch` handles.
 - Reading a binding throws nothing: the binding's own value can throw
   where it is written. See [Failure and
   Laziness](~gcsl2/language/failure-and-laziness).

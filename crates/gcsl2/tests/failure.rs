@@ -513,6 +513,63 @@ fn a_written_claim_is_checked() {
 }
 
 #[test]
+fn a_definition_does_not_throw_what_its_try_catches() {
+    // Whether its errors are written or not, and whether what it calls
+    // can throw anything, as a method of a trait can, or a member.
+    for callee in [
+        "fn inner(value: ToString): String { value.toString() }",
+        "fn inner(value: ToString): String { if value is Int { throw \"big\" }; \"s\" }",
+    ] {
+        for (clause, handler) in [
+            ("", "\"caught\""),
+            ("throws Never", "\"caught\""),
+            ("", "abort error"),
+        ] {
+            let text = format!(
+                "{callee}
+fn show(): String {clause} {{ try {{ inner(2) }} catch error {{ else => {handler} }} }}
+fn announce(): String throws Never {{ show() }}
+announce()"
+            );
+            // It is checked; one that aborts aborts while it runs.
+            let mut sources = SourceMap::new();
+            let outcome = run(&mut sources, "input", &text);
+            let rendered = render(&outcome.diagnostics, &sources, Color::Never);
+            assert!(
+                outcome.value.is_some() || rendered.contains("this aborted the evaluation"),
+                "`{text}`:\n{rendered}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_definition_throws_what_its_catch_throws() {
+    // Thrown in the `catch`, or by a definition it calls.
+    for handler in ["throw \"again\"", "inner(2)"] {
+        let rendered = failure(&format!(
+            "fn inner(value: Int): String {{ if value > 1 {{ throw \"big\" }}; \"s\" }}
+fn show(): String throws Never {{ try {{ throw \"first\" }} catch error {{ else => {handler} }} }}
+show()"
+        ));
+        assert!(
+            rendered.contains("this definition can also throw `Error::Message`"),
+            "{rendered}"
+        );
+    }
+    // And a definition that does not say what it throws throws it too.
+    let rendered = failure(
+        "fn show(): String { try { throw \"first\" } catch error { else => throw \"again\" } }
+fn announce(): String throws Never { show() }
+announce()",
+    );
+    assert!(
+        rendered.contains("this definition can also throw `Error::Message`"),
+        "{rendered}"
+    );
+}
+
+#[test]
 fn a_try_cannot_change_or_leave_the_code_around_it() {
     insta::assert_snapshot!(failure(
         "mut x = 1\ny = try { x := 2 } catch {}\nfn f(): Int { try { return 1 } catch 2 }"

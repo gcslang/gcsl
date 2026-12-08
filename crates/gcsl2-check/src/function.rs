@@ -222,6 +222,8 @@ pub(crate) struct Callable {
     /// Whether it is not a callable but a `try` or its `catch`, which runs
     /// where it is written but cannot change the bindings around it.
     pub(crate) barrier: bool,
+    /// Whether it is a `try`'s body, whose errors its `catch` handles.
+    pub(crate) catches: bool,
     /// For a definition or lambda, its parameters' bindings, in order, and
     /// the hidden states of its call-only ones: a call of one throws what
     /// its argument throws.
@@ -232,8 +234,8 @@ pub(crate) struct Callable {
 
 impl Callable {
     /// The code of a `try` or its `catch`, whose bindings are in scope
-    /// `scope` and above.
-    pub(crate) fn barrier(scope: usize) -> Self {
+    /// `scope` and above. A `try`'s body `catches`.
+    pub(crate) fn barrier(scope: usize, catches: bool) -> Self {
         Self {
             scope,
             reads: Vec::new(),
@@ -243,6 +245,7 @@ impl Callable {
             this: None,
             static_fn: false,
             barrier: true,
+            catches,
             params: Vec::new(),
             def_id: None,
         }
@@ -1208,12 +1211,15 @@ impl Checker<'_> {
     }
 
     /// Records that the definition being checked, if any, calls `callee`,
-    /// so that what `callee` throws, once it is known, it throws too.
+    /// so that what `callee` throws, once it is known, it throws too. A
+    /// call in a `try`'s body is not recorded: its `catch` handles what
+    /// `callee` throws.
     pub(crate) fn note_def_call(&mut self, callee: DefId) {
         let caller = self
             .callables
             .iter()
             .rev()
+            .take_while(|callable| !callable.catches)
             .find_map(|callable| callable.def_id);
         if let Some(caller) = caller
             && caller != callee
@@ -1861,6 +1867,7 @@ impl Checker<'_> {
             this: this.map(|(this, _)| this),
             static_fn: spec.static_fn,
             barrier: false,
+            catches: false,
             params: Vec::new(),
             def_id: spec.def,
         });
