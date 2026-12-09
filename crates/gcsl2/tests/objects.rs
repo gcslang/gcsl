@@ -499,6 +499,19 @@ let areas = for f in shape.values() { if f is (): Int { f() } else { 0 } }
     )]);
 }
 
+/// A loop over an object gives a function in it bound to it, as a read
+/// does: put in an object without the field it reads, it still reads its
+/// own object's. It was given unbound, and that call panicked.
+#[test]
+fn a_loop_over_an_object_gives_its_functions_bound() {
+    values(&[(
+        "let shape = { width = 2; fn area(): Int { this.width * 3 } }
+let copied = { area = (for k, v in shape if k == \"area\" { v })[0] }
+if copied.area is (): Int { copied.area() } else { 0 }",
+        "6",
+    )]);
+}
+
 /// The types of the objects the methods make.
 #[test]
 fn making_an_object_types() {

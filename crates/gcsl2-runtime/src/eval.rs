@@ -595,6 +595,9 @@ enum Items {
         next: usize,
         /// The keys the loop takes.
         keys: Option<Arc<KeyFilter>>,
+        /// If a value can be a function in the object, what binding it to
+        /// the object is made in, and where: see [`Iterate::Object`].
+        bind: Option<(Context, Span)>,
     },
     /// What is left of an iterator, or a stream, whose items are pulled by
     /// calling `pull` with it: see [`Iterate::Pull`].
@@ -663,13 +666,36 @@ impl Items {
                 *offset += c.len_utf8();
                 Some(vec![Lazy::done(Value::String(c.to_string().into()))])
             }
-            Items::Object { object, next, keys } => loop {
+            Items::Object {
+                object,
+                next,
+                keys,
+                bind,
+            } => loop {
                 let Some(field) = object.fields().get(*next).cloned() else {
                     return Ok(None);
                 };
                 let key = &object.shape().fields()[*next].key;
                 *next += 1;
                 if keys.as_ref().is_none_or(|keys| finds(program, keys, key)) {
+                    // A function in the object, bound to it, as a read
+                    // gives it.
+                    let field = match (bind, field.value()) {
+                        (None, _) => field,
+                        (Some(_), Some(Value::Function(function))) => {
+                            let whole = Lazy::done(Value::Object(object.clone()));
+                            function
+                                .bind(&whole)
+                                .map_or(field, |bound| Lazy::done(Value::Function(bound)))
+                        }
+                        (Some(_), Some(_)) => field,
+                        (Some((context, span)), None) => Lazy::bind(
+                            field,
+                            Lazy::done(Value::Object(object.clone())),
+                            *span,
+                            context.clone(),
+                        ),
+                    };
                     break Some(vec![Lazy::done(key.to_value()), field]);
                 }
             },
@@ -2983,10 +3009,11 @@ impl<'p> Machine<'p> {
                     inclusive: range.inclusive,
                 },
                 (Iterate::String, Value::String(text)) => Items::String { text, offset: 0 },
-                (Iterate::Object, Value::Object(object)) => Items::Object {
+                (Iterate::Object { bind }, Value::Object(object)) => Items::Object {
                     object,
                     next: 0,
                     keys: node.keys.clone(),
+                    bind: bind.then(|| (self.context.clone(), self.code().node(id).span)),
                 },
                 _ => unreachable!("the checker guarantees what a loop iterates"),
             },

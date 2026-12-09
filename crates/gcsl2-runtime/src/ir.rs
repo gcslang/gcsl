@@ -554,7 +554,11 @@ pub enum Iterate {
     String,
     /// The fields of an object: each iteration is given the field's name,
     /// then its value.
-    Object,
+    Object {
+        /// Whether a value can be a function in the object, given bound to
+        /// it, as a read gives it: whether the fields' type can hold one.
+        bind: bool,
+    },
     /// The items of an iterator, each pulled by calling the loop's `pull`
     /// function with what is left, which gives the item and the rest, or
     /// `none`: each iteration is given the item, after its position if
@@ -581,7 +585,7 @@ impl Iterate {
             | Iterate::Pull { positions: false }
             | Iterate::Stream => 1,
             Iterate::List { positions: true }
-            | Iterate::Object
+            | Iterate::Object { .. }
             | Iterate::Pull { positions: true } => 2,
         }
     }
