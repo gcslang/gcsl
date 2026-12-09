@@ -275,6 +275,79 @@ fn each_file_of_the_prelude_has_the_names_its_text_declares_and_reads() {
     assert!(file("print.gcsl").imports && file("print.gcsl").public.contains(&"print"));
 }
 
+/// No two `impl`s of the language's prelude conflict, which is why a
+/// program does not compare them: compared here, with every file of the
+/// library that declares one. An `impl` added to the prelude that does
+/// conflict is reported only when they are compared.
+#[cfg(test)]
+#[test]
+fn the_prelude_s_impls_do_not_conflict() {
+    let check = |extra: Option<&str>, compare: bool| {
+        let mut files: Vec<(FileId, Parse)> = std::iter::once(&PRELUDE_FILE)
+            .chain(PRELUDE_LIBRARY.iter().filter(|file| !file.names.imports))
+            .enumerate()
+            .map(|(index, prelude)| {
+                let file = FileId::from_index(u32::try_from(index + 1).expect("few files"));
+                (file, prelude.parse(file))
+            })
+            .collect();
+        if let Some(extra) = extra {
+            let file = FileId::from_index(u32::try_from(files.len() + 1).expect("few files"));
+            files.push((file, gcsl2_syntax::parse(file, extra)));
+        }
+        let mut modules = Modules::new();
+        let declarations: Vec<(FileId, &Parse)> =
+            files.iter().map(|(file, parse)| (*file, parse)).collect();
+        let declarations = Arc::new(prelude_declarations(&declarations));
+        let (language, language_parse) = files[0].clone();
+        let prelude = modules.add(Unit {
+            name: "prelude".into(),
+            files: files
+                .into_iter()
+                .map(|(file, parse)| UnitFile {
+                    file,
+                    parse,
+                    prelude: None,
+                })
+                .collect(),
+            parent: None,
+            directory: false,
+            declarations: Some(declarations),
+            shared: None,
+        });
+        modules.set_prelude(prelude);
+        let file = FileId::from_index(0);
+        let unit = modules.add(Unit {
+            name: "test".into(),
+            files: vec![UnitFile {
+                file,
+                parse: gcsl2_syntax::parse(file, "1"),
+                prelude: None,
+            }],
+            parent: None,
+            directory: false,
+            declarations: None,
+            shared: None,
+        });
+        traits::COMPARE_PRELUDE_IMPLS.set(compare);
+        let declared = Arc::new(Declared::new(modules, (language, &language_parse)));
+        traits::COMPARE_PRELUDE_IMPLS.set(false);
+        declared.check_program(unit, file, None).diagnostics
+    };
+    let diagnostics = check(None, true);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let conflicting = "impl String {\n    fn len(): Int { 0 }\n}\n";
+    let diagnostics = check(Some(conflicting), true);
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message
+                == "two methods `len` apply to some of the same values"),
+        "{diagnostics:?}"
+    );
+    assert!(check(Some(conflicting), false).is_empty());
+}
+
 #[cfg(test)]
 #[test]
 fn unused_bundled_methods_are_declared_without_checking_their_bodies() {
