@@ -1,0 +1,515 @@
+//! LSP features backed by GCSL 2's recorded analysis.
+
+use std::fmt::Write as _;
+
+use gcsl2::diagnostics::FileId;
+use gcsl2::{Access, Analysis, Role, Signature, SourceMap, Symbol, TextSize};
+use lsp_server::{ErrorCode, Request, RequestId, Response};
+use lsp_types::request::{
+    Completion as CompletionRequest, DocumentHighlightRequest, GotoDeclaration, GotoDefinition,
+    GotoImplementation, GotoTypeDefinition, HoverRequest, InlayHintRequest, Request as LspRequest,
+    SemanticTokensFullRequest, SignatureHelpRequest,
+};
+use lsp_types::{
+    DocumentHighlight, DocumentHighlightKind, Documentation, Hover, HoverContents, InlayHint,
+    InlayHintKind, InlayHintLabel, InlayHintParams, Location, MarkupContent, MarkupKind,
+    ParameterInformation, ParameterLabel, Position, Range, SemanticToken, SemanticTokenModifier,
+    SemanticTokenType, SemanticTokens, SemanticTokensFullOptions, SemanticTokensLegend,
+    SemanticTokensOptions, SemanticTokensParams, SignatureHelp, SignatureInformation,
+    TextDocumentPositionParams, Uri,
+};
+
+use crate::source::{Encoding, Lines, file_path};
+
+mod completion;
+pub(crate) mod worker;
+
+#[derive(Clone, Copy)]
+pub(crate) struct ClientOptions {
+    pub(crate) hover_markdown: bool,
+    pub(crate) completion_snippets: bool,
+}
+
+pub(crate) fn supports(method: &str) -> bool {
+    matches!(
+        method,
+        HoverRequest::METHOD
+            | CompletionRequest::METHOD
+            | SignatureHelpRequest::METHOD
+            | GotoDeclaration::METHOD
+            | GotoDefinition::METHOD
+            | GotoTypeDefinition::METHOD
+            | GotoImplementation::METHOD
+            | DocumentHighlightRequest::METHOD
+            | InlayHintRequest::METHOD
+            | SemanticTokensFullRequest::METHOD
+    )
+}
+
+pub(crate) struct Query {
+    pub(crate) id: RequestId,
+    pub(crate) uri: Uri,
+    kind: Kind,
+}
+
+enum Kind {
+    Hover(Position),
+    Completion(Position),
+    Signature(Position),
+    Jump(Position, Navigation),
+    Highlight(Position),
+    Hints(Range),
+    Tokens,
+}
+
+#[derive(Clone, Copy)]
+enum Navigation {
+    Declaration,
+    Definition,
+    TypeDefinition,
+    Implementation,
+}
+
+impl Query {
+    pub(crate) fn parse(request: Request) -> Result<Self, Response> {
+        let Request { id, method, params } = request;
+        let query = match method.as_str() {
+            InlayHintRequest::METHOD => serde_json::from_value::<InlayHintParams>(params)
+                .map(|p| (p.text_document.uri, Kind::Hints(p.range))),
+            SemanticTokensFullRequest::METHOD => {
+                serde_json::from_value::<SemanticTokensParams>(params)
+                    .map(|p| (p.text_document.uri, Kind::Tokens))
+            }
+            _ => serde_json::from_value::<TextDocumentPositionParams>(params).map(|p| {
+                let kind = match method.as_str() {
+                    HoverRequest::METHOD => Kind::Hover(p.position),
+                    CompletionRequest::METHOD => Kind::Completion(p.position),
+                    SignatureHelpRequest::METHOD => Kind::Signature(p.position),
+                    GotoDeclaration::METHOD => Kind::Jump(p.position, Navigation::Declaration),
+                    GotoDefinition::METHOD => Kind::Jump(p.position, Navigation::Definition),
+                    GotoTypeDefinition::METHOD => {
+                        Kind::Jump(p.position, Navigation::TypeDefinition)
+                    }
+                    GotoImplementation::METHOD => {
+                        Kind::Jump(p.position, Navigation::Implementation)
+                    }
+                    DocumentHighlightRequest::METHOD => Kind::Highlight(p.position),
+                    _ => unreachable!("unsupported semantic request"),
+                };
+                (p.text_document.uri, kind)
+            }),
+        };
+        match query {
+            Ok((uri, kind)) => Ok(Self { id, uri, kind }),
+            Err(error) => Err(Response::new_err(
+                id,
+                ErrorCode::InvalidParams as i32,
+                error.to_string(),
+            )),
+        }
+    }
+
+    pub(crate) fn answer(
+        self,
+        sources: &SourceMap,
+        analysis: &Analysis,
+        encoding: Encoding,
+        options: ClientOptions,
+    ) -> Response {
+        let files = u32::try_from(sources.len()).expect("source map file count fits in u32");
+        let file = (0..files)
+            .map(FileId::from_index)
+            .find(|&file| sources.file(file).name() == self.uri.as_str());
+        let Some(file) = file else {
+            return Response::new_ok(self.id, ());
+        };
+        let view = View {
+            analysis,
+            sources,
+            file,
+            encoding,
+            lines: Lines::new(sources.file(file).text()),
+        };
+        let offset = |pos| {
+            view.lines
+                .offset(pos, encoding)
+                .and_then(|offset| u32::try_from(offset).ok())
+                .map(TextSize::from)
+        };
+        match self.kind {
+            Kind::Hover(pos) => Response::new_ok(
+                self.id,
+                offset(pos).and_then(|at| view.hover(at, options.hover_markdown)),
+            ),
+            Kind::Completion(pos) => Response::new_ok(
+                self.id,
+                offset(pos).map(|at| completion::complete(&view, at, options.completion_snippets)),
+            ),
+            Kind::Signature(pos) => {
+                Response::new_ok(self.id, offset(pos).and_then(|at| view.signature_help(at)))
+            }
+            Kind::Jump(pos, to) => {
+                Response::new_ok(self.id, offset(pos).map(|at| view.locations(at, to)))
+            }
+            Kind::Highlight(pos) => {
+                Response::new_ok(self.id, offset(pos).map(|at| view.highlights(at)))
+            }
+            Kind::Hints(range) => Response::new_ok(self.id, view.hints(range)),
+            Kind::Tokens => Response::new_ok(self.id, view.tokens()),
+        }
+    }
+}
+
+struct View<'a> {
+    analysis: &'a Analysis,
+    sources: &'a SourceMap,
+    file: FileId,
+    encoding: Encoding,
+    lines: Lines<'a>,
+}
+
+impl View<'_> {
+    fn hover(&self, at: TextSize, markdown: bool) -> Option<Hover> {
+        let occurrence = self.analysis.occurrence_at(self.file, at);
+        let (label, documentation, span) = if let Some(occurrence) = occurrence {
+            let symbol = self.analysis.symbol(occurrence.symbol);
+            let definition = self
+                .analysis
+                .symbol(self.analysis.definition(occurrence.symbol));
+            let documentation = symbol
+                .documentation
+                .as_deref()
+                .or(definition.documentation.as_deref());
+            let ty = self.analysis.type_at(occurrence.span);
+            let label = if occurrence.access == Access::Write {
+                ty.map_or_else(
+                    || symbol.name.to_string(),
+                    |ty| format!("{}: {}", symbol.name, ty.full),
+                )
+            } else if let Some(signature) =
+                symbol.signature.as_ref().or(definition.signature.as_ref())
+            {
+                signature_label(Some(symbol), signature).0
+            } else if let Some(ty) = ty.or(symbol.ty.as_ref()).or(definition.ty.as_ref()) {
+                format!("{}: {}", symbol.name, ty.full)
+            } else {
+                symbol.name.to_string()
+            };
+            (label, documentation, occurrence.span)
+        } else {
+            let (span, ty) = self.analysis.type_at_offset(self.file, at)?;
+            (ty.full.to_string(), None, span)
+        };
+        let mut value = if markdown {
+            let longest = label.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
+            let fence = "`".repeat((longest + 1).max(3));
+            format!("{fence}gcsl2\n{label}\n{fence}")
+        } else {
+            label
+        };
+        if let Some(doc) = documentation {
+            value.push_str("\n\n");
+            value.push_str(doc);
+        }
+        Some(Hover {
+            contents: HoverContents::Markup(MarkupContent {
+                kind: if markdown {
+                    MarkupKind::Markdown
+                } else {
+                    MarkupKind::PlainText
+                },
+                value,
+            }),
+            range: Some(self.lines.range(span.range, self.encoding)),
+        })
+    }
+
+    fn signature_help(&self, at: TextSize) -> Option<SignatureHelp> {
+        let found = self.analysis.call_at(self.file, at)?;
+        let call = found.call;
+        let symbol = call.symbol.map(|id| self.analysis.symbol(id));
+        let documentation = symbol
+            .and_then(|symbol| symbol.documentation.as_ref())
+            .or_else(|| {
+                let definition = self.analysis.definition(call.symbol?);
+                self.analysis.symbol(definition).documentation.as_ref()
+            })
+            .cloned()
+            .map(Documentation::String);
+        let signature = call.instantiated.as_deref().unwrap_or(&call.signature);
+        let (label, parameters) = signature_label(symbol, signature);
+        let active = found
+            .parameter
+            .filter(|&index| index < parameters.len())
+            .and_then(|index| u32::try_from(index).ok());
+        Some(SignatureHelp {
+            signatures: vec![SignatureInformation {
+                label,
+                documentation,
+                // Older clients default to highlighting the first parameter
+                // when the active one is omitted. The label alone stays
+                // useful when the checker cannot map an argument.
+                parameters: active.map(|_| parameters),
+                active_parameter: active,
+            }],
+            active_signature: Some(0),
+            active_parameter: active,
+        })
+    }
+
+    fn locations(&self, at: TextSize, to: Navigation) -> Vec<Location> {
+        let symbol = || {
+            self.analysis
+                .occurrence_at(self.file, at)
+                .map(|occurrence| occurrence.symbol)
+        };
+        let spans = match to {
+            Navigation::Declaration => {
+                symbol().map_or_else(Vec::new, |id| self.analysis.symbol(id).declared.clone())
+            }
+            Navigation::Definition => self
+                .analysis
+                .occurrences_at(self.file, at)
+                .into_iter()
+                .flat_map(|occurrence| {
+                    self.analysis
+                        .symbol(self.analysis.definition(occurrence.symbol))
+                        .declared
+                        .iter()
+                        .copied()
+                })
+                .collect(),
+            Navigation::TypeDefinition => symbol()
+                .and_then(|id| self.analysis.type_definition(id))
+                .into_iter()
+                .flat_map(|ty| self.analysis.symbol(ty).declared.iter().copied())
+                .collect(),
+            Navigation::Implementation => symbol()
+                .into_iter()
+                .flat_map(|id| {
+                    self.analysis
+                        .implementations(id)
+                        .into_iter()
+                        .map(|implementation| implementation.span)
+                })
+                .collect(),
+        };
+        let mut locations = Vec::new();
+        for span in spans {
+            let source = self.sources.file(span.file);
+            let Ok(uri) = source.name().parse::<Uri>() else {
+                continue;
+            };
+            if file_path(&uri).is_none() {
+                continue;
+            }
+            let range = if span.file == self.file {
+                self.lines.range(span.range, self.encoding)
+            } else {
+                Lines::new(source.text()).range(span.range, self.encoding)
+            };
+            let location = Location::new(uri, range);
+            if !locations.contains(&location) {
+                locations.push(location);
+            }
+        }
+        locations
+    }
+
+    fn highlights(&self, at: TextSize) -> Vec<DocumentHighlight> {
+        let Some(occurrence) = self.analysis.occurrence_at(self.file, at) else {
+            return Vec::new();
+        };
+        self.analysis
+            .occurrences_of(self.file, occurrence.symbol)
+            .map(|use_| DocumentHighlight {
+                range: self.lines.range(use_.span.range, self.encoding),
+                kind: Some(match use_.access {
+                    Access::Declaration | Access::Write => DocumentHighlightKind::WRITE,
+                    Access::Read | Access::Call => DocumentHighlightKind::READ,
+                }),
+            })
+            .collect()
+    }
+
+    fn hints(&self, range: Range) -> Vec<InlayHint> {
+        self.analysis
+            .inlay_hints(self.file)
+            .iter()
+            .filter_map(|hint| {
+                if hint.ty.widened.is_empty() {
+                    return None;
+                }
+                let position = self.lines.range(hint.at.range, self.encoding).end;
+                if !(range.start..=range.end).contains(&position) {
+                    return None;
+                }
+                Some(InlayHint {
+                    position,
+                    label: InlayHintLabel::String(format!(": {}", hint.ty.widened)),
+                    kind: Some(InlayHintKind::TYPE),
+                    padding_left: Some(false),
+                    padding_right: Some(false),
+                    text_edits: None,
+                    tooltip: None,
+                    data: None,
+                })
+            })
+            .collect()
+    }
+
+    fn tokens(&self) -> SemanticTokens {
+        let mut data = Vec::new();
+        let mut previous = Range::default();
+        for occurrence in self.analysis.occurrences(self.file) {
+            let range = self.lines.range(occurrence.span.range, self.encoding);
+            if range.start.line != range.end.line
+                || range.start >= range.end
+                || range.start < previous.end
+            {
+                continue;
+            }
+            let delta_line = range.start.line - previous.start.line;
+            let delta_start = if delta_line == 0 {
+                range.start.character - previous.start.character
+            } else {
+                range.start.character
+            };
+            let role = self
+                .analysis
+                .symbol(self.analysis.definition(occurrence.symbol))
+                .role;
+            let mut modifiers = u32::from(occurrence.access == Access::Declaration);
+            if role == Role::BuiltIn {
+                modifiers |= 1 << 1;
+            }
+            if occurrence.access == Access::Write {
+                modifiers |= 1 << 2;
+            }
+            if matches!(role, Role::StaticFunction | Role::StaticValue) {
+                modifiers |= 1 << 3;
+            }
+            data.push(SemanticToken {
+                delta_line,
+                delta_start,
+                length: range.end.character - range.start.character,
+                token_type: token_type(role),
+                token_modifiers_bitset: modifiers,
+            });
+            previous = range;
+        }
+        SemanticTokens {
+            result_id: None,
+            data,
+        }
+    }
+}
+
+fn signature_label(
+    symbol: Option<&Symbol>,
+    signature: &Signature,
+) -> (String, Vec<ParameterInformation>) {
+    let mut label = symbol.map_or_else(String::new, |symbol| match symbol.role {
+        Role::StaticFunction => format!("static fn {}", symbol.name),
+        Role::Function | Role::Method | Role::ImportedName => format!("fn {}", symbol.name),
+        _ => format!("{}: ", symbol.name),
+    });
+    if !signature.type_params.is_empty() {
+        label.push('<');
+        for (index, param) in signature.type_params.iter().enumerate() {
+            if index > 0 {
+                label.push_str(", ");
+            }
+            label.push_str(param);
+        }
+        label.push('>');
+    }
+    label.push('(');
+    let mut parameters = Vec::with_capacity(signature.params.len());
+    for (index, param) in signature.params.iter().enumerate() {
+        if index > 0 {
+            label.push_str(", ");
+        }
+        let start = label.len();
+        if param.escaping {
+            label.push_str("escaping ");
+        }
+        if param.rest {
+            label.push_str("...");
+        }
+        if let Some(name) = &param.name {
+            label.push_str(name);
+            if !param.ty.full.is_empty() {
+                label.push_str(": ");
+            }
+        }
+        label.push_str(&param.ty.full);
+        if param.has_default {
+            label.push_str(" = ");
+            label.push_str(param.default.as_deref().unwrap_or("…"));
+        }
+        parameters.push(ParameterInformation {
+            label: ParameterLabel::Simple(label[start..].to_owned()),
+            documentation: None,
+        });
+    }
+    label.push(')');
+    if !signature.result.full.is_empty() {
+        label.push_str(if signature.ordered { " -> " } else { ": " });
+        label.push_str(&signature.result.full);
+    }
+    if let Some(throws) = &signature.throws {
+        let _ = write!(label, " throws {}", throws.errors);
+        for param in &throws.params {
+            let _ = write!(label, " | {param}");
+        }
+    }
+    (label, parameters)
+}
+
+const TOKEN_TYPES: [SemanticTokenType; 11] = [
+    SemanticTokenType::VARIABLE,
+    SemanticTokenType::PROPERTY,
+    SemanticTokenType::PARAMETER,
+    SemanticTokenType::FUNCTION,
+    SemanticTokenType::METHOD,
+    SemanticTokenType::TYPE,
+    SemanticTokenType::TYPE_PARAMETER,
+    SemanticTokenType::ENUM,
+    SemanticTokenType::ENUM_MEMBER,
+    SemanticTokenType::NAMESPACE,
+    SemanticTokenType::INTERFACE,
+];
+
+fn token_type(role: Role) -> u32 {
+    match role {
+        Role::Local | Role::ImportedName => 0,
+        Role::Field | Role::StaticValue => 1,
+        Role::Parameter => 2,
+        Role::Function | Role::StaticFunction => 3,
+        Role::Method => 4,
+        Role::Type | Role::Kind | Role::BuiltIn => 5,
+        Role::TypeParameter => 6,
+        Role::Enum => 7,
+        Role::EnumMember => 8,
+        Role::ImportedModule | Role::Directory => 9,
+        Role::Trait => 10,
+    }
+}
+
+pub(crate) fn token_options() -> SemanticTokensOptions {
+    SemanticTokensOptions {
+        work_done_progress_options: Default::default(),
+        legend: SemanticTokensLegend {
+            token_types: TOKEN_TYPES.to_vec(),
+            token_modifiers: vec![
+                SemanticTokenModifier::DECLARATION,
+                SemanticTokenModifier::DEFAULT_LIBRARY,
+                SemanticTokenModifier::MODIFICATION,
+                SemanticTokenModifier::STATIC,
+            ],
+        },
+        range: None,
+        full: Some(SemanticTokensFullOptions::Bool(true)),
+    }
+}

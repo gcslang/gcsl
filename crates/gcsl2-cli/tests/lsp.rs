@@ -1,0 +1,1224 @@
+//! Running the language server through its standard input and output.
+
+use std::io::BufReader;
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::Duration;
+
+use lsp_server::{Message, Notification, Request, Response};
+use serde_json::{Value, json};
+use url::Url;
+
+#[test]
+fn a_module_error_follows_the_unsaved_text_and_is_cleared() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let opened = dir.join("mod.gcsl");
+    let sibling = dir.join("uses space.gcsl");
+    let prefix = "label = \"😀\"; number = ";
+    let original = format!("{prefix}1\r\n");
+    let edited = format!("{prefix}\"one\"\r\n");
+    std::fs::write(&opened, &original).unwrap();
+    std::fs::write(&sibling, "value = number + 1\n").unwrap();
+
+    let mut server = Server::start(dir);
+    let capabilities = server.request(
+        1,
+        "initialize",
+        json!({
+            "capabilities": {"workspace": {"didChangeWatchedFiles": {"dynamicRegistration": true}}},
+            "workspaceFolders": [{"uri": uri(dir), "name": "module"}]
+        }),
+    );
+    assert_eq!(capabilities["capabilities"]["positionEncoding"], "utf-16");
+    assert_eq!(
+        capabilities["capabilities"]["textDocumentSync"]["change"],
+        2
+    );
+    server.notify("initialized", json!({}));
+    let Message::Request(watch) = server.receive() else {
+        panic!("expected the file watch registration");
+    };
+    assert_eq!(watch.method, "client/registerCapability");
+    server.send(Response::new_ok(watch.id, Value::Null).into());
+    server.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {
+            "uri": uri(&opened), "languageId": "gcsl2", "version": 1, "text": original
+        }}),
+    );
+
+    let column = prefix.encode_utf16().count();
+    server.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument": {"uri": uri(&opened), "version": 2},
+            "contentChanges": [{"range": {
+                "start": {"line": 0, "character": column},
+                "end": {"line": 0, "character": column + 1}
+            }, "text": "\"one\""}]
+        }),
+    );
+    let error = server.diagnostics(&sibling);
+    assert_eq!(error.as_array().unwrap().len(), 1);
+    assert_eq!(error[0]["severity"], 1);
+    let message = error[0]["message"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&opened).unwrap(), original);
+
+    std::fs::write(&opened, &edited).unwrap();
+    server.notify(
+        "textDocument/didSave",
+        json!({"textDocument": {"uri": uri(&opened)}}),
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_gcsl2"))
+        .args(["check", "--color", "never", "."])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains(message));
+
+    server.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument": {"uri": uri(&opened), "version": 3},
+            "contentChanges": [{"text": &original}]
+        }),
+    );
+    assert_eq!(server.diagnostics(&sibling), json!([]));
+
+    // Closing an unsaved fix returns the checker to the saved error.
+    server.notify(
+        "textDocument/didClose",
+        json!({"textDocument": {"uri": uri(&opened)}}),
+    );
+    assert_eq!(
+        server.diagnostics(&sibling)[0]["message"],
+        error[0]["message"]
+    );
+
+    std::fs::write(&sibling, "value = number\n").unwrap();
+    server.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes": [{
+            "uri": uri(&sibling), "type": 2
+        }]}),
+    );
+    assert_eq!(server.diagnostics(&sibling), json!([]));
+
+    std::fs::write(
+        &sibling,
+        "import dependency from extra\nvalue = dependency\n",
+    )
+    .unwrap();
+    server.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes": [{
+            "uri": uri(&sibling), "type": 2
+        }]}),
+    );
+    let missing = server.diagnostics(&sibling);
+    assert_eq!(missing[0]["severity"], 1);
+    assert!(missing[0]["message"].as_str().unwrap().contains("extra"));
+
+    let extra = dir.join("extra/defs.gcsl");
+    std::fs::create_dir(extra.parent().unwrap()).unwrap();
+    std::fs::write(&extra, "dependency = 1\n").unwrap();
+    server.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes": [{
+            "uri": uri(&extra), "type": 1
+        }]}),
+    );
+    assert_eq!(server.diagnostics(&sibling), json!([]));
+
+    server.request(2, "shutdown", Value::Null);
+    server.notify("exit", Value::Null);
+    assert!(server.child.wait().unwrap().success());
+}
+
+#[test]
+fn a_script_inside_a_module_uses_its_own_scope_and_unsaved_text() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let script = dir.join("tool.gcsls");
+    let good = "import count from lib\ncount // 0\n";
+    let bad = "import count from lib\ncount + module_only\n";
+    std::fs::write(dir.join("mod.gcsl"), "module_only = 1\n").unwrap();
+    std::fs::create_dir(dir.join("lib")).unwrap();
+    std::fs::write(dir.join("lib/defs.gcsl"), "count = 3\n").unwrap();
+    std::fs::write(&script, good).unwrap();
+
+    let mut server = Server::start(dir);
+    server.request(1, "initialize", json!({"capabilities": {}}));
+    server.notify("initialized", json!({}));
+    server.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {
+            "uri": uri(&script), "languageId": "gcsl2", "version": 1, "text": good
+        }}),
+    );
+    server.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument": {"uri": uri(&script), "version": 2},
+            "contentChanges": [{"text": bad}]
+        }),
+    );
+    let error = server.diagnostics(&script);
+    assert_eq!(error.as_array().unwrap().len(), 1);
+    assert_eq!(error[0]["severity"], 1);
+    let message = error[0]["message"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap();
+    assert!(message.contains("module_only"), "{message}");
+    assert_eq!(std::fs::read_to_string(&script).unwrap(), good);
+
+    std::fs::write(&script, bad).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_gcsl2"))
+        .args(["check", "--color", "never", "tool.gcsls"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains(message));
+
+    server.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument": {"uri": uri(&script), "version": 3},
+            "contentChanges": [{"text": good}]
+        }),
+    );
+    assert_eq!(server.diagnostics(&script), json!([]));
+    server.request(2, "shutdown", Value::Null);
+    server.notify("exit", Value::Null);
+    assert!(server.child.wait().unwrap().success());
+}
+
+fn uri(path: &Path) -> String {
+    Url::from_file_path(path).unwrap().to_string()
+}
+
+#[test]
+fn syntax_requests_read_the_unsaved_buffer_even_with_an_error() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let path = dir.join("tool.gcsls");
+    let text = concat!(
+        "fn outer(): Int {\r\n",
+        "  let labels = [\r\n",
+        "    \"😀\"\r\n",
+        "  ]\r\n",
+        "  let result = 1\r\n",
+        "  result\r\n",
+        "}\r\n",
+        "fn unfinished(\r\n",
+        "fn later(): Int { 2 }\r\n",
+        "defkind demo(name: String, body: Thunk<Int>): Int { body() }\r\n",
+        "demo example(): Int { 1 }\r\n",
+        "property rating(value: Int)\r\n",
+    );
+    std::fs::write(&path, "saved = 1\n").unwrap();
+    let mut server = Server::start(dir);
+    let capabilities = server.request(
+        1,
+        "initialize",
+        json!({"capabilities": {
+            "textDocument": {
+                "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
+                "foldingRange": {"lineFoldingOnly": true}
+            }
+        }}),
+    );
+    for capability in [
+        "documentSymbolProvider",
+        "foldingRangeProvider",
+        "selectionRangeProvider",
+    ] {
+        assert_eq!(capabilities["capabilities"][capability], true);
+    }
+    server.notify("initialized", json!({}));
+    server.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {
+            "uri": uri(&path), "languageId": "gcsl2", "version": 1, "text": text
+        }}),
+    );
+    let params = json!({"textDocument": {"uri": uri(&path)}});
+    let symbols = server.request(2, "textDocument/documentSymbol", params.clone());
+    assert_eq!(symbols[0]["name"], "outer");
+    assert_eq!(symbols[0]["kind"], 12);
+    assert_eq!(
+        symbols[0]["selectionRange"],
+        json!({
+            "start": {"line": 0, "character": 3},
+            "end": {"line": 0, "character": 8}
+        })
+    );
+    assert_eq!(symbols[0]["children"][0]["name"], "labels");
+    assert_eq!(symbols[0]["children"][1]["name"], "result");
+    assert_eq!(symbols[1]["name"], "unfinished");
+    assert_eq!(symbols[2]["name"], "later");
+    assert_eq!(symbols[3]["name"], "demo");
+    assert_eq!(symbols[4]["name"], "example");
+    assert_eq!(symbols[5]["name"], "rating");
+    let folds = server.request(3, "textDocument/foldingRange", params.clone());
+    assert_eq!(
+        folds,
+        json!([
+            {"startLine": 0, "endLine": 5},
+            {"startLine": 1, "endLine": 2}
+        ])
+    );
+    let mut selections = params;
+    selections["positions"] = json!([{"line": 2, "character": 5}, {"line": 5, "character": 4}]);
+    let ranges = server.request(4, "textDocument/selectionRange", selections);
+    assert_eq!(ranges.as_array().unwrap().len(), 2);
+    assert_eq!(
+        ranges[0]["range"],
+        json!({
+            "start": {"line": 2, "character": 5},
+            "end": {"line": 2, "character": 7}
+        })
+    );
+    assert_eq!(ranges[0]["parent"]["range"]["start"]["character"], 4);
+    assert_eq!(ranges[1]["range"]["start"]["character"], 2);
+    assert_eq!(ranges[1]["range"]["end"]["character"], 8);
+
+    server.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument": {"uri": uri(&path), "version": 2},
+            "contentChanges": [{"text": "renamed = 2\r\n"}]
+        }),
+    );
+    let symbols = server.request(
+        5,
+        "textDocument/documentSymbol",
+        json!({"textDocument": {"uri": uri(&path)}}),
+    );
+    assert_eq!(symbols[0]["name"], "renamed");
+    assert_eq!(symbols.as_array().unwrap().len(), 1);
+    server.request(6, "shutdown", Value::Null);
+    server.notify("exit", Value::Null);
+    assert!(server.child.wait().unwrap().success());
+}
+
+#[test]
+fn quick_fixes_use_the_checked_version_and_disappear_after_an_edit() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let path = dir.join("tool.gcsls");
+    let text = "let mut count = 1\ncount\n";
+    std::fs::write(&path, text).unwrap();
+    let mut server = Server::start(dir);
+    let capabilities = server.request(1, "initialize", json!({"capabilities": {
+        "workspace": {"workspaceEdit": {"documentChanges": true}},
+        "textDocument": {"codeAction": {"codeActionLiteralSupport": {"codeActionKind": {"valueSet": ["quickfix"]}}}}
+    }}));
+    assert_eq!(
+        capabilities["capabilities"]["codeActionProvider"]["codeActionKinds"],
+        json!(["quickfix"])
+    );
+    server.notify("initialized", json!({}));
+    server.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {
+            "uri": uri(&path), "languageId": "gcsl2", "version": 7, "text": text
+        }}),
+    );
+    let diagnostics = server.diagnostics(&path);
+    assert!(
+        diagnostics[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("never changes"),
+        "{diagnostics}"
+    );
+    let params = json!({
+        "textDocument": {"uri": uri(&path)},
+        "range": diagnostics[0]["range"],
+        "context": {"diagnostics": diagnostics, "only": ["quickfix"]}
+    });
+    let actions = server.request(2, "textDocument/codeAction", params.clone());
+    assert_eq!(actions.as_array().unwrap().len(), 1);
+    assert_eq!(actions[0]["title"], "remove `mut`");
+    assert_eq!(actions[0]["isPreferred"], true);
+    assert_eq!(
+        actions[0]["edit"]["documentChanges"],
+        json!([{
+            "textDocument": {"uri": uri(&path), "version": 7},
+            "edits": [{
+                "range": {
+                    "start": {"line": 0, "character": 4},
+                    "end": {"line": 0, "character": 8}
+                },
+                "newText": ""
+            }]
+        }])
+    );
+    let mut other_kind = params.clone();
+    other_kind["context"]["only"] = json!(["refactor"]);
+    assert_eq!(
+        server.request(3, "textDocument/codeAction", other_kind),
+        json!([])
+    );
+    let mut elsewhere = params.clone();
+    elsewhere["range"] =
+        json!({"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 0}});
+    assert_eq!(
+        server.request(4, "textDocument/codeAction", elsewhere),
+        json!([])
+    );
+
+    server.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument": {"uri": uri(&path), "version": 8},
+            "contentChanges": [{"text": text.replace("mut ", "")}]
+        }),
+    );
+    assert_eq!(
+        server.request(5, "textDocument/codeAction", params),
+        json!([])
+    );
+    assert_eq!(server.diagnostics(&path), json!([]));
+    server.request(6, "shutdown", Value::Null);
+    server.notify("exit", Value::Null);
+    assert!(server.child.wait().unwrap().success());
+}
+
+#[test]
+fn a_possible_fix_for_a_closed_file_checks_disk_and_supports_plain_edits() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let root = dir.join("mod.gcsl");
+    let member = dir.join("member.gcsl");
+    let text = "total = 1\n";
+    std::fs::write(&root, text).unwrap();
+    std::fs::write(&member, "result = totl + 1\n").unwrap();
+    let mut server = Server::start(dir);
+    server.request(1, "initialize", json!({"capabilities": {
+        "textDocument": {"codeAction": {"codeActionLiteralSupport": {"codeActionKind": {"valueSet": ["quickfix"]}}}}
+    }}));
+    server.notify("initialized", json!({}));
+    server.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {
+            "uri": uri(&root), "languageId": "gcsl2", "version": 1, "text": text
+        }}),
+    );
+    let diagnostics = server.diagnostics(&member);
+    let params = json!({
+        "textDocument": {"uri": uri(&member)},
+        "range": diagnostics[0]["range"],
+        "context": {"diagnostics": diagnostics}
+    });
+    let actions = server.request(2, "textDocument/codeAction", params.clone());
+    assert_eq!(actions.as_array().unwrap().len(), 1);
+    assert_eq!(actions[0]["isPreferred"], false);
+    assert_eq!(
+        actions[0]["edit"]["changes"][uri(&member)][0]["newText"],
+        "total"
+    );
+    std::fs::write(&member, "result = total + 1\n").unwrap();
+    assert_eq!(
+        server.request(3, "textDocument/codeAction", params),
+        json!([])
+    );
+    let symbols = server.request(
+        4,
+        "textDocument/documentSymbol",
+        json!({"textDocument": {"uri": uri(&root)}}),
+    );
+    assert_eq!(symbols[0]["name"], "total");
+    assert_eq!(symbols[0]["location"]["uri"], uri(&root));
+    server.request(5, "shutdown", Value::Null);
+    server.notify("exit", Value::Null);
+    assert!(server.child.wait().unwrap().success());
+}
+
+#[test]
+fn workspace_symbols_find_unopened_members_and_follow_unsaved_and_saved_edits() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let module = dir.join("module");
+    let root = module.join("mod.gcsl");
+    let member = module.join("more definitions.gcsl");
+    let nested = module.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(&root, "fn start(): Int { 1 }\n").unwrap();
+    std::fs::write(
+        &member,
+        "fn starter(): Int { let start_local = 2; start_local }\n",
+    )
+    .unwrap();
+    std::fs::write(nested.join("mod.gcsl"), "fn start_nested(): Int { 3 }\n").unwrap();
+    std::fs::write(module.join("tools.gcsls"), "fn start_script(): Int { 4 }\n").unwrap();
+
+    let mut server = Server::start(dir);
+    let capabilities = server.request(
+        1,
+        "initialize",
+        json!({
+            "capabilities": {"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":true}}},
+            "workspaceFolders": [{"uri":uri(dir), "name":"project"}]
+        }),
+    );
+    assert_eq!(
+        capabilities["capabilities"]["workspaceSymbolProvider"],
+        true
+    );
+    server.notify("initialized", json!({}));
+    let Message::Request(watch) = server.receive() else {
+        panic!("expected the file watch registration");
+    };
+    assert_eq!(watch.method, "client/registerCapability");
+    server.send(Response::new_ok(watch.id, Value::Null).into());
+    assert_eq!(
+        server.request(2, "workspace/symbol", json!({"query":"start"})),
+        json!([])
+    );
+    server.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {
+            "uri": uri(&root), "languageId": "gcsl2", "version": 1,
+            "text": "fn start(): Int { 1 }\n"
+        }}),
+    );
+
+    let symbols = server.request(3, "workspace/symbol", json!({"query":"START"}));
+    assert_eq!(symbols.as_array().unwrap().len(), 2, "{symbols}");
+    assert_eq!(symbols[0]["name"], "start");
+    assert_eq!(symbols[1]["name"], "starter");
+    assert_eq!(
+        symbols[1]["location"],
+        json!({
+            "uri": uri(&member), "range": {
+                "start":{"line":0, "character":3}, "end":{"line":0, "character":10}
+            }
+        })
+    );
+    server.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument":{"uri":uri(&root), "version":2},
+            "contentChanges":[{"text":"fn fresh_start(): Int { 1 }\n"}]
+        }),
+    );
+    let symbols = server.request(4, "workspace/symbol", json!({"query":"fresh"}));
+    assert_eq!(symbols[0]["name"], "fresh_start");
+    assert!(
+        std::fs::read_to_string(&root)
+            .unwrap()
+            .contains("fn start(")
+    );
+
+    std::fs::write(&member, "type StartAfterRename = Int\n").unwrap();
+    server.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({
+            "changes":[{"uri":uri(&member), "type":2}]
+        }),
+    );
+    let symbols = server.request(5, "workspace/symbol", json!({"query":"afterrename"}));
+    assert_eq!(symbols.as_array().unwrap().len(), 1, "{symbols}");
+    assert_eq!(symbols[0]["name"], "StartAfterRename");
+    assert_eq!(symbols[0]["location"]["uri"], uri(&member));
+
+    server.notify(
+        "textDocument/didClose",
+        json!({"textDocument":{"uri":uri(&root)}}),
+    );
+    assert_eq!(
+        server.request(6, "workspace/symbol", json!({"query":"fresh"})),
+        json!([])
+    );
+    server.request(7, "shutdown", Value::Null);
+    server.notify("exit", Value::Null);
+    assert!(server.child.wait().unwrap().success());
+}
+
+#[test]
+fn semantic_requests_resolve_imports_types_and_uses() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let root = dir.join("mod.gcsl");
+    let shared = dir.join("lib/shared.gcsl");
+    std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
+    std::fs::write(
+        &shared,
+        "# Twice its input.\nfn double(x: Int): Int { x * 2 }\n",
+    )
+    .unwrap();
+    let text = concat!(
+        "import double from lib\n",
+        "type Shape = trait { fn area(): Int }\n",
+        "type Square = { side: Int }\n",
+        "impl Shape for Square { fn area(): Int { this.side * this.side } }\n",
+        "fn total(s: Shape): Int { s.area() }\n",
+        "label = \"😀\"; result = double(21)\n",
+        "fn accumulate(): Int {\n",
+        "    let mut subtotal = 0\n",
+        "    subtotal := subtotal + 1\n",
+        "    subtotal\n",
+        "}\n",
+    );
+    std::fs::write(&root, text).unwrap();
+    let mut server = Server::start(dir);
+    let initialized = server.initialize_semantics();
+    for provider in [
+        "hoverProvider",
+        "definitionProvider",
+        "declarationProvider",
+        "typeDefinitionProvider",
+        "implementationProvider",
+        "documentHighlightProvider",
+        "inlayHintProvider",
+    ] {
+        assert_eq!(initialized["capabilities"][provider], true, "{provider}");
+    }
+    let legend = &initialized["capabilities"]["semanticTokensProvider"]["legend"]["tokenTypes"];
+    assert!(legend.as_array().unwrap().contains(&json!("function")));
+    server.open(&root, text);
+    let at = |line, character| {
+        json!({
+            "textDocument": {"uri":uri(&root)}, "position": {"line":line,"character":character}
+        })
+    };
+    let column = "label = \"😀\"; result = ".encode_utf16().count();
+    let hover = server.request(2, "textDocument/hover", at(5, column + 2));
+    assert_eq!(hover["contents"]["kind"], "markdown");
+    let markup = hover["contents"]["value"].as_str().unwrap();
+    assert!(markup.contains("fn double(x: Int): Int"), "{markup}");
+    assert!(markup.contains("Twice its input."), "{markup}");
+    assert_eq!(
+        hover["range"]["start"],
+        json!({"line":5, "character":column})
+    );
+    let declared = server.request(3, "textDocument/declaration", at(5, column));
+    assert_eq!(declared[0]["uri"], uri(&root));
+    assert_eq!(
+        declared[0]["range"]["start"],
+        json!({"line":0,"character":7})
+    );
+    let definition = server.request(4, "textDocument/definition", at(5, column));
+    assert_eq!(definition[0]["uri"], uri(&shared));
+    assert_eq!(
+        definition[0]["range"]["start"],
+        json!({"line":1,"character":3})
+    );
+    let type_def = server.request(5, "textDocument/typeDefinition", at(4, 26));
+    assert_eq!(type_def[0]["uri"], uri(&root));
+    assert_eq!(
+        type_def[0]["range"]["start"],
+        json!({"line":1,"character":5})
+    );
+    let impls = server.request(6, "textDocument/implementation", at(4, 28));
+    assert_eq!(impls[0]["uri"], uri(&root));
+    assert_eq!(impls[0]["range"]["start"]["line"], 3);
+    let occurrences = server.request(7, "textDocument/documentHighlight", at(9, 5));
+    let kinds: Vec<_> = occurrences
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| &item["kind"])
+        .collect();
+    assert_eq!(kinds, [&json!(3), &json!(3), &json!(2), &json!(2)]);
+    let hints = server.request(
+        8,
+        "textDocument/inlayHint",
+        json!({
+            "textDocument":{"uri":uri(&root)},
+            "range":{"start":{"line":5,"character":0},"end":{"line":6,"character":0}}
+        }),
+    );
+    assert!(
+        hints.as_array().unwrap().iter().any(|hint| {
+            hint["position"] == json!({"line":5,"character":column - 3}) && hint["label"] == ": Int"
+        }),
+        "{hints}"
+    );
+    let tokens = server.request(
+        9,
+        "textDocument/semanticTokens/full",
+        json!({
+            "textDocument":{"uri":uri(&root)}
+        }),
+    );
+    let mut line = 0;
+    let mut character = 0;
+    let mut found = false;
+    for token in tokens["data"].as_array().unwrap().chunks_exact(5) {
+        let delta_line = token[0].as_u64().unwrap();
+        line += delta_line;
+        character = token[1].as_u64().unwrap() + if delta_line == 0 { character } else { 0 };
+        if line == 5 && character == column as u64 {
+            assert_eq!(token[2], 6);
+            assert_eq!(legend[token[3].as_u64().unwrap() as usize], "function");
+            found = true;
+        }
+    }
+    assert!(found, "{tokens}");
+    server.stop(10);
+}
+
+#[test]
+fn semantic_requests_use_the_current_unsaved_script() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let path = dir.join("tool.gcsls");
+    let original = "fn current(): Int { 1 }\ncurrent()\n";
+    std::fs::write(&path, original).unwrap();
+    let mut server = Server::start(dir);
+    server.initialize_semantics();
+    server.open(&path, original);
+    let params = json!({"textDocument":{"uri":uri(&path)},"position":{"line":1,"character":2}});
+    let hover = server.request(2, "textDocument/hover", params.clone());
+    assert!(
+        hover["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("current(): Int")
+    );
+    server.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument":{"uri":uri(&path), "version":2},
+            "contentChanges":[{"text":"fn current(): String { \"new\" }\ncurrent()\n"}]
+        }),
+    );
+    let hover = server.request(3, "textDocument/hover", params);
+    assert!(
+        hover["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("current(): String")
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    server.stop(4);
+}
+
+#[test]
+fn hover_on_a_write_shows_the_type_given_by_that_assignment() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let path = dir.join("tool.gcsls");
+    let text = concat!(
+        "let mut subtotal = 0\n",
+        "subtotal := subtotal + 1\n",
+        "subtotal += 1\n",
+        "let mut state = 1\n",
+        "state := \"ready\"\n",
+        "state\n",
+    );
+    std::fs::write(&path, text).unwrap();
+    let mut server = Server::start(dir);
+    server.initialize_semantics();
+    server.open(&path, text);
+    let cases = [
+        (1, 0, "subtotal: Int"),
+        (1, 12, "subtotal: 0"),
+        (2, 0, "subtotal: Int"),
+        (4, 0, "state: \"ready\""),
+        (5, 0, "state: \"ready\""),
+    ];
+    for (index, (line, character, expected)) in cases.into_iter().enumerate() {
+        let hover = server.request(
+            2 + index as i32,
+            "textDocument/hover",
+            json!({
+                "textDocument":{"uri":uri(&path)}, "position":{"line":line,"character":character}
+            }),
+        );
+        let value = hover["contents"]["value"].as_str().unwrap();
+        assert_eq!(value.lines().nth(1), Some(expected), "{line}:{character}");
+    }
+    server.stop(7);
+}
+
+#[test]
+fn a_malformed_buffer_does_not_stop_editor_requests() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let path = dir.join("tool.gcsls");
+    std::fs::write(&path, "(]=>").unwrap();
+    let mut server = Server::start(dir);
+    server.initialize_semantics();
+    server.open(&path, "(]=>");
+    let document = json!({"textDocument":{"uri":uri(&path)}});
+    let position = json!({"textDocument":{"uri":uri(&path)},"position":{"line":0,"character":0}});
+    // A recoverable syntax error in the current core can also panic.
+    // Either way the request must get a response and the connection stays open.
+    server.response(2, "textDocument/documentSymbol", document);
+    server.response(3, "textDocument/hover", position.clone());
+    server.response(4, "workspace/symbol", json!({"query":"current"}));
+    server.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument":{"uri":uri(&path), "version":2},
+            "contentChanges":[{"text":"fn current(): Int { 1 }\ncurrent()\n"}]
+        }),
+    );
+    let mut position = position;
+    position["position"]["line"] = json!(1);
+    let hover = server.request(5, "textDocument/hover", position);
+    assert!(
+        hover["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("current(): Int")
+    );
+    server.stop(6);
+}
+
+#[test]
+fn signature_help_follows_positional_and_named_arguments_in_unsaved_calls() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let path = dir.join("mod.gcsl");
+    let library = dir.join("lib");
+    std::fs::create_dir(&library).unwrap();
+    std::fs::write(
+        library.join("bounds.gcsl"),
+        "# Bounds a reading.\nfn clamp(value: Int, low: Int, high: Int, scale: Int = 1): Int { (value + low + high) * scale }\n",
+    ).unwrap();
+    let import = "import clamp from lib\n";
+    let pending = "label = \"😀\"; result = clamp(12, 0, ";
+    let original = format!("{import}{pending}");
+    std::fs::write(&path, &original).unwrap();
+    let mut server = Server::start(dir);
+    let initialized = server.initialize_semantics();
+    let provider = &initialized["capabilities"]["signatureHelpProvider"];
+    assert_eq!(provider["triggerCharacters"], json!(["(", ","]));
+    assert_eq!(provider["retriggerCharacters"], json!([")", "="]));
+    server.open(&path, &original);
+
+    let signature = |server: &mut Server, id, prefix: &str| {
+        server.request(
+            id,
+            "textDocument/signatureHelp",
+            json!({
+                "textDocument": {"uri":uri(&path)},
+                "position": {"line":1, "character":prefix.encode_utf16().count()},
+                "context": {"triggerKind":2, "triggerCharacter":",", "isRetrigger":true}
+            }),
+        )
+    };
+    let help = signature(&mut server, 2, pending);
+    assert_eq!(help["activeParameter"], 2);
+    assert_eq!(help["signatures"][0]["parameters"][2]["label"], "high: Int");
+    assert_eq!(help["signatures"][0]["documentation"], "Bounds a reading.");
+    assert_eq!(
+        help["signatures"][0]["label"],
+        "fn clamp(value: Int, low: Int, high: Int, scale: Int = 1): Int"
+    );
+
+    let named = format!("{pending}20, scale = ");
+    server.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument":{"uri":uri(&path), "version":2},
+            "contentChanges":[{"text":format!("{import}{named}")}]
+        }),
+    );
+    let help = signature(&mut server, 3, &named);
+    assert_eq!(help["activeParameter"], 3);
+    assert_eq!(
+        help["signatures"][0]["parameters"][3]["label"],
+        "scale: Int = 1"
+    );
+
+    let complete = format!("{named}2, )");
+    server.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument":{"uri":uri(&path), "version":3},
+            "contentChanges":[{"text":format!("{import}{complete}")}]
+        }),
+    );
+    let gap = signature(&mut server, 4, complete.strip_suffix(')').unwrap());
+    assert!(gap["signatures"][0]["label"].is_string());
+    assert!(gap.get("activeParameter").is_none());
+    assert!(gap["signatures"][0].get("parameters").is_none());
+    assert_eq!(signature(&mut server, 5, &complete), Value::Null);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    server.stop(6);
+}
+
+#[test]
+fn signature_help_uses_inferred_type_arguments() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let path = dir.join("mod.gcsl");
+    let text = "fn first<T>(xs: List<T>): T { xs[0] }\nresult = first([1, 2])\n";
+    std::fs::write(&path, text).unwrap();
+    let mut server = Server::start(dir);
+    server.initialize_semantics();
+    server.open(&path, text);
+    let help = server.request(
+        2,
+        "textDocument/signatureHelp",
+        json!({
+            "textDocument":{"uri":uri(&path)}, "position":{"line":1,"character":15}
+        }),
+    );
+    assert_eq!(help["activeParameter"], 0);
+    assert_eq!(
+        help["signatures"][0]["parameters"][0]["label"],
+        "xs: List<1 | 2>"
+    );
+    assert_eq!(
+        help["signatures"][0]["label"],
+        "fn first(xs: List<1 | 2>): 1 | 2 throws Error::IndexOutOfRange"
+    );
+    server.stop(3);
+}
+
+#[test]
+fn go_to_definition_offers_every_source_of_a_plain_object_field() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let path = dir.join("mod.gcsl");
+    let text = concat!(
+        "let pkg = { name = \"zlib\"; jobs = 4 }\n",
+        "shown = pkg.name\n",
+        "both = if pkg.jobs > 2 {\n",
+        "    { name = \"a\" }\n",
+        "} else {\n",
+        "    { name = \"b\" }\n",
+        "}\n",
+        "picked = both.name\n",
+    );
+    std::fs::write(&path, text).unwrap();
+    let mut server = Server::start(dir);
+    server.initialize_semantics();
+    server.open(&path, text);
+    let position = |line, character| {
+        json!({
+            "textDocument":{"uri":uri(&path)}, "position":{"line":line,"character":character}
+        })
+    };
+    let direct = server.request(2, "textDocument/definition", position(1, 12));
+    assert_eq!(direct.as_array().unwrap().len(), 1);
+    assert_eq!(
+        direct[0]["range"]["start"],
+        json!({"line":0,"character":12})
+    );
+    let choices = server.request(3, "textDocument/definition", position(7, 14));
+    assert_eq!(choices.as_array().unwrap().len(), 2);
+    assert_eq!(choices[0]["uri"], uri(&path));
+    assert_eq!(choices[1]["uri"], uri(&path));
+    assert_eq!(
+        choices[0]["range"]["start"],
+        json!({"line":3,"character":6})
+    );
+    assert_eq!(
+        choices[1]["range"]["start"],
+        json!({"line":5,"character":6})
+    );
+    server.stop(4);
+}
+
+#[test]
+fn completion_uses_the_current_scope_and_keeps_the_rest_of_the_file() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let path = dir.join("mod.gcsl");
+    let definitions = concat!(
+        "type Size = { width: Int; height: Int }\n",
+        "impl Size { fn area(): Int { this.width * this.height } }\n",
+        "fn area(s: Size, scale: Int = 1): Int { s.area() * scale }\n",
+    );
+    let member = "    let label = \"😀\"; let n = s.wi";
+    let body = |line| {
+        format!(
+            "{definitions}fn test(s: Size): Int {{\n{line}\n    1\n}}\nfn later(): Int {{ 2 }}\n"
+        )
+    };
+    let text = body(member);
+    std::fs::write(&path, &text).unwrap();
+    let mut server = Server::start(dir);
+    let initialized = server.initialize_semantics();
+    assert!(
+        initialized["capabilities"]["completionProvider"]["triggerCharacters"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("."))
+    );
+    server.open(&path, &text);
+    let complete = |server: &mut Server, id, prefix: &str| {
+        server.request(
+            id,
+            "textDocument/completion",
+            json!({
+                "textDocument":{"uri":uri(&path)},
+                "position":{"line":4,"character":prefix.encode_utf16().count()}
+            }),
+        )
+    };
+    let items = complete(&mut server, 2, member);
+    let items = items["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["label"], "width");
+    assert_eq!(items[0]["detail"], "Int");
+    let column = member.encode_utf16().count();
+    assert_eq!(
+        items[0]["textEdit"],
+        json!({
+            "range":{"start":{"line":4,"character":column - 2},"end":{"line":4,"character":column}},
+            "newText":"width"
+        })
+    );
+    let line = "    area(s, sc";
+    server.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument":{"uri":uri(&path),"version":2},
+            "contentChanges":[{"text":body(line)}]
+        }),
+    );
+    let items = complete(&mut server, 3, line);
+    assert_eq!(items["items"][0]["label"], "scale =");
+    assert_eq!(items["items"][0]["textEdit"]["newText"], "scale = ");
+    server.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument":{"uri":uri(&path),"version":3},
+            "contentChanges":[{"text":body("    area(s, sc = 2)")}]
+        }),
+    );
+    let items = complete(&mut server, 4, line);
+    assert_eq!(items["items"][0]["label"], "scale =");
+    assert_eq!(items["items"][0]["textEdit"]["newText"], "scale");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    server.stop(5);
+}
+
+#[test]
+fn keywords_and_snippets_share_the_list_with_visible_names() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let path = dir.join("tool.gcsls");
+    let text = "let maximum = 10\nma\n# ma\n";
+    std::fs::write(&path, text).unwrap();
+    for snippets in [true, false] {
+        let mut server = Server::start(dir);
+        server.request(
+            1,
+            "initialize",
+            json!({"capabilities":{
+                "textDocument":{"completion":{"completionItem":{"snippetSupport":snippets}}}
+            }}),
+        );
+        server.notify("initialized", json!({}));
+        server.open(&path, text);
+        let mut params = json!({
+            "textDocument":{"uri":uri(&path)}, "position":{"line":1,"character":2}
+        });
+        let all = server.request(2, "textDocument/completion", params.clone());
+        assert_eq!(all["items"][0]["label"], "maximum", "{all}");
+        let template = all["items"].as_array().unwrap()[1..]
+            .iter()
+            .find(|item| item["label"] == "match")
+            .expect("the match suggestion follows the scoped name");
+        if snippets {
+            assert_eq!(template["insertTextFormat"], 2);
+            assert_eq!(
+                template["textEdit"]["newText"],
+                "match ${1:value} { ${2:else} => ${3:none} }$0"
+            );
+        } else {
+            assert_eq!(template["insertTextFormat"], Value::Null);
+            assert_eq!(template["textEdit"]["newText"], "match");
+        }
+        params["position"] = json!({"line":2,"character":4});
+        assert_eq!(
+            server.request(3, "textDocument/completion", params)["items"],
+            json!([])
+        );
+        server.stop(4);
+    }
+}
+
+#[test]
+fn completion_inserts_keywords_and_explains_members_from_the_current_core() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let path = dir.join("mod.gcsl");
+    let text = concat!(
+        "type Size = { width: Int }\n",
+        "impl Size {\n",
+        "    static example = Size{ width = 5 }\n",
+        "    fn dimension(): Int { thi.width }\n",
+        "}\n",
+        "let o = { keys = 1 }\n",
+        "let member = o.ke\n",
+        "let method = Size.di\n",
+        "let sample = Size.ex\n",
+        "let printer = pri\n",
+        "let failed = ab\n",
+        "let thrown = thro\n",
+    );
+    std::fs::write(&path, text).unwrap();
+    let mut server = Server::start(dir);
+    server.initialize_semantics();
+    server.open(&path, text);
+    let prefix_at = |line, prefix: &str| {
+        json!({
+            "textDocument":{"uri":uri(&path)},
+            "position":{"line":line,"character":prefix.len()}
+        })
+    };
+    for (id, line, prefix, label, kind) in [
+        (2, 3, "    fn dimension(): Int { thi", "this", 6),
+        (3, 7, "let method = Size.di", "dimension", 2),
+        (4, 8, "let sample = Size.ex", "example", 5),
+        (5, 9, "let printer = pri", "print", 3),
+        (6, 10, "let failed = ab", "abort", 14),
+        (7, 11, "let thrown = thro", "throw", 14),
+    ] {
+        let result = server.request(id, "textDocument/completion", prefix_at(line, prefix));
+        let matching: Vec<_> = result["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["label"] == label)
+            .collect();
+        assert_eq!(matching.len(), 1, "expected {label} in {result}");
+        assert_eq!(matching[0]["textEdit"]["newText"], label, "{result}");
+        assert_eq!(matching[0]["kind"], kind, "{result}");
+    }
+    let result = server.request(
+        8,
+        "textDocument/completion",
+        prefix_at(6, "let member = o.ke"),
+    );
+    let field = &result["items"][0];
+    assert_eq!(field["label"], "keys", "{result}");
+    assert_eq!(field["textEdit"]["newText"], "keys", "{result}");
+    assert_eq!(field["kind"], 5, "{result}");
+    assert!(
+        field["detail"]
+            .as_str()
+            .unwrap()
+            .contains("hides method Object.keys"),
+        "{field}"
+    );
+    server.stop(9);
+}
+
+struct Server {
+    child: Child,
+    stdin: ChildStdin,
+    messages: Receiver<Message>,
+}
+
+impl Server {
+    fn start(dir: &Path) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_gcsl2"))
+            .arg("lsp")
+            .current_dir(dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let (messages, receiver) = channel();
+        std::thread::spawn(move || {
+            while let Some(message) = Message::read(&mut stdout).unwrap() {
+                if messages.send(message).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            stdin,
+            messages: receiver,
+        }
+    }
+
+    fn receive(&self) -> Message {
+        self.messages.recv_timeout(Duration::from_secs(10)).unwrap()
+    }
+
+    fn send(&mut self, message: Message) {
+        message.write(&mut self.stdin).unwrap();
+    }
+
+    fn notify(&mut self, method: &str, params: Value) {
+        self.send(Notification::new(method.to_owned(), params).into());
+    }
+
+    fn request(&mut self, id: i32, method: &str, params: Value) -> Value {
+        self.response(id, method, params).response_result.unwrap()
+    }
+
+    fn response(&mut self, id: i32, method: &str, params: Value) -> Response {
+        self.send(Request::new(id.into(), method.to_owned(), params).into());
+        loop {
+            if let Message::Response(response) = self.receive()
+                && response.id == id.into()
+            {
+                return response;
+            }
+        }
+    }
+
+    fn initialize_semantics(&mut self) -> Value {
+        let initialized = self.request(1, "initialize", json!({"capabilities":{
+            "textDocument":{
+                "hover":{"contentFormat":["markdown","plaintext"]},
+                "semanticTokens":{"requests":{"full":true}, "tokenTypes":[], "tokenModifiers":[], "formats":["relative"]}
+            }
+        }}));
+        self.notify("initialized", json!({}));
+        initialized
+    }
+
+    fn open(&mut self, path: &Path, text: &str) {
+        self.notify(
+            "textDocument/didOpen",
+            json!({"textDocument":{
+                "uri":uri(path),"languageId":"gcsl2","version":1,"text":text
+            }}),
+        );
+    }
+
+    fn stop(&mut self, id: i32) {
+        self.request(id, "shutdown", Value::Null);
+        self.notify("exit", Value::Null);
+        assert!(self.child.wait().unwrap().success());
+    }
+
+    fn diagnostics(&self, path: &Path) -> Value {
+        let uri = uri(path);
+        loop {
+            if let Message::Notification(notification) = self.receive()
+                && notification.method == "textDocument/publishDiagnostics"
+                && notification.params["uri"] == uri
+            {
+                return notification.params["diagnostics"].clone();
+            }
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}

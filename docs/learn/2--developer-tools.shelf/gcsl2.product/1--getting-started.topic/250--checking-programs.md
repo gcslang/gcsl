@@ -1,0 +1,124 @@
+---
+title: Checking Programs
+type: how-to
+description: Check a GCSL 2 module or script from the command line or see
+  diagnostics as you edit with the language server.
+related:
+  - gcsl2/getting-started/running-programs
+  - gcsl2/language/modules
+---
+
+Use `gcsl2 check` to find errors and warnings in a module or script before
+you run it. An editor with language server support can show the same
+diagnostics as you type, using your unsaved changes.
+
+## Check a module or script
+
+1. Build the command from a checkout of `gcsl2`.
+
+   ```sh
+   cargo build -p gcsl2-cli
+   ```
+
+2. Pass the module's directory to the command. You can also pass a `.gcsl`
+   file in the module to check the whole module.
+
+   ```sh
+   target/debug/gcsl2 check path/to/module
+   ```
+
+   To check a script with its imports, pass its path. A `.gcsls` script
+   stands alone even inside a module. A `.gcsl` file outside a module
+   also stands alone.
+
+   ```sh
+   target/debug/gcsl2 check path/to/tool.gcsls
+   ```
+
+The command writes diagnostics to standard error. It exits with status 1
+if there is an error or it can't check the path, and 0 otherwise. It
+resolves imports from local files and stops after checking.
+
+## Check as you edit
+
+1. Set your editor's language server command for `.gcsl` and `.gcsls` files to
+   `gcsl2 lsp`. Use the absolute path to your built `gcsl2` if the editor
+   cannot find it in `PATH`. The server speaks the Language Server
+   Protocol over standard input and output.
+
+   In a Clackatoo language pack, set `server` and `roots` in
+   `language.toml`.
+
+   ```toml
+   extensions = ["gcsl", "gcsls"]
+   server = ["gcsl2", "lsp"]
+   roots = ["mod.gcsl", "MOD.gcsl"]
+   ```
+
+2. Open a file in a module or a script. Fix an error or introduce one to
+   see the diagnostics update. An unsaved edit can affect another file in the
+   module, even one you haven't opened. In Clackatoo, use `<Space>ds` to
+   see the project's diagnostics.
+
+3. Open the editor's file-symbol picker to jump to a function, binding,
+   or type in the current file. The picker follows unsaved edits and can
+   still show declarations while the file has errors. In Clackatoo, use
+   `<Space>bs` or `:Symbols`.
+
+4. When a diagnostic has a suggested edit, open the editor's code actions
+   at the diagnostic to review and apply the quick fix. In Clackatoo,
+   move the cursor to the diagnostic and press `gra`.
+
+5. Use the editor's project symbol picker to find declarations by name
+   across modules you have opened. Search includes unopened files in
+   those modules and uses any unsaved edits. It also includes individual
+   standalone files you have opened. A nested module joins the search
+   when you open one of its own files.
+
+   To use this search in Clackatoo, set `project_symbols_from_server = true`
+   in the language pack. With a GCSL 2 editor focused, press `<Space>ps`,
+   type part of a name, and press `Enter` on a result.
+
+Editors that use language server folding and selection ranges can also
+collapse multiline constructs and expand a selection from the cursor to
+the surrounding expressions and statements.
+
+## Inspect a name or expression
+
+Hover shows the type or signature under the cursor and the documentation
+written above its declaration. In Clackatoo, press `K` to open it.
+On an assignment target, hover shows the type the assignment gives the
+binding.
+
+Signature help shows a callable's parameters while you write a call.
+In Clackatoo, type `(` after the callable's name or type a comma between
+arguments to open the signature. The editor highlights the parameter for
+the current argument, including arguments given by name. It dismisses
+the signature when you close the call.
+
+- `gd` goes to a definition. For an imported name that can take you to
+  another file. `gD` goes to the declaration, such as the import itself.
+  For a field in a plain object, `gd` goes to where it was written. If a
+  value can come from several places, Clackatoo lists the possibilities.
+- `gy` goes to the definition of a name's type. `gri` lists
+  implementations of a trait, a trait method, or a declared type.
+- Rest the cursor on a name in normal mode to highlight its occurrences
+  in the file. Writes and declarations use a brighter highlight.
+- Use `<Space>th` to toggle the hints that show inferred types inline.
+
+Editors that support LSP semantic tokens can also color names by their
+roles, such as type, parameter, function, and method.
+
+## Complete code
+
+Type part of a name to see matching names and keywords. After a dot,
+completion suggests fields and methods of the value on the left. It can
+also offer named arguments and fields still needed in a typed object.
+After a type name and dot, it offers static members and methods that take
+the value as their first argument. When a field hides a method of the same
+name, the field's completion detail shows how to reach the method if the
+checker knows a name for it.
+
+In Clackatoo, press `Ctrl+Space` in insert mode to ask for suggestions.
+Selecting a template such as `match` inserts its skeleton. Use `Tab` to
+move between the parts to fill in.

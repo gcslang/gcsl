@@ -8,8 +8,8 @@ use std::sync::Arc;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use gcsl2::diagnostics::{Color, render};
 use gcsl2::{
-    Bindings, DirEntry, Files, FromGcsl, Load, MemoryHost, Options, Program, Sequential, Stop,
-    Value, Want,
+    Bindings, Diagnostic, DirEntry, Files, FromGcsl, Load, MemoryHost, Options, Program,
+    Sequential, SourceMap, Stop, Target, Value, Want, check_file, check_module, classify,
 };
 
 /// GCSL 2.
@@ -28,6 +28,13 @@ struct Cli {
 enum Command {
     /// Run a program and print its value, unless it is `{}`.
     Run(RunArgs),
+    /// Check a module or standalone file for errors and warnings.
+    Check {
+        /// The module directory, a file in it, or a standalone file.
+        path: PathBuf,
+    },
+    /// Start the language server on standard input and output.
+    Lsp,
 }
 
 #[derive(Args)]
@@ -144,6 +151,50 @@ fn main() -> ExitCode {
                     ExitCode::FAILURE
                 }
             }
+        }
+        Command::Check { path } => check(&path, color),
+        Command::Lsp => match gcsl2_lsp::serve(Arc::new(DiskHost::new())) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("error: language server: {error}");
+                ExitCode::FAILURE
+            }
+        },
+    }
+}
+
+fn check(path: &Path, color: Color) -> ExitCode {
+    let mut sources = SourceMap::new();
+    let host: Arc<dyn Files> = Arc::new(DiskHost::new());
+    let options = Options::new();
+    let checked = std::path::absolute(path).and_then(|absolute| {
+        let module = if std::fs::metadata(&absolute)?.is_dir() {
+            Some(absolute.clone())
+        } else {
+            match classify(host.clone(), &options, &absolute)? {
+                Target::Member { top, .. } => Some(top),
+                Target::Alone { .. } => None,
+            }
+        };
+        match module {
+            Some(top) => check_module(&mut sources, host, &options, &Sequential, &top)
+                .map(|checked| checked.diagnostics),
+            None => check_file(&mut sources, host, &options, &Sequential, &absolute)
+                .map(|checked| checked.diagnostics),
+        }
+    });
+    match checked {
+        Ok(diagnostics) => {
+            eprint!("{}", render(&diagnostics, &sources, color));
+            if diagnostics.iter().any(Diagnostic::is_error) {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(error) => {
+            eprintln!("error: cannot check `{}`: {error}", path.display());
+            ExitCode::FAILURE
         }
     }
 }

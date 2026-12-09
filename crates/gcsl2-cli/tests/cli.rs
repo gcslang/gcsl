@@ -253,6 +253,74 @@ fn diagnostics_name_the_file_they_are_in() {
 }
 
 #[test]
+fn check_checks_the_whole_module_without_running_it() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    write_tree(
+        dir,
+        &[
+            ("mod.gcsl", "number = 1\n"),
+            ("other/uses.gcsl", "value = number + 1\n"),
+            ("runtime.gcsl", "failure = 1 // 0\n"),
+        ],
+    );
+    let run = |path| {
+        Command::new(env!("CARGO_BIN_EXE_gcsl2"))
+            .args(["check", "--color", "never", path])
+            .current_dir(dir)
+            .output()
+            .unwrap()
+    };
+    let output = run(".");
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(output.stdout.is_empty());
+    std::fs::write(dir.join("mod.gcsl"), "number = \"one\"\n").unwrap();
+    let output = run("runtime.gcsl");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(stderr(&output).contains("other/uses.gcsl:1:"), "{output:?}");
+}
+
+#[test]
+fn check_checks_standalone_files_in_their_own_scope() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    write_tree(
+        dir,
+        &[
+            ("project/mod.gcsl", "module_only = 1\n"),
+            ("project/lib/defs.gcsl", "count = 3\n"),
+            ("project/other/bad.gcsl", "bad = \"text\" + 1\n"),
+            ("project/tool.gcsls", "import count from lib\ncount // 0\n"),
+            ("loose.gcsl", "1 // 0\n"),
+        ],
+    );
+    let check = |path| {
+        Command::new(env!("CARGO_BIN_EXE_gcsl2"))
+            .args(["check", "--color", "never", path])
+            .current_dir(dir)
+            .output()
+            .unwrap()
+    };
+    for path in ["project/tool.gcsls", "loose.gcsl"] {
+        let output = check(path);
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(output.stderr.is_empty());
+    }
+
+    std::fs::write(
+        dir.join("project/tool.gcsls"),
+        "import count from lib\ncount + module_only\n",
+    )
+    .unwrap();
+    let output = check("project/tool.gcsls");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("tool.gcsls:2:"), "{output:?}");
+    assert!(stderr(&output).contains("module_only"), "{output:?}");
+}
+
+#[test]
 fn run_reads_standard_input() {
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_gcsl2"))
         .args(["run", "-"])
