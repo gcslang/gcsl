@@ -4450,7 +4450,8 @@ impl crate::Declared {
     /// them: a unit read through an import of it, as in `near.total`, and a
     /// directory above whose statements bind a name they read. In the order
     /// first named. Its definitions' bodies are not looked at: they have
-    /// callees of their own. A computation that checks the statements alone asks for these
+    /// callees of their own, and [`units_reached`](Self::units_reached)
+    /// adds what they read. A computation that checks the statements alone asks for these
     /// units' answers first, so that one not known yet costs it no checking.
     pub fn units_read(&self, unit: UnitId) -> Vec<UnitId> {
         let mut found = Vec::new();
@@ -4515,10 +4516,34 @@ impl crate::Declared {
     /// inside it, which it must give up for, costs it no checking. See
     /// [`Declared::check_definition`].
     pub fn callees(&self, definition: Definition) -> Vec<Definition> {
+        self.callees_and_units(definition).0
+    }
+
+    /// The callees of `definition`, as [`callees`](Self::callees) finds
+    /// them, and the other units whose fields its body may read, as
+    /// [`units_read`](Self::units_read) finds a unit's statements', with a
+    /// unit a name it reads is imported from: found in one walk of its
+    /// body.
+    pub(crate) fn callees_and_units(
+        &self,
+        definition: Definition,
+    ) -> (Vec<Definition>, Vec<UnitId>) {
         let def = &self.defs[definition.0];
         let Some(unit) = def.unit else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
+        let mut units: Vec<UnitId> = Vec::new();
+        let mut add_unit = |other: UnitId| {
+            if !units.contains(&other) {
+                units.push(other);
+            }
+        };
+        let mut owners = Vec::new();
+        let mut at = Some(unit);
+        while let Some(unit) = at {
+            owners.push(unit);
+            at = self.modules.unit(unit).parent;
+        }
         let file = def.syntax.span().file;
         let mut chain = Vec::new();
         let mut at = Some(unit);
@@ -4612,6 +4637,32 @@ impl crate::Declared {
             let Ok(name) = name::text(kind, name) else {
                 continue;
             };
+            // The unit whose field the name may be, as `units_read` finds a
+            // statement's, or the one it is imported from.
+            for &owner in &owners {
+                let state = &self.units[owner.index()];
+                let binding = state.scope.as_ref().and_then(|scope| {
+                    scope
+                        .private
+                        .get(&file)
+                        .and_then(|names| names.get(name))
+                        .or_else(|| scope.names.get(name))
+                });
+                if let Some(binding) = binding {
+                    if let Some(
+                        crate::module::Imported::Unit(other)
+                        | crate::module::Imported::Name(other, _),
+                    ) = self.imported.get(binding)
+                    {
+                        add_unit(*other);
+                    }
+                    break;
+                }
+                if state.public.contains_key(name) {
+                    add_unit(owner);
+                    break;
+                }
+            }
             if let Some(binding) = lookup(name) {
                 if let Some(id) = self.bindings[binding.0].def {
                     add(id);
@@ -4639,7 +4690,7 @@ impl crate::Declared {
                 }
             }
         }
-        found
+        (found, units)
     }
 }
 

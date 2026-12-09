@@ -956,6 +956,88 @@ fn directories_whose_values_need_each_other_are_reported() {
     }
 }
 
+/// What each request reports of the module of `files` at `/proj`: a run
+/// of each of `runs`, which a check of the file must agree with, and a
+/// check and an analysis of the module, each on one thread and on four.
+fn each_request(files: &[(&str, &str)], runs: &[&str]) -> Vec<(String, String)> {
+    let mut reported = Vec::new();
+    for path in runs {
+        let mut sources = SourceMap::new();
+        let outcome = run(&mut sources, files, path);
+        reported.push((
+            format!("run {path}"),
+            render(&outcome.diagnostics, &sources, Color::Never),
+        ));
+    }
+    for (threads, jobs) in [("1", &Sequential as &dyn gcsl2::Jobs), ("4", &Threads)] {
+        let mut sources = SourceMap::new();
+        let checked = gcsl2::check_module(
+            &mut sources,
+            Arc::new(host(files)),
+            &Options::new(),
+            jobs,
+            "/proj".as_ref(),
+        )
+        .unwrap();
+        reported.push((
+            format!("check_module on {threads}"),
+            render(&checked.diagnostics, &sources, Color::Never),
+        ));
+        let mut sources = SourceMap::new();
+        let analysis = gcsl2::analyze_module(
+            &mut sources,
+            Arc::new(host(files)),
+            &Options::new(),
+            jobs,
+            "/proj".as_ref(),
+        )
+        .unwrap();
+        reported.push((
+            format!("analyze_module on {threads}"),
+            render(&analysis.diagnostics, &sources, Color::Never),
+        ));
+    }
+    reported
+}
+
+#[test]
+fn directories_that_read_each_other_through_a_definition() {
+    // `a`'s `z` calls `h`, which reads `b.y`, which reads `a.x`: no value
+    // needs itself, whichever file runs, as when `z` reads `b.y` itself.
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        (
+            "/proj/a/a.gcsl",
+            "import b\nx = 1\nfn h(): Int { b.y + 1 }\nz = h()",
+        ),
+        ("/proj/b/b.gcsl", "import a\ny = a.x + 1"),
+    ];
+    for (request, shown) in each_request(&files, &["/proj/a/a.gcsl", "/proj/b/b.gcsl"]) {
+        assert_eq!(shown, "", "{request}");
+    }
+    assert_eq!(
+        value(&files, "/proj/a/a.gcsl"),
+        "{ x = 1; h = <fn h>; z = 3 }"
+    );
+    assert_eq!(value(&files, "/proj/b/b.gcsl"), "{ y = 2 }");
+    // `z` calls `h`, which reads `b.y`, which reads `a.z`: `z` needs
+    // itself, reported by every request.
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        (
+            "/proj/a/a.gcsl",
+            "import b\nfn h(): Int { b.y + 1 }\nz = h()",
+        ),
+        ("/proj/b/b.gcsl", "import a\ny = a.z + 1"),
+    ];
+    for (request, shown) in each_request(&files, &["/proj/a/a.gcsl", "/proj/b/b.gcsl"]) {
+        assert!(
+            shown.contains("is used before its value is made"),
+            "{request}: {shown}"
+        );
+    }
+}
+
 #[test]
 fn a_value_that_needs_itself_through_its_directory_is_reported_by_each_request() {
     // `v` needs `f`, which reads `v` through the directory's object: a

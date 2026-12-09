@@ -1102,6 +1102,7 @@ impl Checker<'_> {
             let state = &mut self.units[id.index()];
             state.progress = Progress::Checked;
             state.guards = guards;
+            self.check_deferred();
             return;
         }
         let statements = self
@@ -1136,6 +1137,22 @@ impl Checker<'_> {
         let state = &mut self.units[id.index()];
         state.progress = Progress::Checked;
         state.guards = guards;
+        self.check_deferred();
+    }
+
+    /// Checks the definitions [`take_unit`](Self::take_unit) put off, once
+    /// no unit is being checked: each that nothing has checked since.
+    fn check_deferred(&mut self) {
+        if !self.checking.is_empty() {
+            return;
+        }
+        while !self.deferred.is_empty() {
+            for id in std::mem::take(&mut self.deferred) {
+                if matches!(self.defs[id.0].state, crate::function::DefState::Unchecked) {
+                    self.ensure_checked(id, None);
+                }
+            }
+        }
     }
 
     /// Takes unit `id`'s statements from `answer`, checked alone, rather
@@ -1247,12 +1264,23 @@ impl Checker<'_> {
         for (mention, at) in &answer.mentions {
             self.mentions.entry(*mention).or_insert(*at);
         }
+        // Taken while another unit is being checked, as a run takes a unit
+        // whose statements meet the unit being run: one with no answer of
+        // its own, checked here, would read that unit's bindings as they
+        // are now, before its statements have made them, which taking
+        // these statements' answers spared them. So they are checked once
+        // no unit is.
+        let nested = self.checking.iter().any(|unit| *unit != id);
         for &other in &answer.checked {
             if matches!(
                 self.defs[other.0].state,
                 crate::function::DefState::Unchecked
             ) {
-                self.ensure_checked(other, None);
+                if nested {
+                    self.deferred.push(other);
+                } else {
+                    self.ensure_checked(other, None);
+                }
             }
         }
         let guards = answer.guards.iter().copied().map(slot).collect();
@@ -1557,8 +1585,10 @@ impl Checker<'_> {
         if !above && !imported {
             return false;
         }
+        // Through a definition its statements call, too, as `z = h()` meets
+        // `b` when `h` reads `b.y`.
         declared
-            .units_read(id)
+            .units_reached(id)
             .iter()
             .any(|unit| self.units[unit.index()].progress == Progress::Checking)
     }
