@@ -442,6 +442,9 @@ enum Task {
     /// Take the object on the top of the value stack and push the value of
     /// the field that node `NodeId`, a `FieldNamed`, reads.
     GetFieldNamed(NodeId),
+    /// Take the object on the top of the value stack and push its
+    /// definition that node `NodeId`, a `Definition`, reads, bound to it.
+    GetDefinition(NodeId),
     /// Take a key and the object under it off the value stack, and push
     /// the value of the object's field with that key that node `NodeId`, a
     /// `Lookup`, finds, or `none`.
@@ -1578,6 +1581,21 @@ impl<'p> Machine<'p> {
                     self.tasks
                         .push(Task::Bind(Lazy::done(Value::Object(object))));
                 }
+                self.force_at(&lazy, Some(self.code().node(id).span));
+            }
+            Task::GetDefinition(id) => {
+                let NodeKind::Definition { key, .. } = &self.code().node(id).kind else {
+                    unreachable!("only `Definition` reads a definition");
+                };
+                let Value::Object(object) = self.pop().plain() else {
+                    unreachable!("the checker guarantees an object");
+                };
+                let lazy = object
+                    .definition(key)
+                    .expect("the checker guarantees the definition")
+                    .clone();
+                self.tasks
+                    .push(Task::Bind(Lazy::done(Value::Object(object))));
                 self.force_at(&lazy, Some(self.code().node(id).span));
             }
             Task::TestType => {
@@ -3794,6 +3812,10 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::GetFieldNamed(id));
                 self.tasks.push(Task::Eval(*object));
             }
+            NodeKind::Definition { object, .. } => {
+                self.tasks.push(Task::GetDefinition(id));
+                self.tasks.push(Task::Eval(*object));
+            }
             NodeKind::Call { callee, .. } | NodeKind::CallInPlace { callee, .. } => {
                 self.tasks.push(Task::Call(id));
                 self.tasks.push(Task::Eval(*callee));
@@ -4122,6 +4144,7 @@ impl<'p> Machine<'p> {
             | NodeKind::Try(_)
             | NodeKind::Field(..)
             | NodeKind::FieldNamed { .. }
+            | NodeKind::Definition { .. }
             | NodeKind::Call { .. }
             | NodeKind::CallInPlace { .. }
             | NodeKind::Index(Sequence::List, ..)
@@ -4432,10 +4455,11 @@ impl<'p> Machine<'p> {
                     })
                     .collect();
                 if object.dynamic.is_empty() {
-                    return Ok(Value::Object(Object::new(
-                        object.shape.clone(),
-                        fields.into_boxed_slice(),
-                    )));
+                    let definitions = object_definitions(object, &spreads, env, program);
+                    return Ok(Value::Object(
+                        Object::new(object.shape.clone(), fields.into_boxed_slice())
+                            .with_definitions(definitions),
+                    ));
                 }
                 // The fields in order: each replaces one with the same key
                 // before it, unless both are declared in the block.
@@ -4498,7 +4522,8 @@ impl<'p> Machine<'p> {
                     };
                     put(name.clone(), value, declared, None)?;
                 }
-                Ok(Value::Object(made.finish()))
+                let definitions = object_definitions(object, &spreads, env, program);
+                Ok(Value::Object(made.finish().with_definitions(definitions)))
             }
             NodeKind::Closure {
                 body,
@@ -5482,11 +5507,26 @@ fn convert(
                     }
                 })
                 .collect();
+            // Its definitions of other kinds keep reading the object they
+            // are taken from, as its functions do.
+            let definitions: Vec<(Arc<str>, Lazy)> = object
+                .definitions()
+                .iter()
+                .map(|(key, lazy)| {
+                    let bound = Lazy::bind(
+                        lazy.clone(),
+                        Lazy::done(Value::Object(object.clone())),
+                        span,
+                        context.clone(),
+                    );
+                    (key.clone(), bound)
+                })
+                .collect();
             if rests.is_empty() {
-                return Ok(Value::Object(Object::new(
-                    shape.clone(),
-                    lazies.into_boxed_slice(),
-                )));
+                return Ok(Value::Object(
+                    Object::new(shape.clone(), lazies.into_boxed_slice())
+                        .with_definitions(definitions),
+                ));
             }
             // The other fields its type for them takes.
             let mut names = shape.fields().to_vec();
@@ -5512,10 +5552,10 @@ fn convert(
                     None => lazy.clone(),
                 });
             }
-            Value::Object(Object::new(
-                Arc::new(Shape::new(names)),
-                lazies.into_boxed_slice(),
-            ))
+            Value::Object(
+                Object::new(Arc::new(Shape::new(names)), lazies.into_boxed_slice())
+                    .with_definitions(definitions),
+            )
         }
         (Coercion::Keep(converted), Value::Object(object)) => {
             let fields: Vec<Lazy> = object
@@ -5535,10 +5575,10 @@ fn convert(
                     }
                 })
                 .collect();
-            Value::Object(Object::new(
-                Arc::new(object.shape().clone()),
-                fields.into_boxed_slice(),
-            ))
+            Value::Object(
+                Object::new(Arc::new(object.shape().clone()), fields.into_boxed_slice())
+                    .with_definitions(object.definitions().to_vec()),
+            )
         }
         // The items known are converted as they are, each when it is
         // needed, and the rest's as it is found.
@@ -5806,6 +5846,32 @@ fn field_index(object: &Object, key: &Key, hint: u32) -> Option<usize> {
         return Some(hint);
     }
     fields.iter().position(|field| field.key.same(key))
+}
+
+/// The definitions of kinds other than `fn` the object `object` makes
+/// holds, from the slots of the code that makes it, `env`, and from
+/// `spreads`, in order: a later one replaces one with its key.
+fn object_definitions(
+    object: &crate::ir::ObjectNode,
+    spreads: &[Object],
+    env: &crate::lazy::Env,
+    program: &Program,
+) -> Vec<(Arc<str>, Lazy)> {
+    let mut definitions: Vec<(Arc<str>, Lazy)> = Vec::new();
+    for (key, source) in object.definitions() {
+        let value = match *source {
+            crate::ir::DefinitionSource::Slot(slot) => env.slot(program, slot).clone(),
+            crate::ir::DefinitionSource::Spread(spread) => spreads[spread as usize]
+                .definition(key)
+                .expect("the checker guarantees the definition")
+                .clone(),
+        };
+        match definitions.iter_mut().find(|(own, _)| own == key) {
+            Some(entry) => entry.1 = value,
+            None => definitions.push((key.clone(), value)),
+        }
+    }
+    definitions
 }
 
 /// What a loop that pulls its items with `pull`, as `iterate` says, has to

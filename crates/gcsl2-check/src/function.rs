@@ -882,10 +882,11 @@ impl Checker<'_> {
         }
         self.verify_reads(id);
         // A definition in an object block is a field of its object, unless
-        // it is attached to a type, which is, or private. A definition of a
-        // kind is not a field.
+        // it is attached to a type, which is, or private. A definition of
+        // another kind is not a field, but its block's object holds it, even
+        // where the block declares no fields.
         let kinded = self.defs[id.0].is_kinded();
-        if self.scopes.current().object && !attached && !private && !kinded {
+        if (self.scopes.current().object || kinded) && !attached && !private {
             let name_span = self.scopes.bindings[binding.0].name_span;
             let (slot, ty) = match checked {
                 Some((body, ty)) => {
@@ -908,7 +909,11 @@ impl Checker<'_> {
             info.current = version;
             info.declared = ty;
             info.read = true;
-            self.add_field(name, binding, name_span);
+            if kinded {
+                self.add_definition(name, binding, name_span);
+            } else {
+                self.add_field(name, binding, name_span);
+            }
         }
     }
 
@@ -2738,11 +2743,12 @@ impl Checker<'_> {
         let ty = ObjectTy::new(listed).with_origins(origins);
         let node = self.add(
             NodeKind::Object(gcsl2_runtime::ir::ObjectNode {
-                keys: Vec::new(),
+                keys: Box::default(),
                 dynamic: Vec::new(),
                 shape: Arc::new(ty.shape()),
                 spreads: Vec::new(),
                 fields: sources,
+                definitions: None,
             }),
             span,
         );
@@ -4667,11 +4673,12 @@ fn pair_object(checker: &mut Checker, slots: &[SlotAt], span: Span) -> gcsl2_run
         .collect();
     checker.add(
         NodeKind::Object(gcsl2_runtime::ir::ObjectNode {
-            keys: Vec::new(),
+            keys: Box::default(),
             dynamic: Vec::new(),
             shape: Arc::new(gcsl2_runtime::Shape::new(names)),
             spreads: Vec::new(),
             fields,
+            definitions: None,
         }),
         span,
     )

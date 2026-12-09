@@ -509,11 +509,12 @@ impl Checker<'_> {
         ));
         let node = self.add(
             NodeKind::Object(ObjectNode {
-                keys: Vec::new(),
+                keys: Box::default(),
                 dynamic: Vec::new(),
                 shape,
                 spreads: Vec::new(),
                 fields: sources,
+                definitions: None,
             }),
             span,
         );

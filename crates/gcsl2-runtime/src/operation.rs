@@ -1469,8 +1469,9 @@ pub(crate) mod tests {
                         ])),
                         spreads: Vec::new(),
                         fields: vec![crate::ir::FieldSource::Slot(SlotRef::local(a))],
-                        keys: Vec::new(),
+                        keys: Box::default(),
                         dynamic: Vec::new(),
+                        definitions: None,
                     }),
                     place(0),
                 )

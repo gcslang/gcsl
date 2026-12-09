@@ -5,13 +5,22 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::identity::parents;
 use crate::ir::{
-    BodyId, Coercion, Dynamic, FieldSource, FragmentId, ListSource, NodeId, NodeKind, Program,
-    Slot, SlotRef,
+    BodyId, Coercion, DefinitionSource, Dynamic, FieldSource, FragmentId, ListSource, NodeId,
+    NodeKind, Program, Slot, SlotRef,
 };
 
 type Body = (FragmentId, BodyId);
 type Node = (Body, NodeId);
 type Input = (Body, Slot);
+
+/// Which part of an object a read takes.
+#[derive(Clone, Copy)]
+enum Part<'k> {
+    /// A field, by its position or its key.
+    Field(Result<u32, &'k crate::Key>),
+    /// A definition of a kind other than `fn`, by its kinded key.
+    Definition(&'k str),
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct Demand {
@@ -220,7 +229,13 @@ impl Walk<'_> {
 
     /// A field of a statically known object's shape. Dynamic entries or
     /// a spread that can replace it are left to the general case.
-    fn field(&mut self, mut at: Node, key: Result<u32, &crate::Key>) -> Option<Input> {
+    fn field(&mut self, at: Node, key: Result<u32, &crate::Key>) -> Option<Input> {
+        self.part(at, Part::Field(key))
+    }
+
+    /// The slot that holds `part` of the object node `at` gives, if it can
+    /// be followed there.
+    fn part(&mut self, mut at: Node, part: Part<'_>) -> Option<Input> {
         let mut seen = HashSet::new();
         while seen.insert(at) {
             let (body, node) = at;
@@ -236,13 +251,31 @@ impl Walk<'_> {
                     at.1 = *node;
                     continue;
                 }
-                NodeKind::Object(object) if object.dynamic.is_empty() => {
-                    let index = match key {
-                        Ok(index) => index as usize,
-                        Err(key) => object.shape.position(key)?,
-                    };
-                    let FieldSource::Slot(slot) = *object.fields.get(index)? else {
-                        return None;
+                NodeKind::Object(object) => {
+                    let slot = match part {
+                        Part::Field(_) if !object.dynamic.is_empty() => return None,
+                        Part::Field(key) => {
+                            let index = match key {
+                                Ok(index) => index as usize,
+                                Err(key) => object.shape.position(key)?,
+                            };
+                            let FieldSource::Slot(slot) = *object.fields.get(index)? else {
+                                return None;
+                            };
+                            slot
+                        }
+                        // The last source of the key, which the others
+                        // give way to.
+                        Part::Definition(key) => match object
+                            .definitions()
+                            .iter()
+                            .rev()
+                            .find(|(own, _)| &**own == key)?
+                            .1
+                        {
+                            DefinitionSource::Slot(slot) => slot,
+                            DefinitionSource::Spread(_) => return None,
+                        },
                     };
                     return Some(self.slot(body, slot));
                 }
@@ -428,6 +461,13 @@ impl Walk<'_> {
             }
             NodeKind::FieldNamed { object, name, .. } => {
                 if let Some(input) = self.field((body, *object), Err(name)) {
+                    self.invoke_slot(input, args);
+                } else {
+                    self.effect.host = true;
+                }
+            }
+            NodeKind::Definition { object, key } => {
+                if let Some(input) = self.part((body, *object), Part::Definition(key)) {
                     self.invoke_slot(input, args);
                 } else {
                     self.effect.host = true;

@@ -633,17 +633,34 @@ pub struct Object(Arc<ObjectData>);
 struct ObjectData {
     shape: Arc<Shape>,
     fields: Box<[Lazy]>,
-    /// The conversion in the program's table that made it, if one did:
-    /// converting it with that one again changes nothing.
-    converted: Option<u32>,
+    /// The conversion in the program's table that made it, or
+    /// [`NOT_CONVERTED`]: converting it with that one again changes
+    /// nothing.
+    converted: u32,
     /// How many recipes deep its fields' kept recipes were the first time
     /// anything asked, or [`UNKNOWN_DEPTH`]: see [`Object::held_depth`].
     held_depth: AtomicU32,
+    /// Its definitions of kinds other than `fn`, by their kinded keys, as
+    /// `test@boots`, if it holds any. They are not fields: nothing that
+    /// reads an object's fields sees them. See [`Object::definition`].
+    /// Boxed twice, so that an object without them is no larger: with the
+    /// conversion held in four bytes, as large as before it held them.
+    definitions: Option<Box<Definitions>>,
 }
+
+/// An object's definitions of kinds other than `fn`, by their kinded keys.
+type Definitions = Box<[(Arc<str>, Lazy)]>;
+
+/// [`ObjectData::converted`] of an object no conversion made.
+const NOT_CONVERTED: u32 = u32::MAX;
 
 impl Drop for ObjectData {
     fn drop(&mut self) {
-        dismantle(std::mem::take(&mut self.fields).into_vec());
+        let mut parts = std::mem::take(&mut self.fields).into_vec();
+        if let Some(definitions) = self.definitions.take() {
+            parts.extend(definitions.into_vec().into_iter().map(|(_, value)| value));
+        }
+        dismantle(parts);
     }
 }
 
@@ -1106,9 +1123,40 @@ impl Object {
         Self(Arc::new(ObjectData {
             shape,
             fields,
-            converted: None,
+            converted: NOT_CONVERTED,
             held_depth: AtomicU32::new(UNKNOWN_DEPTH),
+            definitions: None,
         }))
+    }
+
+    /// The object, holding `definitions` of kinds other than `fn`, by their
+    /// kinded keys, if nothing else holds it yet; an object made just now
+    /// is not held.
+    pub(crate) fn with_definitions(mut self, definitions: Vec<(Arc<str>, Lazy)>) -> Self {
+        if definitions.is_empty() {
+            return self;
+        }
+        let data = Arc::get_mut(&mut self.0).expect("an object given its definitions is new");
+        data.definitions = Some(Box::new(definitions.into_boxed_slice()));
+        self
+    }
+
+    /// Its definitions of kinds other than `fn`, by their kinded keys, in
+    /// the order they were declared. They are not fields.
+    pub(crate) fn definitions(&self) -> &[(Arc<str>, Lazy)] {
+        self.0
+            .definitions
+            .as_deref()
+            .map_or(&[], |definitions| &**definitions)
+    }
+
+    /// Its definition of a kind with key `key`, as `test@boots`, if it has
+    /// one.
+    pub(crate) fn definition(&self, key: &str) -> Option<&Lazy> {
+        self.definitions()
+            .iter()
+            .find(|(own, _)| &**own == key)
+            .map(|(_, value)| value)
     }
 
     /// How many recipes deep its fields' kept recipes are: the deepest of
@@ -1130,14 +1178,15 @@ impl Object {
 
     /// The conversion in the program's table that made it, if one did.
     pub(crate) fn converted(&self) -> Option<u32> {
-        self.0.converted
+        (self.0.converted != NOT_CONVERTED).then_some(self.0.converted)
     }
 
     /// The object, recorded as made by conversion `index` of the program's
     /// table, if nothing else holds it yet.
     pub(crate) fn mark_converted(mut self, index: u32) -> Self {
         if let Some(data) = Arc::get_mut(&mut self.0) {
-            data.converted = Some(index);
+            debug_assert_ne!(index, NOT_CONVERTED, "fewer than 2 ** 32 - 1 conversions");
+            data.converted = index;
         }
         self
     }
@@ -1366,6 +1415,14 @@ mod tests {
                 .map(|n| Lazy::done(Value::from(n)))
                 .collect::<Vec<_>>(),
         )
+    }
+
+    #[test]
+    fn an_object_is_no_larger_for_the_definitions_it_can_hold() {
+        // Its shape, its fields, its conversion and depth, and one pointer
+        // for definitions: with an `Arc`'s two counts, 56 bytes, which the
+        // allocator gives the same chunk as before objects held them.
+        assert_eq!(std::mem::size_of::<ObjectData>(), 40);
     }
 
     #[test]

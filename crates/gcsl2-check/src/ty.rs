@@ -843,6 +843,10 @@ pub struct ObjectTy {
     /// values, as in `{ [String]: Int }`. An object can have any number of
     /// them, so reading one gives an optional value.
     rests: Vec<(Ty, Ty)>,
+    /// The definitions of kinds other than `fn` its objects hold, by their
+    /// kinded keys, as in `test@boots`. They are not fields: no written
+    /// type names one, and fitting does not look at them.
+    definitions: Vec<(Arc<str>, Ty)>,
     /// Where its fields were written, if a checker that records facts made
     /// it.
     origins: Option<Origins>,
@@ -864,6 +868,7 @@ impl PartialEq for ObjectTy {
             && self.spreads == other.spreads
             && self.keyed == other.keyed
             && self.rests == other.rests
+            && self.definitions == other.definitions
     }
 }
 
@@ -871,12 +876,16 @@ impl Eq for ObjectTy {}
 
 impl fmt::Debug for ObjectTy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ObjectTy")
+        let mut debug = f.debug_struct("ObjectTy");
+        debug
             .field("fields", &self.fields)
             .field("spreads", &self.spreads)
             .field("keyed", &self.keyed)
-            .field("rests", &self.rests)
-            .finish()
+            .field("rests", &self.rests);
+        if !self.definitions.is_empty() {
+            debug.field("definitions", &self.definitions);
+        }
+        debug.finish()
     }
 }
 
@@ -924,6 +933,7 @@ impl ObjectTy {
             spreads: Vec::new(),
             keyed: Vec::new(),
             rests: Vec::new(),
+            definitions: Vec::new(),
             origins: None,
         }
     }
@@ -936,6 +946,7 @@ impl ObjectTy {
             spreads,
             keyed: Vec::new(),
             rests: Vec::new(),
+            definitions: Vec::new(),
             origins: None,
         }
     }
@@ -953,20 +964,42 @@ impl ObjectTy {
             spreads,
             keyed,
             rests,
+            definitions: Vec::new(),
             origins: None,
         }
     }
 
     /// This type with `fields` in place of its own, and the same spreads,
-    /// keys, types for other fields and origins.
+    /// keys, types for other fields, definitions and origins.
     pub fn with_fields(&self, fields: Vec<(Arc<str>, Ty)>) -> Self {
         Self {
             fields,
             spreads: self.spreads.clone(),
             keyed: self.keyed.clone(),
             rests: self.rests.clone(),
+            definitions: self.definitions.clone(),
             origins: self.origins.clone(),
         }
+    }
+
+    /// This type, whose objects hold `definitions`, by their kinded keys.
+    pub(crate) fn with_definitions(mut self, definitions: Vec<(Arc<str>, Ty)>) -> Self {
+        self.definitions = definitions;
+        self
+    }
+
+    /// The definitions of other kinds its objects hold, by their kinded
+    /// keys, in order.
+    pub fn definitions(&self) -> &[(Arc<str>, Ty)] {
+        &self.definitions
+    }
+
+    /// The type of the definition whose kinded key is `key`, if its objects
+    /// hold one.
+    pub fn definition(&self, key: &str) -> Option<&Ty> {
+        self.definitions
+            .iter()
+            .find_map(|(listed, ty)| (&**listed == key).then_some(ty))
     }
 
     /// Where its fields were written, if that is known.
@@ -985,8 +1018,12 @@ impl ObjectTy {
         self
     }
 
-    /// This type, made from `from`, with its origins.
-    pub(crate) fn carrying(self, from: &ObjectTy) -> Self {
+    /// This type, made from `from`, with its origins and the definitions
+    /// its objects hold.
+    pub(crate) fn carrying(mut self, from: &ObjectTy) -> Self {
+        if self.definitions.is_empty() {
+            self.definitions.clone_from(&from.definitions);
+        }
         match &from.origins {
             None => self,
             Some(origins) => self.with_origins(Some(origins.clone())),
@@ -1605,7 +1642,23 @@ impl Ty {
                     pairs(&object.rests),
                 )
                 .carrying(object);
-                spread_into(&combined, &Ty::Object(Arc::new(listed)))
+                // The definitions its block declared, which its objects
+                // hold: not those of a spread parameter's value.
+                let definitions: Vec<(Arc<str>, Ty)> = object
+                    .definitions
+                    .iter()
+                    .map(|(key, ty)| (key.clone(), each(ty)))
+                    .collect();
+                let made = spread_into(&combined, &Ty::Object(Arc::new(listed)));
+                if definitions.is_empty() {
+                    return made;
+                }
+                Ty::union(made.members().iter().map(|member| match member {
+                    Ty::Object(made) => Ty::Object(Arc::new(
+                        (**made).clone().with_definitions(definitions.clone()),
+                    )),
+                    other => other.clone(),
+                }))
             }
             Ty::Function(function) => Ty::Function(Arc::new(FnTy {
                 type_params: function.type_params.clone(),
@@ -1682,6 +1735,11 @@ impl Ty {
                     spreads: object.spreads.iter().map(each).collect(),
                     keyed: pairs(&object.keyed),
                     rests: pairs(&object.rests),
+                    definitions: object
+                        .definitions
+                        .iter()
+                        .map(|(key, ty)| (key.clone(), each(ty)))
+                        .collect(),
                     origins: object.origins.clone(),
                 }))
             }
@@ -2029,8 +2087,20 @@ impl Ty {
                 let origins = objects.iter().fold(None, |origins, object| {
                     merge_origins(origins.as_ref(), object.origins.as_ref())
                 });
+                // The definitions every object holds, of the same type.
+                let definitions = first
+                    .definitions
+                    .iter()
+                    .filter(|(key, ty)| {
+                        objects
+                            .iter()
+                            .all(|object| object.definition(key) == Some(ty))
+                    })
+                    .cloned()
+                    .collect();
                 Some(Arc::new(
                     ObjectTy::keyed(first.spreads.clone(), fields, keyed, first.rests.clone())
+                        .with_definitions(definitions)
                         .with_origins(origins),
                 ))
             }
@@ -2309,6 +2379,17 @@ struct Fitting {
 }
 
 impl Fitting {
+    /// Whether an object of type `mine` holds each definition of another
+    /// kind that `theirs` says its objects hold, of a type that fits. No
+    /// written type names one, so this only tells apart the types the
+    /// checker works out.
+    fn definitions_fit(&mut self, mine: &ObjectTy, theirs: &ObjectTy) -> bool {
+        theirs.definitions.iter().all(|(key, theirs)| {
+            mine.definition(key)
+                .is_some_and(|mine| self.fits(&mine.clone(), theirs))
+        })
+    }
+
     /// Whether the fields of an object of type `mine` that `theirs`'s
     /// types for other fields take fit them: those `mine` lists and does
     /// not, and those of its own types for other fields.
@@ -2506,6 +2587,7 @@ impl Fitting {
                         .fields
                         .iter()
                         .all(|(name, _)| mine.field(name).is_some())
+                    && self.definitions_fit(mine, theirs)
             }
             (Ty::Object(mine), Ty::Object(theirs)) => {
                 if self.strict
@@ -2524,7 +2606,10 @@ impl Fitting {
                     mine.keyed_field(key)
                         .is_some_and(|mine| self.fits(&mine.clone(), theirs))
                 });
-                fields_fit && keyed_fit && self.rests_fit(mine, theirs)
+                fields_fit
+                    && keyed_fit
+                    && self.rests_fit(mine, theirs)
+                    && self.definitions_fit(mine, theirs)
             }
             (Ty::Function(mine), Ty::Function(theirs)) => {
                 function_fits(mine, theirs, &mut |a, b| self.fits(a, b))
@@ -2575,6 +2660,10 @@ pub(crate) fn spread_into(base: &Ty, given: &Ty) -> Ty {
             keyed.extend(given.keyed.iter().cloned());
             let mut rests = base.rests.clone();
             rests.extend(given.rests.iter().cloned());
+            // It holds no definitions of other kinds: a spread the checker
+            // types this way, of a type parameter's value or in a written
+            // type, does not copy them while the program runs. A block's
+            // spread of a known object types its definitions itself.
             made.push(Ty::Object(Arc::new(
                 ObjectTy::keyed(spreads, fields, keyed, rests)
                     .with_origins(spread_origins(base, given)),

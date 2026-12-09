@@ -69,13 +69,43 @@ name, joined by `@`: `test@boots`, `test@dev.peios.installerd`. So
 hold `@`, even in backticks, so `test@boots` always means the definition
 `boots` of the kind `test`.
 
-A definition of a kind is not a field of its block's object, so `keys()`,
-`==` and the debug form don't see it:
+## Definitions held by an object
+
+A block's object holds the definitions of kinds the block declares, even
+a block that declares nothing else, and they are read from it with a dot:
 
 ```gcsl
-let suite = { test boots() { 1 }; size = 2 }
-suite    # { size = 2 }
+let suite = { size = 2; test boots() { size + 1 } }
+suite.test@boots()    # 3
 ```
+
+They are not its fields. `keys()`, `values()`, `entries()`, `len()`,
+`for k, v`, `in`, `==`, the debug form and the other object methods don't
+see them, and a written object type, such as `Object`, can't name one:
+
+```gcsl
+suite              # { size = 2 }
+suite.keys()       # ["size"]
+suite == { size = 2 }    # true
+```
+
+A definition declared with `let` is private to its block, and the object
+doesn't hold it.
+
+A spread copies an object's definitions with its fields, and a
+definition reads the fields of the object it is read from, as a function
+in an object does. A later declaration or spread replaces a definition
+with the same name:
+
+```gcsl
+let copy = { ...suite; size = 10 }
+copy.test@boots()      # 11
+let other = { ...suite; test boots() { 0 } }
+other.test@boots()     # 0
+```
+
+`merge` and `mergeDeep` work on fields, so the object they give doesn't
+hold the receiver's definitions.
 
 `fn` is the plain kind, whose definitions are named without it: `fn@boots`
 is an error, with a fix to `boots`.
@@ -179,10 +209,13 @@ A kind is imported as any name is, and keeps its name: `import test from
 lib` lets a file define tests, and `import test as check from lib` is an
 error. A definition of a kind is imported by its kinded name, `import
 test@boots from lib` or `import Toolchain::C@gcc from lib`, which can't
-be renamed either. An `export` shares a
-definition of a kind as a name, never as a field of its directory's
-object. Reading one from an object, as in `lib.test@boots`, is not
-available in this version of GCSL 2: import it instead.
+be renamed either.
+
+A directory's object holds the definitions its files declare, so they
+can also be read through the directory, as in `lib.test@boots()`, or
+copied into an object with `{ ...lib }`. An `export` shares a definition
+of a kind as a name: `util.test@boots()` reads one that `util` exports,
+but `util`'s object doesn't hold it.
 
 See [Functions](~gcsl2/language/functions) for `Thunk` parameters and
 `escaping`.

@@ -1,7 +1,8 @@
 //! Kinds: `defkind`, definitions written with their kind, and `kind@name`.
 //! A kind is a function, and its definitions are declared under their
 //! kinded keys and checked against what the kind's body parameter allows.
-//! Using a definition of a kind, and properties, are not built yet.
+//! A block's object holds its definitions, which are not its fields.
+//! Properties are not built yet.
 
 use std::sync::Arc;
 
@@ -444,8 +445,142 @@ fn a_definition_of_a_kind_imported_from_another_directory() {
 }
 
 #[test]
-fn reading_a_definition_of_a_kind_from_an_object_is_not_built() {
-    insta::assert_snapshot!(failure(&format!("{TEST}let lib = {{}}\nlib.test@boots")));
+fn an_object_holds_the_definitions_its_block_declares() {
+    // Read from the object, and from one whose block declares nothing
+    // else.
+    assert_eq!(
+        value(&format!(
+            "{TEST}let suite = {{ size = 2; test boots() {{ size + 1 }} }}\nlet only = {{ test alone() {{ 7 }} }}\n[suite.test@boots(), only.test@alone(), only.len()]"
+        )),
+        "[3, 7, 0]"
+    );
+}
+
+#[test]
+fn a_spread_copies_definitions_which_read_the_copy() {
+    // A copy's definitions read its own fields, as its functions do; a
+    // declaration after a spread replaces the definition it copied, and a
+    // spread after a declaration replaces it.
+    assert_eq!(
+        value(&format!(
+            "{TEST}let suite = {{ size = 2; test boots() {{ size + 1 }} }}\nlet copy = {{ ...suite; size = 10 }}\nlet later = {{ ...suite; test boots() {{ 100 }} }}\nlet earlier = {{ test boots() {{ 100 }}; ...suite }}\nlet nested = {{ size = 4; inner = {{ ...copy }} }}\n[copy.test@boots(), later.test@boots(), earlier.test@boots(), nested.inner.test@boots()]"
+        )),
+        "[11, 100, 3, 11]"
+    );
+}
+
+#[test]
+fn what_copies_fields_but_not_definitions_gives_an_object_without_them() {
+    // A spread of a type parameter's value, a spread of a list of objects,
+    // `merge` and `mergeDeep` copy fields only, so reading a definition
+    // from what they give is an error, not a fault while it runs.
+    let suite = "let suite = { size = 2; test boots() { size + 1 } }\n";
+    for read in [
+        "fn f<T: Object>(t: T): { ...T; x: Int } { { ...t; x = 1 } }\nf(suite).test@boots()",
+        "{ ...[suite] }.test@boots()",
+        "{}.merge(suite).test@boots()",
+        "suite.mergeDeep({}).test@boots()",
+    ] {
+        let found = messages(&format!("{TEST}{suite}{read}"));
+        assert!(
+            found.len() == 1 && found[0].starts_with("there is no definition `test@boots` in"),
+            "{read}: {found:?}"
+        );
+    }
+    // A block that spreads a type parameter's value holds its own.
+    assert_eq!(
+        value(&format!(
+            "{TEST}{suite}fn h<T: Object>(t: T) {{ {{ ...t; x = 4; test own() {{ x }} }} }}\nh(suite).test@own()"
+        )),
+        "4"
+    );
+}
+
+#[test]
+fn no_operation_on_an_object_sees_its_definitions() {
+    // Each of these gives what it gives for `{ size = 2 }`, which a plain
+    // function in the block would change.
+    let operations = "[suite.keys(), suite.values(), suite.entries(), suite.len(), suite == { size = 2 }, [for k, v in suite { [k, v] }], suite.debugString(), o.keys(), o.len(), o.has(key), key in o, suite.pick(\"size\"), suite.omit(\"size\"), suite.mapValues(v => v), suite.filter((_k, _v) => true), suite.merge({}), { ...o }, suite]";
+    let with = |declaration: &str| {
+        value(&format!(
+            "{TEST}let suite = {{ size = 2; {declaration} }}\nlet o: Object = suite\nlet key: String = \"test@boots\"\n{operations}"
+        ))
+    };
+    let expected = "[[\"size\"], [2], [[\"size\", 2]], 1, true, [[[\"size\", 2]]], \"{{ size = 2 }}\", [\"size\"], 1, false, false, { size = 2 }, {}, { size = 2 }, { size = 2 }, { size = 2 }, { size = 2 }, { size = 2 }]";
+    assert_eq!(with("test boots() { size + 1 }"), expected);
+    // The comparison: a function is a field.
+    assert_ne!(with("fn boots(): Int { size + 1 }"), expected);
+}
+
+#[test]
+fn a_directory_object_holds_its_definitions() {
+    let lib_a = (
+        "/proj/lib/a.gcsl",
+        "defkind test<R>(_name: String, body: () -> R) -> R { body() }\nsize = 1\ntest boots() { size }",
+    );
+    let lib_b = (
+        "/proj/lib/b.gcsl",
+        "test other() { 2 }\nlet test hidden() { 3 }",
+    );
+    let run_main = |main: &str| {
+        run_files(
+            &[
+                ("/proj/mod.gcsl", ""),
+                lib_a,
+                lib_b,
+                ("/proj/main.gcsl", main),
+            ],
+            "/proj/main.gcsl",
+        )
+    };
+    // Read through the import, and through the directory's object as a
+    // value, with the definitions of each of its files. The kind is a
+    // function, and so a field.
+    assert_eq!(
+        run_main("import lib\nlet l = lib\n[lib.test@boots(), l.test@boots(), l.test@other(), l]"),
+        "[1, 1, 2, { test = <fn test>; size = 1 }]"
+    );
+    // A spread of the directory's object copies them, and its definitions
+    // read the copy's fields.
+    assert_eq!(
+        run_main(
+            "import lib\nlet suite = { ...lib; size = 5 }\n[suite.test@boots(), suite.test@other()]"
+        ),
+        "[5, 2]"
+    );
+    // A private one is not held.
+    assert!(
+        run_main("import lib\nlet l = lib\nl.test@hidden()")
+            .contains("there is no definition `test@hidden`")
+    );
+    assert!(run_main("import lib\nlib.test@hidden()").contains("declares no"));
+    // A directory that exports one shares it as a name, but its object does
+    // not hold it.
+    let util = ("/proj/util/a.gcsl", "export test@boots from lib\ny = 2");
+    let through_util = |main: &str| {
+        run_files(
+            &[
+                ("/proj/mod.gcsl", ""),
+                lib_a,
+                lib_b,
+                util,
+                ("/proj/main.gcsl", main),
+            ],
+            "/proj/main.gcsl",
+        )
+    };
+    assert_eq!(through_util("import util\nutil.test@boots()"), "1");
+    assert!(
+        through_util("import util\nlet u = util\nu.test@boots()")
+            .contains("there is no definition `test@boots`")
+    );
+}
+
+#[test]
+fn an_object_without_the_definition_is_reported() {
+    insta::assert_snapshot!(failure(&format!(
+        "{TEST}let suite = {{ size = 2; test boots() {{ 1 }} }}\nsuite.test@bots()"
+    )));
 }
 
 /// An enum, two members, and the kind keyed on it, whose body gives a

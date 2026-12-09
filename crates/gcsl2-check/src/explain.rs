@@ -333,11 +333,12 @@ impl Checker<'_> {
             .collect();
         self.add(
             NodeKind::Object(ObjectNode {
-                keys: Vec::new(),
+                keys: Box::default(),
                 dynamic: Vec::new(),
                 shape: Arc::new(Shape::new(names)),
                 spreads: Vec::new(),
                 fields: sources,
+                definitions: None,
             }),
             span,
         )

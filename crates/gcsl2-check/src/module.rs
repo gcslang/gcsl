@@ -2355,9 +2355,11 @@ impl Checker<'_> {
                 (binding.name.clone(), binding.name_span)
             };
             // A definition of a kind, named by its kinded key, is shared as
-            // a name, and is not a field. So is a generic function, which
-            // can only be called, or given its types, and so cannot be a
-            // value: as most kinds are.
+            // a name, and the object does not hold it: read through the
+            // object, it would be bound to it, not to the object of the
+            // directory that declares it, whose fields it reads. So is a
+            // generic function, which can only be called, or given its
+            // types, and so cannot be a value: as most kinds are.
             if name.contains('@') || self.exports_generic_function(id) {
                 continue;
             }

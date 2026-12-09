@@ -24,7 +24,7 @@ use gcsl2_diagnostics::{Diagnostic, Span, TextRange};
 use gcsl2_runtime::Value;
 use gcsl2_runtime::ir::NodeKind;
 use gcsl2_syntax::SyntaxToken;
-use gcsl2_syntax::ast::{FnDef, KindHead, KindedName, kinded_key};
+use gcsl2_syntax::ast::{FnDef, KindHead, KindedField, KindedName, kinded_key};
 use gcsl2_syntax::name;
 
 use crate::block::BindingId;
@@ -648,5 +648,71 @@ impl Checker<'_> {
             return typed;
         }
         self.read_binding(id, Some(found), &key, span)
+    }
+
+    /// `lib.test@boots`: a definition of a kind that an object holds, which
+    /// is not one of its fields. A directory an import bound gives it as it
+    /// gives its names.
+    pub(crate) fn kinded_field(&mut self, expr: &KindedField) -> Typed {
+        let span = self.span(expr.syntax());
+        let Some(object_expr) = expr.object() else {
+            return Typed::ERROR;
+        };
+        let (Some(kind), Some(name)) = (expr.kind().and_then(|kind| kind.text()), expr.name())
+        else {
+            self.expr(&object_expr);
+            return Typed::ERROR;
+        };
+        let key = kinded_key(&kind, &name);
+        if let Some(unit) = self.imported_unit(&object_expr) {
+            return self.unit_member(unit, &key, span);
+        }
+        let object = self.expr(&object_expr);
+        if object.ty == Ty::Error {
+            return Typed::ERROR;
+        }
+        let held = object.ty.as_object();
+        let Some(ty) = held
+            .as_ref()
+            .and_then(|held| held.definition(&key))
+            .cloned()
+        else {
+            let mut diagnostic = Diagnostic::error(
+                format!(
+                    "there is no definition `{key}` in {}",
+                    object.ty.with_article()
+                ),
+                span,
+            )
+            .with_note(
+                "an object holds the definitions of other kinds that its block declares or spreads",
+            );
+            let known: Vec<Arc<str>> = held.map_or_else(Vec::new, |held| {
+                held.definitions()
+                    .iter()
+                    .map(|(key, _)| key.clone())
+                    .collect()
+            });
+            if let Some(similar) = similar(&key, known.iter().map(|other| &**other)) {
+                diagnostic = diagnostic.with_possible_suggestion(
+                    format!("a definition with a similar name exists: `{similar}`"),
+                    span,
+                    format!("{}.{similar}", object_expr.syntax().text()),
+                );
+            }
+            self.report(diagnostic);
+            return Typed::ERROR;
+        };
+        let Some(node) = object.node else {
+            return Typed { node: None, ty };
+        };
+        let node = self.add(
+            NodeKind::Definition {
+                object: node,
+                key: key.into(),
+            },
+            span,
+        );
+        Typed::new(node, ty)
     }
 }
