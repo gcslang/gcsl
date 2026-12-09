@@ -512,6 +512,17 @@ if copied.area is (): Int { copied.area() } else { 0 }",
     )]);
 }
 
+/// A lambda that changes its caller's bindings is refused by a method
+/// that keeps it, named as it was called.
+#[test]
+fn a_lambda_that_changes_bindings_given_to_map_values() {
+    insta::assert_snapshot!(failure(
+        "let mut n = 0
+let m = { a = 1 }.mapValues(v => { n := n + 1; v })
+[m, n]"
+    ));
+}
+
 /// The types of the objects the methods make.
 #[test]
 fn making_an_object_types() {

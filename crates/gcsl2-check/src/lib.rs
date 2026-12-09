@@ -1924,6 +1924,7 @@ impl Checker<'_> {
             callee_binding: None,
             operation_used: None,
             callee_operation: None,
+            callee_shown: None,
             steps: Vec::new(),
             last_step: None,
             mentions: HashMap::new(),
@@ -2182,6 +2183,7 @@ impl Checker<'_> {
             callee_binding: None,
             operation_used: None,
             callee_operation: None,
+            callee_shown: None,
             steps: Vec::new(),
             last_step: None,
             mentions: HashMap::new(),
@@ -2663,6 +2665,9 @@ pub(crate) struct Checker<'a> {
     /// What provides a call's callee, if it is an `extern fn`: a host's
     /// operation, or a primitive of the runtime.
     callee_operation: Option<operation::Provider>,
+    /// That callee's name, as it is written at the call, for a refusal of
+    /// what it is given.
+    callee_shown: Option<String>,
     /// The stretches of code whose steps are being gathered, innermost
     /// last: see [`steps`].
     steps: Vec<steps::StepScope>,

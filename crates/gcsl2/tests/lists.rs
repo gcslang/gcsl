@@ -391,10 +391,7 @@ fn a_lambda_that_changes_bindings_cannot_be_given_to_filter_or_map() {
     let shown = failure(
         "let mut seen = 0\nlet big = [1, 2, 3].filter(x => { seen += 1; x > 2 })\n[big.first(), seen]",
     );
-    assert!(
-        shown.contains("cannot be given to a method that makes a lazy list"),
-        "{shown}"
-    );
+    assert!(shown.contains("cannot be given to `filter`"), "{shown}");
     let shown = failure("let big = [1, 2, 3].map(x => print(x))\nbig");
     assert!(shown.contains("an unordered callable is wanted"), "{shown}");
 }

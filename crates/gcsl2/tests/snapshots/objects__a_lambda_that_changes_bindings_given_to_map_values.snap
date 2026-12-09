@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/objects.rs
+expression: "failure(\"let mut n = 0\nlet m = { a = 1 }.mapValues(v => { n := n + 1; v })\n[m, n]\")"
+---
+error: a lambda that changes its caller's bindings cannot be given to `mapValues`
+  ╭▸ input:2:29
+  │
+2 │ let m = { a = 1 }.mapValues(v => { n := n + 1; v })
+  │                             ━━━━━━━━━━━━━━━━━━━━━━ this changes `n`
+  │
+  ╰ note: `mapValues` keeps the lambda and calls it when what it makes is needed, so what the lambda changes could not come back
