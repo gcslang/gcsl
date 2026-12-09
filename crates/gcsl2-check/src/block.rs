@@ -1633,9 +1633,22 @@ impl Checker<'_> {
         // binding: `let x = x + 1` uses the `x` from before.
         let declaring = binding.name().and_then(|name| name.text()).map(Arc::from);
         let outer = std::mem::replace(&mut self.declaring, declaring);
+        // A field whose value is a function of the block named alone, as
+        // `g = boots` beside `fn boots`, is one of the block's functions,
+        // which a spread of its object copies to read the copy's fields.
+        let outer_bindable = self.bindable_ok;
+        if binding.let_token().is_none()
+            && let Some(Expr::Name(name)) = binding
+                .value()
+                .map(|value| crate::function::unparenthesized(&value))
+        {
+            let scope = self.scopes.scopes.len() - 1;
+            self.bindable_ok = Some((name.syntax().text_range(), Some(scope)));
+        }
         let value = binding
             .value()
             .map_or(Typed::ERROR, |value| self.expr(&value));
+        self.bindable_ok = outer_bindable;
         self.declaring = outer;
         let (Some(name_node), Some(value_expr)) = (binding.name(), binding.value()) else {
             return;
@@ -3072,7 +3085,20 @@ impl Checker<'_> {
             // where each call decides it, is wrong, so what uses it is not
             // reported. On trial, it is read, so that its use is noted.
             Some(_) if ty == Ty::Error && self.probe.is_none() => Typed { node: None, ty },
-            Some(slot) => Typed::new(self.narrowed_load(id, &ty, slot, span), ty),
+            Some(slot) => {
+                let mut node = self.narrowed_load(id, &ty, slot, span);
+                // A field that holds a function, as `g = boots` does, read
+                // by name anywhere but as another field of its own block:
+                // kept to its own block's fields, as the function is when
+                // named itself.
+                if !self.scopes.bindings[id.0].local
+                    && matches!(ty.unfold(), Ty::Function(_))
+                    && !self.stays_bindable(span, found, name, id)
+                {
+                    node = self.add(NodeKind::KeepOwn(node), span);
+                }
+                Typed::new(node, ty)
+            }
             None => Typed { node: None, ty },
         }
     }

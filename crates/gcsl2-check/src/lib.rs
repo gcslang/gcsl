@@ -2259,6 +2259,7 @@ impl Checker<'_> {
             extern_uses: Vec::new(),
             prechecked: Vec::new(),
             generic_ok: None,
+            bindable_ok: None,
             implicit_scope: None,
             reported_clashes: Vec::new(),
             rt_defs: layered::Layered::default(),
@@ -2518,6 +2519,7 @@ impl Checker<'_> {
                 .collect(),
             prechecked: Vec::new(),
             generic_ok: None,
+            bindable_ok: None,
             implicit_scope: None,
             reported_clashes: Vec::new(),
             // Its own builder's table of types starts empty.
@@ -2930,6 +2932,13 @@ pub(crate) struct Checker<'a> {
     /// Where a generic definition is named where it may be: as what a call
     /// calls, or given its type arguments.
     generic_ok: Option<gcsl2_diagnostics::TextRange>,
+    /// Where a function in an object is named so that it stays one a read
+    /// through an object binds: as what a call calls, with no scope, or as
+    /// the whole value of a field of the block whose scope is given, which
+    /// is a function's own only if it is declared in that block, as `g =
+    /// boots` beside `fn boots`. Named anywhere else, it is kept to its own
+    /// block's fields: see [`function::Checker::def_ref`].
+    bindable_ok: Option<(gcsl2_diagnostics::TextRange, Option<usize>)>,
     /// The type of the value a `match` or `is` tests, while its types are
     /// worked out: where a member of an implicit enum that is not declared
     /// is found.

@@ -540,6 +540,7 @@ pub(crate) struct Suspended {
     call_only_ok: Option<gcsl2_diagnostics::TextRange>,
     prechecked: Vec<(gcsl2_diagnostics::TextRange, Typed)>,
     generic_ok: Option<gcsl2_diagnostics::TextRange>,
+    bindable_ok: Option<(gcsl2_diagnostics::TextRange, Option<usize>)>,
     implicit_scope: Option<crate::Ty>,
     in_prelude: bool,
     file_scope: usize,
@@ -972,6 +973,7 @@ impl Checker<'_> {
             call_only_ok: self.call_only_ok.take(),
             prechecked: std::mem::take(&mut self.prechecked),
             generic_ok: self.generic_ok.take(),
+            bindable_ok: self.bindable_ok.take(),
             implicit_scope: self.implicit_scope.take(),
             in_prelude: std::mem::take(&mut self.in_prelude),
             file_scope: self.file_scope,
@@ -1001,6 +1003,7 @@ impl Checker<'_> {
         self.call_only_ok = suspended.call_only_ok;
         self.prechecked = suspended.prechecked;
         self.generic_ok = suspended.generic_ok;
+        self.bindable_ok = suspended.bindable_ok;
         self.implicit_scope = suspended.implicit_scope;
         self.in_prelude = suspended.in_prelude;
         self.file_scope = suspended.file_scope;
@@ -2256,8 +2259,9 @@ impl Checker<'_> {
 
     /// Name `name` of unit `unit`, read where it is written, at `span`.
     ///
-    /// A function the unit declares is kept to its own fields: as a read
-    /// through the unit's object binds it to that object, so that put in
+    /// A function the unit declares is kept to its own fields, as one named
+    /// anywhere but as a field of its own block is
+    /// ([`def_ref`](crate::function::Checker::def_ref)): so that put in
     /// another object, as an `export` of it puts it in the exporting
     /// unit's, it still reads the fields of the unit that declares it, not
     /// those of the object it is read through.
@@ -2265,16 +2269,7 @@ impl Checker<'_> {
         match self.unit_binding(unit, name, true) {
             Some(target) => match self.imported.get(&target).cloned() {
                 Some(imported) => self.imported_value(imported, span),
-                None => {
-                    let typed = self.read_binding(target, None, name, span);
-                    match typed.node {
-                        Some(node) if self.scopes.bindings[target.0].def.is_some() => {
-                            let kept = gcsl2_runtime::ir::NodeKind::KeepOwn(node);
-                            Typed::new(self.add(kept, span), typed.ty)
-                        }
-                        _ => typed,
-                    }
-                }
+                None => self.read_binding(target, None, name, span),
             },
             None => {
                 let shown = crate::expr::quoted(name);
