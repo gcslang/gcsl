@@ -636,6 +636,9 @@ struct ObjectData {
     /// The conversion in the program's table that made it, if one did:
     /// converting it with that one again changes nothing.
     converted: Option<u32>,
+    /// How many recipes deep its fields' kept recipes were the first time
+    /// anything asked, or [`UNKNOWN_DEPTH`]: see [`Object::held_depth`].
+    held_depth: AtomicU32,
 }
 
 impl Drop for ObjectData {
@@ -717,11 +720,10 @@ struct ListData {
     known: Known,
     /// The items after `known`, if they are not known yet.
     rest: Option<Box<Rest>>,
-    /// For a list whose slots views share, how many recipes deep its
-    /// items' kept recipes were when a view first asked, or
-    /// [`UNKNOWN_DEPTH`]: so that a view, of which `next()` makes one for
-    /// each item, does not count its items again. See
-    /// [`List::held_depth`].
+    /// How many recipes deep its own items' kept recipes were when it or a
+    /// view of it was first asked, or [`UNKNOWN_DEPTH`]: so that neither a
+    /// view, of which `next()` makes one for each item, nor the list handed
+    /// on again, counts its items again. See [`List::held_depth`].
     viewed_depth: AtomicU32,
 }
 
@@ -736,7 +738,8 @@ struct Rest {
     whole: OnceLock<List>,
 }
 
-/// What [`ListData::viewed_depth`] holds until a view asks.
+/// What [`ListData::viewed_depth`] and [`ObjectData::held_depth`] hold
+/// until anything asks.
 const UNKNOWN_DEPTH: u32 = u32::MAX;
 
 /// The deepest of the depths of `items`' kept recipes.
@@ -942,23 +945,15 @@ impl List {
     }
 
     /// How many recipes deep its items' kept recipes are: the deepest of
-    /// their depths. A view gives its base's, as the base's items were
-    /// when a view first asked, which counts items the view does not hold:
-    /// an approximation on the side of finding fingerprints sooner, as
-    /// [`crate::value_identity`] allows.
+    /// their depths, as they were the first time anything asked, so that a
+    /// long list handed on many times is counted once. A view gives its
+    /// base's, which counts items the view does not hold: an
+    /// approximation on the side of finding fingerprints sooner, as
+    /// [`crate::value_identity`] allows. An item computed after the first
+    /// ask may be deeper than counted: it holds its own depth, which
+    /// bounds what it keeps. A step that finds a rest, and holds the list
+    /// it reads, counts it so, as each rest it makes holds the same list.
     pub(crate) fn held_depth(&self) -> u32 {
-        let known = match &self.0.known {
-            Known::Own(items) => deepest(items),
-            Known::View { base, .. } => base.viewed_depth(),
-        };
-        known.max(self.rest().map_or(0, Lazy::depth))
-    }
-
-    /// How many recipes deep its items' kept recipes are, as a view of it
-    /// counts them: its slots once, when first asked. A step that finds a
-    /// rest, and holds the list it reads, counts it so, as each rest it
-    /// makes holds the same list.
-    pub(crate) fn shared_depth(&self) -> u32 {
         let known = match &self.0.known {
             Known::Own(_) => self.viewed_depth(),
             Known::View { base, .. } => base.viewed_depth(),
@@ -1112,7 +1107,25 @@ impl Object {
             shape,
             fields,
             converted: None,
+            held_depth: AtomicU32::new(UNKNOWN_DEPTH),
         }))
+    }
+
+    /// How many recipes deep its fields' kept recipes are: the deepest of
+    /// their depths, as they were the first time anything asked, so that a
+    /// large object handed on many times is counted once, as a list is. A
+    /// field computed after the first ask may be deeper than counted: it
+    /// holds its own depth, which bounds what it keeps.
+    pub(crate) fn held_depth(&self) -> u32 {
+        let held = &self.0.held_depth;
+        match held.load(Ordering::Relaxed) {
+            UNKNOWN_DEPTH => {
+                let depth = deepest(&self.0.fields).min(UNKNOWN_DEPTH - 1);
+                held.store(depth, Ordering::Relaxed);
+                depth
+            }
+            depth => depth,
+        }
     }
 
     /// The conversion in the program's table that made it, if one did.
@@ -1438,5 +1451,26 @@ mod tests {
             list.0.viewed_depth.load(Ordering::Relaxed),
             view.held_depth()
         );
+    }
+
+    #[test]
+    fn a_list_and_an_object_count_their_depth_once() {
+        // Handed on, a large value is not counted again each time: an
+        // item made deeper afterwards does not change what it gives.
+        let items: Vec<Lazy> = (0..3).map(|n| Lazy::done(Value::from(n))).collect();
+        items[1].set_depth(5);
+        let list = List::new(items.clone());
+        assert_eq!(list.held_depth(), 5);
+        items[2].set_depth(9);
+        assert_eq!(list.held_depth(), 5);
+
+        let Value::Object(object) = Value::object([("a", Value::from(1)), ("b", Value::from(2))])
+        else {
+            panic!("an object")
+        };
+        object.fields()[0].set_depth(5);
+        assert_eq!(object.held_depth(), 5);
+        object.fields()[1].set_depth(9);
+        assert_eq!(object.held_depth(), 5);
     }
 }
