@@ -8,12 +8,23 @@
 //! diagnostics. See "Preparing the prelude when `gcsl2` is built" in
 //! `docs/design/prelude-and-statements.md`.
 //!
+//! Beside them, in a file ending `.names.rs`, what the loader decides by
+//! whether a program loads the file: the names it declares publicly, the
+//! names it reads, and whether it declares an `impl` or imports anything,
+//! as a `PreludeNames`, found from the same tree, so that a process need
+//! not parse and walk the library's files to decide which it loads. See
+//! "Loading the prelude's method files" in the same document.
+//!
 //! Cargo runs this again when a file of the prelude changes, and when
 //! `gcsl2-syntax` does, since this is built with it.
 
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use gcsl2_diagnostics::FileId;
+use gcsl2_syntax::ast::{Import, Stmt};
+use gcsl2_syntax::{Parse, SyntaxKind};
 
 fn main() {
     println!("cargo::rerun-if-changed=src/prelude.gcsl");
@@ -52,8 +63,73 @@ fn prepare(path: &Path, out: &Path) {
     let name = path.file_name().expect("a file has a name");
     let mut tree = name.to_owned();
     tree.push(".tree");
+    let mut names = name.to_owned();
+    names.push(".names.rs");
     write(&out.join(name), text.as_bytes());
     write(&out.join(tree), &prepared);
+    write(&out.join(names), names_of(&parse).as_bytes());
+}
+
+/// What `parse`, a file of the prelude, declares and reads, as Rust: a
+/// `PreludeNames`. A file that does not parse cleanly is parsed the same
+/// way when it is used, so what is found here is what would be found then.
+fn names_of(parse: &Parse) -> String {
+    // The names its top-level statements declare publicly: as
+    // `gcsl2_check::prelude_declarations` finds them, which a test of the
+    // crate compares with these.
+    let public: BTreeSet<String> = parse
+        .root()
+        .statements()
+        .filter_map(|statement| {
+            let name = match &statement {
+                Stmt::Binding(binding) if binding.let_token().is_none() => match binding.prefix() {
+                    Some(prefix) => prefix.names().first()?.clone(),
+                    None => binding.name()?,
+                },
+                Stmt::FnDef(def) if def.let_token().is_none() => match def.prefix() {
+                    Some(prefix) => prefix.names().first()?.clone(),
+                    None => def.name()?,
+                },
+                Stmt::TypeDecl(decl) if decl.let_token().is_none() => match decl.prefix() {
+                    Some(prefix) => prefix.names().first()?.clone(),
+                    None => decl.names().first()?.clone(),
+                },
+                _ => return None,
+            };
+            name.text()
+        })
+        .collect();
+    // Every name it reads, wherever it is.
+    let reads: BTreeSet<String> = parse
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == SyntaxKind::NameRef)
+        .filter_map(|node| {
+            let token = node.first_token()?;
+            gcsl2_syntax::name::text(token.kind(), token.text())
+                .ok()
+                .map(str::to_owned)
+        })
+        .collect();
+    let declares_impl = parse
+        .syntax()
+        .children()
+        .any(|node| node.kind() == SyntaxKind::ImplDecl);
+    let imports = parse
+        .syntax()
+        .descendants()
+        .any(|node| Import::cast(node).is_some());
+    let list = |names: &BTreeSet<String>| {
+        names.iter().fold(String::new(), |mut list, name| {
+            write!(list, "{name:?}, ").expect("writing to a string cannot fail");
+            list
+        })
+    };
+    format!(
+        "PreludeNames {{ public: &[{}], reads: &[{}], declares_impl: {declares_impl}, imports: {imports} }}\n",
+        list(&public),
+        list(&reads),
+    )
 }
 
 fn write(path: &Path, bytes: &[u8]) {

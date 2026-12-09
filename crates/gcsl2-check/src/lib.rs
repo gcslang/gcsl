@@ -121,6 +121,24 @@ pub struct PreludeFile {
     /// Its tree, as [`gcsl2_syntax::prepared::prepare`] writes it, or
     /// nothing if its text did not parse cleanly.
     prepared: &'static [u8],
+    /// What it declares and reads, found from the same tree.
+    pub names: PreludeNames,
+}
+
+/// What a file of the prelude declares and reads, found when `gcsl2` was
+/// built from the tree its text parses to: what a loader decides by
+/// whether a program loads the file, without parsing it. See `build.rs`.
+#[derive(Clone, Copy, Debug)]
+pub struct PreludeNames {
+    /// The names it declares publicly, as [`prelude_declarations`] finds
+    /// them, in order.
+    pub public: &'static [&'static str],
+    /// Every name it reads, after a dot or not, in order.
+    pub reads: &'static [&'static str],
+    /// Whether it declares an `impl` at its top level.
+    pub declares_impl: bool,
+    /// Whether it has an `import`.
+    pub imports: bool,
 }
 
 impl PreludeFile {
@@ -136,14 +154,15 @@ impl PreludeFile {
     }
 }
 
-/// The file `$name` of the prelude, with its tree, both as the build
-/// script wrote them.
+/// The file `$name` of the prelude, with its tree and its names, all as the
+/// build script wrote them.
 macro_rules! prelude_file {
     ($name:literal) => {
         PreludeFile {
             name: $name,
             text: include_str!(concat!(env!("OUT_DIR"), "/prelude/", $name)),
             prepared: include_bytes!(concat!(env!("OUT_DIR"), "/prelude/", $name, ".tree")),
+            names: include!(concat!(env!("OUT_DIR"), "/prelude/", $name, ".names.rs")),
         }
     };
 }
@@ -190,6 +209,70 @@ fn each_file_of_the_prelude_is_prepared_as_its_text_parses() {
         Some(PRELUDE),
         "the prelude is the file's text"
     );
+}
+
+/// The names the build script found for each file of the prelude are what
+/// its text, parsed, declares and reads.
+#[cfg(test)]
+#[test]
+fn each_file_of_the_prelude_has_the_names_its_text_declares_and_reads() {
+    use gcsl2_syntax::SyntaxKind;
+    use std::collections::BTreeSet;
+    for prelude in std::iter::once(&PRELUDE_FILE).chain(PRELUDE_LIBRARY) {
+        let file = FileId::from_index(0);
+        let parse = gcsl2_syntax::parse(file, prelude.text);
+        let declared = prelude_declarations(&[(file, &parse)]);
+        let public: BTreeSet<&str> = declared.public_names().map(|name| &**name).collect();
+        let reads: BTreeSet<String> = parse
+            .syntax()
+            .descendants()
+            .filter(|node| node.kind() == SyntaxKind::NameRef)
+            .filter_map(|node| {
+                let token = node.first_token()?;
+                gcsl2_syntax::name::text(token.kind(), token.text())
+                    .ok()
+                    .map(str::to_owned)
+            })
+            .collect();
+        let declares_impl = parse
+            .syntax()
+            .children()
+            .any(|node| node.kind() == SyntaxKind::ImplDecl);
+        let imports = parse
+            .syntax()
+            .descendants()
+            .any(|node| gcsl2_syntax::ast::Import::cast(node).is_some());
+        let names = prelude.names;
+        assert_eq!(
+            names.public.iter().copied().collect::<BTreeSet<_>>(),
+            public,
+            "{}",
+            prelude.name
+        );
+        assert_eq!(
+            names
+                .reads
+                .iter()
+                .map(|&name| name.to_owned())
+                .collect::<BTreeSet<_>>(),
+            reads,
+            "{}",
+            prelude.name
+        );
+        assert_eq!(names.declares_impl, declares_impl, "{}", prelude.name);
+        assert_eq!(names.imports, imports, "{}", prelude.name);
+    }
+    // What decides what a program loads: the always-loaded files declare
+    // `impl`s, and only `print.gcsl` imports.
+    let file = |name: &str| {
+        PRELUDE_LIBRARY
+            .iter()
+            .find(|prelude| prelude.name == name)
+            .expect("the library has the file")
+            .names
+    };
+    assert!(file("iterable.gcsl").declares_impl && !file("iterable.gcsl").imports);
+    assert!(file("print.gcsl").imports && file("print.gcsl").public.contains(&"print"));
 }
 
 #[cfg(test)]
