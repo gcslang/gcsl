@@ -75,6 +75,8 @@ pub enum Ty {
     Tuple(Arc<[Ty]>),
     /// Ranges of integers, as in `0..10`.
     Range,
+    /// Runs of bytes: the type `extern "builtin" type Bytes` declares.
+    Bytes,
     /// Objects with at least these fields.
     Object(Arc<ObjectTy>),
     /// Callables.
@@ -1102,7 +1104,10 @@ pub(crate) fn field_name(name: &Arc<str>) -> FieldName {
 
 /// The type of a callable: its parameters, its result, and whether it is
 /// ordered, and, for a generic definition, its type parameters.
-#[derive(Clone, PartialEq, Eq, Debug)]
+///
+/// Two callable types are equal whether or not either was written
+/// `Thunk<R>`: see [`FnTy::thunk`].
+#[derive(Clone, Debug)]
 pub struct FnTy {
     /// The type parameters, which each call gives types.
     pub type_params: Vec<Arc<TypeVar>>,
@@ -1118,7 +1123,24 @@ pub struct FnTy {
     /// type throws what its argument throws, and any other value of it can
     /// throw anything.
     pub throws: Option<Arc<Throws>>,
+    /// Whether it was written `Thunk<R>`, which means `(): R`. It is the
+    /// same type as `(): R` in every way but one: an argument given to a
+    /// parameter of it is wrapped, not evaluated, unless it is a thunk
+    /// already. See [`crate::function`].
+    pub thunk: bool,
 }
+
+impl PartialEq for FnTy {
+    fn eq(&self, other: &Self) -> bool {
+        self.type_params == other.type_params
+            && self.params == other.params
+            && self.result == other.result
+            && self.ordered == other.ordered
+            && self.throws == other.throws
+    }
+}
+
+impl Eq for FnTy {}
 
 /// What a call of a callable can throw.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -1202,6 +1224,28 @@ pub(crate) fn parameter_allows_position(index: usize, default: bool, rest: bool)
 }
 
 impl FnTy {
+    /// `Thunk<R>`, where `result` is `R`: `(): R`, written as a thunk.
+    pub(crate) fn thunk(result: Ty) -> Self {
+        Self {
+            type_params: Vec::new(),
+            params: Vec::new(),
+            result,
+            ordered: false,
+            throws: None,
+            thunk: true,
+        }
+    }
+
+    /// Whether it is `Thunk<R>` as written: written so, and still what
+    /// that means.
+    pub(crate) fn is_written_thunk(&self) -> bool {
+        self.thunk
+            && self.type_params.is_empty()
+            && self.params.is_empty()
+            && !self.ordered
+            && self.throws.is_none()
+    }
+
     /// Whether a callable of this type can be used where one of type
     /// `other` is expected. Parameters fit the other way round: every
     /// argument the other takes must fit this one's parameter. This one
@@ -1568,14 +1612,26 @@ impl Ty {
                 params: function
                     .params
                     .iter()
-                    .map(|param| ParamTy {
-                        ty: each(&param.ty),
-                        ..param.clone()
+                    .map(|param| {
+                        let ty = each(&param.ty);
+                        // A parameter written as a type parameter is given
+                        // its argument as a value, whatever it stands for:
+                        // a callable it stands for is not call-only, so a
+                        // lambda given for it takes no state.
+                        let escaping = param.escaping
+                            || (!matches!(param.ty, Ty::Function(_))
+                                && matches!(ty, Ty::Function(_)));
+                        ParamTy {
+                            ty,
+                            escaping,
+                            ..param.clone()
+                        }
                     })
                     .collect(),
                 result: each(&function.result),
                 ordered: function.ordered,
                 throws: function.throws.clone(),
+                thunk: function.thunk,
             })),
             Ty::Union(members) => Ty::written_union(members.iter().map(each)),
             Ty::Named(named) if !named.args.is_empty() => Ty::Named(Arc::new(NamedTy::new(
@@ -1647,6 +1703,7 @@ impl Ty {
                         params: throws.params.clone(),
                     })
                 }),
+                thunk: function.thunk,
             })),
             Ty::Type(inner) => Ty::Type(Arc::new(each(inner))),
             Ty::Exact(inner) => Ty::Exact(Arc::new(each(inner))),
@@ -1816,6 +1873,22 @@ impl Ty {
             assumed: Vec::new(),
         }
         .fits(self, other)
+    }
+
+    /// The type with its literal types widened to their bases, keeping its
+    /// tuples, as a type worked out from a value is when something is to be
+    /// given to it: `1 | 2` becomes `Int`, and `[1, "a"]` becomes
+    /// `[Int, String]`. An object is widened as [`widen`](Self::widen)
+    /// widens it.
+    pub(crate) fn widen_literals(&self) -> Ty {
+        match self {
+            Ty::Literal(literal) => literal.base(),
+            Ty::List(element) => Ty::List(Arc::new(element.widen_literals())),
+            Ty::Tuple(items) => Ty::Tuple(items.iter().map(Ty::widen_literals).collect()),
+            Ty::Union(members) => Ty::union(members.iter().map(Ty::widen_literals)),
+            Ty::Object(_) => self.widen(),
+            _ => self.clone(),
+        }
     }
 
     /// The type with its literal types widened to their bases, as a value
@@ -2173,6 +2246,7 @@ impl Ty {
                 Ty::Literal(literal) => TypeTest::Literal(literal.value()),
                 Ty::List(_) | Ty::Tuple(_) => TypeTest::List,
                 Ty::Range => TypeTest::Range,
+                Ty::Bytes => TypeTest::Bytes,
                 Ty::Object(_) => TypeTest::Object,
                 Ty::Function(function) => TypeTest::Callable(Arc::new(function.shape())),
                 Ty::Lambda(lambda) => TypeTest::Callable(lambda.shape.clone()),
@@ -2201,6 +2275,7 @@ impl Ty {
             Ty::Literal(literal) => literal.base().with_article(),
             Ty::List(_) | Ty::Tuple(_) => format!("a list, `{self}`"),
             Ty::Range => "a range".to_owned(),
+            Ty::Bytes => "`Bytes`".to_owned(),
             Ty::Object(_) => format!("an object, `{self}`"),
             Ty::Function(_) => format!("a function, `{self}`"),
             Ty::Lambda(_) => format!("a lambda checked at each call, `{self}`"),
@@ -2867,6 +2942,7 @@ impl fmt::Display for Ty {
             Ty::Type(inner) => write!(f, "Type<{inner}>"),
             Ty::Exact(inner) => write!(f, "typeof {inner}"),
             Ty::Range => f.write_str("Range"),
+            Ty::Bytes => f.write_str("Bytes"),
             Ty::Never => f.write_str("Never"),
             Ty::Error => f.write_str("{error}"),
             Ty::Union(members) => {
@@ -2972,6 +3048,11 @@ fn write_args(f: &mut fmt::Formatter<'_>, args: &[Ty]) -> fmt::Result {
 
 impl fmt::Display for FnTy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // A thunk is shown as it was written, unless what was found about
+        // it since cannot be.
+        if self.is_written_thunk() {
+            return write!(f, "Thunk<{}>", self.result);
+        }
         if !self.type_params.is_empty() {
             f.write_str("<")?;
             for (index, param) in self.type_params.iter().enumerate() {
@@ -3233,6 +3314,7 @@ mod tests {
             result,
             ordered,
             throws: None,
+            thunk: false,
         }))
     }
 

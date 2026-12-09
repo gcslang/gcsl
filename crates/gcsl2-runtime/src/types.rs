@@ -54,6 +54,10 @@ pub enum RtType {
     None,
     /// Ranges of integers.
     Range,
+    /// `Bytes`, a type the runtime provides: see [`BuiltinType`].
+    ///
+    /// [`BuiltinType`]: crate::BuiltinType
+    Bytes,
     /// One value: an integer, a string or a boolean, without a mark.
     Literal(Value),
     /// Lists whose items are of the type.
@@ -252,6 +256,7 @@ impl RtType {
             | RtType::String
             | RtType::None
             | RtType::Range
+            | RtType::Bytes
             | RtType::Literal(_)
             | RtType::Param(_) => self.clone(),
         }
@@ -290,7 +295,8 @@ impl RtType {
             | (T::Bool, T::Bool)
             | (T::String, T::String)
             | (T::None, T::None)
-            | (T::Range, T::Range) => true,
+            | (T::Range, T::Range)
+            | (T::Bytes, T::Bytes) => true,
             (T::Literal(mine), T::Literal(theirs)) => crate::eval::values_equal(mine, theirs),
             (T::List(mine), T::List(theirs))
             | (T::StringMap(mine), T::StringMap(theirs))
@@ -510,7 +516,8 @@ impl Fitting<'_> {
             | (T::Bool, T::Bool)
             | (T::String, T::String)
             | (T::None, T::None)
-            | (T::Range, T::Range) => true,
+            | (T::Range, T::Range)
+            | (T::Bytes, T::Bytes) => true,
             _ => false,
         }
     }
@@ -533,6 +540,7 @@ impl fmt::Display for RtType {
             RtType::String => f.write_str("String"),
             RtType::None => f.write_str("None"),
             RtType::Range => f.write_str("Range"),
+            RtType::Bytes => f.write_str("Bytes"),
             RtType::Literal(value) => write!(f, "{value}"),
             RtType::List(element) => write!(f, "List<{element}>"),
             RtType::Tuple(items) => {

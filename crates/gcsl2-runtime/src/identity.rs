@@ -1322,6 +1322,11 @@ impl CodeIdentities {
                 text(&mut frame.out, string);
             }
             Value::None => frame.out.push(b'n'),
+            Value::Bytes(bytes) => {
+                frame.out.push(b'y');
+                number(&mut frame.out, bytes.len());
+                frame.out.extend_from_slice(bytes);
+            }
             Value::Range(range) => {
                 frame.out.push(b'g');
                 for end in [&range.start, &range.end] {
@@ -1423,6 +1428,7 @@ impl CodeIdentities {
                 TypeTest::None => frame.out.push(4),
                 TypeTest::List => frame.out.push(5),
                 TypeTest::Range => frame.out.push(6),
+                TypeTest::Bytes => frame.out.push(14),
                 TypeTest::Object => frame.out.push(7),
                 TypeTest::Callable(shape) => {
                     frame.out.push(8);
@@ -1467,6 +1473,7 @@ impl CodeIdentities {
             RtType::String => frame.out.push(5),
             RtType::None => frame.out.push(6),
             RtType::Range => frame.out.push(7),
+            RtType::Bytes => frame.out.push(21),
             RtType::Literal(value) => {
                 frame.out.push(8);
                 self.value(frame, value);

@@ -1,0 +1,17 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"test boots\")"
+---
+Root@0..10
+  ExprStmt@0..4
+    NameRef@0..4
+      Ident@0..4 "test"
+  Whitespace@4..5 " "
+  Error@5..10
+    Ident@5..10 "boots"
+
+error: expected `;` or a line break after the statement, found a name
+  ╭▸ input:1:6
+  │
+1 │ test boots
+  ╰╴     ━━━━━

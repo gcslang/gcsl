@@ -209,8 +209,9 @@ fn typed(asked: &Asked, completions: &Completions) -> String {
 /// `this` is offered where it can be written, in a definition called on
 /// an object, with the object's type: a method of an `impl`, a definition
 /// in an object block, as one at the top level of a directory's file is,
-/// and a lambda in either. A definition that is not called on one has
-/// none, even inside one that is.
+/// whose type is known once `this` is used, and a lambda in either. A
+/// definition that is not called on one has none, even inside one that
+/// is.
 #[test]
 fn this_is_offered_in_a_definition_called_on_an_object() {
     let method = "type Square = { side: Int }
@@ -230,13 +231,25 @@ impl Square {
         "{}",
         object.diagnostics()
     );
+    // A directory's object, of the fields made before the definition, has
+    // its type once `this` is used, which checks the definition in place.
     let directory = one("fn top(): Int { ‸ }");
     assert_eq!(
         named(&directory.completions(), "this")
             .ty
             .as_ref()
             .map(|ty| &*ty.full),
-        Some("{}")
+        None
+    );
+    let directory = one("x = 1\nfn top(): Int { this.‸ }");
+    assert_eq!(
+        named(&directory.completions(), "x")
+            .ty
+            .as_ref()
+            .map(|ty| &*ty.full),
+        Some("Int"),
+        "{}",
+        directory.diagnostics()
     );
     for (text, why) in [
         (
@@ -954,6 +967,84 @@ fn bundled_methods_offer_signatures_and_documentation_without_a_call() {
         assert_eq!(&*method.signature.as_ref().unwrap().result.full, result);
         assert!(method.documentation.is_some(), "{name}");
     }
+}
+
+#[test]
+fn iterable_methods_offer_signatures_and_documentation() {
+    for source in ["value = [1, 2].‸", "value = (1..3).‸", r#"value = "ab".‸"#] {
+        let methods = one(source).completions();
+        for name in [
+            "toList",
+            "map",
+            "filter",
+            "flatMap",
+            "take",
+            "skip",
+            "takeWhile",
+            "skipWhile",
+            "zip",
+            "enumerate",
+            "chunk",
+            "windows",
+            "unique",
+            "concat",
+            "len",
+            "isEmpty",
+            "contains",
+            "isAny",
+            "isAll",
+            "count",
+            "first",
+            "last",
+            "get",
+            "findIndex",
+            "indexOf",
+            "min",
+            "max",
+            "reduce",
+            "fold",
+            "join",
+            "sort",
+            "reverse",
+            "partition",
+            "each",
+        ] {
+            let method = named(&methods, name);
+            assert_eq!(method.role, Some(Role::Method), "{source} {name}");
+            assert!(method.signature.is_some(), "{source} {name}");
+            // A list's own `len()`, written before these methods, has none.
+            if !(name == "len" && source.contains('[')) {
+                assert!(method.documentation.is_some(), "{source} {name}");
+            }
+        }
+    }
+    // Numbers only.
+    for source in ["value = [1, 2.5].‸", "value = (1..3).‸"] {
+        let methods = one(source).completions();
+        for name in ["sum", "product"] {
+            assert!(
+                named(&methods, name).documentation.is_some(),
+                "{source} {name}"
+            );
+        }
+    }
+    assert!(!offers(&one(r#"value = "ab".‸"#).completions(), "sum"));
+    let lists = one("value = [[1], [2]].‸").completions();
+    for name in ["flatten", "repeat", "without", "compare"] {
+        let method = named(&lists, name);
+        assert!(method.signature.is_some(), "{name}");
+        assert!(method.documentation.is_some(), "{name}");
+    }
+    let take_while = named(&lists, "takeWhile").signature.as_ref().unwrap();
+    assert_eq!(&*take_while.result.full, "List<[1] | [2]>");
+    let first = named(&lists, "first").signature.as_ref().unwrap();
+    assert_eq!(first.params[0].name.as_deref(), Some("test"));
+    assert_eq!(first.params[0].default.as_deref(), Some("none"));
+    let repeat = named(&lists, "repeat").signature.as_ref().unwrap();
+    assert_eq!(
+        &*repeat.throws.as_ref().unwrap().errors,
+        "Error::InvalidArgument"
+    );
 }
 
 #[test]

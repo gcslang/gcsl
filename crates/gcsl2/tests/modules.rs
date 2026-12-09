@@ -15,6 +15,28 @@ fn host(files: &[(&str, &str)]) -> MemoryHost {
     })
 }
 
+/// Jobs on four threads.
+struct Threads;
+
+impl gcsl2::Jobs for Threads {
+    fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    loop {
+                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if index >= count {
+                            break;
+                        }
+                        job(index);
+                    }
+                });
+            }
+        });
+    }
+}
+
 /// Runs the file at `path` of `files`, and checks that checking it gives
 /// the same diagnostics, in the same order, as the run did before it ran
 /// anything.
@@ -931,6 +953,62 @@ fn directories_whose_values_need_each_other_are_reported() {
             shown.contains("is used before its value is made"),
             "{path}: {shown}"
         );
+    }
+}
+
+#[test]
+fn a_value_that_needs_itself_through_its_directory_is_reported_by_each_request() {
+    // `v` needs `f`, which reads `v` through the directory's object: a
+    // value that needs itself, in one directory. Checking the module
+    // reports it as running and checking the file do, on one thread and
+    // on several, whatever another file reads of the directory.
+    for top in ["", "import lib\nx = lib.v"] {
+        let files = [
+            ("/proj/mod.gcsl", top),
+            (
+                "/proj/lib/a.gcsl",
+                "import lib\nfn f(): Int { lib.v + 1 }\nv = f()",
+            ),
+        ];
+        let shown = failure(&files, "/proj/lib/a.gcsl");
+        assert!(
+            shown.contains("`v` is used before its value is made"),
+            "{shown}"
+        );
+        for jobs in [&Sequential as &dyn gcsl2::Jobs, &Threads] {
+            let mut sources = SourceMap::new();
+            let checked = gcsl2::check_module(
+                &mut sources,
+                Arc::new(host(&files)),
+                &Options::new(),
+                jobs,
+                "/proj".as_ref(),
+            )
+            .unwrap();
+            let module = render(&checked.diagnostics, &sources, Color::Never);
+            assert!(
+                module.contains("`v` is used before its value is made"),
+                "{module}"
+            );
+        }
+    }
+    // Directories whose values read each other, where no value needs
+    // itself, are still not reported.
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        ("/proj/a/a.gcsl", "import b\nx = 1\nz = b.y + 1"),
+        ("/proj/b/b.gcsl", "import a\ny = a.x + 1"),
+    ];
+    for jobs in [&Sequential as &dyn gcsl2::Jobs, &Threads] {
+        let checked = gcsl2::check_module(
+            &mut SourceMap::new(),
+            Arc::new(host(&files)),
+            &Options::new(),
+            jobs,
+            "/proj".as_ref(),
+        )
+        .unwrap();
+        assert_eq!(checked.diagnostics, []);
     }
 }
 

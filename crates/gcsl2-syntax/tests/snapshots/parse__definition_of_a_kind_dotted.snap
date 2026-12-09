@@ -1,0 +1,30 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"package dev.peios.installerd() { 1 }\")"
+---
+Root@0..36
+  KindedDef@0..36
+    NameRef@0..7
+      Ident@0..7 "package"
+    Whitespace@7..8 " "
+    DottedPrefix@8..18
+      Name@8..11
+        Ident@8..11 "dev"
+      Dot@11..12 "."
+      Name@12..17
+        Ident@12..17 "peios"
+      Dot@17..18 "."
+    Name@18..28
+      Ident@18..28 "installerd"
+    ParamList@28..30
+      LParen@28..29 "("
+      RParen@29..30 ")"
+    Whitespace@30..31 " "
+    BlockExpr@31..36
+      LBrace@31..32 "{"
+      Whitespace@32..33 " "
+      ExprStmt@33..34
+        Literal@33..34
+          IntNumber@33..34 "1"
+      Whitespace@34..35 " "
+      RBrace@35..36 "}"

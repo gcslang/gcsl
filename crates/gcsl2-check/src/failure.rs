@@ -342,6 +342,27 @@ impl Checker<'_> {
             return spec.ordered;
         };
         let Some(def) = spec.def else {
+            // An argument given to a thunk, or a block after a call that
+            // takes no parameters, is wrapped: no lambda is written.
+            if let Some(expected) = &spec.expected
+                && expected.thunk
+                && spec.params.is_none()
+            {
+                self.report(
+                    Diagnostic::error(
+                        format!(
+                            "this is ordered, but it is given to a `{expected}` parameter, which takes only unordered code"
+                        ),
+                        at,
+                    )
+                    .with_label(spec.span, "this is not computed where it is written: it runs each time the thunk is called")
+                    .with_help(format!(
+                        "a parameter that takes ordered code is written `() -> {}`",
+                        expected.result
+                    )),
+                );
+                return false;
+            }
             if spec
                 .expected
                 .as_ref()

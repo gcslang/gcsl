@@ -27,7 +27,7 @@ pub mod types;
 mod value;
 mod value_identity;
 
-pub use builtin::Builtin;
+pub use builtin::{Builtin, BuiltinType};
 pub use error::{ArgumentNotTaken, ArithError, ErrorKind, EvalError, Sequence, TraceStep};
 pub use eval::{MAX_CALL_DEPTH, evaluate};
 pub use float::Float;

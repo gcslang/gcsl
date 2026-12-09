@@ -67,6 +67,14 @@ type AllPure = trait { fn size(): Int }
 impl AllPure for Int { fn size(): Int { this } }
 impl AllPure for String { fn size(): Int { 1 } }
 fn allPure(x: AllPure): Int { x.size() }
+
+fn optionalTest(test: ((Int): Bool)? = none): Bool { test is None or test(1) }
+fn omitsOptionalCallable(): Bool { optionalTest() }
+
+type Sized = trait { fn bigger(other: This): Bool }
+impl Sized for Int { fn bigger(other: This): Bool { this > other } }
+impl Sized for String { fn bigger(other: This): Bool { this.len() > other.len() } }
+fn checksThis(x: Int | String): Bool { x.bigger(1) }
 "#;
 
 #[test]
@@ -93,6 +101,11 @@ fn follows_linked_calls_parameters_defaults_and_trait_dispatch() {
         ("readsField", true),
         ("objectMethod", true),
         ("suppliesEarlierDefault", true),
+        // `none`, an optional callable's default, is never called.
+        ("omitsOptionalCallable", true),
+        // A method found while the program runs, whose `This` argument is
+        // checked, fails for a value of the wrong type with no host.
+        ("checksThis", true),
     ];
     let names = cases
         .iter()

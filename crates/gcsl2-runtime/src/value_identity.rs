@@ -596,6 +596,10 @@ impl ValueIdentities {
                 recipe.text(value.as_bytes());
             }
             Value::None => recipe.hash.write(b"n"),
+            Value::Bytes(bytes) => {
+                recipe.hash.write(b"y");
+                recipe.text(bytes);
+            }
             Value::Range(range) => {
                 recipe.hash.write(b"r");
                 for end in [&range.start, &range.end] {

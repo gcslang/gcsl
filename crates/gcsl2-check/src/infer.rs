@@ -98,6 +98,11 @@ impl Checker<'_> {
                         continue;
                     }
                     let at = self.span(value.syntax());
+                    // An argument wrapped as a thunk is a lambda too.
+                    if self.wraps(&param.ty, &value, at) {
+                        lambdas.push(index);
+                        continue;
+                    }
                     let typed = self.arg_value(arg, None);
                     unify(&param.ty, &typed.ty, vars, &mut found, at);
                     checked.push((value.syntax().text_range(), typed, param.ty.clone(), at));
@@ -182,7 +187,11 @@ impl Checker<'_> {
                             };
                             (typed, at)
                         }
-                        _ => (Typed::ERROR, span),
+                        Some(value) => {
+                            let at = self.span(value.syntax());
+                            (self.wrap(&value, &expected, at, call_only).0, at)
+                        }
+                        None => (Typed::ERROR, span),
                     }
                 }
                 Given::Block(block) => {
@@ -535,7 +544,12 @@ fn unify_through_impls(
         return false;
     };
     let mut any = false;
-    let mut pending: Vec<Ty> = arg.members().to_vec();
+    // A use of the same trait gives its arguments as they are: its members
+    // would give those of every `impl` that might make a value one.
+    let mut pending: Vec<Ty> = match arg {
+        Ty::Named(given) if given.def.id() == trait_use.def.id() => vec![arg.clone()],
+        _ => arg.members().to_vec(),
+    };
     let mut seen = 0;
     while let Some(member) = pending.pop() {
         seen += 1;

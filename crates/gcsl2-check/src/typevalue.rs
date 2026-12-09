@@ -94,6 +94,7 @@ impl Checker<'_> {
             Ty::String => RtType::String,
             Ty::None => RtType::None,
             Ty::Range => RtType::Range,
+            Ty::Bytes => RtType::Bytes,
             Ty::Any => RtType::Any,
             Ty::Never => RtType::Never,
             Ty::Literal(literal) => RtType::Literal(literal.value()),
@@ -260,6 +261,10 @@ impl Checker<'_> {
                 Typed::ERROR
             }
             TypeBinding::Type => self.type_value(&Ty::Type(Arc::new(Ty::Any)), span),
+            TypeBinding::Thunk => {
+                self.thunk_needs_result(span);
+                Typed::ERROR
+            }
             TypeBinding::List => {
                 self.report(
                     Diagnostic::error("`List` needs the type of its items", span).with_suggestion(

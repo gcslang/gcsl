@@ -1,5 +1,6 @@
-//! The primitives supplied by the runtime.
+//! The primitives and types supplied by the runtime.
 
+mod bytes;
 mod number;
 mod text;
 
@@ -43,7 +44,32 @@ macro_rules! primitives {
     };
 }
 
-use RtType::{Any, Bool, Float as FloatType, Int as IntType, Range, String as StringType};
+/// A type that an `extern "builtin" type` can declare: one the runtime
+/// represents itself, with a [`Value`] and an [`RtType`] of its own.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum BuiltinType {
+    /// `Bytes`: [`Value::Bytes`], [`RtType::Bytes`].
+    Bytes,
+}
+
+impl BuiltinType {
+    /// The type declared under `name`.
+    pub fn named(name: &str) -> Option<Self> {
+        match name {
+            "Bytes" => Some(Self::Bytes),
+            _ => None,
+        }
+    }
+
+    /// Its runtime type.
+    pub fn rt_type(self) -> RtType {
+        match self {
+            Self::Bytes => RtType::Bytes,
+        }
+    }
+}
+
+use RtType::{Any, Bool, Bytes, Float as FloatType, Int as IntType, Range, String as StringType};
 
 primitives! {
     /// The debug form of a complete value.
@@ -195,6 +221,39 @@ primitives! {
     IsPlainObject: "isPlainObject"(Any) -> Bool, &[], |args| {
         Ok(Value::Bool(matches!(args[0], Value::Object(_))))
     };
+    /// A string's UTF-8 form.
+    StringToBytes: "stringToBytes"(StringType) -> Bytes, &[], bytes::from_string;
+    /// The number of bytes.
+    BytesLength: "bytesLength"(Bytes) -> IntType, &[], bytes::len;
+    /// The byte at a position, counting from the end if it is negative, if
+    /// it is in range.
+    BytesAt: "bytesAt"(Bytes, IntType) -> optional(IntType), &[], bytes::at;
+    /// The bytes a range slices, as a list's slice takes its items, if it
+    /// is in range.
+    BytesSlice: "bytesSlice"(Bytes, Range) -> optional(Bytes), &[], bytes::slice;
+    /// Two runs of bytes, one after the other.
+    BytesJoin: "bytesJoin"(Bytes, Bytes) -> Bytes, &[], bytes::join;
+    /// `-1`, `0` or `1`, comparing byte by byte, a prefix first.
+    BytesCompare: "bytesCompare"(Bytes, Bytes) -> IntType, &[], bytes::compare;
+    /// The bytes, as a list of integers.
+    BytesItems: "bytesItems"(Bytes) -> list(IntType), &[], bytes::items;
+    /// The bytes a list of integers stands for, or the position of the
+    /// first integer that is not from 0 to 255.
+    BytesOf: "bytesOf"(list(IntType)) -> RtType::union([Bytes, IntType]), &[0], bytes::of;
+    /// The text UTF-8 bytes are, or the position of the first byte that is
+    /// not part of a character.
+    BytesToText: "bytesToText"(Bytes) -> RtType::union([StringType, IntType]), &[], bytes::to_text;
+    /// The bytes in lower-case hex.
+    BytesHex: "bytesHex"(Bytes) -> StringType, &[], bytes::hex;
+    /// The bytes hex text stands for, if it is hex.
+    BytesFromHex: "bytesFromHex"(StringType) -> optional(Bytes), &[], bytes::from_hex;
+    /// The bytes in base64, standard and padded, or url-safe and unpadded.
+    BytesBase64: "bytesBase64"(Bytes, Bool) -> StringType, &[], bytes::base64;
+    /// The bytes base64 text stands for, if it is base64.
+    BytesFromBase64: "bytesFromBase64"(StringType) -> optional(Bytes), &[], bytes::from_base64;
+    /// The bytes' digest by an algorithm, in lower-case hex.
+    BytesHash: "bytesHash"(Bytes, words(&["sha256", "sha512", "blake3", "sha1", "md5"])) -> StringType,
+        &[], bytes::hash;
 }
 
 /// What a primitive the checker makes into a node of its own has in place

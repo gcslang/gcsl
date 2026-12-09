@@ -1,0 +1,31 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"test boots() { vm.boot() }\")"
+---
+Root@0..26
+  KindedDef@0..26
+    NameRef@0..4
+      Ident@0..4 "test"
+    Whitespace@4..5 " "
+    Name@5..10
+      Ident@5..10 "boots"
+    ParamList@10..12
+      LParen@10..11 "("
+      RParen@11..12 ")"
+    Whitespace@12..13 " "
+    BlockExpr@13..26
+      LBrace@13..14 "{"
+      Whitespace@14..15 " "
+      ExprStmt@15..24
+        CallExpr@15..24
+          FieldExpr@15..22
+            NameRef@15..17
+              Ident@15..17 "vm"
+            Dot@17..18 "."
+            NameRef@18..22
+              Ident@18..22 "boot"
+          ArgList@22..24
+            LParen@22..23 "("
+            RParen@23..24 ")"
+      Whitespace@24..25 " "
+      RBrace@25..26 "}"

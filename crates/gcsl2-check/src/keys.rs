@@ -89,7 +89,7 @@ fn not_a_key_in(ty: &Ty, seen: &mut Vec<DeclId>, aliases: &mut Vec<Ty>) -> Optio
         _ => {}
     }
     match ty {
-        Ty::Int | Ty::Float | Ty::Bool | Ty::String | Ty::None | Ty::Literal(_) => None,
+        Ty::Int | Ty::Float | Ty::Bool | Ty::String | Ty::Bytes | Ty::None | Ty::Literal(_) => None,
         Ty::Never | Ty::Error => None,
         Ty::List(element) => not_a_key_in(element, seen, aliases),
         Ty::Tuple(items) => items

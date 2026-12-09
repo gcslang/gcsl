@@ -156,13 +156,15 @@ pub const PRELUDE_FILE: PreludeFile = prelude_file!("prelude.gcsl");
 pub const PRELUDE: &str = PRELUDE_FILE.text;
 
 /// The prelude's other files, which the library writes over its standard
-/// modules: `objects.gcsl`, with the methods of every object; `print.gcsl`,
-/// with `print` and `eprint`, which import `io`; and `debug.gcsl`. A
-/// program loads one only if it can use a name it declares, or, as
-/// `objects.gcsl`, it declares an `impl`. Those that are always loaded come
-/// first, so that a file's place among those a program loads is the same
-/// whichever were loaded before it.
+/// modules: `iterable.gcsl`, with the methods of every iterable beyond
+/// `Iterable`'s own, `bytes.gcsl`, with `Bytes`, `objects.gcsl`, with the
+/// methods of every object, `print.gcsl`, with `print` and `eprint`, which
+/// import `io`, and `debug.gcsl`. A program loads one only if it can use a
+/// name it declares, or always if it declares an `impl`, whose methods can
+/// be used without naming anything in it. Those always loaded come first.
 pub const PRELUDE_LIBRARY: &[PreludeFile] = &[
+    prelude_file!("iterable.gcsl"),
+    prelude_file!("bytes.gcsl"),
     prelude_file!("objects.gcsl"),
     prelude_file!("print.gcsl"),
     prelude_file!("debug.gcsl"),
@@ -1039,17 +1041,26 @@ impl Declared {
         let mut mentions: Vec<((FileId, FileId), Span)> =
             std::mem::take(&mut checker.mentions).into_iter().collect();
         mentions.sort_by_key(|((from, to), _)| (from.index(), to.index()));
+        let reported_in = std::mem::take(&mut checker.reported_in);
+        // A definition this computation checked in place, having no answer
+        // of its own, and found wrong: the program would check it again
+        // where it takes this answer, once the unit's bindings are all
+        // made, which can find otherwise, as when a value of the unit needs
+        // itself through the definition. So the statements are checked in
+        // place, where what is wrong in it is found where it is here.
+        if reported_in
+            .iter()
+            .skip(declared.diagnostics.len())
+            .any(Option::is_some)
+        {
+            return None;
+        }
         let mut diagnostics = Vec::new();
         let mut too_deep_at = None;
-        let reported_in = std::mem::take(&mut checker.reported_in);
-        for (diagnostic, reported_in) in std::mem::take(&mut checker.diagnostics)
+        for diagnostic in std::mem::take(&mut checker.diagnostics)
             .into_iter()
-            .zip(reported_in)
             .skip(declared.diagnostics.len())
         {
-            if reported_in.is_some() {
-                continue;
-            }
             if too_deep && diagnostic.message == TOO_DEEP {
                 too_deep_at = Some(diagnostics.len());
             }
@@ -2864,6 +2875,18 @@ impl Checker<'_> {
 
     fn add(&mut self, kind: NodeKind, span: Span) -> NodeId {
         let fails = self.failing(&kind);
+        let node = self.builder.add(kind, span);
+        if fails {
+            self.builder.set_fails(node, true);
+            self.note_fails();
+        }
+        node
+    }
+
+    /// `kind`, an index of a tuple known before the program runs to be in
+    /// range, at `span`: it fails only if what it reads does.
+    fn add_known_index(&mut self, kind: NodeKind, span: Span) -> NodeId {
+        let fails = kind.operands().any(|operand| self.builder.fails(operand));
         let node = self.builder.add(kind, span);
         if fails {
             self.builder.set_fails(node, true);

@@ -60,6 +60,7 @@ fn memo_key(ty: &Ty) -> Option<(u8, usize)> {
         Ty::Var(var) => (16, at(Arc::as_ptr(var).cast())),
         Ty::Type(inner) => (17, at(Arc::as_ptr(inner).cast())),
         Ty::Exact(inner) => (18, at(Arc::as_ptr(inner).cast())),
+        Ty::Bytes => (19, 0),
         Ty::Literal(_) => return None,
     })
 }

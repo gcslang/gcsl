@@ -32,6 +32,8 @@ pub enum HostType {
     Float,
     /// A `String`.
     String,
+    /// `Bytes`.
+    Bytes,
     /// Any callable.
     Callable,
     /// The empty object, `{}`.
@@ -404,6 +406,35 @@ scalar!(
     },
     |value| Ok(Value::String(value))
 );
+
+// `Bytes`, which a `Vec<u8>` is, not a list: `u8` is no type of GCSL's.
+scalar!(
+    Vec<u8>,
+    Bytes,
+    |value| match value {
+        Value::Bytes(bytes) => Some(bytes.to_vec()),
+        _ => None,
+    },
+    |value: Vec<u8>| Ok(Value::Bytes(value.into()))
+);
+scalar!(
+    Arc<[u8]>,
+    Bytes,
+    |value| match value {
+        Value::Bytes(bytes) => Some(bytes),
+        _ => None,
+    },
+    |value| Ok(Value::Bytes(value))
+);
+
+impl IntoGcsl for &[u8] {
+    fn gives() -> HostType {
+        HostType::Bytes
+    }
+    fn into_gcsl(self, _: &Program) -> Result<Value, Mismatch> {
+        Ok(Value::Bytes(self.into()))
+    }
+}
 
 impl IntoGcsl for &str {
     fn gives() -> HostType {

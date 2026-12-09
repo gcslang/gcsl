@@ -759,6 +759,7 @@ impl Checker<'_> {
             result,
             ordered: syntax.arrow().is_some(),
             throws,
+            thunk: false,
         })
     }
 
@@ -3784,6 +3785,26 @@ impl Checker<'_> {
                 map.insert(param.id().clone(), arg);
             }
         }
+        // A type parameter worked out from the receiver keeps literal types
+        // where the method only gives its values out, and is widened where
+        // it takes them in, as `This` is: `[1, 2].without(3)` takes an
+        // `Int`, and `reduce`'s callable gives one, while `[1, 2].first()`
+        // is `1 | 2` or `none`.
+        let mut vars: Vec<Arc<TypeVar>> = info.vars.clone();
+        if let Some(trait_def) = &info.trait_def {
+            vars.extend(trait_def.params.iter().cloned());
+        }
+        let mut used = vec![Variance::default(); vars.len()];
+        for param in &function.params {
+            uses_in(&param.ty, &vars, TAKEN, &HashMap::new(), &mut used, 0);
+        }
+        for (var, used) in vars.iter().zip(used) {
+            if used.taken
+                && let Some(ty) = map.get_mut(var.id())
+            {
+                *ty = ty.widen_literals();
+            }
+        }
         let function = substitute_fn(function, &map);
         match function {
             Ty::Function(function) => Some(function),
@@ -3804,6 +3825,55 @@ impl Checker<'_> {
         self.method_value_typed(object, name, candidates, None, span)
     }
 
+    /// `ty`, the type of a trait's member, as a call of the methods
+    /// `candidates` on a value of type `receiver` has it: the member's own
+    /// `throws`, if it says, and otherwise what those methods throw, which
+    /// are every method of an `impl` the call can reach, since the
+    /// program's `impl`s are known before it runs. Anything, if what one of
+    /// them throws is not known yet. Each is checked, for its own errors;
+    /// `None` if one is wrong, having reported it.
+    fn reached_throws(
+        &mut self,
+        ty: Arc<FnTy>,
+        candidates: &[Candidate],
+        receiver: &Ty,
+        span: Span,
+    ) -> Option<Arc<FnTy>> {
+        let mut errors = Vec::with_capacity(candidates.len());
+        let mut params: Vec<usize> = Vec::new();
+        let mut known = ty.throws.is_none();
+        for candidate in candidates {
+            let found = self.candidate_type(*candidate, receiver, span)?;
+            if !known {
+                continue;
+            }
+            // What it is found to throw later, in mutual recursion, reaches
+            // the caller as a call of it does.
+            self.note_def_call(candidate.source);
+            match &found.throws {
+                Some(throws) => {
+                    errors.push(throws.errors.clone());
+                    for param in &throws.params {
+                        if !params.contains(param) {
+                            params.push(*param);
+                        }
+                    }
+                }
+                None => known = false,
+            }
+        }
+        if !known {
+            return Some(ty);
+        }
+        Some(Arc::new(FnTy {
+            throws: Some(Arc::new(crate::ty::Throws {
+                errors: Ty::union(errors),
+                params,
+            })),
+            ..(*ty).clone()
+        }))
+    }
+
     /// The value of method `name` of `object`, as
     /// [`method_value`](Self::method_value) gives it, but of type `ty`, if
     /// it is given: the type of the trait's member a value of the object's
@@ -3818,13 +3888,7 @@ impl Checker<'_> {
     ) -> Option<Typed> {
         let receiver = self.slot(object.node);
         let ty = match ty {
-            Some(ty) => {
-                // Each method must be checked, for its own errors.
-                for candidate in candidates {
-                    self.candidate_type(*candidate, &object.ty, span)?;
-                }
-                ty
-            }
+            Some(ty) => self.reached_throws(ty, candidates, &object.ty, span)?,
             None if candidates.len() == 1 => {
                 self.candidate_type(candidates[0], &object.ty, span)?
             }
@@ -4007,7 +4071,9 @@ impl Checker<'_> {
                     map.insert(param.id().clone(), arg);
                 }
                 return match substitute_fn(&ty, &map) {
-                    Ty::Function(function) => Some(function),
+                    Ty::Function(function) => {
+                        self.reached_throws(function, candidates, receiver, span)
+                    }
                     _ => None,
                 };
             }
@@ -4901,6 +4967,9 @@ impl Checker<'_> {
             && members
                 .iter()
                 .all(|member| !Self::fixed_behavior(member) && *member != Ty::Any);
+        // A type the runtime provides has no operations of the language's
+        // own: the prelude's `impl`s for it are its operations.
+        let provided = !members.is_empty() && members.iter().all(|member| *member == Ty::Bytes);
         let id = trait_def.id();
         match self.find_methods(ty, method, &|info| {
             info.trait_def.as_ref().is_some_and(|def| def.id() == id)
@@ -4908,6 +4977,7 @@ impl Checker<'_> {
             Lookup::Found(candidates) => {
                 generic
                     || unfixed
+                    || provided
                     || candidates
                         .iter()
                         .any(|candidate| !self.impls[candidate.index].prelude)

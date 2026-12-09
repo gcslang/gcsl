@@ -1,0 +1,10 @@
+---
+source: crates/gcsl2/tests/bytes.rs
+assertion_line: 269
+expression: "problems(\"Bytes.of([1, 256])\")"
+---
+error: invalid argument values: item 1 is not from 0 to 255
+  ╭▸ bytes:1:1
+  │
+1 │ Bytes.of([1, 256])
+  ╰╴━━━━━━━━━━━━━━━━━━ `Bytes.of` threw this

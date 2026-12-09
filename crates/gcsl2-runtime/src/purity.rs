@@ -452,7 +452,11 @@ impl Walk<'_> {
                     self.todo.push(Need::Invoke((body, last), args));
                 }
             }
-            NodeKind::Unreachable => {}
+            // A call is only ever made of a value narrowed to a callable, so
+            // `none`, as an optional callable's default, is never called;
+            // and a method found while the program runs that is given a
+            // value of the wrong type fails, which needs no host.
+            NodeKind::Unreachable | NodeKind::Const(crate::Value::None) | NodeKind::Fail(_) => {}
             _ => self.effect.host = true,
         }
     }

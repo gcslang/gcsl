@@ -531,6 +531,54 @@ impl Checker<'_> {
 }
 
 impl Checker<'_> {
+    /// Reports what of kinds and properties `statement` uses, which is
+    /// parsed and not built: a `defkind`, a definition written with its
+    /// kind, a property's declaration, and properties put on it or on a
+    /// member of a trait or an `impl` it declares, or such a member
+    /// written with its kind. `kind@name` is reported where it is checked.
+    pub(crate) fn unbuilt_kinds(&mut self, statement: &Stmt) {
+        match statement {
+            Stmt::KindDef(def) => {
+                self.not_built(def.syntax(), "kinds");
+            }
+            Stmt::KindedDef(def) => {
+                self.not_built(def.syntax(), "definitions of a kind");
+            }
+            Stmt::Property(decl) => {
+                self.not_built(decl.syntax(), "properties");
+            }
+            _ => {}
+        }
+        if !matches!(statement, Stmt::Property(_))
+            && let Some(property) = statement.properties().next()
+        {
+            self.not_built(property.syntax(), "properties");
+        }
+        // The members of a trait or an `impl` declared here, not of one
+        // declared in a body inside, which its own block reports.
+        if !matches!(statement, Stmt::TypeDecl(_) | Stmt::Impl(_)) {
+            return;
+        }
+        let node = statement.syntax().clone();
+        let lists: Vec<_> = node
+            .descendants()
+            .filter(|list| list.kind() == SyntaxKind::MemberList)
+            .filter(|list| {
+                !list
+                    .ancestors()
+                    .take_while(|ancestor| *ancestor != node)
+                    .any(|ancestor| ancestor.kind() == SyntaxKind::BlockExpr)
+            })
+            .collect();
+        for member in lists.iter().flat_map(|list| list.children()) {
+            if member.kind() == SyntaxKind::KindedDef {
+                self.not_built(&member, "members written with a kind");
+            } else if let Some(property) = gcsl2_syntax::ast::properties(&member).next() {
+                self.not_built(property.syntax(), "properties");
+            }
+        }
+    }
+
     /// Checks a block's statements, in a scope already pushed for it. If
     /// `control` is set, the block is where `break` and `continue` can be
     /// used: a loop's body, or a block in one.
@@ -749,6 +797,7 @@ impl Checker<'_> {
                 );
                 unreachable_reported = true;
             }
+            self.unbuilt_kinds(statement);
             // A part of a dotted declaration.
             if !dotted_groups.is_empty() && self.dotted_part(statement).is_some() {
                 self.dotted_statement(statement, index, &mut dotted_groups);
@@ -801,6 +850,8 @@ impl Checker<'_> {
                 }
                 // Gathered where its file begins.
                 Stmt::Impl(decl) => self.impl_statement(decl),
+                // Reported by `unbuilt_kinds`.
+                Stmt::KindDef(_) | Stmt::KindedDef(_) | Stmt::Property(_) => {}
                 // At a unit's top level, bound before the unit is checked.
                 Stmt::Import(import) => {
                     self.note_import_mention(import);
@@ -1809,8 +1860,12 @@ impl Checker<'_> {
                                 let list = self.load(checked, item_span);
                                 let index = self
                                     .add(NodeKind::Const(Value::Int(Int::from(index))), item_span);
-                                let node = self
-                                    .add(NodeKind::Index(Sequence::List, list, index), item_span);
+                                // The list's length is known, or checked
+                                // above, so the item is there.
+                                let node = self.add_known_index(
+                                    NodeKind::Index(Sequence::List, list, index),
+                                    item_span,
+                                );
                                 self.slot(node)
                             });
                             let item_ty = match &tuple {
@@ -2852,10 +2907,13 @@ impl Checker<'_> {
         }
         if let Some(def) = self.scopes.bindings[id.0].def {
             self.scopes.bindings[id.0].read = true;
+            // Whether it is called, as it was before the definition was
+            // checked, which can check calls of its own.
+            let generic_ok = self.generic_ok == Some(span.range);
             let typed = self.def_ref(def, span);
             if let Ty::Function(function) = &typed.ty
                 && !function.type_params.is_empty()
-                && self.generic_ok != Some(span.range)
+                && !generic_ok
             {
                 self.report(
                     Diagnostic::error(

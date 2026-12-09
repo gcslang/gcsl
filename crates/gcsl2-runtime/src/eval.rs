@@ -2809,6 +2809,7 @@ impl<'p> Machine<'p> {
             RtType::String => answer(testing, matches!(value.plain_ref(), Value::String(_))),
             RtType::None => answer(testing, matches!(value.plain_ref(), Value::None)),
             RtType::Range => answer(testing, matches!(value.plain_ref(), Value::Range(_))),
+            RtType::Bytes => answer(testing, matches!(value.plain_ref(), Value::Bytes(_))),
             RtType::Literal(literal) => answer(
                 testing,
                 !matches!(value, Value::Marked(_))
@@ -5813,7 +5814,7 @@ fn boolean(value: Value) -> bool {
 
 /// Where `index` is in a sequence of `len`, counting from the end if it
 /// is negative; `None` if it is out of range.
-fn position(index: &Int, len: usize) -> Option<usize> {
+pub(crate) fn position(index: &Int, len: usize) -> Option<usize> {
     let index = index.to_i64()?;
     let len = i64::try_from(len).ok()?;
     let at = if index < 0 { len + index } else { index };
@@ -5825,7 +5826,7 @@ fn position(index: &Int, len: usize) -> Option<usize> {
 /// The start and end, exclusive, of the part of a sequence of `len` that
 /// `range` slices; `None` if it reaches past either end or ends before it
 /// starts. Negative ends count from the end.
-fn slice_bounds(range: &Range, len: usize) -> Option<(usize, usize)> {
+pub(crate) fn slice_bounds(range: &Range, len: usize) -> Option<(usize, usize)> {
     let len = i64::try_from(len).ok()?;
     let bound = |value: &Int| {
         let value = value.to_i64()?;
@@ -5927,6 +5928,7 @@ fn passes(program: &Program, test: &TypeTest, value: &Value) -> bool {
         | (TypeTest::None, Value::None)
         | (TypeTest::List, Value::List(_))
         | (TypeTest::Range, Value::Range(_))
+        | (TypeTest::Bytes, Value::Bytes(_))
         | (TypeTest::Object, Value::Object(_)) => true,
         // Only a value of the literal's own kind: `1` is not `1.0`.
         (TypeTest::Literal(literal), value) => {
@@ -5954,6 +5956,7 @@ fn equal(left: &Value, right: &Value) -> bool {
         }
         (Value::Bool(a), Value::Bool(b)) => a == b,
         (Value::String(a), Value::String(b)) => a == b,
+        (Value::Bytes(a), Value::Bytes(b)) => a == b,
         (Value::None, Value::None) => true,
         (Value::Function(a), Value::Function(b)) => a.same(b),
         (Value::Extern(a), Value::Extern(b)) => a.same(b),

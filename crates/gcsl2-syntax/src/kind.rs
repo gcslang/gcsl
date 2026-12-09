@@ -279,6 +279,21 @@ kinds! {
     ImportItem,
     /// `dev.peios.`: the names before a dotted declaration's own.
     DottedPrefix,
+    /// `defkind test<R>(name: String, body: () -> R) -> R { … }`, perhaps
+    /// after `let`.
+    KindDef,
+    /// `test boots() { … }` or `Toolchain::C gcc() { … }`: a definition
+    /// written with its kind, perhaps after `let`.
+    KindedDef,
+    /// `property timeout(seconds: Int)` or `property repeated tag(name:
+    /// String)`, perhaps after `let`.
+    PropertyDecl,
+    /// `#[timeout(30)]` or `#[slow]` before a declaration.
+    PropertyUse,
+    /// `test@boots` or `Toolchain::C@gcc`: a definition of a kind, named.
+    KindedName,
+    /// `lib.test@boots`: a definition of a kind, read from an object.
+    KindedField,
     /// Source the parser could not make sense of.
     Error,
 
@@ -461,6 +476,11 @@ impl SyntaxKind {
             K::Import | K::ImportItem => "an `import`",
             K::ImportPath => "a path",
             K::DottedPrefix => "a name",
+            K::KindDef => "a `defkind`",
+            K::KindedDef => "a definition",
+            K::PropertyDecl => "a property declaration",
+            K::PropertyUse => "a property",
+            K::KindedName | K::KindedField => "a definition's name",
         }
     }
 

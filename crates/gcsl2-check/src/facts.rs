@@ -1384,16 +1384,21 @@ impl Checker<'_> {
     /// its own, a parameter declared at the definition's name.
     pub(crate) fn note_this(&mut self, span: Span, def: DefId, ty: &Ty) {
         let key = self.this_key(def);
+        let fact = self.this_fact(def, ty);
         let Some((recorder, owner)) = self.recording() else {
             return;
         };
-        if recorder.keyed.contains_key(&key) {
+        if let Some((known, _)) = recorder.keyed.get_mut(&key) {
+            // A directory's object, recorded without its type until used.
+            if known.ty.is_none() {
+                known.ty = fact.ty;
+                known.type_definition = fact.type_definition;
+            }
             recorder
                 .occurrences
                 .insert(span, (Target::Key(key), Access::Read, owner));
             return;
         }
-        let fact = self.this_fact(def, ty);
         self.note_keyed(span, fact);
     }
 
@@ -1412,7 +1417,19 @@ impl Checker<'_> {
         let Some(index) = self.scopes.scopes.last().and_then(|scope| scope.record) else {
             return;
         };
-        let fact = ty.map(|ty| self.this_fact(def, ty));
+        let mut fact = ty.map(|ty| self.this_fact(def, ty));
+        // A top-level definition's `this` is its directory's object, of the
+        // fields made before it, which checking it alone does not know, and
+        // checking it in place does: so its type is recorded where `this`
+        // is used, which checks the definition in place, and the analysis
+        // does not depend on whether the definition was answered.
+        if self.defs[def.0].is_top_level()
+            && self.defs[def.0].owner.is_none()
+            && let Some(fact) = &mut fact
+        {
+            fact.ty = None;
+            fact.type_definition = None;
+        }
         if let Some((recorder, owner)) = self.recording() {
             let key = fact.map(|fact| {
                 let key = fact.key.clone();
@@ -2596,10 +2613,15 @@ impl Checker<'_> {
                 Vec::new(),
             )))),
             Some(TypeBinding::Plain(ty)) => Some(ty.clone()),
-            Some(TypeBinding::List | TypeBinding::Type | TypeBinding::StaticParameter) => None,
+            Some(
+                TypeBinding::List
+                | TypeBinding::Type
+                | TypeBinding::Thunk
+                | TypeBinding::StaticParameter,
+            ) => None,
             None => match &binding.written {
                 Some((written, _)) => Some(written.clone()),
-                None if binding.declared == Ty::Error => None,
+                None if binding.declared == Ty::Error => self.failed_signature(binding.def),
                 None => Some(binding.declared.clone()),
             },
         };
@@ -2634,6 +2656,19 @@ impl Checker<'_> {
         }
     }
 
+    /// The type of definition `def`, if it is one that is wrong and whose
+    /// signature is known. A unit's block makes such a definition a field
+    /// of its object that is wrong, and its binding's type an error: but it
+    /// has the type its answer would give it, and a tool shows that,
+    /// whether the definition was answered or, as one in a cycle is,
+    /// checked in place.
+    fn failed_signature(&self, def: Option<DefId>) -> Option<Ty> {
+        match &self.defs[def?.0].state {
+            crate::function::DefState::Failed { ty: Some(ty) } => Some(Ty::Function(ty.clone())),
+            _ => None,
+        }
+    }
+
     /// What binding `id` is, from what it holds.
     fn binding_role(&self, id: BindingId) -> Role {
         let binding = &self.scopes.bindings[id.0];
@@ -2656,6 +2691,8 @@ impl Checker<'_> {
             }
             Some(TypeBinding::Plain(Ty::Var(_))) => return Role::TypeParameter,
             Some(_) if binding.name_span.range.is_empty() => return Role::BuiltIn,
+            // A runtime type, declared with `extern "builtin" type`.
+            Some(TypeBinding::Plain(Ty::Bytes)) => return Role::Type,
             Some(_) => return Role::TypeParameter,
             None => {}
         }

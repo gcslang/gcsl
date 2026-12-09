@@ -1,0 +1,63 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"#[timeout(30)] #[tag(\\\"vm\\\")] #[tag(\\\"slow\\\")]\\ntest boots() { 1 }\")"
+---
+Root@0..61
+  KindedDef@0..61
+    PropertyUse@0..14
+      Pound@0..1 "#"
+      LBracket@1..2 "["
+      NameRef@2..9
+        Ident@2..9 "timeout"
+      ArgList@9..13
+        LParen@9..10 "("
+        Literal@10..12
+          IntNumber@10..12 "30"
+        RParen@12..13 ")"
+      RBracket@13..14 "]"
+    Whitespace@14..15 " "
+    PropertyUse@15..27
+      Pound@15..16 "#"
+      LBracket@16..17 "["
+      NameRef@17..20
+        Ident@17..20 "tag"
+      ArgList@20..26
+        LParen@20..21 "("
+        StringExpr@21..25
+          StringOpen@21..22 "\""
+          StringContent@22..24 "vm"
+          StringClose@24..25 "\""
+        RParen@25..26 ")"
+      RBracket@26..27 "]"
+    Whitespace@27..28 " "
+    PropertyUse@28..42
+      Pound@28..29 "#"
+      LBracket@29..30 "["
+      NameRef@30..33
+        Ident@30..33 "tag"
+      ArgList@33..41
+        LParen@33..34 "("
+        StringExpr@34..40
+          StringOpen@34..35 "\""
+          StringContent@35..39 "slow"
+          StringClose@39..40 "\""
+        RParen@40..41 ")"
+      RBracket@41..42 "]"
+    Whitespace@42..43 "\n"
+    NameRef@43..47
+      Ident@43..47 "test"
+    Whitespace@47..48 " "
+    Name@48..53
+      Ident@48..53 "boots"
+    ParamList@53..55
+      LParen@53..54 "("
+      RParen@54..55 ")"
+    Whitespace@55..56 " "
+    BlockExpr@56..61
+      LBrace@56..57 "{"
+      Whitespace@57..58 " "
+      ExprStmt@58..59
+        Literal@58..59
+          IntNumber@58..59 "1"
+      Whitespace@59..60 " "
+      RBrace@60..61 "}"

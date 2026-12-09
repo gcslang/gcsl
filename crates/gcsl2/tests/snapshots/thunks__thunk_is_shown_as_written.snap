@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/thunks.rs
+expression: "failure(\"let t: Thunk<Int> = () => 1\\nlet n: Int = t\\nn\")"
+---
+error: `n` is declared as `Int`, but its value is a function, `Thunk<Int>`
+  ╭▸ input:2:14
+  │
+2 │ let n: Int = t
+  │        ┬──   ━
+  │        │
+  ╰╴       declared as `Int` here

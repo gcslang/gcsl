@@ -144,6 +144,8 @@ impl Checker<'_> {
             Expr::Abort(expr) => self.abort_expr(expr),
             Expr::Try(expr) => self.try_expr(expr),
             Expr::Assert(expr) => self.assert_expr(expr),
+            Expr::KindedName(expr) => self.not_built(expr.syntax(), "definitions of a kind"),
+            Expr::KindedField(expr) => self.not_built(expr.syntax(), "definitions of a kind"),
         }
     }
 

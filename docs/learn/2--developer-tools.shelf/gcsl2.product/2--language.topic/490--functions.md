@@ -410,6 +410,46 @@ let r = apply(f => { seen += 1; f(1) + f(2) })
 Each lambda changes the bindings of the code that gives it: the one given
 to `apply` changes `seen`, and the one `apply` gives `g` changes `calls`.
 
+### Thunk parameters
+
+`Thunk<R>` is a callable that takes no arguments and gives an `R`. It
+means `(): R`, so the code it runs is unordered. An argument given to a
+parameter of type `Thunk<R>` isn't computed where it is written. It is
+wrapped as the body of a callable, which runs it each time it is called:
+
+```gcsl
+fn twice(body: Thunk<Int>): Int { body() + body() }
+twice(3 * 4)    # 24
+
+fn never(_body: Thunk<Int>): Int { 0 }
+never(1 // 0)    # 0: the division never runs
+```
+
+So a failure in the argument happens where the thunk is called, and a
+`try` there catches it:
+
+```gcsl
+fn safe(escaping body: Thunk<Int>): Int { try body() catch 0 }
+[safe(1 // 0), safe(6 // 2)]    # [0, 3]
+```
+
+An argument that is a thunk already, a callable that takes no arguments,
+is given as it is, not wrapped again. So a thunk can be passed on:
+
+```gcsl
+fn run(body: Thunk<Int>): Int { body() }
+fn sum(body: Thunk<Int>): Int { run(body) + run(body) }
+sum(4)    # 8
+```
+
+A lambda is never wrapped, and a trailing block fills a `Thunk` parameter
+as it fills any callable one: `run() { 2 * 3 }` gives `6`.
+
+A `Thunk` parameter is call-only unless it is declared `escaping`, as any
+callable parameter is. Since `Thunk<R>` is unordered, an ordered argument,
+such as `print(1)`, is an error; a parameter that takes ordered code is
+written `() -> R`.
+
 ## Generic functions
 
 A function can take types as well as values. Its type parameters go in

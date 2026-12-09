@@ -1,0 +1,25 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"test $name() { 1 }\")"
+---
+Root@0..18
+  KindedDef@0..18
+    NameRef@0..4
+      Ident@0..4 "test"
+    Whitespace@4..5 " "
+    ComputedName@5..10
+      Dollar@5..6 "$"
+      NameRef@6..10
+        Ident@6..10 "name"
+    ParamList@10..12
+      LParen@10..11 "("
+      RParen@11..12 ")"
+    Whitespace@12..13 " "
+    BlockExpr@13..18
+      LBrace@13..14 "{"
+      Whitespace@14..15 " "
+      ExprStmt@15..16
+        Literal@15..16
+          IntNumber@15..16 "1"
+      Whitespace@16..17 " "
+      RBrace@17..18 "}"

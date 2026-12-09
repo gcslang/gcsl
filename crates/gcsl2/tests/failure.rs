@@ -395,6 +395,19 @@ fn a_guard_in_a_loop_that_gives_an_empty_object_runs_when_needed() {
     );
 }
 
+/// As above, in a definition that reads a value of its own file, which has
+/// no answer of its own: the program checks it where it reaches it.
+#[test]
+fn a_guard_in_a_loop_runs_in_a_definition_checked_in_place() {
+    let definition = "let n = 1\nfn check(): Int { for x in [n] { assert x > 1 }; 1 }";
+    assert!(failure(&format!("{definition}\ncheck()")).contains("assertion failed"));
+    assert_eq!(value(&format!("{definition}\ntry check() catch 2")), "2");
+    assert_eq!(
+        value(&format!("{definition}\nlet _unused = check()\n1")),
+        "1"
+    );
+}
+
 #[test]
 fn a_plain_value_that_can_throw_is_still_never_used() {
     insta::assert_snapshot!(failure(&with_xs("fn f(): Int { xs[10]; 1 }\nf()")));

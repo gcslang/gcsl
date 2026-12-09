@@ -1,0 +1,10 @@
+---
+source: crates/gcsl2/tests/bytes.rs
+assertion_line: 218
+expression: "problems(r#\"\"a\".hash(\"crc32\")\"#)"
+---
+error: this is a `String`, but the parameter `algorithm` is `"sha256" | "sha512" | "blake3" | "sha1" | "md5"`
+  ╭▸ bytes:1:10
+  │
+1 │ "a".hash("crc32")
+  ╰╴         ━━━━━━━ this is a `String`

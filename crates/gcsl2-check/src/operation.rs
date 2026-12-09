@@ -80,6 +80,7 @@ fn primitive_type(ty: &RtType) -> Ty {
         RtType::Bool => Ty::Bool,
         RtType::String => Ty::String,
         RtType::Range => Ty::Range,
+        RtType::Bytes => Ty::Bytes,
         RtType::None => Ty::None,
         RtType::Literal(gcsl2_runtime::Value::String(text)) => {
             Ty::Literal(Literal::String(text.clone()))

@@ -146,7 +146,10 @@ such as `T: Add<T, T>` takes an `Int`.
 The language's own rules for numbers, strings, and booleans come first:
 `1 + 2` never calls `add`. Every iterator is iterable, giving itself, and
 every iterable implements `Contains`, by default `impl`s. Lists, ranges,
-and strings are iterators. See
+and strings are iterators. `Iterable` has default methods, such as `map`,
+`isAny` and `sort`, which every iterable has, a type of your own with an
+`impl` of it included: see
+[Iterable Methods](~gcsl2/language/iterable-methods). See
 [Traits and methods](~gcsl2/language/traits-and-methods#the-languages-behaviors)
 for implementing them.
 
@@ -189,9 +192,13 @@ tool offers them as it offers any name in scope.
 - `print.gcsl` holds `print` and `eprint`. It imports the standard module
   `io`, whose `stdout` and `stderr` they write to.
 - `debug.gcsl` holds `debug`.
+- `bytes.gcsl` holds [`Bytes`](~gcsl2/language/bytes), its methods, and
+  the methods of `String` that make and hash bytes.
 
 A program loads `print.gcsl` and `debug.gcsl` only if it can use a name
-they declare, so a program that never prints never loads `io`. A tool
+they declare, so a program that never prints never loads `io`. A file
+that declares an `impl`, such as `bytes.gcsl`, is always loaded, since a
+program can call its methods without naming anything it declares. A tool
 loads all of them, so that it can offer every name.
 
 A failure inside one of them, shown with the full library trace, names

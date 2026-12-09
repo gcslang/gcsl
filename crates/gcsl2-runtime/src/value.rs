@@ -22,6 +22,8 @@ pub enum Value {
     Bool(bool),
     /// Text: a sequence of Unicode code points.
     String(Arc<str>),
+    /// `Bytes`: an immutable run of bytes.
+    Bytes(Arc<[u8]>),
     /// `none`.
     None,
     /// A list.
@@ -1180,6 +1182,7 @@ impl Value {
             Value::Float(value) => Some(value.to_string()),
             Value::Bool(value) => Some(value.to_string()),
             Value::None
+            | Value::Bytes(_)
             | Value::List(_)
             | Value::Range(_)
             | Value::Object(_)
@@ -1189,6 +1192,14 @@ impl Value {
             | Value::Extern(_) => None,
         }
     }
+}
+
+/// Writes `bytes` in lower-case hex, two digits for each.
+pub(crate) fn write_hex(f: &mut impl fmt::Write, bytes: &[u8]) -> fmt::Result {
+    for byte in bytes {
+        write!(f, "{byte:02x}")?;
+    }
+    Ok(())
 }
 
 /// Writes `text` as a string literal that stands for it: in quotes, with
@@ -1255,6 +1266,12 @@ pub(crate) fn write_shown(
             Value::Float(value) => write!(f, "{value}")?,
             Value::Bool(value) => write!(f, "{value}")?,
             Value::String(text) => write_string_literal(f, &text)?,
+            // As it is made, since bytes have no literal.
+            Value::Bytes(bytes) => {
+                f.write_str("Bytes.fromHex(\"")?;
+                write_hex(f, &bytes)?;
+                f.write_str("\")")?;
+            }
             Value::None => f.write_str("none")?,
             Value::Range(range) => write!(f, "{range}")?,
             Value::Function(function) => write!(f, "<fn {}>", function.name())?,

@@ -2,7 +2,8 @@
 title: Extern Declarations
 type: concept
 description: How extern declarations name GCSL 2 host operations, opaque
-  types, and the runtime primitives that the standard library uses.
+  types, and the runtime primitives and types that the standard library
+  uses.
 related:
   - gcsl2/language/functions
   - gcsl2/language/declaring-types
@@ -47,6 +48,21 @@ You can import `"builtins"` or write a primitive's declaration in your
 own file. These are the library's own tools and carry no promise of
 stability. Use the library's ordinary methods, such as `items.len()`,
 when you want its public interface.
+
+## Runtime types
+
+`extern "builtin" type` declares a type that the runtime provides and
+represents itself. The prelude declares the only one,
+[`Bytes`](~gcsl2/language/bytes):
+
+```gcsl
+extern "builtin" type Bytes
+```
+
+Every declaration of a runtime type names the same type, so a file that
+writes this declaration itself gets the prelude's `Bytes`. A name the
+runtime doesn't provide is an error at the declaration. A runtime type
+can't take type parameters or a meaning, and a host can't bind it.
 
 ## Extern functions
 
