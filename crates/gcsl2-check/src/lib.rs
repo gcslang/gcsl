@@ -1867,6 +1867,7 @@ impl Checker<'_> {
             probe: None,
             call_only_ok: None,
             wrapped_thunk: None,
+            kinded_body: None,
             generics: std::collections::HashMap::new(),
             generic_log: Vec::new(),
             instances_checking: 0,
@@ -2119,6 +2120,7 @@ impl Checker<'_> {
             probe: None,
             call_only_ok: None,
             wrapped_thunk: None,
+            kinded_body: None,
             generics: HashMap::new(),
             generic_log: Vec::new(),
             instances_checking: 0,
@@ -2505,6 +2507,10 @@ pub(crate) struct Checker<'a> {
     /// is and the parameter's name: the body that wraps it is the callable
     /// checked at that place. See [`Checker::wrap`].
     wrapped_thunk: Option<(Span, Option<Arc<str>>)>,
+    /// While the body of a definition of a kind is checked, where it is
+    /// and the definition: it is checked as a callable of no arguments,
+    /// and reported as the definition's. See [`crate::kinds`].
+    kinded_body: Option<(Span, function::DefId)>,
     /// The lambdas checked at each call made so far.
     generics: std::collections::HashMap<generic::LambdaId, generic::Generic>,
     /// Each lambda made and instance begun, with the number of its body,

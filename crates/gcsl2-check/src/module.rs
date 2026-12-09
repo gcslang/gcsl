@@ -2325,8 +2325,10 @@ impl Checker<'_> {
                 (binding.name.clone(), binding.name_span)
             };
             // A definition of a kind, named by its kinded key, is shared as
-            // a name, and is not a field.
-            if name.contains('@') {
+            // a name, and is not a field. So is a generic function, which
+            // can only be called, or given its types, and so cannot be a
+            // value: as most kinds are.
+            if name.contains('@') || self.exports_generic_function(id) {
                 continue;
             }
             match self.unit_stack.last().copied().filter(|_| deferred) {
@@ -2335,6 +2337,20 @@ impl Checker<'_> {
             }
             self.add_field(name, id, span);
         }
+    }
+
+    /// Whether `id`, a binding an import made, names a generic function of
+    /// the unit it is imported from.
+    fn exports_generic_function(&mut self, id: BindingId) -> bool {
+        let Some(Imported::Name(unit, name)) = self.imported.get(&id).cloned() else {
+            return false;
+        };
+        let Some(found) = self.unit_binding(unit, &name, false) else {
+            return false;
+        };
+        self.scopes.bindings[found.0]
+            .def
+            .is_some_and(|def| self.def_syntax(def).type_params().is_some())
     }
 
     /// The unit a name used as an object refers to, if it is one an import

@@ -373,7 +373,7 @@ impl Checker<'_> {
 
 /// `function` with the type parameters in `map` replaced by their types,
 /// which is no longer generic.
-fn instance(function: &FnTy, map: &HashMap<DeclId, Ty>) -> FnTy {
+pub(crate) fn instance(function: &FnTy, map: &HashMap<DeclId, Ty>) -> FnTy {
     let substituted = Ty::Function(Arc::new(FnTy {
         type_params: Vec::new(),
         ..function.clone()

@@ -21,13 +21,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gcsl2_diagnostics::{Diagnostic, Span, TextRange};
+use gcsl2_runtime::Value;
+use gcsl2_runtime::ir::NodeKind;
 use gcsl2_syntax::SyntaxToken;
 use gcsl2_syntax::ast::{FnDef, KindHead, KindedName, kinded_key};
 use gcsl2_syntax::name;
 
 use crate::block::BindingId;
 use crate::expr::quoted;
-use crate::function::{DefForm, DefId, KindBody};
+use crate::failure::GivenArg;
+use crate::function::{BodySyntax, DefForm, DefId, FunctionSpec, KindBody};
 use crate::module::Imported;
 use crate::suggest::similar;
 use crate::ty::{DeclId, FnTy};
@@ -76,6 +79,7 @@ impl Checker<'_> {
             ty: body,
             gives,
             param,
+            ordered: ty.ordered,
         });
         self.defs[id.0].kind = Some(found.clone());
         Some(found)
@@ -307,9 +311,138 @@ impl Checker<'_> {
         }
     }
 
+    /// The body of definition `id`, `syntax`, of a kind, at `span`: a call
+    /// of its kind with its name and its body, a callable of no arguments
+    /// whose code is the definition's block. The definition's function,
+    /// which `test@boots` is, takes the definition's parameters, so the
+    /// body captures them: it is a thunk, whose arguments are fixed.
+    ///
+    /// The body is checked as the definition: against the result written
+    /// on it, as ordered as the definition is, with what is ordered in it
+    /// reported as the definition's, and against what the kind's body
+    /// parameter takes. Its kind is generic in what the body gives, which
+    /// the call finds from the body's type, as for any generic call.
+    pub(crate) fn kinded_call(&mut self, id: DefId, syntax: &FnDef, span: Span) -> Typed {
+        let (Some(kind), Some(block), Some(KindHead::Name(head))) = (
+            self.defs[id.0].kind.clone(),
+            syntax.body(),
+            syntax.as_kinded().and_then(|kinded| kinded.kind()),
+        ) else {
+            return Typed::ERROR;
+        };
+        // The kind, read as a callee is, so that a generic one can be.
+        let head_span = self.span(head.syntax());
+        let outer = self.generic_ok.replace(head_span.range);
+        let callee = self.name_ref(&head);
+        self.generic_ok = outer;
+        let (Some(callee_node), Ty::Function(kind_ty)) = (callee.node, callee.ty.unfold().clone())
+        else {
+            return Typed::ERROR;
+        };
+        let callee_binding = head
+            .text()
+            .and_then(|text| self.scopes.lookup(&text))
+            .map(|(binding, _)| binding);
+        if let Some(def) = callee_binding.and_then(|binding| self.scopes.bindings[binding.0].def) {
+            self.note_def_call(def);
+        }
+
+        // The definition's name, as its kind is given it.
+        let Some(name) = syntax.as_kinded().and_then(|kinded| kinded.full_name()) else {
+            return Typed::ERROR;
+        };
+        let name_node = self.add(NodeKind::Const(Value::String(name.into())), span);
+
+        // Its body, a callable of no arguments.
+        let block_span = self.span(block.syntax());
+        let outer = self.kinded_body.replace((block_span, id));
+        let (checked, _, _) = self.function(FunctionSpec {
+            params: None,
+            expected: Some(kind.ty.clone()),
+            result: syntax.result(),
+            ordered: self.defs[id.0].body_ordered,
+            body: BodySyntax::Block(block),
+            def: None,
+            inferred: Vec::new(),
+            probing: false,
+            method: None,
+            receiver: None,
+            static_fn: false,
+            carried: Vec::new(),
+            type_params: None,
+            throws: None,
+            span: block_span,
+        });
+        self.kinded_body = outer;
+        let Ok((body, body_ty)) = checked else {
+            return Typed::ERROR;
+        };
+        self.check_kinded_result(&kind, syntax, &body_ty);
+        let key = self.def_name(id);
+        let body_node = self.add(
+            NodeKind::Closure {
+                body,
+                up: 0,
+                name: key,
+                this: None,
+            },
+            block_span,
+        );
+
+        // The call, its kind's type parameters found from the body.
+        let body_given = Ty::Function(body_ty);
+        let mut found = crate::infer::Found::new();
+        if let Some(param) = kind_ty.params.last() {
+            crate::infer::unify(
+                &param.ty,
+                &body_given,
+                &kind_ty.type_params,
+                &mut found,
+                span,
+            );
+        }
+        let map: HashMap<DeclId, Ty> = kind_ty
+            .type_params
+            .iter()
+            .map(|var| {
+                let ty = match found.remove(var.id()) {
+                    Some(candidates) if !candidates.is_empty() => {
+                        Ty::union(candidates.into_iter().map(|(ty, _)| ty))
+                    }
+                    _ => var.bound(),
+                };
+                (var.id().clone(), ty)
+            })
+            .collect();
+        let function = crate::infer::instance(&kind_ty, &map);
+        let given = [GivenArg::Value(Ty::String), GivenArg::Value(body_given)];
+        let throws = self.call_throws(&function, &given, callee_binding);
+        let stepped = self.call_ordered(&function, &given, false, span);
+        let name_slot = self.slot(name_node);
+        let body_slot = self.slot(body_node);
+        let args = vec![
+            Some(self.slot_ref(name_slot)),
+            Some(self.slot_ref(body_slot)),
+        ];
+        let node = self.add(
+            NodeKind::Call {
+                callee: callee_node,
+                args,
+            },
+            span,
+        );
+        self.mark_fails(node, throws);
+        let typed = Typed::new(node, function.result.clone());
+        if stepped {
+            self.step(typed, span)
+        } else {
+            typed
+        }
+    }
+
     /// `test@boots`: a definition of a kind, by its kind and its name.
-    /// Found as any name is, by its kinded key. Using one is not built
-    /// yet, which is reported.
+    /// Found as any name is, by its kinded key: its function, which calls
+    /// its kind with its name and its body.
     pub(crate) fn kinded_name(&mut self, expr: &KindedName) -> Typed {
         let span = self.span(expr.syntax());
         let Some(name) = expr.name() else {
@@ -335,7 +468,7 @@ impl Checker<'_> {
             return Typed::ERROR;
         };
         let key = kinded_key(&kind, &name);
-        let Some((id, _)) = self.lookup(&key) else {
+        let Some((id, found)) = self.lookup(&key) else {
             let prefix = format!("{kind}@");
             let known: Vec<Arc<str>> = self
                 .scopes
@@ -357,8 +490,12 @@ impl Checker<'_> {
             return Typed::ERROR;
         };
         self.note_mention(id, span);
-        self.note_occurrence(span, id, crate::facts::Access::Read);
-        self.scopes.bindings[id.0].read = true;
-        self.not_built(expr.syntax(), "uses of a kind's definitions")
+        if let Some(imported) = self.imported.get(&id).cloned() {
+            self.scopes.bindings[id.0].read = true;
+            let typed = self.imported_value(imported, span);
+            self.note_imported_use(span, id);
+            return typed;
+        }
+        self.read_binding(id, Some(found), &key, span)
     }
 }

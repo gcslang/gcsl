@@ -165,15 +165,49 @@ fn an_exported_definition_of_a_kind_is_shared_and_not_a_field() {
         ("/proj/main.gcsl", "import util\nutil"),
     ];
     assert_eq!(run_files(&files, "/proj/main.gcsl"), "{ y = 2 }");
-    // Found through the directory that exports it: using it is what is
-    // reported.
+    // Found through the directory that exports it.
     let files = [
         ("/proj/mod.gcsl", ""),
         lib,
         util,
-        ("/proj/main.gcsl", "import test@boots from util\ntest@boots"),
+        (
+            "/proj/main.gcsl",
+            "import test@boots from util\ntest@boots()",
+        ),
     ];
-    insta::assert_snapshot!(run_files(&files, "/proj/main.gcsl"));
+    assert_eq!(run_files(&files, "/proj/main.gcsl"), "1");
+}
+
+#[test]
+fn export_all_shares_generic_functions_as_names() {
+    // A library of kinds, which are generic.
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        (
+            "/proj/lib/a.gcsl",
+            "defkind test<R>(_name: String, body: () -> R) -> R { body() }\ntest boots() { 1 }\nx = 1",
+        ),
+        ("/proj/util/a.gcsl", "export * from lib"),
+        (
+            "/proj/main.gcsl",
+            "import util\nimport test, test@boots from util\ntest more() { test@boots() + 1 }\n[util, test@more()]",
+        ),
+    ];
+    assert_eq!(run_files(&files, "/proj/main.gcsl"), "[{ x = 1 }, 2]");
+    // A plain generic function.
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        ("/proj/lib/a.gcsl", "fn id<T>(value: T): T { value }\nx = 1"),
+        ("/proj/util/a.gcsl", "export * from lib"),
+        (
+            "/proj/main.gcsl",
+            "import util\nimport id from util\n[util, id(3), util.id(\"a\")]",
+        ),
+    ];
+    assert_eq!(
+        run_files(&files, "/proj/main.gcsl"),
+        "[{ x = 1 }, 3, \"a\"]"
+    );
 }
 
 #[test]
@@ -252,11 +286,158 @@ fn a_function_is_named_without_fn_at() {
     );
 }
 
+/// Checks each program's value against the same program written by hand,
+/// the definition as a function that calls its kind with its name and a
+/// lambda of its body.
+fn as_written_by_hand(cases: &[(&str, &str, &str)]) {
+    for (kinded, by_hand, expected) in cases {
+        assert_eq!(value(kinded), *expected, "`{kinded}`");
+        assert_eq!(value(by_hand), *expected, "`{by_hand}`");
+    }
+}
+
 #[test]
-fn using_a_definition_of_a_kind_is_not_built() {
-    insta::assert_snapshot!(failure(&format!(
-        "{TEST}test boots() {{ 1 }}\ntest dev.peios.installerd() {{ 1 }}\nlet lib = {{}}\n[test@boots(), test@dev.peios.installerd, lib.test@boots]"
-    )));
+fn a_definition_of_a_kind_is_called_through_its_kind() {
+    as_written_by_hand(&[
+        (
+            "defkind test<R>(_name: String, body: () -> R) -> R { body() }\ntest boots() { 41 + 1 }\ntest@boots()",
+            "defkind test<R>(_name: String, body: () -> R) -> R { body() }\nfn boots() -> Int { test(\"boots\", () => 41 + 1) }\nboots()",
+            "42",
+        ),
+        (
+            "defkind test<R>(_name: String, body: () -> R) -> R { body() }\ntest add(a: Int, b: Int = 10) { a + b }\n[test@add(2, b = 3), test@add(1)]",
+            "defkind test<R>(_name: String, body: () -> R) -> R { body() }\nfn add(a: Int, b: Int = 10) -> Int { test(\"add\", () => a + b) }\n[add(2, b = 3), add(1)]",
+            "[5, 11]",
+        ),
+        (
+            "defkind named(name: String, body: Thunk<Int>): String { \"{name}={body()}\" }\nnamed boots() { 6 * 7 }\nnamed dev.peios.installerd() { 1 }\n[named@boots(), named@dev.peios.installerd()]",
+            "defkind named(name: String, body: Thunk<Int>): String { \"{name}={body()}\" }\nfn boots(): String { named(\"boots\", () => 6 * 7) }\nfn installerd(): String { named(\"dev.peios.installerd\", () => 1) }\n[boots(), installerd()]",
+            "[\"boots=42\", \"dev.peios.installerd=1\"]",
+        ),
+    ]);
+}
+
+#[test]
+fn a_kind_decides_whether_and_how_often_a_body_runs() {
+    assert_eq!(
+        value(
+            "defkind twice<R>(_name: String, body: Thunk<R>): List<R> { [body(), body()] }\ntwice boots(n: Int) { n * 2 }\ntwice@boots(4)"
+        ),
+        "[8, 8]"
+    );
+    assert_eq!(
+        value(
+            "defkind skip(_name: String, _body: Thunk<Int>): Int { 0 }\nskip bad() { 1 // 0 }\nskip@bad()"
+        ),
+        "0"
+    );
+}
+
+#[test]
+fn a_kind_can_keep_a_body_to_run_later() {
+    assert_eq!(
+        value(
+            "defkind later<R>(_name: String, body: Thunk<R>): Thunk<R> { body }\nlater boots(n: Int) { n + 1 }\nlet kept = later@boots(41)\nkept()"
+        ),
+        "42"
+    );
+}
+
+#[test]
+fn a_definition_of_a_kind_is_a_value() {
+    assert_eq!(
+        value(&format!(
+            "{TEST}test boots(n: Int) {{ n + 1 }}\nlet f = test@boots\n[f(1), [test@boots][0](2)]"
+        )),
+        "[2, 3]"
+    );
+}
+
+#[test]
+fn a_return_leaves_the_body_of_a_definition_of_a_kind() {
+    assert_eq!(
+        value(
+            "defkind wrap(_name: String, body: Thunk<Int>): List<Int> { [body(), 0] }\nwrap early(n: Int) { if n > 0 { return 1 }; 2 }\n[wrap@early(1), wrap@early(0)]"
+        ),
+        "[[1, 0], [2, 0]]"
+    );
+}
+
+#[test]
+fn a_failure_in_a_body_is_caught_where_the_kind_calls_it() {
+    assert_eq!(
+        value(
+            "defkind guard(_name: String, escaping body: Thunk<Int>): Int { try body() catch -1 }\nguard bad() { 1 // 0 }\nguard good() { 6 // 2 }\n[guard@bad(), guard@good()]"
+        ),
+        "[-1, 3]"
+    );
+    assert_eq!(
+        value(&format!(
+            "{TEST}test bad() {{ 1 // 0 }}\ntry test@bad() catch 5"
+        )),
+        "5"
+    );
+}
+
+#[test]
+fn an_ordered_kind_runs_its_ordered_code_before_the_body_it_calls() {
+    // The error a run reports first is from what ran first.
+    let fail = "fn fail(m: String) -> Int { throw m }\n";
+    let first = |text: &str| messages(&format!("{fail}{text}"))[0].clone();
+    assert!(
+        first(
+            "defkind step<R>(name: String, body: () -> R) -> R { fail(\"kind {name}\"); body() }\nstep a() { fail(\"body\") }\nstep@a()"
+        )
+        .contains("kind a"),
+    );
+    assert!(
+        first(
+            "defkind step<R>(name: String, body: () -> R) -> R { let r = body(); fail(\"kind {name}\"); r }\nstep a() { fail(\"body\") }\nstep@a()"
+        )
+        .contains("body"),
+    );
+}
+
+#[test]
+fn bodies_with_equal_arguments_are_equal() {
+    assert_eq!(
+        value(
+            "defkind keep<R>(_name: String, body: Thunk<R>): Thunk<R> { body }\nkeep k(n: Int) { n }\n[keep@k(1) == keep@k(1), keep@k(1) == keep@k(2)]"
+        ),
+        "[true, false]"
+    );
+}
+
+#[test]
+fn a_definition_of_a_kind_in_an_object_reads_its_fields() {
+    assert_eq!(
+        value(&format!(
+            "{TEST}let suite = {{ n = 3; test boots() {{ n * 2 }}; twice = test@boots() }}\nsuite.twice"
+        )),
+        "6"
+    );
+}
+
+#[test]
+fn a_definition_of_a_kind_imported_from_another_directory() {
+    let lib = (
+        "/proj/lib/a.gcsl",
+        "defkind test<R>(_name: String, body: () -> R) -> R { body() }\ntest boots() { 1 }",
+    );
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        lib,
+        (
+            "/proj/main.gcsl",
+            "import test, test@boots from lib\ntest more() { test@boots() + 1 }\ntest@more()",
+        ),
+    ];
+    assert_eq!(run_files(&files, "/proj/main.gcsl"), "2");
+}
+
+#[test]
+fn reading_a_definition_of_a_kind_from_an_object_is_not_built() {
+    insta::assert_snapshot!(failure(&format!("{TEST}let lib = {{}}\nlib.test@boots")));
 }
 
 #[test]

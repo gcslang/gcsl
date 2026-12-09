@@ -126,6 +126,9 @@ pub(crate) struct Def {
     /// For a definition of a kind, once its kind is found, what the kind
     /// gives its definitions: see [`KindBody`].
     pub(crate) kind: Option<Arc<KindBody>>,
+    /// For a definition of a kind, whether its body is ordered: as written,
+    /// or as its kind's body parameter is.
+    pub(crate) body_ordered: bool,
 }
 
 /// What a kind says of its definitions, through its body parameter: the
@@ -142,6 +145,8 @@ pub(crate) struct KindBody {
     pub(crate) gives: Ty,
     /// Where its body parameter is written.
     pub(crate) param: Span,
+    /// Whether calling the kind is ordered: its own `->`.
+    pub(crate) ordered: bool,
 }
 
 /// What a definition is: a function, a kind, or a definition written with
@@ -328,6 +333,9 @@ pub(crate) enum BodySyntax {
     /// An `extern fn`'s, which has none: its host's operation. See
     /// [`operation`](crate::operation).
     Operation(FnDef),
+    /// A definition of a kind's, which calls its kind with its name and a
+    /// callable of its block: see [`crate::kinds`].
+    Kinded(FnDef),
 }
 
 impl This {
@@ -348,7 +356,7 @@ impl BodySyntax {
             BodySyntax::Block(block) => block.syntax(),
             BodySyntax::Expr(expr) => expr.syntax(),
             BodySyntax::Assignment(assignment) => assignment.syntax(),
-            BodySyntax::Operation(def) => def.syntax(),
+            BodySyntax::Operation(def) | BodySyntax::Kinded(def) => def.syntax(),
         }
     }
 }
@@ -750,6 +758,7 @@ impl Checker<'_> {
                 at: Some(at),
                 form,
                 kind: None,
+                body_ordered: false,
             });
             self.found_def(def);
             if type_binding.is_none() {
@@ -820,6 +829,7 @@ impl Checker<'_> {
             at: Some(at),
             form: DefForm::Function,
             kind: None,
+            body_ordered: false,
         });
         self.found_def(def);
     }
@@ -1253,11 +1263,22 @@ impl Checker<'_> {
                 .with_note("its kind gives it what it gives: the kind's type parameters are found from its body"),
             );
         }
+        // A definition of a kind is a function of its parameters that
+        // calls its kind with its name and its body: see `crate::kinds`.
+        // Its body is ordered as `ordered` says, and calling it is
+        // ordered as calling its kind is.
+        let (body, result, ordered) = match &kind {
+            Some(kind) => {
+                self.defs[id.0].body_ordered = ordered;
+                (BodySyntax::Kinded(syntax.clone()), None, kind.ordered)
+            }
+            None => (body, syntax.result(), ordered),
+        };
 
         let spec = FunctionSpec {
             params: syntax.params(),
             expected: None,
-            result: syntax.result(),
+            result,
             ordered,
             body,
             def: Some(id),
@@ -1282,9 +1303,6 @@ impl Checker<'_> {
             Ok((_, ty)) | Err(Some(ty)) => Some(ty.clone()),
             Err(None) => None,
         };
-        if let (Some(kind), Some(ty)) = (&kind, &checked_ty) {
-            self.check_kinded_result(kind, &syntax, ty);
-        }
         if syntax.as_kind().is_some()
             && let Some(ty) = &checked_ty
         {
@@ -1586,6 +1604,7 @@ impl Checker<'_> {
             at: None,
             form: DefForm::Function,
             kind: None,
+            body_ordered: false,
         });
         self.found_def(syntax);
         Some(id)
@@ -2389,6 +2408,10 @@ impl Checker<'_> {
                     this.empty_object(body_span)
                 }
                 BodySyntax::Operation(_) => unreachable!("an `extern fn` has no code"),
+                BodySyntax::Kinded(def) => {
+                    let id = spec.def.expect("a definition of a kind is a definition");
+                    this.kinded_call(id, def, body_span)
+                }
             };
             this.control = false;
             // A lambda given where a callable that gives `{}` is expected has
@@ -3232,6 +3255,10 @@ impl Checker<'_> {
             Expr::Name(name) => name
                 .text()
                 .and_then(|text| self.scopes.lookup(&text))
+                .map(|(id, _)| id),
+            Expr::KindedName(name) => name
+                .key()
+                .and_then(|key| self.scopes.lookup(&key))
                 .map(|(id, _)| id),
             // A definition read through an import of its unit, as in
             // `helpers.join(…)`, is called as one read by its name is.

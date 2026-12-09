@@ -22,11 +22,9 @@ defkind test<R>(name: String, body: () -> R) -> R {
 }
 
 test boots() { vm.boot() }
-```
 
-This version of GCSL 2 declares and checks kinds and their definitions.
-Using a definition of a kind, as `test@boots()` does, is reported as not
-available.
+test@boots()    # prints "running boots", then boots the VM
+```
 
 ## Declaring a kind
 
@@ -82,6 +80,39 @@ suite    # { size = 2 }
 `fn` is the plain kind, whose definitions are named without it: `fn@boots`
 is an error, with a fix to `boots`.
 
+## Using a definition of a kind
+
+`test@boots` is a function, which can be called, kept and passed on like
+any other. Calling it calls the kind with the definition's name and its
+body, and gives what the kind gives:
+
+```gcsl
+defkind twice<R>(name: String, body: Thunk<R>): List<R> { [body(), body()] }
+
+twice dice(sides: Int) { sides * 2 }
+
+twice@dice(6)    # [12, 12]
+let roll = twice@dice
+roll(3)          # [6, 6]
+```
+
+The body the kind is given has the call's arguments already in it: it is
+a thunk, called with `()`. The kind can't see the arguments, and decides
+whether to run the body, when, and how often:
+
+```gcsl
+defkind later<R>(name: String, body: Thunk<R>): Thunk<R> { body }
+
+later answer(n: Int) { n + 1 }
+
+let kept = later@answer(41)
+kept()    # 42
+```
+
+A `return` in a definition's body leaves the body, and gives the kind what
+it returns. A failure in the body happens where the kind calls it, so a
+kind can catch it.
+
 ## Ordered and unordered definitions
 
 A kind's body parameter says whether its definitions are ordered. Its
@@ -108,7 +139,10 @@ at the definition.
 A kind is imported as any name is, and keeps its name: `import test from
 lib` lets a file define tests, and `import test as check from lib` is an
 error. A definition of a kind is imported by its kinded name, `import
-test@boots from lib`, which can't be renamed either.
+test@boots from lib`, which can't be renamed either. An `export` shares a
+definition of a kind as a name, never as a field of its directory's
+object. Reading one from an object, as in `lib.test@boots`, is not
+available in this version of GCSL 2: import it instead.
 
 See [Functions](~gcsl2/language/functions) for `Thunk` parameters and
 `escaping`.

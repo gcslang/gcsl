@@ -1077,9 +1077,15 @@ impl Callable {
             .paths
             .get(&place.file)
             .map_or(Path::new(""), PathBuf::as_path);
+        // A definition of a kind is named by its kinded key, `test@boots`;
+        // no other name holds `@`.
+        let (kind, name) = function
+            .name()
+            .split_once('@')
+            .unwrap_or(("fn", function.name()));
         Some(Definition {
-            kind: Arc::from("fn"),
-            name: Arc::from(function.name()),
+            kind: Arc::from(kind),
+            name: Arc::from(name),
             directory: path.parent().unwrap_or(Path::new("")).to_path_buf(),
             place,
             identity,

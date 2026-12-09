@@ -1071,6 +1071,38 @@ fn a_loaded_definition_has_a_code_identity_and_place() {
 }
 
 #[test]
+fn a_loaded_definition_of_a_kind_has_its_kind_and_name() {
+    let text = "defkind test<R>(_name: String, body: () -> R) -> R { body() }\ntest boots(n: Int) { n }\ntest dev.peios.installerd() { 1 }\n[test@boots, test@dev.peios.installerd]";
+    let program = program(Program::load_text(
+        load(Bindings::new()),
+        "/src/input.gcsls",
+        text,
+    ));
+    let handle = finished(&mut program.test_request(Want::Look(program.root()))).unwrap();
+    let Some(View::List(items)) = handle.view() else {
+        panic!("expected a list")
+    };
+    let definitions: Vec<(String, String)> = items
+        .iter()
+        .map(|item| {
+            let item = finished(&mut program.test_request(Want::Look(item.clone()))).unwrap();
+            let Some(View::Callable(callable)) = item.view() else {
+                panic!("expected a callable")
+            };
+            let definition = callable.definition().expect("a named definition");
+            (definition.kind.to_string(), definition.name.to_string())
+        })
+        .collect();
+    assert_eq!(
+        definitions,
+        [
+            ("test".to_owned(), "boots".to_owned()),
+            ("test".to_owned(), "dev.peios.installerd".to_owned()),
+        ]
+    );
+}
+
+#[test]
 fn a_view_keeps_the_module_in_a_type_mark() {
     let text = "type Port = distinct Int\nPort{ 8 }";
     let program = program(Program::load_text(
