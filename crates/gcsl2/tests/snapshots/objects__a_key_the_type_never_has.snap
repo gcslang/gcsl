@@ -1,0 +1,27 @@
+---
+source: crates/gcsl2/tests/objects.rs
+expression: "warnings(\"let o = { a = 1 }\\n[o.get(\\\"zz\\\"), o.has(\\\"zz\\\"), o.pick(\\\"zz\\\")]\")"
+---
+warning: this object never has a field `zz`
+  ╭▸ input:2:8
+  │
+2 │ [o.get("zz"), o.has("zz"), o.pick("zz")]
+  │        ━━━━
+  │
+  ╰ note: its type has no field with this key
+
+warning: this object never has a field `zz`
+  ╭▸ input:2:21
+  │
+2 │ [o.get("zz"), o.has("zz"), o.pick("zz")]
+  │                     ━━━━
+  │
+  ╰ note: its type has no field with this key
+
+warning: this object never has a field `zz`
+  ╭▸ input:2:35
+  │
+2 │ [o.get("zz"), o.has("zz"), o.pick("zz")]
+  │                                   ━━━━
+  │
+  ╰ note: its type has no field with this key

@@ -99,6 +99,11 @@ pub struct Marked {
     /// as, whose trace throwing it again keeps. Equality and the debug
     /// form ignore it.
     pub(crate) thrown: Option<Arc<crate::EvalError>>,
+    /// For a value of a type that says what it is compared by, what its
+    /// `equalBy()` gave, once a key held it: a key is encoded by that, so
+    /// that two keys are the same when `==` says they are. Equality and
+    /// the debug form ignore it.
+    pub(crate) projection: OnceLock<Value>,
 }
 
 impl Marked {
@@ -106,10 +111,17 @@ impl Marked {
     /// make. Not for hosts: use `Program::make`.
     #[doc(hidden)]
     pub fn new_checked_elsewhere(mark: Mark, value: Value) -> Self {
+        Self::new(mark, value, None)
+    }
+
+    /// A value of the type `mark` says, with payload `value`, thrown as
+    /// `thrown` if it was.
+    pub(crate) fn new(mark: Mark, value: Value, thrown: Option<Arc<crate::EvalError>>) -> Self {
         Self {
             mark,
             value,
-            thrown: None,
+            thrown,
+            projection: OnceLock::new(),
         }
     }
 
@@ -450,9 +462,57 @@ impl FieldName {
 
 /// The keys of an object's fields, in order. Objects of one type share one
 /// shape.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct Shape {
     fields: Box<[FieldName]>,
+    /// For a shape of more than [`SEARCHED`] fields, where each key is,
+    /// made the first time a key is looked for. Boxed, as the next, so that
+    /// a shape that never needs them, which is most, stays small.
+    index: OnceLock<Box<KeyIndex>>,
+    /// A few key filters found to keep every key it has, so that a view of
+    /// an object of it through one is the object itself: an object a
+    /// method is called on many times is looked through once.
+    whole_for: OnceLock<Box<std::sync::Mutex<Vec<Arc<crate::key::KeyFilter>>>>>,
+}
+
+impl Clone for Shape {
+    /// The same keys, with what was found about them found again.
+    fn clone(&self) -> Self {
+        Self::new(self.fields.clone())
+    }
+}
+
+/// The most fields a shape, or an object being made, finds a key among by
+/// comparing it with each: one with more keeps an index.
+pub const SEARCHED: usize = 16;
+
+/// Where each of a run of fields' keys is, by the key's hash.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct KeyIndex(std::collections::HashMap<u64, Vec<usize>>);
+
+impl KeyIndex {
+    /// An index of `fields`.
+    fn of(fields: &[FieldName]) -> Self {
+        let mut index = Self::default();
+        for (position, field) in fields.iter().enumerate() {
+            index.insert(&field.key, position);
+        }
+        index
+    }
+
+    /// Records that the field at `position` has key `key`.
+    pub(crate) fn insert(&mut self, key: &Key, position: usize) {
+        self.0.entry(key.hash_value()).or_default().push(position);
+    }
+
+    /// Where the field of `fields` whose key is `key` is.
+    pub(crate) fn find(&self, fields: &[FieldName], key: &Key) -> Option<usize> {
+        self.0
+            .get(&key.hash_value())?
+            .iter()
+            .copied()
+            .find(|&position| fields[position].key.same(key))
+    }
 }
 
 impl Shape {
@@ -460,6 +520,8 @@ impl Shape {
     pub fn new(fields: impl Into<Box<[FieldName]>>) -> Self {
         Self {
             fields: fields.into(),
+            index: OnceLock::new(),
+            whole_for: OnceLock::new(),
         }
     }
 
@@ -468,9 +530,92 @@ impl Shape {
         &self.fields
     }
 
+    /// Whether `filter` keeps every key it has, as `keeps` says of each,
+    /// remembering a yes: see [`Shape::whole_for`].
+    pub(crate) fn kept_whole(
+        &self,
+        filter: &Arc<crate::key::KeyFilter>,
+        keeps: impl Fn(&Key) -> bool,
+    ) -> bool {
+        /// The most filters a shape remembers.
+        const REMEMBERED: usize = 8;
+        let remembered = self.whole_for.get_or_init(Box::default);
+        let known = remembered.lock().expect("never poisoned");
+        if known.iter().any(|seen| Arc::ptr_eq(seen, filter)) {
+            return true;
+        }
+        drop(known);
+        let whole = self.fields.iter().all(|field| keeps(&field.key));
+        if whole {
+            let mut known = remembered.lock().expect("never poisoned");
+            if known.len() < REMEMBERED {
+                known.push(filter.clone());
+            }
+        }
+        whole
+    }
+
     /// Where the field whose key is `key` is.
     pub fn position(&self, key: &Key) -> Option<usize> {
-        self.fields.iter().position(|field| field.key.same(key))
+        if self.fields.len() <= SEARCHED {
+            return self.fields.iter().position(|field| field.key.same(key));
+        }
+        self.index
+            .get_or_init(|| Box::new(KeyIndex::of(&self.fields)))
+            .find(&self.fields, key)
+    }
+}
+
+/// The fields of an object being made, in order. A field whose key is the
+/// same as one already there replaces it, key and value, in its place.
+#[derive(Default)]
+pub(crate) struct Gathered {
+    names: Vec<FieldName>,
+    values: Vec<Lazy>,
+    /// Once there are more than [`SEARCHED`] fields, where each key is.
+    index: Option<KeyIndex>,
+}
+
+impl Gathered {
+    /// Where the field whose key is `key` is, if there is one.
+    pub(crate) fn position(&self, key: &Key) -> Option<usize> {
+        match &self.index {
+            Some(index) => index.find(&self.names, key),
+            None => self.names.iter().position(|made| made.key.same(key)),
+        }
+    }
+
+    /// Adds a field, or replaces the one with the same key, keeping its
+    /// place. Gives where the field it replaced was, if it did.
+    pub(crate) fn put(&mut self, name: FieldName, value: Lazy) -> Option<usize> {
+        if let Some(position) = self.position(&name.key) {
+            self.names[position] = name;
+            self.values[position] = value;
+            return Some(position);
+        }
+        let position = self.names.len();
+        if let Some(index) = &mut self.index {
+            index.insert(&name.key, position);
+        }
+        self.names.push(name);
+        self.values.push(value);
+        if self.index.is_none() && self.names.len() > SEARCHED {
+            self.index = Some(KeyIndex::of(&self.names));
+        }
+        None
+    }
+
+    /// The object of the fields' keys, holding `values` in their place.
+    pub(crate) fn finish_with(self, values: Vec<Lazy>) -> Object {
+        Object::new(Arc::new(Shape::new(self.names)), values.into_boxed_slice())
+    }
+
+    /// The object of the fields.
+    pub(crate) fn finish(self) -> Object {
+        Object::new(
+            Arc::new(Shape::new(self.names)),
+            self.values.into_boxed_slice(),
+        )
     }
 }
 
@@ -987,6 +1132,11 @@ impl Object {
     /// The object's shape.
     pub fn shape(&self) -> &Shape {
         &self.0.shape
+    }
+
+    /// Its shape, to share with another object of the same keys.
+    pub(crate) fn shape_arc(&self) -> Arc<Shape> {
+        self.0.shape.clone()
     }
 
     pub(crate) fn fields(&self) -> &[Lazy] {

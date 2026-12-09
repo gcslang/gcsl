@@ -1325,7 +1325,10 @@ impl Checker<'_> {
             .collect();
         let keys = keys
             .into_iter()
-            .map(|(slot, key_span)| self.load(slot, key_span))
+            .map(|(slot, key_span)| {
+                let key = self.load(slot, key_span);
+                self.key_by(key, key_span)
+            })
             .collect();
         let node = self.add(
             NodeKind::Object(ObjectNode {
@@ -2692,11 +2695,117 @@ impl Checker<'_> {
                 .with_help("declare the field after the spread"),
             );
         }
+        // A field that only the spread's types for other fields may replace
+        // is there either way: it keeps its place in the type, holding its
+        // own type or one of theirs. Theirs must fit its type widened, as a
+        // certain replacement's must. A type parameter's value may replace
+        // it with anything, so then it is not known.
+        let mut kept: Vec<(Option<Ty>, Arc<str>, Ty)> = Vec::new();
+        let mut unfit: Vec<(String, Ty, Ty, bool)> = Vec::new();
+        if !any {
+            let scope = self.scopes.scopes.last().expect("a block is being checked");
+            // Those of earlier such spreads first, so that a field the block
+            // lists after them is the one kept.
+            let listed: Vec<(Option<Ty>, Arc<str>, Ty)> = scope
+                .open_fields
+                .iter()
+                .map(|(name, ty)| (None, name.clone(), ty.clone()))
+                .chain(
+                    scope
+                        .open_keyed
+                        .iter()
+                        .map(|(key, ty)| (Some(key.clone()), Arc::from(""), ty.clone())),
+                )
+                .chain(
+                    scope
+                        .fields
+                        .iter()
+                        .filter(|field| !field.hidden)
+                        .filter(|field| field.binding.is_none() || field.key.is_some())
+                        .map(|field| (field.key.clone(), field.name.clone(), self.field_ty(field))),
+                )
+                .collect();
+            for (key, name, own) in listed {
+                let certain = match &key {
+                    None => known
+                        .iter()
+                        .find(|(field, _)| *field == name)
+                        .map(|(_, value)| value),
+                    Some(key) => keyed
+                        .iter()
+                        .find(|(listed, _)| listed == key)
+                        .map(|(_, value)| value),
+                };
+                let shown = match &key {
+                    None => quoted(&name),
+                    Some(key) => format!("`[{key}]`"),
+                };
+                if let Some(value) = certain {
+                    if !value.fits(&own.widen()) {
+                        unfit.push((shown, own.widen(), value.clone(), true));
+                    }
+                    continue;
+                }
+                let literal = key
+                    .clone()
+                    .unwrap_or_else(|| Ty::Literal(crate::ty::Literal::String(name.clone())));
+                let Some(value) = crate::ty::replaced_by_rests(&rests, &literal) else {
+                    continue;
+                };
+                if !value.fits(&own.widen()) {
+                    unfit.push((shown, own.widen(), value.clone(), false));
+                }
+                kept.push((key, name, Ty::union([own, value])));
+            }
+        }
+        for (shown, widened, value, certain) in unfit {
+            let verb = if certain { "replaces" } else { "could replace" };
+            self.report(
+                Diagnostic::error(
+                    format!(
+                        "this spread {verb} {shown}, which is {}, with {}",
+                        widened.with_article(),
+                        value.with_article()
+                    ),
+                    span,
+                )
+                .with_note(
+                    "a field can only be replaced by a value of its type, so that code using it stays correct",
+                ),
+            );
+        }
         let slot = node.map(|node| self.slot(node));
         let scope = self.scopes.current();
         for field in &mut scope.fields {
             if replaced(field) {
                 field.hidden = true;
+            }
+        }
+        // A type parameter's value may replace any field an earlier spread
+        // gave, with a value of any type.
+        if any {
+            scope.open_fields.clear();
+            scope.open_keyed.clear();
+            scope.open_rests.clear();
+        }
+        for (key, name, ty) in kept {
+            match key {
+                None => match scope
+                    .open_fields
+                    .iter_mut()
+                    .find(|(field, _)| *field == name)
+                {
+                    Some(entry) => entry.1 = ty,
+                    None => scope.open_fields.push((name, ty)),
+                },
+                Some(key) => match scope
+                    .open_keyed
+                    .iter_mut()
+                    .find(|(listed, _)| *listed == key)
+                {
+                    Some(entry) => entry.1 = ty,
+                    None => scope.open_keyed.push((key, ty)),
+                },
             }
         }
         let index = scope.spreads.len();
@@ -2707,13 +2816,13 @@ impl Checker<'_> {
             origins,
         });
         let position = u32::try_from(scope.fields.len()).expect("fewer than 2 ** 32 fields");
+        // A field with a computed key is described by a type for other
+        // fields, which stays true beside the spread's own: only a type
+        // parameter's value, or a field the spread certainly has, takes it
+        // away.
         for item in &mut scope.dynamic {
             if let DynamicItem::Entry { hidden, key_ty, .. } = item
-                && (any
-                    || rests
-                        .iter()
-                        .any(|(rest, _)| key_ty.intersect(rest) != Ty::Never)
-                    || keyed.iter().any(|(listed, _)| listed.fits(key_ty)))
+                && (any || keyed.iter().any(|(listed, _)| listed.fits(key_ty)))
             {
                 *hidden = true;
             }

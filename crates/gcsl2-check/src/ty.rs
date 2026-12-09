@@ -740,6 +740,9 @@ pub struct TypeVar {
     /// Whether an object type spreads it, so that only objects can be
     /// given for it.
     spread: AtomicBool,
+    /// Whether an object type takes it as a key type, as in `{ [K]: V }`,
+    /// so that only a type of values that can be keys can be given for it.
+    keyed: AtomicBool,
 }
 
 impl TypeVar {
@@ -750,7 +753,19 @@ impl TypeVar {
             name,
             bound: Mutex::new(None),
             spread: AtomicBool::new(false),
+            keyed: AtomicBool::new(false),
         }
+    }
+
+    /// Whether an object type takes it as a key type, so that only a type
+    /// of values that can be keys can be given for it, and its values can
+    /// be keys.
+    pub fn is_keyed(&self) -> bool {
+        self.keyed.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_keyed(&self) {
+        self.keyed.store(true, Ordering::Relaxed);
     }
 
     /// Whether an object type spreads it, so that only objects can be
@@ -1052,6 +1067,24 @@ impl ObjectTy {
                 .chain(self.keyed.iter().map(|(key, _)| key_field_name(key)))
                 .collect::<Vec<_>>(),
         )
+    }
+
+    /// The named fields it describes that may be absent, as `port?: Int`:
+    /// those a type for other fields whose keys are string literals takes,
+    /// each with its type, in order.
+    pub fn optional_fields(&self) -> Vec<(Arc<str>, Ty)> {
+        let mut found: Vec<(Arc<str>, Ty)> = Vec::new();
+        for (key, value) in &self.rests {
+            for member in key.members().iter() {
+                if let Ty::Literal(Literal::String(name)) = member
+                    && self.field(name).is_none()
+                    && !found.iter().any(|(listed, _)| listed == name)
+                {
+                    found.push((name.clone(), value.clone()));
+                }
+            }
+        }
+        found
     }
 }
 
@@ -2551,6 +2584,30 @@ pub(crate) fn spread_into(base: &Ty, given: &Ty) -> Ty {
     Ty::union(made)
 }
 
+/// `{ [Any]: Any }`: every object, which the prelude names `Object`.
+pub(crate) fn every_object() -> Ty {
+    Ty::Object(Arc::new(ObjectTy::keyed(
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        vec![(Ty::Any, Ty::Any)],
+    )))
+}
+
+/// What a spread of an object whose other fields `rests` describes may
+/// replace a field with, whose key has the literal type `key`: the union
+/// of the value types of those whose key type takes it, or `None` if none
+/// does. The field is there either way, holding its own value or one of
+/// those.
+pub(crate) fn replaced_by_rests(rests: &[(Ty, Ty)], key: &Ty) -> Option<Ty> {
+    let values: Vec<Ty> = rests
+        .iter()
+        .filter(|(rest, _)| key.fits(rest))
+        .map(|(_, value)| value.clone())
+        .collect();
+    (!values.is_empty()).then(|| Ty::union(values))
+}
+
 /// Where the fields of an object made of those of `base` and then those
 /// of `given` were written: where `given`'s were, for those it lists, and
 /// otherwise where `base`'s were.
@@ -2922,12 +2979,50 @@ impl fmt::Display for Ty {
                     first = false;
                     write!(f, "{}: {ty}", name::display(field))?;
                 }
-                for (key, ty) in object.keyed.iter().chain(&object.rests) {
+                for (key, ty) in &object.keyed {
                     if !first {
                         f.write_str("; ")?;
                     }
                     first = false;
                     write!(f, "[{key}]: {ty}")?;
+                }
+                // A type for other fields whose keys are all literals is
+                // a field of each that may be absent: `port?: Int`.
+                for (key, ty) in &object.rests {
+                    let literals: Option<Vec<Ty>> = key
+                        .members()
+                        .iter()
+                        .map(|member| match member {
+                            Ty::Literal(_) | Ty::None => Some(member.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    match literals.filter(|literals| !literals.is_empty()) {
+                        Some(literals) => {
+                            for literal in literals {
+                                if !first {
+                                    f.write_str("; ")?;
+                                }
+                                first = false;
+                                match literal {
+                                    Ty::Literal(Literal::String(name))
+                                        if !name.is_empty()
+                                            && !name.contains(['`', '\n', '\r']) =>
+                                    {
+                                        write!(f, "{}?: {ty}", name::display(&name))?;
+                                    }
+                                    other => write!(f, "[{other}]?: {ty}")?,
+                                }
+                            }
+                        }
+                        None => {
+                            if !first {
+                                f.write_str("; ")?;
+                            }
+                            first = false;
+                            write!(f, "[{key}]: {ty}")?;
+                        }
+                    }
                 }
                 f.write_str(" }")
             }

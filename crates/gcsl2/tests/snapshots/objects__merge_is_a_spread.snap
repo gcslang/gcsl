@@ -1,0 +1,19 @@
+---
+source: crates/gcsl2/tests/objects.rs
+expression: "failure(\"let _a = { mode = \\\"debug\\\" }.merge({ mode = 3 })\nlet m: { [String]: String } = { x = \\\"y\\\" }\nlet _b = { n = 1 }.merge(m)\")"
+---
+error: `merge` replaces `mode`, which is a `String`, with an `Int`
+  ╭▸ input:1:35
+  │
+1 │ let _a = { mode = "debug" }.merge({ mode = 3 })
+  │                                   ━━━━━━━━━━━━
+  │
+  ╰ note: a field can only be replaced by a value of its type, as a spread replaces it
+
+error: `merge` could replace `n`, which is an `Int`, with a `String`
+  ╭▸ input:3:26
+  │
+3 │ let _b = { n = 1 }.merge(m)
+  │                          ━
+  │
+  ╰ note: a field can only be replaced by a value of its type, as a spread replaces it

@@ -370,6 +370,8 @@ impl Checker<'_> {
         {
             return typed;
         }
+        // A key is looked for among those the object's type lists.
+        let mut keys = None;
         let kind = match haystack.ty.as_list().map_or_else(
             || match haystack.ty.as_object() {
                 Some(object) => Ty::Object(object),
@@ -402,7 +404,8 @@ impl Checker<'_> {
                 }
                 ContainsKind::Substring
             }
-            Ty::Object(_) => {
+            Ty::Object(object) => {
+                keys = crate::keys::finding_filter(&object);
                 if let Some(member) = crate::keys::not_a_key(&needle.ty) {
                     let diagnostic = Diagnostic::error(
                         format!(
@@ -445,13 +448,19 @@ impl Checker<'_> {
             ContainsKind::Item => self.equal_by(span),
             _ => None,
         };
+        // A key follows `Equatable` as every key does.
+        let needle_node = match kind {
+            ContainsKind::Key => self.key_by(needle.node, needle.span),
+            _ => needle.node,
+        };
         let node = self.add(
             NodeKind::Contains {
                 kind,
                 negate: op == BinaryOp::NotIn,
-                needle: needle.node,
+                needle: needle_node,
                 haystack: haystack.node,
                 by,
+                keys,
             },
             span,
         );

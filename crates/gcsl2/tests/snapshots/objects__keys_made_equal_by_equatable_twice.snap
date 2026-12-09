@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/objects.rs
+expression: "failure(&format!(\"{NAME}{{ [Name{{ \\\"A\\\" }}] = 1; [Name{{ \\\"a\\\" }}] = 2 }}\"))"
+---
+error: this object would have the key `[Name{ "a" }]` twice
+  ╭▸ input:3:23
+  │
+3 │ { [Name{ "A" }] = 1; [Name{ "a" }] = 2 }
+  │                       ━━━━━━━━━━━ this key is computed here
+  │
+  ╰ note: an object can have one field with each key

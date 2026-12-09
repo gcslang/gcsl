@@ -161,6 +161,7 @@ impl Checker<'_> {
                             needle,
                             haystack: value,
                             by: None,
+                            keys: None,
                         },
                         span,
                     ));

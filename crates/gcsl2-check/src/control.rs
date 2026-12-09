@@ -666,7 +666,10 @@ impl Checker<'_> {
                         .chain(object.rests().iter().map(|(_, ty)| ty.clone())),
                 );
                 object_keys = Some(Arc::new(crate::keys::key_filter(&object)));
-                (Some(Iterate::Object), vec![keys, values])
+                // A function in the object is given bound to it, as a read
+                // gives it, where a value can be one.
+                let bind = crate::block::has_function(&values);
+                (Some(Iterate::Object { bind }), vec![keys, values])
             }
             Ty::List(element) => {
                 let element = (*element).clone();
@@ -697,7 +700,7 @@ impl Checker<'_> {
         let iterate = match names_wanted {
             Some(wanted) if wanted != patterns.len() && !patterns.is_empty() => {
                 let message = match iterate {
-                    Some(Iterate::Object) => {
+                    Some(Iterate::Object { .. }) => {
                         "`for` over an object takes two names, for each key and value"
                     }
                     Some(Iterate::List { .. } | Iterate::Pull { .. }) => {

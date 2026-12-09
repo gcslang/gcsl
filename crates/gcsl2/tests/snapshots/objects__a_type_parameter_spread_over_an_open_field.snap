@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/objects.rs
+expression: "failure(\"fn f<U: { b: Int }>(u: U, m: { a: Int; [String]: Int }): Int {\n    let r = { ...m; ...u }\n    r.a + 1\n}\nf({ b = 1; a = \\\"s\\\" }, { a = 1 })\")"
+---
+error: this object has no field `a`
+  ╭▸ input:3:7
+  │
+3 │     r.a + 1
+  │     ┬ ━
+  │     │
+  ╰╴    this is `{ ...U }`

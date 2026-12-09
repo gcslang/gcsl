@@ -279,6 +279,21 @@ is an error.
 A string key is a name: `["two words"] = 1` declares the same field as
 `` `two words` = 1 ``, and the object shows it as a name.
 
+Two keys are the same when `==` says they are. A type that says what it
+is compared by, with an `impl` of `Equatable`, says so for keys too, at
+any depth in the key:
+
+```gcsl
+type Name = distinct String
+impl Equatable for Name { fn equalBy(): Any { this.lower() } }
+
+let owners = { [Name{ "Zlib" }] = "madler" }
+[Name{ "zlib" } in owners, owners[Name{ "ZLIB" }]]    # [true, "madler"]
+```
+
+When a later field replaces an earlier one with an equal key, as a spread
+does, its key replaces the earlier key too, in the earlier field's place.
+
 ### Reading a field by its key
 
 `object[key]` reads the field whose key is `key`, and `object.$name` reads
@@ -296,19 +311,118 @@ A key known before the program runs, such as a literal or a binding that
 always holds one value, reads that field. Reading a field the object
 doesn't have is an error, as `.` is.
 
-A key known only while the program runs might not be one of the object's,
-so reading with it gives an optional value, `none` if the field is
-missing. Give a value for that case with `??`:
+A key known only while the program runs might not be one of the object's.
+Reading with it gives the field's value, and throws
+`Error::KeyNotFound` if the object has no such field, as `xs[i]` throws
+for a list:
 
 ```gcsl
 let config = { jobs = 4 }
 let setting: String = "threads"
-config[setting] ?? 1    # 1
+try config[setting] catch 1    # 1
+```
+
+`config.get(setting)` gives `none` instead, and `config.has(setting)`
+asks whether the field is there, as `setting in config` does:
+
+```gcsl
+let config = { jobs = 4 }
+let setting: String = "threads"
+[config.get(setting) ?? 1, config.has(setting)]    # [1, false]
 ```
 
 An object type can give a type to fields beyond those it lists, which
 lets an object hold fields whose keys are worked out while the program
 runs. See [Types](~gcsl2/language/types#object-types).
+
+## The methods of every object
+
+An object isn't iterable, but every object has methods that ask about its
+fields and make new objects from them. Each gives a new value; the object
+it is called on never changes.
+
+| Method | Gives |
+|---|---|
+| `len()` | The number of fields. |
+| `isEmpty()` | Whether it has none. |
+| `keys()` | The keys, in the order of the fields. |
+| `values()` | The values, in the same order. None is computed. |
+| `entries()` | Each key with its value, as `[key, value]`. |
+| `has(key)` | Whether it has a field with the key, as `key in object` asks. |
+| `get(key)` | The field's value, or `none` if it has no such field. |
+| `each(body)` | Runs `body` with each key and value, in order. It can be ordered. |
+| `filter(test)` | The fields `test` gives `true` for, given each key and value. |
+| `pick(...keys)` | Only the fields with those keys. A key it doesn't have is skipped. |
+| `omit(...keys)` | Every field but those. |
+| `mapValues(f)` | The same keys, each holding `f` of its value, computed when it's needed. |
+| `mapKeys(f)` | The same values, each under `f` of its key. Two keys that give one throw `Error::DuplicateKey`. |
+| `merge(other)` | `{ ...object; ...other }`: `other`'s fields replace. |
+| `mergeDeep(other)` | As `merge`, but where both hold an object under one key, those are merged in turn. |
+
+```gcsl
+let package = { name = "zlib"; version = "1.3"; jobs = 4 }
+[package.keys(), package.pick("name", "version"), package.omit("jobs")]
+# [["name", "version", "jobs"], { name = "zlib"; version = "1.3" }, { name = "zlib"; version = "1.3" }]
+```
+
+```gcsl
+let defaults = { build = { jobs = 1; cc = "gcc" }; name = "x" }
+defaults.mergeDeep({ build = { jobs = 4 } })
+# { build = { jobs = 4; cc = "gcc" }; name = "x" }
+```
+
+A field that a method hides is reached through `Object`: a configuration
+with a field called `keys` still reads it with a dot, and
+`Object.keys(config)` calls the method.
+
+### The types of what they give
+
+Each method's result has a type worked out from the type of the object it
+is called on, so nothing is lost to `Any`. The keys of `{ name: String;
+jobs: Int }` are a `List<"name" | "jobs">`, its entries a `List<["name",
+String] | ["jobs", Int]>`, and `pick("name")` gives a `{ name: String }`.
+A field that a method might leave out, as `filter` can leave out any field,
+is [optional](~gcsl2/language/types#optional-fields) in the result:
+
+```gcsl
+let package = { name = "zlib"; jobs = 4 }
+let busy = package.filter((key, _value) => key == "jobs")
+busy.jobs ?? 1    # 4
+```
+
+`merge` is typed as the spread it is, with a spread's check: a field it
+replaces must be replaced by a value of the field's type, with literal
+types widened.
+
+`mapValues` checks its function once, with the type of every value, so
+on `{ a: Int; b: String }` it is given an `Int | String`.
+
+### What they see
+
+A value can hold fields its type doesn't list: one narrowed from `Any`,
+or given to a type parameter. Every method but `merge` and `mergeDeep`
+sees the fields the type lists, as a `for` loop over the object does, so
+what it gives always fits its type. `merge` and `mergeDeep` are spreads,
+which copy every field.
+
+### Making an object from a list
+
+Three methods of every iterable make an object:
+
+| Method | Gives |
+|---|---|
+| `group(by)` | Each key `by` gives, with the list of items that give it. The groups keep the order their first items came in. |
+| `keyed(by)` | Each key `by` gives, with its item. Two items that give one key throw `Error::DuplicateKey`. |
+| `toObject()` | An object of the items, which are `[key, value]` pairs. A key twice throws `Error::DuplicateKey`. |
+
+```gcsl
+let packages = [{ name = "zlib"; kind = "lib" }, { name = "curl"; kind = "bin" }, { name = "pcre"; kind = "lib" }]
+let byKind = packages.group(p => p.kind)
+[(byKind.lib ?? []).len(), packages.keyed(p => p.name).curl?.kind]    # [2, "bin"]
+```
+
+No group need be there, even one whose key the type names, so each is
+optional: `byKind.lib` is a list or `none`.
 
 ## Objects are values
 

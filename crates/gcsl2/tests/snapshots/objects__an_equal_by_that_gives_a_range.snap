@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/objects.rs
+expression: "failure(\"type V = distinct String\nimpl Equatable for V { fn equalBy(): Any { 1..3 } }\nV{ \\\"a\\\" } == V{ \\\"a\\\" }\")"
+---
+error: `equalBy()` gave a range, which cannot be compared
+  ╭▸ input:3:1
+  │
+3 │ V{ "a" } == V{ "a" }
+  │ ━━━━━━━━━━━━━━━━━━━━ found here
+  │
+  ╰ note: this is `Error::InvalidArgument`, for `equalBy`

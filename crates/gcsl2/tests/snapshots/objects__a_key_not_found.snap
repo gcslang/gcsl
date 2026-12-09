@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/objects.rs
+expression: "failure(\"let ports: { [String]: Int } = { http = 80 }\nlet name: String = \\\"ftp\\\"\nports[name]\")"
+---
+error: this object has no field `ftp`
+  ╭▸ input:3:1
+  │
+3 │ ports[name]
+  │ ━━━━━━━━━━━ this key is looked for here
+  │
+  ╰ help: `get(key)` gives `none` for a key that is not there

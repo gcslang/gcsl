@@ -1,0 +1,41 @@
+---
+source: crates/gcsl2/tests/objects.rs
+expression: "failure(\"let base = { a = 1; b = 2 }\nlet m: { [String]: String } = { a = \\\"s\\\" }\nlet r = { ...base; ...m }\n(r.b ?? \\\"z\\\").upper()\")"
+---
+error: this spread could replace `a`, which is an `Int`, with a `String`
+  ╭▸ input:3:20
+  │
+3 │ let r = { ...base; ...m }
+  │                    ━━━━
+  │
+  ╰ note: a field can only be replaced by a value of its type, so that code using it stays correct
+
+error: this spread could replace `b`, which is an `Int`, with a `String`
+  ╭▸ input:3:20
+  │
+3 │ let r = { ...base; ...m }
+  │                    ━━━━
+  │
+  ╰ note: a field can only be replaced by a value of its type, so that code using it stays correct
+
+warning: `??` gives a default for `none`, but this is never `none`: it is `Int | String`
+  ╭▸ input:4:2
+  │
+4 │ (r.b ?? "z").upper()
+  │  ━━━    ─── so this is never used
+  ╰╴
+help: remove the default
+  ╭╴
+4 - (r.b ?? "z").upper()
+4 + (r.b).upper()
+  ╰╴
+
+error: not every value this can be has a method `upper`
+  ╭▸ input:4:14
+  │
+4 │ (r.b ?? "z").upper()
+  │ ┬─────────── ━━━━━
+  │ │
+  │ this can be an `Int`
+  │
+  ╰ help: narrow the value first, with `is` or `match`
