@@ -1641,15 +1641,24 @@ impl Ty {
                     pairs(&object.keyed),
                     pairs(&object.rests),
                 )
-                .with_definitions(
-                    object
-                        .definitions
-                        .iter()
-                        .map(|(key, ty)| (key.clone(), each(ty)))
-                        .collect(),
-                )
                 .carrying(object);
-                spread_into(&combined, &Ty::Object(Arc::new(listed)))
+                // The definitions its block declared, which its objects
+                // hold: not those of a spread parameter's value.
+                let definitions: Vec<(Arc<str>, Ty)> = object
+                    .definitions
+                    .iter()
+                    .map(|(key, ty)| (key.clone(), each(ty)))
+                    .collect();
+                let made = spread_into(&combined, &Ty::Object(Arc::new(listed)));
+                if definitions.is_empty() {
+                    return made;
+                }
+                Ty::union(made.members().iter().map(|member| match member {
+                    Ty::Object(made) => Ty::Object(Arc::new(
+                        (**made).clone().with_definitions(definitions.clone()),
+                    )),
+                    other => other.clone(),
+                }))
             }
             Ty::Function(function) => Ty::Function(Arc::new(FnTy {
                 type_params: function.type_params.clone(),
@@ -2651,16 +2660,12 @@ pub(crate) fn spread_into(base: &Ty, given: &Ty) -> Ty {
             keyed.extend(given.keyed.iter().cloned());
             let mut rests = base.rests.clone();
             rests.extend(given.rests.iter().cloned());
-            let mut definitions: Vec<(Arc<str>, Ty)> = base
-                .definitions
-                .iter()
-                .filter(|(key, _)| given.definition(key).is_none())
-                .cloned()
-                .collect();
-            definitions.extend(given.definitions.iter().cloned());
+            // It holds no definitions of other kinds: a spread the checker
+            // types this way, of a type parameter's value or in a written
+            // type, does not copy them while the program runs. A block's
+            // spread of a known object types its definitions itself.
             made.push(Ty::Object(Arc::new(
                 ObjectTy::keyed(spreads, fields, keyed, rests)
-                    .with_definitions(definitions)
                     .with_origins(spread_origins(base, given)),
             )));
         }

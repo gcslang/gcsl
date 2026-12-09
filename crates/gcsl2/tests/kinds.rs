@@ -470,6 +470,33 @@ fn a_spread_copies_definitions_which_read_the_copy() {
 }
 
 #[test]
+fn what_copies_fields_but_not_definitions_gives_an_object_without_them() {
+    // A spread of a type parameter's value, a spread of a list of objects,
+    // `merge` and `mergeDeep` copy fields only, so reading a definition
+    // from what they give is an error, not a fault while it runs.
+    let suite = "let suite = { size = 2; test boots() { size + 1 } }\n";
+    for read in [
+        "fn f<T: Object>(t: T): { ...T; x: Int } { { ...t; x = 1 } }\nf(suite).test@boots()",
+        "{ ...[suite] }.test@boots()",
+        "{}.merge(suite).test@boots()",
+        "suite.mergeDeep({}).test@boots()",
+    ] {
+        let found = messages(&format!("{TEST}{suite}{read}"));
+        assert!(
+            found.len() == 1 && found[0].starts_with("there is no definition `test@boots` in"),
+            "{read}: {found:?}"
+        );
+    }
+    // A block that spreads a type parameter's value holds its own.
+    assert_eq!(
+        value(&format!(
+            "{TEST}{suite}fn h<T: Object>(t: T) {{ {{ ...t; x = 4; test own() {{ x }} }} }}\nh(suite).test@own()"
+        )),
+        "4"
+    );
+}
+
+#[test]
 fn no_operation_on_an_object_sees_its_definitions() {
     // Each of these gives what it gives for `{ size = 2 }`, which a plain
     // function in the block would change.
