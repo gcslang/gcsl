@@ -97,7 +97,7 @@ use crate::value::{MarkId, Value};
 /// The version of the encoding, its first byte: a change to the encoding
 /// changes it, so that no identity of the old encoding is taken for one of
 /// the new.
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
 
 /// A fingerprint: BLAKE3, of 256 bits, whose first bit says whether it is
 /// local to the graph that made it.
@@ -1721,7 +1721,7 @@ impl CodeIdentities {
                 text(out, expected);
             }
             ErrorKind::EqualityLoop { name } => {
-                out.push(14);
+                out.push(17);
                 text(out, name);
             }
             ErrorKind::SliceOutOfRange {
@@ -1975,6 +1975,86 @@ fn sequence_tag(sequence: Sequence) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tags each function of this file writes first in the arms of its
+    /// `match`es, as `Kind => out.push(3)` or `Kind => { …; out.push(3); … }`,
+    /// by the function's name, in order.
+    fn arm_tags(source: &str) -> Vec<(String, Vec<u32>)> {
+        let mut found: Vec<(String, Vec<u32>)> = Vec::new();
+        for line in source.lines() {
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed
+                .strip_prefix("fn ")
+                .or_else(|| trimmed.strip_prefix("pub fn "))
+                .or_else(|| trimmed.strip_prefix("pub(crate) fn "))
+            {
+                let name = rest.split(['(', '<']).next().unwrap_or("").to_owned();
+                found.push((name, Vec::new()));
+            }
+        }
+        // Each function's text, from its `fn` to the next.
+        let mut starts: Vec<usize> = Vec::new();
+        for (name, _) in &found {
+            let at = [format!("fn {name}("), format!("fn {name}<")]
+                .iter()
+                .filter_map(|head| source.find(head.as_str()))
+                .min()
+                .expect("each function is found");
+            starts.push(at);
+        }
+        for index in 0..found.len() {
+            let end = starts
+                .iter()
+                .copied()
+                .filter(|at| *at > starts[index])
+                .min()
+                .unwrap_or(source.len());
+            let text = &source[starts[index]..end];
+            // Each arm's text runs to the next arm's `=>`; its tag is the
+            // first number it writes, after whatever it binds first.
+            let arms: Vec<&str> = text.split("=>").skip(1).collect();
+            for arm in arms {
+                let mut rest = arm;
+                while let Some(at) = rest.find("out.push(") {
+                    rest = &rest[at + "out.push(".len()..];
+                    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                    if !digits.is_empty() && rest[digits.len()..].starts_with(')') {
+                        found[index].1.push(digits.parse().expect("digits"));
+                        break;
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn each_kind_has_a_tag_of_its_own() {
+        // Two kinds with one tag could give two different things one
+        // identity, as `EqualityLoop` and `ArgumentNotTaken` did.
+        let source = include_str!("identity.rs");
+        let source = &source[..source.find("#[cfg(test)]").expect("the tests are last")];
+        let tags = arm_tags(source);
+        let error_kinds = tags
+            .iter()
+            .find(|(name, _)| name == "error_kind")
+            .expect("errors are encoded");
+        assert!(error_kinds.1.len() > 10, "the scan finds the tags");
+        for (name, tags) in &tags {
+            let mut seen: Vec<u32> = Vec::new();
+            for tag in tags {
+                // `Builtin` and `BuiltinMany` are one call of a primitive,
+                // whose name, written next, fixes how many operands it
+                // takes: the same call, so the same tag.
+                let shared = name == "node" && *tag == 49;
+                assert!(
+                    shared || !seen.contains(tag),
+                    "`{name}` writes the tag {tag} twice"
+                );
+                seen.push(*tag);
+            }
+        }
+    }
 
     #[test]
     fn the_hash_is_blake3_of_256_bits_with_its_first_bit_for_locality() {
