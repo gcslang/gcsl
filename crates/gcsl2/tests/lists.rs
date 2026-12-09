@@ -228,6 +228,27 @@ fn filter_given_a_method_bound_to_its_value() {
     assert_eq!(value(text), "[1, 2]");
 }
 
+// The methods written in GCSL that hand the callable they were given on
+// to one of those builtins.
+
+#[test]
+fn filter_of_a_range_given_a_function_with_a_default() {
+    let text = "fn f(x: Int, above: Int = 1): Bool { x > above }\n(1..4).filter(f)";
+    assert_eq!(value(text), "[2, 3]");
+}
+
+#[test]
+fn flat_map_given_a_function_with_a_default() {
+    let text = "fn f(x: Int, by: Int = 10): List<Int> { [x * by] }\n[1, 2].flatMap(f)";
+    assert_eq!(value(text), "[10, 20]");
+}
+
+#[test]
+fn partition_given_a_function_with_a_default() {
+    let text = "fn f(x: Int, above: Int = 1): Bool { x > above }\n[1, 2, 3].partition(f)";
+    assert_eq!(value(text), "[[2, 3], [1]]");
+}
+
 #[test]
 fn map_values_given_a_function_with_a_default() {
     let text = "fn f(x: Int, by: Int = 10): Int { x * by }\n{ a = 1 }.mapValues(f)";
