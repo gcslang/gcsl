@@ -197,6 +197,21 @@ fn members_of_the_behavior_traits_are_offered() {
     }
 }
 
+/// The methods of the prelude's files that a program loads only by need,
+/// `iterable.gcsl` and `objects.gcsl`, are offered after a dot though the
+/// program names none of them: a tool loads the whole prelude.
+#[test]
+fn the_methods_of_files_loaded_by_need_are_offered() {
+    let objects = one("value = { a = 1 }.‸").completions();
+    for name in ["has", "keys", "pick", "mergeDeep"] {
+        assert!(offers(&objects, name), "{name}");
+    }
+    let lists = one("value = [3, 1].‸").completions();
+    for name in ["reverse", "sort", "unique", "sum"] {
+        assert!(offers(&lists, name), "{name}");
+    }
+}
+
 /// The text of the part of a name typed at the place.
 fn typed(asked: &Asked, completions: &Completions) -> String {
     let text = asked.sources.file(asked.file).text();

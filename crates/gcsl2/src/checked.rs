@@ -1011,6 +1011,34 @@ mod tests {
         assert_eq!(by_need("y = { has = 1 }.has").0, ["objects.gcsl"]);
     }
 
+    /// A standard module that the prelude imports, as `print.gcsl` imports
+    /// `io`, is walked only after the loader has decided which files load
+    /// by need, so what it reads after a dot cannot load one: it reads none
+    /// of their methods.
+    #[test]
+    fn the_standard_modules_read_no_method_of_a_file_loaded_by_need() {
+        let by_need: Vec<&str> = gcsl2_check::PRELUDE_LIBRARY
+            .iter()
+            .filter(|file| file.names.by_need)
+            .flat_map(|file| file.names.methods.iter().copied())
+            .collect();
+        for name in ["io", "builtins"] {
+            let (_, text) = crate::standard::module(name).expect("a standard module");
+            let parse = gcsl2_syntax::parse(FileId::from_index(0), text);
+            let read: Vec<String> = parse
+                .syntax()
+                .descendants()
+                .filter(|node| {
+                    node.kind() == gcsl2_syntax::SyntaxKind::NameRef
+                        && gcsl2_syntax::ast::is_field_name(node)
+                })
+                .filter_map(|node| node.first_token().map(|token| token.text().to_owned()))
+                .filter(|read| by_need.contains(&&**read))
+                .collect();
+            assert!(read.is_empty(), "{name} reads {read:?}");
+        }
+    }
+
     #[test]
     fn the_method_files_are_loaded_for_what_a_program_declares_and_misspells() {
         // A program's own method of the name of one of theirs, which the
