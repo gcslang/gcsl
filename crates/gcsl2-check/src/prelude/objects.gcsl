@@ -9,6 +9,7 @@ let extern "builtin" fn objectKeys(object: Object): List<Any>
 let extern "builtin" fn objectValues(object: Object): List<Any>
 let extern "builtin" fn objectEntries(object: Object): List<[Any, Any]>
 let extern "builtin" fn objectBound(object: Object): Object
+let extern "builtin" fn objectPicked(object: Object, wanted: Object): Object
 let extern "builtin" fn objectHas(object: Object, key: Any): Bool
 let extern "builtin" fn objectGet(object: Object, key: Any): Any
 let extern "builtin" fn objectFromPairs(pairs: List<Any>): Object
@@ -55,8 +56,10 @@ impl Object {
     # Gives only the fields with these keys. A key it does not have is
     # skipped.
     fn pick(...keys: Any): Object {
+        # Each key is found through the object's index, not by going
+        # through its every field; the fields keep the object's order.
         let wanted = objectReplacing(for key in keys { [key, true] })
-        objectFromPairs(for key, value in objectBound(this) if objectHas(wanted, key) { [key, value] })
+        objectPicked(this, wanted)
     }
 
     # Gives every field but those with these keys.

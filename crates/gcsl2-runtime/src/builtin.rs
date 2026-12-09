@@ -197,6 +197,10 @@ primitives! {
     /// The object, each function in it bound to it, as a read binds it, so
     /// that a loop over it gives what a read does.
     ObjectBound: "objectBound"(object()) -> object(), &[], by_machine;
+    /// The fields of the first object whose keys the second has, in the
+    /// first's order, each bound as `objectBound` binds it: an object's
+    /// `pick`, which finds each key through the larger object's index.
+    ObjectPicked: "objectPicked"(object(), object()) -> object(), &[], by_machine;
     /// Whether an object has a field with the key, as `in` looks for one:
     /// the checker makes it a `Contains`, whose key follows `Equatable`.
     ObjectHas: "objectHas"(object(), Any) -> Bool, &[], made_by_checker;
@@ -386,6 +390,7 @@ impl Builtin {
                 | Builtin::ObjectValues
                 | Builtin::ObjectEntries
                 | Builtin::ObjectBound
+                | Builtin::ObjectPicked
         )
     }
 
