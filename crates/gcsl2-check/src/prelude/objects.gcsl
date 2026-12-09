@@ -55,8 +55,10 @@ impl Object {
     # Gives only the fields with these keys. A key it does not have is
     # skipped.
     fn pick(...keys: Any): Object {
+        # Each key is found through the object's index, not by going
+        # through its every field; the fields keep the object's order.
         let wanted = objectReplacing(for key in keys { [key, true] })
-        objectFromPairs(for key, value in objectBound(this) if objectHas(wanted, key) { [key, value] })
+        objectPicked(this, wanted)
     }
 
     # Gives every field but those with these keys.
@@ -121,3 +123,7 @@ impl<T> Iterable<T> {
         objectFromPairs([...this])
     }
 }
+
+# Declared last, so that the lines of the methods above, which traces and
+# diagnostics show, stay where they were.
+let extern "builtin" fn objectPicked(object: Object, wanted: Object): Object

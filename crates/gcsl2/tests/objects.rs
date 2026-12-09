@@ -114,6 +114,17 @@ fn has_and_get_are_not_quadratic_at_40_000_fields() {
     assert_eq!(value(text), "40000");
 }
 
+/// `o.pick(k)` finds the key through the object's index, and costs no pass
+/// over the object's fields: at `da23d65` it went through every field at
+/// each call, so 2,000 calls on 32,000 fields took about two minutes
+/// optimized.
+#[test]
+fn pick_is_not_quadratic_at_20_000_fields() {
+    let text = "let o = (for i in 0..20000 { i }).keyed(i => \"k{i}\")
+(for i in 0..20000 { o.pick(\"k{i}\", \"zz\")[\"k{i}\"] == i }).filter(found => found).len()";
+    assert_eq!(value(text), "20000");
+}
+
 /// `in` finds only a key the object's type lists, as a read through a
 /// computed key does: an object narrowed from `Any` can hold more.
 #[test]
@@ -270,6 +281,61 @@ k[0] == Name{{ \"a\" }}"
         (
             &format!("{NAME}let o = {{ [Name{{ \"a\" }}] = 1 }}\n\"a\" in o"),
             "false",
+        ),
+    ]);
+}
+
+/// `pick` gives the fields with the keys it was given in the object's own
+/// order, whatever order they were given in, and skips a key the object
+/// does not have and a key given twice: on objects of 16 fields or fewer,
+/// searched field by field, and larger ones, which keep an index, with
+/// fewer keys than fields and as many or more.
+#[test]
+fn pick_keeps_the_object_s_order_and_skips_what_it_does_not_have() {
+    values(&[
+        (
+            "let o = { a = 1; b = 2; [80] = 3 }
+let [zz, x, upper, text] = [\"zz\" + \"\", \"x\" + \"\", \"A\" + \"\", \"80\" + \"\"]
+[o.pick(80, \"a\"), o.pick(zz, \"b\", \"b\"), o.pick(), o.pick(80, \"b\", \"a\", x), o.pick(upper, text)]",
+            "[{ a = 1; [80] = 3 }, { b = 2 }, {}, { a = 1; b = 2; [80] = 3 }, {}]",
+        ),
+        (
+            "let o = { ...for i in 0..40 { { [\"k{i}\"] = i } } }
+let every = for i in 0..50 { \"k{49 - i}\" }
+[o.pick(\"k30\", \"k2\", \"zz\", \"k17\"), o.pick(...every).keys() == o.keys()]",
+            "[{ k2 = 2; k17 = 17; k30 = 30 }, true]",
+        ),
+        // Sixteen fields are searched one by one, seventeen through an
+        // index.
+        (
+            "let o16 = { ...for i in 0..16 { { [i] = i } } }
+let o17 = { ...for i in 0..17 { { [i] = i } } }
+[o16.pick(15, 3, 99), o17.pick(16, 3, 99), o16.pick(...for i in 0..20 { 19 - i }) == o16]",
+            "[{ [3] = 3; [15] = 15 }, { [3] = 3; [16] = 16 }, true]",
+        ),
+    ]);
+}
+
+/// `pick` finds a key by `==`, through `Equatable`, as `in` does, and keeps
+/// the object's own key: on a small object and on one with an index.
+#[test]
+fn pick_follows_equatable() {
+    values(&[
+        (
+            &format!(
+                "{NAME}let o = {{ [Name{{ \"Zlib\" }}] = 1; b = 2; [Name{{ \"Curl\" }}] = 3 }}
+let p = o.pick(Name{{ \"curl\" }}, Name{{ \"ZLIB\" }}, \"zlib\")
+[p.len(), p[Name{{ \"zlib\" }}], p[Name{{ \"CURL\" }}], p]"
+            ),
+            "[2, 1, 3, { [Name{ \"Zlib\" }] = 1; [Name{ \"Curl\" }] = 3 }]",
+        ),
+        (
+            &format!(
+                "{NAME}let o = {{ ...for i in 0..30 {{ {{ [Name{{ \"N{{i}}\" }}] = i }} }} }}
+let p = o.pick(Name{{ \"n29\" }}, Name{{ \"n4\" }}, \"N4\")
+[p.len(), p]"
+            ),
+            "[2, { [Name{ \"N4\" }] = 4; [Name{ \"N29\" }] = 29 }]",
         ),
     ]);
 }

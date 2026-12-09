@@ -87,6 +87,63 @@ impl Machine<'_> {
         calling_fails(self.program, function)
     }
 
+    /// `field`, a field of the object `whole`, as a read gives it: a
+    /// function in it bound to the object, and a value not yet computed
+    /// bound when it is, reported at `span`.
+    fn bound_field(&self, field: &Lazy, whole: &Lazy, span: gcsl2_diagnostics::Span) -> Lazy {
+        match field.value() {
+            Some(Value::Function(function)) => function
+                .bind(whole)
+                .map_or_else(|| field.clone(), |bound| Lazy::done(Value::Function(bound))),
+            Some(_) => field.clone(),
+            None => Lazy::bind(field.clone(), whole.clone(), span, self.context.clone()),
+        }
+    }
+
+    /// The fields of `object` whose keys `wanted` has, in `object`'s order,
+    /// each as a read gives it: an object's `pick`, `wanted` holding the
+    /// keys it was given. Each key of the smaller of the two is looked for
+    /// in the larger, through its index if it has more than
+    /// [`SEARCHED`](crate::value::SEARCHED) fields, so that picking a few
+    /// keys of a large object costs those few, not its every field.
+    fn picked(
+        &self,
+        object: &crate::value::Object,
+        wanted: &crate::value::Object,
+        span: gcsl2_diagnostics::Span,
+    ) -> crate::value::Object {
+        let fields = object.shape().fields();
+        let positions: Vec<usize> = if wanted.shape().fields().len() < fields.len() {
+            let mut found: Vec<usize> = wanted
+                .shape()
+                .fields()
+                .iter()
+                .filter_map(|name| object.shape().position(&name.key))
+                .collect();
+            // The keys of an object are distinct, so each position is
+            // found once; sorted, they are in the object's order.
+            found.sort_unstable();
+            found
+        } else {
+            (0..fields.len())
+                .filter(|&position| wanted.shape().position(&fields[position].key).is_some())
+                .collect()
+        };
+        let whole = Lazy::done(Value::Object(object.clone()));
+        let names: Vec<crate::value::FieldName> = positions
+            .iter()
+            .map(|&position| crate::value::FieldName::keyed(fields[position].key.clone()))
+            .collect();
+        let values: Vec<Lazy> = positions
+            .iter()
+            .map(|&position| self.bound_field(&object.fields()[position], &whole, span))
+            .collect();
+        crate::value::Object::new(
+            Arc::new(crate::value::Shape::new(names)),
+            values.into_boxed_slice(),
+        )
+    }
+
     /// A call of `f`, a callable a builtin was given, with `arg`, computed
     /// when its result is first needed and reported at `span`, `fails`
     /// saying whether it can fail. A method takes the value it is bound to,
@@ -541,6 +598,14 @@ impl Machine<'_> {
             _ => unreachable!("the checker guarantees an integer"),
         };
         let rest_fails = |list: &List| list.rest().is_some_and(Lazy::may_fail);
+        if let Builtin::ObjectPicked = builtin {
+            let (Value::Object(object), Value::Object(wanted)) =
+                (args[0].plain_ref(), args[1].plain_ref())
+            else {
+                unreachable!("the checker guarantees two objects");
+            };
+            return Value::Object(self.picked(object, wanted, span));
+        }
         if let Builtin::ObjectMapValues
         | Builtin::ObjectValues
         | Builtin::ObjectEntries
@@ -555,13 +620,7 @@ impl Machine<'_> {
             let values: Vec<Lazy> = object
                 .fields()
                 .iter()
-                .map(|field| match field.value() {
-                    Some(Value::Function(function)) => function
-                        .bind(&whole)
-                        .map_or_else(|| field.clone(), |bound| Lazy::done(Value::Function(bound))),
-                    Some(_) => field.clone(),
-                    None => Lazy::bind(field.clone(), whole.clone(), span, self.context.clone()),
-                })
+                .map(|field| self.bound_field(field, &whole, span))
                 .collect();
             return match builtin {
                 Builtin::ObjectValues => Value::List(List::new(values)),
