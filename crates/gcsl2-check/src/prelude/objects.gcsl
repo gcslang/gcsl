@@ -9,7 +9,6 @@ let extern "builtin" fn objectKeys(object: Object): List<Any>
 let extern "builtin" fn objectValues(object: Object): List<Any>
 let extern "builtin" fn objectEntries(object: Object): List<[Any, Any]>
 let extern "builtin" fn objectBound(object: Object): Object
-let extern "builtin" fn objectPicked(object: Object, wanted: Object): Object
 let extern "builtin" fn objectHas(object: Object, key: Any): Bool
 let extern "builtin" fn objectGet(object: Object, key: Any): Any
 let extern "builtin" fn objectFromPairs(pairs: List<Any>): Object
@@ -124,3 +123,7 @@ impl<T> Iterable<T> {
         objectFromPairs([...this])
     }
 }
+
+# Declared last, so that the lines of the methods above, which traces and
+# diagnostics show, stay where they were.
+let extern "builtin" fn objectPicked(object: Object, wanted: Object): Object
