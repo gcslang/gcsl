@@ -285,6 +285,19 @@ impl NameRef {
     }
 }
 
+/// Whether `node`, a name, is a field's after a `.` or `?.`, as `print` is
+/// in `x.print`: one that reads no name in scope, and is looked up as a
+/// field or a method of the value before it.
+pub fn is_field_name(node: &SyntaxNode) -> bool {
+    node.parent().is_some_and(|parent| {
+        parent.kind() == SyntaxKind::FieldExpr
+            && tokens(&parent).any(|token| {
+                matches!(token.kind(), SyntaxKind::Dot | SyntaxKind::QuestionDot)
+                    && token.text_range().end() <= node.text_range().start()
+            })
+    })
+}
+
 fn token_name(token: &SyntaxToken) -> Option<String> {
     name_text(token.kind(), token.text())
         .ok()

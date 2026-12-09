@@ -955,6 +955,88 @@ mod tests {
         );
     }
 
+    /// Which of the prelude's files loaded by need, `iterable.gcsl` and
+    /// `objects.gcsl`, checking `text`, the file `/proj/app/a.gcsl`, loads,
+    /// and the messages of its diagnostics, with their labels and help.
+    fn by_need(text: &str) -> (Vec<&'static str>, String) {
+        let host = MemoryHost::new()
+            .with_file("/proj/mod.gcsl", "")
+            .with_file("/proj/app/a.gcsl", text);
+        let mut session = crate::Session::new(Arc::new(host), &Options::new());
+        let checked = session
+            .check_file(&Sequential, Path::new("/proj/app/a.gcsl"))
+            .unwrap();
+        let sources = session.sources();
+        let names: Vec<String> = (0..sources.len())
+            .map(|index| {
+                let file = FileId::from_index(u32::try_from(index).unwrap());
+                sources.file(file).name().to_owned()
+            })
+            .collect();
+        let loaded = ["iterable.gcsl", "objects.gcsl"]
+            .into_iter()
+            .filter(|file| names.contains(&format!("<prelude/{file}>")))
+            .collect();
+        let shown = crate::diagnostics::render(
+            &checked.diagnostics,
+            &sources,
+            crate::diagnostics::Color::Never,
+        );
+        (loaded, shown)
+    }
+
+    #[test]
+    fn the_method_files_are_loaded_only_for_a_program_that_names_their_methods() {
+        // Neither, for a program that names none of their methods, though
+        // `bytes.gcsl` is, whose `impl Comparable for Bytes` is part of
+        // what `Comparable` means.
+        assert_eq!(by_need("y = 1").0, Vec::<&str>::new());
+        assert_eq!(by_need("y = [3, 1].map(x => x + 1)").0, Vec::<&str>::new());
+        // A method after a dot, a `?.`, or read through a type.
+        assert_eq!(by_need("y = [1].reverse()").0, ["iterable.gcsl"]);
+        assert_eq!(by_need("y = { a = 1 }.has(\"a\")").0, ["objects.gcsl"]);
+        assert_eq!(
+            by_need("let o: Object? = none\ny = o?.has(\"a\")").0,
+            ["objects.gcsl"]
+        );
+        assert_eq!(by_need("y = Object.keys({ a = 1 })").0, ["objects.gcsl"]);
+        // A name both declare loads both: `Range`'s own `len`, and an
+        // object's.
+        assert_eq!(
+            by_need("y = (1..3).len()").0,
+            ["iterable.gcsl", "objects.gcsl"]
+        );
+        // A field read with a method's name loads it, though no method is
+        // looked up: that costs a load, never a different answer.
+        assert_eq!(by_need("y = { has = 1 }.has").0, ["objects.gcsl"]);
+    }
+
+    #[test]
+    fn the_method_files_are_loaded_for_what_a_program_declares_and_misspells() {
+        // A program's own method of the name of one of theirs, which the
+        // prelude's hides, though the program never calls it.
+        let (loaded, shown) = by_need("impl<T> List<T> {\n    fn reverse(): List<T> { this }\n}");
+        assert_eq!(loaded, ["iterable.gcsl"]);
+        assert!(
+            shown.contains("this method `reverse` is hidden by `List<T>`'s own"),
+            "{shown}"
+        );
+        assert!(shown.contains("<prelude/iterable.gcsl>"), "{shown}");
+        // A static member of the name of a method its type's values have.
+        let (loaded, shown) =
+            by_need("type Row = { a: Int }\nimpl Row {\n    static fn keys(): Int { 1 }\n}");
+        assert_eq!(loaded, ["objects.gcsl"]);
+        assert!(
+            shown.contains("is both a static member of `Row` and a method its values have"),
+            "{shown}"
+        );
+        // A name close enough to one of their methods to be offered for
+        // it, as a typo.
+        let (loaded, shown) = by_need("y = [1].revrse()");
+        assert_eq!(loaded, ["iterable.gcsl"]);
+        assert!(shown.contains("`reverse`"), "{shown}");
+    }
+
     /// Calls nested `depth` deep around `inner`: the kind of expression
     /// that takes the most of the stack to check for each unit of
     /// [`gcsl2_check::MAX_CHECK_DEPTH`] it is counted as.
