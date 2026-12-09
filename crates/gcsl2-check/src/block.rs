@@ -479,6 +479,26 @@ impl Scopes {
     /// The binding `name` refers to in `scope`, from the current file: in
     /// a unit's scope, the file's private one, unless the file declared a
     /// public one after it.
+    /// The binding `name` referred to just before `before`, in the scopes
+    /// here: the latest declared before it, of the innermost scope that
+    /// has one. One declared at or after `before`, in its file, which
+    /// hides it here, is passed over. See [`crate::properties`].
+    pub(crate) fn lookup_before(&self, name: &str, before: Span) -> Option<BindingId> {
+        let earlier = |id: &BindingId| {
+            let at = self.bindings[id.0].name_span;
+            at.file != before.file || at.range.start() < before.range.start()
+        };
+        self.scopes.iter().rev().find_map(|scope| {
+            scope
+                .declared
+                .iter()
+                .rev()
+                .find(|id| &*self.bindings[id.0].name == name && earlier(id))
+                .copied()
+                .or_else(|| self.in_scope(scope, name).filter(earlier))
+        })
+    }
+
     pub(crate) fn in_scope(&self, scope: &Scope, name: &str) -> Option<BindingId> {
         let public = scope.names.get(name).copied();
         if !scope.unit {

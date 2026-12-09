@@ -1163,6 +1163,32 @@ fn a_loaded_definition_has_the_properties_put_on_it() {
 }
 
 #[test]
+fn a_constant_named_inside_a_block_means_what_it_means_where_it_is_declared() {
+    // `x`, declared in a function's body, names `limit`, which a binding
+    // of the block where `x` is named shadows.
+    let text = "property tag(names: List<Int>)\nfn outer() {\n    let limit = 30\n    let x = [limit]\n    let suite = { let limit = \"s\"; size = 1; #[tag(x)] fn f(): String { limit } }\n    suite.f\n}\nouter()";
+    let program = program(Program::load_text(
+        load(Bindings::new()),
+        "/src/input.gcsls",
+        text,
+    ));
+    let handle = finished(&mut program.test_request(Want::Look(program.root()))).unwrap();
+    let Some(View::Callable(callable)) = handle.view() else {
+        panic!("expected a callable")
+    };
+    let definition = callable.definition().expect("a named definition");
+    let properties: Vec<(String, String)> = definition
+        .properties()
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+    assert_eq!(
+        properties,
+        [("test:tag".to_owned(), "{ names = [30] }".to_owned())]
+    );
+}
+
+#[test]
 fn a_view_keeps_the_module_in_a_type_mark() {
     let text = "type Port = distinct Int\nPort{ 8 }";
     let program = program(Program::load_text(

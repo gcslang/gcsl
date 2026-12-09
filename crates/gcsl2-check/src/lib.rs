@@ -2263,6 +2263,7 @@ impl Checker<'_> {
             kinded_body: None,
             body_proper: None,
             constants: HashMap::new(),
+            constant_horizon: None,
             property_defaults: HashMap::new(),
             generics: std::collections::HashMap::new(),
             generic_log: Vec::new(),
@@ -2520,6 +2521,7 @@ impl Checker<'_> {
             kinded_body: None,
             body_proper: None,
             constants: HashMap::new(),
+            constant_horizon: None,
             property_defaults: HashMap::new(),
             generics: HashMap::new(),
             generic_log: Vec::new(),
@@ -2922,6 +2924,10 @@ pub(crate) struct Checker<'a> {
     /// declared: kept apart from the bindings, which few are. See
     /// [`crate::properties`].
     constants: HashMap<BindingId, Arc<gcsl2_runtime::Value>>,
+    /// While the value of a binding in a block is worked out as a constant
+    /// where it is named, where the binding is declared: a name in its
+    /// value means what it means there. See [`crate::properties`].
+    constant_horizon: Option<Span>,
     /// For each property checked, the value of each of its parameters'
     /// defaults, a constant, worked out where it is declared; `None` for
     /// one with none. See [`crate::properties`].

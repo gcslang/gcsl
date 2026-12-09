@@ -491,7 +491,11 @@ impl Checker<'_> {
     fn named_binding(&mut self, named: &Expr) -> Option<BindingId> {
         let (id, at) = match named {
             Expr::Name(name) => {
-                let (id, _) = name.text().and_then(|text| self.lookup(&text))?;
+                let text = name.text()?;
+                let id = match self.constant_horizon {
+                    Some(before) => self.scopes.lookup_before(&text, before)?,
+                    None => self.lookup(&text)?.0,
+                };
                 (id, self.span(name.syntax()))
             }
             Expr::Field(field) => {
@@ -863,7 +867,9 @@ impl Checker<'_> {
         if !self.nest(COST, value.syntax()) {
             return Err(not("a binding whose value is not a constant"));
         }
+        let outer = self.constant_horizon.replace(declared);
         let found = self.constant(&value);
+        self.constant_horizon = outer;
         self.depth -= COST;
         found.map_err(|_| not("a binding whose value is not a constant"))
     }
