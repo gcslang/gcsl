@@ -95,6 +95,114 @@ fn a_property_takes_no_type_parameters() {
 }
 
 #[test]
+fn a_property_is_put_on_any_declaration() {
+    // A definition of each kind, a binding and a field, a type and a
+    // member, an `impl` and its method, a trait's member, and a property;
+    // given by position, by name, or left to defaults, repeated ones more
+    // than once.
+    assert_eq!(
+        value(&format!(
+            "{TIMEOUT}property retries(count: Int = 3)\nproperty slow()\n#[slow] defkind check<R>(_name: String, body: () -> R) -> R {{ body() }}\n#[timeout(30)] #[tag(\"vm\")] #[tag(name = \"slow\")] #[retries] check boots() {{ 1 }}\n#[retries(count = 5)] fn twice(n: Int): Int {{ n * 2 }}\n#[slow] let local = 1\n#[slow] type Arch = enum {{ [String]: String }}\n#[slow] type Arch::X86 = {{}}\n#[slow] type Shape = trait {{ #[slow] fn area(): Int }}\n#[slow] impl Int {{ #[timeout(1)] fn double(): Int {{ this * 2 }} }}\n#[slow] property later()\nlet suite = {{ #[slow] size = 2; #[timeout(2)] check inner() {{ size }} }}\n[check@boots(), twice(local), 4.double(), suite.check@inner()]"
+        )),
+        "[1, 2, 8, 2]"
+    );
+}
+
+#[test]
+fn a_propertys_arguments_are_constants() {
+    // Literals, `-` before a number, `none`, types and members, a member
+    // made of a constant, lists and objects of them, and names of
+    // bindings whose values are, wherever they are declared.
+    let declarations = "type Arch = enum { [String]: Any }\ntype Arch::X86 = { bits: Int }\nproperty build(arch: Arch, kind: Type<Any>, names: List<String>, offset: Int, meta: { a: Int; b: Float? })\n";
+    assert_eq!(
+        value(&format!(
+            "{declarations}let names = [\"a\", \"b\"]\nlet meta = {{ a = 1; b = none }}\nlet offset = -3\n#[build(Arch::X86{{ bits = 64 }}, List<Int>, names, offset, meta)] fn one(): Int {{ 1 }}\n#[build(arch = Arch::X86{{ bits = 32 }}, kind = Arch, names = [], offset = -1, meta = {{ a = 2; b = 1.5 }})] fn two(): Int {{ 2 }}\none() + two()"
+        )),
+        "3"
+    );
+}
+
+#[test]
+fn what_is_not_a_constant_is_reported() {
+    let check = "property timeout(seconds: Int)\nproperty named(name: String)\nfn f(): Int { 1 }\n";
+    for (name, put) in [
+        ("a_call", "#[timeout(f())]"),
+        ("an_operator", "#[timeout(1 + 2)]"),
+        ("an_interpolated_string", "#[named(\"{1}\")]"),
+        (
+            "a_binding_declared_mut",
+            "let mut changing = 1\nchanging += 1\n#[timeout(changing)]",
+        ),
+        ("a_binding_whose_value_is_not", "#[timeout(computed)]"),
+    ] {
+        insta::assert_snapshot!(
+            format!("not_a_constant_{name}"),
+            failure(&format!(
+                "{check}let computed = f()\n{put} fn g(): Int {{ computed }}\ng()"
+            ))
+        );
+    }
+    insta::assert_snapshot!(failure(
+        "fn f(): Int { 1 }\nproperty timeout(seconds: Int = f())\n1"
+    ));
+}
+
+#[test]
+fn a_property_is_checked_as_a_call_of_it_is() {
+    let check = "property timeout(seconds: Int)\nproperty slow()\nproperty repeated tag(name: String)\nfn f(): Int { 1 }\n";
+    for (name, put) in [
+        ("unknown", "#[timeot(30)]"),
+        ("a_function", "#[f(30)]"),
+        ("wrong_type", "#[timeout(\"long\")]"),
+        ("too_many", "#[timeout(30, 40)]"),
+        ("no_arguments", "#[timeout]"),
+        ("twice", "#[timeout(30)] #[slow] #[timeout(40)]"),
+        ("on_a_statement", "#[slow] f()\n"),
+    ] {
+        insta::assert_snapshot!(
+            format!("checked_{name}"),
+            failure(&format!("{check}{put} fn g(): Int {{ 1 }}\ng()"))
+        );
+    }
+    // A repeated one can be put more than once.
+    assert_eq!(
+        value(&format!(
+            "{check}#[tag(\"a\")] #[tag(\"b\")] fn g(): Int {{ 1 }}\ng()"
+        )),
+        "1"
+    );
+}
+
+#[test]
+fn a_constant_is_found_through_imports_and_cycles_are_reported() {
+    let lib = (
+        "/proj/lib/a.gcsl",
+        "property timeout(seconds: Int)\nlimit = 30\nlater = [limit, 40]",
+    );
+    let run_main = |main: &str| {
+        run_files(
+            &[("/proj/mod.gcsl", ""), lib, ("/proj/main.gcsl", main)],
+            "/proj/main.gcsl",
+        )
+    };
+    assert_eq!(
+        run_main(
+            "import timeout, limit from lib\nimport lib as jig\n#[timeout(limit)] fn f(): Int { 1 }\n#[jig.timeout(jig.limit)] fn g(): Int { 2 }\nf() + g()"
+        ),
+        "3"
+    );
+    let cycle = [
+        ("/proj/mod.gcsl", ""),
+        (
+            "/proj/one.gcsl",
+            "property timeout(seconds: Int)\na = b\n#[timeout(a)] fn f(): Int { 1 }",
+        ),
+        ("/proj/two.gcsl", "b = a"),
+    ];
+    insta::assert_snapshot!(run_files(&cycle, "/proj/one.gcsl"));
+}
+
+#[test]
 fn a_property_is_imported_exported_and_read_through_its_directory() {
     let lib_kinds = (
         "/proj/lib/kinds.gcsl",

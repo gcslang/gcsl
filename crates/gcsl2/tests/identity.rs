@@ -441,6 +441,22 @@ f(1)
 }
 
 #[test]
+fn the_properties_put_on_a_definition_are_not_part_of_any_identity() {
+    // Every definition, the kinds' and their definitions' bodies too, has
+    // one identity whatever is put on them, or if nothing is.
+    let program_with = |put: &str| {
+        format!(
+            "property timeout(seconds: Int)\ndefkind test<R>(_name: String, body: Thunk<R>): R {{ body() }}\n{put} test boots() {{ 1 }}\n{put} fn f(n: Int): Int {{ n + 1 }}\nfn g(): Int {{ f(2) + test@boots() }}\ng"
+        )
+    };
+    let identities = |put: &str| CodeIdentities::new(program(&program_with(put), 0)).definitions();
+    let thirty = identities("#[timeout(30)]");
+    assert!(thirty.len() >= 4, "{thirty:?}");
+    assert_eq!(thirty, identities("#[timeout(60)]"));
+    assert_eq!(thirty, identities(""));
+}
+
+#[test]
 fn a_definition_changes_its_identity_with_what_it_does() {
     let first = identity(BASE, "f", 0);
     let changed = [

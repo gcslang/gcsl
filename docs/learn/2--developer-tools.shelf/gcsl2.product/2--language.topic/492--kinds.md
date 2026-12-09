@@ -6,6 +6,7 @@ description: How a GCSL 2 kind, declared with defkind, gives definitions
   to run.
 related:
   - gcsl2/language/functions
+  - gcsl2/language/properties
   - gcsl2/language/imports-and-exports
 ---
 
@@ -44,8 +45,9 @@ its body parameter is always `escaping`, whether or not that is written.
 defkind later<R>(name: String, body: Thunk<R>): List<Thunk<R>> { [body] }
 ```
 
-Anything else a definition tells its kind is said with properties, not
-with more parameters.
+Anything else a definition tells its kind is said with
+[properties](~gcsl2/language/properties), as `#[timeout(30)] test
+boots() { … }`, not with more parameters.
 
 ## Defining something of a kind
 

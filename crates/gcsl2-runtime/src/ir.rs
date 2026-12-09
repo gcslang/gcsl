@@ -247,6 +247,23 @@ impl SlotRef {
     }
 }
 
+/// The properties put on a definition, as `#[timeout(30)]` puts one: what
+/// tools and hosts read without running the program. They are not part of
+/// any body's identity.
+#[derive(Debug)]
+pub struct DefinitionProperties {
+    /// Each property's key, as `lib:timeout`, and whether it is
+    /// `repeated`, in the order `values` gives them.
+    pub keys: Box<[(Arc<str>, bool)]>,
+    /// A body of the definition's fragment, of no inputs, that reads
+    /// nothing around it, whose entry gives a list of the properties'
+    /// values, in the order of `keys`: each the object of its arguments,
+    /// converted to its parameters' types, or for a repeated one a list of
+    /// them, in the order they are written. It needs no host, so it is
+    /// computed when it is first asked for.
+    pub values: BodyId,
+}
+
 /// A body of code: its slots, of which the first `inputs` are inputs, and
 /// the initializer of each other slot, with the slots each part of its code
 /// can read.
@@ -254,6 +271,9 @@ impl SlotRef {
 pub struct Body {
     inputs: u32,
     definition: Option<Span>,
+    /// The properties put on the definition with this body, if any: its
+    /// entry's and, for a definition of a kind, its body proper's.
+    properties: Option<Arc<DefinitionProperties>>,
     initializers: Vec<NodeId>,
     /// The node a function's body gives its result from; see
     /// [`ProgramBuilder::set_entry`].
@@ -316,6 +336,11 @@ impl Body {
     /// The name of the definition with this body, if it has one.
     pub fn definition(&self) -> Option<Span> {
         self.definition
+    }
+
+    /// The properties put on the definition with this body, if any.
+    pub fn properties(&self) -> Option<&Arc<DefinitionProperties>> {
+        self.properties.as_ref()
     }
 
     /// How many slots a run of the body has.
@@ -2824,6 +2849,11 @@ impl ProgramBuilder {
         self.bodies[body.index()].definition = Some(span);
     }
 
+    /// Records the properties put on the definition with this body.
+    pub fn set_properties(&mut self, body: BodyId, properties: Arc<DefinitionProperties>) {
+        self.bodies[body.index()].properties = Some(properties);
+    }
+
     /// Makes input `input` of the current body one that can be left out,
     /// taking the value of `slot` then. A default is computed in the run it
     /// is needed in, so it can read the inputs before it.
@@ -3212,6 +3242,12 @@ impl ProgramBuilder {
             for instance in &mut made.instances {
                 *instance = body(*instance);
             }
+            made.properties = made.properties.take().map(|properties| {
+                Arc::new(DefinitionProperties {
+                    keys: properties.keys.clone(),
+                    values: body(properties.values),
+                })
+            });
         }
         let (root, message) = (
             node(root),

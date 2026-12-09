@@ -1,0 +1,15 @@
+---
+source: crates/gcsl2/tests/properties.rs
+assertion_line: 162
+expression: "failure(&format!(\"{check}{put} fn g(): Int {{ 1 }}\\ng()\"))"
+---
+error: `timeot` is not defined
+  ╭▸ input:5:3
+  │
+5 │ #[timeot(30)] fn g(): Int { 1 }
+  │   ━━━━━━
+  ╰╴
+help: a binding with a similar name exists: `timeout`
+  ╭╴
+5 │ #[timeout(30)] fn g(): Int { 1 }
+  ╰╴       +

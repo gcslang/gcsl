@@ -292,6 +292,18 @@ fn a_property_is_declared_with_a_role_of_its_own() {
     assert_eq!(access, Access::Read);
     assert_eq!(a.analysis.definition(used), declared);
     assert_eq!(a.analysis.symbol(declared).role, Role::Property);
+    // Put on a declaration, it is read there, and so is a constant its
+    // arguments name.
+    let a = one(
+        "property timeout(seconds: Int)\nlet limit = 30\n#[timeout(limit)] fn f(): Int { 1 }\nheld = f()",
+    );
+    let declared = a.symbol(MOD, "property timeout", "timeout");
+    let (used, _) = a.at(MOD, "#[timeout", "timeout");
+    assert_eq!(a.analysis.definition(used), declared);
+    let limit = a.symbol(MOD, "let limit", "limit");
+    let (used, access) = a.at(MOD, "(limit)", "limit");
+    assert_eq!(access, Access::Read);
+    assert_eq!(a.analysis.definition(used), limit);
 }
 
 #[test]

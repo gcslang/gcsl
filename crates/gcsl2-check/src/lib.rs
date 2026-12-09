@@ -1120,7 +1120,7 @@ impl Declared {
                     .zip(part.clone())
                     .map(|(slot, part)| Body { slot, part });
                 CheckedDefinition {
-                    ty: ty.map(Ty::Function),
+                    ty: ty.map(|ty| checker.def_value_ty(id, &ty)),
                     diagnostics,
                     result,
                     body,
@@ -1141,6 +1141,7 @@ impl Declared {
                         .collect(),
                     lambda,
                     facts: facts.take().flatten(),
+                    defaults: checker.defs[id.0].defaults.clone(),
                     _meanings: meanings.clone(),
                 }
             })
@@ -1824,6 +1825,9 @@ pub struct CheckedDefinition {
     /// What its computation learned in it, if it recorded what it learned:
     /// see [`facts`].
     facts: Option<Arc<facts::Facts>>,
+    /// For a property, its parameters' defaults: see
+    /// [`properties`](crate::properties).
+    defaults: Arc<[Option<gcsl2_runtime::Value>]>,
     /// The meanings of the types its computation declared, which its type
     /// can name, kept while it lasts, and while the other answers of its
     /// group last.
@@ -2249,6 +2253,7 @@ impl Checker<'_> {
             call_only_ok: None,
             wrapped_thunk: None,
             kinded_body: None,
+            body_proper: None,
             generics: std::collections::HashMap::new(),
             generic_log: Vec::new(),
             instances_checking: 0,
@@ -2503,6 +2508,7 @@ impl Checker<'_> {
             call_only_ok: None,
             wrapped_thunk: None,
             kinded_body: None,
+            body_proper: None,
             generics: HashMap::new(),
             generic_log: Vec::new(),
             instances_checking: 0,
@@ -2895,6 +2901,10 @@ pub(crate) struct Checker<'a> {
     /// and the definition: it is checked as a callable of no arguments,
     /// and reported as the definition's. See [`crate::kinds`].
     kinded_body: Option<(Span, function::DefId)>,
+    /// The body proper of the definition of a kind last checked, which
+    /// holds the properties put on it as its entry does. See
+    /// [`crate::properties`].
+    body_proper: Option<gcsl2_runtime::ir::BodyId>,
     /// The lambdas checked at each call made so far.
     generics: std::collections::HashMap<generic::LambdaId, generic::Generic>,
     /// Each lambda made and instance begun, with the number of its body,

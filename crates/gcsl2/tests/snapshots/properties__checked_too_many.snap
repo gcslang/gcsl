@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/properties.rs
+assertion_line: 162
+expression: "failure(&format!(\"{check}{put} fn g(): Int {{ 1 }}\\ng()\"))"
+---
+error: this function takes 1 argument by position
+  ╭▸ input:5:15
+  │
+5 │ #[timeout(30, 40)] fn g(): Int { 1 }
+  │               ━━
+  │
+  ╰ note: it is `property timeout(seconds: Int)`

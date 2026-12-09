@@ -129,6 +129,10 @@ pub(crate) struct Def {
     /// For a definition of a kind, whether its body is ordered: as written,
     /// or as its kind's body parameter is.
     pub(crate) body_ordered: bool,
+    /// For a property, once it is checked, the value of each parameter's
+    /// default, a constant, worked out where it is declared; `None` for
+    /// one with none. See [`crate::properties`].
+    pub(crate) defaults: Arc<[Option<gcsl2_runtime::Value>]>,
 }
 
 /// What a kind says of its definitions, through its body parameter: the
@@ -430,6 +434,7 @@ pub(crate) struct FunctionSpec {
 }
 
 /// A parameter, matched with what a call gives it.
+#[derive(Clone)]
 pub(crate) enum Given {
     /// Nothing: it takes its default.
     Nothing,
@@ -766,6 +771,7 @@ impl Checker<'_> {
                 call_only: None,
                 ty_binding: None,
                 attached: None,
+                constant: None,
             });
             self.note_binding(binding, false);
             let at = self.span(def.syntax());
@@ -794,6 +800,7 @@ impl Checker<'_> {
                 form,
                 kind: None,
                 body_ordered: false,
+                defaults: Arc::new([]),
             });
             self.found_def(def);
             if type_binding.is_none() {
@@ -831,6 +838,7 @@ impl Checker<'_> {
             call_only: None,
             ty_binding: None,
             attached: None,
+            constant: None,
         });
         self.note_binding(binding, false);
         let at = self.span(def.syntax());
@@ -859,6 +867,7 @@ impl Checker<'_> {
             form: DefForm::Function,
             kind: None,
             body_ordered: false,
+            defaults: Arc::new([]),
         });
         self.found_def(def);
     }
@@ -1128,6 +1137,7 @@ impl Checker<'_> {
         let def = &mut self.defs[id.0];
         def.state = state;
         def.reads = answer.reads.clone();
+        def.defaults = answer.defaults.clone();
         let binding = def.binding;
         self.scopes.bindings[binding.0].declared = ty.clone();
         self.scopes.bindings[binding.0].current.ty = ty;
@@ -1347,7 +1357,9 @@ impl Checker<'_> {
             throws: syntax.throws(),
             span: self.span(syntax.syntax()),
         };
+        self.body_proper = None;
         let (checked, reads, _) = self.function(spec);
+        let body_proper = self.body_proper.take();
         let checked_ty = match &checked {
             Ok((_, ty)) | Err(Some(ty)) => Some(ty.clone()),
             Err(None) => None,
@@ -1356,6 +1368,17 @@ impl Checker<'_> {
             && let Some(ty) = &checked_ty
         {
             self.check_kind_shape(id, &syntax, ty);
+        }
+        // A property's defaults, and the properties put on it, are worked
+        // out where it is declared. Its entry and its body proper hold
+        // them.
+        let defaults = property.then(|| self.property_defaults(&syntax));
+        let put = self.check_properties(syntax.properties());
+        let record = self.property_record(&put, self.span(syntax.syntax()));
+        if let (Some(record), Ok((body, _))) = (record, &checked) {
+            for body in std::iter::once(*body).chain(body_proper) {
+                self.builder.set_properties(body, record.clone());
+            }
         }
         if owner.is_some() {
             self.scopes.scopes.pop();
@@ -1388,6 +1411,9 @@ impl Checker<'_> {
         self.log_def(id);
         let def = &mut self.defs[id.0];
         def.reads = reads;
+        if let Some(defaults) = defaults {
+            def.defaults = defaults;
+        }
         def.state = match &checked {
             Ok((body, ty)) => DefState::Checked {
                 body: DefBody::Built(*body),
@@ -1627,6 +1653,7 @@ impl Checker<'_> {
             call_only: None,
             ty_binding: None,
             attached: None,
+            constant: None,
         });
         self.note_binding(binding, false);
         let provider = syntax
@@ -1653,6 +1680,7 @@ impl Checker<'_> {
             form: DefForm::Function,
             kind: None,
             body_ordered: false,
+            defaults: Arc::new([]),
         });
         self.found_def(syntax);
         Some(id)
@@ -2896,6 +2924,7 @@ impl Checker<'_> {
             call_only: None,
             ty_binding: None,
             attached: None,
+            constant: None,
         });
         self.scopes.bindings[param.0].call_only = Some(id);
         id

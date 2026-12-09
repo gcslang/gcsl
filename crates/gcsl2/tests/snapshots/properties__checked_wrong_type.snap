@@ -1,0 +1,10 @@
+---
+source: crates/gcsl2/tests/properties.rs
+assertion_line: 162
+expression: "failure(&format!(\"{check}{put} fn g(): Int {{ 1 }}\\ng()\"))"
+---
+error: this is a `String`, but the parameter `seconds` is `Int`
+  ╭▸ input:5:11
+  │
+5 │ #[timeout("long")] fn g(): Int { 1 }
+  ╰╴          ━━━━━━ this is a `String`

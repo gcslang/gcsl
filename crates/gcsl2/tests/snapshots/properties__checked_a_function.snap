@@ -1,0 +1,14 @@
+---
+source: crates/gcsl2/tests/properties.rs
+assertion_line: 162
+expression: "failure(&format!(\"{check}{put} fn g(): Int {{ 1 }}\\ng()\"))"
+---
+error: `f` is not a property
+  ╭▸ input:5:3
+  │
+4 │ fn f(): Int { 1 }
+  │    ─ `f` is declared here
+5 │ #[f(30)] fn g(): Int { 1 }
+  │   ━
+  │
+  ╰ note: a property is declared as `property timeout(seconds: Int)`

@@ -41,7 +41,7 @@ pub use lazy::count;
 pub use operation::{
     CallId, Fulfil, Issue, LazyValue, LineId, Need, Order, Pending, RawAnswer, RawCall, RawDemand,
 };
-pub use run::{Run, RunStop};
+pub use run::{Run, RunStop, definition_properties};
 pub use value::{FieldName, Function, List, Mark, MarkId, Marked, Object, Range, Shape, Value};
 
 #[cfg(test)]

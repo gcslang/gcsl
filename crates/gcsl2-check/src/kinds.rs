@@ -526,6 +526,7 @@ impl Checker<'_> {
             return Typed::ERROR;
         };
         self.check_kinded_result(&kind, syntax, &body_ty);
+        self.body_proper = Some(body);
         let key = self.def_name(id);
         let body_node = self.add(
             NodeKind::Closure {

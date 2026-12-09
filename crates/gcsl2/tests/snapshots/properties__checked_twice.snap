@@ -1,0 +1,14 @@
+---
+source: crates/gcsl2/tests/properties.rs
+assertion_line: 162
+expression: "failure(&format!(\"{check}{put} fn g(): Int {{ 1 }}\\ng()\"))"
+---
+error: `#[timeout]` is put on this declaration twice
+  ╭▸ input:5:24
+  │
+5 │ #[timeout(30)] #[slow] #[timeout(40)] fn g(): Int { 1 }
+  │ ┬─────────────         ━━━━━━━━━━━━━━
+  │ │
+  │ first put here
+  │
+  ╰ note: a property is put on a declaration once, unless it is declared `repeated`

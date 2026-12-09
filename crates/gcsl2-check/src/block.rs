@@ -125,6 +125,10 @@ pub(crate) struct BindingInfo {
     /// For a type, the definition of its name declared beside it, which
     /// calling the type calls.
     pub(crate) attached: Option<crate::function::DefId>,
+    /// Its value, if it is a constant, as a property's argument can be:
+    /// worked out where it is declared, so that a name in it means what
+    /// it means there. See [`crate::properties`].
+    pub(crate) constant: Option<Arc<gcsl2_runtime::Value>>,
 }
 
 /// Where a field of a block's object comes from.
@@ -583,39 +587,6 @@ impl Checker<'_> {
 }
 
 impl Checker<'_> {
-    /// Reports what of kinds and properties `statement` uses, which is
-    /// parsed and not built: properties put on it or on a member of a
-    /// trait or an `impl` it declares, or such a member written with its
-    /// kind.
-    pub(crate) fn unbuilt_kinds(&mut self, statement: &Stmt) {
-        if let Some(property) = statement.properties().next() {
-            self.not_built(property.syntax(), "properties");
-        }
-        // The members of a trait or an `impl` declared here, not of one
-        // declared in a body inside, which its own block reports.
-        if !matches!(statement, Stmt::TypeDecl(_) | Stmt::Impl(_)) {
-            return;
-        }
-        let node = statement.syntax().clone();
-        let lists: Vec<_> = node
-            .descendants()
-            .filter(|list| list.kind() == SyntaxKind::MemberList)
-            .filter(|list| {
-                !list
-                    .ancestors()
-                    .take_while(|ancestor| *ancestor != node)
-                    .any(|ancestor| ancestor.kind() == SyntaxKind::BlockExpr)
-            })
-            .collect();
-        for member in lists.iter().flat_map(|list| list.children()) {
-            if member.kind() == SyntaxKind::KindedDef {
-                self.not_built(&member, "members written with a kind");
-            } else if let Some(property) = gcsl2_syntax::ast::properties(&member).next() {
-                self.not_built(property.syntax(), "properties");
-            }
-        }
-    }
-
     /// Checks a block's statements, in a scope already pushed for it. If
     /// `control` is set, the block is where `break` and `continue` can be
     /// used: a loop's body, or a block in one.
@@ -834,7 +805,7 @@ impl Checker<'_> {
                 );
                 unreachable_reported = true;
             }
-            self.unbuilt_kinds(statement);
+            self.statement_properties(statement);
             // A part of a dotted declaration.
             if !dotted_groups.is_empty() && self.dotted_part(statement).is_some() {
                 self.dotted_statement(statement, index, &mut dotted_groups);
@@ -1759,6 +1730,13 @@ impl Checker<'_> {
         let current = self.version(slot, ty.clone(), value_span);
         // A binding a definition read too early has been reported already.
         let read = self.excused.contains(&name_span);
+        // Its value, if it is a constant that a property's argument can
+        // name: one declared `mut` is not, nor one whose value is wrong.
+        let constant = if mut_range.is_none() && typed.node.is_some() {
+            self.binding_constant(&value_expr)
+        } else {
+            None
+        };
         self.scopes.bindings.push(BindingInfo {
             name: name.clone(),
             name_span,
@@ -1773,6 +1751,7 @@ impl Checker<'_> {
             call_only: None,
             ty_binding: None,
             attached: None,
+            constant,
         });
         self.note_binding(id, true);
         self.declare_name(name.clone(), id, local);
@@ -2110,6 +2089,7 @@ impl Checker<'_> {
             call_only: None,
             ty_binding: None,
             attached: None,
+            constant: None,
         });
         self.note_binding(id, true);
         self.declare_name(name, id, true);
@@ -2636,6 +2616,7 @@ impl Checker<'_> {
             call_only: None,
             ty_binding: None,
             attached: None,
+            constant: None,
         });
         let entry = FieldEntry {
             name,
