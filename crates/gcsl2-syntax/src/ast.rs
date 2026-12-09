@@ -1260,6 +1260,11 @@ impl FnDef {
         (self.0.kind() == SyntaxKind::KindedDef).then(|| KindedDef(self.0.clone()))
     }
 
+    /// The property's declaration this is, if it is one.
+    pub fn as_property(&self) -> Option<PropertyDecl> {
+        (self.0.kind() == SyntaxKind::PropertyDecl).then(|| PropertyDecl(self.0.clone()))
+    }
+
     /// The `:` before its result's type, if it is written: the mark of an
     /// unordered definition.
     pub fn colon(&self) -> Option<SyntaxToken> {
@@ -1540,6 +1545,12 @@ impl KindHead {
 pub struct PropertyDecl(SyntaxNode);
 
 impl PropertyDecl {
+    /// It as a definition, whose parts are read as a function's are: one
+    /// with no result and no body.
+    pub fn definition(&self) -> FnDef {
+        FnDef(self.0.clone())
+    }
+
     /// The name it declares.
     pub fn name(&self) -> Option<Name> {
         self.0.children().find_map(Name::cast)

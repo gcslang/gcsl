@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/properties.rs
+expression: "failure(&format!(\"{TIMEOUT}{read}let wrong: Int = read(timeout, none)\\nwrong\"))"
+---
+error: `wrong` is declared as `Int`, but its value is `{ seconds: Int } | None`
+  ╭▸ input:4:18
+  │
+4 │ let wrong: Int = read(timeout, none)
+  │            ┬──   ━━━━━━━━━━━━━━━━━━━
+  │            │
+  ╰╴           declared as `Int` here

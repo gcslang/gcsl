@@ -190,6 +190,7 @@ fn item_kind(role: Role) -> CompletionItemKind {
         Role::EnumMember => CompletionItemKind::ENUM_MEMBER,
         Role::Trait => CompletionItemKind::INTERFACE,
         Role::Directory | Role::ImportedModule => CompletionItemKind::MODULE,
+        Role::Property => CompletionItemKind::CONSTANT,
     }
 }
 

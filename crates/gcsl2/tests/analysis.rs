@@ -285,6 +285,16 @@ fn outer(): Int { x + 1 }
 }
 
 #[test]
+fn a_property_is_declared_with_a_role_of_its_own() {
+    let a = one("property timeout(seconds: Int)\nheld = timeout");
+    let declared = a.symbol(MOD, "property timeout", "timeout");
+    let (used, access) = a.at(MOD, "held = timeout", "timeout");
+    assert_eq!(access, Access::Read);
+    assert_eq!(a.analysis.definition(used), declared);
+    assert_eq!(a.analysis.symbol(declared).role, Role::Property);
+}
+
+#[test]
 fn a_primitive_has_the_facts_of_a_function() {
     let a = one(r#"# Counts code points in text.
 extern "builtin" fn stringLength(text: String): Int

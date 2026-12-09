@@ -167,6 +167,10 @@ pub(crate) enum DefForm {
         /// The kind's name, as written in its head.
         kind: Arc<str>,
     },
+    /// `property timeout(…)`: checked as a function that gives its
+    /// arguments as an object, read as a value of `Property<P>`. See
+    /// [`crate::properties`].
+    Property,
 }
 
 impl Def {
@@ -345,6 +349,9 @@ pub(crate) enum BodySyntax {
     /// A definition of a kind's, which calls its kind with its name and a
     /// callable of its block: see [`crate::kinds`].
     Kinded(FnDef),
+    /// A property's, which gives its arguments as an object: see
+    /// [`crate::properties`].
+    Property(FnDef),
 }
 
 impl This {
@@ -365,7 +372,9 @@ impl BodySyntax {
             BodySyntax::Block(block) => block.syntax(),
             BodySyntax::Expr(expr) => expr.syntax(),
             BodySyntax::Assignment(assignment) => assignment.syntax(),
-            BodySyntax::Operation(def) | BodySyntax::Kinded(def) => def.syntax(),
+            BodySyntax::Operation(def) | BodySyntax::Kinded(def) | BodySyntax::Property(def) => {
+                def.syntax()
+            }
         }
     }
 }
@@ -592,6 +601,7 @@ impl Checker<'_> {
                     };
                     (def.definition(), form)
                 }
+                Stmt::Property(decl) => (decl.definition(), DefForm::Property),
                 _ => continue,
             };
             let def = &def;
@@ -685,13 +695,14 @@ impl Checker<'_> {
             }
             declared.insert(key, name_span);
             // A definition of a type's name declared beside it is attached
-            // to the type: calling the type calls it.
+            // to the type: calling the type calls it. A property is not.
             let type_binding = self
                 .scopes
                 .current()
                 .names
                 .get(&name)
                 .copied()
+                .filter(|_| form != DefForm::Property)
                 .filter(|id| {
                     matches!(
                         self.scopes.bindings[id.0].ty_binding,
@@ -889,6 +900,11 @@ impl Checker<'_> {
         if (self.scopes.current().object || kinded) && !attached && !private {
             let name_span = self.scopes.bindings[binding.0].name_span;
             let (slot, ty) = match checked {
+                // A property's field is the property, as its name is.
+                Some((_, ty)) if self.defs[id.0].form == DefForm::Property => {
+                    let typed = self.property_value(id, &ty, name_span);
+                    (typed.node.map(|node| self.slot(node)), typed.ty)
+                }
                 Some((body, ty)) => {
                     let kind = match body {
                         DefBody::Built(body) => NodeKind::Closure {
@@ -1105,7 +1121,7 @@ impl Checker<'_> {
             Err(ty) => DefState::Failed { ty: ty.clone() },
         };
         let ty = match &answer.result {
-            Ok(ty) | Err(Some(ty)) => Ty::Function(ty.clone()),
+            Ok(ty) | Err(Some(ty)) => self.def_value_ty(id, ty),
             Err(None) => Ty::Error,
         };
         self.log_def(id);
@@ -1194,8 +1210,12 @@ impl Checker<'_> {
         let syntax = self.def_syntax(id);
         let def = &self.defs[id.0];
         // An `extern fn`'s body is its host's: see `crate::operation`. A
+        // property's gives its arguments: see `crate::properties`. A
         // definition without a body has been reported by the parser.
-        let body = if syntax.extern_token().is_some() {
+        let property = def.form == DefForm::Property;
+        let body = if property {
+            BodySyntax::Property(syntax.clone())
+        } else if syntax.extern_token().is_some() {
             BodySyntax::Operation(syntax.clone())
         } else if let Some(body) = syntax.body() {
             BodySyntax::Block(body)
@@ -1286,6 +1306,11 @@ impl Checker<'_> {
                 .with_note("its kind gives it what it gives: the kind's type parameters are found from its body"),
             );
         }
+        // A property's are declared still, so that its parameters' types
+        // that name them are not reported too.
+        if property && let Some(params) = syntax.type_params() {
+            self.property_type_params(&params);
+        }
         // A definition of a kind is a function of its parameters that
         // calls its kind with its name and its body: see `crate::kinds`.
         // Its body is ordered as `ordered` says, and calling it is
@@ -1307,13 +1332,14 @@ impl Checker<'_> {
             def: Some(id),
             inferred: Vec::new(),
             probing: false,
-            // A part of a dotted declaration is a plain function, and so is
-            // an `extern fn`.
+            // A part of a dotted declaration is a plain function, and so are
+            // an `extern fn` and a property.
             method: (self.scopes.scopes[scope].object
                 && owner.is_none()
                 && syntax.prefix().is_none()
-                && self.defs[id.0].provider.is_none())
-            .then_some(scope),
+                && self.defs[id.0].provider.is_none()
+                && !property)
+                .then_some(scope),
             receiver: receiver.flatten(),
             static_fn,
             carried: Vec::new(),
@@ -1369,12 +1395,11 @@ impl Checker<'_> {
             },
             Err(ty) => DefState::Failed { ty: ty.clone() },
         };
+        let binding = def.binding;
         let ty = match &checked {
-            Ok((_, ty)) => Ty::Function(ty.clone()),
-            Err(Some(ty)) => Ty::Function(ty.clone()),
+            Ok((_, ty)) | Err(Some(ty)) => self.def_value_ty(id, ty),
             Err(None) => Ty::Error,
         };
-        let binding = def.binding;
         self.scopes.bindings[binding.0].declared = ty.clone();
         self.scopes.bindings[binding.0].current.ty = ty;
         if self.answering && self.defs[id.0].is_top_level() {
@@ -1833,11 +1858,14 @@ impl Checker<'_> {
         let checked = self.ensure_checked(id, Some(span));
         let Some((body, ty)) = checked else {
             let ty = match &self.defs[id.0].state {
-                DefState::Failed { ty: Some(ty) } => Ty::Function(ty.clone()),
+                DefState::Failed { ty: Some(ty) } => self.def_value_ty(id, &ty.clone()),
                 _ => Ty::Error,
             };
             return Typed { node: None, ty };
         };
+        if self.defs[id.0].form == DefForm::Property {
+            return self.property_value(id, &ty, span);
+        }
         // A function in an object called from another in the same object is
         // called on the same object.
         // An `extern fn` is called on no object.
@@ -2435,6 +2463,7 @@ impl Checker<'_> {
                     let id = spec.def.expect("a definition of a kind is a definition");
                     this.kinded_call(id, def, body_span)
                 }
+                BodySyntax::Property(_) => this.property_body(body_span),
             };
             this.control = false;
             // A lambda given where a callable that gives `{}` is expected has

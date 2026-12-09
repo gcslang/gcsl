@@ -32,7 +32,7 @@ pub use error::{ArgumentNotTaken, ArithError, ErrorKind, EvalError, Sequence, Tr
 pub use eval::{MAX_CALL_DEPTH, evaluate};
 pub use float::Float;
 pub use graph::{Graph, RetainedValue};
-pub use host::{ExternValue, HostData, Identity};
+pub use host::{ExternValue, HostData, Identity, PropertyData};
 pub use identity::CodeIdentities;
 pub use int::{Int, MAX_INT_BITS};
 pub use key::{Key, KeyFilter, written_name};

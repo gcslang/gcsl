@@ -584,17 +584,11 @@ impl Checker<'_> {
 
 impl Checker<'_> {
     /// Reports what of kinds and properties `statement` uses, which is
-    /// parsed and not built: a property's declaration, and properties put
-    /// on it or on a member of a trait or an `impl` it declares, or such a
-    /// member written with its kind. A kind keyed on an enum is reported
-    /// where it is declared, and `kind@name` where it is checked.
+    /// parsed and not built: properties put on it or on a member of a
+    /// trait or an `impl` it declares, or such a member written with its
+    /// kind.
     pub(crate) fn unbuilt_kinds(&mut self, statement: &Stmt) {
-        if let Stmt::Property(decl) = statement {
-            self.not_built(decl.syntax(), "properties");
-        }
-        if !matches!(statement, Stmt::Property(_))
-            && let Some(property) = statement.properties().next()
-        {
+        if let Some(property) = statement.properties().next() {
             self.not_built(property.syntax(), "properties");
         }
         // The members of a trait or an `impl` declared here, not of one
@@ -895,8 +889,7 @@ impl Checker<'_> {
                 Stmt::Impl(decl) => self.impl_statement(decl),
                 Stmt::KindDef(def) => self.fn_def_statement(&def.definition()),
                 Stmt::KindedDef(def) => self.fn_def_statement(&def.definition()),
-                // Reported by `unbuilt_kinds`.
-                Stmt::Property(_) => {}
+                Stmt::Property(decl) => self.fn_def_statement(&decl.definition()),
                 // At a unit's top level, bound before the unit is checked.
                 Stmt::Import(import) => {
                     self.note_import_mention(import);

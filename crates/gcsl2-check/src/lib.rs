@@ -74,6 +74,7 @@ mod module;
 mod named;
 mod object;
 mod operation;
+mod properties;
 mod replacement;
 mod shared;
 mod steps;
@@ -2765,6 +2766,7 @@ impl Checker<'_> {
             gcsl2_syntax::ast::Stmt::FnDef(def) => def,
             gcsl2_syntax::ast::Stmt::KindDef(def) => def.definition(),
             gcsl2_syntax::ast::Stmt::KindedDef(def) => def.definition(),
+            gcsl2_syntax::ast::Stmt::Property(decl) => decl.definition(),
             _ => panic!("a place of a definition is where one is"),
         }
     }
@@ -3244,6 +3246,7 @@ impl Checker<'_> {
         self.prelude.error =
             decl(self, "Error").filter(|def| matches!(def.kind, DefKind::Enum { implicit: true }));
         self.prelude.error_message = decl(self, "Error::Message");
+        self.prelude.property = decl(self, "Property");
         for name in failure::LANGUAGE_MEMBERS {
             if let Some(def) = decl(self, &format!("Error::{name}")) {
                 self.prelude.members.insert(name, def);

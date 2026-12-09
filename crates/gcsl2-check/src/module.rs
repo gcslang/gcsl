@@ -568,6 +568,7 @@ pub(crate) fn order(files: &[(FileId, Vec<Stmt>)]) -> (Vec<(u32, u32)>, Vec<Arc<
             let def = match statement {
                 Stmt::FnDef(def) => Some(def.clone()),
                 Stmt::KindDef(def) => Some(def.definition()),
+                Stmt::Property(decl) => Some(decl.definition()),
                 _ => None,
             };
             if let Some(def) = def

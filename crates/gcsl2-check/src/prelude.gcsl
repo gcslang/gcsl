@@ -498,6 +498,13 @@ impl Range {
 # field of the same name hides it: `Object.keys(o)`.
 type Object = { [Any]: Any }
 
+# A property's declaration as a value: `timeout`, where `property
+# timeout(seconds: Int)` is declared, is a `Property<{ seconds: Int }?>`.
+# `P` is what reading the property from a declaration gives: its
+# arguments as an object, or `none` where it is not given; for a
+# `repeated` one, a list of them.
+extern "builtin" type Property<P>
+
 # The language's behaviors, as traits a type can implement. The checker
 # reasons with the built-in types' arithmetic, comparison and equality
 # itself; their `impl`s here make them members of the traits, so that a

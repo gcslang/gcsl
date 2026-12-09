@@ -483,7 +483,7 @@ const TOKEN_TYPES: [SemanticTokenType; 11] = [
 
 fn token_type(role: Role) -> u32 {
     match role {
-        Role::Local | Role::ImportedName => 0,
+        Role::Local | Role::ImportedName | Role::Property => 0,
         Role::Field | Role::StaticValue => 1,
         Role::Parameter => 2,
         Role::Function | Role::StaticFunction => 3,
