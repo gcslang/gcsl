@@ -1005,7 +1005,7 @@ impl Lazy {
 /// value keeps, a value that keeps it keeps too.
 fn held_depth(value: &Value) -> u32 {
     match value.plain_ref() {
-        Value::Object(object) => object.fields().iter().map(Lazy::depth).max().unwrap_or(0),
+        Value::Object(object) => object.held_depth(),
         Value::List(list) => list.held_depth(),
         _ => 0,
     }
