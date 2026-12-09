@@ -5113,6 +5113,10 @@ impl Parser<'_> {
                             parser.start(K::Name);
                             parser.name_token();
                             parser.finish();
+                            // `port?: Int`: a field that may be absent.
+                            if parser.current() == K::Question {
+                                parser.bump();
+                            }
                             if parser.current() == K::Colon {
                                 let colon = parser.current_range();
                                 parser.bump();
@@ -5168,6 +5172,11 @@ impl Parser<'_> {
         let mut depth = key.unwrap_or(0);
         if !self.too_deep {
             self.close(open, K::RBracket);
+            // `[80]?: String`: fields with those keys, each of which may be
+            // absent.
+            if self.current() == K::Question {
+                self.bump();
+            }
             if self.current() == K::Colon {
                 let colon = self.current_range();
                 self.bump();

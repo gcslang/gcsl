@@ -887,7 +887,14 @@ impl Checker<'_> {
                                 continue;
                             };
                             // A key is a value that can be compared; `Any`
-                            // takes every key.
+                            // takes every key. A type parameter taken as a
+                            // key type is given only types of keys, which
+                            // each call checks.
+                            for member in key.members().iter() {
+                                if let Ty::Var(var) = member {
+                                    var.set_keyed();
+                                }
+                            }
                             if key != Ty::Any
                                 && let Some(member) = crate::keys::not_a_key(&key)
                             {
@@ -911,7 +918,8 @@ impl Checker<'_> {
                                 && members
                                     .iter()
                                     .all(|member| matches!(member, Ty::Literal(_) | Ty::None));
-                            if !literals {
+                            // `[80]?: String` makes each field optional.
+                            if !literals || rest.is_optional() {
                                 rests.push((key, value));
                                 continue;
                             }
@@ -1008,7 +1016,10 @@ impl Checker<'_> {
                         ok = false;
                         continue;
                     };
-                    if fields.iter().any(|(field, _)| **field == *text) {
+                    let literal = Ty::Literal(Literal::String(text.as_str().into()));
+                    if fields.iter().any(|(field, _)| **field == *text)
+                        || rests.iter().any(|(key, _)| *key == literal)
+                    {
                         if report {
                             self.report(Diagnostic::error(
                                 format!("this type lists the field {} twice", quoted(&text)),
@@ -1023,6 +1034,12 @@ impl Checker<'_> {
                         let span = self.span(name.syntax());
                         let key = self.note_written_field(span, &text, &ty);
                         written.push((text.clone(), Arc::from([key])));
+                    }
+                    // A field that may be absent is a type for the one
+                    // field with its name.
+                    if field.is_optional() {
+                        rests.push((literal, ty));
+                        continue;
                     }
                     fields.push((text, ty));
                 }

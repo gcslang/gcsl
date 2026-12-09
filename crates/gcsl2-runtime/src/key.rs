@@ -83,6 +83,29 @@ impl Key {
         }
     }
 
+    /// A hash of the key that agrees with [`same`](Self::same): keys that
+    /// are the same hash alike.
+    pub fn hash_value(&self) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::hash::DefaultHasher::new();
+        match self {
+            Key::Name(name) => {
+                0u8.hash(&mut hasher);
+                name.hash(&mut hasher);
+            }
+            Key::Extern(host) => {
+                1u8.hash(&mut hasher);
+                host.mark().id.hash(&mut hasher);
+                host.identity().as_bytes().hash(&mut hasher);
+            }
+            Key::Value { encoded, .. } => {
+                2u8.hash(&mut hasher);
+                encoded.hash(&mut hasher);
+            }
+        }
+        hasher.finish()
+    }
+
     /// How the key is written before `=` in an object's debug form: a name
     /// as a name, in backticks if it must be, and any other key in
     /// brackets, as in `[80]`.
@@ -201,9 +224,12 @@ fn encode(value: &Value) -> Vec<u8> {
                         work.push(Work::Key(name.key.clone()));
                     }
                 }
+                // A value of a type that says what it is compared by, once
+                // a key has held it, by what its `equalBy()` gave.
                 Value::Marked(marked) => {
                     work.push(Work::Mark(marked.mark.clone()));
-                    work.push(Work::Value(marked.value.clone()));
+                    let compared = marked.projection.get().unwrap_or(&marked.value);
+                    work.push(Work::Value(compared.clone()));
                 }
                 // By its type and identity, as a key of its own is.
                 Value::Extern(host) => {

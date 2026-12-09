@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/objects.rs
+expression: "failure(\"type Loop = distinct String\nimpl Equatable for Loop { fn equalBy(): Any { [this] } }\n{ [Loop{ \\\"a\\\" }] = 1 }\")"
+---
+error: comparing two values of `Loop` led back to a value of `Loop`
+  ╭▸ input:3:4
+  │
+3 │ { [Loop{ "a" }] = 1 }
+  │    ━━━━━━━━━━━ `Loop`'s `equalBy()` gives a value that holds another `Loop`, whose `equalBy()` would be compared in turn, without end
+  │
+  ╰ help: give `equalBy()` the parts the values are compared by, without a value of the type itself

@@ -3198,6 +3198,11 @@ impl Checker<'_> {
         self.operation_used = None;
         let callee = self.expr(&callee_expr);
         self.method_callee = outer_method_callee;
+        // A method of every object works out its type from the value.
+        let callee = match method_callee.and_then(|at| self.take_object_call(at)) {
+            Some(call) => self.object_call_type(&call, callee, &args, span),
+            None => callee,
+        };
         // Whether it is an `extern fn`, used where its name is written: a
         // method's use covers the value it is read from too.
         let callee_name = match &callee_expr {
@@ -3214,6 +3219,12 @@ impl Checker<'_> {
                 })
             })
             .map(|(_, provider)| provider);
+        // Its name, as a refusal of what it is given names it.
+        self.callee_shown = self.callee_operation.and(match &callee_expr {
+            Expr::Name(name) => name.text(),
+            Expr::Field(field) => field.field().and_then(|name| name.text()),
+            _ => None,
+        });
         if self.recorder.is_some() {
             self.note_callee(&callee_expr);
         }
@@ -3400,6 +3411,7 @@ impl Checker<'_> {
     ) -> Typed {
         let callee_binding = self.callee_binding.take();
         let callee_operation = std::mem::take(&mut self.callee_operation);
+        let callee_shown = self.callee_shown.take();
         if let Some(def) = callee_binding.and_then(|binding| self.scopes.bindings[binding.0].def) {
             self.note_def_call(def);
         }
@@ -3521,14 +3533,25 @@ impl Checker<'_> {
                     .iter()
                     .map(|(id, _)| quoted(&self.scopes.bindings[id.0].name))
                     .collect();
+                // The primitive, named as it was called: a list's `map`, an
+                // object's `mapValues`.
+                let shown = callee_shown
+                    .as_deref()
+                    .map_or_else(|| "this method".to_owned(), |name| format!("`{name}`"));
                 let (message, note) = match provider {
                     crate::operation::Provider::Builtin => (
-                        "a lambda that changes its caller's bindings cannot be given to a method that makes a lazy list",
-                        "the list keeps the lambda and calls it as its items are needed, so what the lambda changes could not come back",
+                        format!(
+                            "a lambda that changes its caller's bindings cannot be given to {shown}"
+                        ),
+                        format!(
+                            "{shown} keeps the lambda and calls it when what it makes is needed, so what the lambda changes could not come back"
+                        ),
                     ),
                     _ => (
-                        "a lambda that changes its caller's bindings cannot be given to an operation",
-                        "a host runs a callable it is given by a request of its own, so what the lambda changes could not come back",
+                        "a lambda that changes its caller's bindings cannot be given to an operation"
+                            .to_owned(),
+                        "a host runs a callable it is given by a request of its own, so what the lambda changes could not come back"
+                            .to_owned(),
                     ),
                 };
                 self.report(

@@ -102,9 +102,9 @@ cold: 0 diagnostics
   FindModule: 1
   ImportTarget: 31
   Listing: 33
-  Parsed: 67
+  Parsed: 68
   ProgramDeclared: 1
-  Text: 67
+  Text: 68
 nothing changed: 0 diagnostics
   (restarts): 1
 a file the module does not load changed: 0 diagnostics

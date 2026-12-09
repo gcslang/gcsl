@@ -91,6 +91,7 @@
 //! and if one of them fails, that failure is the one caught, or the run's:
 //! the step was written first. An abort waits for nothing.
 
+mod keys;
 mod lists;
 
 use std::cmp::Ordering;
@@ -114,7 +115,7 @@ use crate::operation::{
 };
 use crate::types::{RtType, TypeDefKind};
 use crate::value::{
-    Cursor, FieldName, Function, List, MarkId, Marked, Next, Object, Range, Shape, Value,
+    Cursor, FieldName, Function, Gathered, List, MarkId, Marked, Next, Object, Range, Shape, Value,
 };
 
 /// Evaluates `program`, and computes its value in full: every field of an
@@ -382,10 +383,10 @@ enum Task {
     SpreadItems,
     /// Compute the next item of a list a block spreads, unless there are no
     /// more.
-    SpreadNext(Merge),
+    SpreadNext(Box<Merge>),
     /// Take the next item of a list a block spreads, computed, off the
     /// value stack, and add its fields.
-    SpreadStep(Merge),
+    SpreadStep(Box<Merge>),
     /// Compare the item at `index` with the value looked for, unless there
     /// are no more.
     ContainsNext(Contains),
@@ -407,6 +408,27 @@ enum Task {
     /// Take the forms of the values with their own forms off the value
     /// stack, and push the debug form of the value they are in.
     ShowRender(Box<Showing>),
+    /// Take the key key node `NodeId` gives, computed in full, and the
+    /// function that projects under it, off the value stack, and find the
+    /// projections it needs.
+    KeyBy(NodeId),
+    /// Take the projections a key asked for off the value stack, and go on.
+    KeyStep(Box<keys::KeyWalk>),
+    /// Take a key computed in full off the value stack, find the
+    /// projections it needs, as the keys of an object being made follow
+    /// `Equatable`, and give it back.
+    WalkKey(Box<(keys::KeysBy, Span)>),
+    /// Take the list of pairs of gather node `NodeId`, and the function
+    /// that projects if it has one, off the value stack, and make its
+    /// object.
+    Gather(NodeId),
+    /// Take the next pair of an object being made of pairs.
+    GatherNext(Box<keys::Gathering>),
+    /// Take a pair, computed, off the value stack, and compute its key.
+    GatherPair(Box<keys::Gathering>),
+    /// Take a pair's key, computed in full, off the value stack, and add
+    /// the pair.
+    GatherKey(Box<keys::Gathering>),
     /// Take the exit the iteration with these slots took off the value
     /// stack, and go on as it says.
     LoopExit(Box<Looping>, Box<[Lazy]>),
@@ -573,6 +595,9 @@ enum Items {
         next: usize,
         /// The keys the loop takes.
         keys: Option<Arc<KeyFilter>>,
+        /// If a value can be a function in the object, what binding it to
+        /// the object is made in, and where: see [`Iterate::Object`].
+        bind: Option<(Context, Span)>,
     },
     /// What is left of an iterator, or a stream, whose items are pulled by
     /// calling `pull` with it: see [`Iterate::Pull`].
@@ -641,13 +666,36 @@ impl Items {
                 *offset += c.len_utf8();
                 Some(vec![Lazy::done(Value::String(c.to_string().into()))])
             }
-            Items::Object { object, next, keys } => loop {
+            Items::Object {
+                object,
+                next,
+                keys,
+                bind,
+            } => loop {
                 let Some(field) = object.fields().get(*next).cloned() else {
                     return Ok(None);
                 };
                 let key = &object.shape().fields()[*next].key;
                 *next += 1;
                 if keys.as_ref().is_none_or(|keys| finds(program, keys, key)) {
+                    // A function in the object, bound to it, as a read
+                    // gives it.
+                    let field = match (bind, field.value()) {
+                        (None, _) => field,
+                        (Some(_), Some(Value::Function(function))) => {
+                            let whole = Lazy::done(Value::Object(object.clone()));
+                            function
+                                .bind(&whole)
+                                .map_or(field, |bound| Lazy::done(Value::Function(bound)))
+                        }
+                        (Some(_), Some(_)) => field,
+                        (Some((context, span)), None) => Lazy::bind(
+                            field,
+                            Lazy::done(Value::Object(object.clone())),
+                            *span,
+                            context.clone(),
+                        ),
+                    };
                     break Some(vec![Lazy::done(key.to_value()), field]);
                 }
             },
@@ -707,8 +755,7 @@ struct Projection {
 struct Merge {
     /// The item to add next.
     items: Cursor,
-    names: Vec<FieldName>,
-    fields: Vec<Lazy>,
+    fields: Gathered,
 }
 
 /// A search for a value among a list's items.
@@ -1448,11 +1495,11 @@ impl<'p> Machine<'p> {
         // The value caught remembers the failure, so that throwing it
         // again keeps its trace.
         let caught = match error.error.as_deref().cloned() {
-            Some(Value::Marked(marked)) => Value::Marked(Arc::new(crate::value::Marked {
-                mark: marked.mark.clone(),
-                value: marked.value.clone(),
-                thrown: Some(Arc::new(error)),
-            })),
+            Some(Value::Marked(marked)) => Value::Marked(Arc::new(crate::value::Marked::new(
+                marked.mark.clone(),
+                marked.value.clone(),
+                Some(Arc::new(error)),
+            ))),
             Some(other) => other,
             None => unreachable!("only an error with a value is caught"),
         };
@@ -1540,7 +1587,11 @@ impl<'p> Machine<'p> {
                 self.test_type(testing);
             }
             Task::Lookup(id) => {
-                let NodeKind::Lookup { filter, .. } = &self.code().node(id).kind else {
+                let node = self.code().node(id);
+                let NodeKind::Lookup {
+                    filter, optional, ..
+                } = &node.kind
+                else {
                     unreachable!("only `Lookup` looks up a key");
                 };
                 let key = Key::from_value(self.pop());
@@ -1550,9 +1601,13 @@ impl<'p> Machine<'p> {
                 match object.shape().position(&key) {
                     Some(at) if finds(self.program, filter, &key) => {
                         let lazy = object.fields()[at].clone();
-                        self.force_at(&lazy, Some(self.code().node(id).span));
+                        self.force_at(&lazy, Some(node.span));
                     }
-                    _ => self.values.push(Value::None),
+                    _ if *optional => self.values.push(Value::None),
+                    _ => {
+                        let kind = ErrorKind::KeyNotFound { key: key.written() };
+                        return Err(EvalError::new(kind, node.span));
+                    }
                 }
             }
             Task::Bind(object) => {
@@ -1653,27 +1708,22 @@ impl<'p> Machine<'p> {
                     }
                     Value::List(items) => Merge {
                         items: Cursor::new(&items),
-                        names: Vec::new(),
-                        fields: Vec::new(),
+                        fields: Gathered::default(),
                     },
                     Value::None => Merge {
                         items: Cursor::new(&List::new(Vec::new())),
-                        names: Vec::new(),
-                        fields: Vec::new(),
+                        fields: Gathered::default(),
                     },
                     _ => unreachable!("the checker guarantees an object, a list of them, or none"),
                 };
-                self.tasks.push(Task::SpreadNext(merge));
+                self.tasks.push(Task::SpreadNext(Box::new(merge)));
             }
             Task::SpreadNext(mut merge) => match merge.items.next() {
                 Next::Item(item) => {
                     self.tasks.push(Task::SpreadStep(merge));
                     self.force_later(item);
                 }
-                Next::End => self.values.push(Value::Object(Object::new(
-                    Arc::new(Shape::new(merge.names)),
-                    merge.fields.into_boxed_slice(),
-                ))),
+                Next::End => self.values.push(Value::Object(merge.fields.finish())),
                 Next::Need(rest) => {
                     self.tasks.push(Task::SpreadNext(merge));
                     self.tasks.push(Task::Discard);
@@ -1685,13 +1735,7 @@ impl<'p> Machine<'p> {
                     unreachable!("the checker guarantees a list of objects");
                 };
                 for (name, value) in item.shape().fields().iter().zip(item.fields()) {
-                    match merge.names.iter().position(|made| made.key.same(&name.key)) {
-                        Some(index) => merge.fields[index] = value.clone(),
-                        None => {
-                            merge.names.push(name.clone());
-                            merge.fields.push(value.clone());
-                        }
-                    }
+                    merge.fields.put(name.clone(), value.clone());
                 }
                 self.tasks.push(Task::SpreadNext(merge));
             }
@@ -1719,6 +1763,17 @@ impl<'p> Machine<'p> {
             Task::LoopNext(looping) => self.loop_next(looping),
             Task::LoopPulled(looping) => self.loop_pulled(looping),
             Task::Show(id) => self.show(id),
+            Task::KeyBy(id) => self.key_by(id),
+            Task::KeyStep(walk) => self.key_step(walk),
+            Task::WalkKey(walking) => {
+                let (by, span) = *walking;
+                let value = self.pop();
+                self.walk_key_from(value, by, span);
+            }
+            Task::Gather(id) => self.gather(id),
+            Task::GatherNext(gathering) => self.gather_next(gathering),
+            Task::GatherPair(gathering) => self.gather_pair(gathering),
+            Task::GatherKey(gathering) => self.gather_key(gathering)?,
             Task::ShowRender(showing) => {
                 let mut forms: Vec<Arc<str>> = (0..showing.own.len())
                     .map(|_| match self.pop().plain() {
@@ -2097,6 +2152,23 @@ impl<'p> Machine<'p> {
     fn equal_step(&mut self, mut equal: Equal) {
         let right = self.pop();
         let left = self.pop();
+        // A range cannot be compared, which the checker sees everywhere but
+        // in what an `equalBy()` gives, whose type is `Any`. Two ranges
+        // compared there are a mistake, and not merely unequal: a value
+        // would not equal itself.
+        if !equal.projecting.is_empty()
+            && (matches!(left.plain_ref(), Value::Range(_))
+                || matches!(right.plain_ref(), Value::Range(_)))
+            && let Some(by) = &equal.by
+        {
+            let kind = ErrorKind::InvalidArgument {
+                parameter: "equalBy".into(),
+                reason: "`equalBy()` gave a range, which cannot be compared".into(),
+            };
+            self.tasks
+                .push(Task::Fail(Box::new(EvalError::new(kind, by.span))));
+            return;
+        }
         let same = match (&left, &right) {
             // Marked values are equal when they are of the same type and
             // their payloads are equal; or, for a type that says what it is
@@ -2531,11 +2603,11 @@ impl<'p> Machine<'p> {
         // The error remembers the failure, as one caught does, so that each
         // call that needs the answer throws it with its trace.
         let remembered = match failure.error.as_deref().filter(|_| !failure.is_abort()) {
-            Some(Value::Marked(marked)) => Some(Value::Marked(Arc::new(Marked {
-                mark: marked.mark.clone(),
-                value: marked.value.clone(),
-                thrown: Some(Arc::new(failure.clone())),
-            }))),
+            Some(Value::Marked(marked)) => Some(Value::Marked(Arc::new(Marked::new(
+                marked.mark.clone(),
+                marked.value.clone(),
+                Some(Arc::new(failure.clone())),
+            )))),
             _ => None,
         };
         if let Some(remembered) = remembered {
@@ -2937,10 +3009,11 @@ impl<'p> Machine<'p> {
                     inclusive: range.inclusive,
                 },
                 (Iterate::String, Value::String(text)) => Items::String { text, offset: 0 },
-                (Iterate::Object, Value::Object(object)) => Items::Object {
+                (Iterate::Object { bind }, Value::Object(object)) => Items::Object {
                     object,
                     next: 0,
                     keys: node.keys.clone(),
+                    bind: bind.then(|| (self.context.clone(), self.code().node(id).span)),
                 },
                 _ => unreachable!("the checker guarantees what a loop iterates"),
             },
@@ -3819,6 +3892,20 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::Eval(*value));
                 self.tasks.push(Task::Eval(by.project));
             }
+            // The function that projects, under the key in full.
+            NodeKind::KeyBy { value, by } => {
+                self.tasks.push(Task::KeyBy(id));
+                self.tasks.push(Task::Complete);
+                self.tasks.push(Task::Eval(*value));
+                self.tasks.push(Task::Eval(by.project));
+            }
+            // The function that projects, if any, under the list of pairs.
+            NodeKind::Gather { pairs, by, .. } => {
+                self.tasks.push(Task::Gather(id));
+                self.tasks.push(Task::Eval(*pairs));
+                self.tasks
+                    .extend(by.as_ref().map(|by| Task::Eval(by.project)));
+            }
             // The function that projects, under the operands.
             NodeKind::EqualBy {
                 left, right, by, ..
@@ -4044,6 +4131,8 @@ impl<'p> Machine<'p> {
             }
             | NodeKind::EqualBy { .. }
             | NodeKind::ShowBy { .. }
+            | NodeKind::KeyBy { .. }
+            | NodeKind::Gather { .. }
             | NodeKind::Operation { .. } => {
                 unreachable!("evaluated without `Apply`")
             }
@@ -4198,15 +4287,57 @@ impl<'p> Machine<'p> {
                     _ => unreachable!("checked above"),
                 })
             }
-            &NodeKind::Contains { kind, negate, .. } => {
+            // Only the fields the object's type lists, each function bound
+            // to the object it was taken from, as a conversion binds it.
+            NodeKind::View { filter, .. } => {
+                let value = self.pop();
+                let Value::Object(object) = value.plain_ref() else {
+                    unreachable!("the checker guarantees an object");
+                };
+                if object
+                    .shape()
+                    .kept_whole(filter, |key| finds(program, filter, key))
+                {
+                    return Ok(value);
+                }
+                let names = object.shape().fields();
+                let original = Lazy::done(Value::Object(object.clone()));
+                let (names, fields): (Vec<FieldName>, Vec<Lazy>) = names
+                    .iter()
+                    .zip(object.fields())
+                    .filter(|(name, _)| finds(program, filter, &name.key))
+                    .map(|(name, field)| {
+                        let bound = Lazy::bind(
+                            field.clone(),
+                            original.clone(),
+                            node.span,
+                            self.context.clone(),
+                        );
+                        (name.clone(), bound)
+                    })
+                    .unzip();
+                Ok(Value::Object(Object::new(
+                    Arc::new(Shape::new(names)),
+                    fields.into_boxed_slice(),
+                )))
+            }
+            NodeKind::Contains {
+                kind, negate, keys, ..
+            } => {
+                let (kind, negate) = (*kind, *negate);
                 let haystack = self.pop().plain();
                 let needle = self.pop();
                 let found = match (kind, &haystack) {
                     (ContainsKind::Substring, Value::String(text)) => {
                         text.contains(&*string(needle))
                     }
+                    // Only a key the object's type lists, as a read finds.
                     (ContainsKind::Key, Value::Object(object)) => {
-                        object.shape().position(&Key::from_value(needle)).is_some()
+                        let key = Key::from_value(needle);
+                        object.shape().position(&key).is_some()
+                            && keys
+                                .as_ref()
+                                .is_none_or(|keys| finds(self.program, keys, &key))
                     }
                     _ => unreachable!("the checker guarantees what `in` looks in"),
                 };
@@ -4304,24 +4435,24 @@ impl<'p> Machine<'p> {
                 }
                 // The fields in order: each replaces one with the same key
                 // before it, unless both are declared in the block.
-                let mut made: Vec<(FieldName, Lazy, bool)> = Vec::new();
+                let mut made = Gathered::default();
+                // Whether each field made is declared in the block.
+                let mut declared_made: Vec<bool> = Vec::new();
                 let mut put = |name: FieldName, value: Lazy, declared: bool, at: Option<NodeId>| {
-                    match made
-                        .iter_mut()
-                        .find(|(made, _, _)| made.key.same(&name.key))
+                    let before = made.position(&name.key);
+                    if let (Some(at), Some(before)) = (at, before)
+                        && declared_made[before]
                     {
-                        Some(entry) => {
-                            if let (Some(at), true) = (at, entry.2) {
-                                return Err(EvalError::new(
-                                    ErrorKind::DuplicateKey {
-                                        key: name.written.clone(),
-                                    },
-                                    code.node(at).span,
-                                ));
-                            }
-                            *entry = (name, value, declared || entry.2);
-                        }
-                        None => made.push((name, value, declared)),
+                        return Err(EvalError::new(
+                            ErrorKind::DuplicateKey {
+                                key: name.written.clone(),
+                            },
+                            code.node(at).span,
+                        ));
+                    }
+                    match made.put(name, value) {
+                        Some(position) => declared_made[position] |= declared,
+                        None => declared_made.push(declared),
                     }
                     Ok(())
                 };
@@ -4363,14 +4494,7 @@ impl<'p> Machine<'p> {
                     };
                     put(name.clone(), value, declared, None)?;
                 }
-                let (names, fields): (Vec<FieldName>, Vec<Lazy>) = made
-                    .into_iter()
-                    .map(|(name, value, _)| (name, value))
-                    .unzip();
-                Ok(Value::Object(Object::new(
-                    Arc::new(Shape::new(names)),
-                    fields.into_boxed_slice(),
-                )))
+                Ok(Value::Object(made.finish()))
             }
             NodeKind::Closure {
                 body,
@@ -4419,11 +4543,11 @@ impl<'p> Machine<'p> {
             }
             NodeKind::Mark(_, mark) => {
                 let value = self.pop();
-                Ok(Value::Marked(Arc::new(Marked {
-                    mark: (**mark).clone(),
+                Ok(Value::Marked(Arc::new(Marked::new(
+                    (**mark).clone(),
                     value,
-                    thrown: None,
-                })))
+                    None,
+                ))))
             }
             &NodeKind::Throw(_, cause) => {
                 let cause = cause.map(|cause| {

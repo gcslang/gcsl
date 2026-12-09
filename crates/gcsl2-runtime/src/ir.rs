@@ -511,6 +511,19 @@ pub enum ContainsKind {
     Key,
 }
 
+/// What an object made of pairs does with a key it meets twice: see
+/// [`NodeKind::Gather`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GatherMode {
+    /// Throws `Error::DuplicateKey`.
+    Distinct,
+    /// The later pair replaces the earlier one, key and value, in its place.
+    Replace,
+    /// Each key holds the list of its pairs' values, in order, under the
+    /// first pair's key.
+    Group,
+}
+
 /// How equality compares the values of the types that say what they are
 /// compared by, with an `impl` of `Equatable`: two values that carry one
 /// such type's mark are compared by what `project` gives for each, their
@@ -541,7 +554,11 @@ pub enum Iterate {
     String,
     /// The fields of an object: each iteration is given the field's name,
     /// then its value.
-    Object,
+    Object {
+        /// Whether a value can be a function in the object, given bound to
+        /// it, as a read gives it: whether the fields' type can hold one.
+        bind: bool,
+    },
     /// The items of an iterator, each pulled by calling the loop's `pull`
     /// function with what is left, which gives the item and the rest, or
     /// `none`: each iteration is given the item, after its position if
@@ -568,7 +585,7 @@ impl Iterate {
             | Iterate::Pull { positions: false }
             | Iterate::Stream => 1,
             Iterate::List { positions: true }
-            | Iterate::Object
+            | Iterate::Object { .. }
             | Iterate::Pull { positions: true } => 2,
         }
     }
@@ -1023,6 +1040,10 @@ pub enum NodeKind {
         /// For an item looked for in a list, how values of types that say
         /// what they are compared by are compared, if any can be met.
         by: Option<Box<EqualBy>>,
+        /// For a key looked for in an object, the keys it can find, as a
+        /// read through a computed key finds them: those the object's type
+        /// lists. `None` finds every key.
+        keys: Option<Arc<KeyFilter>>,
     },
     /// Whether two values are equal, as `==` and `!=` compare them deeply,
     /// where values of types that say what they are compared by can be
@@ -1048,6 +1069,37 @@ pub enum NodeKind {
         /// The function that gives such a value's form, and the tests a
         /// value passes if it carries the mark of such a type.
         by: Box<EqualBy>,
+    },
+    /// A key, computed in full, where values of types that say what they
+    /// are compared by can be met: each such value in it is given what its
+    /// `equalBy()` gives, by `by.project`, which the key is then encoded
+    /// by, so that two keys are the same when `==` says they are.
+    KeyBy {
+        /// The key.
+        value: NodeId,
+        /// The function that gives a value's `equalBy()`, and the tests a
+        /// value passes if it carries the mark of such a type.
+        by: Box<EqualBy>,
+    },
+    /// An object made of a list of `[key, value]` pairs, each key computed
+    /// in full as an object's are, as `mode` says.
+    Gather {
+        /// The list of pairs.
+        pairs: NodeId,
+        /// What a key met twice does.
+        mode: GatherMode,
+        /// How keys follow `Equatable`, where the program can meet values
+        /// of types that say what they are compared by.
+        by: Option<Box<EqualBy>>,
+    },
+    /// An object with only the fields `filter` takes, those its type lists,
+    /// sharing their values, each function in it bound to the object it
+    /// was taken from: the object itself, if it has no other.
+    View {
+        /// The object.
+        object: NodeId,
+        /// The keys kept.
+        filter: Arc<KeyFilter>,
     },
     /// The value of the first branch if the condition is `true`, otherwise
     /// that of the second. Only the branch chosen is computed.
@@ -1107,6 +1159,9 @@ pub enum NodeKind {
         key: NodeId,
         /// The keys that can be found.
         filter: Arc<KeyFilter>,
+        /// Whether a key that is not found gives `none`, as `get(key)` does,
+        /// rather than throwing `Error::KeyNotFound`, as `obj[key]` does.
+        optional: bool,
     },
     /// A value converted to the type it is given; see [`Coercion`].
     Coerce(NodeId, Arc<Coercion>),
@@ -1315,7 +1370,13 @@ impl NodeKind {
                 by,
                 ..
             } => (Some(*lhs), Some(*rhs), std::slice::from_ref(&by.project)),
-            NodeKind::ShowBy { value, by } => (Some(*value), Some(by.project), &[]),
+            NodeKind::ShowBy { value, by } | NodeKind::KeyBy { value, by } => {
+                (Some(*value), Some(by.project), &[])
+            }
+            NodeKind::Gather { pairs, by, .. } => {
+                (Some(*pairs), by.as_ref().map(|by| by.project), &[])
+            }
+            NodeKind::View { object, .. } => (Some(*object), None, &[]),
             NodeKind::Range { start, end, .. } => (*start, *end, &[]),
             NodeKind::List(list) => (None, None, &list.spreads),
             NodeKind::Loop(node) => (node.iterable, node.pull, &[]),
@@ -1356,11 +1417,25 @@ impl NodeKind {
                     *keys = Arc::new(retabled_filter(keys, types));
                 }
             }
-            NodeKind::Contains { by: Some(by), .. }
-            | NodeKind::EqualBy { by, .. }
-            | NodeKind::ShowBy { by, .. } => {
+            NodeKind::Contains { by, keys, .. } => {
+                if let Some(by) = by {
+                    by.tests = retabled_tests(&by.tests, types).into();
+                }
+                if let Some(keys) = keys {
+                    *keys = Arc::new(retabled_filter(keys, types));
+                }
+            }
+            NodeKind::EqualBy { by, .. }
+            | NodeKind::ShowBy { by, .. }
+            | NodeKind::KeyBy { by, .. } => {
                 by.tests = retabled_tests(&by.tests, types).into();
             }
+            NodeKind::Gather { by, .. } => {
+                if let Some(by) = by {
+                    by.tests = retabled_tests(&by.tests, types).into();
+                }
+            }
+            NodeKind::View { filter, .. } => *filter = Arc::new(retabled_filter(filter, types)),
             NodeKind::Coerce(_, coercion) => {
                 *coercion = Arc::new(coercion.retabled(types, coercions));
             }
@@ -1386,7 +1461,6 @@ impl NodeKind {
             | NodeKind::Index(..)
             | NodeKind::Slice(..)
             | NodeKind::CheckLength { .. }
-            | NodeKind::Contains { .. }
             | NodeKind::If { .. }
             | NodeKind::FieldNamed { .. }
             | NodeKind::Mark(..)
@@ -1482,10 +1556,17 @@ impl NodeKind {
                 *b = node(*b);
                 by.project = node(by.project);
             }
-            NodeKind::ShowBy { value, by } => {
+            NodeKind::ShowBy { value, by } | NodeKind::KeyBy { value, by } => {
                 *value = node(*value);
                 by.project = node(by.project);
             }
+            NodeKind::Gather { pairs, by, .. } => {
+                *pairs = node(*pairs);
+                if let Some(by) = by {
+                    by.project = node(by.project);
+                }
+            }
+            NodeKind::View { object, .. } => *object = node(*object),
             NodeKind::Chain(operands, _)
             | NodeKind::Guarded(operands)
             | NodeKind::Diverge(operands)

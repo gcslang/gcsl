@@ -87,8 +87,8 @@ use crate::error::{ArithError, ErrorKind, Sequence};
 use crate::host::Identity;
 use crate::ir::{
     ArithOp, ArmTest, BodyId, CallShape, CmpKind, CmpOp, Coercion, ContainsKind, Dynamic, ExitKind,
-    FieldSource, FragmentId, Iterate, JoinKind, KeptRest, ListSource, NodeId, NodeKind, NumKind,
-    Operation, Program, Slot, SlotRef, TypeTest,
+    FieldSource, FragmentId, GatherMode, Iterate, JoinKind, KeptRest, ListSource, NodeId, NodeKind,
+    NumKind, Operation, Program, Slot, SlotRef, TypeTest,
 };
 use crate::key::{Key, KeyFilter};
 use crate::types::{RtType, TypeDefKind};
@@ -97,7 +97,7 @@ use crate::value::{MarkId, Value};
 /// The version of the encoding, its first byte: a change to the encoding
 /// changes it, so that no identity of the old encoding is taken for one of
 /// the new.
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
 
 /// A fingerprint: BLAKE3, of 256 bits, whose first bit says whether it is
 /// local to the graph that made it.
@@ -920,7 +920,8 @@ impl CodeIdentities {
                     Iterate::List { positions: true } => 2,
                     Iterate::Range => 3,
                     Iterate::String => 4,
-                    Iterate::Object => 5,
+                    Iterate::Object { bind: false } => 5,
+                    Iterate::Object { bind: true } => 9,
                     Iterate::Pull { positions: false } => 6,
                     Iterate::Pull { positions: true } => 7,
                     Iterate::Stream => 8,
@@ -1018,6 +1019,7 @@ impl CodeIdentities {
                 needle,
                 haystack,
                 by,
+                keys,
             } => {
                 out.push(24);
                 out.push(match kind {
@@ -1031,6 +1033,14 @@ impl CodeIdentities {
                 if let Some(by) = by {
                     self.type_tests(frame, &by.tests);
                     next.push(Work::Node(by.project));
+                }
+                // Only a key looked for has them, so nothing else's
+                // identity changes.
+                if *kind == ContainsKind::Key {
+                    flag(&mut frame.out, keys.is_some());
+                    if let Some(keys) = keys {
+                        self.key_filter(frame, keys);
+                    }
                 }
             }
             NodeKind::EqualBy {
@@ -1048,6 +1058,32 @@ impl CodeIdentities {
                 out.push(51);
                 self.type_tests(frame, &by.tests);
                 nodes(&mut next, &[*value, by.project]);
+            }
+            NodeKind::KeyBy { value, by } => {
+                out.push(53);
+                self.type_tests(frame, &by.tests);
+                nodes(&mut next, &[*value, by.project]);
+            }
+            NodeKind::Gather { pairs, mode, by } => {
+                out.push(54);
+                out.push(match mode {
+                    GatherMode::Distinct => 0,
+                    GatherMode::Replace => 1,
+                    GatherMode::Group => 2,
+                });
+                flag(out, by.is_some());
+                match by {
+                    Some(by) => {
+                        self.type_tests(frame, &by.tests);
+                        nodes(&mut next, &[*pairs, by.project]);
+                    }
+                    None => next.push(Work::Node(*pairs)),
+                }
+            }
+            NodeKind::View { object, filter } => {
+                out.push(55);
+                self.key_filter(frame, filter);
+                next.push(Work::Node(*object));
             }
             NodeKind::If {
                 condition,
@@ -1108,8 +1144,10 @@ impl CodeIdentities {
                 object,
                 key,
                 filter,
+                optional,
             } => {
                 out.push(29);
+                flag(out, *optional);
                 self.key_filter(frame, filter);
                 nodes(&mut next, &[*object, *key]);
             }
@@ -1684,7 +1722,7 @@ impl CodeIdentities {
                 text(out, expected);
             }
             ErrorKind::EqualityLoop { name } => {
-                out.push(14);
+                out.push(17);
                 text(out, name);
             }
             ErrorKind::SliceOutOfRange {
@@ -1738,6 +1776,15 @@ impl CodeIdentities {
                 text(out, operation);
                 text(out, parameter);
                 number(out, *position);
+                text(out, reason);
+            }
+            ErrorKind::KeyNotFound { key } => {
+                out.push(15);
+                text(out, key);
+            }
+            ErrorKind::InvalidArgument { parameter, reason } => {
+                out.push(16);
+                text(out, parameter);
                 text(out, reason);
             }
         }
@@ -1929,6 +1976,86 @@ fn sequence_tag(sequence: Sequence) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tags each function of this file writes first in the arms of its
+    /// `match`es, as `Kind => out.push(3)` or `Kind => { …; out.push(3); … }`,
+    /// by the function's name, in order.
+    fn arm_tags(source: &str) -> Vec<(String, Vec<u32>)> {
+        let mut found: Vec<(String, Vec<u32>)> = Vec::new();
+        for line in source.lines() {
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed
+                .strip_prefix("fn ")
+                .or_else(|| trimmed.strip_prefix("pub fn "))
+                .or_else(|| trimmed.strip_prefix("pub(crate) fn "))
+            {
+                let name = rest.split(['(', '<']).next().unwrap_or("").to_owned();
+                found.push((name, Vec::new()));
+            }
+        }
+        // Each function's text, from its `fn` to the next.
+        let mut starts: Vec<usize> = Vec::new();
+        for (name, _) in &found {
+            let at = [format!("fn {name}("), format!("fn {name}<")]
+                .iter()
+                .filter_map(|head| source.find(head.as_str()))
+                .min()
+                .expect("each function is found");
+            starts.push(at);
+        }
+        for index in 0..found.len() {
+            let end = starts
+                .iter()
+                .copied()
+                .filter(|at| *at > starts[index])
+                .min()
+                .unwrap_or(source.len());
+            let text = &source[starts[index]..end];
+            // Each arm's text runs to the next arm's `=>`; its tag is the
+            // first number it writes, after whatever it binds first.
+            let arms: Vec<&str> = text.split("=>").skip(1).collect();
+            for arm in arms {
+                let mut rest = arm;
+                while let Some(at) = rest.find("out.push(") {
+                    rest = &rest[at + "out.push(".len()..];
+                    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                    if !digits.is_empty() && rest[digits.len()..].starts_with(')') {
+                        found[index].1.push(digits.parse().expect("digits"));
+                        break;
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn each_kind_has_a_tag_of_its_own() {
+        // Two kinds with one tag could give two different things one
+        // identity, as `EqualityLoop` and `ArgumentNotTaken` did.
+        let source = include_str!("identity.rs");
+        let source = &source[..source.find("#[cfg(test)]").expect("the tests are last")];
+        let tags = arm_tags(source);
+        let error_kinds = tags
+            .iter()
+            .find(|(name, _)| name == "error_kind")
+            .expect("errors are encoded");
+        assert!(error_kinds.1.len() > 10, "the scan finds the tags");
+        for (name, tags) in &tags {
+            let mut seen: Vec<u32> = Vec::new();
+            for tag in tags {
+                // `Builtin` and `BuiltinMany` are one call of a primitive,
+                // whose name, written next, fixes how many operands it
+                // takes: the same call, so the same tag.
+                let shared = name == "node" && *tag == 49;
+                assert!(
+                    shared || !seen.contains(tag),
+                    "`{name}` writes the tag {tag} twice"
+                );
+                seen.push(*tag);
+            }
+        }
+    }
 
     #[test]
     fn the_hash_is_blake3_of_256_bits_with_its_first_bit_for_locality() {

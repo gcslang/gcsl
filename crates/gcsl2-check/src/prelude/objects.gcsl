@@ -1,0 +1,123 @@
+# The methods of every object, and the methods of every iterable that make
+# an object. A call's result has a type worked out from what it is called
+# on: `{ a = 1; b = "x" }.keys()` is a `List<"a" | "b">`. Every method but
+# `merge` and `mergeDeep` sees the fields the object's type lists; those two
+# are spreads, which copy every field.
+
+let extern "builtin" fn objectLength(object: Object): Int
+let extern "builtin" fn objectKeys(object: Object): List<Any>
+let extern "builtin" fn objectValues(object: Object): List<Any>
+let extern "builtin" fn objectEntries(object: Object): List<[Any, Any]>
+let extern "builtin" fn objectBound(object: Object): Object
+let extern "builtin" fn objectHas(object: Object, key: Any): Bool
+let extern "builtin" fn objectGet(object: Object, key: Any): Any
+let extern "builtin" fn objectFromPairs(pairs: List<Any>): Object
+let extern "builtin" fn objectReplacing(pairs: List<Any>): Object
+let extern "builtin" fn objectGroup(pairs: List<Any>): Object
+let extern "builtin" fn isPlainObject(value: Any): Bool
+
+impl Object {
+    # Gives the number of fields.
+    fn len(): Int { objectLength(this) }
+
+    # Gives whether it has no fields.
+    fn isEmpty(): Bool { objectLength(this) == 0 }
+
+    # Gives the keys, in the order of the fields.
+    fn keys(): List<Any> { objectKeys(this) }
+
+    # Gives the values, in the order of the fields. None is computed.
+    fn values(): List<Any> { objectValues(this) }
+
+    # Gives each key with its value, as `[key, value]`, in the order of the
+    # fields.
+    fn entries(): List<[Any, Any]> { objectEntries(this) }
+
+    # Gives whether it has a field with the key. What `in` asks.
+    fn has(key: Any): Bool { objectHas(this, key) }
+
+    # Gives the field with the key, or `none` if there is none.
+    # `obj[key]` throws `Error::KeyNotFound` instead.
+    fn get(key: Any): Any { objectGet(this, key) }
+
+    # Runs `body` for each field, in order.
+    fn each(body: (Any, Any) -> {}) -> {} {
+        for key, value in objectBound(this) {
+            body(key, value)
+        }
+    }
+
+    # Gives the fields for which `test` gives `true`.
+    fn filter(test: (Any, Any): Bool): Object {
+        objectFromPairs(for key, value in objectBound(this) if test(key, value) { [key, value] })
+    }
+
+    # Gives only the fields with these keys. A key it does not have is
+    # skipped.
+    fn pick(...keys: Any): Object {
+        let wanted = objectReplacing(for key in keys { [key, true] })
+        objectFromPairs(for key, value in objectBound(this) if objectHas(wanted, key) { [key, value] })
+    }
+
+    # Gives every field but those with these keys.
+    fn omit(...keys: Any): Object {
+        let unwanted = objectReplacing(for key in keys { [key, true] })
+        objectFromPairs(for key, value in objectBound(this) if not objectHas(unwanted, key) { [key, value] })
+    }
+
+    # Gives an object of the same keys, each holding `f` of its value,
+    # computed when it is needed.
+    extern "builtin" fn mapValues<U>(f: (Any): U): Object
+
+    # Gives an object of the same values, each under `f` of its key. Throws
+    # `Error::DuplicateKey` if two keys give one.
+    fn mapKeys<J>(f: (Any): J): Object {
+        objectFromPairs(for key, value in objectBound(this) { [f(key), value] })
+    }
+
+    # Gives its fields and `other`'s, as `{ ...this; ...other }` does:
+    # `other`'s replace its own.
+    fn merge(other: Object): Object {
+        let mine: Object = this
+        { ...mine; ...other }
+    }
+
+    # Gives its fields and `other`'s, as `merge` does, but where both hold
+    # an object without a mark under one key, those are merged in turn.
+    fn mergeDeep(other: Object): Object {
+        let both = objectReplacing(for key, value in other if objectHas(this, key) {
+            let mine = objectGet(this, key)
+            let deep = if mine is Object and value is Object and isPlainObject(mine) and isPlainObject(value) {
+                Object.mergeDeep(mine, value)
+            } else {
+                value
+            }
+            [key, deep]
+        })
+        let mine: Object = this
+        { ...mine; ...other; ...both }
+    }
+}
+
+impl<T> Iterable<T> {
+    # Gives an object from each key `by` gives to the list of the items
+    # that give it, in order. The groups keep the order their first items
+    # came in.
+    fn group<K>(by: (T): K): Object {
+        let items: List<T> = [...this]
+        objectGroup(for item in items { [by(item), item] })
+    }
+
+    # Gives an object from each key `by` gives to its item. Throws
+    # `Error::DuplicateKey` if two items give one key.
+    fn keyed<K>(by: (T): K): Object {
+        let items: List<T> = [...this]
+        objectFromPairs(for item in items { [by(item), item] })
+    }
+
+    # Gives an object of the items, which are `[key, value]` pairs. Throws
+    # `Error::DuplicateKey` if two have one key.
+    fn toObject(): Object {
+        objectFromPairs([...this])
+    }
+}

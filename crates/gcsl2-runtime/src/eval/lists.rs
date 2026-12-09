@@ -541,6 +541,70 @@ impl Machine<'_> {
             _ => unreachable!("the checker guarantees an integer"),
         };
         let rest_fails = |list: &List| list.rest().is_some_and(Lazy::may_fail);
+        if let Builtin::ObjectMapValues
+        | Builtin::ObjectValues
+        | Builtin::ObjectEntries
+        | Builtin::ObjectBound = builtin
+        {
+            let Value::Object(object) = args[0].plain_ref() else {
+                unreachable!("the checker guarantees an object");
+            };
+            // Each value as a read gives it: a function in the object bound
+            // to it.
+            let whole = Lazy::done(Value::Object(object.clone()));
+            let values: Vec<Lazy> = object
+                .fields()
+                .iter()
+                .map(|field| match field.value() {
+                    Some(Value::Function(function)) => function
+                        .bind(&whole)
+                        .map_or_else(|| field.clone(), |bound| Lazy::done(Value::Function(bound))),
+                    Some(_) => field.clone(),
+                    None => Lazy::bind(field.clone(), whole.clone(), span, self.context.clone()),
+                })
+                .collect();
+            return match builtin {
+                Builtin::ObjectValues => Value::List(List::new(values)),
+                Builtin::ObjectBound => Value::Object(crate::value::Object::new(
+                    object.shape_arc(),
+                    values.into_boxed_slice(),
+                )),
+                Builtin::ObjectEntries => {
+                    let names = object.shape().fields();
+                    let pairs: Vec<Lazy> = names
+                        .iter()
+                        .zip(values)
+                        .map(|(name, value)| {
+                            let pair = List::new(vec![Lazy::done(name.key.to_value()), value]);
+                            Lazy::done(Value::List(pair))
+                        })
+                        .collect();
+                    Value::List(List::new(pairs))
+                }
+                // An object's `mapValues`: its shape, each field a call made
+                // when it is needed, as a list's `map` makes each item.
+                _ => {
+                    let f = function();
+                    let fails = self.calling_fails(&f);
+                    let fields: Vec<Lazy> = values
+                        .into_iter()
+                        .map(|value| {
+                            Lazy::call(
+                                f.clone(),
+                                vec![Some(value)],
+                                span,
+                                self.context.clone(),
+                                fails,
+                            )
+                        })
+                        .collect();
+                    Value::Object(crate::value::Object::new(
+                        object.shape_arc(),
+                        fields.into_boxed_slice(),
+                    ))
+                }
+            };
+        }
         let made = match builtin {
             Builtin::ListMap => {
                 let (list, f) = (list(), function());

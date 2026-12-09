@@ -2187,6 +2187,12 @@ impl ObjectTypeRest {
     pub fn ty(&self) -> Option<TypeExpr> {
         self.0.children().filter_map(TypeExpr::cast).nth(1)
     }
+
+    /// Whether it is written with `?`, as in `[80]?: String`: each field
+    /// it describes may be absent, even one whose key is a literal.
+    pub fn is_optional(&self) -> bool {
+        token(&self.0, SyntaxKind::Question).is_some()
+    }
 }
 
 /// `...T` in an object type: every field of `T`.
@@ -2213,6 +2219,11 @@ impl ObjectTypeField {
     /// The field's type.
     pub fn ty(&self) -> Option<TypeExpr> {
         self.0.children().find_map(TypeExpr::cast)
+    }
+
+    /// Whether it is written `name?: Type`: a field that may be absent.
+    pub fn is_optional(&self) -> bool {
+        token(&self.0, SyntaxKind::Question).is_some()
     }
 }
 

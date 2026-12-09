@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/objects.rs
+expression: "failure(\"fn ks<K, V>(o: { [K]: V }): List<K> { for k, _v in o { k } }\nks<(Int): Int, Int>({})\")"
+---
+error: `K` is a type of keys, and a key is a value that can be compared, not a function, `(Int): Int`
+  ╭▸ input:2:4
+  │
+2 │ ks<(Int): Int, Int>({})
+  │    ━━━━━━━━━━
+  │
+  ╰ note: `K` is a type parameter, which an object type takes as its key type

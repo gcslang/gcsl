@@ -1,8 +1,21 @@
 ---
 source: crates/gcsl2/tests/fields.rs
-assertion_line: 234
+assertion_line: 297
 expression: "failure(\"impl { [Any]: Any } { fn keys(): List<String> { [] } }\\nlet config = { keys = 3 }\\nconfig.keys()\")"
 ---
+warning: this method `keys` is hidden by `Object`'s own
+   ╭▸ input:1:26
+   │
+ 1 │ impl { [Any]: Any } { fn keys(): List<String> { [] } }
+   │                          ━━━━
+   │
+   ⸬  <prelude/objects.gcsl>:27:8
+   │
+27 │     fn keys(): List<Any> { objectKeys(this) }
+   │        ──── this one, written where the type is declared, wins
+   │
+   ╰ note: a type's own methods win over those an `impl` elsewhere adds
+
 error: `keys` here is a field, an `Int`, which cannot be called
   ╭▸ input:3:8
   │

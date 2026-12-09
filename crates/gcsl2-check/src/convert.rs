@@ -136,6 +136,16 @@ impl Checker<'_> {
                 }
                 (!converted.is_empty()).then_some(Coercion::Keep(converted))
             }
+            // `{ [Any]: Any }`, every object, keeps every field as it is: an
+            // object given it is the same object, which a method of every
+            // object called in a loop must not make again each time.
+            Ty::Object(target_object)
+                if target_object.fields().is_empty()
+                    && target_object.keyed_fields().is_empty()
+                    && matches!(target_object.rests(), [(Ty::Any, Ty::Any)]) =>
+            {
+                None
+            }
             Ty::Object(target_object) => {
                 let members = source.members();
                 let objects: Vec<&crate::ObjectTy> = members

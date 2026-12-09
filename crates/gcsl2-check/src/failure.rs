@@ -565,6 +565,21 @@ impl Checker<'_> {
             NodeKind::Index(..) => vec!["IndexOutOfRange"],
             NodeKind::Slice(..) => vec!["SliceOutOfRange"],
             NodeKind::CheckLength { .. } => vec!["PatternLength"],
+            NodeKind::Lookup {
+                optional: false, ..
+            } => vec!["KeyNotFound"],
+            // An object of pairs, whose keys follow `Equatable` if `by`.
+            NodeKind::Gather { mode, by, .. } => {
+                let mut own = Vec::new();
+                if *mode == gcsl2_runtime::ir::GatherMode::Distinct {
+                    own.push("DuplicateKey");
+                }
+                if by.is_some() {
+                    self.throws_anything();
+                    own.extend(["EqualityLoop", "InvalidArgument"]);
+                }
+                own
+            }
             NodeKind::Object(object)
                 if object
                     .dynamic
@@ -580,9 +595,11 @@ impl Checker<'_> {
             },
             // A comparison through `equalBy()`, which can throw what any
             // method can, and can lead back to a value of its own type.
-            NodeKind::EqualBy { .. } | NodeKind::Contains { by: Some(_), .. } => {
+            NodeKind::EqualBy { .. }
+            | NodeKind::Contains { by: Some(_), .. }
+            | NodeKind::KeyBy { .. } => {
                 self.throws_anything();
-                vec!["EqualityLoop"]
+                vec!["EqualityLoop", "InvalidArgument"]
             }
             // A debug form through a type's own `debugString()`, which can
             // throw what any method can.
@@ -1204,4 +1221,6 @@ pub(crate) const LANGUAGE_MEMBERS: &[&str] = &[
     "DependsOnItself",
     "Assertion",
     "EqualityLoop",
+    "InvalidArgument",
+    "KeyNotFound",
 ];

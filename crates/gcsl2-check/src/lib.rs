@@ -72,6 +72,7 @@ mod layered;
 mod list;
 mod module;
 mod named;
+mod object;
 mod operation;
 mod replacement;
 mod shared;
@@ -157,14 +158,15 @@ pub const PRELUDE: &str = PRELUDE_FILE.text;
 
 /// The prelude's other files, which the library writes over its standard
 /// modules: `iterable.gcsl`, with the methods of every iterable beyond
-/// `Iterable`'s own, `bytes.gcsl`, with `Bytes`, `print.gcsl`, with `print`
-/// and `eprint`, which import `io`, and `debug.gcsl`. A program loads one
-/// only if it can use a name it declares, or always if it declares an
-/// `impl`, whose methods can be used without naming anything in it. Those
-/// always loaded come first.
+/// `Iterable`'s own, `bytes.gcsl`, with `Bytes`, `objects.gcsl`, with the
+/// methods of every object, `print.gcsl`, with `print` and `eprint`, which
+/// import `io`, and `debug.gcsl`. A program loads one only if it can use a
+/// name it declares, or always if it declares an `impl`, whose methods can
+/// be used without naming anything in it. Those always loaded come first.
 pub const PRELUDE_LIBRARY: &[PreludeFile] = &[
     prelude_file!("iterable.gcsl"),
     prelude_file!("bytes.gcsl"),
+    prelude_file!("objects.gcsl"),
     prelude_file!("print.gcsl"),
     prelude_file!("debug.gcsl"),
 ];
@@ -1904,6 +1906,8 @@ impl Checker<'_> {
             dispatches: std::collections::HashMap::new(),
             overloads: std::collections::HashMap::new(),
             throughs: std::collections::HashMap::new(),
+            object_calls: std::collections::HashMap::new(),
+            through_given: None,
             open_type_ok: None,
             open_types: std::collections::HashMap::new(),
             prelude_span: Span::new(file, gcsl2_diagnostics::TextRange::default()),
@@ -1922,6 +1926,7 @@ impl Checker<'_> {
             callee_binding: None,
             operation_used: None,
             callee_operation: None,
+            callee_shown: None,
             steps: Vec::new(),
             last_step: None,
             mentions: HashMap::new(),
@@ -2161,6 +2166,8 @@ impl Checker<'_> {
             dispatches: HashMap::new(),
             overloads: HashMap::new(),
             throughs: HashMap::new(),
+            object_calls: HashMap::new(),
+            through_given: None,
             open_type_ok: None,
             open_types: HashMap::new(),
             prelude_span: declared.prelude_span,
@@ -2179,6 +2186,7 @@ impl Checker<'_> {
             callee_binding: None,
             operation_used: None,
             callee_operation: None,
+            callee_shown: None,
             steps: Vec::new(),
             last_step: None,
             mentions: HashMap::new(),
@@ -2608,6 +2616,13 @@ pub(crate) struct Checker<'a> {
     /// The methods read through a type as what a call calls, by where
     /// each is read, until the call gives the value they are called on.
     throughs: std::collections::HashMap<Span, traits::Through>,
+    /// The methods of every object, or of every iterable that make an
+    /// object, read as what a call calls, by where each is read, until the
+    /// call works out its result's type from the value it is called on.
+    object_calls: std::collections::HashMap<Span, traits::ObjectCall>,
+    /// The type of the value last given to a method read through a type,
+    /// before it was given the type named.
+    through_given: Option<Ty>,
     /// Where a generic type may be named without its type arguments: the
     /// name before a dot, whose arguments a call through it finds.
     open_type_ok: Option<gcsl2_diagnostics::TextRange>,
@@ -2659,6 +2674,9 @@ pub(crate) struct Checker<'a> {
     /// What provides a call's callee, if it is an `extern fn`: a host's
     /// operation, or a primitive of the runtime.
     callee_operation: Option<operation::Provider>,
+    /// That callee's name, as it is written at the call, for a refusal of
+    /// what it is given.
+    callee_shown: Option<String>,
     /// The stretches of code whose steps are being gathered, innermost
     /// last: see [`steps`].
     steps: Vec<steps::StepScope>,

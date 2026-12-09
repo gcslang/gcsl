@@ -1383,7 +1383,7 @@ fn finds(read: &str) -> bool {
 fn members_listed_are_exactly_those_a_lookup_finds() {
     // Every name a member could have here: fields, the methods of every
     // `impl`, visible or not, a `static fn`, a trait's member and the
-    // prelude's methods.
+    // prelude's methods, those of every object among them.
     let every = [
         "width",
         "height",
@@ -1397,6 +1397,21 @@ fn members_listed_are_exactly_those_a_lookup_finds() {
         "debugString",
         "message",
         "nothing",
+        "len",
+        "isEmpty",
+        "keys",
+        "values",
+        "entries",
+        "has",
+        "get",
+        "each",
+        "filter",
+        "pick",
+        "omit",
+        "mapValues",
+        "mapKeys",
+        "merge",
+        "mergeDeep",
     ];
     for (receiver, written) in [("v", "v.‸"), ("Size", "Size.‸")] {
         let files = sized(&format!("fn probe(v: Size) {{ {written} }}"));
@@ -1404,6 +1419,14 @@ fn members_listed_are_exactly_those_a_lookup_finds() {
         let found = ask(&files).completions();
         let listed = names(&found.candidates);
         for name in every {
+            // A method that takes a rest, or a callable it only calls, can
+            // only be called through a type, not read: it is listed, to be
+            // called.
+            let only_called = ["each", "filter", "pick", "omit", "mapValues", "mapKeys"];
+            if receiver == "Size" && only_called.contains(&name) {
+                assert!(listed.contains(&name), "`{receiver}.{name}`");
+                continue;
+            }
             assert_eq!(
                 listed.contains(&name),
                 finds(&format!("{receiver}.{name}")),
@@ -1424,8 +1447,10 @@ fn members_listed_are_exactly_those_a_lookup_finds() {
                 "shout",
                 "doubled",
                 "debugString",
+                "keys",
+                "merge",
             ],
-            _ => &["unit"],
+            _ => &["unit", "keys"],
         };
         for name in expected {
             assert!(
