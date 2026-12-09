@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/kinds.rs
+expression: "failure(\"defkind dev.test(_name: String, body: () -> Int) -> Int { body() }\\n2\")"
+---
+error: a kind's name is a single name
+  ╭▸ input:1:9
+  │
+1 │ defkind dev.test(_name: String, body: () -> Int) -> Int { body() }
+  │         ━━━━
+  │
+  ╰ note: its definitions are named by it, as in `test@boots`

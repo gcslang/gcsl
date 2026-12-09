@@ -565,7 +565,12 @@ pub(crate) fn order(files: &[(FileId, Vec<Stmt>)]) -> (Vec<(u32, u32)>, Vec<Arc<
     let mut def_reads: HashMap<Arc<str>, HashSet<Arc<str>>> = HashMap::new();
     for (_, statements) in files {
         for statement in statements {
-            if let Stmt::FnDef(def) = statement
+            let def = match statement {
+                Stmt::FnDef(def) => Some(def.clone()),
+                Stmt::KindDef(def) => Some(def.definition()),
+                _ => None,
+            };
+            if let Some(def) = def
                 && def.prefix().is_none()
                 && let Some(name) = def.name().and_then(|name| name.text())
             {
@@ -615,7 +620,12 @@ pub(crate) fn order(files: &[(FileId, Vec<Stmt>)]) -> (Vec<(u32, u32)>, Vec<Arc<
                     let mut reads = names_read(statement.syntax());
                     if !matches!(
                         statement,
-                        Stmt::FnDef(_) | Stmt::Impl(_) | Stmt::TypeDecl(_)
+                        Stmt::FnDef(_)
+                            | Stmt::Impl(_)
+                            | Stmt::TypeDecl(_)
+                            | Stmt::KindDef(_)
+                            | Stmt::KindedDef(_)
+                            | Stmt::Property(_)
                     ) {
                         for name in &reads {
                             if read_set.insert(name.clone()) {
@@ -805,6 +815,11 @@ pub(crate) fn names_declared(statement: &Stmt) -> Option<(Arc<str>, TextRange)> 
             Some(prefix) => prefix.names().first()?.clone(),
             None => decl.names().first()?.clone(),
         },
+        Stmt::KindDef(def) if def.let_token().is_none() => def.name()?,
+        // Named by its kinded key, its dotted name whole.
+        Stmt::KindedDef(def) if def.let_token().is_none() => {
+            return Some((def.key()?.into(), def.name()?.syntax().text_range()));
+        }
         _ => return None,
     };
     Some((name.text()?.into(), name.syntax().text_range()))
@@ -1420,6 +1435,16 @@ impl Checker<'_> {
                 Stmt::FnDef(def) => {
                     if let Some(name) = def.name().and_then(|name| name.text()) {
                         defs.insert(name.into(), (index, names_read(def.syntax())));
+                    }
+                }
+                Stmt::KindDef(def) => {
+                    if let Some(name) = def.name().and_then(|name| name.text()) {
+                        defs.insert(name.into(), (index, names_read(def.syntax())));
+                    }
+                }
+                Stmt::KindedDef(def) => {
+                    if let Some(key) = def.key() {
+                        defs.insert(key.into(), (index, names_read(def.syntax())));
                     }
                 }
                 _ => {}
@@ -2041,10 +2066,6 @@ impl Checker<'_> {
             return bound;
         }
         for item in import.items() {
-            if item.kind().is_some() {
-                self.not_built(item.syntax(), "imports of a kind's definitions");
-                continue;
-            }
             if item.members().is_some() {
                 self.not_built(item.syntax(), "imports of every member of an enum");
                 continue;
@@ -2052,6 +2073,34 @@ impl Checker<'_> {
             let Some(name) = item.name().and_then(|name| name.text()) else {
                 continue;
             };
+            // A definition of a kind is imported by its kinded key, and
+            // keeps it: `import test@boots from lib` binds `test@boots`.
+            if let Some(kind) = item.kind() {
+                let Ok(kind) = gcsl2_syntax::name::text(kind.kind(), kind.text()) else {
+                    continue;
+                };
+                if let Some(alias) = item.alias() {
+                    self.renamed_on_import(&item, &alias, "a definition of a kind");
+                }
+                let key: Arc<str> = gcsl2_syntax::ast::kinded_key(kind, &name).into();
+                let span = self.span(item.syntax());
+                let imported = target.map_or(Imported::Nothing, |target| {
+                    Imported::Name(target, key.clone())
+                });
+                bound.push(self.bind_imported(key, span, imported, private));
+                continue;
+            }
+            // A kind keeps its name, so that its definitions' keys are the
+            // same wherever they are read. It is bound as written all the
+            // same, so that nothing else is reported.
+            if let (Some(alias), Some(target)) = (item.alias(), target)
+                && let Some(found) = self.unit_binding(target, &name, false)
+                && self.scopes.bindings[found.0]
+                    .def
+                    .is_some_and(|def| self.defs[def.0].form == crate::function::DefForm::Kind)
+            {
+                self.renamed_on_import(&item, &alias, "a kind");
+            }
             let shown = item.alias().or_else(|| item.name()).expect("it has a name");
             let Some(bound_as) = shown.text() else {
                 continue;
@@ -2063,6 +2112,26 @@ impl Checker<'_> {
             bound.push(self.bind_imported(bound_as.into(), span, imported, private));
         }
         bound
+    }
+
+    /// Reports `alias`, the name `item` is imported as, for `what`, which
+    /// keeps its name on import, with a fix that takes the alias away.
+    fn renamed_on_import(
+        &mut self,
+        item: &gcsl2_syntax::ast::ImportItem,
+        alias: &gcsl2_syntax::ast::Name,
+        what: &str,
+    ) {
+        let at = self.span(alias.syntax());
+        let start = item
+            .name()
+            .map_or(at.range.start(), |name| name.syntax().text_range().end());
+        let removed = Span::new(self.file, TextRange::new(start, at.range.end()));
+        self.report(
+            Diagnostic::error(format!("{what} cannot be renamed on import"), at)
+                .with_note("a definition of a kind is named by its kind's name and its own, which are the same wherever it is read")
+                .with_suggestion("import it by its own name", removed, ""),
+        );
     }
 
     /// Declares `name`, at `span`, as a binding an import made, which

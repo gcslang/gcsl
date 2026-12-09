@@ -67,6 +67,7 @@ mod function;
 mod generic;
 mod infer;
 mod keys;
+mod kinds;
 mod layered;
 mod list;
 mod module;
@@ -2370,6 +2371,8 @@ impl Checker<'_> {
     pub(crate) fn fn_def(&self, place: &Place) -> gcsl2_syntax::ast::FnDef {
         match self.statement(place) {
             gcsl2_syntax::ast::Stmt::FnDef(def) => def,
+            gcsl2_syntax::ast::Stmt::KindDef(def) => def.definition(),
+            gcsl2_syntax::ast::Stmt::KindedDef(def) => def.definition(),
             _ => panic!("a place of a definition is where one is"),
         }
     }

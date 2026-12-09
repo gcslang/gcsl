@@ -1,0 +1,14 @@
+---
+source: crates/gcsl2/tests/kinds.rs
+expression: "failure(&format!(\"{TEST}test boots() {{ 1 }}\\ntest@bots()\"))"
+---
+error: there is no definition `test@bots`
+  ╭▸ input:3:1
+  │
+3 │ test@bots()
+  │ ━━━━━━━━━
+  ╰╴
+help: a definition with a similar name exists: `test@boots`
+  ╭╴
+3 │ test@boots()
+  ╰╴       +

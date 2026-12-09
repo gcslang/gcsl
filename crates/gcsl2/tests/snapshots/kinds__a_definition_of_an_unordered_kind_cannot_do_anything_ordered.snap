@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/kinds.rs
+expression: "failure(&format!(\"{BUILD}build app() {{ print(1) }}\\n2\"))"
+---
+error: this is ordered, but a definition of `build` is unordered
+  ╭▸ input:2:15
+  │
+1 │ defkind build<R>(_name: String, body: Thunk<R>): R { body() }
+  │                                 ────────────── `build`'s body parameter is `Thunk<R>`
+2 │ build app() { print(1) }
+  │               ━━━━━━━━
+  │
+  ╰ note: unordered code cannot do anything ordered

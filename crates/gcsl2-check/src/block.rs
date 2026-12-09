@@ -532,22 +532,13 @@ impl Checker<'_> {
 
 impl Checker<'_> {
     /// Reports what of kinds and properties `statement` uses, which is
-    /// parsed and not built: a `defkind`, a definition written with its
-    /// kind, a property's declaration, and properties put on it or on a
-    /// member of a trait or an `impl` it declares, or such a member
-    /// written with its kind. `kind@name` is reported where it is checked.
+    /// parsed and not built: a property's declaration, and properties put
+    /// on it or on a member of a trait or an `impl` it declares, or such a
+    /// member written with its kind. A kind keyed on an enum is reported
+    /// where it is declared, and `kind@name` where it is checked.
     pub(crate) fn unbuilt_kinds(&mut self, statement: &Stmt) {
-        match statement {
-            Stmt::KindDef(def) => {
-                self.not_built(def.syntax(), "kinds");
-            }
-            Stmt::KindedDef(def) => {
-                self.not_built(def.syntax(), "definitions of a kind");
-            }
-            Stmt::Property(decl) => {
-                self.not_built(decl.syntax(), "properties");
-            }
-            _ => {}
+        if let Stmt::Property(decl) = statement {
+            self.not_built(decl.syntax(), "properties");
         }
         if !matches!(statement, Stmt::Property(_))
             && let Some(property) = statement.properties().next()
@@ -850,8 +841,10 @@ impl Checker<'_> {
                 }
                 // Gathered where its file begins.
                 Stmt::Impl(decl) => self.impl_statement(decl),
+                Stmt::KindDef(def) => self.fn_def_statement(&def.definition()),
+                Stmt::KindedDef(def) => self.fn_def_statement(&def.definition()),
                 // Reported by `unbuilt_kinds`.
-                Stmt::KindDef(_) | Stmt::KindedDef(_) | Stmt::Property(_) => {}
+                Stmt::Property(_) => {}
                 // At a unit's top level, bound before the unit is checked.
                 Stmt::Import(import) => {
                     self.note_import_mention(import);

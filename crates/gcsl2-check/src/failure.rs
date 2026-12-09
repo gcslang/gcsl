@@ -380,6 +380,25 @@ impl Checker<'_> {
             }
             return true;
         };
+        // A definition of a kind whose body is unordered cannot be made
+        // ordered: its kind forbids it.
+        if let Some(kind) = self.defs[def.0].kind.clone()
+            && !kind.ty.ordered
+        {
+            let shown = crate::expr::quoted(&kind.name);
+            self.report(
+                Diagnostic::error(
+                    format!("this is ordered, but a definition of {shown} is unordered"),
+                    at,
+                )
+                .with_label(
+                    kind.param,
+                    format!("{shown}'s body parameter is `{}`", kind.ty),
+                )
+                .with_note("unordered code cannot do anything ordered"),
+            );
+            return false;
+        }
         let name = crate::expr::quoted(&self.def_name(def));
         let syntax = self.def_syntax(def);
         let mut diagnostic = Diagnostic::error(

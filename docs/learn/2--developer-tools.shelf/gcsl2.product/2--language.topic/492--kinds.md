@@ -1,0 +1,114 @@
+---
+title: Kinds
+type: concept
+description: How a GCSL 2 kind, declared with defkind, gives definitions
+  such as tests and builds a name of their own and a body it decides how
+  to run.
+related:
+  - gcsl2/language/functions
+  - gcsl2/language/imports-and-exports
+---
+
+A function is one kind of definition. A program can declare others, such
+as a test or a build, with `defkind`. A definition of a kind is written
+with the kind's name in place of `fn`, and the kind decides what to do
+with its body: run it, run it more than once, or keep it for a host to
+run later.
+
+```gcsl
+defkind test<R>(name: String, body: () -> R) -> R {
+    print("running {name}")
+    body()
+}
+
+test boots() { vm.boot() }
+```
+
+This version of GCSL 2 declares and checks kinds and their definitions.
+Using a definition of a kind, as `test@boots()` does, is reported as not
+available.
+
+## Declaring a kind
+
+A kind is a function. It takes exactly two parameters: the definition's
+name, a `String`, and its body, a callable that takes no arguments. It
+can be called directly, like any function:
+
+```gcsl
+test("manual", () => 1 + 1)    # 2
+```
+
+A kind usually has a type parameter for what a body gives, as `R` above,
+and gives back what it likes. A kind can keep the bodies it is given:
+its body parameter is always `escaping`, whether or not that is written.
+
+```gcsl
+defkind later<R>(name: String, body: Thunk<R>): List<Thunk<R>> { [body] }
+```
+
+Anything else a definition tells its kind is said with properties, not
+with more parameters.
+
+## Defining something of a kind
+
+A definition of a kind is written like a function, with the kind's name
+first:
+
+```gcsl
+test boots() { vm.boot() }
+test sums(n: Int): Int { n + 1 }
+let test helper() { 1 }
+test dev.peios.installerd() { "x" }
+```
+
+It can be used anywhere in its block, as a function can, and its kind can
+be declared before or after it. A definition of a kind can't have type
+parameters of its own: what it gives decides its kind's.
+
+Each kind has names of its own. A definition is named by its kind and its
+name, joined by `@`: `test@boots`, `test@dev.peios.installerd`. So
+`test@boots` and a function `boots` can both be declared. A name can't
+hold `@`, even in backticks, so `test@boots` always means the definition
+`boots` of the kind `test`.
+
+A definition of a kind is not a field of its block's object, so `keys()`,
+`==` and the debug form don't see it:
+
+```gcsl
+let suite = { test boots() { 1 }; size = 2 }
+suite    # { size = 2 }
+```
+
+`fn` is the plain kind, whose definitions are named without it: `fn@boots`
+is an error, with a fix to `boots`.
+
+## Ordered and unordered definitions
+
+A kind's body parameter says whether its definitions are ordered. Its
+type is both their default and their limit:
+
+- With `body: () -> R`, a definition is ordered unless it is written with
+  `:`. `test boots() { print("hi") }` needs no `->`.
+- With `body: Thunk<R>`, which means `(): R`, a definition is unordered,
+  and writing it with `->` is an error that names the kind.
+
+```gcsl
+defkind build<R>(name: String, body: Thunk<R>): R { body() }
+
+build app() { compile() }      # unordered
+build other() -> { print(1) }  # error: a definition of `build` cannot be ordered
+```
+
+A definition's body must give what its kind's body parameter gives. With
+`body: Thunk<List<File>>`, a definition that gives a `String` is an error
+at the definition.
+
+## Kinds across directories
+
+A kind is imported as any name is, and keeps its name: `import test from
+lib` lets a file define tests, and `import test as check from lib` is an
+error. A definition of a kind is imported by its kinded name, `import
+test@boots from lib`, which can't be renamed either.
+
+See [Functions](~gcsl2/language/functions) for `Thunk` parameters and
+`escaping`.

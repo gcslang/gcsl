@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/kinds.rs
+expression: "failure(&format!(\"{TEST}test boots() {{ 1 }}\\ntest boots() {{ 2 }}\\n2\"))"
+---
+error: `test@boots` is defined twice
+  ╭▸ input:3:6
+  │
+2 │ test boots() { 1 }
+  │      ───── first defined here
+3 │ test boots() { 2 }
+  ╰╴     ━━━━━

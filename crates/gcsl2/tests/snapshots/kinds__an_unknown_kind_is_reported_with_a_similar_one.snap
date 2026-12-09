@@ -1,0 +1,16 @@
+---
+source: crates/gcsl2/tests/kinds.rs
+expression: "failure(&format!(\"{TEST}tset boots() {{ 1 }}\\n2\"))"
+---
+error: there is no kind `tset`
+  ╭▸ input:2:1
+  │
+2 │ tset boots() { 1 }
+  │ ━━━━
+  │
+  ╰ note: a definition is written with its kind's name first, as in `test boots() { … }`, where `defkind test(…)` declares the kind
+help: a kind with a similar name exists: `test`
+  ╭╴
+2 - tset boots() { 1 }
+2 + test boots() { 1 }
+  ╰╴
