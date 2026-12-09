@@ -110,6 +110,14 @@ use crate::flow::{Narrowing, Read};
 /// runs before checking and for the deepest expression's own work.
 pub const MAX_CHECK_DEPTH: usize = 1100;
 
+/// Whether a diagnostic about the name `name`, not found, can offer
+/// `candidate` as a name with a similar spelling, or `candidate` is
+/// `name`: what a loader goes by to load the methods a program can be
+/// offered, as well as those it uses.
+pub fn may_suggest(name: &str, candidate: &str) -> bool {
+    suggest::near(name, candidate)
+}
+
 /// A file of the prelude, as `gcsl2` was built with it: its text, and its
 /// syntax tree, prepared when it was built from that same text, so that a
 /// process builds the tree without parsing it. See `build.rs`.
@@ -136,8 +144,15 @@ pub struct PreludeNames {
     pub public: &'static [&'static str],
     /// Every name it reads, after a dot or not, in order.
     pub reads: &'static [&'static str],
+    /// The names of the members of its top-level `impl`s, static ones
+    /// included, in order.
+    pub methods: &'static [&'static str],
     /// Whether it declares an `impl` at its top level.
     pub declares_impl: bool,
+    /// Whether it declares an `impl` and each is inherent or of a trait
+    /// the file declares privately: so no public trait's meaning needs
+    /// it, and a program that names none of its methods need not load it.
+    pub by_need: bool,
     /// Whether it has an `import`.
     pub imports: bool,
 }
@@ -180,8 +195,11 @@ pub const PRELUDE: &str = PRELUDE_FILE.text;
 /// `Iterable`'s own, `bytes.gcsl`, with `Bytes`, `objects.gcsl`, with the
 /// methods of every object, `print.gcsl`, with `print` and `eprint`, which
 /// import `io`, and `debug.gcsl`. A program loads one only if it can use a
-/// name it declares, or always if it declares an `impl`, whose methods can
-/// be used without naming anything in it. Those always loaded come first.
+/// name it declares, or always if it declares an `impl` of a public trait,
+/// which is part of what the trait means. One whose `impl`s are all
+/// inherent or of its own private traits ([`PreludeNames::by_need`]) is
+/// loaded only if the program can use one of their methods. Those that
+/// declare an `impl` come first.
 pub const PRELUDE_LIBRARY: &[PreludeFile] = &[
     prelude_file!("iterable.gcsl"),
     prelude_file!("bytes.gcsl"),
@@ -235,6 +253,19 @@ fn each_file_of_the_prelude_has_the_names_its_text_declares_and_reads() {
                     .map(str::to_owned)
             })
             .collect();
+        // Each definition and static value directly in the member list of
+        // a top-level `impl`, by its name.
+        let methods: BTreeSet<String> = parse
+            .syntax()
+            .children()
+            .filter(|node| node.kind() == SyntaxKind::ImplDecl)
+            .flat_map(|node| node.children())
+            .filter(|node| node.kind() == SyntaxKind::MemberList)
+            .flat_map(|node| node.children())
+            .filter(|node| matches!(node.kind(), SyntaxKind::FnDef | SyntaxKind::StaticValue))
+            .filter_map(|node| node.children().find_map(gcsl2_syntax::ast::Name::cast))
+            .filter_map(|name| name.text())
+            .collect();
         let declares_impl = parse
             .syntax()
             .children()
@@ -244,6 +275,16 @@ fn each_file_of_the_prelude_has_the_names_its_text_declares_and_reads() {
             .descendants()
             .any(|node| gcsl2_syntax::ast::Import::cast(node).is_some());
         let names = prelude.names;
+        assert_eq!(
+            names
+                .methods
+                .iter()
+                .map(|&name| name.to_owned())
+                .collect::<BTreeSet<_>>(),
+            methods,
+            "{}",
+            prelude.name
+        );
         assert_eq!(
             names.public.iter().copied().collect::<BTreeSet<_>>(),
             public,
@@ -274,6 +315,127 @@ fn each_file_of_the_prelude_has_the_names_its_text_declares_and_reads() {
     };
     assert!(file("iterable.gcsl").declares_impl && !file("iterable.gcsl").imports);
     assert!(file("print.gcsl").imports && file("print.gcsl").public.contains(&"print"));
+    // Which are loaded by need: `iterable.gcsl` and `objects.gcsl`, whose
+    // `impl`s are inherent or of their own private traits (`Ordering` and
+    // the arithmetic ones), and not `bytes.gcsl`, whose `impl Comparable
+    // for Bytes` is part of what `Comparable` means.
+    let by_need: Vec<&str> = PRELUDE_LIBRARY
+        .iter()
+        .filter(|prelude| prelude.names.by_need)
+        .map(|prelude| prelude.name)
+        .collect();
+    assert_eq!(by_need, ["iterable.gcsl", "objects.gcsl"]);
+    assert!(file("bytes.gcsl").declares_impl);
+    // A file loaded by need names nothing public, and has no member the
+    // language calls without its name being written: a member of a public
+    // trait of the prelude, other than the methods every iterable has,
+    // which are called by name.
+    let file = FileId::from_index(0);
+    let parse = PRELUDE_FILE.parse(file);
+    let unnamed: BTreeSet<String> = parse
+        .root()
+        .statements()
+        .filter_map(|statement| match statement {
+            gcsl2_syntax::ast::Stmt::TypeDecl(decl) if decl.let_token().is_none() => Some(decl),
+            _ => None,
+        })
+        .filter(|decl| {
+            decl.names()
+                .first()
+                .and_then(gcsl2_syntax::ast::Name::text)
+                .is_some_and(|name| name != "Iterable")
+        })
+        .flat_map(|decl| {
+            decl.syntax()
+                .descendants()
+                .filter(|node| node.kind() == SyntaxKind::FnDef)
+                .filter_map(|node| node.children().find_map(gcsl2_syntax::ast::Name::cast))
+                .filter_map(|name| name.text())
+                .collect::<Vec<_>>()
+        })
+        .chain(["iterate".to_owned()])
+        .collect();
+    assert!(unnamed.contains("compare") && unnamed.contains("equalBy"));
+    for prelude in PRELUDE_LIBRARY
+        .iter()
+        .filter(|prelude| prelude.names.by_need)
+    {
+        assert!(prelude.names.public.is_empty(), "{}", prelude.name);
+        for method in prelude.names.methods {
+            assert!(!unnamed.contains(*method), "{}: {method}", prelude.name);
+        }
+    }
+}
+
+/// Every name that a file of the prelude reads after a dot and that
+/// another, loaded by need, has a method of is read inside a member of that
+/// same name, which a program reaches only by writing the name, so that the
+/// file is loaded too; or is one of a few read on a value whose type has a
+/// method of its own of the name in `prelude.gcsl`, which the method of a
+/// file loaded by need is never found for. So what the prelude's own files
+/// read decides nothing about which files a program loads, and the loader
+/// does not look at it. A name read anywhere else fails this, and needs
+/// looking at.
+#[cfg(test)]
+#[test]
+fn what_the_prelude_reads_after_a_dot_needs_no_file_loaded_by_need() {
+    use gcsl2_syntax::SyntaxKind;
+    // Each read elsewhere, by the file, the definition it is read in and
+    // the name, as many times as it is read: `String`'s `isEmpty` and
+    // `len`, `List<T>`'s `len`, `filter` and `isEmpty` (an iterable's),
+    // and `Range`'s `len` in `iterable.gcsl`, none of them an object's,
+    // which is all `objects.gcsl` gives them to.
+    let mut known = vec![
+        ("iterable.gcsl", "get", "len"),
+        ("iterable.gcsl", "get", "len"),
+        ("iterable.gcsl", "joined", "len"),
+        ("iterable.gcsl", "mergeSorted", "len"),
+        ("iterable.gcsl", "repeated", "isEmpty"),
+        ("iterable.gcsl", "reverse", "len"),
+        ("iterable.gcsl", "unique", "len"),
+        ("iterable.gcsl", "without", "filter"),
+        ("prelude.gcsl", "isBlank", "isEmpty"),
+        ("prelude.gcsl", "padString", "len"),
+    ];
+    known.extend([("prelude.gcsl", "compare", "len"); 6]);
+    known.sort_unstable();
+    let mut found = Vec::new();
+    for prelude in std::iter::once(&PRELUDE_FILE).chain(PRELUDE_LIBRARY) {
+        // The methods of the other files loaded by need.
+        let by_need: Vec<&str> = PRELUDE_LIBRARY
+            .iter()
+            .filter(|other| other.names.by_need && other.name != prelude.name)
+            .flat_map(|other| other.names.methods.iter().copied())
+            .collect();
+        let parse = prelude.parse(FileId::from_index(0));
+        for node in parse.syntax().descendants() {
+            if node.kind() != SyntaxKind::NameRef || !gcsl2_syntax::ast::is_field_name(&node) {
+                continue;
+            }
+            let Some(name) = node.first_token().map(|token| token.text().to_owned()) else {
+                continue;
+            };
+            if !by_need.contains(&&*name) {
+                continue;
+            }
+            // The innermost definition it is read in.
+            let within = node
+                .ancestors()
+                .filter(|node| node.kind() == SyntaxKind::FnDef)
+                .find_map(|node| node.children().find_map(gcsl2_syntax::ast::Name::cast))
+                .and_then(|name| name.text())
+                .unwrap_or_default();
+            if within != name {
+                found.push((prelude.name, within, name));
+            }
+        }
+    }
+    found.sort_unstable();
+    let known: Vec<(&str, String, String)> = known
+        .iter()
+        .map(|&(file, within, name)| (file, within.to_owned(), name.to_owned()))
+        .collect();
+    assert_eq!(found, known);
 }
 
 /// No two `impl`s of the language's prelude conflict, which is why a

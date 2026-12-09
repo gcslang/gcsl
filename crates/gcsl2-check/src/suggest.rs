@@ -61,14 +61,26 @@ pub(crate) fn similar<'c>(
     candidates: impl IntoIterator<Item = &'c str>,
 ) -> Option<&'c str> {
     let length = name.chars().count();
-    let limit = (length / 3).max(1);
     candidates
         .into_iter()
         .filter(|candidate| *candidate != name)
         .map(|candidate| (distance(name, candidate), candidate))
-        .filter(|(distance, _)| *distance <= limit && *distance < length)
+        .filter(|(distance, _)| close(*distance, length))
         .min_by_key(|(distance, candidate)| (*distance, *candidate))
         .map(|(_, candidate)| candidate)
+}
+
+/// Whether [`similar`] can offer `candidate` for `name`, or `candidate` is
+/// `name`: see [`crate::may_suggest`].
+pub(crate) fn near(name: &str, candidate: &str) -> bool {
+    candidate == name || close(distance(name, candidate), name.chars().count())
+}
+
+/// Whether a candidate `distance` edits from a name `length` characters
+/// long is close enough to offer: about one edit in three, and never every
+/// character.
+fn close(distance: usize, length: usize) -> bool {
+    distance <= (length / 3).max(1) && distance < length
 }
 
 /// The edit distance between `a` and `b`: how many characters must be

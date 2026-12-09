@@ -169,6 +169,92 @@ fn a_try_finds_the_length_of_a_list_filtered_by_an_operation_that_can_throw() {
     );
 }
 
+// A callable given to a method the runtime carries out, as a list's `map`
+// and `filter` and an object's `mapValues` are, is called with one
+// argument. It takes the defaults of its other parameters, and a method
+// the value it is bound to, as a call written in GCSL gives them.
+
+#[test]
+fn map_given_a_library_function_with_a_default() {
+    assert_eq!(value(r#"["1", "2"].map(Int.parse)"#), "[1, 2]");
+}
+
+#[test]
+fn map_given_a_function_with_a_default() {
+    let text = "fn f(x: Int, by: Int = 10): Int { x * by }\n[1, 2].map(f)";
+    assert_eq!(value(text), "[10, 20]");
+}
+
+#[test]
+fn map_given_a_generic_function_with_a_default() {
+    let text = "fn f<T>(x: T, again: Bool = true): List<T> { if again { [x, x] } else { [x] } }\n[1].map(f<Int>)";
+    assert_eq!(value(text), "[[1, 1]]");
+}
+
+#[test]
+fn map_given_a_static_method_with_a_default() {
+    let text =
+        "type T = {}\nimpl T { static fn f(x: Int, by: Int = 10): Int { x * by } }\n[1].map(T.f)";
+    assert_eq!(value(text), "[10]");
+}
+
+#[test]
+fn map_given_a_method_bound_to_its_value() {
+    let text = "type P = { n: Int }\nimpl P { fn add(k: Int): Int { this.n + k } }\n[1, 2].map(P{ n = 10 }.add)";
+    assert_eq!(value(text), "[11, 12]");
+}
+
+#[test]
+fn map_given_a_bound_method_with_a_default() {
+    let text = "type P = { n: Int }\nimpl P { fn add(k: Int, by: Int = 100): Int { this.n + k + by } }\n[1].map(P{ n = 10 }.add)";
+    assert_eq!(value(text), "[111]");
+}
+
+#[test]
+fn map_of_a_list_found_as_it_is_read_given_a_function_with_a_default() {
+    let text = "fn f(x: Int, by: Int = 10): Int { x * by }\n(1..3).map(f)";
+    assert_eq!(value(text), "[10, 20]");
+}
+
+#[test]
+fn filter_given_a_function_with_a_default() {
+    let text = "fn f(x: Int, above: Int = 1): Bool { x > above }\n[1, 2, 3].filter(f)";
+    assert_eq!(value(text), "[2, 3]");
+}
+
+#[test]
+fn filter_given_a_method_bound_to_its_value() {
+    let text = "type P = { n: Int }\nimpl P { fn below(k: Int): Bool { k < this.n } }\n[1, 2, 3].filter(P{ n = 3 }.below)";
+    assert_eq!(value(text), "[1, 2]");
+}
+
+// The methods written in GCSL that hand the callable they were given on
+// to one of those builtins.
+
+#[test]
+fn filter_of_a_range_given_a_function_with_a_default() {
+    let text = "fn f(x: Int, above: Int = 1): Bool { x > above }\n(1..4).filter(f)";
+    assert_eq!(value(text), "[2, 3]");
+}
+
+#[test]
+fn flat_map_given_a_function_with_a_default() {
+    let text = "fn f(x: Int, by: Int = 10): List<Int> { [x * by] }\n[1, 2].flatMap(f)";
+    assert_eq!(value(text), "[10, 20]");
+}
+
+#[test]
+fn partition_given_a_function_with_a_default() {
+    let text = "fn f(x: Int, above: Int = 1): Bool { x > above }\n[1, 2, 3].partition(f)";
+    assert_eq!(value(text), "[[2, 3], [1]]");
+}
+
+#[test]
+fn map_values_given_a_function_with_a_default() {
+    let text = "fn f(x: Int, by: Int = 10): Int { x * by }\n{ a = 1 }.mapValues(f)";
+    assert_eq!(value(text), "{ a = 10 }");
+}
+
 // Section 11 of the language design: a list computes only as much as is
 // asked of it.
 
