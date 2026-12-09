@@ -1239,6 +1239,9 @@ impl Checker<'_> {
             let info = &mut self.scopes.bindings[new.0];
             info.call_only = info.call_only.map(binding);
         }
+        for (old, constant) in &answer.constants {
+            self.constants.insert(binding(*old), constant.clone());
+        }
         let scope = answer.scope.clone().mapped(&binding, &slot);
         let exports = answer.exports.iter().copied().map(binding);
         let unit_scope = self
@@ -1394,6 +1397,9 @@ impl Checker<'_> {
         for new in made.values() {
             let info = &mut self.scopes.bindings[new.0];
             info.call_only = info.call_only.map(binding);
+        }
+        for (old, constant) in &answer.constants {
+            self.constants.insert(binding(*old), constant.clone());
         }
         let slot = |at: SlotAt| slots.get(&at.slot).copied().unwrap_or(placeholder);
         let scope = answer.scope.clone().mapped(&binding, &slot);
@@ -2190,7 +2196,6 @@ impl Checker<'_> {
             call_only: None,
             ty_binding: None,
             attached: None,
-            constant: None,
         });
         self.note_binding(id, false);
         self.imported.insert(id, imported);

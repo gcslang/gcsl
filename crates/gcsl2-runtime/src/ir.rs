@@ -271,9 +271,6 @@ pub struct DefinitionProperties {
 pub struct Body {
     inputs: u32,
     definition: Option<Span>,
-    /// The properties put on the definition with this body, if any: its
-    /// entry's and, for a definition of a kind, its body proper's.
-    properties: Option<Arc<DefinitionProperties>>,
     initializers: Vec<NodeId>,
     /// The node a function's body gives its result from; see
     /// [`ProgramBuilder::set_entry`].
@@ -336,11 +333,6 @@ impl Body {
     /// The name of the definition with this body, if it has one.
     pub fn definition(&self) -> Option<Span> {
         self.definition
-    }
-
-    /// The properties put on the definition with this body, if any.
-    pub fn properties(&self) -> Option<&Arc<DefinitionProperties>> {
-        self.properties.as_ref()
     }
 
     /// How many slots a run of the body has.
@@ -1711,6 +1703,10 @@ pub struct Fragment {
     bodies: Vec<Body>,
     /// Whether each node's value, computed in full, can fail.
     fails: Vec<bool>,
+    /// The properties put on the definitions whose bodies these are: an
+    /// entry's and, for a definition of a kind, its body proper's. Kept
+    /// apart from the bodies, which few definitions have.
+    properties: Vec<(BodyId, Arc<DefinitionProperties>)>,
 }
 
 impl Fragment {
@@ -1722,6 +1718,13 @@ impl Fragment {
     /// The body `id` identifies.
     pub fn body(&self, id: BodyId) -> &Body {
         &self.bodies[id.index()]
+    }
+
+    /// The properties put on the definition whose body `body` is, if any.
+    pub fn properties(&self, body: BodyId) -> Option<&Arc<DefinitionProperties>> {
+        self.properties
+            .iter()
+            .find_map(|(own, properties)| (*own == body).then_some(properties))
     }
 
     /// How many bodies it has.
@@ -1763,6 +1766,7 @@ impl Fragment {
             nodes,
             bodies,
             fails: self.fails.clone(),
+            properties: self.properties.clone(),
         }
     }
 }
@@ -2215,6 +2219,9 @@ pub struct ProgramBuilder {
     /// The body each node belongs to.
     node_bodies: Vec<BodyId>,
     bodies: Vec<Body>,
+    /// The properties put on the definitions whose bodies these are: see
+    /// [`Fragment::properties`].
+    properties: Vec<(BodyId, Arc<DefinitionProperties>)>,
     /// The fragment each body belongs to, by its place in `roots`.
     fragments: Vec<u32>,
     /// The root body of each fragment, in the order they were begun.
@@ -2269,6 +2276,7 @@ impl Default for ProgramBuilder {
             steps: std::collections::HashSet::new(),
             error_family: None,
             message: None,
+            properties: Vec::new(),
         }
     }
 }
@@ -2622,6 +2630,9 @@ impl ProgramBuilder {
         self.steps
             .retain(|node| (node.0 as usize) < checkpoint.nodes);
         self.bodies.truncate(checkpoint.bodies);
+        self.properties.retain(|(body, properties)| {
+            body.index() < checkpoint.bodies && properties.values.index() < checkpoint.bodies
+        });
         self.fragments.truncate(checkpoint.bodies);
         self.roots.retain(|root| root.index() < checkpoint.bodies);
         // The earliest record of each body opened since is the one that
@@ -2851,7 +2862,7 @@ impl ProgramBuilder {
 
     /// Records the properties put on the definition with this body.
     pub fn set_properties(&mut self, body: BodyId, properties: Arc<DefinitionProperties>) {
-        self.bodies[body.index()].properties = Some(properties);
+        self.properties.push((body, properties));
     }
 
     /// Makes input `input` of the current body one that can be left out,
@@ -3203,8 +3214,18 @@ impl ProgramBuilder {
                 nodes: Vec::new(),
                 bodies: Vec::with_capacity(*bodies as usize),
                 fails: Vec::new(),
+                properties: Vec::new(),
             })
             .collect();
+        for (owner, properties) in std::mem::take(&mut self.properties) {
+            let properties = Arc::new(DefinitionProperties {
+                keys: properties.keys.clone(),
+                values: body(properties.values),
+            });
+            fragments[fragment_of(owner).index()]
+                .properties
+                .push((body(owner), properties));
+        }
         // A chunk at a time, each let go once its nodes are moved; each
         // fragment's nodes are made room for when the first is moved, so
         // that the room can be what chunks before it let go.
@@ -3242,12 +3263,6 @@ impl ProgramBuilder {
             for instance in &mut made.instances {
                 *instance = body(*instance);
             }
-            made.properties = made.properties.take().map(|properties| {
-                Arc::new(DefinitionProperties {
-                    keys: properties.keys.clone(),
-                    values: body(properties.values),
-                })
-            });
         }
         let (root, message) = (
             node(root),

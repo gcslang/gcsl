@@ -123,6 +123,18 @@ fn a_propertys_arguments_are_constants() {
 }
 
 #[test]
+fn a_constant_declared_in_a_block_is_named_inside_it() {
+    // In a function's body and in an object block, through another
+    // binding of the block.
+    assert_eq!(
+        value(
+            "property timeout(seconds: Int)\nproperty repeated tag(name: String)\nfn outer(): Int {\n    let limit = 30\n    let names = [\"a\", \"b\"]\n    #[timeout(limit)] fn inner(): Int { names.len() }\n    inner()\n}\nlet suite = { size = 2; let label = \"s\"; #[timeout(size)] #[tag(label)] fn read(): Int { size } }\nouter() + suite.read()"
+        ),
+        "4"
+    );
+}
+
+#[test]
 fn what_is_not_a_constant_is_reported() {
     let check = "property timeout(seconds: Int)\nproperty named(name: String)\nfn f(): Int { 1 }\n";
     for (name, put) in [

@@ -1137,7 +1137,6 @@ impl Checker<'_> {
             call_only: None,
             ty_binding: None,
             attached: None,
-            constant: None,
         });
         self.note_static_binding(binding);
         self.impls[index].statics.push(StaticDecl {

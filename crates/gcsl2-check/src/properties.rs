@@ -24,7 +24,9 @@ use gcsl2_syntax::SyntaxKind;
 use gcsl2_syntax::ast::{
     Arg, BlockExpr, Expr, FnDef, ListItem, PrefixOp, PropertyUse, Stmt, StringPart, TypeParamList,
 };
+use gcsl2_syntax::literal::{Number, parse_number};
 use gcsl2_syntax::name;
+use gcsl2_syntax::string::{Cooked, Piece, cook};
 
 use crate::block::BindingId;
 use crate::function::{DefForm, DefId, Given, StateArg};
@@ -220,7 +222,11 @@ impl Checker<'_> {
         property: &PutProperty,
         span: Span,
     ) -> Option<SlotAt> {
-        let defaults = self.defs[def.0].defaults.clone();
+        let defaults = self
+            .property_defaults
+            .get(&def)
+            .cloned()
+            .unwrap_or_default();
         let mut fields: Vec<(Arc<str>, SlotAt)> = Vec::with_capacity(ty.params.len());
         for (index, param) in ty.params.iter().enumerate() {
             let value = property
@@ -267,7 +273,7 @@ impl Checker<'_> {
     /// property's declaration, checked here, where it is declared: each
     /// must be a constant, so that what a property put without it holds is
     /// known without running the program.
-    pub(crate) fn property_defaults(&mut self, syntax: &FnDef) -> Arc<[Option<Value>]> {
+    pub(crate) fn property_defaults(&mut self, syntax: &FnDef) -> Arc<Vec<Option<Value>>> {
         let params: Vec<_> = syntax
             .params()
             .map(|list| list.params().collect())
@@ -286,7 +292,7 @@ impl Checker<'_> {
                 }
             }
         }
-        defaults.into()
+        Arc::new(defaults)
     }
 
     /// Reports `not`, where `what`, which must be a constant, is not one.
@@ -566,26 +572,48 @@ impl Checker<'_> {
         }
     }
 
+    /// Whether a binding declared here keeps its value if it is a
+    /// constant: one at a unit's top level, which an import can read from
+    /// another unit, where what its value names means something else. One
+    /// in a block is named only from inside the block, where its value is
+    /// worked out when an argument names it: see
+    /// [`binding_value`](Self::binding_value). So the fields of the objects
+    /// written in functions, most bindings, keep nothing.
+    pub(crate) fn may_name_constant(&self) -> bool {
+        self.unit_at(self.scopes.scopes.len() - 1).is_some()
+    }
+
     /// The value of a binding whose value, written as `expr`, has just
     /// been checked here and made as `node`, if it is a constant: so that
     /// a property's argument can name it, wherever it is.
-    pub(crate) fn binding_constant(&mut self, expr: &Expr) -> Option<Arc<Value>> {
-        // Most values are not, and are seen not to be at once.
-        if !matches!(
-            expr,
+    pub(crate) fn binding_constant(&mut self, expr: &Expr, node: NodeId) -> Option<Arc<Value>> {
+        // A literal, a type or a member: the constant it was made as.
+        if let NodeKind::Const(value) = self.builder.kind(node) {
+            return Some(Arc::new(value.clone()));
+        }
+        // Most values are not constants, and are seen not to be at once: a
+        // field read is one only if it reads a directory's name.
+        let candidate = match expr {
             Expr::Literal(_)
-                | Expr::String(_)
-                | Expr::Prefix(_)
-                | Expr::Paren(_)
-                | Expr::List(_)
-                | Expr::Block(_)
-                | Expr::Name(_)
-                | Expr::Field(_)
-                | Expr::Path(_)
-                | Expr::Construct(_)
-                | Expr::TypeValue(_)
-                | Expr::Generic(_)
-        ) {
+            | Expr::String(_)
+            | Expr::Prefix(_)
+            | Expr::Paren(_)
+            | Expr::List(_)
+            | Expr::Block(_)
+            | Expr::Name(_)
+            | Expr::Construct(_) => true,
+            Expr::Field(field) => match field.object() {
+                Some(Expr::Name(name)) => name
+                    .text()
+                    .and_then(|text| self.lookup(&text))
+                    .is_some_and(|(id, _)| {
+                        matches!(self.imported.get(&id), Some(Imported::Unit(_)))
+                    }),
+                _ => false,
+            },
+            _ => false,
+        };
+        if !candidate {
             return None;
         }
         // Its value is checked, and what it reads noted for tools, as a
@@ -594,6 +622,57 @@ impl Checker<'_> {
         let constant = self.constant(expr).ok().map(Arc::new);
         self.recorder = recorder;
         constant
+    }
+
+    /// The value of `expr`, a literal or a string that is not
+    /// interpolated, worked out from how it is written, without checking
+    /// it; `None` if it is one that checking would report.
+    fn literal_constant(expr: &Expr) -> Option<Value> {
+        match expr {
+            Expr::Literal(literal) => {
+                let token = literal.token();
+                match token.kind() {
+                    SyntaxKind::TrueKw => Some(Value::Bool(true)),
+                    SyntaxKind::FalseKw => Some(Value::Bool(false)),
+                    SyntaxKind::NoneKw => Some(Value::None),
+                    SyntaxKind::IntNumber | SyntaxKind::FloatNumber => {
+                        match parse_number(token.text()).ok()? {
+                            Number::Int { radix, digits } => {
+                                gcsl2_runtime::Int::from_digits(&digits, radix)
+                                    .ok()
+                                    .map(Value::Int)
+                            }
+                            Number::Float(text) => {
+                                gcsl2_runtime::Float::new(text.parse().ok()?).map(Value::Float)
+                            }
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            Expr::String(string) => {
+                if string.tag().is_some_and(|tag| tag.text() != "r") {
+                    return None;
+                }
+                let parts: Vec<StringPart> = string.parts().collect();
+                let pieces = parts
+                    .iter()
+                    .map(|part| match part {
+                        StringPart::Text(token) => Some(Piece::Text(token.text())),
+                        StringPart::Interpolation(_) => None,
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                let text: String = cook(&pieces, string.is_raw())
+                    .into_iter()
+                    .map(|cooked| match cooked {
+                        Cooked::Text(text) => text,
+                        Cooked::Interpolation => String::new(),
+                    })
+                    .collect();
+                Some(Value::String(text.into()))
+            }
+            _ => None,
+        }
     }
 
     /// The value of `expr`, written where checking is, if it is a
@@ -617,12 +696,14 @@ impl Checker<'_> {
             {
                 Err(not("an interpolated string"))
             }
-            Expr::Literal(_) | Expr::String(_) | Expr::TypeValue(_) | Expr::Generic(_) => {
-                self.constant_leaf(expr).ok_or(not("this"))
-            }
+            Expr::Literal(_) | Expr::String(_) => match Self::literal_constant(expr) {
+                Some(value) => Ok(value),
+                None => self.constant_leaf(expr).ok_or(not("this")),
+            },
+            Expr::TypeValue(_) | Expr::Generic(_) => self.constant_leaf(expr).ok_or(not("this")),
             Expr::Prefix(prefix) => match (prefix.op(), prefix.operand()) {
                 (Some((PrefixOp::Neg, _)), Some(operand @ Expr::Literal(_))) => {
-                    match self.constant_leaf(&operand) {
+                    match Self::literal_constant(&operand) {
                         Some(Value::Int(int)) => Ok(Value::Int(int.neg())),
                         Some(Value::Float(float)) => Ok(Value::Float(float.neg())),
                         _ => Err(not("an operator")),
@@ -756,10 +837,35 @@ impl Checker<'_> {
         if info.mut_range.is_some() {
             return Err(not("a binding declared `mut`"));
         }
-        match &info.constant {
-            Some(value) => Ok((**value).clone()),
-            None => Err(not("a binding whose value is not a constant")),
+        if let Some(value) = self.constants.get(&id) {
+            return Ok((**value).clone());
         }
+        // One in a block keeps nothing: it is named only from inside its
+        // block, so its value is worked out here, where what that names
+        // means what it means where it is declared.
+        let declared = info.name_span;
+        let value = (seen.is_empty() && declared.file == self.file)
+            .then(|| {
+                let at = self.source.covering_element(declared.range);
+                let statement = at.ancestors().find_map(Stmt::cast);
+                match statement {
+                    Some(Stmt::Binding(binding)) => binding.value(),
+                    _ => None,
+                }
+            })
+            .flatten();
+        let Some(value) = value else {
+            return Err(not("a binding whose value is not a constant"));
+        };
+        // A value that names a binding that names it is reported where it
+        // is declared.
+        const COST: usize = 8;
+        if !self.nest(COST, value.syntax()) {
+            return Err(not("a binding whose value is not a constant"));
+        }
+        let found = self.constant(&value);
+        self.depth -= COST;
+        found.map_err(|_| not("a binding whose value is not a constant"))
     }
 
     /// The value of `expr`, a literal, a type or a member, checked on trial

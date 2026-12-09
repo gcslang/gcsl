@@ -1398,6 +1398,9 @@ impl Checker<'_> {
         self.builder.restore(checkpoint.builder);
         self.forget_diagnostics(checkpoint.diagnostics);
         self.scopes.bindings.truncate(checkpoint.bindings);
+        if !self.constants.is_empty() {
+            self.constants.retain(|id, _| id.0 < checkpoint.bindings);
+        }
         self.imported
             .forget_from(&crate::block::BindingId(checkpoint.bindings));
         self.scopes.restore_warned(checkpoint.warned);

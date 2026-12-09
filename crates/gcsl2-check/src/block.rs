@@ -125,10 +125,6 @@ pub(crate) struct BindingInfo {
     /// For a type, the definition of its name declared beside it, which
     /// calling the type calls.
     pub(crate) attached: Option<crate::function::DefId>,
-    /// Its value, if it is a constant, as a property's argument can be:
-    /// worked out where it is declared, so that a name in it means what
-    /// it means there. See [`crate::properties`].
-    pub(crate) constant: Option<Arc<gcsl2_runtime::Value>>,
 }
 
 /// Where a field of a block's object comes from.
@@ -1732,10 +1728,11 @@ impl Checker<'_> {
         let read = self.excused.contains(&name_span);
         // Its value, if it is a constant that a property's argument can
         // name: one declared `mut` is not, nor one whose value is wrong.
-        let constant = if mut_range.is_none() && typed.node.is_some() {
-            self.binding_constant(&value_expr)
-        } else {
-            None
+        let constant = match typed.node {
+            Some(node) if mut_range.is_none() && self.may_name_constant() => {
+                self.binding_constant(&value_expr, node)
+            }
+            _ => None,
         };
         self.scopes.bindings.push(BindingInfo {
             name: name.clone(),
@@ -1751,8 +1748,10 @@ impl Checker<'_> {
             call_only: None,
             ty_binding: None,
             attached: None,
-            constant,
         });
+        if let Some(constant) = constant {
+            self.constants.insert(id, constant);
+        }
         self.note_binding(id, true);
         self.declare_name(name.clone(), id, local);
         let scope = self.scopes.current();
@@ -2089,7 +2088,6 @@ impl Checker<'_> {
             call_only: None,
             ty_binding: None,
             attached: None,
-            constant: None,
         });
         self.note_binding(id, true);
         self.declare_name(name, id, true);
@@ -2616,7 +2614,6 @@ impl Checker<'_> {
             call_only: None,
             ty_binding: None,
             attached: None,
-            constant: None,
         });
         let entry = FieldEntry {
             name,

@@ -214,7 +214,7 @@ pub fn definition_properties(
     body: (crate::ir::FragmentId, crate::ir::BodyId),
     place: gcsl2_diagnostics::Span,
 ) -> Option<Result<Properties, EvalError>> {
-    let properties = graph.program().body(body).properties()?.clone();
+    let properties = graph.program().fragment(body.0).properties(body.1)?.clone();
     let function = crate::value::Function::new(
         "properties".into(),
         (body.0, properties.values),

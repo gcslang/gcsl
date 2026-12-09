@@ -215,7 +215,6 @@ impl Checker<'_> {
             call_only: None,
             ty_binding: Some(binding),
             attached: None,
-            constant: None,
         });
         self.note_binding(id, false);
         self.declare_name(name, id, private);
