@@ -2743,12 +2743,12 @@ impl Checker<'_> {
         let ty = ObjectTy::new(listed).with_origins(origins);
         let node = self.add(
             NodeKind::Object(gcsl2_runtime::ir::ObjectNode {
-                keys: Vec::new(),
+                keys: Box::default(),
                 dynamic: Vec::new(),
                 shape: Arc::new(ty.shape()),
                 spreads: Vec::new(),
                 fields: sources,
-                definitions: Vec::new(),
+                definitions: None,
             }),
             span,
         );
@@ -4673,12 +4673,12 @@ fn pair_object(checker: &mut Checker, slots: &[SlotAt], span: Span) -> gcsl2_run
         .collect();
     checker.add(
         NodeKind::Object(gcsl2_runtime::ir::ObjectNode {
-            keys: Vec::new(),
+            keys: Box::default(),
             dynamic: Vec::new(),
             shape: Arc::new(gcsl2_runtime::Shape::new(names)),
             spreads: Vec::new(),
             fields,
-            definitions: Vec::new(),
+            definitions: None,
         }),
         span,
     )

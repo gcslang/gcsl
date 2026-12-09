@@ -1438,7 +1438,7 @@ impl Checker<'_> {
                 shape,
                 spreads,
                 fields,
-                definitions,
+                definitions: (!definitions.is_empty()).then(|| Box::new(definitions)),
             }),
             span,
         );

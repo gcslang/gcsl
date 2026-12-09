@@ -267,7 +267,7 @@ impl Walk<'_> {
                         // The last source of the key, which the others
                         // give way to.
                         Part::Definition(key) => match object
-                            .definitions
+                            .definitions()
                             .iter()
                             .rev()
                             .find(|(own, _)| &**own == key)?

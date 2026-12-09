@@ -506,12 +506,12 @@ impl Checker<'_> {
     pub(crate) fn empty_object(&mut self, span: Span) -> Typed {
         let node = self.add(
             NodeKind::Object(ObjectNode {
-                keys: Vec::new(),
+                keys: Box::default(),
                 dynamic: Vec::new(),
                 shape: Arc::default(),
                 spreads: Vec::new(),
                 fields: Vec::new(),
-                definitions: Vec::new(),
+                definitions: None,
             }),
             span,
         );

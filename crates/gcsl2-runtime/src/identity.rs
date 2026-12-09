@@ -892,8 +892,8 @@ impl CodeIdentities {
                 }
                 // Its definitions of other kinds, which are not fields but
                 // are what it holds.
-                number(out, object.definitions.len());
-                for (key, source) in &object.definitions {
+                number(out, object.definitions().len());
+                for (key, source) in object.definitions() {
                     text(out, key);
                     match source {
                         DefinitionSource::Slot(slot) => {

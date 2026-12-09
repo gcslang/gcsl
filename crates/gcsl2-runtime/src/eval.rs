@@ -5841,7 +5841,7 @@ fn object_definitions(
     program: &Program,
 ) -> Vec<(Arc<str>, Lazy)> {
     let mut definitions: Vec<(Arc<str>, Lazy)> = Vec::new();
-    for (key, source) in &object.definitions {
+    for (key, source) in object.definitions() {
         let value = match *source {
             crate::ir::DefinitionSource::Slot(slot) => env.slot(program, slot).clone(),
             crate::ir::DefinitionSource::Spread(spread) => spreads[spread as usize]

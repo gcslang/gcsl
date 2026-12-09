@@ -434,12 +434,12 @@ mod tests {
             let slot = builder.slot(inner);
             inner = builder.add(
                 NodeKind::Object(ObjectNode {
-                    keys: Vec::new(),
+                    keys: Box::default(),
                     dynamic: Vec::new(),
                     shape: shape.clone(),
                     spreads: Vec::new(),
                     fields: vec![FieldSource::Slot(SlotRef::local(slot))],
-                    definitions: Vec::new(),
+                    definitions: None,
                 }),
                 span(0),
             );
@@ -467,7 +467,7 @@ mod tests {
         let b = builder.slot(two);
         let base = builder.add(
             NodeKind::Object(ObjectNode {
-                keys: Vec::new(),
+                keys: Box::default(),
                 dynamic: Vec::new(),
                 shape: shape(&["a", "b"]),
                 spreads: Vec::new(),
@@ -475,7 +475,7 @@ mod tests {
                     FieldSource::Slot(SlotRef::local(a)),
                     FieldSource::Slot(SlotRef::local(b)),
                 ],
-                definitions: Vec::new(),
+                definitions: None,
             }),
             span(0),
         );
@@ -483,7 +483,7 @@ mod tests {
         let new_b = builder.slot(three);
         let copy = builder.add(
             NodeKind::Object(ObjectNode {
-                keys: Vec::new(),
+                keys: Box::default(),
                 dynamic: Vec::new(),
                 shape: shape(&["a", "b"]),
                 spreads: vec![base],
@@ -494,7 +494,7 @@ mod tests {
                     },
                     FieldSource::Slot(SlotRef::local(new_b)),
                 ],
-                definitions: Vec::new(),
+                definitions: None,
             }),
             span(0),
         );
@@ -635,6 +635,16 @@ mod tests {
         assert!(std::mem::size_of::<Value>() <= 40);
     }
 
+    /// Every node of a program holds its kind, as large as its largest, an
+    /// object's, so a larger kind makes every program take more memory: an
+    /// object's definitions held in a list of their own made each node 24
+    /// bytes larger, and a run of 3,000 directories 20 MB larger.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn a_node_is_no_larger_than_thirteen_words() {
+        assert!(std::mem::size_of::<crate::ir::NodeKind>() <= 104);
+    }
+
     #[test]
     fn a_value_from_a_host_is_shown_as_its_host_shows_it_and_carries_its_mark() {
         let value = thing(3);
@@ -728,7 +738,7 @@ mod tests {
         let value = builder.slot(one);
         let object = builder.add(
             NodeKind::Object(ObjectNode {
-                keys: vec![key],
+                keys: Box::new([key]),
                 dynamic: vec![crate::ir::Dynamic::Entry {
                     key: 0,
                     value: SlotRef::local(value),
@@ -737,7 +747,7 @@ mod tests {
                 shape: shape(&[]),
                 spreads: Vec::new(),
                 fields: Vec::new(),
-                definitions: Vec::new(),
+                definitions: None,
             }),
             span(0),
         );
@@ -993,12 +1003,12 @@ mod tests {
             let slot = builder.slot(inner);
             let object = builder.add(
                 NodeKind::Object(ObjectNode {
-                    keys: Vec::new(),
+                    keys: Box::default(),
                     dynamic: Vec::new(),
                     shape: shape.clone(),
                     spreads: Vec::new(),
                     fields: vec![FieldSource::Slot(SlotRef::local(slot))],
-                    definitions: Vec::new(),
+                    definitions: None,
                 }),
                 span(0),
             );
