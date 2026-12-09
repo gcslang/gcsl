@@ -463,6 +463,10 @@ enum Task {
     /// Take the value on the top of the value stack and push it, bound to
     /// the object if it is a function in an object that is not bound.
     Bind(Lazy),
+    /// Take the value on the top of the value stack and push it, so that,
+    /// if it is a function in an object, no read through an object binds
+    /// it: see [`NodeKind::KeepOwn`].
+    KeepOwn,
     /// Take the function on the top of the value stack and call it, as
     /// call node `NodeId` asks.
     Call(NodeId),
@@ -1646,6 +1650,13 @@ impl<'p> Machine<'p> {
                         function.bind(&object).map_or(value, Value::Function)
                     }
                     _ => value,
+                };
+                self.values.push(value);
+            }
+            Task::KeepOwn => {
+                let value = match self.pop() {
+                    Value::Function(function) => Value::Function(function.kept_own()),
+                    value => value,
                 };
                 self.values.push(value);
             }
@@ -3804,6 +3815,10 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::Bind(object));
                 self.tasks.push(Task::Eval(function));
             }
+            &NodeKind::KeepOwn(function) => {
+                self.tasks.push(Task::KeepOwn);
+                self.tasks.push(Task::Eval(function));
+            }
             NodeKind::Field(object, index) => {
                 self.tasks.push(Task::GetField(*index));
                 self.tasks.push(Task::Eval(*object));
@@ -4140,6 +4155,7 @@ impl<'p> Machine<'p> {
             | NodeKind::Load(_)
             | NodeKind::Global(_)
             | NodeKind::Bind(..)
+            | NodeKind::KeepOwn(_)
             | NodeKind::Fail(_)
             | NodeKind::Try(_)
             | NodeKind::Field(..)

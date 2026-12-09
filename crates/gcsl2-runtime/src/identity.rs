@@ -848,6 +848,13 @@ impl CodeIdentities {
                 }
                 next.push(Work::Slot(*this));
             }
+            // A tag of its own, which no encoding before it has: a function
+            // kept to its own fields behaves differently from the same one
+            // that a read can bind.
+            NodeKind::KeepOwn(function) => {
+                out.push(57);
+                next.push(Work::Node(*function));
+            }
             NodeKind::Object(object) => {
                 out.push(14);
                 let fields = object.shape.fields();

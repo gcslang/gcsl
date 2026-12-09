@@ -541,6 +541,95 @@ fn an_export_shares_what_it_imports() {
     assert_eq!(value(&files, "/other/use.gcsl"), "[1, 2]");
 }
 
+/// A directory whose function reads one of its fields, `size`.
+const PLAIN: (&str, &str) = ("/proj/plain/a.gcsl", "size = 1\nfn boots(): Int { size }");
+
+/// A function another directory exports reads its own directory's fields,
+/// read through the exporting directory's object as through the import:
+/// it was bound to the exporting directory's object, which has no
+/// `size`, and the read panicked.
+#[test]
+fn a_re_exported_function_read_through_the_object_reads_its_own_fields() {
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        PLAIN,
+        ("/proj/util/a.gcsl", "export boots from plain\ny = 2"),
+        (
+            "/proj/main.gcsl",
+            "import util\nlet u = util\n[u.boots(), u]",
+        ),
+    ];
+    assert_eq!(
+        value(&files, "/proj/main.gcsl"),
+        "[1, { boots = <fn boots>; y = 2 }]"
+    );
+}
+
+/// A directory's function read through an import and put in another
+/// object reads its own directory's fields, as one read through the
+/// directory's object does, not those of the object it is read through.
+#[test]
+fn an_imported_function_put_in_another_object_reads_its_own_fields() {
+    let files = |main: &'static str| [("/proj/mod.gcsl", ""), PLAIN, ("/proj/main.gcsl", main)];
+    assert_eq!(
+        value(
+            &files("import plain\nlet o = { g = plain.boots }\no.g()"),
+            "/proj/main.gcsl"
+        ),
+        "1"
+    );
+    assert_eq!(
+        value(
+            &files("import boots from plain\nlet o = { size = 5; g = boots }\no.g()"),
+            "/proj/main.gcsl"
+        ),
+        "1"
+    );
+    assert_eq!(
+        value(
+            &files("import plain\nlet p = plain\nlet o = { size = 5; g = p.boots }\no.g()"),
+            "/proj/main.gcsl"
+        ),
+        "1"
+    );
+    // A spread of the directory's object copies its functions, which read
+    // the copy's fields, as before.
+    assert_eq!(
+        value(
+            &files("import plain\nlet o = { ...plain; size = 5 }\no.boots()"),
+            "/proj/main.gcsl"
+        ),
+        "5"
+    );
+}
+
+/// What else a directory exports, a value, a type's static values and
+/// functions, and its methods, read through the exporting directory's
+/// object, gives what it gives read through the import.
+#[test]
+fn re_exported_values_and_statics_read_through_the_object() {
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        (
+            "/proj/plain/a.gcsl",
+            "size = 1\nn = size * 2\ntype T = { a: Int }
+impl T {
+    static k = size + 10
+    static fn f(): Int { size + 100 }
+    fn g(): Int { this.a + size }
+}",
+        ),
+        ("/proj/util/a.gcsl", "export n, T from plain\ny = 2"),
+        (
+            "/proj/main.gcsl",
+            "import util\nlet u = util
+let o = { size = 5; f = u.T.f; g = util.T{ a = 5 }.g }
+[u.n, u.T.k, u.T.f(), o.f(), o.g()]",
+        ),
+    ];
+    assert_eq!(value(&files, "/proj/main.gcsl"), "[2, 11, 101, 101, 6]");
+}
+
 #[test]
 fn a_directory_exports_those_below_it_that_read_its_names() {
     let files = [
