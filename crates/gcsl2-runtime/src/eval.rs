@@ -2310,27 +2310,12 @@ impl<'p> Machine<'p> {
             _ => unreachable!("only a call calls"),
         };
         let body = program.body(function.body());
-        let mut inputs: Vec<Option<Lazy>> = Vec::with_capacity(body.input_count());
-        if body.is_method() {
-            inputs.push(function.this().cloned());
-        }
-        inputs.extend(
+        let mut inputs = call_inputs(
+            program,
+            &function,
             args.iter()
                 .map(|arg| arg.map(|slot| env.slot(program, slot).clone())),
         );
-        // A function called through a callable type with fewer parameters
-        // takes the defaults of the others, which come before the states
-        // of its call-only parameters: none of them is call-only itself.
-        if let Some(shape) = body.shape() {
-            let states = shape.params.iter().filter(|param| param.call_only).count();
-            let given = args.len() - states;
-            if let Some(missing) = shape.params.len().checked_sub(given)
-                && missing > 0
-            {
-                let at = usize::from(body.is_method()) + given;
-                inputs.splice(at..at, std::iter::repeat_n(None, missing));
-            }
-        }
         match state {
             // A lambda that changes its caller's bindings takes their
             // values, and gives its result with their new values.
@@ -5309,6 +5294,38 @@ fn rebase(tasks: &mut [Task], (values, envs, calls): (usize, usize, usize), up: 
             _ => {}
         }
     }
+}
+
+/// The inputs of a run of `function`'s body for a call that gives it
+/// `args`: an argument for each of its first parameters, then the states
+/// of its call-only parameters, if it has any. A method takes the value it
+/// is bound to first. A function called through a callable type with fewer
+/// parameters, as a call written in GCSL can, or as a builtin calls the
+/// callable it was given, as a list's `map` does, takes the defaults of the
+/// others, which come before the states: none of them is call-only itself.
+fn call_inputs(
+    program: &Program,
+    function: &Function,
+    args: impl ExactSizeIterator<Item = Option<Lazy>>,
+) -> Vec<Option<Lazy>> {
+    let body = program.body(function.body());
+    let mut inputs: Vec<Option<Lazy>> = Vec::with_capacity(body.input_count());
+    if body.is_method() {
+        inputs.push(function.this().cloned());
+    }
+    let count = args.len();
+    inputs.extend(args);
+    if let Some(shape) = body.shape() {
+        let states = shape.params.iter().filter(|param| param.call_only).count();
+        let given = count - states;
+        if let Some(missing) = shape.params.len().checked_sub(given)
+            && missing > 0
+        {
+            let at = usize::from(body.is_method()) + given;
+            inputs.splice(at..at, std::iter::repeat_n(None, missing));
+        }
+    }
+    inputs
 }
 
 /// Starts a run of `body`, a body of `fragment`, given `inputs` for its
