@@ -467,8 +467,10 @@ impl Checker<'_> {
         // The kind, read as a callee is, so that a generic one can be.
         let head_span = self.span(head.syntax());
         let outer = self.generic_ok.replace(head_span.range);
+        let outer_bindable = self.bindable_ok.replace((head_span.range, None));
         let callee = self.name_ref(&head);
         self.generic_ok = outer;
+        self.bindable_ok = outer_bindable;
         let (Some(callee_node), Ty::Function(kind_ty)) = (callee.node, callee.ty.unfold().clone())
         else {
             return Typed::ERROR;

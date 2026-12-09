@@ -129,6 +129,11 @@ pub(crate) struct Def {
     /// For a definition of a kind, whether its body is ordered: as written,
     /// or as its kind's body parameter is.
     pub(crate) body_ordered: bool,
+    /// Whether it is a function in an object: declared in an object block,
+    /// not a part of a dotted declaration nor an `extern fn`, so that it
+    /// reads its block's fields through the object it is called on. See
+    /// [`Checker::def_ref`].
+    pub(crate) in_object: bool,
 }
 
 /// What a kind says of its definitions, through its body parameter: the
@@ -762,6 +767,7 @@ impl Checker<'_> {
             let provider = def
                 .extern_token()
                 .map(|_| self.extern_provider(def.extern_provider()));
+            let in_object = object && provider.is_none() && def.prefix().is_none();
             self.defs.push(Def {
                 syntax: crate::Place::new(self.file, def.syntax()),
                 throws_written: def.throws().is_some(),
@@ -783,6 +789,7 @@ impl Checker<'_> {
                 form,
                 kind: None,
                 body_ordered: false,
+                in_object,
             });
             self.found_def(def);
             if type_binding.is_none() {
@@ -848,6 +855,7 @@ impl Checker<'_> {
             form: DefForm::Function,
             kind: None,
             body_ordered: false,
+            in_object: false,
         });
         self.found_def(def);
     }
@@ -1628,6 +1636,7 @@ impl Checker<'_> {
             form: DefForm::Function,
             kind: None,
             body_ordered: false,
+            in_object: false,
         });
         self.found_def(syntax);
         Some(id)
@@ -1847,8 +1856,53 @@ impl Checker<'_> {
             .filter(|this| this.scope == def_scope && self.scopes.scopes[def_scope].object)
             .filter(|_| self.defs[id.0].provider.is_none())
             .map(|this| this.slot);
-        let node = self.def_function(id, body, this, span);
+        let mut node = self.def_function(id, body, this, span);
+        // Only a spread rebinds a function in an object (the language
+        // design, section 4): named as a value anywhere but as one of its
+        // own block's fields, it is kept to that block's fields, so that
+        // put in another object, or in a list, it does not read the fields
+        // of the object it is read through. Called at once, or bound to
+        // the object its caller was called on, nothing binds it later.
+        let (name, binding) = (self.defs[id.0].name.clone(), self.defs[id.0].binding);
+        if this.is_none()
+            && self.defs[id.0].in_object
+            && !self.stays_bindable(span, Some(def_scope), &name, binding)
+        {
+            node = self.add(NodeKind::KeepOwn(node), span);
+        }
         Typed::new(node, Ty::Function(ty))
+    }
+
+    /// Whether a function in an object, read at `span` through `binding`,
+    /// named `name` and declared in the scope `scope` (`None` if it is
+    /// another unit's), stays one that a read through an object binds: as
+    /// what a call calls, or as the whole value of a field of the very
+    /// block that declares it, as `g = boots` beside `fn boots`. Read
+    /// anywhere else, it is kept to its own block's fields: only a spread
+    /// rebinds a function (the language design, section 4).
+    pub(crate) fn stays_bindable(
+        &self,
+        span: Span,
+        scope: Option<usize>,
+        name: &str,
+        binding: BindingId,
+    ) -> bool {
+        match self.bindable_ok {
+            Some((range, None)) => range == span.range,
+            // Declared in the very block whose field it is: not one of
+            // another unit, whose scope's place can be the same number.
+            Some((range, Some(field_scope))) => {
+                range == span.range
+                    && scope == Some(field_scope)
+                    && self
+                        .scopes
+                        .scopes
+                        .get(field_scope)
+                        .and_then(|block| block.names.get(name))
+                        == Some(&binding)
+            }
+            None => false,
+        }
     }
 
     /// Records, for each callable being checked that `name`, read at
@@ -3225,7 +3279,12 @@ impl Checker<'_> {
         // A generic definition can be called, as can one read from an
         // imported directory, as in `helpers.join(…)`.
         match &callee_expr {
-            Expr::Name(name) => self.generic_ok = Some(name.syntax().text_range()),
+            Expr::Name(name) => {
+                self.generic_ok = Some(name.syntax().text_range());
+                // Called at once, on no object: its own block's fields, as
+                // a function kept to them would read.
+                self.bindable_ok = Some((name.syntax().text_range(), None));
+            }
             Expr::Field(field) => {
                 if let Some(name) = field.field() {
                     self.generic_ok = Some(name.syntax().text_range());
@@ -3307,6 +3366,7 @@ impl Checker<'_> {
         let through = method_callee.and_then(|span| self.take_through(span));
         self.call_only_ok = None;
         self.generic_ok = None;
+        self.bindable_ok = None;
         self.note_calling(call);
         // A method read through its type takes the value first.
         if let Some(through) = through {

@@ -603,6 +603,25 @@ fn an_imported_function_put_in_another_object_reads_its_own_fields() {
     );
 }
 
+/// A directory's field that names one of its functions, as `g = boots`, is
+/// one of its functions: a spread of the directory's object rebinds it, and
+/// put in another object it reads the directory's fields.
+#[test]
+fn a_directory_s_field_naming_its_function_is_rebound_only_by_a_spread() {
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        (
+            "/proj/plain/a.gcsl",
+            "size = 1\nfn boots(): Int { size }\ng = boots",
+        ),
+        (
+            "/proj/main.gcsl",
+            "import plain\n[{ ...plain; size = 5 }.g(), { size = 5; h = plain.g }.h(), plain.g()]",
+        ),
+    ];
+    assert_eq!(value(&files, "/proj/main.gcsl"), "[5, 1, 1]");
+}
+
 /// What else a directory exports, a value, a type's static values and
 /// functions, and its methods, read through the exporting directory's
 /// object, gives what it gives read through the import.

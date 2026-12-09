@@ -579,6 +579,92 @@ let areas = for f in shape.values() { if f is (): Int { f() } else { 0 } }
     )]);
 }
 
+/// Only a spread rebinds a function (the language design, section 4): a
+/// function is bound to the block it is declared in, and put as a value in
+/// another object it still reads that block's fields. The first case
+/// panicked, binding `boots` to `o`, which has no `size`.
+#[test]
+fn a_function_put_in_another_object_reads_its_own_block() {
+    values(&[
+        (
+            "let b = { size = 1; fn boots(): Int { size }; o = { g = boots }; r = o.g() }\nb.r",
+            "1",
+        ),
+        // Through a list, and through a `let`, as well.
+        (
+            "let b = { size = 1; fn boots(): Int { size }; xs = [boots]; let f = boots; o = { g = xs[0]; h = f } }
+[b.o.g(), b.o.h(), { size = 5; g = b.xs[0] }.g()]",
+            "[1, 1, 1]",
+        ),
+        // In an object with a field of the same name, it still reads its own.
+        (
+            "let b = { size = 1; fn boots(): Int { size }; o = { size = 5; g = boots } }\nb.o.g()",
+            "1",
+        ),
+        // Through a field of its block that names it.
+        (
+            "let b = { size = 1; fn boots(): Int { size }; g = boots; o = { size = 5; h = g } }\nb.o.h()",
+            "1",
+        ),
+    ]);
+}
+
+/// A spread copies an object, and the copy's functions read the copy's
+/// fields: one declared in the block, and one a field of the block names,
+/// as `g = boots`, alike.
+#[test]
+fn a_spread_rebinds_the_functions_of_the_block() {
+    values(&[
+        (
+            "let b = { size = 1; fn boots(): Int { size }; g = boots; h = (boots); i = g }
+let o = { ...b; size = 5 }
+[o.boots(), o.g(), o.h(), o.i(), b.boots(), b.g()]",
+            "[5, 5, 5, 5, 1, 1]",
+        ),
+        // Called inside the block's functions, on the copy.
+        (
+            "let b = { size = 1; fn boots(): Int { size }; fn twice(): Int { boots() * 2 } }
+{ ...b; size = 5 }.twice()",
+            "10",
+        ),
+        // A function put in an object, then spread with it, is not that
+        // object's: it keeps its own block.
+        (
+            "let b = { size = 1; fn boots(): Int { size }; o = { g = boots } }
+{ ...b.o; size = 5 }.g()",
+            "1",
+        ),
+    ]);
+}
+
+/// A method read without being called stays bound to its object, put in
+/// another object or spread with one; and a lambda reads what it captured,
+/// whatever object holds it.
+#[test]
+fn a_method_read_uncalled_and_a_lambda_are_not_rebound() {
+    values(&[
+        (
+            "let shape = { width = 2; fn area(): Int { width * 3 } }
+let o = { width = 9; f = shape.area }
+[o.f(), { ...o; width = 7 }.f()]",
+            "[6, 6]",
+        ),
+        // A function its block's own function gives is bound to the object
+        // that one was called on.
+        (
+            "let b = { size = 1; fn boots(): Int { size }; fn get(): () -> Int { boots } }
+[{ ...b; size = 5 }.get()(), b.get()()]",
+            "[5, 1]",
+        ),
+        (
+            "let b = { size = 1; g = () => size; fn boots(): Int { size }; h = () => boots() }
+let o = { ...b; size = 5 }
+[o.g(), o.h(), { size = 9; g = b.g; h = b.h }.g()]",
+            "[1, 1, 1]",
+        ),
+    ]);
+}
+
 /// A loop over an object gives a function in it bound to it, as a read
 /// does: put in an object without the field it reads, it still reads its
 /// own object's. It was given unbound, and that call panicked.
