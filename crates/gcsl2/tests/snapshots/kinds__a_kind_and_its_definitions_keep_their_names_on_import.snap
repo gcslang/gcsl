@@ -1,0 +1,29 @@
+---
+source: crates/gcsl2/tests/kinds.rs
+expression: "run_files(&files, \"/proj/main.gcsl\")"
+---
+error: a kind cannot be renamed on import
+  ╭▸ /proj/main.gcsl:1:16
+  │
+1 │ import test as check, test@boots as b from lib
+  │                ━━━━━
+  │
+  ╰ note: a definition of a kind is named by its kind's name and its own, which are the same wherever it is read
+help: import it by its own name
+  ╭╴
+1 - import test as check, test@boots as b from lib
+1 + import test, test@boots as b from lib
+  ╰╴
+
+error: a definition of a kind cannot be renamed on import
+  ╭▸ /proj/main.gcsl:1:37
+  │
+1 │ import test as check, test@boots as b from lib
+  │                                     ━
+  │
+  ╰ note: a definition of a kind is named by its kind's name and its own, which are the same wherever it is read
+help: import it by its own name
+  ╭╴
+1 - import test as check, test@boots as b from lib
+1 + import test as check, test@boots from lib
+  ╰╴

@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/kinds.rs
+expression: "failure(\"fn test(x: Int): Int { x }\\ntest boots() { 1 }\\n2\")"
+---
+error: `test` is not a kind
+  ╭▸ input:2:1
+  │
+1 │ fn test(x: Int): Int { x }
+  │    ──── `test` is declared here
+2 │ test boots() { 1 }
+  │ ━━━━
+  │
+  ╰ note: a definition is written with its kind's name first, and a kind is declared with `defkind`

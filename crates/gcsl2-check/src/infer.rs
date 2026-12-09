@@ -189,7 +189,11 @@ impl Checker<'_> {
                         }
                         Some(value) => {
                             let at = self.span(value.syntax());
-                            (self.wrap(&value, &expected, at, call_only).0, at)
+                            let param = crate::ty::ParamTy {
+                                ty: expected.clone(),
+                                ..param.clone()
+                            };
+                            (self.wrap(&value, &param, at, call_only).0, at)
                         }
                         None => (Typed::ERROR, span),
                     }
@@ -369,7 +373,7 @@ impl Checker<'_> {
 
 /// `function` with the type parameters in `map` replaced by their types,
 /// which is no longer generic.
-fn instance(function: &FnTy, map: &HashMap<DeclId, Ty>) -> FnTy {
+pub(crate) fn instance(function: &FnTy, map: &HashMap<DeclId, Ty>) -> FnTy {
     let substituted = Ty::Function(Arc::new(FnTy {
         type_params: Vec::new(),
         ..function.clone()

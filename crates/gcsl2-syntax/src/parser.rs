@@ -1091,7 +1091,7 @@ impl Parser<'_> {
             K::Ident if self.current_text() == "extern" && self.extern_at(0).is_some() => {
                 self.extern_declaration(0)
             }
-            K::FnKw => self.fn_def(FnMode::Definition),
+            K::FnKw if self.nth(1) != K::At => self.fn_def(FnMode::Definition),
             K::Ident if self.current_text() == "static" && self.nth(1) == K::FnKw => {
                 self.fn_def(FnMode::Definition)
             }
@@ -2942,7 +2942,8 @@ impl Parser<'_> {
     fn declaration_here(&self) -> bool {
         use SyntaxKind as K;
         match self.current() {
-            K::LetKw | K::MutKw | K::FnKw => true,
+            K::LetKw | K::MutKw => true,
+            K::FnKw => self.nth(1) != K::At,
             K::Ident if self.type_decl_follows(0) || self.impl_follows() => true,
             K::Ident if self.import_follows() => false,
             K::Ident if self.current_text() == "extern" && self.extern_at(0).is_some() => true,
@@ -3855,6 +3856,15 @@ impl Parser<'_> {
     fn primary(&mut self) -> Option<u32> {
         use SyntaxKind as K;
         match self.current() {
+            // `fn@boots`, which names a function as no function is named,
+            // and is reported, with a fix.
+            K::FnKw if self.nth(1) == K::At && self.glued(1) => {
+                self.start(K::KindedName);
+                self.bump();
+                self.kinded_tail();
+                self.finish();
+                Some(1)
+            }
             // A line that starts a declaration is not the operand of the
             // line before, which is unfinished.
             K::FnKw | K::LetKw | K::MutKw | K::Ident | K::QuotedIdent | K::Pound
@@ -5327,7 +5337,8 @@ impl Parser<'_> {
     fn declaration_follows(&self) -> bool {
         use SyntaxKind as K;
         match self.current() {
-            K::FnKw | K::LetKw | K::MutKw => true,
+            K::FnKw => self.nth(1) != K::At,
+            K::LetKw | K::MutKw => true,
             K::Ident => match self.current_text() {
                 "static" => self.nth(1) == K::FnKw,
                 "extern" => self.extern_at(0).is_some(),

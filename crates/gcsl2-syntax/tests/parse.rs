@@ -675,6 +675,7 @@ cases! {
     kinded_field: "lib.test@boots(1)",
     kinded_name_without_a_name: "test@ + 1",
     kinded_name_spaced_is_not_one: "test @boots",
+    kinded_name_of_the_plain_kind: "fn@boots()\nf = fn@boots",
     kind_in_backticks_cannot_hold_an_at: "`test@boots` = 1",
     property_declaration: "property timeout(seconds: Int)",
     property_declaration_repeated: "property repeated tag(name: String)",

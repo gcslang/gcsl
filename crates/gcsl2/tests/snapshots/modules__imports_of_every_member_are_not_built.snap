@@ -2,12 +2,6 @@
 source: crates/gcsl2/tests/modules.rs
 expression: "failure(&files, \"/proj/main.gcsl\")"
 ---
-error: imports of a kind's definitions are not available yet
-  ╭▸ /proj/main.gcsl:1:8
-  │
-1 │ import build@zlib, Toolchain::* from lib
-  ╰╴       ━━━━━━━━━━
-
 error: imports of every member of an enum are not available yet
   ╭▸ /proj/main.gcsl:1:20
   │

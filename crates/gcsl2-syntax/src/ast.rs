@@ -1229,10 +1229,30 @@ impl MatchArm {
 }
 
 /// `fn name(params): Type { … }`.
+///
+/// A `defkind` and a definition written with its kind are definitions too,
+/// and their parts are read the same way: [`KindDef::definition`] and
+/// [`KindedDef::definition`] give each as one of these.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct FnDef(SyntaxNode);
 
 impl FnDef {
+    /// The `defkind` this is, if it is one.
+    pub fn as_kind(&self) -> Option<KindDef> {
+        (self.0.kind() == SyntaxKind::KindDef).then(|| KindDef(self.0.clone()))
+    }
+
+    /// The definition written with its kind this is, if it is one.
+    pub fn as_kinded(&self) -> Option<KindedDef> {
+        (self.0.kind() == SyntaxKind::KindedDef).then(|| KindedDef(self.0.clone()))
+    }
+
+    /// The `:` before its result's type, if it is written: the mark of an
+    /// unordered definition.
+    pub fn colon(&self) -> Option<SyntaxToken> {
+        token(&self.0, SyntaxKind::Colon)
+    }
+
     /// The name it defines. In a dotted definition, it is the last name,
     /// after the [`prefix`](Self::prefix).
     pub fn name(&self) -> Option<Name> {
@@ -1286,9 +1306,16 @@ impl FnDef {
         self.0.children().find_map(ComputedName::cast)
     }
 
-    /// The type written for its result, if any.
+    /// The type written for its result, if any: after its parameters, so
+    /// that the kind a definition is written with is not read as one.
     pub fn result(&self) -> Option<TypeExpr> {
-        self.0.children().find_map(TypeExpr::cast)
+        let after = self
+            .params()
+            .map_or(0.into(), |params| params.syntax().text_range().end());
+        self.0
+            .children()
+            .filter(|node| node.text_range().start() >= after)
+            .find_map(TypeExpr::cast)
     }
 
     /// The `->` that marks it as one that may have effects, if any.
@@ -1308,6 +1335,19 @@ impl FnDef {
             _ => None,
         })
     }
+
+    /// The properties put on it.
+    pub fn properties(&self) -> impl Iterator<Item = PropertyUse> + use<> {
+        properties(&self.0)
+    }
+}
+
+/// The key a definition of a kind is named by, among the names of the
+/// block it is declared in: the kind's name, `@`, and the definition's
+/// name, whole, as `test@boots` or `package@dev.peios.installerd`. No name
+/// can hold `@`, so it is never another name's.
+pub fn kinded_key(kind: &str, name: &str) -> String {
+    format!("{kind}@{name}")
 }
 
 /// `defkind test<R>(name: String, body: () -> R) -> R { … }`: a kind.
@@ -1396,6 +1436,11 @@ macro_rules! definition_parts {
 definition_parts!(KindDef, KindedDef);
 
 impl KindDef {
+    /// It as a definition, whose parts are read as a function's are.
+    pub fn definition(&self) -> FnDef {
+        FnDef(self.0.clone())
+    }
+
     /// The word `defkind`.
     pub fn defkind_token(&self) -> Option<SyntaxToken> {
         tokens(&self.0).find(|token| token.kind() == SyntaxKind::Ident && token.text() == "defkind")
@@ -1403,6 +1448,33 @@ impl KindDef {
 }
 
 impl KindedDef {
+    /// It as a definition, whose parts are read as a function's are.
+    pub fn definition(&self) -> FnDef {
+        FnDef(self.0.clone())
+    }
+
+    /// Its name, whole: a dotted one with its prefix, as
+    /// `dev.peios.installerd`. `None` if a part is missing or computed.
+    pub fn full_name(&self) -> Option<String> {
+        let mut parts: Vec<String> = match self.prefix() {
+            Some(prefix) => prefix
+                .names()
+                .iter()
+                .map(Name::text)
+                .collect::<Option<_>>()?,
+            None => Vec::new(),
+        };
+        parts.push(self.name()?.text()?.to_string());
+        Some(parts.join("."))
+    }
+
+    /// The key it is declared under, as [`kinded_key`] makes it, if its
+    /// kind and its name are written: `test@boots`, or `Toolchain::C@gcc`
+    /// for a kind keyed on an enum.
+    pub fn key(&self) -> Option<String> {
+        Some(kinded_key(&self.kind()?.text()?, &self.full_name()?))
+    }
+
     /// The kind it is written with: a name, as `test`, or a member of an
     /// enum keyed kind, as `Toolchain::C`.
     pub fn kind(&self) -> Option<KindHead> {
@@ -1424,6 +1496,22 @@ pub enum KindHead {
 }
 
 impl KindHead {
+    /// The kind as written, `test` or `Toolchain::C`, if it is written
+    /// well.
+    pub fn text(&self) -> Option<String> {
+        match self {
+            KindHead::Name(name) => name.text(),
+            KindHead::Member(path) => {
+                let parts: Vec<String> = path
+                    .segments()
+                    .iter()
+                    .map(NameRef::text)
+                    .collect::<Option<_>>()?;
+                Some(parts.join("::"))
+            }
+        }
+    }
+
     /// The underlying node.
     pub fn syntax(&self) -> &SyntaxNode {
         match self {
@@ -1530,10 +1618,22 @@ impl KindedName {
         token(&self.0, SyntaxKind::At)
     }
 
+    /// The `fn` of `fn@boots`, if that is how it is written: `fn` is the
+    /// plain kind, whose definitions are named without it.
+    pub fn fn_token(&self) -> Option<SyntaxToken> {
+        token(&self.0, SyntaxKind::FnKw)
+    }
+
     /// The definition's name, whole, as `boots` or
     /// `dev.peios.installerd`, if it is written well.
     pub fn name(&self) -> Option<String> {
         kinded_name(&self.0)
+    }
+
+    /// The key the definition is declared under, as [`kinded_key`] makes
+    /// it, if it is written well.
+    pub fn key(&self) -> Option<String> {
+        Some(kinded_key(&self.kind()?.text()?, &self.name()?))
     }
 }
 

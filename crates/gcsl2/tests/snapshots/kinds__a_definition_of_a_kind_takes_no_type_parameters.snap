@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/kinds.rs
+expression: "failure(&format!(\"{TEST}test boots<T>(x: T): T {{ x }}\\n2\"))"
+---
+error: a definition of a kind takes no type parameters of its own
+  ╭▸ input:2:11
+  │
+2 │ test boots<T>(x: T): T { x }
+  │           ━━━
+  │
+  ╰ note: its kind gives it what it gives: the kind's type parameters are found from its body

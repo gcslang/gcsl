@@ -1,0 +1,36 @@
+---
+source: crates/gcsl2/tests/kinds.rs
+expression: "failure(\"defkind a(_name: Int, body: () -> Int) -> Int { body() }\\ndefkind b(_name: String, _body: Int): Int { 1 }\\ndefkind c(_name: String): Int { 1 }\\ndefkind d(_name: String, body: (Int) -> Int) -> Int { body(1) }\\n2\")"
+---
+error: a kind's first parameter is the definition's name, a `String`
+  ╭▸ input:1:11
+  │
+1 │ defkind a(_name: Int, body: () -> Int) -> Int { body() }
+  │           ━━━━━━━━━━
+  │
+  ╰ note: a kind is written `defkind test<R>(name: String, body: () -> R)`
+
+error: a kind's last parameter is the definition's body, a callable that takes no arguments
+  ╭▸ input:2:26
+  │
+2 │ defkind b(_name: String, _body: Int): Int { 1 }
+  │                          ━━━━━━━━━━
+  │
+  ╰ note: write its type `() -> R` for a kind whose definitions can be ordered, or `Thunk<R>` for one whose definitions are unordered
+
+error: a kind takes a definition's name and its body, but this takes 1 parameter
+  ╭▸ input:3:10
+  │
+3 │ defkind c(_name: String): Int { 1 }
+  │          ━━━━━━━━━━━━━━━
+  │
+  ├ note: a kind is written `defkind test<R>(name: String, body: () -> R)`
+  ╰ note: what a definition says to its kind beyond its body is said with properties
+
+error: a kind's last parameter is the definition's body, a callable that takes no arguments
+  ╭▸ input:4:26
+  │
+4 │ defkind d(_name: String, body: (Int) -> Int) -> Int { body(1) }
+  │                          ━━━━━━━━━━━━━━━━━━
+  │
+  ╰ note: write its type `() -> R` for a kind whose definitions can be ordered, or `Thunk<R>` for one whose definitions are unordered

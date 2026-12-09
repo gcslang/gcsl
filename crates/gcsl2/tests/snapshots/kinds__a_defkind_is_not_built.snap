@@ -1,9 +1,0 @@
----
-source: crates/gcsl2/tests/kinds.rs
-expression: "failure(\"defkind test<R>(name: String, body: () -> R) -> R { body() }\\n1\")"
----
-error: kinds are not available yet
-  ╭▸ input:1:1
-  │
-1 │ defkind test<R>(name: String, body: () -> R) -> R { body() }
-  ╰╴━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━

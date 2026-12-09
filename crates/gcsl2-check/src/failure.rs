@@ -341,7 +341,14 @@ impl Checker<'_> {
         let Some(at) = at.filter(|_| !spec.ordered) else {
             return spec.ordered;
         };
-        let Some(def) = spec.def else {
+        // The body of a definition of a kind is checked as a callable of
+        // its own, and reported as the definition.
+        let def = spec.def.or_else(|| {
+            self.kinded_body
+                .filter(|(body, _)| *body == spec.span)
+                .map(|(_, def)| def)
+        });
+        let Some(def) = def else {
             // An argument given to a thunk, or a block after a call that
             // takes no parameters, is wrapped: no lambda is written.
             if let Some(expected) = &spec.expected
@@ -380,6 +387,25 @@ impl Checker<'_> {
             }
             return true;
         };
+        // A definition of a kind whose body is unordered cannot be made
+        // ordered: its kind forbids it.
+        if let Some(kind) = self.defs[def.0].kind.clone()
+            && !kind.ty.ordered
+        {
+            let shown = crate::expr::quoted(&kind.name);
+            self.report(
+                Diagnostic::error(
+                    format!("this is ordered, but a definition of {shown} is unordered"),
+                    at,
+                )
+                .with_label(
+                    kind.param,
+                    format!("{shown}'s body parameter is `{}`", kind.ty),
+                )
+                .with_note("unordered code cannot do anything ordered"),
+            );
+            return false;
+        }
         let name = crate::expr::quoted(&self.def_name(def));
         let syntax = self.def_syntax(def);
         let mut diagnostic = Diagnostic::error(

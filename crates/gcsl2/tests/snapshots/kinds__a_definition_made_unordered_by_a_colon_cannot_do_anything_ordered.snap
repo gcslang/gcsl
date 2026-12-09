@@ -1,0 +1,18 @@
+---
+source: crates/gcsl2/tests/kinds.rs
+expression: "failure(&format!(\"{TEST}test calm(): Int {{ print(1); 2 }}\\n2\"))"
+---
+error: this is ordered, but `test@calm` is not declared ordered
+  ╭▸ input:2:20
+  │
+2 │ test calm(): Int { print(1); 2 }
+  │      ┬───          ━━━━━━━━
+  │      │
+  │      `test@calm` is declared here, with no `->`
+  │
+  ╰ note: a definition is unordered unless it is declared with `->`, and unordered code cannot do anything ordered
+help: declare `test@calm` ordered
+  ╭╴
+2 - test calm(): Int { print(1); 2 }
+2 + test calm() -> Int { print(1); 2 }
+  ╰╴

@@ -341,6 +341,10 @@ pub(crate) struct LoopContext {
     pub(crate) plan: Vec<Vec<PlanItem>>,
     /// For a callable's body, its result's type, if it is written.
     pub(crate) result: Option<Ty>,
+    /// For a callable's body that wraps an argument given to a `Thunk`
+    /// parameter, the parameter's name, if it has one: a `return` in it
+    /// is an error, since it would leave the thunk.
+    pub(crate) thunk: Option<Option<Arc<str>>>,
 }
 
 impl LoopContext {
@@ -354,6 +358,7 @@ impl LoopContext {
             exits: Vec::new(),
             plan: vec![Vec::new()],
             result: None,
+            thunk: None,
         }
     }
 }
@@ -1208,6 +1213,7 @@ impl Checker<'_> {
                 exits: Vec::new(),
                 plan: vec![Vec::new()],
                 result: None,
+                thunk: None,
             });
             // Its steps, those of its filter or condition first, are items
             // of its plan.

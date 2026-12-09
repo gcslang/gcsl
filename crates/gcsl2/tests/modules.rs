@@ -1114,7 +1114,9 @@ fn an_unquoted_path_needs_a_module() {
 }
 
 #[test]
-fn imports_of_kinds_and_of_every_member_are_not_built() {
+fn imports_of_every_member_are_not_built() {
+    // `build@zlib`, a definition of a kind, is imported by its kinded key;
+    // nothing reads it, so that it is not shared is not reported.
     let files = [
         ("/proj/mod.gcsl", ""),
         ("/proj/lib/a.gcsl", "x = 1"),

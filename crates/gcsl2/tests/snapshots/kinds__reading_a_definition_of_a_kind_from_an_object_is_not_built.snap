@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/kinds.rs
+expression: "failure(&format!(\"{TEST}let lib = {{}}\\nlib.test@boots\"))"
+---
+error: definitions of a kind read from an object are not available yet
+  ╭▸ input:3:1
+  │
+3 │ lib.test@boots
+  ╰╴━━━━━━━━━━━━━━

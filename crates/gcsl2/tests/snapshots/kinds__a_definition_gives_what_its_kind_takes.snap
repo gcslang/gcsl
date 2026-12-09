@@ -1,0 +1,20 @@
+---
+source: crates/gcsl2/tests/kinds.rs
+expression: "failure(\"defkind build(_name: String, body: Thunk<List<Int>>): Int { body().len() }\\nbuild app() { \\\"no\\\" }\\nbuild ok() { [1] }\\nbuild typed(): String { \\\"x\\\" }\\n2\")"
+---
+error: this gives a `String`, but a definition of `build` must give a list, `List<Int>`
+  ╭▸ input:2:7
+  │
+1 │ defkind build(_name: String, body: Thunk<List<Int>>): Int { body().len() }
+  │                              ────────────────────── `build`'s body parameter is `Thunk<List<Int>>`
+2 │ build app() { "no" }
+  ╰╴      ━━━
+
+error: this gives a `String`, but a definition of `build` must give a list, `List<Int>`
+  ╭▸ input:4:16
+  │
+1 │ defkind build(_name: String, body: Thunk<List<Int>>): Int { body().len() }
+  │                              ────────────────────── `build`'s body parameter is `Thunk<List<Int>>`
+  ┆
+4 │ build typed(): String { "x" }
+  ╰╴               ━━━━━━

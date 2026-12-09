@@ -445,6 +445,11 @@ sum(4)    # 8
 A lambda is never wrapped, and a trailing block fills a `Thunk` parameter
 as it fills any callable one: `run() { 2 * 3 }` gives `6`.
 
+A `return` inside a wrapped argument is an error: it would leave the
+thunk, not the function it is written in, and the argument doesn't look
+like a function. A `return` inside a lambda in the argument leaves that
+lambda, as usual.
+
 A `Thunk` parameter is call-only unless it is declared `escaping`, as any
 callable parameter is. Since `Thunk<R>` is unordered, an ordered argument,
 such as `print(1)`, is an error; a parameter that takes ordered code is

@@ -172,7 +172,7 @@ pub enum Role {
     EnumMember,
     /// A trait.
     Trait,
-    /// A kind. Kinds are not built, so nothing has this role yet.
+    /// A kind, `defkind test(…) { … }`.
     Kind,
     /// A binding an `import` made of a directory, as `import lib` makes
     /// `lib`.
@@ -2698,6 +2698,7 @@ impl Checker<'_> {
         }
         if let Some(def) = binding.def {
             return match &self.defs[def.0].owner {
+                None if self.defs[def.0].form == crate::function::DefForm::Kind => Role::Kind,
                 None => Role::Function,
                 Some(Owner::Impl {
                     is_static: true, ..

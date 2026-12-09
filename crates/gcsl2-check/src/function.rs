@@ -121,9 +121,62 @@ pub(crate) struct Def {
     /// Where its `fn` is, by which `def_at` finds it, unless it is a
     /// method.
     at: Option<Span>,
+    /// Which of the three forms of definition it is.
+    pub(crate) form: DefForm,
+    /// For a definition of a kind, once its kind is found, what the kind
+    /// gives its definitions: see [`KindBody`].
+    pub(crate) kind: Option<Arc<KindBody>>,
+    /// For a definition of a kind, whether its body is ordered: as written,
+    /// or as its kind's body parameter is.
+    pub(crate) body_ordered: bool,
+}
+
+/// What a kind says of its definitions, through its body parameter: the
+/// type of the body each is given as, and so whether it is ordered and
+/// what it gives.
+#[derive(Debug)]
+pub(crate) struct KindBody {
+    /// The kind's name.
+    pub(crate) name: Arc<str>,
+    /// The type of its body parameter, a callable of no arguments.
+    pub(crate) ty: Arc<FnTy>,
+    /// What a definition's body must give: the result of `ty`, with the
+    /// kind's type parameters at their bounds.
+    pub(crate) gives: Ty,
+    /// Where its body parameter is written.
+    pub(crate) param: Span,
+    /// Whether calling the kind is ordered: its own `->`.
+    pub(crate) ordered: bool,
+}
+
+/// What a definition is: a function, a kind, or a definition written with
+/// its kind. A kind is a function too, called with a definition's name and
+/// its body; a definition of a kind is named by its kinded key, as
+/// `test@boots`, and is not a field.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum DefForm {
+    /// `fn name(…) { … }`.
+    Function,
+    /// `defkind name(…) { … }`.
+    Kind,
+    /// `test boots(…) { … }`.
+    Kinded {
+        /// The kind's name, as written in its head.
+        kind: Arc<str>,
+    },
 }
 
 impl Def {
+    /// The file it is written in.
+    pub(crate) fn file(&self) -> gcsl2_diagnostics::FileId {
+        self.file
+    }
+
+    /// Whether it is a definition written with its kind.
+    pub(crate) fn is_kinded(&self) -> bool {
+        matches!(self.form, DefForm::Kinded { .. })
+    }
+
     /// Whether it is declared at a unit's top level, as a method of an
     /// `impl` or a trait written there is: what can be checked alone, from
     /// what the program declares.
@@ -280,6 +333,9 @@ pub(crate) enum BodySyntax {
     /// An `extern fn`'s, which has none: its host's operation. See
     /// [`operation`](crate::operation).
     Operation(FnDef),
+    /// A definition of a kind's, which calls its kind with its name and a
+    /// callable of its block: see [`crate::kinds`].
+    Kinded(FnDef),
 }
 
 impl This {
@@ -300,7 +356,7 @@ impl BodySyntax {
             BodySyntax::Block(block) => block.syntax(),
             BodySyntax::Expr(expr) => expr.syntax(),
             BodySyntax::Assignment(assignment) => assignment.syntax(),
-            BodySyntax::Operation(def) => def.syntax(),
+            BodySyntax::Operation(def) | BodySyntax::Kinded(def) => def.syntax(),
         }
     }
 }
@@ -500,9 +556,36 @@ impl Checker<'_> {
         let mut declared: HashMap<(Option<gcsl2_diagnostics::FileId>, Arc<str>), Span> =
             HashMap::new();
         for (index, statement) in statements.iter().enumerate() {
-            let Stmt::FnDef(def) = statement else {
-                continue;
+            let (def, form) = match statement {
+                Stmt::FnDef(def) => (def.clone(), DefForm::Function),
+                Stmt::KindDef(def) => {
+                    if let Some(prefix) = def.prefix() {
+                        if let Some(files) = files {
+                            self.switch_file(files[index]);
+                        }
+                        self.report(
+                            Diagnostic::error(
+                                "a kind's name is a single name",
+                                self.span(prefix.syntax()),
+                            )
+                            .with_note("its definitions are named by it, as in `test@boots`"),
+                        );
+                        continue;
+                    }
+                    (def.definition(), DefForm::Kind)
+                }
+                Stmt::KindedDef(def) => {
+                    if let Some(files) = files {
+                        self.switch_file(files[index]);
+                    }
+                    let Some(form) = self.kinded_form(def) else {
+                        continue;
+                    };
+                    (def.definition(), form)
+                }
+                _ => continue,
             };
+            let def = &def;
             if let Some(files) = files {
                 self.switch_file(files[index]);
             }
@@ -555,7 +638,13 @@ impl Checker<'_> {
                 self.declare_dotted_def(def, full, name_span);
                 continue;
             }
-            let name: Arc<str> = name.into();
+            // A definition of a kind is named by its kinded key, its
+            // dotted name whole.
+            let name: Arc<str> = match def.as_kinded().and_then(|kinded| kinded.key()) {
+                Some(key) => key.into(),
+                None if def.as_kinded().is_some() => continue,
+                None => name.into(),
+            };
             let private = def.let_token().is_some();
             // Private definitions of one name in different files of a unit
             // are different definitions; a private one and a public one in
@@ -600,6 +689,11 @@ impl Checker<'_> {
                         Some(crate::named::TypeBinding::Decl(_))
                     )
                 });
+            // A kind of a type's name is the kind keyed on that enum.
+            if form == DefForm::Kind && type_binding.is_some() {
+                self.not_built(def.syntax(), "kinds keyed on an enum");
+                continue;
+            }
             if let Some(type_binding) = type_binding {
                 self.scopes.bindings[type_binding.0].attached = Some(DefId(self.defs.len()));
             } else if files.is_some()
@@ -662,10 +756,28 @@ impl Checker<'_> {
                 file: self.file,
                 unit: self.declaring_unit(),
                 at: Some(at),
+                form,
+                kind: None,
+                body_ordered: false,
             });
             self.found_def(def);
             if type_binding.is_none() {
                 self.declare_name(name, binding, private);
+            }
+        }
+    }
+
+    /// What `def`, a definition written with its kind, is, from its head:
+    /// the kind's name. A kind keyed on an enum's member is not built yet,
+    /// which is reported. `None` if it is not declared.
+    fn kinded_form(&mut self, def: &gcsl2_syntax::ast::KindedDef) -> Option<DefForm> {
+        match def.kind()? {
+            gcsl2_syntax::ast::KindHead::Name(name) => Some(DefForm::Kinded {
+                kind: name.text()?.into(),
+            }),
+            gcsl2_syntax::ast::KindHead::Member(_) => {
+                self.not_built(def.syntax(), "kinds keyed on an enum");
+                None
             }
         }
     }
@@ -715,6 +827,9 @@ impl Checker<'_> {
             file: self.file,
             unit: self.declaring_unit(),
             at: Some(at),
+            form: DefForm::Function,
+            kind: None,
+            body_ordered: false,
         });
         self.found_def(def);
     }
@@ -749,8 +864,10 @@ impl Checker<'_> {
         }
         self.verify_reads(id);
         // A definition in an object block is a field of its object, unless
-        // it is attached to a type, which is, or private.
-        if self.scopes.current().object && !attached && !private {
+        // it is attached to a type, which is, or private. A definition of a
+        // kind is not a field.
+        let kinded = self.defs[id.0].is_kinded();
+        if self.scopes.current().object && !attached && !private && !kinded {
             let name_span = self.scopes.bindings[binding.0].name_span;
             let (slot, ty) = match checked {
                 Some((body, ty)) => {
@@ -1124,12 +1241,45 @@ impl Checker<'_> {
                 ..
             })
         );
+        // A definition of a kind is ordered as its kind's body is, unless
+        // it says otherwise, and cannot be ordered where that is not.
+        let kind = self.kind_of(id, &syntax);
+        let ordered = match (&kind, syntax.arrow()) {
+            (Some(kind), Some(arrow)) if !kind.ty.ordered => {
+                self.kind_forbids_order(kind, &syntax, &arrow);
+                true
+            }
+            (_, Some(_)) => true,
+            (_, None) if syntax.colon().is_some() => false,
+            (Some(kind), None) => kind.ty.ordered,
+            (None, None) => false,
+        };
+        if let (Some(_), Some(params)) = (syntax.as_kinded(), syntax.type_params()) {
+            self.report(
+                Diagnostic::error(
+                    "a definition of a kind takes no type parameters of its own",
+                    self.span(params.syntax()),
+                )
+                .with_note("its kind gives it what it gives: the kind's type parameters are found from its body"),
+            );
+        }
+        // A definition of a kind is a function of its parameters that
+        // calls its kind with its name and its body: see `crate::kinds`.
+        // Its body is ordered as `ordered` says, and calling it is
+        // ordered as calling its kind is.
+        let (body, result, ordered) = match &kind {
+            Some(kind) => {
+                self.defs[id.0].body_ordered = ordered;
+                (BodySyntax::Kinded(syntax.clone()), None, kind.ordered)
+            }
+            None => (body, syntax.result(), ordered),
+        };
 
         let spec = FunctionSpec {
             params: syntax.params(),
             expected: None,
-            result: syntax.result(),
-            ordered: syntax.arrow().is_some(),
+            result,
+            ordered,
             body,
             def: Some(id),
             inferred: Vec::new(),
@@ -1149,6 +1299,15 @@ impl Checker<'_> {
             span: self.span(syntax.syntax()),
         };
         let (checked, reads, _) = self.function(spec);
+        let checked_ty = match &checked {
+            Ok((_, ty)) | Err(Some(ty)) => Some(ty.clone()),
+            Err(None) => None,
+        };
+        if syntax.as_kind().is_some()
+            && let Some(ty) = &checked_ty
+        {
+            self.check_kind_shape(&syntax, ty);
+        }
         if owner.is_some() {
             self.scopes.scopes.pop();
         }
@@ -1443,6 +1602,9 @@ impl Checker<'_> {
             file: self.file,
             unit: self.unit_at(self.scopes.scopes.len() - 1),
             at: None,
+            form: DefForm::Function,
+            kind: None,
+            body_ordered: false,
         });
         self.found_def(syntax);
         Some(id)
@@ -1863,6 +2025,12 @@ impl Checker<'_> {
             }
             self.declare_type_params(&type_vars, spec.type_params.as_ref());
         }
+        // A kind's last parameter is the body it is given, which it can
+        // always keep: it is `escaping`, whether or not it is written so.
+        let kind_body = spec
+            .def
+            .filter(|def| self.defs[def.0].form == DefForm::Kind)
+            .and_then(|_| params.len().checked_sub(1));
         // A definition's callable parameter is call-only unless it is
         // `escaping`, and a lambda's is where it is given as one. Each
         // takes, as an input after the parameters, the state its calls take
@@ -1871,7 +2039,8 @@ impl Checker<'_> {
             .iter()
             .enumerate()
             .map(|(index, param)| {
-                if param.escaping().is_some() || param.rest().is_some() {
+                if param.escaping().is_some() || param.rest().is_some() || kind_body == Some(index)
+                {
                     return false;
                 }
                 if lambda {
@@ -1944,6 +2113,12 @@ impl Checker<'_> {
         });
         let outer_loops =
             std::mem::replace(&mut self.loops, vec![LoopContext::callable(Vec::new())]);
+        if lambda
+            && let Some((span, param)) = &self.wrapped_thunk
+            && *span == spec.span
+        {
+            self.loops[0].thunk = Some(param.clone());
+        }
         // What it is written to throw, which is checked against what its
         // body throws, and is what a call of it while it is checked throws.
         let written_throws = self.throws_clause(spec.throws.clone(), true);
@@ -2139,7 +2314,9 @@ impl Checker<'_> {
                 // whatever is written: its type must say how it is called.
                 // So is a lambda's, unless it is given where one is, and
                 // one whose type only its default gives.
-                let escaping = escaping || (matches!(ty, Ty::Function(_)) && !call_only[index]);
+                let escaping = escaping
+                    || (matches!(ty, Ty::Function(_)) && !call_only[index])
+                    || kind_body == Some(index);
                 param_tys.push(ParamTy {
                     name,
                     ty,
@@ -2231,6 +2408,10 @@ impl Checker<'_> {
                     this.empty_object(body_span)
                 }
                 BodySyntax::Operation(_) => unreachable!("an `extern fn` has no code"),
+                BodySyntax::Kinded(def) => {
+                    let id = spec.def.expect("a definition of a kind is a definition");
+                    this.kinded_call(id, def, body_span)
+                }
             };
             this.control = false;
             // A lambda given where a callable that gives `{}` is expected has
@@ -2924,6 +3105,34 @@ impl Checker<'_> {
             ));
             return Typed::ERROR;
         }
+        // An argument given to a `Thunk` parameter does not look like a
+        // function, so a `return` that would leave it is refused.
+        if let Some(param) = self
+            .loops
+            .iter()
+            .rev()
+            .find(|context| context.callable)
+            .and_then(|context| context.thunk.clone())
+        {
+            let given = match &param {
+                Some(name) => format!("the parameter {}", quoted(name)),
+                None => "a `Thunk` parameter".to_owned(),
+            };
+            let wrapped = self.wrapped_thunk.as_ref().map(|(at, _)| *at);
+            let mut diagnostic = Diagnostic::error(
+                format!(
+                    "this `return` would leave the thunk given to {given}, not the function it is written in"
+                ),
+                span,
+            )
+            .with_note("an argument given to a `Thunk` parameter is wrapped, and runs each time the thunk is called")
+            .with_help("give the value as the argument instead, or compute it before the call");
+            if let Some(at) = wrapped {
+                diagnostic = diagnostic.with_label(at, "this argument is the thunk");
+            }
+            self.report(diagnostic);
+            return Typed::ERROR;
+        }
         // In a loop, it ends the iteration, and the loop, which returns.
         let kind = if self.loops.last().is_some_and(|context| context.callable) {
             ExitKind::Stop
@@ -3046,6 +3255,10 @@ impl Checker<'_> {
             Expr::Name(name) => name
                 .text()
                 .and_then(|text| self.scopes.lookup(&text))
+                .map(|(id, _)| id),
+            Expr::KindedName(name) => name
+                .key()
+                .and_then(|key| self.scopes.lookup(&key))
                 .map(|(id, _)| id),
             // A definition read through an import of its unit, as in
             // `helpers.join(…)`, is called as one read by its name is.
@@ -3907,8 +4120,7 @@ impl Checker<'_> {
                             .is_some_and(|value| self.wraps(&param.ty, value, span));
                         let typed = match value.as_ref().map(unparenthesized) {
                             Some(value) if wrapped => {
-                                let (typed, carried) =
-                                    self.wrap(&value, &param.ty, span, call_only);
+                                let (typed, carried) = self.wrap(&value, param, span, call_only);
                                 if !carried.is_empty() {
                                     *state = StateArg::Changes(carried);
                                 }
@@ -4090,7 +4302,7 @@ impl Checker<'_> {
                                 .is_some_and(|value| self.wraps(&param.ty, value, span));
                             let checked = match value.as_ref().map(unparenthesized) {
                                 Some(value) if wrapped => {
-                                    let typed = self.wrap(&value, &param.ty, span, false).0;
+                                    let typed = self.wrap(&value, &item_param, span, false).0;
                                     self.check_wrapped(&item_param, &typed, span)
                                         .then_some(typed)
                                 }
@@ -4271,25 +4483,29 @@ impl Checker<'_> {
         }
     }
 
-    /// `value`, written at `span`, wrapped to be given to a parameter of
-    /// the thunk type `param`: the body of a lambda with no parameters,
+    /// `value`, written at `span`, wrapped to be given to `param`, a
+    /// parameter of a thunk type: the body of a lambda with no parameters,
     /// which runs it each time it is called. It runs in place if the
     /// parameter is `call_only`, and can change the bindings around it,
-    /// which are returned with their types after it, as a lambda's are.
+    /// which are returned with their types after it, as a lambda's are. A
+    /// `return` in it is an error: see [`Checker::return_expr`].
     pub(crate) fn wrap(
         &mut self,
         value: &Expr,
-        param: &Ty,
+        param: &ParamTy,
         span: Span,
         call_only: bool,
     ) -> (Typed, Vec<(BindingId, Ty)>) {
-        self.lambda_from(
+        let outer = self.wrapped_thunk.replace((span, param.name.clone()));
+        let wrapped = self.lambda_from(
             None,
             BodySyntax::Expr(value.clone()),
-            Some(param),
+            Some(&param.ty),
             span,
             call_only,
-        )
+        );
+        self.wrapped_thunk = outer;
+        wrapped
     }
 
     /// Checks that a wrapped argument, `typed`, at `span`, fits `param`,

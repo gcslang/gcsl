@@ -1,0 +1,16 @@
+---
+source: crates/gcsl2/tests/kinds.rs
+expression: "failure(\"fn boots(): Int { 2 }\\nlet f = fn@boots\\nf()\")"
+---
+error: a function is named without `fn@`
+  ╭▸ input:2:9
+  │
+2 │ let f = fn@boots
+  │         ━━━━━━━━
+  │
+  ╰ note: `fn` is the plain kind: its definitions are named by their names alone
+help: name the function alone
+  ╭╴
+2 - let f = fn@boots
+2 + let f = boots
+  ╰╴

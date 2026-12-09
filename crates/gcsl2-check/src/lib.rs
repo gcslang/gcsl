@@ -67,6 +67,7 @@ mod function;
 mod generic;
 mod infer;
 mod keys;
+mod kinds;
 mod layered;
 mod list;
 mod module;
@@ -2083,6 +2084,8 @@ impl Checker<'_> {
             excused: std::collections::HashSet::new(),
             probe: None,
             call_only_ok: None,
+            wrapped_thunk: None,
+            kinded_body: None,
             generics: std::collections::HashMap::new(),
             generic_log: Vec::new(),
             instances_checking: 0,
@@ -2335,6 +2338,8 @@ impl Checker<'_> {
             excused: HashSet::new(),
             probe: None,
             call_only_ok: None,
+            wrapped_thunk: None,
+            kinded_body: None,
             generics: HashMap::new(),
             generic_log: Vec::new(),
             instances_checking: 0,
@@ -2596,6 +2601,8 @@ impl Checker<'_> {
     pub(crate) fn fn_def(&self, place: &Place) -> gcsl2_syntax::ast::FnDef {
         match self.statement(place) {
             gcsl2_syntax::ast::Stmt::FnDef(def) => def,
+            gcsl2_syntax::ast::Stmt::KindDef(def) => def.definition(),
+            gcsl2_syntax::ast::Stmt::KindedDef(def) => def.definition(),
             _ => panic!("a place of a definition is where one is"),
         }
     }
@@ -2716,6 +2723,14 @@ pub(crate) struct Checker<'a> {
     /// Where a call-only parameter is named where it may be: as what a
     /// call calls, or as what it gives another call-only parameter.
     call_only_ok: Option<gcsl2_diagnostics::TextRange>,
+    /// While an argument given to a `Thunk` parameter is wrapped, where it
+    /// is and the parameter's name: the body that wraps it is the callable
+    /// checked at that place. See [`Checker::wrap`].
+    wrapped_thunk: Option<(Span, Option<Arc<str>>)>,
+    /// While the body of a definition of a kind is checked, where it is
+    /// and the definition: it is checked as a callable of no arguments,
+    /// and reported as the definition's. See [`crate::kinds`].
+    kinded_body: Option<(Span, function::DefId)>,
     /// The lambdas checked at each call made so far.
     generics: std::collections::HashMap<generic::LambdaId, generic::Generic>,
     /// Each lambda made and instance begun, with the number of its body,
