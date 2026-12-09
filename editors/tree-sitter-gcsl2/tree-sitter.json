@@ -1,0 +1,18 @@
+{
+  "grammars": [
+    {
+      "name": "gcsl2",
+      "camelcase": "Gcsl2",
+      "scope": "source.gcsl2",
+      "path": ".",
+      "file-types": ["gcsl", "gcsls"],
+      "highlights": ["queries/highlights.scm"]
+    }
+  ],
+  "metadata": {
+    "version": "0.1.0",
+    "license": "MIT OR Apache-2.0",
+    "description": "GCSL 2 editor grammar"
+  },
+  "bindings": { "c": true }
+}

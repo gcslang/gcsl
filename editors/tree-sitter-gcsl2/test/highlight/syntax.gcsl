@@ -1,0 +1,59 @@
+#!/usr/bin/env gcsl2
+# <- comment
+
+type Size = Int
+# <- keyword
+#    ^ type
+
+fn build(width: Size): Int {
+# <- keyword
+#  ^ function
+#               ^ type
+#                      ^ type
+    let flags = [0xFF, 1.2e-3, true, none]
+#   ^ keyword
+#       ^ variable
+#                ^ number
+#                      ^ number
+#                              ^ constant.builtin
+#                                    ^ constant.builtin
+    width // 2
+#         ^ operator
+}
+
+import * from tools
+# <- keyword
+
+#[label = "build"]
+# <- attribute
+target?.name
+#       ^ property
+
+extern type Socket
+# <- keyword
+#           ^ type
+extern "host" fn receive(socket: Socket) -> String
+# <- keyword
+#       ^ string
+#             ^ keyword
+#                ^ function
+default impl Debug for Socket {
+# <- keyword
+#       ^ keyword
+    static fallback = 12
+#   ^ keyword
+    fn text(): String { abort "Unavailable" }
+#                        ^ keyword
+}
+impl<T> List<T> {}
+# <- keyword
+
+defkind test(name: String, body: Thunk<Bool>): Bool { body() }
+# <- keyword
+#       ^ function
+property repeated tag(label: String)
+# <- keyword
+#         ^ keyword
+#                  ^ property
+property repeated(label: String)
+#         ^ property
