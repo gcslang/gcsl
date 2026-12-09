@@ -1,0 +1,236 @@
+==================
+Declarations, annotations and names that also serve as keywords
+==================
+
+import count from lib/tools
+type Size = Int
+fn build(width: Size, height: Int): Int {
+    let mut area = width * height
+    area += 1
+    area
+}
+type = "git"
+let export = build(2, 3)
+impl Size { fn double(): Int { this * 2 } }
+
+---
+
+(source_file
+  (import_header
+    (import_keyword)
+    (identifier))
+  (identifier)
+  (identifier)
+  (operator)
+  (identifier)
+  (type_header
+    (type_keyword)
+    (identifier))
+  (operator)
+  (identifier)
+  (function_header
+    (identifier))
+  (parenthesized
+    (identifier)
+    (type_annotation
+      (identifier))
+    (punctuation)
+    (identifier)
+    (type_annotation
+      (identifier)))
+  (type_annotation
+    (identifier))
+  (block
+    (binding_header
+      (identifier))
+    (operator)
+    (identifier)
+    (operator)
+    (identifier)
+    (identifier)
+    (operator)
+    (integer)
+    (identifier))
+  (identifier)
+  (operator)
+  (string
+    (string_open)
+    (string_content)
+    (string_close))
+  (binding_header
+    (identifier))
+  (operator)
+  (identifier)
+  (parenthesized
+    (integer)
+    (punctuation)
+    (integer))
+  (impl_header
+    (impl_keyword)
+    (identifier))
+  (block
+    (function_header
+      (identifier))
+    (parenthesized)
+    (type_annotation
+      (identifier))
+    (block
+      (keyword)
+      (operator)
+      (integer))))
+
+==================
+Comments, numbers and punctuation
+==================
+
+# build options
+#[note = "example"]
+targets = [0xFF, 1e-5, 1.25, 1..=3, 4 // 2, true, none]
+`rust-1.83` = build-essentials-c++?.version ?? "stable"
+
+---
+
+(source_file
+  (comment)
+  (attribute
+    (identifier)
+    (operator)
+    (string
+      (string_open)
+      (string_content)
+      (string_close)))
+  (identifier)
+  (operator)
+  (bracketed
+    (integer)
+    (punctuation)
+    (float)
+    (punctuation)
+    (float)
+    (punctuation)
+    (integer)
+    (operator)
+    (integer)
+    (punctuation)
+    (integer)
+    (operator)
+    (integer)
+    (punctuation)
+    (boolean)
+    (punctuation)
+    (none))
+  (quoted_identifier)
+  (operator)
+  (identifier)
+  (member_access
+    (identifier))
+  (operator)
+  (string
+    (string_open)
+    (string_content)
+    (string_close)))
+
+==================
+Empty strings, nested interpolation and escaped quotes
+==================
+
+empty = ""
+hello = "hi {if true { "again {name}" } else { "later" }} \"!\""
+tagged = text"\u{1F600} {5 * 2} {{literal}}"
+
+---
+
+(source_file
+  (identifier)
+  (operator)
+  (string
+    (string_open)
+    (string_close))
+  (identifier)
+  (operator)
+  (string
+    (string_open)
+    (string_content)
+    (interpolation
+      (interpolation_open)
+      (keyword)
+      (boolean)
+      (block
+        (string
+          (string_open)
+          (string_content)
+          (interpolation
+            (interpolation_open)
+            (identifier)
+            (interpolation_close))
+          (string_close)))
+      (keyword)
+      (block
+        (string
+          (string_open)
+          (string_content)
+          (string_close)))
+      (interpolation_close))
+    (string_content)
+    (escape_sequence)
+    (string_content)
+    (escape_sequence)
+    (string_close))
+  (identifier)
+  (operator)
+  (string
+    (string_tag)
+    (string_open)
+    (escape_sequence)
+    (string_content)
+    (interpolation
+      (interpolation_open)
+      (integer)
+      (operator)
+      (integer)
+      (interpolation_close))
+    (string_content)
+    (string_close)))
+
+==================
+Raw strings and variable-length delimiters
+==================
+
+raw = r"\n{value}"
+quoted = """text with "one" and ""two"" quotes {first}"""
+raw_multi = r""""\u{1F600} """ {no interpolation}""""
+name = "next"
+
+---
+
+(source_file
+  (identifier)
+  (operator)
+  (raw_string
+    (raw_string_tag)
+    (raw_string_open)
+    (string_content)
+    (string_close))
+  (identifier)
+  (operator)
+  (string
+    (string_open)
+    (string_content)
+    (interpolation
+      (interpolation_open)
+      (identifier)
+      (interpolation_close))
+    (string_close))
+  (identifier)
+  (operator)
+  (raw_string
+    (raw_string_tag)
+    (raw_string_open)
+    (string_content)
+    (string_close))
+  (identifier)
+  (operator)
+  (string
+    (string_open)
+    (string_content)
+    (string_close)))

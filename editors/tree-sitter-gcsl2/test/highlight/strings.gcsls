@@ -1,0 +1,19 @@
+"build {5 * 2} \"done\""
+# <- string
+#      ^ punctuation.special
+#       ^ number
+#             ^ string
+#              ^ string.escape
+
+r"{text}\n"
+# <- function
+# ^ string
+#       ^ string
+
+""""some """ quotes {42}""""
+# <- string
+#                    ^ number
+
+"still typing {123}
+# <- string
+#              ^ number
