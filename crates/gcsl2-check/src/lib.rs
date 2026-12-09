@@ -396,6 +396,9 @@ impl Declared {
             callees,
             units,
             by_unit,
+            reached: (0..self.units.len())
+                .map(|_| std::sync::OnceLock::new())
+                .collect(),
             groups,
         }));
     }
@@ -407,11 +410,19 @@ impl Declared {
     /// of these is being checked: see `Checker::meets_checking`.
     ///
     /// [`units_read`]: Self::units_read
-    pub fn units_reached(&self, unit: UnitId) -> Vec<UnitId> {
-        let mut found = self.units_read(unit);
+    pub fn units_reached(&self, unit: UnitId) -> Arc<[UnitId]> {
         let Some(graph) = self.graph.as_ref() else {
-            return found;
+            return self.units_read(unit).into();
         };
+        match graph.reached.get(unit.index()) {
+            Some(cell) => Arc::clone(cell.get_or_init(|| self.find_units_reached(graph, unit))),
+            None => self.find_units_reached(graph, unit),
+        }
+    }
+
+    /// What [`units_reached`](Self::units_reached) gives, found.
+    fn find_units_reached(&self, graph: &CallGraph, unit: UnitId) -> Arc<[UnitId]> {
+        let mut found = self.units_read(unit);
         let mut next: Vec<Definition> = graph.by_unit.get(&unit).cloned().unwrap_or_default();
         let mut seen: std::collections::HashSet<Definition> = next.iter().copied().collect();
         while let Some(definition) = next.pop() {
@@ -428,7 +439,7 @@ impl Declared {
                 }
             }
         }
-        found
+        found.into()
     }
 
     /// The other top-level definitions `definition` may use, as
@@ -1274,6 +1285,9 @@ struct CallGraph {
     units: Vec<Option<Arc<[UnitId]>>>,
     /// Each unit's own top-level definitions.
     by_unit: HashMap<UnitId, Vec<Definition>>,
+    /// What [`Declared::units_reached`] gives for each unit, by its index,
+    /// once asked.
+    reached: Vec<std::sync::OnceLock<Arc<[UnitId]>>>,
     /// The members of each group, by member.
     groups: HashMap<Definition, Arc<[Definition]>>,
 }
