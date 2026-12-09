@@ -99,6 +99,85 @@ fn methods_that_make_a_sequence_give_what_they_say() {
     ]);
 }
 
+/// `unique` keeps a key as an object does, so keys equal by `==` are one:
+/// through `Equatable`, an integer and a float, and lists and objects of
+/// them. A key that cannot be an object's, holding a range, a callable or
+/// a type, is compared with `==`: two ranges are never equal, a callable
+/// is equal to itself, a type to the same type. Each case is run as
+/// written, where its keys are among the first sixteen kept, which are
+/// compared with `==`, and after sixteen others, so that its keys are kept
+/// in objects.
+#[test]
+fn unique_keeps_the_items_whose_keys_differ_by_equality() {
+    let name = "type Name = distinct String
+impl Equatable for Name { fn equalBy(): Any { this.lower() } }
+";
+    let fillers = (0..16)
+        .map(|at| format!("\"f{at}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let both = |code: &str, items: &str, shown: &str, expected: &str| {
+        let plain = format!("{code}[{items}].unique(){shown}");
+        let filled = format!("{code}[{fillers}, {items}].unique().skip(16){shown}");
+        assert_eq!(value(&plain), expected, "{plain}");
+        assert_eq!(value(&filled), expected, "{filled}");
+    };
+    both("", "1, 1.0, 2, 2.5, 2.5", "", "[1, 2, 2.5]");
+    both("", "[1, 2], [1, 2], [2, 1]", "", "[[1, 2], [2, 1]]");
+    both(
+        "",
+        "{ a = 1; b = 2 }, { b = 2; a = 1 }, { a = 2 }",
+        ".len()",
+        "2",
+    );
+    both("", r#"none, "x", none, 1, "x""#, "", r#"[none, "x", 1]"#);
+    both(
+        name,
+        r#"Name{ "Zlib" }, Name{ "zlib" }, Name{ "curl" }, Name{ "ZLIB" }"#,
+        ".len()",
+        "2",
+    );
+    both(
+        name,
+        r#"[Name{ "a" }], [Name{ "A" }], [Name{ "b" }]"#,
+        ".len()",
+        "2",
+    );
+    both("", "1..2, 1..2", ".len()", "2");
+    both(
+        "let f = (x: Int) => x\nlet g = (x: Int) => x + 1\n",
+        "f, f, g, g",
+        ".len()",
+        "2",
+    );
+    both("", "Int, Int, String", ".len()", "2");
+    both("", "[1, Int], [1, Int], [1, String]", ".len()", "2");
+    // Keys that can and cannot be an object's, mixed.
+    both("", "1..2, 1, 1..2, 1", ".len()", "3");
+    // Enough keys that the objects they are kept in find them through an
+    // index, made over and over as they are merged.
+    let keyed =
+        numbers(2000) + "[xs.unique(x => [x % 500, \"k\"]).len(), xs.unique(x => x % 700).last()]";
+    cases(&[
+        (&keyed, "[500, 699]"),
+        (
+            &format!("{NATURALS}naturals.unique(n => n % 20).take(20).last()"),
+            "19",
+        ),
+    ]);
+}
+
+/// `unique` finds a key among those kept as an object finds one, rather
+/// than comparing it with each, so 100,000 different items take about
+/// 100,000 steps of about log2 100,000 lookups each: compared with each
+/// kept key, they would take five billion comparisons. Every key different
+/// is the case that was quadratic. About three seconds optimized.
+#[test]
+fn unique_is_not_quadratic_at_100_000_items() {
+    let distinct = numbers(100_000) + "xs.unique().len()";
+    assert_eq!(value(&distinct), "100000");
+}
+
 #[test]
 fn methods_that_ask_give_what_they_say() {
     cases(&[

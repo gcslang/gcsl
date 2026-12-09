@@ -254,6 +254,91 @@ primitives! {
     /// The bytes' digest by an algorithm, in lower-case hex.
     BytesHash: "bytesHash"(Bytes, words(&["sha256", "sha512", "blake3", "sha1", "md5"])) -> StringType,
         &[], bytes::hash;
+    /// Whether a value, computed in full, can be a key of an object: one
+    /// that holds no range, callable or type. `unique` keeps those that can
+    /// in objects, and compares the rest with `==`.
+    IsKey: "isKey"(Any) -> Bool, &[0], |args| {
+        Ok(Value::Bool(crate::key::can_be_key(&args[0])))
+    };
+    /// Whether one of a list of objects, the keys `unique` has kept, has
+    /// the key of an object of one field, as `in` finds a key. Each is
+    /// `Any`, so that no object is converted to be given or taken, and
+    /// neither is computed in full, which would go through every key kept:
+    /// the list is one `keysWith` made, whose objects are computed.
+    KeysHave: "keysHave"(Any, Any) -> Bool, &[], keys_have;
+    /// A list of objects, the keys `unique` has kept, with the key of an
+    /// object of one field kept too: see [`keys_with`].
+    KeysWith: "keysWith"(Any, Any) -> Any, &[], keys_with;
+}
+
+/// The objects of `value`, a list that [`keys_with`] made, or an empty one,
+/// each with the lazy value that holds it in the list.
+fn objects_of(value: &Value) -> Vec<(crate::value::Object, Lazy)> {
+    let Value::List(list) = value.plain_ref() else {
+        unreachable!("a list")
+    };
+    list.finished()
+        .unwrap_or(list.known())
+        .iter()
+        .map(|item| match item.value().map(Value::plain) {
+            Some(Value::Object(object)) => (object, item.clone()),
+            _ => unreachable!("a list `keysWith` made, of objects it computed"),
+        })
+        .collect()
+}
+
+/// Whether one of the objects of `args[0]` has the key of `args[1]`, an
+/// object of one field. The key was made, and its encoding found, when
+/// that object was, so it follows `Equatable` as an object's keys do.
+fn keys_have(args: &[Value]) -> Answer {
+    let single = fields_of(&args[1]);
+    let Some(field) = single.shape().fields().first() else {
+        return Ok(Value::Bool(false));
+    };
+    let found = objects_of(&args[0])
+        .iter()
+        .any(|(level, _)| level.shape().position(&field.key).is_some());
+    Ok(Value::Bool(found))
+}
+
+/// `args[0]`, objects each at least twice the size of the one before, with
+/// `args[1]`, an object of one field whose key none of them has, added as a
+/// binary counter adds one: merged with each object of its size that comes
+/// first. So each key is copied into a new object about log2 n times for
+/// n keys, and is in one of about log2 n objects, each of which finds a
+/// key through its index. The objects not merged keep the lazy values that
+/// held them, since making a lazy value of an object looks at each field.
+fn keys_with(args: &[Value]) -> Answer {
+    let levels = objects_of(&args[0]);
+    let mut level = fields_of(&args[1]).clone();
+    let mut merged = 0;
+    for (next, _) in &levels {
+        if next.fields().len() != level.fields().len() {
+            break;
+        }
+        let shape: Vec<crate::value::FieldName> = next
+            .shape()
+            .fields()
+            .iter()
+            .chain(level.shape().fields())
+            .cloned()
+            .collect();
+        let fields: Vec<Lazy> = next
+            .fields()
+            .iter()
+            .chain(level.fields())
+            .cloned()
+            .collect();
+        level = crate::value::Object::new(
+            Arc::new(crate::value::Shape::new(shape)),
+            fields.into_boxed_slice(),
+        );
+        merged += 1;
+    }
+    let kept = std::iter::once(Lazy::done(Value::Object(level)))
+        .chain(levels[merged..].iter().map(|(_, lazy)| lazy.clone()))
+        .collect::<Vec<_>>();
+    Ok(Value::List(List::new(kept)))
 }
 
 /// What a primitive the checker makes into a node of its own has in place
