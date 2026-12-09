@@ -336,7 +336,8 @@ struct FunctionData {
     /// was read from one.
     this: Option<Lazy>,
     /// Whether it is a function in an object, which reads that object's
-    /// fields.
+    /// fields, and which a read through an object binds: not one kept to
+    /// its own ([`Function::kept_own`]).
     method: bool,
 }
 
@@ -380,6 +381,23 @@ impl Function {
             Some(object.clone()),
             true,
         ))
+    }
+
+    /// The same function, which no read through an object binds: called
+    /// on no object, a function in an object reads its own fields, as its
+    /// body's default for the object it is called on gives them. One bound
+    /// already stays bound.
+    pub(crate) fn kept_own(&self) -> Self {
+        if !self.0.method {
+            return self.clone();
+        }
+        Self::new(
+            self.0.name.clone(),
+            self.body(),
+            self.0.outer.clone(),
+            self.0.this.clone(),
+            false,
+        )
     }
 
     /// The same function, running `body`, a body of its fragment, instead:
