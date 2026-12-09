@@ -338,6 +338,7 @@ impl Checker<'_> {
                 shape: Arc::new(Shape::new(names)),
                 spreads: Vec::new(),
                 fields: sources,
+                definitions: Vec::new(),
             }),
             span,
         )

@@ -439,6 +439,7 @@ mod tests {
                     shape: shape.clone(),
                     spreads: Vec::new(),
                     fields: vec![FieldSource::Slot(SlotRef::local(slot))],
+                    definitions: Vec::new(),
                 }),
                 span(0),
             );
@@ -474,6 +475,7 @@ mod tests {
                     FieldSource::Slot(SlotRef::local(a)),
                     FieldSource::Slot(SlotRef::local(b)),
                 ],
+                definitions: Vec::new(),
             }),
             span(0),
         );
@@ -492,6 +494,7 @@ mod tests {
                     },
                     FieldSource::Slot(SlotRef::local(new_b)),
                 ],
+                definitions: Vec::new(),
             }),
             span(0),
         );
@@ -734,6 +737,7 @@ mod tests {
                 shape: shape(&[]),
                 spreads: Vec::new(),
                 fields: Vec::new(),
+                definitions: Vec::new(),
             }),
             span(0),
         );
@@ -994,6 +998,7 @@ mod tests {
                     shape: shape.clone(),
                     spreads: Vec::new(),
                     fields: vec![FieldSource::Slot(SlotRef::local(slot))],
+                    definitions: Vec::new(),
                 }),
                 span(0),
             );

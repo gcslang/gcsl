@@ -511,6 +511,7 @@ impl Checker<'_> {
                 shape: Arc::default(),
                 spreads: Vec::new(),
                 fields: Vec::new(),
+                definitions: Vec::new(),
             }),
             span,
         );

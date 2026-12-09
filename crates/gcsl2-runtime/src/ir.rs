@@ -442,6 +442,19 @@ pub struct ObjectNode {
     pub keys: Vec<NodeId>,
     /// The fields the checker cannot list, in order: see [`Dynamic`].
     pub dynamic: Vec<Dynamic>,
+    /// Its definitions of kinds other than `fn`, by their kinded keys, as
+    /// `test@boots`, each with where it comes from. They are not fields.
+    pub definitions: Vec<(Arc<str>, DefinitionSource)>,
+}
+
+/// Where a definition of a kind an object holds comes from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DefinitionSource {
+    /// A slot, of the run the object is made in or one around it.
+    Slot(SlotRef),
+    /// The definition of the same key of one of the object's spreads,
+    /// counting from zero.
+    Spread(u32),
 }
 
 /// Fields of a new object that the checker cannot list. Each comes after
@@ -1147,6 +1160,15 @@ pub enum NodeKind {
         /// Whether a function in an object read is bound to it.
         bind: bool,
     },
+    /// An object's definition of a kind other than `fn`, by its kinded
+    /// key, as `test@boots`, which the checker guarantees it has, bound to
+    /// the object if it is a function in it.
+    Definition {
+        /// The object.
+        object: NodeId,
+        /// The definition's kinded key.
+        key: Arc<str>,
+    },
     /// The value of the field of an object whose key is computed while the
     /// program runs, or `none` if it has none. The key is computed in
     /// full. Only the keys the filter lets through are found: an object
@@ -1340,6 +1362,9 @@ impl NodeKind {
             | NodeKind::FieldNamed {
                 object: operand, ..
             }
+            | NodeKind::Definition {
+                object: operand, ..
+            }
             | NodeKind::Field(operand, _) => (Some(*operand), None, &[]),
             NodeKind::Object(object) => (None, None, &object.spreads),
             NodeKind::Lookup { object, key, .. } => (Some(*object), Some(*key), &[]),
@@ -1463,6 +1488,7 @@ impl NodeKind {
             | NodeKind::CheckLength { .. }
             | NodeKind::If { .. }
             | NodeKind::FieldNamed { .. }
+            | NodeKind::Definition { .. }
             | NodeKind::Mark(..)
             | NodeKind::TestType { .. }
             | NodeKind::TypeUnion(..)
@@ -1517,6 +1543,7 @@ impl NodeKind {
             | NodeKind::CheckLength { list: a, .. }
             | NodeKind::HasLength { list: a, .. }
             | NodeKind::FieldNamed { object: a, .. }
+            | NodeKind::Definition { object: a, .. }
             | NodeKind::Call { callee: a, .. }
             | NodeKind::CallInPlace { callee: a, .. } => *a = node(*a),
             NodeKind::Arith(_, _, a, b)
@@ -2334,6 +2361,15 @@ impl ProgramBuilder {
                         FieldSource::Spread { spread, .. } => assert!(
                             (spread as usize) < object.spreads.len(),
                             "a field comes from one of the object's spreads"
+                        ),
+                    }
+                }
+                for (_, source) in &object.definitions {
+                    match *source {
+                        DefinitionSource::Slot(slot) => self.check_slot(slot),
+                        DefinitionSource::Spread(spread) => assert!(
+                            (spread as usize) < object.spreads.len(),
+                            "a definition comes from one of the object's spreads"
                         ),
                     }
                 }
@@ -3370,6 +3406,12 @@ impl ProgramBuilder {
                         Dynamic::Entry { value, .. } => Some(*value),
                         Dynamic::Spread { .. } => None,
                     }));
+                    slots.extend(object.definitions.iter().filter_map(
+                        |(_, source)| match source {
+                            DefinitionSource::Slot(slot) => Some(*slot),
+                            DefinitionSource::Spread(_) => None,
+                        },
+                    ));
                 }
                 NodeKind::List(list) => {
                     slots.extend(list.items.iter().filter_map(|source| match source {

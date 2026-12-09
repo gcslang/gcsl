@@ -514,6 +514,7 @@ impl Checker<'_> {
                 shape,
                 spreads: Vec::new(),
                 fields: sources,
+                definitions: Vec::new(),
             }),
             span,
         );

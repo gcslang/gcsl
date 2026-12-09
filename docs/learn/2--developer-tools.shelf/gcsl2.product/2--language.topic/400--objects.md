@@ -124,6 +124,10 @@ A spread changes only fields. A local with the same name as one of the
 spread's fields keeps its own value, and the checker warns when a name
 could be mistaken for a spread's field it isn't.
 
+A spread also copies the definitions of other kinds an object holds,
+such as tests, which are not its fields: see
+[Kinds](~gcsl2/language/kinds#definitions-held-by-an-object).
+
 ### Spreading a list, or `none`
 
 A spread of a list of objects copies the fields of each object in turn,

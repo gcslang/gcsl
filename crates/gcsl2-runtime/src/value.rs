@@ -639,11 +639,22 @@ struct ObjectData {
     /// How many recipes deep its fields' kept recipes were the first time
     /// anything asked, or [`UNKNOWN_DEPTH`]: see [`Object::held_depth`].
     held_depth: AtomicU32,
+    /// Its definitions of kinds other than `fn`, by their kinded keys, as
+    /// `test@boots`. They are not fields: nothing that reads an object's
+    /// fields sees them. See [`Object::definition`].
+    definitions: Box<[(Arc<str>, Lazy)]>,
 }
 
 impl Drop for ObjectData {
     fn drop(&mut self) {
-        dismantle(std::mem::take(&mut self.fields).into_vec());
+        let mut parts = std::mem::take(&mut self.fields).into_vec();
+        parts.extend(
+            std::mem::take(&mut self.definitions)
+                .into_vec()
+                .into_iter()
+                .map(|(_, value)| value),
+        );
+        dismantle(parts);
     }
 }
 
@@ -1108,7 +1119,36 @@ impl Object {
             fields,
             converted: None,
             held_depth: AtomicU32::new(UNKNOWN_DEPTH),
+            definitions: Box::default(),
         }))
+    }
+
+    /// The object, holding `definitions` of kinds other than `fn`, by their
+    /// kinded keys, if nothing else holds it yet; an object made just now
+    /// is not held.
+    pub(crate) fn with_definitions(mut self, definitions: Vec<(Arc<str>, Lazy)>) -> Self {
+        if definitions.is_empty() {
+            return self;
+        }
+        let data = Arc::get_mut(&mut self.0).expect("an object given its definitions is new");
+        data.definitions = definitions.into_boxed_slice();
+        self
+    }
+
+    /// Its definitions of kinds other than `fn`, by their kinded keys, in
+    /// the order they were declared. They are not fields.
+    pub(crate) fn definitions(&self) -> &[(Arc<str>, Lazy)] {
+        &self.0.definitions
+    }
+
+    /// Its definition of a kind with key `key`, as `test@boots`, if it has
+    /// one.
+    pub(crate) fn definition(&self, key: &str) -> Option<&Lazy> {
+        self.0
+            .definitions
+            .iter()
+            .find(|(own, _)| &**own == key)
+            .map(|(_, value)| value)
     }
 
     /// How many recipes deep its fields' kept recipes are: the deepest of

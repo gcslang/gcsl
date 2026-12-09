@@ -161,6 +161,27 @@ fn made_identity_survives_evaluation_and_contents_match_by_value() {
 }
 
 #[test]
+fn an_objects_contents_identity_follows_its_definitions_of_other_kinds() {
+    // Objects that are equal, whose definitions differ, are different
+    // values to a cache.
+    let contents = |block: &str| {
+        let program = load_values(
+            &format!("defkind test<R>(_name: String, body: () -> R) -> R {{ body() }}\n{block}"),
+            Bindings::new(),
+        );
+        let root = request(&program, Want::Complete(program.root()));
+        root.contents_identity()
+            .expect("a complete object has contents")
+    };
+    let plain = contents("{ size = 2 }");
+    let held = contents("{ size = 2; test boots() { 1 } }");
+    assert_ne!(plain, held);
+    assert_ne!(held, contents("{ size = 2; test boots() { 3 } }"));
+    assert_ne!(held, contents("{ size = 2; test other() { 1 } }"));
+    assert_eq!(held, contents("{ size = 2; test boots() { 1 } }"));
+}
+
+#[test]
 fn a_container_keeps_its_contents_identity_as_its_parts_are_computed() {
     let program = load_values("[1 + 2, 4 + 5]", Bindings::new());
     let root = request(&program, Want::Look(program.root()));

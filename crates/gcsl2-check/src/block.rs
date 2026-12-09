@@ -159,6 +159,22 @@ struct FieldEntry {
     key: Option<Ty>,
 }
 
+/// A definition of a kind other than `fn` that a block's object holds,
+/// which is not one of its fields.
+#[derive(Clone)]
+struct DefinitionEntry {
+    /// Its kinded key, as in `test@boots`.
+    key: Arc<str>,
+    /// The binding that declared it, if the block did; its value is the
+    /// binding's.
+    binding: Option<BindingId>,
+    /// The spread that gave it, if one did, and its type there.
+    spread: Option<usize>,
+    ty: Ty,
+    /// Where the block declared it, if it did.
+    declared: Option<Span>,
+}
+
 #[derive(Clone)]
 struct SpreadEntry {
     /// The slot holding the spread object; `None` if it is wrong.
@@ -185,6 +201,9 @@ pub(crate) struct Scope {
     /// fields, whose definitions are fields too.
     pub(crate) object: bool,
     fields: Vec<FieldEntry>,
+    /// The definitions of other kinds its object holds, in order, each key
+    /// once.
+    definitions: Vec<DefinitionEntry>,
     spreads: Vec<SpreadEntry>,
     /// Names already warned to differ from a spread's field.
     warned: HashSet<Arc<str>>,
@@ -215,6 +234,19 @@ impl Scope {
             .position(|field| &*field.name == name && !field.hidden && field.key.is_none())
     }
 
+    /// Adds `entry` to the definitions its object holds, in place of one of
+    /// the same key.
+    fn put_definition(&mut self, entry: DefinitionEntry) {
+        match self
+            .definitions
+            .iter()
+            .position(|definition| definition.key == entry.key)
+        {
+            Some(index) => self.definitions[index] = entry,
+            None => self.definitions.push(entry),
+        }
+    }
+
     /// Every binding it refers to, by name or as a field's.
     pub(crate) fn bindings(&self) -> Vec<BindingId> {
         let mut found: Vec<BindingId> = self.names.values().copied().collect();
@@ -230,6 +262,11 @@ impl Scope {
                 found.push(id);
             }
         }
+        found.extend(
+            self.definitions
+                .iter()
+                .filter_map(|definition| definition.binding),
+        );
         found.sort_unstable();
         found.dedup();
         found
@@ -255,6 +292,10 @@ impl Scope {
     /// instances only the computation that made it can check.
     pub(crate) fn mentions_lambda(&self) -> bool {
         self.fields.iter().any(|field| field.ty.mentions_lambda())
+            || self
+                .definitions
+                .iter()
+                .any(|definition| definition.ty.mentions_lambda())
             || self.dynamic.iter().any(|item| match item {
                 DynamicItem::Entry {
                     key_ty, value_ty, ..
@@ -281,6 +322,12 @@ impl Scope {
                 .iter()
                 .zip(&before.fields)
                 .all(|(now, then)| now.name == then.name && now.binding == then.binding)
+            && self.definitions.len() >= before.definitions.len()
+            && self
+                .definitions
+                .iter()
+                .zip(&before.definitions)
+                .all(|(now, then)| now.key == then.key && now.binding == then.binding)
             && self.spreads.len() == before.spreads.len()
             && self.dynamic.len() == before.dynamic.len()
             && self.open_vars.len() == before.open_vars.len()
@@ -315,6 +362,7 @@ impl Scope {
         }
         added.declared = self.declared[before.declared.len()..].to_vec();
         added.fields = self.fields[before.fields.len()..].to_vec();
+        added.definitions = self.definitions[before.definitions.len()..].to_vec();
         added.warned = self.warned.difference(&before.warned).cloned().collect();
         Some(added)
     }
@@ -328,6 +376,7 @@ impl Scope {
         }
         self.declared.extend(added.declared);
         self.fields.extend(added.fields);
+        self.definitions.extend(added.definitions);
         self.warned.extend(added.warned);
         self.object |= added.object;
     }
@@ -355,6 +404,9 @@ impl Scope {
             if let Source::Binding(id) = &mut field.source {
                 *id = binding(*id);
             }
+        }
+        for definition in &mut self.definitions {
+            definition.binding = definition.binding.map(binding);
         }
         for spread in &mut self.spreads {
             spread.slot = spread.slot.map(slot);
@@ -1142,6 +1194,28 @@ impl Checker<'_> {
         }
     }
 
+    /// Makes binding `id`, a definition of a kind other than `fn` whose
+    /// kinded key is `key`, declared at `span`, one the current block's
+    /// object holds. It replaces one of the same key above it.
+    pub(crate) fn add_definition(&mut self, key: Arc<str>, id: BindingId, span: Span) {
+        let entry = DefinitionEntry {
+            key,
+            binding: Some(id),
+            spread: None,
+            ty: Ty::Error,
+            declared: Some(span),
+        };
+        self.scopes.current().put_definition(entry);
+    }
+
+    /// The type of `definition`, as the block's object holds it.
+    fn definition_ty(&self, definition: &DefinitionEntry) -> Ty {
+        match definition.binding {
+            Some(id) => self.scopes.bindings[id.0].current.ty.clone(),
+            None => definition.ty.clone(),
+        }
+    }
+
     /// The fields of the block whose scope is `scope`, so far: each one's
     /// name, its type widened, and where its value is, as a function in the
     /// block's object reads them. A field whose value is wrong is left out.
@@ -1175,6 +1249,7 @@ impl Checker<'_> {
         let scope = self.scopes.current();
         let spreads = scope.spreads.clone();
         let fields = scope.fields.clone();
+        let definitions = scope.definitions.clone();
         let dynamic = std::mem::take(&mut scope.dynamic);
         let open_vars = std::mem::take(&mut scope.open_vars);
         let open_fields = std::mem::take(&mut scope.open_fields);
@@ -1186,9 +1261,16 @@ impl Checker<'_> {
                 .or_else(|| field.spread.map(|spread| spreads[spread].span));
             declared.is_some_and(|span| span.file == file)
         });
+        scope.definitions.retain(|definition| {
+            let declared = definition
+                .declared
+                .or_else(|| definition.spread.map(|spread| spreads[spread].span));
+            declared.is_some_and(|span| span.file == file)
+        });
         let typed = self.object(span);
         let scope = self.scopes.current();
         scope.fields = fields;
+        scope.definitions = definitions;
         scope.dynamic = dynamic;
         scope.open_vars = open_vars;
         scope.open_fields = open_fields;
@@ -1243,8 +1325,34 @@ impl Checker<'_> {
             self.note_computed_names(origins);
         }
         let scope = self.scopes.scopes.last().expect("a block is being checked");
-        let ty =
-            ObjectTy::keyed(scope.open_vars.clone(), listed, keyed, rests).with_origins(origins);
+        // The definitions of other kinds it holds, each where its value is.
+        // One whose value is wrong is left out.
+        let mut definitions: Vec<(Arc<str>, gcsl2_runtime::ir::DefinitionSource)> = Vec::new();
+        let mut definition_tys: Vec<(Arc<str>, Ty)> = Vec::new();
+        for definition in &scope.definitions {
+            let source = match (definition.binding, definition.spread) {
+                (Some(id), _) => self.scopes.bindings[id.0]
+                    .current
+                    .slot
+                    .map(|slot| gcsl2_runtime::ir::DefinitionSource::Slot(self.slot_ref(slot))),
+                (None, Some(spread)) => scope.spreads[spread].slot.map(|_| {
+                    gcsl2_runtime::ir::DefinitionSource::Spread(
+                        u32::try_from(spread).expect("fewer than 2 ** 32 spreads"),
+                    )
+                }),
+                (None, None) => None,
+            };
+            let ty = self.definition_ty(definition);
+            if let Some(source) = source
+                && ty != Ty::Error
+            {
+                definitions.push((definition.key.clone(), source));
+                definition_tys.push((definition.key.clone(), ty));
+            }
+        }
+        let ty = ObjectTy::keyed(scope.open_vars.clone(), listed, keyed, rests)
+            .with_definitions(definition_tys)
+            .with_origins(origins);
         let mut keys: Vec<Option<(SlotAt, Span)>> = Vec::new();
         let mut dynamic: Vec<Option<gcsl2_runtime::ir::Dynamic>> = Vec::new();
         for item in &scope.dynamic {
@@ -1330,6 +1438,7 @@ impl Checker<'_> {
                 shape,
                 spreads,
                 fields,
+                definitions,
             }),
             span,
         );
@@ -2274,6 +2383,19 @@ impl Checker<'_> {
             reference,
             origins: object_ty.origins().cloned(),
         });
+
+        // It copies the definitions of other kinds the object holds, each in
+        // place of one of the same key. A name the block declared one with
+        // still names its own.
+        for (key, ty) in object_ty.definitions() {
+            self.scopes.current().put_definition(DefinitionEntry {
+                key: key.clone(),
+                binding: None,
+                spread: Some(index),
+                ty: ty.clone(),
+                declared: None,
+            });
+        }
 
         for (field_index, (name, ty)) in object_ty.fields().iter().enumerate() {
             let existing = self.scopes.current().field(name);

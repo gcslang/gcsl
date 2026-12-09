@@ -86,9 +86,9 @@ use std::sync::Arc;
 use crate::error::{ArithError, ErrorKind, Sequence};
 use crate::host::Identity;
 use crate::ir::{
-    ArithOp, ArmTest, BodyId, CallShape, CmpKind, CmpOp, Coercion, ContainsKind, Dynamic, ExitKind,
-    FieldSource, FragmentId, GatherMode, Iterate, JoinKind, KeptRest, ListSource, NodeId, NodeKind,
-    NumKind, Operation, Program, Slot, SlotRef, TypeTest,
+    ArithOp, ArmTest, BodyId, CallShape, CmpKind, CmpOp, Coercion, ContainsKind, DefinitionSource,
+    Dynamic, ExitKind, FieldSource, FragmentId, GatherMode, Iterate, JoinKind, KeptRest,
+    ListSource, NodeId, NodeKind, NumKind, Operation, Program, Slot, SlotRef, TypeTest,
 };
 use crate::key::{Key, KeyFilter};
 use crate::types::{RtType, TypeDefKind};
@@ -97,7 +97,7 @@ use crate::value::{MarkId, Value};
 /// The version of the encoding, its first byte: a change to the encoding
 /// changes it, so that no identity of the old encoding is taken for one of
 /// the new.
-const VERSION: u8 = 4;
+const VERSION: u8 = 5;
 
 /// A fingerprint: BLAKE3, of 256 bits, whose first bit says whether it is
 /// local to the graph that made it.
@@ -890,6 +890,22 @@ impl CodeIdentities {
                         }
                     }
                 }
+                // Its definitions of other kinds, which are not fields but
+                // are what it holds.
+                number(out, object.definitions.len());
+                for (key, source) in &object.definitions {
+                    text(out, key);
+                    match source {
+                        DefinitionSource::Slot(slot) => {
+                            out.push(b's');
+                            next.push(Work::Slot(*slot));
+                        }
+                        DefinitionSource::Spread(spread) => {
+                            out.push(b'p');
+                            number(out, *spread as usize);
+                        }
+                    }
+                }
             }
             NodeKind::Field(object, index) => {
                 out.push(15);
@@ -1140,6 +1156,11 @@ impl CodeIdentities {
                 self.key(frame, name);
                 next.push(Work::Node(*object));
             }
+            NodeKind::Definition { object, key } => {
+                out.push(56);
+                text(out, key);
+                next.push(Work::Node(*object));
+            }
             NodeKind::Lookup {
                 object,
                 key,
@@ -1358,6 +1379,11 @@ impl CodeIdentities {
                     self.key(frame, &name.key);
                     text(&mut frame.out, &name.written);
                     self.part(frame, field.computed());
+                }
+                number(&mut frame.out, object.definitions().len());
+                for (key, definition) in object.definitions() {
+                    text(&mut frame.out, key);
+                    self.part(frame, definition.computed());
                 }
             }
             Value::Marked(marked) => {

@@ -651,6 +651,19 @@ impl ValueIdentities {
                 recipe
                     .inputs
                     .extend(object.fields().iter().cloned().map(|input| (input, part)));
+                // Its definitions of other kinds, which are not fields but
+                // are what it holds.
+                recipe.count(object.definitions().len());
+                for (key, _) in object.definitions() {
+                    recipe.hash.write(b"d");
+                    recipe.text(key.as_bytes());
+                }
+                recipe.inputs.extend(
+                    object
+                        .definitions()
+                        .iter()
+                        .map(|(_, input)| (input.clone(), part)),
+                );
             }
             Value::Function(function) => {
                 recipe.hash.write(b"c");

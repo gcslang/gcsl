@@ -1471,6 +1471,7 @@ pub(crate) mod tests {
                         fields: vec![crate::ir::FieldSource::Slot(SlotRef::local(a))],
                         keys: Vec::new(),
                         dynamic: Vec::new(),
+                        definitions: Vec::new(),
                     }),
                     place(0),
                 )

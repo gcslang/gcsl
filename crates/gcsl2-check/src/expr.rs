@@ -145,12 +145,7 @@ impl Checker<'_> {
             Expr::Try(expr) => self.try_expr(expr),
             Expr::Assert(expr) => self.assert_expr(expr),
             Expr::KindedName(expr) => self.kinded_name(expr),
-            Expr::KindedField(expr) => {
-                if let Some(object) = expr.object() {
-                    self.expr(&object);
-                }
-                self.not_built(expr.syntax(), "definitions of a kind read from an object")
-            }
+            Expr::KindedField(expr) => self.kinded_field(expr),
         }
     }
 
