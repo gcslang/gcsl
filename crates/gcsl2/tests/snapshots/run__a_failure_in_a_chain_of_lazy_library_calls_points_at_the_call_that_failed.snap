@@ -1,0 +1,16 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(r#\"print([1, \"a\"].map(x => x).filter(_x => true).sort().take(1))\"#)"
+---
+error: `Comparable.compare` was given a value of another type
+  ╭▸ input:1:7
+  │
+1 │ print([1, "a"].map(x => x).filter(_x => true).sort().take(1))
+  │       ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ `Iterable<T>.sort` failed here
+  │
+  ╰ note: a method that takes `This` takes a value of the type of the value it is called on
+note: in this call
+  ╭▸ input:1:1
+  │
+1 │ print([1, "a"].map(x => x).filter(_x => true).sort().take(1))
+  ╰╴─────────────────────────────────────────────────────────────

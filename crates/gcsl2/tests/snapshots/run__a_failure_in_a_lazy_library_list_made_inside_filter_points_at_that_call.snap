@@ -1,0 +1,26 @@
+---
+source: crates/gcsl2/tests/run.rs
+expression: "failure(r#\"print([[2, 1], [1, \"a\"]].filter(p => p.sort().len() > 0))\"#)"
+---
+error: `Comparable.compare` was given a value of another type
+  ╭▸ input:1:38
+  │
+1 │ print([[2, 1], [1, "a"]].filter(p => p.sort().len() > 0))
+  │                                      ━━━━━━━━ `Iterable<T>.sort` failed here
+  │
+  ╰ note: a method that takes `This` takes a value of the type of the value it is called on
+note: in this call
+  ╭▸ input:1:38
+  │
+1 │ print([[2, 1], [1, "a"]].filter(p => p.sort().len() > 0))
+  ╰╴                                     ──────────────
+note: in this call
+  ╭▸ input:1:7
+  │
+1 │ print([[2, 1], [1, "a"]].filter(p => p.sort().len() > 0))
+  ╰╴      ──────────────────────────────────────────────────
+note: in this call
+  ╭▸ input:1:1
+  │
+1 │ print([[2, 1], [1, "a"]].filter(p => p.sort().len() > 0))
+  ╰╴─────────────────────────────────────────────────────────

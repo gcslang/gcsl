@@ -328,6 +328,13 @@ closest to the failure in your code. For example, in
 that needed the result. If a callback in your code throws, the diagnostic
 points at its `throw`.
 
+This holds for a value that the library makes lazily, too, which fails
+only when something reads it, after the call that made it has returned.
+In `print([1, "a"].sort())`, `sort` gives a list whose items are put in
+order as they are read, and `print` reads them. The diagnostic points at
+`[1, "a"].sort()`, the call in your code where the failure arose, and not
+at `print`, which only needed the list.
+
 Run `gcsl2 run --library-trace script.gcsls` to see the library's source
 locations and its trace steps while debugging the library. A library
 supplied by the host is treated as part of the caller's code.
