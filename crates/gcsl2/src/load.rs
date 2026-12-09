@@ -61,7 +61,7 @@ use std::sync::Arc;
 use gcsl2_check::{Declarations, Modules, Unit, UnitFile, UnitId};
 use gcsl2_diagnostics::{Diagnostic, FileId, Span, TextRange};
 use gcsl2_engine::Jobs;
-use gcsl2_syntax::ast::{Import, ImportPath};
+use gcsl2_syntax::ast::{Import, ImportPath, Name, is_field_name};
 use gcsl2_syntax::{SyntaxKind, name};
 
 use crate::Target;
@@ -116,6 +116,12 @@ struct Loader<'a> {
     /// names, found where its imports are: what decides which of the
     /// library's files a program loads ([`Loader::load_prelude`]).
     reads: HashMap<UnitId, HashSet<Arc<str>>>,
+    /// Every name the program's files read after a dot or declare as a
+    /// definition or a static value: the names of the methods it can use,
+    /// or whose own methods can clash with the prelude's, which decide
+    /// whether it loads the files of the prelude's library loaded by need
+    /// ([`gcsl2_check::PreludeNames::by_need`]).
+    methods: HashSet<Arc<str>>,
     /// The prelude's files that import nothing, which are not walked for
     /// imports: what they read is known already
     /// ([`gcsl2_check::PreludeNames`]), and decides nothing once the
@@ -337,6 +343,7 @@ impl<'a> Loader<'a> {
             preludes: HashMap::new(),
             standard: HashMap::new(),
             reads: HashMap::new(),
+            methods: HashSet::new(),
             unwalked: HashSet::new(),
             whole_prelude: false,
             info: Vec::new(),
@@ -445,13 +452,45 @@ impl<'a> Loader<'a> {
     /// above it declares. So a program that never prints loads neither
     /// `print.gcsl` nor `io`, which it imports. A name read in a body that
     /// declares it itself still loads the file: that costs a load, never a
-    /// different answer. Then what the prelude imports is loaded, as any
-    /// unit's imports are.
+    /// different answer.
+    ///
+    /// A file that declares an `impl` of a public trait is always loaded:
+    /// the trait means every `impl` of it. One whose `impl`s are inherent
+    /// or of its own private traits ([`gcsl2_check::PreludeNames::by_need`])
+    /// is loaded if the program's files read one of its methods' names
+    /// after a dot, a name close enough to one to be offered for it as a
+    /// typo, or declare a definition or a static value of one of those
+    /// names, whose clash with the prelude's method is reported. What the
+    /// prelude's own files read after a dot needs none that the program
+    /// does not name a method of. So a method the program never names, and
+    /// that the checker would never look up, is not loaded: see "Loading the
+    /// method files by need" in `docs/design/prelude-and-statements.md`.
+    ///
+    /// Then what the prelude imports is loaded, as any unit's imports are.
     fn load_prelude(&mut self) {
         let library = library_names();
         let mut wanted: Vec<bool> = library
             .iter()
-            .map(|file| self.whole_prelude || file.names.declares_impl)
+            .map(|file| self.whole_prelude || (file.names.declares_impl && !file.names.by_need))
+            .collect();
+        // A file loaded by need, for a method the program's files can use
+        // or declare: one of a name they read after a dot or declare, or
+        // close enough to one to be offered for it as a typo. A name that
+        // is a method of the prelude's, as `map` is, is taken to be meant,
+        // not a typo of `max`.
+        let by_methods: Vec<bool> = library
+            .iter()
+            .map(|file| {
+                let methods = file.names.methods;
+                file.names.by_need
+                    && (methods.iter().any(|method| self.methods.contains(*method))
+                        || self.methods.iter().any(|name| {
+                            !prelude_methods().contains(&**name)
+                                && methods
+                                    .iter()
+                                    .any(|method| gcsl2_check::may_suggest(name, method))
+                        }))
+            })
             .collect();
         loop {
             let mut more = false;
@@ -459,11 +498,16 @@ impl<'a> Loader<'a> {
                 if wanted[index] {
                     continue;
                 }
-                let by_units = self.reads.iter().any(|(&unit, reads)| {
-                    reads
-                        .iter()
-                        .any(|name| public.contains(name) && !self.declares_above(unit, name))
-                });
+                let by_units = by_methods[index]
+                    || self.reads.iter().any(|(&unit, reads)| {
+                        reads
+                            .iter()
+                            .any(|name| public.contains(name) && !self.declares_above(unit, name))
+                    });
+                // What the prelude's own files read after a dot needs no
+                // file loaded by need that the program does not name a
+                // method of: a test of `gcsl2-check` shows it
+                // (`what_the_prelude_reads_after_a_dot_needs_no_file_loaded_by_need`).
                 let by_library = library.iter().zip(&wanted).any(|(file, wanted)| {
                     *wanted && file.names.reads.iter().any(|name| public.contains(*name))
                 });
@@ -709,6 +753,7 @@ impl<'a> Loader<'a> {
             .zip(self.info[unit.index()].paths.clone())
             .collect();
         let mut reads = self.reads.remove(&unit).unwrap_or_default();
+        let mut methods = std::mem::take(&mut self.methods);
         // Only names the prelude's library declares can decide anything.
         let library = library_declared();
         for (file, file_path) in files {
@@ -723,16 +768,37 @@ impl<'a> Loader<'a> {
                 .syntax()
                 .descendants()
                 .inspect(|node| {
-                    // The names it reads, for which of the prelude's
-                    // files the program can use.
-                    if node.kind() == SyntaxKind::NameRef
-                        && let Some(token) = node.first_token().filter(|t| t.kind().is_name())
-                        && let Ok(name) = name::text(token.kind(), token.text())
-                        && library.contains(name)
-                        && !reads.contains(name)
-                        && !is_field_name(node)
-                    {
-                        reads.insert(Arc::from(name));
+                    // The names it reads, and the methods it can use or
+                    // declares, for which of the prelude's files the
+                    // program can use.
+                    match node.kind() {
+                        SyntaxKind::NameRef => {
+                            if let Some(token) = node.first_token().filter(|t| t.kind().is_name())
+                                && let Ok(name) = name::text(token.kind(), token.text())
+                            {
+                                if is_field_name(node) {
+                                    if !methods.contains(name) {
+                                        methods.insert(Arc::from(name));
+                                    }
+                                } else if library.contains(name) && !reads.contains(name) {
+                                    reads.insert(Arc::from(name));
+                                }
+                            }
+                        }
+                        // Over all the program's definitions, not only its
+                        // `impl`s' and traits' members: a name declared
+                        // in a body costs a load, never a different answer.
+                        SyntaxKind::FnDef | SyntaxKind::KindedDef | SyntaxKind::StaticValue => {
+                            if let Some(name) = node
+                                .children()
+                                .find_map(Name::cast)
+                                .and_then(|name| name.text())
+                                && !methods.contains(&*name)
+                            {
+                                methods.insert(Arc::from(name));
+                            }
+                        }
+                        _ => {}
                     }
                 })
                 .filter_map(Import::cast)
@@ -748,6 +814,7 @@ impl<'a> Loader<'a> {
             }
         }
         self.reads.insert(unit, reads);
+        self.methods = methods;
     }
 
     /// The unit that `path`, written at `span` in the file at `file_path`
@@ -885,6 +952,17 @@ fn library_declared() -> &'static HashSet<Arc<str>> {
     })
 }
 
+/// The names of the members of every `impl` of every file of the prelude.
+fn prelude_methods() -> &'static HashSet<&'static str> {
+    static NAMES: std::sync::OnceLock<HashSet<&'static str>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        std::iter::once(&gcsl2_check::PRELUDE_FILE)
+            .chain(gcsl2_check::PRELUDE_LIBRARY)
+            .flat_map(|file| file.names.methods.iter().copied())
+            .collect()
+    })
+}
+
 /// A file of the prelude's library, by name, with what decides whether a
 /// program loads it.
 struct LibraryFile {
@@ -892,8 +970,9 @@ struct LibraryFile {
     /// The names it declares publicly, to look in.
     public: HashSet<Arc<str>>,
     /// What it declares and reads, as found when `gcsl2` was built. A file
-    /// that declares an `impl`, whose methods a program can use without
-    /// naming anything the file declares, is always loaded.
+    /// that declares an `impl` of a public trait, whose methods a program
+    /// can use without naming anything the file declares, is always
+    /// loaded; one loaded by need, when the program names its methods.
     names: gcsl2_check::PreludeNames,
 }
 
@@ -917,20 +996,5 @@ fn library_names() -> &'static [LibraryFile] {
                 names: prelude.names,
             })
             .collect()
-    })
-}
-
-/// Whether `node`, a name, is a field's after a `.`, as `print` is in
-/// `x.print`, which reads no name in scope.
-fn is_field_name(node: &gcsl2_syntax::SyntaxNode) -> bool {
-    node.parent().is_some_and(|parent| {
-        parent.kind() == SyntaxKind::FieldExpr
-            && parent
-                .children_with_tokens()
-                .filter_map(gcsl2_syntax::SyntaxElement::into_token)
-                .any(|token| {
-                    matches!(token.kind(), SyntaxKind::Dot | SyntaxKind::QuestionDot)
-                        && token.text_range().end() <= node.text_range().start()
-                })
     })
 }

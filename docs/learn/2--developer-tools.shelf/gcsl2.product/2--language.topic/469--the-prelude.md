@@ -194,12 +194,20 @@ tool offers them as it offers any name in scope.
 - `debug.gcsl` holds `debug`.
 - `bytes.gcsl` holds [`Bytes`](~gcsl2/language/bytes), its methods, and
   the methods of `String` that make and hash bytes.
+- `iterable.gcsl` holds the methods of every iterable beyond those of
+  `Iterable` itself, and more methods of lists and ranges.
+- `objects.gcsl` holds the methods of every object.
 
 A program loads `print.gcsl` and `debug.gcsl` only if it can use a name
 they declare, so a program that never prints never loads `io`. A file
-that declares an `impl`, such as `bytes.gcsl`, is always loaded, since a
-program can call its methods without naming anything it declares. A tool
-loads all of them, so that it can offer every name.
+that implements a public trait, as `bytes.gcsl` implements `Comparable`
+for `Bytes`, is always loaded, since the trait means every `impl` of it.
+`iterable.gcsl` and `objects.gcsl` implement none, so a program loads each
+only if it writes the name of one of its methods after a dot, declares a
+method or a static member of the same name, or writes a name after a dot
+close enough to one to be offered as a likely typo. A program means the
+same either way. A tool loads all of them, so that it can offer every
+name.
 
 A failure inside one of them, shown with the full library trace, names
 the file, as in `<prelude/print.gcsl>:4:10`.

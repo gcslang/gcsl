@@ -342,6 +342,17 @@ fn a_definition_checked_by_the_engine_has_its_in_place_identity() {
     assert_ne!(loaded_identity(LINKED), loaded_identity(&changed));
 }
 
+/// A definition that calls a method of a file of the prelude loaded by
+/// need, `objects.gcsl`'s `has`, has one identity whether or not the
+/// program loads `iterable.gcsl` too, which comes before it and so changes
+/// the numbers of its file and of what is made of it.
+#[test]
+fn a_definition_s_identity_does_not_depend_on_which_files_load_by_need() {
+    const CALLS_HAS: &str = "fn probe(o: Object): Bool { o.has(\"a\") }\nprobe";
+    let with_iterable = format!("fn other(): List<Int> {{ [3, 1].reverse() }}\n{CALLS_HAS}");
+    assert_eq!(loaded_identity(CALLS_HAS), loaded_identity(&with_iterable));
+}
+
 #[test]
 fn a_definition_has_one_identity_in_independent_processes() {
     const PROBE: &str = "GCSL2_TEST_CODE_IDENTITY";

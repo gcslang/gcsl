@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use super::{Equal, Machine, Task, coerce};
+use super::{Equal, Machine, Task, call_inputs, coerce};
 use crate::Builtin;
 use crate::error::Sequence;
 use crate::int::Int;
@@ -87,6 +87,26 @@ impl Machine<'_> {
         calling_fails(self.program, function)
     }
 
+    /// A call of `f`, a callable a builtin was given, with `arg`, computed
+    /// when its result is first needed and reported at `span`, `fails`
+    /// saying whether it can fail. A method takes the value it is bound to,
+    /// and a parameter after the first its default: see [`call_inputs`].
+    fn call_given(
+        &self,
+        f: &Function,
+        arg: Lazy,
+        span: gcsl2_diagnostics::Span,
+        fails: bool,
+    ) -> Lazy {
+        Lazy::call(
+            f.clone(),
+            call_inputs(self.program, f, std::iter::once(Some(arg))),
+            span,
+            self.context.clone(),
+            fails,
+        )
+    }
+
     /// Pushes `work` again, then forces `lazy`, whose value the work takes
     /// off the value stack when it goes on, or discards if `discard`.
     fn rest_waits(&mut self, work: Box<RestWork>, lazy: &Lazy, discard: bool) {
@@ -117,15 +137,7 @@ impl Machine<'_> {
                 let items: Vec<Lazy> = part
                     .known()
                     .iter()
-                    .map(|item| {
-                        Lazy::call(
-                            f.clone(),
-                            vec![Some(item.clone())],
-                            span,
-                            self.context.clone(),
-                            fails,
-                        )
-                    })
+                    .map(|item| self.call_given(f, item.clone(), span, fails))
                     .collect();
                 let rest = part.rest().map(|rest| {
                     let step = Step::Map {
@@ -173,13 +185,7 @@ impl Machine<'_> {
                 if !work.called {
                     work.called = true;
                     let fails = self.calling_fails(pull);
-                    let call = Lazy::call(
-                        pull.clone(),
-                        vec![Some(iterator.clone())],
-                        span,
-                        self.context.clone(),
-                        fails,
-                    );
+                    let call = self.call_given(pull, iterator.clone(), span, fails);
                     return self.rest_waits(work, &call, false);
                 }
                 let pull = pull.clone();
@@ -286,13 +292,7 @@ impl Machine<'_> {
         match cursor.next() {
             Next::Item(item) => {
                 let fails = self.calling_fails(&test);
-                let call = Lazy::call(
-                    test,
-                    vec![Some(item.clone())],
-                    span,
-                    self.context.clone(),
-                    fails,
-                );
+                let call = self.call_given(&test, item.clone(), span, fails);
                 work.waiting = Some(item);
                 self.rest_waits(work, &call, false);
             }
@@ -588,15 +588,7 @@ impl Machine<'_> {
                     let fails = self.calling_fails(&f);
                     let fields: Vec<Lazy> = values
                         .into_iter()
-                        .map(|value| {
-                            Lazy::call(
-                                f.clone(),
-                                vec![Some(value)],
-                                span,
-                                self.context.clone(),
-                                fails,
-                            )
-                        })
+                        .map(|value| self.call_given(&f, value, span, fails))
                         .collect();
                     Value::Object(crate::value::Object::new(
                         object.shape_arc(),
@@ -609,15 +601,7 @@ impl Machine<'_> {
             Builtin::ListMap => {
                 let (list, f) = (list(), function());
                 let fails = self.calling_fails(&f);
-                let call = |item: &Lazy| {
-                    Lazy::call(
-                        f.clone(),
-                        vec![Some(item.clone())],
-                        span,
-                        self.context.clone(),
-                        fails,
-                    )
-                };
+                let call = |item: &Lazy| self.call_given(&f, item.clone(), span, fails);
                 match list.finished() {
                     Some(items) => List::new(items.iter().map(call).collect::<Vec<_>>()),
                     None => {

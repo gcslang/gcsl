@@ -10,10 +10,13 @@
 //!
 //! Beside them, in a file ending `.names.rs`, what the loader decides by
 //! whether a program loads the file: the names it declares publicly, the
-//! names it reads, and whether it declares an `impl` or imports anything,
-//! as a `PreludeNames`, found from the same tree, so that a process need
-//! not parse and walk the library's files to decide which it loads. See
-//! "Loading the prelude's method files" in the same document.
+//! names it reads, the names of its `impl`s' members, and whether it
+//! declares an `impl`, whether those are
+//! all inherent or of its own private traits, and whether it imports
+//! anything, as a `PreludeNames`, found from the same tree, so that a
+//! process need not parse and walk the library's files to decide which it
+//! loads. See "Loading the prelude's method files" and "Loading the method
+//! files by need" in the same document.
 //!
 //! Cargo runs this again when a file of the prelude changes, and when
 //! `gcsl2-syntax` does, since this is built with it.
@@ -23,8 +26,8 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use gcsl2_diagnostics::FileId;
-use gcsl2_syntax::ast::{Import, Stmt};
-use gcsl2_syntax::{Parse, SyntaxKind};
+use gcsl2_syntax::ast::{ImplDecl, Import, Stmt};
+use gcsl2_syntax::{Parse, SyntaxKind, SyntaxNode};
 
 fn main() {
     println!("cargo::rerun-if-changed=src/prelude.gcsl");
@@ -111,10 +114,45 @@ fn names_of(parse: &Parse) -> String {
                 .map(str::to_owned)
         })
         .collect();
-    let declares_impl = parse
-        .syntax()
-        .children()
-        .any(|node| node.kind() == SyntaxKind::ImplDecl);
+    let impls: Vec<ImplDecl> = parse
+        .root()
+        .statements()
+        .filter_map(|statement| match statement {
+            Stmt::Impl(decl) => Some(decl),
+            _ => None,
+        })
+        .collect();
+    let declares_impl = !impls.is_empty();
+    // The names of the members of its `impl`s, static ones included.
+    let methods: BTreeSet<String> = impls
+        .iter()
+        .filter_map(ImplDecl::members)
+        .flat_map(|members| {
+            members
+                .members()
+                .filter_map(|def| def.name())
+                .chain(members.static_values().filter_map(|value| value.name()))
+                .collect::<Vec<_>>()
+        })
+        .filter_map(|name| name.text())
+        .collect();
+    // Whether every `impl` is inherent or of a trait private to the file.
+    let private: BTreeSet<String> = parse
+        .root()
+        .statements()
+        .filter_map(|statement| match statement {
+            Stmt::TypeDecl(decl) if decl.let_token().is_some() => Some(decl.names()),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|name| name.text())
+        .collect();
+    let by_need = declares_impl
+        && impls.iter().all(|decl| {
+            decl.trait_ty().is_none_or(|ty| {
+                trait_name(ty.syntax()).is_some_and(|name| private.contains(&name))
+            })
+        });
     let imports = parse
         .syntax()
         .descendants()
@@ -126,10 +164,23 @@ fn names_of(parse: &Parse) -> String {
         })
     };
     format!(
-        "PreludeNames {{ public: &[{}], reads: &[{}], declares_impl: {declares_impl}, imports: {imports} }}\n",
+        "PreludeNames {{ public: &[{}], reads: &[{}], methods: &[{}], declares_impl: {declares_impl}, by_need: {by_need}, imports: {imports} }}\n",
         list(&public),
         list(&reads),
+        list(&methods),
     )
+}
+
+/// The name of the trait an `impl` is of, from the type written for it,
+/// `node`: its first name, as `Ordering` in `Ordering<T>`.
+fn trait_name(node: &SyntaxNode) -> Option<String> {
+    let name = node
+        .descendants()
+        .find(|node| node.kind() == SyntaxKind::NameRef)?;
+    let token = name.first_token()?;
+    gcsl2_syntax::name::text(token.kind(), token.text())
+        .ok()
+        .map(str::to_owned)
 }
 
 fn write(path: &Path, bytes: &[u8]) {

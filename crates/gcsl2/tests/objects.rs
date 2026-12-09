@@ -100,6 +100,20 @@ let b = { ...for i in 0..50 { { [49 - i] = (49 - i) * 2 } } }
     ]);
 }
 
+/// `o.has(k)` and `o.get(k)` find a key through the object's index, as
+/// `k in o` does, and a call of a method of a large object costs no pass
+/// over its fields: at `f2c6067`, filling the call's result walked every
+/// field (`held_depth`), which `d9be251` stopped, so 32,000 calls on
+/// 32,000 fields took 1.9 s optimized, against 0.3 s for `in`. This took
+/// 5.5 s optimized there, against 0.54 s since, and about 5 s without
+/// optimizations.
+#[test]
+fn has_and_get_are_not_quadratic_at_40_000_fields() {
+    let text = "let o = (for i in 0..40000 { i }).keyed(i => \"k{i}\")
+(for i in 0..40000 { o.has(\"k{i}\") and o.get(\"k{i}\") == i }).filter(found => found).len()";
+    assert_eq!(value(text), "40000");
+}
+
 /// `in` finds only a key the object's type lists, as a read through a
 /// computed key does: an object narrowed from `Any` can hold more.
 #[test]
