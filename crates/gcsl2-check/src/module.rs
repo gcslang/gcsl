@@ -2364,20 +2364,26 @@ impl Checker<'_> {
                 let binding = &self.scopes.bindings[id.0];
                 (binding.name.clone(), binding.name_span)
             };
-            // A definition of a kind, named by its kinded key, is shared as
-            // a name, and the object does not hold it: read through the
-            // object, it would be bound to it, not to the object of the
-            // directory that declares it, whose fields it reads. So is a
-            // generic function, which can only be called, or given its
-            // types, and so cannot be a value: as most kinds are.
-            if name.contains('@') || self.exports_generic_function(id) {
+            // A generic function is shared as a name, and the object does
+            // not hold it: it can only be called, or given its types, and so
+            // cannot be a value, as most kinds are.
+            if self.exports_generic_function(id) {
                 continue;
             }
             match self.unit_stack.last().copied().filter(|_| deferred) {
                 Some(unit) => self.units[unit.index()].exports.push(id),
                 None => self.resolve_exports(&[id]),
             }
-            self.add_field(name, id, span);
+            // A definition of a kind, named by its kinded key, is one of the
+            // definitions the object holds. Its value, as any function of
+            // another directory read through an import, is kept to the
+            // fields of the directory that declares it, so a read through
+            // this object does not bind it to this one.
+            if name.contains('@') {
+                self.add_definition(name, id, span);
+            } else {
+                self.add_field(name, id, span);
+            }
         }
     }
 
