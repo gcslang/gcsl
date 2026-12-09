@@ -152,6 +152,31 @@ fn a_definition_in_one_file_of_a_kind_in_another_of_its_directory() {
 }
 
 #[test]
+fn an_exported_definition_of_a_kind_is_shared_and_not_a_field() {
+    let lib = (
+        "/proj/lib/a.gcsl",
+        "defkind test<R>(_name: String, body: () -> R) -> R { body() }\ntest boots() { 1 }\nx = 1",
+    );
+    let util = ("/proj/util/a.gcsl", "export test@boots from lib\ny = 2");
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        lib,
+        util,
+        ("/proj/main.gcsl", "import util\nutil"),
+    ];
+    assert_eq!(run_files(&files, "/proj/main.gcsl"), "{ y = 2 }");
+    // Found through the directory that exports it: using it is what is
+    // reported.
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        lib,
+        util,
+        ("/proj/main.gcsl", "import test@boots from util\ntest@boots"),
+    ];
+    insta::assert_snapshot!(run_files(&files, "/proj/main.gcsl"));
+}
+
+#[test]
 fn an_unknown_kind_is_reported_with_a_similar_one() {
     insta::assert_snapshot!(failure(&format!("{TEST}tset boots() {{ 1 }}\n2")));
 }

@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/kinds.rs
+expression: "run_files(&files, \"/proj/main.gcsl\")"
+---
+error: uses of a kind's definitions are not available yet
+  ╭▸ /proj/main.gcsl:2:1
+  │
+2 │ test@boots
+  ╰╴━━━━━━━━━━

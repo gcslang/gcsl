@@ -2324,6 +2324,11 @@ impl Checker<'_> {
                 let binding = &self.scopes.bindings[id.0];
                 (binding.name.clone(), binding.name_span)
             };
+            // A definition of a kind, named by its kinded key, is shared as
+            // a name, and is not a field.
+            if name.contains('@') {
+                continue;
+            }
             match self.unit_stack.last().copied().filter(|_| deferred) {
                 Some(unit) => self.units[unit.index()].exports.push(id),
                 None => self.resolve_exports(&[id]),
