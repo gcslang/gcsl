@@ -176,6 +176,14 @@ fn an_exported_definition_of_a_kind_is_shared_and_not_a_field() {
         ),
     ];
     assert_eq!(run_files(&files, "/proj/main.gcsl"), "1");
+    // Shared by its kinded key, so that `import *` takes it.
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        lib,
+        util,
+        ("/proj/main.gcsl", "import * from util\ntest@boots()"),
+    ];
+    assert_eq!(run_files(&files, "/proj/main.gcsl"), "1");
 }
 
 #[test]
@@ -440,11 +448,92 @@ fn reading_a_definition_of_a_kind_from_an_object_is_not_built() {
     insta::assert_snapshot!(failure(&format!("{TEST}let lib = {{}}\nlib.test@boots")));
 }
 
+/// An enum, two members, and the kind keyed on it, whose body gives a
+/// `Def` of the definition's member.
+const TOOLCHAIN: &str = "type Toolchain = enum { [String]: String }
+type Toolchain::C = { cc: String }
+type Toolchain::Rust = { rustc: String }
+type Def<T> = { version: Int; tool: T }
+defkind Toolchain<T: Toolchain>(name: String, member: Type<T>, body: Thunk<Def<T>>): { name: String; member: Type<Toolchain>; version: Int } {
+    { name = name; member = member; version = body().version }
+}
+";
+
 #[test]
-fn a_kind_keyed_on_an_enum_is_not_built() {
+fn a_kind_keyed_on_an_enum_gives_each_member_its_definitions() {
+    assert_eq!(
+        value(&format!(
+            "{TOOLCHAIN}Toolchain::C gcc() {{ {{ version = 13; tool = Toolchain::C{{ cc = \"gcc\" }} }} }}\nToolchain::Rust stable() {{ {{ version = 1; tool = Toolchain::Rust{{ rustc = \"rustc\" }} }} }}\nToolchain::Rust gcc() {{ {{ version = 2; tool = Toolchain::Rust{{ rustc = \"rustc\" }} }} }}\n[Toolchain::C@gcc(), Toolchain::Rust@stable(), Toolchain::Rust@gcc()]"
+        )),
+        "[{ name = \"gcc\"; member = Toolchain::C; version = 13 }, { name = \"stable\"; member = Toolchain::Rust; version = 1 }, { name = \"gcc\"; member = Toolchain::Rust; version = 2 }]"
+    );
+}
+
+#[test]
+fn a_kind_keyed_on_an_enum_is_called_as_written_by_hand() {
+    as_written_by_hand(&[(
+        &format!(
+            "{TOOLCHAIN}Toolchain::C gcc(v: Int) {{ {{ version = v; tool = Toolchain::C{{ cc = \"gcc\" }} }} }}\nToolchain::C@gcc(13).version"
+        ),
+        &format!(
+            "{TOOLCHAIN}fn gcc(v: Int): {{ name: String; member: Type<Toolchain>; version: Int }} {{ Toolchain(\"gcc\", Toolchain::C, () => {{ version = v; tool = Toolchain::C{{ cc = \"gcc\" }} }}) }}\ngcc(13).version"
+        ),
+        "13",
+    )]);
+}
+
+#[test]
+fn a_definition_gives_what_its_member_takes() {
+    insta::assert_snapshot!(failure(&format!(
+        "{TOOLCHAIN}Toolchain::C gcc() {{ {{ version = 1; tool = Toolchain::Rust{{ rustc = \"r\" }} }} }}\n1"
+    )));
+}
+
+#[test]
+fn a_definition_of_a_keyed_kind_names_a_member_that_is_one() {
+    insta::assert_snapshot!(failure(&format!(
+        "{TOOLCHAIN}Toolchain::D x() {{ {{ version = 1 }} }}\nToolchain y() {{ {{ version = 1 }} }}\n1"
+    )));
+}
+
+#[test]
+fn an_enum_with_no_kind_keyed_on_it_is_reported() {
     insta::assert_snapshot!(failure(
-        "type T = enum\ndefkind T<X: T>(_name: String, member: Type<X>, body: Thunk<Int>) { 1 }\nT::A gcc() { 1 }\n[T::A@gcc]"
+        "type Shape = enum\ntype Shape::Square = { side: Int }\nShape::Square unit() { 1 }\n1"
     ));
+}
+
+#[test]
+fn a_kind_keyed_on_a_type_that_is_not_an_enum_is_reported() {
+    insta::assert_snapshot!(failure(
+        "type Version = distinct String\ndefkind Version(_name: String, body: Thunk<Int>): Int { body() }\n1"
+    ));
+}
+
+#[test]
+fn a_kind_keyed_on_an_enum_takes_its_member() {
+    insta::assert_snapshot!(failure(
+        "type Toolchain = enum\ndefkind Toolchain<T: Toolchain>(_name: String, body: Thunk<Int>): Int { body() }\ntype Shape = enum\ndefkind Shape<T>(_name: String, _member: Type<T>, body: Thunk<Int>): Int { body() }\ndefkind loose<T: Toolchain>(_name: String, _member: Type<T>, body: Thunk<Int>): Int { body() }\n1"
+    ));
+}
+
+#[test]
+fn a_kind_keyed_on_an_enum_in_another_directory() {
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        (
+            "/proj/lib/a.gcsl",
+            "type Toolchain = enum { [String]: String }\ntype Toolchain::C = { cc: String }\ndefkind Toolchain<T: Toolchain>(name: String, _member: Type<T>, body: Thunk<Int>): String { \"{name}={body()}\" }\nToolchain::C gcc() { 1 }",
+        ),
+        (
+            "/proj/main.gcsl",
+            "import Toolchain, Toolchain::C@gcc from lib\ntype Toolchain::Go = { go: String }\nToolchain::Go stable() { 2 }\nToolchain::C clang() { 3 }\n[Toolchain::C@gcc(), Toolchain::Go@stable(), Toolchain::C@clang()]",
+        ),
+    ];
+    assert_eq!(
+        run_files(&files, "/proj/main.gcsl"),
+        "[\"gcc=1\", \"stable=2\", \"clang=3\"]"
+    );
 }
 
 #[test]

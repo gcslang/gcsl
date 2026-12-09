@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/kinds.rs
+expression: "failure(\"type Shape = enum\\ntype Shape::Square = { side: Int }\\nShape::Square unit() { 1 }\\n1\")"
+---
+error: no kind is keyed on `Shape`
+  ╭▸ input:3:1
+  │
+3 │ Shape::Square unit() { 1 }
+  │ ━━━━━━━━━━━━━
+  │
+  ╰ note: a kind keyed on an enum is declared beside it, with its name, as in `defkind Shape<T: Shape>(name: String, member: Type<T>, body: Thunk<…>)`

@@ -1,0 +1,17 @@
+---
+source: crates/gcsl2/tests/kinds.rs
+expression: "failure(&format!(\"{TOOLCHAIN}Toolchain::D x() {{ {{ version = 1 }} }}\\nToolchain y() {{ {{ version = 1 }} }}\\n1\"))"
+---
+error: `Toolchain` has no member `D`
+  ╭▸ input:8:12
+  │
+8 │ Toolchain::D x() { { version = 1 } }
+  ╰╴           ━
+
+error: the kind `Toolchain` is keyed on an enum, so a definition of it names a member
+  ╭▸ input:9:1
+  │
+9 │ Toolchain y() { { version = 1 } }
+  │ ━━━━━━━━━
+  │
+  ╰ note: each member has definitions of its own, written as in `Toolchain::Member gcc() { … }`

@@ -2105,14 +2105,14 @@ impl Checker<'_> {
             };
             // A definition of a kind is imported by its kinded key, and
             // keeps it: `import test@boots from lib` binds `test@boots`.
-            if let Some(kind) = item.kind() {
-                let Ok(kind) = gcsl2_syntax::name::text(kind.kind(), kind.text()) else {
+            if item.kind().is_some() {
+                let Some(key) = item.key() else {
                     continue;
                 };
                 if let Some(alias) = item.alias() {
                     self.renamed_on_import(&item, &alias, "a definition of a kind");
                 }
-                let key: Arc<str> = gcsl2_syntax::ast::kinded_key(kind, &name).into();
+                let key: Arc<str> = key.into();
                 let span = self.span(item.syntax());
                 let imported = target.map_or(Imported::Nothing, |target| {
                     Imported::Name(target, key.clone())

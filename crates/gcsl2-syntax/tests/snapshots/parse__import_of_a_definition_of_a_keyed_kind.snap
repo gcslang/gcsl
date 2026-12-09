@@ -1,0 +1,25 @@
+---
+source: crates/gcsl2-syntax/tests/parse.rs
+expression: "describe(\"import Toolchain, Toolchain::C@gcc from lib\")"
+---
+Root@0..43
+  Import@0..43
+    Ident@0..6 "import"
+    Whitespace@6..7 " "
+    ImportItem@7..16
+      Name@7..16
+        Ident@7..16 "Toolchain"
+    Comma@16..17 ","
+    Whitespace@17..18 " "
+    ImportItem@18..34
+      Ident@18..27 "Toolchain"
+      ColonColon@27..29 "::"
+      Ident@29..30 "C"
+      At@30..31 "@"
+      Name@31..34
+        Ident@31..34 "gcc"
+    Whitespace@34..35 " "
+    Ident@35..39 "from"
+    Whitespace@39..40 " "
+    ImportPath@40..43
+      Ident@40..43 "lib"

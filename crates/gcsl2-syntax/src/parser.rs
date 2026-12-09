@@ -1098,13 +1098,16 @@ impl Parser<'_> {
             K::Pound => self.with_properties(previous_end),
             K::Ident if self.defkind_at(0) => self.fn_def(FnMode::Kind),
             K::Ident if self.property_at(0) => self.property_decl(),
-            kind if kind.is_name() && self.kinded_def_at(0) => self.fn_def(FnMode::Kinded),
             K::Dot3 => self.spread(),
             K::LBracket if self.bracket_then_eq() => self.binding(),
             K::Dollar if self.computed_entry_follows() => self.binding(),
             kind if kind.is_name() && matches!(self.nth(1), K::Eq | K::Colon) => self.binding(),
             kind if kind.is_name() && self.dotted_declaration_follows(0) => self.binding(),
             kind if kind.is_name() && is_assignment_operator(self.nth(1)) => self.assignment(),
+            // After the forms above, which it never is, so that most
+            // statements that start with a name are not looked through for
+            // it.
+            kind if kind.is_name() && self.kinded_def_at(0) => self.fn_def(FnMode::Kinded),
             K::Plus => self.plus_statement(previous_end),
             _ => {
                 self.start(K::ExprStmt);
@@ -2626,6 +2629,15 @@ impl Parser<'_> {
             // The kind, then `@`.
             self.bump();
             self.bump();
+        } else if self.current().is_name()
+            && self.nth(1) == K::ColonColon
+            && self.nth(2).is_name()
+            && self.nth(3) == K::At
+        {
+            // A member of the enum a kind is keyed on, then `@`.
+            for _ in 0..4 {
+                self.bump();
+            }
         }
         self.import_name();
         if self.current() == K::ColonColon {

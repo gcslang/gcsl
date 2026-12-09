@@ -147,6 +147,9 @@ pub(crate) struct KindBody {
     pub(crate) param: Span,
     /// Whether calling the kind is ordered: its own `->`.
     pub(crate) ordered: bool,
+    /// For a kind keyed on an enum, the member the definition is of, which
+    /// its kind is given after its name.
+    pub(crate) member: Option<Ty>,
 }
 
 /// What a definition is: a function, a kind, or a definition written with
@@ -170,6 +173,12 @@ impl Def {
     /// The file it is written in.
     pub(crate) fn file(&self) -> gcsl2_diagnostics::FileId {
         self.file
+    }
+
+    /// Whether it is attached to a type of its name declared beside it: a
+    /// function the type's calls call, or a kind keyed on the enum.
+    pub(crate) fn is_attached(&self) -> bool {
+        self.attached
     }
 
     /// Whether it is a definition written with its kind.
@@ -689,9 +698,24 @@ impl Checker<'_> {
                         Some(crate::named::TypeBinding::Decl(_))
                     )
                 });
-            // A kind of a type's name is the kind keyed on that enum.
-            if form == DefForm::Kind && type_binding.is_some() {
-                self.not_built(def.syntax(), "kinds keyed on an enum");
+            // A kind of a type's name, declared beside it, is the kind keyed
+            // on that enum, attached to it as a function of a type's name
+            // is: its name stays the enum's.
+            if form == DefForm::Kind
+                && let Some(type_binding) = type_binding
+                && !matches!(
+                    &self.scopes.bindings[type_binding.0].ty_binding,
+                    Some(crate::named::TypeBinding::Decl(enumerated))
+                        if matches!(enumerated.kind, crate::ty::DefKind::Enum { .. })
+                )
+            {
+                self.report(
+                    Diagnostic::error(
+                        format!("a kind of a type's name is keyed on it, but {} is not an enum", quoted(&name)),
+                        name_span,
+                    )
+                    .with_note("a kind declared beside an enum, with its name, has a namespace of definitions for each of the enum's members"),
+                );
                 continue;
             }
             if let Some(type_binding) = type_binding {
@@ -768,18 +792,12 @@ impl Checker<'_> {
     }
 
     /// What `def`, a definition written with its kind, is, from its head:
-    /// the kind's name. A kind keyed on an enum's member is not built yet,
-    /// which is reported. `None` if it is not declared.
+    /// the kind's name, or the member of the enum a kind is keyed on, as
+    /// `Toolchain::C`. `None` if it is not declared.
     fn kinded_form(&mut self, def: &gcsl2_syntax::ast::KindedDef) -> Option<DefForm> {
-        match def.kind()? {
-            gcsl2_syntax::ast::KindHead::Name(name) => Some(DefForm::Kinded {
-                kind: name.text()?.into(),
-            }),
-            gcsl2_syntax::ast::KindHead::Member(_) => {
-                self.not_built(def.syntax(), "kinds keyed on an enum");
-                None
-            }
-        }
+        Some(DefForm::Kinded {
+            kind: def.kind()?.text()?.into(),
+        })
     }
 
     /// Declares `def`, a part of a dotted declaration, as `full`, its whole
@@ -1306,7 +1324,7 @@ impl Checker<'_> {
         if syntax.as_kind().is_some()
             && let Some(ty) = &checked_ty
         {
-            self.check_kind_shape(&syntax, ty);
+            self.check_kind_shape(id, &syntax, ty);
         }
         if owner.is_some() {
             self.scopes.scopes.pop();

@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/kinds.rs
+expression: "failure(\"type Version = distinct String\\ndefkind Version(_name: String, body: Thunk<Int>): Int { body() }\\n1\")"
+---
+error: a kind of a type's name is keyed on it, but `Version` is not an enum
+  ╭▸ input:2:9
+  │
+2 │ defkind Version(_name: String, body: Thunk<Int>): Int { body() }
+  │         ━━━━━━━
+  │
+  ╰ note: a kind declared beside an enum, with its name, has a namespace of definitions for each of the enum's members
