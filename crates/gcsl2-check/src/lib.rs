@@ -362,9 +362,16 @@ impl Declared {
         for (at, definition) in definitions.iter().enumerate() {
             place[definition.0] = at;
         }
+        let mut units: Vec<Option<Arc<[UnitId]>>> = vec![None; self.defs.len()];
+        let mut by_unit: HashMap<UnitId, Vec<Definition>> = HashMap::new();
         let mut edges = Vec::with_capacity(definitions.len());
         for definition in &definitions {
-            let found: Arc<[Definition]> = self.callees(*definition).into();
+            let (found, read) = self.callees_and_units(*definition);
+            let found: Arc<[Definition]> = found.into();
+            units[definition.0] = Some(read.into());
+            if let Some(unit) = self.defs[definition.0].unit() {
+                by_unit.entry(unit).or_default().push(*definition);
+            }
             edges.push(
                 found
                     .iter()
@@ -387,7 +394,54 @@ impl Declared {
                 groups.insert(*member, Arc::clone(&members));
             }
         }
-        self.graph = Some(Arc::new(CallGraph { callees, groups }));
+        self.graph = Some(Arc::new(CallGraph {
+            callees,
+            units,
+            by_unit,
+            reached: (0..self.units.len())
+                .map(|_| std::sync::OnceLock::new())
+                .collect(),
+            groups,
+        }));
+    }
+
+    /// The other units that checking unit `unit`'s statements may read a
+    /// field of: those the statements read ([`units_read`]), and those the
+    /// bodies of its definitions read, and of the definitions those call,
+    /// and so on. A run takes a unit's statements from their answer if one
+    /// of these is being checked: see `Checker::meets_checking`.
+    ///
+    /// [`units_read`]: Self::units_read
+    pub fn units_reached(&self, unit: UnitId) -> Arc<[UnitId]> {
+        let Some(graph) = self.graph.as_ref() else {
+            return self.units_read(unit).into();
+        };
+        match graph.reached.get(unit.index()) {
+            Some(cell) => Arc::clone(cell.get_or_init(|| self.find_units_reached(graph, unit))),
+            None => self.find_units_reached(graph, unit),
+        }
+    }
+
+    /// What [`units_reached`](Self::units_reached) gives, found.
+    fn find_units_reached(&self, graph: &CallGraph, unit: UnitId) -> Arc<[UnitId]> {
+        let mut found = self.units_read(unit);
+        let mut next: Vec<Definition> = graph.by_unit.get(&unit).cloned().unwrap_or_default();
+        let mut seen: std::collections::HashSet<Definition> = next.iter().copied().collect();
+        while let Some(definition) = next.pop() {
+            if let Some(Some(read)) = graph.units.get(definition.0) {
+                for &other in read.iter() {
+                    if other != unit && !found.contains(&other) {
+                        found.push(other);
+                    }
+                }
+            }
+            for &callee in self.callees_of(definition).iter() {
+                if seen.insert(callee) {
+                    next.push(callee);
+                }
+            }
+        }
+        found.into()
     }
 
     /// The other top-level definitions `definition` may use, as
@@ -1228,6 +1282,14 @@ struct CallGraph {
     /// Each definition's callees, by its place among the program's
     /// definitions: none for one of the library's.
     callees: Vec<Option<Arc<[Definition]>>>,
+    /// The units whose fields each definition's body may read, as its
+    /// callees are kept: see [`Declared::units_reached`].
+    units: Vec<Option<Arc<[UnitId]>>>,
+    /// Each unit's own top-level definitions.
+    by_unit: HashMap<UnitId, Vec<Definition>>,
+    /// What [`Declared::units_reached`] gives for each unit, by its index,
+    /// once asked.
+    reached: Vec<std::sync::OnceLock<Arc<[UnitId]>>>,
     /// The members of each group, by member.
     groups: HashMap<Definition, Arc<[Definition]>>,
 }
@@ -1946,6 +2008,7 @@ impl Checker<'_> {
             reached: Vec::new(),
             split_units: HashSet::new(),
             checking: Vec::new(),
+            deferred: Vec::new(),
             split_taken: HashSet::new(),
             group: Vec::new(),
             retabled: HashMap::new(),
@@ -2213,6 +2276,7 @@ impl Checker<'_> {
             reached: Vec::new(),
             split_units: HashSet::new(),
             checking: Vec::new(),
+            deferred: Vec::new(),
             split_taken: HashSet::new(),
             group: Vec::new(),
             retabled: HashMap::new(),
@@ -2740,6 +2804,10 @@ pub(crate) struct Checker<'a> {
     /// The units whose statements a computation that checks the program is
     /// checking in place, innermost last: see `Checker::meets_checking`.
     checking: Vec<UnitId>,
+    /// Definitions a unit's answer's computation checked, which the
+    /// program checks once no unit is being checked: see
+    /// `Checker::take_unit`.
+    deferred: Vec<function::DefId>,
     /// The statements of such units whose answers it took.
     split_taken: HashSet<(UnitId, usize)>,
     /// The definitions of the group an answering computation answers for,
