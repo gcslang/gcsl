@@ -303,6 +303,80 @@ fn a_full_library_trace_keeps_its_original_failure_and_steps() {
     insta::assert_snapshot!(render(&outcome.diagnostics, &sources, Color::Never));
 }
 
+/// A failure inside a list a library method made lazily is reported at the
+/// author's call of the method, the nearest the author wrote, not at the
+/// call that needed the list, though the method's call had returned
+/// before the list was read (the language design, section 13).
+#[test]
+fn a_failure_in_a_lazy_library_list_points_at_the_call_that_made_it() {
+    insta::assert_snapshot!(failure(r#"print([1, "a"].sort())"#));
+}
+
+/// The same, a list made by `sort` in each lazy item of a `map`.
+#[test]
+fn a_failure_in_a_lazy_library_list_made_inside_map_points_at_that_call() {
+    insta::assert_snapshot!(failure(r#"print([[2, 1], [1, "a"]].map(p => p.sort()))"#));
+}
+
+/// The same, in the test of a `filter`.
+#[test]
+fn a_failure_in_a_lazy_library_list_made_inside_filter_points_at_that_call() {
+    insta::assert_snapshot!(failure(
+        r#"print([[2, 1], [1, "a"]].filter(p => p.sort().len() > 0))"#
+    ));
+}
+
+/// The same, in a chain of lazy library calls, each reading the one
+/// before.
+#[test]
+fn a_failure_in_a_chain_of_lazy_library_calls_points_at_the_call_that_failed() {
+    insta::assert_snapshot!(failure(
+        r#"print([1, "a"].map(x => x).filter(_x => true).sort().take(1))"#
+    ));
+}
+
+/// The full trace of such a failure shows the library's steps, then the
+/// author's call that made the list, then what needed it.
+#[test]
+fn a_full_library_trace_of_a_lazy_library_list_shows_the_call_that_made_it() {
+    let mut sources = SourceMap::new();
+    let path = Path::new("/input.gcsls");
+    let host = MemoryHost::new().with_file(path, r#"print([1, "a"].sort())"#);
+    let outcome = run_file(
+        &mut sources,
+        Arc::new(host),
+        &Options::new().with_library_trace(),
+        path,
+    )
+    .unwrap();
+    assert!(!outcome.succeeded());
+    // Where each step is, in order, without the library's lines, which
+    // change as the library does.
+    let rendered = render(&outcome.diagnostics, &sources, Color::Never);
+    let places: Vec<&str> = rendered
+        .lines()
+        .filter_map(|line| line.split_once("╭▸ ").map(|(_, place)| place))
+        .map(|place| place.split(':').next().unwrap_or(place))
+        .collect();
+    let at = |line: &str| rendered.lines().any(|shown| shown.ends_with(line));
+    assert_eq!(
+        places,
+        [
+            "<prelude/iterable.gcsl>",
+            "<prelude/iterable.gcsl>",
+            "/input.gcsls",
+            "<prelude/print.gcsl>",
+            "<prelude/print.gcsl>",
+            "/input.gcsls",
+        ],
+        "{rendered}"
+    );
+    assert!(
+        at("╭▸ /input.gcsls:1:7") && at("╭▸ /input.gcsls:1:1"),
+        "{rendered}"
+    );
+}
+
 #[test]
 fn debug_writes_once_from_unordered_code_and_passes_its_value_through() {
     insta::assert_snapshot!(printed(r#"fn traced(n: Int): Int { debug(n, label = "n") }

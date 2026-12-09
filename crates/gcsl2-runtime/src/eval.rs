@@ -109,7 +109,9 @@ use crate::ir::{
     OpId, Program, Slot, SlotRef, TypeTest,
 };
 use crate::key::{Key, KeyFilter};
-use crate::lazy::{Activation, Code, Context, Env, Lazy, RunId, State, capture, catcher, within};
+use crate::lazy::{
+    Activation, Code, Context, Env, Lazy, RunId, State, capture, catcher, entered_outside, within,
+};
 use crate::operation::{
     CallId, CallKey, Given, LazyValue, Line, Need, Pending, RawAnswer, RawCall, RawDemand, Settle,
 };
@@ -1331,7 +1333,16 @@ impl<'p> Machine<'p> {
                 // A value of a cycle fails as itself, and its failure goes
                 // on from it: see [`Machine::cycle`].
                 Task::Fill { lazy, need, .. } => {
+                    // A value the library made in a call from the author's
+                    // code, needed outside it, failed in that call.
+                    let made = match self.tasks.last() {
+                        Some(Task::Restore(needing)) => entered_outside(lazy.context(), needing),
+                        _ => None,
+                    };
                     let waited = lazy.fail(&mut error, |error| {
+                        if let Some(call) = made {
+                            record(error, call);
+                        }
                         if let Some(span) = need {
                             record(error, TraceStep::Value(span));
                         }
@@ -2356,6 +2367,14 @@ impl<'p> Machine<'p> {
         let program = self.program;
         let body = program.body(function.body());
         let (fragment, body_id) = function.body();
+        // A call of the library from the author's code runs in a context
+        // of its own, which the values it makes hold: see
+        // `Activation::entering`.
+        if let Some(call) = program.library_entered(span, function.body()) {
+            let outer = self.context.clone();
+            self.context = Some(Activation::entering(outer.clone(), call));
+            self.tasks.push(Task::Restore(outer));
+        }
         let (_, env) = run(
             program,
             fragment,

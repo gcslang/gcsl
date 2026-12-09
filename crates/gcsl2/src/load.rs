@@ -116,6 +116,11 @@ struct Loader<'a> {
     /// names, found where its imports are: what decides which of the
     /// library's files a program loads ([`Loader::load_prelude`]).
     reads: HashMap<UnitId, HashSet<Arc<str>>>,
+    /// The prelude's files that import nothing, which are not walked for
+    /// imports: what they read is known already
+    /// ([`gcsl2_check::PreludeNames`]), and decides nothing once the
+    /// prelude is loaded.
+    unwalked: HashSet<FileId>,
     /// Whether the program loads every file of the prelude, whatever it
     /// reads: for tools, which offer every name the prelude declares.
     whole_prelude: bool,
@@ -332,6 +337,7 @@ impl<'a> Loader<'a> {
             preludes: HashMap::new(),
             standard: HashMap::new(),
             reads: HashMap::new(),
+            unwalked: HashSet::new(),
             whole_prelude: false,
             info: Vec::new(),
             pending: Vec::new(),
@@ -445,7 +451,7 @@ impl<'a> Loader<'a> {
         let library = library_names();
         let mut wanted: Vec<bool> = library
             .iter()
-            .map(|file| self.whole_prelude || file.has_impl)
+            .map(|file| self.whole_prelude || file.names.declares_impl)
             .collect();
         loop {
             let mut more = false;
@@ -459,7 +465,7 @@ impl<'a> Loader<'a> {
                         .any(|name| public.contains(name) && !self.declares_above(unit, name))
                 });
                 let by_library = library.iter().zip(&wanted).any(|(file, wanted)| {
-                    *wanted && file.reads.iter().any(|name| public.contains(name))
+                    *wanted && file.names.reads.iter().any(|name| public.contains(*name))
                 });
                 if by_units || by_library {
                     wanted[index] = true;
@@ -470,18 +476,21 @@ impl<'a> Loader<'a> {
                 break;
             }
         }
-        let mut sources = vec![Source::Language];
+        let mut sources = vec![(Source::Language, gcsl2_check::PRELUDE_FILE.names)];
         sources.extend(
             library
                 .iter()
                 .zip(&wanted)
                 .filter(|(_, wanted)| **wanted)
-                .map(|(file, _)| Source::PreludeFile(file.name)),
+                .map(|(file, _)| (Source::PreludeFile(file.name), file.names)),
         );
         let files: Vec<UnitFile> = sources
             .iter()
-            .map(|source| {
+            .map(|(source, names)| {
                 let file = self.front.env().file(source);
+                if !names.imports {
+                    self.unwalked.insert(file);
+                }
                 UnitFile {
                     file,
                     parse: (*self.front.ask(&Parsed(file))).clone(),
@@ -702,13 +711,11 @@ impl<'a> Loader<'a> {
         let mut reads = self.reads.remove(&unit).unwrap_or_default();
         // Only names the prelude's library declares can decide anything.
         let library = library_declared();
-        // The language's own file of the prelude imports nothing, and what
-        // it reads decides nothing: not walked, which would cost a walk of
-        // its whole text in every process.
-        let skip = (self.modules.prelude() == Some(unit))
-            .then(|| self.front.env().file(&Source::Language));
         for (file, file_path) in files {
-            if Some(file.file) == skip {
+            // A file of the prelude that imports nothing: what it reads
+            // decides nothing, and walking it would cost a walk of its
+            // whole text in every process.
+            if self.unwalked.contains(&file.file) {
                 continue;
             }
             let imports: Vec<Import> = file
@@ -882,48 +889,32 @@ fn library_declared() -> &'static HashSet<Arc<str>> {
 /// program loads it.
 struct LibraryFile {
     name: &'static str,
-    /// The names it declares publicly.
+    /// The names it declares publicly, to look in.
     public: HashSet<Arc<str>>,
-    /// The names it reads.
-    reads: HashSet<Arc<str>>,
-    /// Whether it declares an `impl`, whose methods a program can use
-    /// without naming anything the file declares, so that it is always
-    /// loaded.
-    has_impl: bool,
+    /// What it declares and reads, as found when `gcsl2` was built. A file
+    /// that declares an `impl`, whose methods a program can use without
+    /// naming anything the file declares, is always loaded.
+    names: gcsl2_check::PreludeNames,
 }
 
 /// For each file of the prelude's library, what decides whether a program
-/// loads it, found once in each process from its tree: see
+/// loads it, as found from its tree when `gcsl2` was built, so that no
+/// process parses or walks the library to decide: see
 /// [`Loader::load_prelude`].
 fn library_names() -> &'static [LibraryFile] {
     static NAMES: std::sync::OnceLock<Vec<LibraryFile>> = std::sync::OnceLock::new();
     NAMES.get_or_init(|| {
         gcsl2_check::PRELUDE_LIBRARY
             .iter()
-            .map(|prelude| {
-                let file = FileId::from_index(u32::MAX);
-                let parse = prelude.parse(file);
-                let declared = gcsl2_check::prelude_declarations(&[(file, &parse)]);
-                let public = declared.public_names().cloned().collect();
-                let reads = parse
-                    .syntax()
-                    .descendants()
-                    .filter(|node| node.kind() == SyntaxKind::NameRef)
-                    .filter_map(|node| {
-                        let token = node.first_token()?;
-                        name::text(token.kind(), token.text()).ok().map(Arc::from)
-                    })
-                    .collect();
-                let has_impl = parse
-                    .syntax()
-                    .children()
-                    .any(|node| node.kind() == SyntaxKind::ImplDecl);
-                LibraryFile {
-                    name: prelude.name,
-                    public,
-                    reads,
-                    has_impl,
-                }
+            .map(|prelude| LibraryFile {
+                name: prelude.name,
+                public: prelude
+                    .names
+                    .public
+                    .iter()
+                    .map(|&name| name.into())
+                    .collect(),
+                names: prelude.names,
             })
             .collect()
     })

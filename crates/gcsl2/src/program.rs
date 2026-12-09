@@ -370,6 +370,9 @@ impl Program {
         {
             let types = host_types(&checked, &bindings);
             let operations = bind_operations(&mut checked, &bindings, &mut ir, &types);
+            // So that a failure in the library is reported at the author's
+            // call it arose in, even once the call has returned.
+            ir.set_library_files(&library_files);
             let ir = Arc::new(ir);
             if !checked.diagnostics.iter().any(Diagnostic::is_error) {
                 program = Some(Self(Arc::new_cyclic(|this| {

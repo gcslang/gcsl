@@ -1831,9 +1831,83 @@ pub struct Program {
     /// A body whose one input is an error, and whose entry gives its
     /// message.
     message: Option<(FragmentId, BodyId)>,
+    /// What is the library's code: see [`Program::set_library_files`].
+    library: Library,
+}
+
+/// What of a program is the library's code, which a failure is not
+/// reported in: its files, by number, and its bodies, by fragment.
+#[derive(Clone, Debug, Default)]
+struct Library {
+    files: Vec<bool>,
+    bodies: Vec<Box<[bool]>>,
 }
 
 impl Program {
+    /// Records that the files `files` are the library's, the prelude's and
+    /// the standard modules', whose failures are reported at the author's
+    /// call they arose in (the language design, section 13): so that a
+    /// call of the library from any other file is remembered by the values
+    /// the library makes in it, for when one fails after the call has
+    /// returned. A body is the library's if its entry is in one of them.
+    pub fn set_library_files(&mut self, files: &[gcsl2_diagnostics::FileId]) {
+        let mut library = Library::default();
+        for file in files {
+            let index = file.index() as usize;
+            if library.files.len() <= index {
+                library.files.resize(index + 1, false);
+            }
+            library.files[index] = true;
+        }
+        let in_library = |span: Span| {
+            library
+                .files
+                .get(span.file.index() as usize)
+                .copied()
+                .unwrap_or(false)
+        };
+        library.bodies = self
+            .fragments
+            .iter()
+            .map(|fragment| {
+                fragment
+                    .bodies
+                    .iter()
+                    .map(|body| {
+                        body.entry_node()
+                            .is_some_and(|node| in_library(fragment.node(node).span))
+                    })
+                    .collect()
+            })
+            .collect();
+        self.library = library;
+    }
+
+    /// The call at `place` of the body `callee`, which the code makes there,
+    /// if it is a call of the library from the author's code: one whose
+    /// place is in no file of the library, of a body of the library's. See
+    /// [`Program::set_library_files`].
+    pub(crate) fn library_entered(
+        &self,
+        place: Span,
+        (fragment, body): (FragmentId, BodyId),
+    ) -> Option<crate::TraceStep> {
+        let library = &self.library;
+        let callee = library
+            .bodies
+            .get(fragment.index())
+            .and_then(|bodies| bodies.get(body.index()))
+            .copied()?;
+        let author = !library
+            .files
+            .get(place.file.index() as usize)
+            .copied()
+            .unwrap_or(false);
+        (callee && author).then(|| match self.body((fragment, body)).definition() {
+            Some(definition) => crate::TraceStep::DefinedCall { place, definition },
+            None => crate::TraceStep::Call(place),
+        })
+    }
     /// Records the bundled debug operation, which is a pass-through
     /// when used with the host that answers nothing.
     pub fn set_pure_operation(&mut self, index: usize) {
@@ -3171,6 +3245,7 @@ impl ProgramBuilder {
             pure_operation: None,
             error_family: self.error_family,
             message,
+            library: Library::default(),
         }
     }
 

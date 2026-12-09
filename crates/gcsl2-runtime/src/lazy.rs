@@ -75,14 +75,16 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use gcsl2_diagnostics::Span;
 
-use crate::error::EvalError;
+use crate::error::{EvalError, TraceStep};
 use crate::identity::Hash;
 use crate::ir::{BodyId, Coercion, FragmentId, OpId, Program, Slot, SlotRef};
 use crate::operation::{LazyValue, Need};
 use crate::value::{Function, Value};
 
 /// A run of a `try`'s body: where failures in the code it runs go while
-/// it is running.
+/// it is running. Or a run of a call of the library from the author's
+/// code, which catches nothing, and is where the values the library makes
+/// in it were made: see [`Activation::entering`].
 #[derive(Debug)]
 pub(crate) struct Activation {
     /// The context the `try` itself ran in.
@@ -92,6 +94,9 @@ pub(crate) struct Activation {
     /// The steps of ordered code it catches the failures of that were set
     /// aside, which it waits for before it finishes.
     steps: Steps,
+    /// The call of the library from the author's code it is a run of, if
+    /// it is one.
+    entered: Option<TraceStep>,
 }
 
 /// Steps of ordered code set aside while an ordered call in each was
@@ -152,6 +157,22 @@ impl Activation {
             parent,
             active: AtomicBool::new(true),
             steps: Steps::default(),
+            entered: None,
+        })
+    }
+
+    /// A run of `call`, a call of the library made in the author's code,
+    /// that the code running in `parent` starts. It catches nothing, so a
+    /// failure goes past it as if it were not there; but a value the
+    /// library makes in it holds it, so that where the library made a
+    /// value is known when the value fails after the call has returned:
+    /// see [`entered_outside`].
+    pub(crate) fn entering(parent: Context, call: TraceStep) -> Arc<Self> {
+        Arc::new(Self {
+            parent,
+            active: AtomicBool::new(false),
+            steps: Steps::default(),
+            entered: Some(call),
         })
     }
 
@@ -183,6 +204,25 @@ pub(crate) fn catcher(context: &Context) -> Option<&Arc<Activation>> {
     while let Some(activation) = context {
         if activation.is_active() {
             return Some(activation);
+        }
+        context = activation.parent.as_ref();
+    }
+    None
+}
+
+/// The call of the library from the author's code in which a value made in
+/// `made` was made, the innermost, if the code running in `needing`,
+/// which needs the value, is not inside that call: a step of the trace of
+/// the value's failure, which the call's own step is not, since the call
+/// returned before the value was computed. A failure in the library is
+/// reported at the author's call it arose in (the language design,
+/// section 13), and a value the library makes lazily, as a list `sort`
+/// gives, is computed once its call has returned.
+pub(crate) fn entered_outside(made: &Context, needing: &Context) -> Option<TraceStep> {
+    let mut context = made.as_ref();
+    while let Some(activation) = context {
+        if let Some(call) = activation.entered {
+            return (!within(needing, activation)).then_some(call);
         }
         context = activation.parent.as_ref();
     }

@@ -232,6 +232,24 @@ pub(crate) struct MethodIndex {
     fitting_any: Vec<usize>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Whether [`Checker::report_conflicts`] compares two `impl`s of the
+    /// language's prelude, as a test does on this thread, to show that none
+    /// conflict.
+    pub(crate) static COMPARE_PRELUDE_IMPLS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Whether two `impl`s of the language's prelude are compared for
+/// conflicts: only by a test.
+fn compare_prelude_impls() -> bool {
+    #[cfg(test)]
+    return COMPARE_PRELUDE_IMPLS.get();
+    #[cfg(not(test))]
+    false
+}
+
 /// `lists` merged into one list of places, in order, each once.
 fn merged<'a>(lists: impl IntoIterator<Item = &'a Vec<usize>>) -> Vec<usize> {
     let mut places: Vec<usize> = lists.into_iter().flatten().copied().collect();
@@ -1561,6 +1579,14 @@ impl Checker<'_> {
             };
             for earlier in earlier_ones {
                 let (a, b) = (&self.impls[earlier], &self.impls[later]);
+                // Two of the language's prelude are the same in every
+                // program, and do not conflict: a test compares them
+                // (`the_prelude_s_impls_do_not_conflict`). Not comparing
+                // them keeps what a process pays for its prelude from
+                // growing with the square of its `impl`s.
+                if a.prelude && b.prelude && !compare_prelude_impls() {
+                    continue;
+                }
                 if !a.kind.is_written() || !b.kind.is_written() {
                     continue;
                 }

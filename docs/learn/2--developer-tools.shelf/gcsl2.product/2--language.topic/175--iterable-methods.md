@@ -48,7 +48,11 @@ Naturals{ 0 }.map(n => n * n).take(4)    # [0, 1, 4, 9]
 A `count` below zero counts as zero. `unique` compares keys with `==`, so a
 type's own [`Equatable`](~gcsl2/language/traits-and-methods#the-languages-behaviors)
 decides which are equal. `by` is a key function, and can be given first by
-position: `names.unique(n => n.lower())`.
+position: `names.unique(n => n.lower())`. `unique` finds each key among
+those it has kept as an object finds a key, so its time grows only a
+little faster than the list's length. A key that holds a range, a callable or
+a type cannot be an object's key, so such keys are compared with each
+other one by one.
 
 ## Asking about the items
 

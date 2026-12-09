@@ -174,6 +174,43 @@ pub struct KeyFilter {
     pub tests: Vec<Option<Vec<TypeTest>>>,
 }
 
+/// Whether `value`, computed in full, can be a key: whether it holds no
+/// range, callable or type anywhere, which `==` compares as no key can be
+/// (two ranges are never equal, a callable is equal to itself, and a type
+/// to the same type). A marked value is looked inside, its payload, not
+/// what its type's `equalBy()` gives. A value that cannot be a key is
+/// never equal to one that can, which `==` makes sure of: a range,
+/// callable or type is equal only to another of its own kind.
+pub(crate) fn can_be_key(value: &Value) -> bool {
+    let mut work = vec![value.clone()];
+    while let Some(value) = work.pop() {
+        match value {
+            Value::Range(_) | Value::Function(_) | Value::Type(_) => return false,
+            Value::List(list) => {
+                let items = list.finished().unwrap_or(list.known());
+                work.extend(items.iter().map(|item| item.value().unwrap_or(Value::None)));
+            }
+            Value::Object(object) => {
+                work.extend(
+                    object
+                        .fields()
+                        .iter()
+                        .map(|field| field.value().unwrap_or(Value::None)),
+                );
+            }
+            Value::Marked(marked) => work.push(marked.value.clone()),
+            Value::Int(_)
+            | Value::Float(_)
+            | Value::Bool(_)
+            | Value::None
+            | Value::String(_)
+            | Value::Bytes(_)
+            | Value::Extern(_) => {}
+        }
+    }
+    true
+}
+
 /// The canonical encoding of `value`, computed in full: equal values, and
 /// only those, encode the same.
 fn encode(value: &Value) -> Vec<u8> {
