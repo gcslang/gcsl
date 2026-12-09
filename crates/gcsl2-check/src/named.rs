@@ -1217,7 +1217,7 @@ impl Checker<'_> {
 
     /// The binding `name` refers to as a type, following an import of a
     /// name to what it imports.
-    fn type_lookup(&mut self, name: &str) -> Option<BindingId> {
+    pub(crate) fn type_lookup(&mut self, name: &str) -> Option<BindingId> {
         let found = self.scopes.lookup(name);
         let (id, _) = self.host_prelude_lookup(name, found, false)?;
         match self.imported.get(&id).cloned() {

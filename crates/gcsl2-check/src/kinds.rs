@@ -51,21 +51,38 @@ impl Checker<'_> {
         };
         let head = syntax.as_kinded()?.kind()?;
         let span = self.span(head.syntax());
-        let kind = self.kind_named(&name, span)?;
+        // A kind keyed on an enum is named by a member of it, which its
+        // definition is of.
+        let (kind, member) = match &head {
+            KindHead::Name(_) => (self.kind_named(&name, span)?, None),
+            KindHead::Member(path) => {
+                let member = self.path_type(path, true)?;
+                let family = path.segments().first()?.text()?;
+                (self.keyed_kind(&family, span)?, Some(member))
+            }
+        };
         let (_, ty) = self.ensure_checked(kind, Some(span))?;
         // A kind of the wrong shape is reported where it is declared.
         let Ty::Function(body) = ty.params.last()?.ty.unfold().clone() else {
             return None;
         };
-        if !body.params.is_empty() {
+        if !body.params.is_empty() || ty.params.len() != 2 + usize::from(member.is_some()) {
             return None;
         }
         // Its type parameters are found from each definition's body, so
-        // what the body must give is what they can be.
+        // what the body must give is what they can be; a keyed kind's
+        // first is the member.
         let bounds: HashMap<DeclId, Ty> = ty
             .type_params
             .iter()
-            .map(|var| (var.id().clone(), var.bound()))
+            .enumerate()
+            .map(|(index, var)| {
+                let ty = match &member {
+                    Some(member) if index == 0 => member.clone(),
+                    _ => var.bound(),
+                };
+                (var.id().clone(), ty)
+            })
             .collect();
         let gives = body.result.substitute(&bounds);
         let file = self.defs[kind.0].file();
@@ -80,9 +97,31 @@ impl Checker<'_> {
             gives,
             param,
             ordered: ty.ordered,
+            member,
         });
         self.defs[id.0].kind = Some(found.clone());
         Some(found)
+    }
+
+    /// The kind keyed on the enum named `family`, at `span`: the `defkind`
+    /// of its name declared beside it. `None`, having reported it, if it
+    /// has none.
+    fn keyed_kind(&mut self, family: &str, span: Span) -> Option<DefId> {
+        let id = self.type_lookup(family)?;
+        let attached = self.scopes.bindings[id.0]
+            .attached
+            .filter(|def| self.defs[def.0].form == DefForm::Kind);
+        if attached.is_none() {
+            let shown = quoted(family);
+            self.report(
+                Diagnostic::error(format!("no kind is keyed on {shown}"), span).with_note(format!(
+                    "a kind keyed on an enum is declared beside it, with its name, as in `defkind {}<T: {}>(name: String, member: Type<T>, body: Thunk<…>)`",
+                    name::display(family),
+                    name::display(family)
+                )),
+            );
+        }
+        attached
     }
 
     /// The kind named `name`, written at `span`: the definition of a
@@ -120,6 +159,22 @@ impl Checker<'_> {
         }
         match self.scopes.bindings[id.0].def {
             Some(def) if self.defs[def.0].form == DefForm::Kind => Some(def),
+            _ if self.scopes.bindings[id.0]
+                .attached
+                .is_some_and(|def| self.defs[def.0].form == DefForm::Kind) =>
+            {
+                let shown = name::display(name);
+                self.report(
+                    Diagnostic::error(
+                        format!("the kind {} is keyed on an enum, so a definition of it names a member", quoted(name)),
+                        span,
+                    )
+                    .with_note(format!(
+                        "each member has definitions of its own, written as in `{shown}::Member gcc() {{ … }}`"
+                    )),
+                );
+                None
+            }
             _ => {
                 self.not_a_kind(name, found, span);
                 None
@@ -243,11 +298,12 @@ impl Checker<'_> {
         );
     }
 
-    /// Checks that `syntax`, a `defkind`, of type `ty`, takes what a kind
-    /// takes: a definition's name, a `String`, and its body, a callable of
-    /// no arguments; or, keyed on an enum, the member between them, which
-    /// is not built yet.
-    pub(crate) fn check_kind_shape(&mut self, syntax: &FnDef, ty: &FnTy) {
+    /// Checks that `syntax`, the `defkind` of definition `id`, of type
+    /// `ty`, takes what a kind takes: a definition's name, a `String`, and
+    /// its body, a callable of no arguments; and, for a kind keyed on an
+    /// enum, the member between them, of type `Type<T>`, where `T` is its
+    /// first type parameter, bounded by the enum.
+    pub(crate) fn check_kind_shape(&mut self, id: DefId, syntax: &FnDef, ty: &FnTy) {
         let written: Vec<_> = syntax
             .params()
             .map(|params| params.params().collect())
@@ -258,19 +314,45 @@ impl Checker<'_> {
                 |param| checker.span(param.syntax()),
             )
         };
-        if ty.params.len() == 3 && matches!(ty.params[1].ty.unfold(), Ty::Type(_)) {
-            self.not_built(syntax.syntax(), "kinds keyed on an enum");
+        let keyed = self.defs[id.0].is_attached();
+        let takes_member = ty.params.len() == 3 && matches!(ty.params[1].ty.unfold(), Ty::Type(_));
+        let wanted = if keyed { 3 } else { 2 };
+        if takes_member && !keyed {
+            let span = at(self, 1);
+            self.report(
+                Diagnostic::error(
+                    "a kind takes a member only when it is keyed on an enum",
+                    span,
+                )
+                .with_note("a kind keyed on an enum is declared beside it, with its name, as in `defkind Toolchain<T: Toolchain>(name: String, member: Type<T>, body: Thunk<…>)`"),
+            );
             return;
         }
-        if ty.params.len() != 2 {
+        if ty.params.len() != wanted {
             let span = syntax.params().map_or_else(
                 || self.span(syntax.syntax()),
                 |params| self.span(params.syntax()),
             );
+            let (takes, written) = if keyed {
+                (
+                    "a definition's name, its member and its body",
+                    "`defkind Toolchain<T: Toolchain>(name: String, member: Type<T>, body: Thunk<…>)`",
+                )
+            } else {
+                (
+                    "a definition's name and its body",
+                    "`defkind test<R>(name: String, body: () -> R)`",
+                )
+            };
             self.report(
                 Diagnostic::error(
                     format!(
-                        "a kind takes a definition's name and its body, but this takes {}",
+                        "{} takes {takes}, but this takes {}",
+                        if keyed {
+                            "a kind keyed on an enum"
+                        } else {
+                            "a kind"
+                        },
                         match ty.params.len() {
                             0 => "nothing".to_owned(),
                             1 => "1 parameter".to_owned(),
@@ -279,14 +361,17 @@ impl Checker<'_> {
                     ),
                     span,
                 )
-                .with_note("a kind is written `defkind test<R>(name: String, body: () -> R)`")
+                .with_note(format!("a kind is written {written}"))
                 .with_note(
                     "what a definition says to its kind beyond its body is said with properties",
                 ),
             );
             return;
         }
-        let (name, body) = (&ty.params[0], &ty.params[1]);
+        if keyed {
+            self.check_member_param(syntax, ty, at(self, 1));
+        }
+        let (name, body) = (&ty.params[0], &ty.params[wanted - 1]);
         if name.ty != Ty::String || name.default || name.rest {
             let span = at(self, 0);
             self.report(
@@ -300,7 +385,7 @@ impl Checker<'_> {
         let callable =
             matches!(body.ty.unfold(), Ty::Function(function) if function.params.is_empty());
         if !callable || body.default || body.rest {
-            let span = at(self, 1);
+            let span = at(self, wanted - 1);
             self.report(
                 Diagnostic::error(
                     "a kind's last parameter is the definition's body, a callable that takes no arguments",
@@ -309,6 +394,46 @@ impl Checker<'_> {
                 .with_note("write its type `() -> R` for a kind whose definitions can be ordered, or `Thunk<R>` for one whose definitions are unordered"),
             );
         }
+    }
+
+    /// Checks that the second parameter of `syntax`, a kind keyed on the
+    /// enum of its name, of type `ty`, written at `at`, is its member:
+    /// `Type<T>`, where `T` is the kind's first type parameter, bounded by
+    /// the enum, so that each definition's member gives `T`.
+    fn check_member_param(&mut self, syntax: &FnDef, ty: &FnTy, at: Span) {
+        let enumerated = syntax
+            .name()
+            .and_then(|name| name.text())
+            .and_then(|name| self.type_lookup(&name))
+            .and_then(|id| match &self.scopes.bindings[id.0].ty_binding {
+                Some(crate::named::TypeBinding::Decl(def)) => Some(def.clone()),
+                _ => None,
+            });
+        let first = ty.type_params.first();
+        let member_of_first = matches!(
+            ty.params[1].ty.unfold(),
+            Ty::Type(inner) if matches!(&**inner, Ty::Var(var) if first.is_some_and(|first| first.id() == var.id()))
+        );
+        let bounded = first.is_some_and(|first| {
+            matches!(first.bound(), Ty::Named(named)
+                if enumerated.as_ref().is_some_and(|def| def.id() == named.def.id()))
+        });
+        if member_of_first && bounded {
+            return;
+        }
+        let family = syntax.name().and_then(|name| name.text()).map_or_else(
+            || "Toolchain".to_owned(),
+            |name| name::display(&name).into_owned(),
+        );
+        self.report(
+            Diagnostic::error(
+                "a kind keyed on an enum takes its definition's member as `Type<T>`, where `T` is its first type parameter, bounded by the enum",
+                at,
+            )
+            .with_note(format!(
+                "it is written `defkind {family}<T: {family}>(name: String, member: Type<T>, body: …)`, so that each definition's body is checked for its own member"
+            )),
+        );
     }
 
     /// The body of definition `id`, `syntax`, of a kind, at `span`: a call
@@ -323,12 +448,21 @@ impl Checker<'_> {
     /// parameter takes. Its kind is generic in what the body gives, which
     /// the call finds from the body's type, as for any generic call.
     pub(crate) fn kinded_call(&mut self, id: DefId, syntax: &FnDef, span: Span) -> Typed {
-        let (Some(kind), Some(block), Some(KindHead::Name(head))) = (
+        let (Some(kind), Some(block), Some(head)) = (
             self.defs[id.0].kind.clone(),
             syntax.body(),
             syntax.as_kinded().and_then(|kinded| kinded.kind()),
         ) else {
             return Typed::ERROR;
+        };
+        // A kind keyed on an enum is named by the enum's name, which calls
+        // the kind attached to it.
+        let head = match head {
+            KindHead::Name(head) => head,
+            KindHead::Member(path) => match path.segments().into_iter().next() {
+                Some(family) => family,
+                None => return Typed::ERROR,
+            },
         };
         // The kind, read as a callee is, so that a generic one can be.
         let head_span = self.span(head.syntax());
@@ -343,15 +477,29 @@ impl Checker<'_> {
             .text()
             .and_then(|text| self.scopes.lookup(&text))
             .map(|(binding, _)| binding);
-        if let Some(def) = callee_binding.and_then(|binding| self.scopes.bindings[binding.0].def) {
+        if let Some(def) = callee_binding.and_then(|binding| {
+            let info = &self.scopes.bindings[binding.0];
+            info.def.or(info.attached)
+        }) {
             self.note_def_call(def);
         }
 
-        // The definition's name, as its kind is given it.
+        // The definition's name, as its kind is given it, and, for a kind
+        // keyed on an enum, its member.
         let Some(name) = syntax.as_kinded().and_then(|kinded| kinded.full_name()) else {
             return Typed::ERROR;
         };
         let name_node = self.add(NodeKind::Const(Value::String(name.into())), span);
+        let member = match &kind.member {
+            Some(member) => {
+                let typed = self.type_value(member, span);
+                let Some(node) = typed.node else {
+                    return Typed::ERROR;
+                };
+                Some((node, Ty::Type(Arc::new(member.clone()))))
+            }
+            None => None,
+        };
 
         // Its body, a callable of no arguments.
         let block_span = self.span(block.syntax());
@@ -401,12 +549,15 @@ impl Checker<'_> {
                 span,
             );
         }
+        // A keyed kind's first type parameter is the member.
         let map: HashMap<DeclId, Ty> = kind_ty
             .type_params
             .iter()
-            .map(|var| {
-                let ty = match found.remove(var.id()) {
-                    Some(candidates) if !candidates.is_empty() => {
+            .enumerate()
+            .map(|(index, var)| {
+                let ty = match (index, &kind.member, found.remove(var.id())) {
+                    (0, Some(member), _) => member.clone(),
+                    (_, _, Some(candidates)) if !candidates.is_empty() => {
                         Ty::union(candidates.into_iter().map(|(ty, _)| ty))
                     }
                     _ => var.bound(),
@@ -415,15 +566,19 @@ impl Checker<'_> {
             })
             .collect();
         let function = crate::infer::instance(&kind_ty, &map);
-        let given = [GivenArg::Value(Ty::String), GivenArg::Value(body_given)];
+        let mut given = vec![GivenArg::Value(Ty::String)];
+        given.extend(member.iter().map(|(_, ty)| GivenArg::Value(ty.clone())));
+        given.push(GivenArg::Value(body_given));
         let throws = self.call_throws(&function, &given, callee_binding);
         let stepped = self.call_ordered(&function, &given, false, span);
         let name_slot = self.slot(name_node);
         let body_slot = self.slot(body_node);
-        let args = vec![
-            Some(self.slot_ref(name_slot)),
-            Some(self.slot_ref(body_slot)),
-        ];
+        let mut args = vec![Some(self.slot_ref(name_slot))];
+        if let Some((node, _)) = member {
+            let slot = self.slot(node);
+            args.push(Some(self.slot_ref(slot)));
+        }
+        args.push(Some(self.slot_ref(body_slot)));
         let node = self.add(
             NodeKind::Call {
                 callee: callee_node,
@@ -458,13 +613,9 @@ impl Checker<'_> {
             );
             return Typed::ERROR;
         }
-        let Some(head) = expr.kind() else {
-            return Typed::ERROR;
-        };
-        let KindHead::Name(kind) = &head else {
-            return self.not_built(expr.syntax(), "kinds keyed on an enum");
-        };
-        let Some(kind) = kind.text() else {
+        // A kind's name, or a member of the enum a kind is keyed on, whose
+        // definitions are its own.
+        let Some(kind) = expr.kind().and_then(|head| head.text()) else {
             return Typed::ERROR;
         };
         let key = kinded_key(&kind, &name);

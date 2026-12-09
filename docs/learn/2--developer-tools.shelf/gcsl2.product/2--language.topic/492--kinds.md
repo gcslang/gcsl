@@ -134,12 +134,52 @@ A definition's body must give what its kind's body parameter gives. With
 `body: Thunk<List<File>>`, a definition that gives a `String` is an error
 at the definition.
 
+## Kinds keyed on an enum
+
+A kind can be keyed on an enum, so that each member of the enum has
+definitions of its own. The kind is declared beside the enum, in the
+enum's directory, with the enum's name. It takes the member between the
+name and the body, as `Type<T>`, where `T` is its first type parameter,
+bounded by the enum:
+
+```gcsl
+type Toolchain = enum { [String]: String }
+type Toolchain::C = { cc: String }
+type Toolchain::Rust = { rustc: String }
+
+type Def<T> = { version: Int; tool: T }
+
+type Built = { name: String; member: Type<Toolchain>; version: Int }
+
+defkind Toolchain<T: Toolchain>(name: String, member: Type<T>, body: Thunk<Def<T>>): Built {
+    { name = name; member = member; version = body().version }
+}
+
+Toolchain::C gcc() { { version = 13; tool = Toolchain::C{ cc = "gcc" } } }
+Toolchain::Rust stable() { { version = 1; tool = Toolchain::Rust{ rustc = "rustc" } } }
+
+Toolchain::C@gcc()       # { name = "gcc"; member = Toolchain::C; version = 13 }
+Toolchain::Rust@stable() # { name = "stable"; member = Toolchain::Rust; version = 1 }
+```
+
+A definition names the member in its head, and the member is the kind's
+`T`, so each body is checked for its own member: `Toolchain::C gcc()`
+must give a `Def<Toolchain::C>`. Each member's definitions are its own,
+so `Toolchain::C@gcc` and `Toolchain::Rust@gcc` can both be declared. A
+member declared in another directory, where the enum is imported, has
+definitions there too.
+
+The kind is attached to the enum as a function of a type's name is:
+calling `Toolchain(…)` calls the kind. A definition written with the
+enum's name alone, `Toolchain gcc()`, is an error: it names a member.
+
 ## Kinds across directories
 
 A kind is imported as any name is, and keeps its name: `import test from
 lib` lets a file define tests, and `import test as check from lib` is an
 error. A definition of a kind is imported by its kinded name, `import
-test@boots from lib`, which can't be renamed either. An `export` shares a
+test@boots from lib` or `import Toolchain::C@gcc from lib`, which can't
+be renamed either. An `export` shares a
 definition of a kind as a name, never as a field of its directory's
 object. Reading one from an object, as in `lib.test@boots`, is not
 available in this version of GCSL 2: import it instead.

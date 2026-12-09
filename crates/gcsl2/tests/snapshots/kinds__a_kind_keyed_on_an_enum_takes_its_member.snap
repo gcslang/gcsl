@@ -1,0 +1,28 @@
+---
+source: crates/gcsl2/tests/kinds.rs
+expression: "failure(\"type Toolchain = enum\\ndefkind Toolchain<T: Toolchain>(_name: String, body: Thunk<Int>): Int { body() }\\ntype Shape = enum\\ndefkind Shape<T>(_name: String, _member: Type<T>, body: Thunk<Int>): Int { body() }\\ndefkind loose<T: Toolchain>(_name: String, _member: Type<T>, body: Thunk<Int>): Int { body() }\\n1\")"
+---
+error: a kind keyed on an enum takes a definition's name, its member and its body, but this takes 2 parameters
+  ╭▸ input:2:32
+  │
+2 │ defkind Toolchain<T: Toolchain>(_name: String, body: Thunk<Int>): Int { body() }
+  │                                ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  │
+  ├ note: a kind is written `defkind Toolchain<T: Toolchain>(name: String, member: Type<T>, body: Thunk<…>)`
+  ╰ note: what a definition says to its kind beyond its body is said with properties
+
+error: a kind keyed on an enum takes its definition's member as `Type<T>`, where `T` is its first type parameter, bounded by the enum
+  ╭▸ input:4:33
+  │
+4 │ defkind Shape<T>(_name: String, _member: Type<T>, body: Thunk<Int>): Int { body() }
+  │                                 ━━━━━━━━━━━━━━━━
+  │
+  ╰ note: it is written `defkind Shape<T: Shape>(name: String, member: Type<T>, body: …)`, so that each definition's body is checked for its own member
+
+error: a kind takes a member only when it is keyed on an enum
+  ╭▸ input:5:44
+  │
+5 │ defkind loose<T: Toolchain>(_name: String, _member: Type<T>, body: Thunk<Int>): Int { body() }
+  │                                            ━━━━━━━━━━━━━━━━
+  │
+  ╰ note: a kind keyed on an enum is declared beside it, with its name, as in `defkind Toolchain<T: Toolchain>(name: String, member: Type<T>, body: Thunk<…>)`

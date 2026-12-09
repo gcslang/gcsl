@@ -2694,6 +2694,24 @@ impl ImportItem {
             .last()
     }
 
+    /// The kind written before `@`, whole, as `build` in `build@zlib` or
+    /// `Toolchain::C` in `Toolchain::C@gcc`, if it is written well.
+    pub fn kind_text(&self) -> Option<String> {
+        let at = token(&self.0, SyntaxKind::At)?.text_range().start();
+        let parts: Vec<String> = tokens(&self.0)
+            .take_while(|token| token.text_range().end() <= at)
+            .filter(|token| token.kind().is_name())
+            .map(|token| token_name(&token))
+            .collect::<Option<_>>()?;
+        (!parts.is_empty()).then(|| parts.join("::"))
+    }
+
+    /// The key a definition of a kind it takes is named by, as
+    /// [`kinded_key`] makes it, if it takes one.
+    pub fn key(&self) -> Option<String> {
+        Some(kinded_key(&self.kind_text()?, &self.name()?.text()?))
+    }
+
     /// The `::*` that takes every member of an enum, as in `Toolchain::*`,
     /// if it is written.
     pub fn members(&self) -> Option<SyntaxToken> {

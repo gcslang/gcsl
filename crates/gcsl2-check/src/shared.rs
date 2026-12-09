@@ -105,6 +105,11 @@ pub fn export_of<K>(file: FileId, import: &Import, target: Option<(K, bool)>) ->
             .items()
             .iter()
             .filter_map(|item| {
+                // A definition of a kind is shared by its kinded key.
+                if item.kind().is_some() {
+                    let key = item.key()?;
+                    return Some((key.into(), Span::new(file, item.syntax().text_range())));
+                }
                 let shown = item.alias().or_else(|| item.name())?;
                 let text = shown.text()?;
                 Some((text.into(), Span::new(file, shown.syntax().text_range())))
