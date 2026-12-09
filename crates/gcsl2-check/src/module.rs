@@ -2262,11 +2262,26 @@ impl Checker<'_> {
     }
 
     /// Name `name` of unit `unit`, read where it is written, at `span`.
+    ///
+    /// A function the unit declares is kept to its own fields: as a read
+    /// through the unit's object binds it to that object, so that put in
+    /// another object, as an `export` of it puts it in the exporting
+    /// unit's, it still reads the fields of the unit that declares it, not
+    /// those of the object it is read through.
     pub(crate) fn unit_member(&mut self, unit: UnitId, name: &str, span: Span) -> Typed {
         match self.unit_binding(unit, name, true) {
             Some(target) => match self.imported.get(&target).cloned() {
                 Some(imported) => self.imported_value(imported, span),
-                None => self.read_binding(target, None, name, span),
+                None => {
+                    let typed = self.read_binding(target, None, name, span);
+                    match typed.node {
+                        Some(node) if self.scopes.bindings[target.0].def.is_some() => {
+                            let kept = gcsl2_runtime::ir::NodeKind::KeepOwn(node);
+                            Typed::new(self.add(kept, span), typed.ty)
+                        }
+                        _ => typed,
+                    }
+                }
             },
             None => {
                 let shown = crate::expr::quoted(name);

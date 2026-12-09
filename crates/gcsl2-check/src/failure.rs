@@ -672,9 +672,10 @@ impl Checker<'_> {
                     fails |= catch.any || catch.outer;
                 }
             }
-            // Making a function computes nothing, nor does binding one: what
-            // it reads fails when it is called.
-            NodeKind::Closure { .. } | NodeKind::Bind(..) => fails = false,
+            // Making a function computes nothing, nor does binding one, or
+            // keeping it to its own fields: what it reads fails when it is
+            // called.
+            NodeKind::Closure { .. } | NodeKind::Bind(..) | NodeKind::KeepOwn(_) => fails = false,
             NodeKind::Throw(..) => fails = true,
             _ => {}
         }

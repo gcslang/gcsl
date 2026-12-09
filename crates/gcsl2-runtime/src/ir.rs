@@ -1027,6 +1027,12 @@ pub enum NodeKind {
     /// another fragment, which is read through a global, called on a value
     /// of this one.
     Bind(NodeId, SlotRef),
+    /// The function the node gives, which a read through an object does
+    /// not bind: a function of a directory read through an import, as
+    /// `plain.boots` or what `export boots from plain` shares, which reads
+    /// its own directory's fields wherever it is put, as one read through
+    /// the directory's object does.
+    KeepOwn(NodeId),
     /// A new object.
     Object(ObjectNode),
     /// The field at an index of an object, computed if it has not been.
@@ -1389,6 +1395,7 @@ impl NodeKind {
             | NodeKind::Coerce(operand, _)
             | NodeKind::Mark(operand, _)
             | NodeKind::Bind(operand, _)
+            | NodeKind::KeepOwn(operand)
             | NodeKind::Specialize {
                 function: operand, ..
             }
@@ -1510,6 +1517,7 @@ impl NodeKind {
             | NodeKind::Load(_)
             | NodeKind::Global(_)
             | NodeKind::Bind(..)
+            | NodeKind::KeepOwn(_)
             | NodeKind::Object(_)
             | NodeKind::Field(..)
             | NodeKind::Interpolate { .. }
@@ -1571,6 +1579,7 @@ impl NodeKind {
             | NodeKind::Coerce(a, _)
             | NodeKind::Mark(a, _)
             | NodeKind::Bind(a, _)
+            | NodeKind::KeepOwn(a)
             | NodeKind::Builtin(_, a)
             | NodeKind::Abort(a)
             | NodeKind::CheckLength { list: a, .. }

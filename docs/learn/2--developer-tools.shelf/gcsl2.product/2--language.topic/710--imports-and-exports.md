@@ -54,6 +54,15 @@ import libs/helpers
 helpers.join(["a", "b"], ", ")
 ```
 
+A function an imported directory declares reads that directory's fields,
+however it's reached: read through the import, as `helpers.join` or a name
+taken from it, or through the directory's object, and wherever it's put
+afterward. Put in another object, it doesn't read that object's fields,
+as a [function in an object](~gcsl2/language/objects) read from one stays
+bound to it. A spread of the directory's object, `{ ...helpers; sep =
+"-" }`, copies its functions as a spread of any object does, and they read
+the copy's fields.
+
 Importing a directory below the top of its module also loads the
 directories above it, since its files see their names. The importer still
 gets only the directory's own names.
@@ -156,7 +165,9 @@ export label from libs/helpers
 
 Here every directory of the module sees `zlib` and `label`, and a module
 that imports this directory reads them as its fields. A directory can
-export directories below it whose files read its own names.
+export directories below it whose files read its own names. If `label` is
+a function that reads a field of `libs/helpers`, it reads that field
+whether it's read through the import or through this directory's object.
 
 A directory's object can't hold itself. A directory that exports itself by
 name, as `export lib/deep` written in `lib/deep` does, would make a field
