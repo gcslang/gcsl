@@ -966,6 +966,33 @@ fn written_types() {
 }
 
 #[test]
+fn typed_record_lists() {
+    programs(&[
+        (
+            r#"let xs: List<{ key: String; active: Bool }> = [
+    { key = "a"; active = true },
+    { active = false; key = "b" },
+]
+[xs[0].key, xs[0].active, xs[1].key, xs[1].active]"#,
+            "[\"a\", true, \"b\", false]",
+        ),
+        (
+            "let xs: List<{ n: Int }> = [{ n = 1 }, { n = 2; extra = 3 }]\nxs",
+            "[{ n = 1 }, { n = 2 }]",
+        ),
+        (
+            "let xs: List<{ n: Float }> = [{ n = 1 }, { n = 2.5 }]\nxs",
+            "[{ n = 1.0 }, { n = 2.5 }]",
+        ),
+        // A list conversion must retain its precedence against a tuple conversion.
+        (
+            "let xs: List<Float> | [Int, Float] = [1, 2]\nxs",
+            "[1, 2.0]",
+        ),
+    ]);
+}
+
+#[test]
 fn extra_fields_are_stripped() {
     programs(&[
         (

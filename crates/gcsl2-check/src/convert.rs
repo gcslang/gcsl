@@ -62,6 +62,37 @@ pub(crate) fn loses_mark(source: &Ty, target: &Ty) -> bool {
     false
 }
 
+/// Whether the tuple's items already have the list's exact record shape
+/// and need no field conversion.
+fn record_items_need_no_coercion(source: &Ty, element: &Ty) -> bool {
+    let (Ty::Tuple(items), Ty::Object(expected)) = (source, element.unfold()) else {
+        return false;
+    };
+    if !expected.is_plain()
+        || !expected.fields().iter().all(|(_, ty)| {
+            matches!(
+                ty,
+                Ty::Int | Ty::Float | Ty::Bool | Ty::String | Ty::None | Ty::Range | Ty::Bytes
+            )
+        })
+    {
+        return false;
+    }
+    items.iter().all(|item| {
+        let Ty::Object(record) = item else {
+            return false;
+        };
+        record.is_plain()
+            && record.fields().len() == expected.fields().len()
+            && expected.fields().iter().all(|(name, target)| {
+                record.field(name).is_some_and(|(_, source)| match source {
+                    Ty::Literal(literal) => literal.base() == *target,
+                    other => other == target,
+                })
+            })
+    })
+}
+
 impl Checker<'_> {
     /// How to convert a value of type `source`, which fits `target` once
     /// integers are converted to floats, to exactly `target`; `None` if it
@@ -263,6 +294,11 @@ impl Checker<'_> {
             // object it is taken from.
             Ty::Function(_) if strip => Some(Coercion::Method),
             Ty::List(target_element) => {
+                // An exact shape with unchanged scalar fields needs no
+                // conversion, even after the item types are joined.
+                if record_items_need_no_coercion(source, target_element) {
+                    return None;
+                }
                 let element = source.as_list()?;
                 self.coercion(&element, target_element, strip)
                     .map(|item| Coercion::List(Arc::new(item)))
