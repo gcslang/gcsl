@@ -23,7 +23,7 @@
 //! checker keeps each by where it is written: see
 //! [`Checker::type_def_at`] and [`Checker::type_var_at`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gcsl2_diagnostics::{Diagnostic, Span};
@@ -660,9 +660,7 @@ impl Checker<'_> {
             }
         }
         for (def, _, _) in &declared {
-            if refers_to(&def.target(), def.id(), &mut Vec::new()) {
-                def.set_recursive();
-            }
+            def.check_recursion();
         }
         // A member of an enum bounded by a trait must implement it.
         for (def, decl, file) in &declared {
@@ -2013,7 +2011,16 @@ fn each_named(ty: &Ty, found: &mut dyn FnMut(&Arc<crate::NamedTy>) -> bool) -> b
 /// Whether `ty` refers to the declaration `id` anywhere, through the
 /// declarations it names, none of which is on `path` twice.
 pub(crate) fn refers_to(ty: &Ty, id: &DeclId, path: &mut Vec<DeclId>) -> bool {
-    let mut each = |ty: &Ty| refers_to(ty, id, path);
+    reaches(ty, id, path, &mut HashSet::new())
+}
+
+fn reaches(
+    ty: &Ty,
+    id: &DeclId,
+    path: &mut Vec<DeclId>,
+    visited: &mut HashSet<*const TypeDef>,
+) -> bool {
+    let mut each = |ty: &Ty| reaches(ty, id, path, visited);
     match ty {
         Ty::Named(named) => {
             if named.def.id() == id {
@@ -2027,6 +2034,16 @@ pub(crate) fn refers_to(ty: &Ty, id: &DeclId, path: &mut Vec<DeclId>) -> bool {
             {
                 return false;
             }
+            // Arguments belong to the use, but the declaration's written
+            // target has the same outgoing references however we reached
+            // it. An implicit member instead carries its own payload. Keep
+            // the path test alone while one is on the path.
+            if !named.def.is_implicit()
+                && !path.iter().any(|id| matches!(id, DeclId::Member(..)))
+                && !visited.insert(Arc::as_ptr(&named.def))
+            {
+                return false;
+            }
             path.push(named.def.id().clone());
             // A member of an implicit enum holds its fields itself.
             let target = if named.def.is_implicit() {
@@ -2034,7 +2051,7 @@ pub(crate) fn refers_to(ty: &Ty, id: &DeclId, path: &mut Vec<DeclId>) -> bool {
             } else {
                 named.def.target()
             };
-            let found = refers_to(&target, id, path);
+            let found = reaches(&target, id, path, visited);
             path.pop();
             found
         }

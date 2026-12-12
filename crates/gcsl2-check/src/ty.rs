@@ -224,6 +224,9 @@ pub struct TypeDef {
     shape: Mutex<Option<Arc<TraitShape>>>,
     /// Whether its meaning refers to itself.
     recursive: AtomicBool,
+    /// The checker can ask for a field's widened type while it is still
+    /// declaring the other types of the block.
+    recursion_checked: AtomicBool,
 }
 
 /// How a trait's members use one of its type parameters: whether they
@@ -375,6 +378,7 @@ impl TypeDef {
             target: Mutex::new(None),
             shape: Mutex::new(None),
             recursive: AtomicBool::new(false),
+            recursion_checked: AtomicBool::new(false),
         }
     }
 
@@ -493,6 +497,7 @@ impl TypeDef {
 
     /// Sets its meaning.
     pub(crate) fn set_target(&self, ty: Ty) {
+        self.recursion_checked.store(false, Ordering::Relaxed);
         *self
             .target
             .lock()
@@ -532,6 +537,21 @@ impl TypeDef {
 
     pub(crate) fn set_recursive(&self) {
         self.recursive.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn check_recursion(&self) {
+        if crate::named::refers_to(&self.target(), self.id(), &mut Vec::new()) {
+            self.set_recursive();
+        }
+        self.recursion_checked.store(true, Ordering::Relaxed);
+    }
+
+    /// Before declaration finishes, a negative answer can still change as
+    /// forward references are filled in. Do not remember it yet.
+    fn recursive_when_widening(&self) -> bool {
+        self.is_recursive()
+            || (!self.recursion_checked.load(Ordering::Relaxed)
+                && crate::named::refers_to(&self.target(), self.id(), &mut Vec::new()))
     }
 
     /// Whether it is another name for a type: an alias, or a trait,
@@ -1936,17 +1956,32 @@ impl Ty {
     /// that is meant to change has: `1` becomes `Int`, `{ kind: "git" }`
     /// becomes `{ kind: String }`, and a tuple becomes a list.
     pub fn widen(&self) -> Ty {
+        self.widen_in(&mut Vec::new())
+    }
+
+    /// Within this walk, remember the parameterless aliases that keep
+    /// their names. Two fields can name the same alias at every level,
+    /// so expanding each use separately would make a tree of a graph.
+    /// The input keeps the declarations alive throughout the walk.
+    fn widen_in(&self, unchanged: &mut Vec<*const TypeDef>) -> Ty {
         match self {
             // An alias keeps its name unless what it names widens. One that
             // refers to itself is kept as it is, and so is a trait, whose
             // meaning holds no literal types worth widening.
             Ty::Named(named) if named.def.is_alias() => {
-                if named.def.is_recursive() || named.def.is_trait() {
+                let def = Arc::as_ptr(&named.def);
+                if named.def.is_trait()
+                    || unchanged.contains(&def)
+                    || named.def.recursive_when_widening()
+                {
                     return self.clone();
                 }
                 let payload = named.payload();
-                let widened = payload.widen();
+                let widened = payload.widen_in(unchanged);
                 if widened == *payload {
+                    if named.def.params.is_empty() && !matches!(payload, Ty::Error) {
+                        unchanged.push(def);
+                    }
                     self.clone()
                 } else {
                     widened
@@ -1954,34 +1989,37 @@ impl Ty {
             }
             Ty::Exact(inner) => Ty::Type(inner.clone()),
             Ty::Literal(literal) => literal.base(),
-            Ty::List(element) => Ty::List(Arc::new(element.widen())),
-            Ty::Tuple(items) => Ty::List(Arc::new(Ty::union(items.iter().map(Ty::widen)))),
+            Ty::List(element) => Ty::List(Arc::new(element.widen_in(unchanged))),
+            Ty::Tuple(items) => Ty::List(Arc::new(Ty::union(
+                items.iter().map(|ty| ty.widen_in(unchanged)),
+            ))),
             Ty::Object(object) => {
-                let widen = |pairs: &[(Ty, Ty)]| -> Vec<(Ty, Ty)> {
+                let fields = object
+                    .fields
+                    .iter()
+                    .map(|(name, ty)| (name.clone(), ty.widen_in(unchanged)))
+                    .collect();
+                let mut widen = |pairs: &[(Ty, Ty)]| -> Vec<(Ty, Ty)> {
                     pairs
                         .iter()
-                        .map(|(key, ty)| (key.clone(), ty.widen()))
+                        .map(|(key, ty)| (key.clone(), ty.widen_in(unchanged)))
                         .collect()
                 };
                 Ty::Object(Arc::new(
                     ObjectTy::keyed(
                         object.spreads.clone(),
-                        object
-                            .fields
-                            .iter()
-                            .map(|(name, ty)| (name.clone(), ty.widen()))
-                            .collect(),
+                        fields,
                         widen(&object.keyed),
                         widen(&object.rests),
                     )
                     .carrying(object),
                 ))
             }
-            Ty::Union(members) => Ty::union(members.iter().map(Ty::widen)),
+            Ty::Union(members) => Ty::union(members.iter().map(|ty| ty.widen_in(unchanged))),
             // A callable's result widens too: `() => 1` stands for callables
             // that give an `Int`.
             Ty::Function(function) => Ty::Function(Arc::new(FnTy {
-                result: function.result.widen(),
+                result: function.result.widen_in(unchanged),
                 ..(**function).clone()
             })),
             other => other.clone(),

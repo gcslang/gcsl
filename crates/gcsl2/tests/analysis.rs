@@ -1874,6 +1874,37 @@ fn a_declaration_in_a_file_with_no_expression_types_has_its_type() {
 }
 
 #[test]
+fn a_field_can_name_a_recursive_alias_while_types_are_still_being_declared() {
+    let a = one("type Tree = { tag: \"branch\"; children: List<Tree> }
+type Box = { tree: Tree }
+type Node<T> = { value: T; next: List<Node<T>> }
+type Chain = { head: Node<Int> }
+");
+    for (field, expected) in [("tree", "Tree"), ("head", "Node<Int>")] {
+        let ty = a
+            .analysis
+            .type_at(a.find(MOD, &format!("{field}:"), field))
+            .unwrap();
+        assert_eq!(&*ty.full, expected);
+        assert_eq!(&*ty.widened, expected);
+    }
+}
+
+#[test]
+fn widening_a_shared_alias_keeps_generic_arguments_separate() {
+    let a = one("type Wrap<T> = { item: T }
+type Pair = { first: Wrap<Int>; second: Wrap<\"x\"> }
+type Box = { pair: Pair }
+");
+    let ty = a.analysis.type_at(a.find(MOD, "pair:", "pair")).unwrap();
+    assert_eq!(&*ty.full, "Pair");
+    assert_eq!(
+        &*ty.widened,
+        "{ first: Wrap<Int>; second: { item: String } }"
+    );
+}
+
+#[test]
 fn wide_spreads_follow_the_last_source_and_local_overrides() {
     let fields = (0..64)
         .map(|i| format!("v{i} = {i}"))
