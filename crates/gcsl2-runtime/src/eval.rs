@@ -4860,30 +4860,32 @@ fn convert(
             },
             Value::Object(object),
         ) => {
-            let mut lazies: Vec<Lazy> = shape
-                .fields()
-                .iter()
-                .zip(fields)
-                .enumerate()
-                .map(|(hint, (name, field))| {
-                    let hint = u32::try_from(hint).expect("fewer than 2 ** 32 fields");
-                    let index = field_index(&object, &name.key, hint)
-                        .expect("the checker guarantees the field");
-                    let lazy = object.fields()[index].clone();
-                    match field {
-                        // A function in the object keeps reading the object
-                        // it is taken from.
-                        Some(field) if matches!(**field, Coercion::Method) => Lazy::bind(
-                            lazy,
-                            Lazy::done(Value::Object(object.clone())),
-                            span,
-                            context.clone(),
-                        ),
-                        Some(field) => coerce(program, lazy, field, span, context),
-                        None => lazy,
-                    }
-                })
-                .collect();
+            let mut lazies = Vec::with_capacity(fields.len());
+            for (hint, (name, field)) in shape.fields().iter().zip(fields).enumerate() {
+                let hint = u32::try_from(hint).expect("fewer than 2 ** 32 fields");
+                // Two alternatives can have the same outer keys. A
+                // nested projection may be the first place a missing
+                // field is visible, when the field itself is needed.
+                let Some(index) = field_index(&object, &name.key, hint) else {
+                    let kind = ErrorKind::KeyNotFound {
+                        key: name.key.written(),
+                    };
+                    return Err(EvalError::new(kind, span));
+                };
+                let lazy = object.fields()[index].clone();
+                lazies.push(match field {
+                    // A function in the object keeps reading the object
+                    // it is taken from.
+                    Some(field) if matches!(**field, Coercion::Method) => Lazy::bind(
+                        lazy,
+                        Lazy::done(Value::Object(object.clone())),
+                        span,
+                        context.clone(),
+                    ),
+                    Some(field) => coerce(program, lazy, field, span, context),
+                    None => lazy,
+                });
+            }
             // Its definitions of other kinds keep reading the object they
             // are taken from, as its functions do.
             let definitions: Vec<(Arc<str>, Lazy)> = object

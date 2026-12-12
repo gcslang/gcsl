@@ -263,6 +263,26 @@ fn f(flag: Bool): Result {
 }
 
 #[test]
+fn opaque_identical_shapes_never_panic_in_a_projection() {
+    let mut sources = SourceMap::new();
+    let text = r#"fn make(t: Bool) {
+    if t { { a = { x = 1 }; b = "wrong" } } else { { a = { y = 1 }; b = 2 } }
+}
+let x: { a: { x: Int } } | { b: Int } = make(false)
+x"#;
+    let outcome = run(&mut sources, "input", text);
+    assert!(outcome.value.is_none());
+    assert!(
+        outcome
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("has no field `x`")),
+        "{}",
+        render(&outcome.diagnostics, &sources, Color::Never)
+    );
+}
+
+#[test]
 fn a_bound_branch_can_be_projected_without_changing_the_shared_object() {
     check(
         r#"fn choose(flag: Bool) {
