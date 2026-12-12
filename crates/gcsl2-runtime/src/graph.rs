@@ -326,7 +326,7 @@ impl Graph {
 
     /// Tests a fully computed host value against a type of this graph.
     pub fn check_value(&self, value: Value, ty: crate::types::RtType) -> bool {
-        eval::check_value(self, value, ty)
+        eval::computed_fits(self.program(), value, ty)
     }
 
     /// Whether each marked value in `value`, fully computed, which a host

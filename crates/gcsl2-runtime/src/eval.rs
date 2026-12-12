@@ -91,8 +91,13 @@
 //! and if one of them fails, that failure is the one caught, or the run's:
 //! the step was written first. An abort waits for nothing.
 
+mod host;
 mod keys;
 mod lists;
+mod testing;
+
+use testing::TypeTesting;
+pub(crate) use testing::computed_fits;
 
 use std::cmp::Ordering;
 use std::sync::{Arc, Weak};
@@ -101,7 +106,7 @@ use gcsl2_diagnostics::Span;
 
 use crate::error::{ArithError, ErrorKind, EvalError, Sequence, TraceStep};
 use crate::float::Float;
-use crate::graph::{Calling, Graph, Waited};
+use crate::graph::{Graph, Waited};
 use crate::int::Int;
 use crate::ir::{
     ArithOp, ArmTest, BodyId, CmpKind, CmpOp, Coercion, ContainsKind, Dynamic, ExitKind,
@@ -112,10 +117,8 @@ use crate::key::{Key, KeyFilter};
 use crate::lazy::{
     Activation, Code, Context, Env, Lazy, RunId, State, capture, catcher, entered_outside, within,
 };
-use crate::operation::{
-    CallId, CallKey, Given, LazyValue, Line, Need, Pending, RawAnswer, RawCall, RawDemand, Settle,
-};
-use crate::types::{RtType, TypeDefKind};
+use crate::operation::{CallId, Given, Line, Need, Pending, RawDemand, Settle};
+use crate::types::RtType;
 use crate::value::{
     Cursor, FieldName, Function, Gathered, List, MarkId, Marked, Next, Object, Range, Shape, Value,
 };
@@ -128,18 +131,6 @@ use crate::value::{
 /// The first error raised while evaluating.
 pub fn evaluate(program: impl Into<Arc<Program>>) -> Result<Value, EvalError> {
     Graph::new(program).evaluate()
-}
-
-pub(crate) fn check_value(graph: &Graph, value: Value, ty: RtType) -> bool {
-    let strand = Strand {
-        tasks: vec![Task::TestType],
-        values: vec![value, Value::Type(Arc::new(ty))],
-        ..Strand::empty()
-    };
-    matches!(
-        Machine::resume(graph, strand, Line::new(), false).run_until_stopped(),
-        Stopped::Finished(Ok(Value::Bool(true)))
-    )
 }
 
 /// Whether two evaluations had the same outcome: the same value, as its
@@ -207,10 +198,6 @@ pub(crate) fn message(graph: &Graph, error: &EvalError) -> Option<String> {
 /// How many steps a failure's trace records: past this, its message would
 /// be too long to read, and recording more would only cost.
 const MAX_TRACE: usize = 32;
-
-/// How many characters of a host's answer an abort for a broken
-/// declaration shows.
-const MAX_ANSWER_SHOWN: usize = 200;
 
 enum Task {
     /// Compute the value on the top of the value stack in full, leaving it
@@ -519,47 +506,6 @@ struct Unwinding {
     error: EvalError,
     /// Where the code that failed runs.
     context: Context,
-}
-
-/// A test of whether a value is of a type, made a step at a time, so that
-/// what it needs of the value is computed as it would be anywhere else,
-/// without recursing: each frame is what is left to do.
-struct TypeTesting {
-    frames: Vec<TestFrame>,
-    /// The answer to the last test made, if one was.
-    answer: Option<bool>,
-    /// Whether an integer passes where a float is expected, as a value
-    /// that is to be converted to the type does.
-    ints_as_floats: bool,
-}
-
-enum TestFrame {
-    /// Test a value against a type.
-    Test(Lazy, RtType),
-    /// If the last test passed, these must hold too, the last first; the
-    /// answer is whether all do.
-    All(Vec<Goal>),
-    /// If the last test failed, test the value against these, the last
-    /// first; the answer is whether any passes.
-    Any(Lazy, Vec<RtType>),
-    /// If the last test passed, the answer is whether this passes too;
-    /// otherwise it is `true`. A field a type for other fields takes must
-    /// be of its type.
-    Then(Lazy, RtType),
-}
-
-/// What a test of a value's type must find.
-enum Goal {
-    /// That a value is of a type.
-    Is(Lazy, RtType),
-    /// That if a key is of a type, a value is of another: a field a type
-    /// for other fields takes must be of its type.
-    Implies {
-        key: Lazy,
-        key_ty: RtType,
-        value: Lazy,
-        value_ty: RtType,
-    },
 }
 
 /// A loop being run.
@@ -1607,16 +1553,15 @@ impl<'p> Machine<'p> {
                     unreachable!("the checker guarantees a type");
                 };
                 let value = self.pop();
-                let testing = TypeTesting {
-                    frames: vec![TestFrame::Test(Lazy::done(value), (*ty).clone())],
-                    answer: None,
-                    ints_as_floats: false,
-                };
-                self.test_type(Box::new(testing));
+                self.test_type(Box::new(TypeTesting::new(
+                    self.program,
+                    value,
+                    (*ty).clone(),
+                )));
             }
             Task::TestValue(mut testing, ty) => {
                 let value = self.pop();
-                self.test_step(&mut testing, value, ty);
+                testing.step(self.program, value, ty);
                 self.test_type(testing);
             }
             Task::Lookup(id) => {
@@ -1864,15 +1809,7 @@ impl<'p> Machine<'p> {
                 }
             }
             Task::CallFromHost(args, place) => self.call_from_host(args, place)?,
-            Task::StartHostCall(call) => {
-                if !boolean(self.pop()) {
-                    return Err(host_call_error(
-                        call.place,
-                        "an argument does not fit its parameter",
-                    ));
-                }
-                self.start_call(&call.function, call.inputs, call.place)?;
-            }
+            Task::StartHostCall(call) => self.start_host_call(*call)?,
             Task::Discard => {
                 self.pop();
             }
@@ -1889,40 +1826,7 @@ impl<'p> Machine<'p> {
                 call,
                 pending,
                 order,
-            } => match pending.answer() {
-                Some(given) => {
-                    // A different run can take this work up. Report the
-                    // failure on the line that issued the call. Whether a
-                    // handle fails is known once its value is computed.
-                    if let Some((line, number)) = order {
-                        if matches!(given, Given::Handle(_)) {
-                            self.tasks.push(Task::Received(line, number));
-                        } else if let Some(line) = line.upgrade() {
-                            line.received(number, !matches!(given, Given::Value(_)));
-                        }
-                    }
-                    self.received_answer(call, op, place, given)?;
-                }
-                // Work is taken up once what it waits for is given, so this
-                // is only when another run took it up and set it aside
-                // again since that was seen: wait again.
-                None => {
-                    let demand = RawDemand {
-                        call,
-                        place,
-                        chain: chain(&self.tasks, &self.below, place),
-                        settle: pending.settle().clone(),
-                    };
-                    self.tasks.push(Task::Receive {
-                        op,
-                        place,
-                        call,
-                        pending,
-                        order,
-                    });
-                    self.stopping = Some(demand);
-                }
-            },
+            } => self.receive(op, place, call, pending, order)?,
             Task::Resume(lazy, need, step) => self.force_as(&lazy, need, step),
             Task::Step(id) => {
                 let node = self.code().node(id);
@@ -2404,616 +2308,6 @@ impl<'p> Machine<'p> {
         ));
         self.envs.push(env);
         Ok(())
-    }
-
-    fn call_from_host(&mut self, args: Vec<(Lazy, RtType)>, place: Span) -> Result<(), EvalError> {
-        let Value::Function(function) = self.pop().plain() else {
-            return Err(host_call_error(place, "expected a callable"));
-        };
-        let body = self.program.body(function.body());
-        let Some(shape) = body.shape() else {
-            return Err(host_call_error(place, "this callable needs a signature"));
-        };
-        if body.is_stateful() {
-            return Err(host_call_error(
-                place,
-                "this callable needs its caller's bindings",
-            ));
-        }
-        let rest = shape.params.last().is_some_and(|param| param.rest);
-        let fixed = shape.params.len() - usize::from(rest);
-        if (!rest && args.len() > fixed)
-            || shape
-                .params
-                .iter()
-                .take(fixed)
-                .skip(args.len())
-                .any(|param| !param.default)
-        {
-            return Err(host_call_error(
-                place,
-                "the number of arguments does not fit the callable",
-            ));
-        }
-        let mut inputs = Vec::with_capacity(body.input_count());
-        if body.is_method() {
-            let receiver = function
-                .this()
-                .cloned()
-                .ok_or_else(|| host_call_error(place, "the method needs a receiver"))?;
-            inputs.push(Some(receiver));
-        }
-        let mut goals = Vec::new();
-        let mut tail = Vec::new();
-        for (index, (value, ty)) in args.into_iter().enumerate() {
-            let param = index.min(fixed);
-            if let Some(expected) = body.host_params().get(param)
-                && !self.program.type_fits(&ty, expected)
-            {
-                goals.push(Goal::Is(value.clone(), expected.clone()));
-            }
-            // Converted as a call written in GCSL converts it, once the
-            // test has found that it fits.
-            let value = match body.host_coercions().get(param).cloned().flatten() {
-                Some(coercion) => coerce(self.program, value, &coercion, place, &self.context),
-                None => value,
-            };
-            if index < fixed {
-                inputs.push(Some(value));
-            } else {
-                tail.push(value);
-            }
-        }
-        inputs.resize(fixed + usize::from(body.is_method()), None);
-        if rest {
-            inputs.push(Some(Lazy::done(Value::List(List::new(tail)))));
-        }
-        for param in &shape.params {
-            if param.call_only {
-                inputs.push(Some(Lazy::done(Value::object(std::iter::empty::<(
-                    &str,
-                    Value,
-                )>()))));
-            }
-        }
-        if inputs.len() != body.input_count() {
-            return Err(host_call_error(
-                place,
-                "the arguments do not supply the callable's inputs",
-            ));
-        }
-        goals.reverse();
-        self.tasks.push(Task::StartHostCall(Box::new(HostCall {
-            function,
-            inputs,
-            place,
-        })));
-        self.test_type(Box::new(TypeTesting {
-            frames: vec![TestFrame::All(goals)],
-            answer: Some(true),
-            ints_as_floats: true,
-        }));
-        Ok(())
-    }
-
-    /// Issues the call of operation node `id`, written at `place`, whose
-    /// arguments are computed as far as its host needs them, and pushes
-    /// its answer: the answer of an identical unordered call if one was
-    /// made, which is not issued again. See [`crate::operation`].
-    fn issue(&mut self, id: NodeId, place: Span) {
-        let program = self.program;
-        let NodeKind::Operation { op, inputs } = &self.code().node(id).kind else {
-            unreachable!("only an operation is issued");
-        };
-        let env = self.env();
-        let args: Box<[LazyValue]> = inputs
-            .iter()
-            .map(|slot| LazyValue(env.slot(program, *slot).clone()))
-            .collect();
-        let operation = program.operation(*op);
-        let fails = !operation.throws.is_empty();
-        let answer = if operation.ordered || self.graph.issuer().is_none() {
-            Lazy::operation(*op, args, place, fails)
-        } else {
-            let key = CallKey {
-                op: *op,
-                args: args
-                    .iter()
-                    .zip(self.graph.needs(*op))
-                    .map(|(arg, need)| {
-                        self.graph
-                            .identities
-                            .of(&arg.0, *need)
-                            .expect("each argument was prepared")
-                    })
-                    .collect(),
-            };
-            self.graph
-                .unordered(key, || Lazy::operation(*op, args, place, fails))
-        };
-        self.force_at(&answer, Some(place));
-    }
-
-    /// Issues a call of `op` with `args`, written at `place`, whose answer
-    /// is being computed, and tests what the host answers against the
-    /// operation's declaration.
-    fn perform(&mut self, op: OpId, args: &[LazyValue], place: Span) {
-        let operation = self.program.operation(op);
-        let Some(issue) = self.graph.issuer() else {
-            let kind = ErrorKind::NoHost {
-                operation: operation.name.clone(),
-            };
-            self.tasks
-                .push(Task::Fail(Box::new(EvalError::new(kind, place))));
-            return;
-        };
-        let call = CallId::new();
-        let line = self.order_line().clone();
-        let order = operation.ordered.then(|| line.next(call));
-        // While the callback answers, a run that needs what this one is
-        // computing reports the call rather than waiting for the host.
-        let returned = Arc::new(Settle::new());
-        let calling = Calling {
-            call,
-            place,
-            settle: returned.clone(),
-        };
-        self.graph.calling(self.run, Some(calling));
-        let (tasks, below) = (&self.tasks, &self.below);
-        let answer = issue.issue(&RawCall {
-            id: call,
-            op,
-            operation,
-            args,
-            order,
-            place,
-            chain: &|| chain(tasks, below, place),
-        });
-        self.graph.calling(self.run, None);
-        returned.settle(None);
-        let answer = match answer {
-            RawAnswer::Value(value) => Given::Value(value),
-            RawAnswer::Handle(value) => {
-                self.test_handle_answer(op, place, &value.0);
-                return;
-            }
-            RawAnswer::Error(error) => Given::Error(error),
-            RawAnswer::Failure(failure) => Given::Failure(failure),
-            // Received as the next task. If it is not given yet, the
-            // answer's work waits for it: the strand stops, and is cut, so
-            // that the work is kept in the answer; or, if the call is
-            // ordered, it can run ahead of it.
-            RawAnswer::Pending(pending) => {
-                if let Some(order) = order {
-                    line.pending(order.number);
-                    pending.settle().watch(Arc::downgrade(&line), order.number);
-                }
-                if !pending.is_settled() {
-                    self.stopping = Some(RawDemand {
-                        call,
-                        place,
-                        chain: chain(&self.tasks, &self.below, place),
-                        settle: pending.settle().clone(),
-                    });
-                    self.ahead = order.is_some();
-                }
-                self.tasks.push(Task::Receive {
-                    op,
-                    place,
-                    call,
-                    pending,
-                    order: order.map(|order| (Arc::downgrade(&line), order.number)),
-                });
-                return;
-            }
-        };
-        if let Err(error) = self.received_answer(call, op, place, answer) {
-            self.tasks.push(Task::Fail(Box::new(error)));
-        }
-    }
-
-    fn received_answer(
-        &mut self,
-        call: CallId,
-        op: OpId,
-        place: Span,
-        answer: Given,
-    ) -> Result<(), EvalError> {
-        match answer {
-            Given::Failure(failure) if failure.argument_of == Some(call) => {
-                Err(self.failed(place, failure))
-            }
-            answer => self.test_answer(op, place, answer),
-        }
-    }
-
-    /// The failure of a call written at `place` whose result a host gave
-    /// as `failure`, a failure of this program: the call's answer records
-    /// it, and the call fails with it, keeping its trace, with the call's
-    /// place added. See [`crate::RawAnswer::Failure`].
-    fn failed(&mut self, place: Span, mut failure: EvalError) -> EvalError {
-        record(&mut failure, TraceStep::Call(place));
-        // The error remembers the failure, as one caught does, so that each
-        // call that needs the answer throws it with its trace.
-        let remembered = match failure.error.as_deref().filter(|_| !failure.is_abort()) {
-            Some(Value::Marked(marked)) => Some(Value::Marked(Arc::new(Marked::new(
-                marked.mark.clone(),
-                marked.value.clone(),
-                Some(Arc::new(failure.clone())),
-            )))),
-            _ => None,
-        };
-        if let Some(remembered) = remembered {
-            failure.error = Some(Box::new(remembered));
-        }
-        self.refuse(failure)
-    }
-
-    /// Tests `answer`, the host's answer to a call of `op` written at
-    /// `place`, against the operation's declaration, and goes on as
-    /// [`Task::Answered`] says: a value against the type it gives, and an
-    /// error, or the error of a failure, against the errors it throws, as a
-    /// host that answers at once or later must keep to its declaration
-    /// either way (the reviewer's ruling 2 on step 6). An abort or a
-    /// failure of a program with no `Error` passes through as it is.
-    fn test_answer(&mut self, op: OpId, place: Span, answer: Given) -> Result<(), EvalError> {
-        let operation = self.program.operation(op);
-        let throws = || RtType::union(operation.throws.clone());
-        let (value, ty, error, failure) = match answer {
-            Given::Value(value) => (value, operation.result.clone(), false, None),
-            Given::Handle(value) => {
-                let value = value
-                    .take()
-                    .ok_or_else(|| EvalError::new(ErrorKind::ForeignValue, place))?;
-                self.test_handle_answer(op, place, &value);
-                return Ok(());
-            }
-            Given::Error(error) => (error, throws(), true, None),
-            Given::Failure(failure) if failure.is_abort() => {
-                return Err(self.failed(place, failure));
-            }
-            Given::Failure(failure) => match failure.error.as_deref().cloned() {
-                Some(error) => (error, throws(), true, Some(Box::new(failure))),
-                None => return Err(self.failed(place, failure)),
-            },
-        };
-        self.tasks.push(Task::Answered {
-            op,
-            place,
-            error,
-            failure,
-        });
-        self.values.push(value.clone());
-        let testing = TypeTesting {
-            frames: vec![TestFrame::Test(Lazy::done(value), ty)],
-            answer: None,
-            ints_as_floats: false,
-        };
-        self.test_type(Box::new(testing));
-        Ok(())
-    }
-
-    fn test_handle_answer(&mut self, op: OpId, place: Span, value: &Lazy) {
-        self.tasks.push(Task::TestHandleAnswer(op, place));
-        self.force_at(value, Some(place));
-    }
-
-    /// Goes on after the host answered a call of `op`, written at `place`:
-    /// takes whether the answer fits the declaration off the value stack,
-    /// and gives the answer, which is under it, or throws it if it is an
-    /// error, or fails with `failure`, if the error is a failure's. A host
-    /// that broke the declaration aborts.
-    fn answered(
-        &mut self,
-        op: OpId,
-        place: Span,
-        error: bool,
-        failure: Option<Box<EvalError>>,
-    ) -> Result<(), EvalError> {
-        let fits = boolean(self.pop());
-        let operation = self.program.operation(op);
-        if !fits {
-            let answer = self.pop().to_string();
-            let answer = match answer.char_indices().nth(MAX_ANSWER_SHOWN) {
-                Some((at, _)) => format!("{}…", &answer[..at]),
-                None => answer,
-            };
-            let allowed = if error {
-                (!operation.throws.is_empty())
-                    .then(|| RtType::union(operation.throws.clone()).to_string().into())
-            } else {
-                Some(operation.result.to_string().into())
-            };
-            let kind = ErrorKind::BrokeDeclaration {
-                operation: operation.name.clone(),
-                answer: answer.into(),
-                allowed,
-                error,
-            };
-            return Err(EvalError::new(kind, place));
-        }
-        if !error {
-            return Ok(());
-        }
-        let error = self.pop();
-        match failure {
-            Some(failure) => Err(self.failed(place, *failure)),
-            None => Err(self.refuse(thrown(error, place))),
-        }
-    }
-
-    /// Records `error` as the answer of the call whose answer is being
-    /// computed, on the top of the task stack, and gives it, to be thrown
-    /// by the call. The answer records it without failing in its own
-    /// context: the call throws it in the context it is written in, as
-    /// does each identical call that needs the answer later.
-    fn refuse(&mut self, error: EvalError) -> EvalError {
-        let Some(Task::Fill { lazy, .. }) = self.tasks.pop() else {
-            unreachable!("an answer is given while it is being computed");
-        };
-        if let Some(Task::Restore(_)) = self.tasks.last() {
-            let Some(Task::Restore(context)) = self.tasks.pop() else {
-                unreachable!("looked at above");
-            };
-            self.context = context;
-        }
-        let waited = lazy.refuse(Arc::new(error.clone()));
-        self.finished(waited);
-        error
-    }
-
-    /// Goes on with a test of a value's type until it needs a value that
-    /// is not computed, or has its answer, which it pushes.
-    fn test_type(&mut self, mut testing: Box<TypeTesting>) {
-        loop {
-            if let Some(answer) = testing.answer.take() {
-                match testing.frames.pop() {
-                    None => {
-                        self.values.push(Value::Bool(answer));
-                        return;
-                    }
-                    Some(TestFrame::All(mut rest)) => match (answer, rest.pop()) {
-                        (true, Some(Goal::Is(lazy, ty))) => {
-                            testing.frames.push(TestFrame::All(rest));
-                            testing.frames.push(TestFrame::Test(lazy, ty));
-                        }
-                        (
-                            true,
-                            Some(Goal::Implies {
-                                key,
-                                key_ty,
-                                value,
-                                value_ty,
-                            }),
-                        ) => {
-                            testing.frames.push(TestFrame::All(rest));
-                            testing.frames.push(TestFrame::Then(value, value_ty));
-                            testing.frames.push(TestFrame::Test(key, key_ty));
-                        }
-                        (answer, _) => testing.answer = Some(answer),
-                    },
-                    Some(TestFrame::Any(lazy, mut rest)) => match (answer, rest.pop()) {
-                        (false, Some(ty)) => {
-                            testing.frames.push(TestFrame::Any(lazy.clone(), rest));
-                            testing.frames.push(TestFrame::Test(lazy, ty));
-                        }
-                        (answer, _) => testing.answer = Some(answer),
-                    },
-                    Some(TestFrame::Then(lazy, ty)) => {
-                        if answer {
-                            testing.frames.push(TestFrame::Test(lazy, ty));
-                        } else {
-                            testing.answer = Some(true);
-                        }
-                    }
-                    Some(TestFrame::Test(..)) => {
-                        unreachable!("a test is made as soon as it is put")
-                    }
-                }
-                continue;
-            }
-            let Some(TestFrame::Test(lazy, ty)) = testing.frames.pop() else {
-                unreachable!("a test is made after each answer");
-            };
-            match lazy.value() {
-                Some(value) => self.test_step(&mut testing, value, ty),
-                None => {
-                    self.tasks.push(Task::TestValue(testing, ty));
-                    self.force(&lazy);
-                    return;
-                }
-            }
-        }
-    }
-
-    /// Tests `value` against `ty`: answers, or puts what it needs tested.
-    fn test_step(&mut self, testing: &mut TypeTesting, value: Value, ty: RtType) {
-        let program = self.program;
-        let answer = |testing: &mut TypeTesting, answer: bool| testing.answer = Some(answer);
-        match ty {
-            RtType::Any | RtType::Param(_) => answer(testing, true),
-            RtType::AnyCallable => answer(testing, matches!(value.plain_ref(), Value::Function(_))),
-            RtType::StringMap(ty) => {
-                let Value::Object(object) = value.plain_ref() else {
-                    return answer(testing, false);
-                };
-                if object
-                    .shape()
-                    .fields()
-                    .iter()
-                    .any(|field| field.key.as_name().is_none())
-                {
-                    return answer(testing, false);
-                }
-                let goals = object
-                    .fields()
-                    .iter()
-                    .rev()
-                    .map(|part| Goal::Is(part.clone(), (*ty).clone()))
-                    .collect();
-                testing.frames.push(TestFrame::All(goals));
-                answer(testing, true);
-            }
-            RtType::Never => answer(testing, false),
-            RtType::Int => answer(testing, matches!(value.plain_ref(), Value::Int(_))),
-            RtType::Float => {
-                let fits = match value.plain_ref() {
-                    Value::Float(_) => true,
-                    Value::Int(_) => testing.ints_as_floats,
-                    _ => false,
-                };
-                answer(testing, fits);
-            }
-            RtType::Bool => answer(testing, matches!(value.plain_ref(), Value::Bool(_))),
-            RtType::String => answer(testing, matches!(value.plain_ref(), Value::String(_))),
-            RtType::None => answer(testing, matches!(value.plain_ref(), Value::None)),
-            RtType::Range => answer(testing, matches!(value.plain_ref(), Value::Range(_))),
-            RtType::Bytes => answer(testing, matches!(value.plain_ref(), Value::Bytes(_))),
-            RtType::Literal(literal) => answer(
-                testing,
-                !matches!(value, Value::Marked(_))
-                    && std::mem::discriminant(&literal) == std::mem::discriminant(&value)
-                    && equal(&literal, &value),
-            ),
-            RtType::Union(members) => {
-                let lazy = Lazy::done(value);
-                let mut rest: Vec<RtType> = members.iter().cloned().collect();
-                rest.reverse();
-                let Some(first) = rest.pop() else {
-                    return answer(testing, false);
-                };
-                testing.frames.push(TestFrame::Any(lazy.clone(), rest));
-                testing.frames.push(TestFrame::Test(lazy, first));
-            }
-            // A list's rest is tested last, as a list of the same type, so
-            // that its items are found only as far as the test goes.
-            RtType::List(element) => match value.plain_ref() {
-                Value::List(list) => {
-                    let rest = list
-                        .rest()
-                        .map(|rest| Goal::Is(rest.clone(), RtType::List(element.clone())));
-                    let goals: Vec<Goal> = rest
-                        .into_iter()
-                        .chain(
-                            list.known()
-                                .iter()
-                                .rev()
-                                .map(|item| Goal::Is(item.clone(), (*element).clone())),
-                        )
-                        .collect();
-                    testing.frames.push(TestFrame::All(goals));
-                    answer(testing, true);
-                }
-                _ => answer(testing, false),
-            },
-            RtType::Tuple(items) => match value.plain_ref() {
-                Value::List(list)
-                    if list.known().len() == items.len()
-                        || (list.rest().is_some() && list.known().len() < items.len()) =>
-                {
-                    let known = list.known().len();
-                    let rest = list.rest().map(|rest| {
-                        Goal::Is(rest.clone(), RtType::Tuple(items[known..].to_vec().into()))
-                    });
-                    let goals: Vec<Goal> = rest
-                        .into_iter()
-                        .chain(
-                            list.known()
-                                .iter()
-                                .zip(items.iter())
-                                .rev()
-                                .map(|(item, ty)| Goal::Is(item.clone(), ty.clone())),
-                        )
-                        .collect();
-                    testing.frames.push(TestFrame::All(goals));
-                    answer(testing, true);
-                }
-                _ => answer(testing, false),
-            },
-            RtType::Object(object_ty) => {
-                let Value::Object(object) = value.plain_ref() else {
-                    return answer(testing, false);
-                };
-                let mut goals: Vec<Goal> = Vec::new();
-                for (key, _, ty) in &object_ty.fields {
-                    match object.shape().position(key) {
-                        Some(at) => goals.push(Goal::Is(object.fields()[at].clone(), ty.clone())),
-                        None => return answer(testing, false),
-                    }
-                }
-                // Each other field a type for them takes must be of its
-                // type.
-                for (name, field) in object.shape().fields().iter().zip(object.fields()) {
-                    if object_ty
-                        .fields
-                        .iter()
-                        .any(|(key, _, _)| key.same(&name.key))
-                    {
-                        continue;
-                    }
-                    for (key, ty) in &object_ty.rests {
-                        goals.push(Goal::Implies {
-                            key: Lazy::done(name.key.to_value()),
-                            key_ty: key.clone(),
-                            value: field.clone(),
-                            value_ty: ty.clone(),
-                        });
-                    }
-                }
-                goals.reverse();
-                testing.frames.push(TestFrame::All(goals));
-                answer(testing, true);
-            }
-            RtType::Callable(callable) => answer(
-                testing,
-                matches!(value.plain_ref(), Value::Function(function)
-                    if program.body(function.body()).shape().is_some_and(|own| own.fits(&callable.shape))),
-            ),
-            RtType::Named(named) => {
-                let def = program.type_def(named.def);
-                match &def.kind {
-                    TypeDefKind::Alias => {
-                        testing
-                            .frames
-                            .push(TestFrame::Test(Lazy::done(value), program.payload(&named)));
-                    }
-                    TypeDefKind::Distinct(mark) | TypeDefKind::Member { mark, .. } => {
-                        match under_mark(&value, mark) {
-                            Some(inner) => testing
-                                .frames
-                                .push(TestFrame::Test(Lazy::done(inner.clone()), program.payload(&named))),
-                            None => answer(testing, false),
-                        }
-                    }
-                    TypeDefKind::Enum(family) => answer(
-                        testing,
-                        value.marks().any(|mark| {
-                            matches!(&mark.id, crate::value::MarkId::Member { family: of, .. } if of == family)
-                        }),
-                    ),
-                    // A host's value, which has no payload to test.
-                    TypeDefKind::Extern(mark) => answer(
-                        testing,
-                        matches!(value.plain_ref(), Value::Extern(host) if host.mark().id == *mark),
-                    ),
-                }
-            }
-            RtType::Implicit(member) => match under_mark(&value, &member.mark) {
-                Some(inner) => testing.frames.push(TestFrame::Test(
-                    Lazy::done(inner.clone()),
-                    member.payload.clone(),
-                )),
-                None => answer(testing, false),
-            },
-            RtType::Type(bound) => answer(
-                testing,
-                matches!(&value, Value::Type(ty) if program.type_fits(ty, &bound)),
-            ),
-            RtType::Exact(exact) => answer(
-                testing,
-                matches!(&value, Value::Type(ty) if program.same_type(ty, &exact)),
-            ),
-        }
     }
 
     /// Starts the loop node `id`.
@@ -5717,10 +5011,6 @@ fn thrown(error: Value, span: Span) -> EvalError {
     }
 }
 
-fn host_call_error(place: Span, detail: &str) -> EvalError {
-    EvalError::new(ErrorKind::HostCall(detail.into()), place)
-}
-
 /// What needed the code at `place`, on a strand whose tasks are `tasks`
 /// and whose work `below` says what needed: the steps a failure there
 /// would have in its trace, as unwinding records them, innermost first.
@@ -5840,18 +5130,6 @@ fn choose_coercion<'c>(members: &[&'c Coercion], value: &Value) -> Option<&'c Co
             }),
         _ => None,
     }
-}
-
-/// The value under the mark `id` that `value` carries, if it carries it.
-fn under_mark<'v>(value: &'v Value, id: &crate::value::MarkId) -> Option<&'v Value> {
-    let mut value = value;
-    while let Value::Marked(marked) = value {
-        if marked.mark.id == *id {
-            return Some(&marked.value);
-        }
-        value = &marked.value;
-    }
-    None
 }
 
 /// Where the field `name` is in `object`, looking first at `hint`.

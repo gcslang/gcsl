@@ -1,0 +1,348 @@
+//! Runtime type tests. A test can suspend at any uncomputed part. The
+//! evaluator resumes it after forcing just that part. Already computed
+//! host values and object keys use the same tests without a machine.
+
+use super::{Machine, Task, equal};
+use crate::ir::Program;
+use crate::lazy::Lazy;
+use crate::types::{RtType, TypeDefKind};
+use crate::value::Value;
+
+/// A test of whether a value is of a type, made a step at a time, so that
+/// what it needs of the value is computed as it would be anywhere else,
+/// without recursing: each frame is what is left to do.
+pub(super) struct TypeTesting {
+    frames: Vec<TestFrame>,
+    /// The answer to the last test made, if one was.
+    answer: Option<bool>,
+    /// Whether an integer passes where a float is expected, as a value
+    /// that is to be converted to the type does.
+    ints_as_floats: bool,
+}
+
+enum TestFrame {
+    /// Test a value against a type.
+    Test(Lazy, RtType),
+    /// If the last test passed, these must hold too, the last first; the
+    /// answer is whether all do.
+    All(Vec<Goal>),
+    /// If the last test failed, test the value against these, the last
+    /// first; the answer is whether any passes.
+    Any(Lazy, Vec<RtType>),
+    /// If the last test passed, the answer is whether this passes too;
+    /// otherwise it is `true`. A field a type for other fields takes must
+    /// be of its type.
+    Then(Lazy, RtType),
+}
+
+/// What a test of a value's type must find.
+pub(super) enum Goal {
+    /// That a value is of a type.
+    Is(Lazy, RtType),
+    /// That if a key is of a type, a value is of another: a field a type
+    /// for other fields takes must be of its type.
+    Implies {
+        key: Lazy,
+        key_ty: RtType,
+        value: Lazy,
+        value_ty: RtType,
+    },
+}
+
+impl Machine<'_> {
+    /// Push the result of a test, or request its next uncomputed part.
+    pub(super) fn test_type(&mut self, mut testing: Box<TypeTesting>) {
+        match testing.advance(self.program) {
+            Ok(answer) => self.values.push(Value::Bool(answer)),
+            Err((lazy, ty)) => {
+                self.tasks.push(Task::TestValue(testing, ty));
+                self.force(&lazy);
+            }
+        }
+    }
+}
+
+impl TypeTesting {
+    pub(super) fn new(program: &Program, value: Value, ty: RtType) -> Self {
+        let mut testing = Self {
+            frames: Vec::new(),
+            answer: None,
+            ints_as_floats: false,
+        };
+        testing.step(program, value, ty);
+        testing
+    }
+
+    pub(super) fn arguments(goals: Vec<Goal>) -> Self {
+        Self {
+            frames: vec![TestFrame::All(goals)],
+            answer: Some(true),
+            ints_as_floats: true,
+        }
+    }
+
+    /// If the test needs more input, gives the next value to compute
+    /// and the type to test it against when resuming.
+    fn advance(&mut self, program: &Program) -> Result<bool, (Lazy, RtType)> {
+        loop {
+            if let Some(answer) = self.answer.take() {
+                match self.frames.pop() {
+                    None => return Ok(answer),
+                    Some(TestFrame::All(mut rest)) => match (answer, rest.pop()) {
+                        (true, Some(Goal::Is(lazy, ty))) => {
+                            self.frames.push(TestFrame::All(rest));
+                            self.frames.push(TestFrame::Test(lazy, ty));
+                        }
+                        (
+                            true,
+                            Some(Goal::Implies {
+                                key,
+                                key_ty,
+                                value,
+                                value_ty,
+                            }),
+                        ) => {
+                            self.frames.push(TestFrame::All(rest));
+                            self.frames.push(TestFrame::Then(value, value_ty));
+                            self.frames.push(TestFrame::Test(key, key_ty));
+                        }
+                        (answer, _) => self.answer = Some(answer),
+                    },
+                    Some(TestFrame::Any(lazy, mut rest)) => match (answer, rest.pop()) {
+                        (false, Some(ty)) => {
+                            self.frames.push(TestFrame::Any(lazy.clone(), rest));
+                            self.frames.push(TestFrame::Test(lazy, ty));
+                        }
+                        (answer, _) => self.answer = Some(answer),
+                    },
+                    Some(TestFrame::Then(lazy, ty)) => {
+                        if answer {
+                            self.frames.push(TestFrame::Test(lazy, ty));
+                        } else {
+                            self.answer = Some(true);
+                        }
+                    }
+                    Some(TestFrame::Test(..)) => {
+                        unreachable!("a test is made as soon as it is put")
+                    }
+                }
+                continue;
+            }
+            let Some(TestFrame::Test(lazy, ty)) = self.frames.pop() else {
+                unreachable!("a test is made after each answer");
+            };
+            match lazy.value() {
+                Some(value) => self.step(program, value, ty),
+                None => return Err((lazy, ty)),
+            }
+        }
+    }
+
+    /// Tests `value` against `ty`: answers, or puts what it needs tested.
+    pub(super) fn step(&mut self, program: &Program, value: Value, ty: RtType) {
+        let answer = |state: &mut TypeTesting, answer: bool| state.answer = Some(answer);
+        match ty {
+            RtType::Any | RtType::Param(_) => answer(self, true),
+            RtType::AnyCallable => answer(self, matches!(value.plain_ref(), Value::Function(_))),
+            RtType::StringMap(ty) => {
+                let Value::Object(object) = value.plain_ref() else {
+                    return answer(self, false);
+                };
+                if object
+                    .shape()
+                    .fields()
+                    .iter()
+                    .any(|field| field.key.as_name().is_none())
+                {
+                    return answer(self, false);
+                }
+                let goals = object
+                    .fields()
+                    .iter()
+                    .rev()
+                    .map(|part| Goal::Is(part.clone(), (*ty).clone()))
+                    .collect();
+                self.frames.push(TestFrame::All(goals));
+                answer(self, true);
+            }
+            RtType::Never => answer(self, false),
+            RtType::Int => answer(self, matches!(value.plain_ref(), Value::Int(_))),
+            RtType::Float => {
+                let fits = match value.plain_ref() {
+                    Value::Float(_) => true,
+                    Value::Int(_) => self.ints_as_floats,
+                    _ => false,
+                };
+                answer(self, fits);
+            }
+            RtType::Bool => answer(self, matches!(value.plain_ref(), Value::Bool(_))),
+            RtType::String => answer(self, matches!(value.plain_ref(), Value::String(_))),
+            RtType::None => answer(self, matches!(value.plain_ref(), Value::None)),
+            RtType::Range => answer(self, matches!(value.plain_ref(), Value::Range(_))),
+            RtType::Bytes => answer(self, matches!(value.plain_ref(), Value::Bytes(_))),
+            RtType::Literal(literal) => answer(
+                self,
+                !matches!(value, Value::Marked(_))
+                    && std::mem::discriminant(&literal) == std::mem::discriminant(&value)
+                    && equal(&literal, &value),
+            ),
+            RtType::Union(members) => {
+                let lazy = Lazy::done(value);
+                let mut rest: Vec<RtType> = members.iter().cloned().collect();
+                rest.reverse();
+                let Some(first) = rest.pop() else {
+                    return answer(self, false);
+                };
+                self.frames.push(TestFrame::Any(lazy.clone(), rest));
+                self.frames.push(TestFrame::Test(lazy, first));
+            }
+            // A list's rest is tested last, as a list of the same type, so
+            // that its items are found only as far as the test goes.
+            RtType::List(element) => match value.plain_ref() {
+                Value::List(list) => {
+                    let rest = list
+                        .rest()
+                        .map(|rest| Goal::Is(rest.clone(), RtType::List(element.clone())));
+                    let goals: Vec<Goal> = rest
+                        .into_iter()
+                        .chain(
+                            list.known()
+                                .iter()
+                                .rev()
+                                .map(|item| Goal::Is(item.clone(), (*element).clone())),
+                        )
+                        .collect();
+                    self.frames.push(TestFrame::All(goals));
+                    answer(self, true);
+                }
+                _ => answer(self, false),
+            },
+            RtType::Tuple(items) => match value.plain_ref() {
+                Value::List(list)
+                    if list.known().len() == items.len()
+                        || (list.rest().is_some() && list.known().len() < items.len()) =>
+                {
+                    let known = list.known().len();
+                    let rest = list.rest().map(|rest| {
+                        Goal::Is(rest.clone(), RtType::Tuple(items[known..].to_vec().into()))
+                    });
+                    let goals: Vec<Goal> = rest
+                        .into_iter()
+                        .chain(
+                            list.known()
+                                .iter()
+                                .zip(items.iter())
+                                .rev()
+                                .map(|(item, ty)| Goal::Is(item.clone(), ty.clone())),
+                        )
+                        .collect();
+                    self.frames.push(TestFrame::All(goals));
+                    answer(self, true);
+                }
+                _ => answer(self, false),
+            },
+            RtType::Object(object_ty) => {
+                let Value::Object(object) = value.plain_ref() else {
+                    return answer(self, false);
+                };
+                let mut goals: Vec<Goal> = Vec::new();
+                for (key, _, ty) in &object_ty.fields {
+                    match object.shape().position(key) {
+                        Some(at) => goals.push(Goal::Is(object.fields()[at].clone(), ty.clone())),
+                        None => return answer(self, false),
+                    }
+                }
+                // Each other field a type for them takes must be of its
+                // type.
+                for (name, field) in object.shape().fields().iter().zip(object.fields()) {
+                    if object_ty
+                        .fields
+                        .iter()
+                        .any(|(key, _, _)| key.same(&name.key))
+                    {
+                        continue;
+                    }
+                    for (key, ty) in &object_ty.rests {
+                        goals.push(Goal::Implies {
+                            key: Lazy::done(name.key.to_value()),
+                            key_ty: key.clone(),
+                            value: field.clone(),
+                            value_ty: ty.clone(),
+                        });
+                    }
+                }
+                goals.reverse();
+                self.frames.push(TestFrame::All(goals));
+                answer(self, true);
+            }
+            RtType::Callable(callable) => answer(
+                self,
+                matches!(value.plain_ref(), Value::Function(function)
+                    if program.body(function.body()).shape().is_some_and(|own| own.fits(&callable.shape))),
+            ),
+            RtType::Named(named) => {
+                let def = program.type_def(named.def);
+                match &def.kind {
+                    TypeDefKind::Alias => {
+                        self
+                            .frames
+                            .push(TestFrame::Test(Lazy::done(value), program.payload(&named)));
+                    }
+                    TypeDefKind::Distinct(mark) | TypeDefKind::Member { mark, .. } => {
+                        match under_mark(&value, mark) {
+                            Some(inner) => self
+                                .frames
+                                .push(TestFrame::Test(Lazy::done(inner.clone()), program.payload(&named))),
+                            None => answer(self, false),
+                        }
+                    }
+                    TypeDefKind::Enum(family) => answer(
+                        self,
+                        value.marks().any(|mark| {
+                            matches!(&mark.id, crate::value::MarkId::Member { family: of, .. } if of == family)
+                        }),
+                    ),
+                    // A host's value, which has no payload to test.
+                    TypeDefKind::Extern(mark) => answer(
+                        self,
+                        matches!(value.plain_ref(), Value::Extern(host) if host.mark().id == *mark),
+                    ),
+                }
+            }
+            RtType::Implicit(member) => match under_mark(&value, &member.mark) {
+                Some(inner) => self.frames.push(TestFrame::Test(
+                    Lazy::done(inner.clone()),
+                    member.payload.clone(),
+                )),
+                None => answer(self, false),
+            },
+            RtType::Type(bound) => answer(
+                self,
+                matches!(&value, Value::Type(ty) if program.type_fits(ty, &bound)),
+            ),
+            RtType::Exact(exact) => answer(
+                self,
+                matches!(&value, Value::Type(ty) if program.same_type(ty, &exact)),
+            ),
+        }
+    }
+}
+
+/// Tests an already computed value, without ever asking for more work.
+pub(crate) fn computed_fits(program: &Program, value: Value, ty: RtType) -> bool {
+    TypeTesting::new(program, value, ty)
+        .advance(program)
+        .unwrap_or(false)
+}
+
+/// The value under the mark `id` that `value` carries, if it carries it.
+fn under_mark<'v>(value: &'v Value, id: &crate::value::MarkId) -> Option<&'v Value> {
+    let mut value = value;
+    while let Value::Marked(marked) = value {
+        if marked.mark.id == *id {
+            return Some(&marked.value);
+        }
+        value = &marked.value;
+    }
+    None
+}
