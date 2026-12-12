@@ -116,6 +116,43 @@ fn types_take_types() {
 }
 
 #[test]
+fn inference_through_recursive_aliases_stops_at_a_repeated_pair() {
+    let read = "type Node<T> = { value: T; next: Node<T>? }
+fn read<T>(n: Node<T>): T { n.value }
+";
+    values(&[
+        (
+            &format!(
+                "{read}let n: Node<Int> = {{ value = 1; next = none }}\n[read(n), typeof read(n)]"
+            ),
+            "[1, Int]",
+        ),
+        (
+            &format!(
+                r#"{read}let n = {{ value = 1; next = {{ value = "x"; next = none }} }}
+typeof read(n)"#
+            ),
+            r#"1 | "x""#,
+        ),
+        (
+            "type Tree<T> = { value: T; children: List<Tree<T>> }
+fn root<T>(t: Tree<T>): T { t.value }
+let tree: Tree<String> = { value = \"root\"; children = [] }
+[root(tree), typeof root(tree)]",
+            r#"["root", String]"#,
+        ),
+        (
+            "type A<T> = { b: B<T>?; item: T }
+type B<T> = { a: A<T>? }
+fn first<T>(a: A<T>): T { a.item }
+let a: A<Bool> = { b = none; item = true }
+[first(a), typeof first(a)]",
+            "[true, Bool]",
+        ),
+    ]);
+}
+
+#[test]
 fn types_can_refer_to_themselves() {
     values(&[(
         "type Tree = { value: Int; children: List<Tree> }

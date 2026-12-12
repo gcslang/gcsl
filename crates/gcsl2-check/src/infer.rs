@@ -415,6 +415,23 @@ fn substitute_known(ty: &Ty, vars: &[Arc<TypeVar>], found: &Found) -> Ty {
 /// parameters among `vars` that `param`, the type it is given where,
 /// mentions. The argument is at `at`.
 pub(crate) fn unify(param: &Ty, arg: &Ty, vars: &[Arc<TypeVar>], found: &mut Found, at: Span) {
+    unify_in(param, arg, vars, found, at, &mut Vec::new());
+}
+
+/// Matching a recursive alias may meet the same parameter and argument
+/// again. Each expansion makes fresh aliases, so compare their meanings
+/// as written, including the type arguments on both sides. An anonymous
+/// chain can still give a different type at each step.
+type Path = Vec<(Arc<NamedTy>, Ty)>;
+
+fn unify_in(
+    param: &Ty,
+    arg: &Ty,
+    vars: &[Arc<TypeVar>],
+    found: &mut Found,
+    at: Span,
+    path: &mut Path,
+) {
     if matches!(arg, Ty::Error) {
         return;
     }
@@ -422,6 +439,7 @@ pub(crate) fn unify(param: &Ty, arg: &Ty, vars: &[Arc<TypeVar>], found: &mut Fou
     if !mentions(param) {
         return;
     }
+    let mut each = |param: &Ty, arg: &Ty| unify_in(param, arg, vars, found, at, path);
     match param {
         Ty::Var(var) if vars.iter().any(|known| known.id() == var.id()) => {
             found
@@ -429,38 +447,43 @@ pub(crate) fn unify(param: &Ty, arg: &Ty, vars: &[Arc<TypeVar>], found: &mut Fou
                 .or_default()
                 .push((arg.clone(), at));
         }
-        Ty::Named(named)
-            if named.def.is_trait()
-                && !named.def.params.is_empty()
-                && unify_through_impls(named, arg, vars, found, at) => {}
         Ty::Named(named) if named.def.is_alias() => {
-            let payload = named.payload().clone();
-            unify(&payload, arg, vars, found, at);
+            if path.iter().any(|(p, a)| p == named && a == arg) {
+                return;
+            }
+            path.push((named.clone(), arg.clone()));
+            let from_impl = named.def.is_trait()
+                && !named.def.params.is_empty()
+                && unify_through_impls(named, arg, vars, found, at, path);
+            if !from_impl {
+                unify_in(named.payload(), arg, vars, found, at, path);
+            }
+            path.pop();
         }
         Ty::Named(named) => {
             if let Ty::Named(given) = arg.unfold()
                 && given.def.id() == named.def.id()
             {
                 for (mine, theirs) in named.args.iter().zip(&given.args) {
-                    unify(mine, theirs, vars, found, at);
+                    each(mine, theirs);
                 }
             }
         }
         Ty::List(element) => {
             if let Some(items) = arg.as_list() {
-                unify(element, &items, vars, found, at);
+                each(element, &items);
             }
         }
         Ty::Tuple(items) => match arg.unfold() {
             Ty::Tuple(given) if given.len() == items.len() => {
                 for (mine, theirs) in items.iter().zip(given.iter()) {
-                    unify(mine, theirs, vars, found, at);
+                    each(mine, theirs);
                 }
             }
             _ => {
                 if let Some(element) = arg.as_list() {
                     for item in items.iter() {
-                        unify(item, &element, vars, found, at);
+                        each(item, &element);
                     }
                 }
             }
@@ -470,11 +493,11 @@ pub(crate) fn unify(param: &Ty, arg: &Ty, vars: &[Arc<TypeVar>], found: &mut Fou
             // field, the field's type.
             for spread in object.spreads() {
                 let rest = without_fields(arg, object);
-                unify(spread, &rest, vars, found, at);
+                each(spread, &rest);
             }
             for (name, field) in object.fields() {
                 if let Some(given) = arg.field(name) {
-                    unify(field, &given, vars, found, at);
+                    each(field, &given);
                 }
             }
             // A type for other fields takes the keys and values of every
@@ -499,8 +522,8 @@ pub(crate) fn unify(param: &Ty, arg: &Ty, vars: &[Arc<TypeVar>], found: &mut Fou
                     .collect();
                 for (key, value) in rests {
                     for entry in &given {
-                        unify(key, &entry.key, vars, found, at);
-                        unify(value, &entry.value, vars, found, at);
+                        each(key, &entry.key);
+                        each(value, &entry.value);
                     }
                 }
             }
@@ -508,9 +531,9 @@ pub(crate) fn unify(param: &Ty, arg: &Ty, vars: &[Arc<TypeVar>], found: &mut Fou
         Ty::Function(function) => {
             if let Ty::Function(given) = arg.unfold() {
                 for (mine, theirs) in function.params.iter().zip(&given.params) {
-                    unify(&mine.ty, &theirs.ty, vars, found, at);
+                    each(&mine.ty, &theirs.ty);
                 }
-                unify(&function.result, &given.result, vars, found, at);
+                each(&function.result, &given.result);
             }
         }
         Ty::Union(members) => {
@@ -527,12 +550,12 @@ pub(crate) fn unify(param: &Ty, arg: &Ty, vars: &[Arc<TypeVar>], found: &mut Fou
             if let [only] = open[..]
                 && !rest.is_empty()
             {
-                unify(only, &Ty::union(rest), vars, found, at);
+                each(only, &Ty::union(rest));
             }
         }
         Ty::Type(inner) => {
             if let Ty::Type(given) | Ty::Exact(given) = arg.unfold() {
-                unify(inner, given, vars, found, at);
+                each(inner, given);
             }
         }
         _ => {}
@@ -553,6 +576,7 @@ fn unify_through_impls(
     vars: &[Arc<TypeVar>],
     found: &mut Found,
     at: Span,
+    path: &mut Path,
 ) -> bool {
     let Some(shape) = trait_use.def.shape() else {
         return false;
@@ -574,7 +598,7 @@ fn unify_through_impls(
             Ty::Var(var) => pending.push(var.bound()),
             Ty::Named(given) if given.def.id() == trait_use.def.id() => {
                 for (mine, theirs) in trait_use.args.iter().zip(&given.args) {
-                    unify(mine, theirs, vars, found, at);
+                    unify_in(mine, theirs, vars, found, at, path);
                 }
                 any = true;
             }
@@ -582,7 +606,7 @@ fn unify_through_impls(
             _ => {
                 for head in &shape.heads {
                     let mut own: Found = HashMap::new();
-                    unify(&head.ty, &member, &head.vars, &mut own, at);
+                    unify_in(&head.ty, &member, &head.vars, &mut own, at, path);
                     let map: HashMap<DeclId, Ty> = head
                         .vars
                         .iter()
@@ -598,7 +622,7 @@ fn unify_through_impls(
                         continue;
                     }
                     for (mine, theirs) in trait_use.args.iter().zip(&head.args) {
-                        unify(mine, &theirs.substitute(&map), vars, found, at);
+                        unify_in(mine, &theirs.substitute(&map), vars, found, at, path);
                     }
                     any = true;
                 }
