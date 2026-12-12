@@ -805,10 +805,9 @@ impl Declared {
     /// [`facts`]. What is checked, and what is reported, is the same.
     pub fn recording(modules: Modules, prelude: (FileId, &Parse)) -> Self {
         let mut checker = Checker::start(modules, prelude, true);
-        let facts = checker.finish_facts(None).map(|mut facts| {
-            checker.declared_facts(&mut facts);
-            Arc::new(facts)
-        });
+        let facts = checker
+            .finish_facts(facts::Computation::Declarations)
+            .map(Arc::new);
         let mut declared = checker.into_declared();
         declared.facts = facts;
         declared
@@ -1014,7 +1013,9 @@ impl Declared {
         }
         // What it learned, as it reports what it found: its own, given
         // with the first of a group, which a program takes with the rest.
-        let facts = checker.finish_facts(Some(&ids)).map(Arc::new);
+        let facts = checker
+            .finish_facts(facts::Computation::Definitions(&ids))
+            .map(Arc::new);
         // Its fragment's root holds a function of each body, which captures
         // nothing: it reads no slot of its unit's.
         let mut root = None;
@@ -2017,7 +2018,7 @@ impl Checker<'_> {
             .recorder
             .as_mut()
             .map(|recorder| std::mem::take(&mut recorder.taken))?;
-        let program = self.finish_facts(None)?;
+        let program = self.finish_facts(facts::Computation::Program)?;
         Some(facts::ProgramFacts {
             declared: self
                 ._declared

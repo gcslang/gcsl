@@ -785,6 +785,14 @@ pub struct ProgramFacts {
 /// was.
 pub(crate) type Within = Option<DefId>;
 
+/// Which computation is completing its facts. Only the declaration pass
+/// adds the program's units, implementations and abstract trait members.
+pub(crate) enum Computation<'a> {
+    Declarations,
+    Definitions(&'a [DefId]),
+    Program,
+}
+
 /// The defaults written for each definition's parameters, as written, by
 /// the binding of the definition's name, with where each was found.
 type Defaults = HashMap<BindingId, (Vec<Option<Arc<str>>>, Within)>;
@@ -2120,14 +2128,13 @@ impl Checker<'_> {
             .collect()
     }
 
-    /// The facts recorded, made plain data, as of this computation's end:
-    /// those found while checking one of the definitions `only`, if it is
-    /// given, else all of them.
-    pub(crate) fn finish_facts(&mut self, only: Option<&[DefId]>) -> Option<Facts> {
+    /// Finish the facts of a computation. A definition answer keeps only
+    /// what was recorded while checking its own group.
+    pub(crate) fn finish_facts(&mut self, computation: Computation<'_>) -> Option<Facts> {
         let recorder = *self.recorder.take()?;
-        let keep = |owner: &Within| match only {
-            None => true,
-            Some(only) => owner.is_some_and(|owner| only.contains(&owner)),
+        let keep = |owner: &Within| match computation {
+            Computation::Declarations | Computation::Program => true,
+            Computation::Definitions(only) => owner.is_some_and(|owner| only.contains(&owner)),
         };
         let mut texts = Texts::default();
         // The types first, letting each go as it is shown: what they hold,
@@ -2544,6 +2551,12 @@ impl Checker<'_> {
                 );
             }
         }
+        // Add declarations while the ordered maps still exist, before
+        // turning their values into the two sorted columns.
+        let (units, impls) = match computation {
+            Computation::Declarations => self.declared_facts(&mut symbols, &mut occurrences),
+            _ => Default::default(),
+        };
         Some(Facts {
             occurrences: occurrences.into_values().collect(),
             more,
@@ -2555,10 +2568,10 @@ impl Checker<'_> {
                 .map(|(span, text)| (span.span(), text))
                 .collect(),
             hints: hints.into_values().collect(),
-            impls: Vec::new(),
+            impls,
             calls: calls.into_iter().map(|(_, call)| call).collect(),
             scopes,
-            units: Vec::new(),
+            units,
             receivers,
             expected,
             cases,
@@ -2728,18 +2741,13 @@ impl Checker<'_> {
         }
     }
 
-    /// The facts of what the program declares besides its bindings: its
-    /// `impl`s, and its traits' members without bodies.
-    pub(crate) fn declared_facts(&self, facts: &mut Facts) {
-        let mut symbols: BTreeMap<SymbolKey, SymbolFact> = std::mem::take(&mut facts.symbols)
-            .into_iter()
-            .map(|fact| (fact.key.clone(), fact))
-            .collect();
-        let mut occurrences: BTreeMap<SpanKey, OccurrenceFact> =
-            std::mem::take(&mut facts.occurrences)
-                .into_iter()
-                .map(|occurrence| (SpanKey::of(occurrence.span), occurrence))
-                .collect();
+    /// Record trait members without bodies and directory symbols, and
+    /// collect the facts for the program's units and `impl`s.
+    fn declared_facts(
+        &self,
+        symbols: &mut BTreeMap<SymbolKey, SymbolFact>,
+        occurrences: &mut BTreeMap<SpanKey, OccurrenceFact>,
+    ) -> (Vec<UnitFact>, Vec<ImplFact>) {
         for id in &self.trait_order {
             let Some(info) = self.traits.get(id) else {
                 continue;
@@ -2768,6 +2776,7 @@ impl Checker<'_> {
                 .or_default()
                 .push((path, number(unit)));
         }
+        let mut units = Vec::new();
         for (id, unit) in self.modules.units() {
             let mut imports = Vec::new();
             let mut preludes = Vec::new();
@@ -2792,7 +2801,7 @@ impl Checker<'_> {
                 .flat_map(|file| targets.remove(&file.file).unwrap_or_default())
                 .collect();
             paths.sort_by_key(|(path, _)| SpanKey::of(*path));
-            facts.units.push(UnitFact {
+            units.push(UnitFact {
                 id: number(id),
                 name: unit.name.as_str().into(),
                 is_directory: unit.directory,
@@ -2804,8 +2813,7 @@ impl Checker<'_> {
                 directory,
             });
         }
-        facts.symbols = symbols.into_values().collect();
-        facts.occurrences = occurrences.into_values().collect();
+        let mut impls = Vec::with_capacity(self.impls.len());
         for info in self.impls.iter() {
             let implements = info.trait_def.as_ref().and_then(|def| decl_key(def));
             let members = info
@@ -2831,13 +2839,14 @@ impl Checker<'_> {
                     (key, member)
                 })
                 .collect();
-            facts.impls.push(ImplFact {
+            impls.push(ImplFact {
                 span: info.span,
                 ty: type_definition(&info.ty),
                 implements,
                 methods,
             });
         }
+        (units, impls)
     }
 }
 
