@@ -54,6 +54,13 @@ import libs/helpers
 helpers.join(["a", "b"], ", ")
 ```
 
+If an imported [type takes types](~gcsl2/language/declaring-types#types-that-take-types),
+give its arguments after its name. For example, if `util` declares
+`type Pair<T> = distinct { left: T; right: T }`, you can use
+`util.Pair<Int>` as a type or make a pair with
+`util.Pair<Int>{ left = 1; right = 2 }`. The same rule applies when a
+directory exports a type from another directory.
+
 A function an imported directory declares reads that directory's fields,
 however it's reached: read through the import, as `helpers.join` or a name
 taken from it, or through the directory's object, and wherever it's put

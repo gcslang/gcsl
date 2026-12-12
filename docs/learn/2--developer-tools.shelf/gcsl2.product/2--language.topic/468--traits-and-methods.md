@@ -446,6 +446,12 @@ Each type parameter of an `impl` must be fixed by the type it's for, or by
 an argument that a use chooses. `impl<T> Source<T> for Counter` is an
 error: nothing says what `T` is.
 
+In a direct method call, GCSL 2 can infer an `impl`'s type parameters from
+the arguments you pass. In `[1, 2].add(["x", true])`, the first list
+gives `1 | 2` and the second gives `"x" | true`. The result has type
+`List<1 | 2 | "x" | true>`. If you store `[1, 2].add` without calling it,
+the second list's item type takes its bound, `Any`.
+
 ## Default impls
 
 `default impl Trait for Type { … }` is an `impl` that gives way: an
@@ -564,6 +570,11 @@ for shape in shapes { shape.describe() }    # ["a shape of area 6.0", "a shape o
 need to fit a trait bound, since the bound says what each member can do,
 not what it holds. An enum bounded by a trait is declared at the top level
 of a file, as an `impl` is.
+
+A named trait can take type arguments here too. With
+`type E = enum Source<Int>`, writing `impl E for E::A` implements
+`Source<Int>` for `E::A`. Each member must satisfy that bound, so
+`first()` on a value of type `E` gives an `Int`.
 
 A member without an `impl` of its own takes the trait's default methods, so
 a trait whose methods all have defaults needs no `impl` at all. That makes

@@ -164,12 +164,13 @@ many files read it.
 The file is the unit for effects. A file's top-level effects, its ordered
 statements, `let`s and fields, run at most once, before the effects of any
 file that mentions it. A file mentions another when it uses a name the
-other declares at its top level, or imports the other's directory, which
-mentions every file of it. The file run mentions what it needs, those
-files mention what they need, and so on: each of them runs its effects
-before the files that mention it, and the file run runs its own last. A
-file that nothing mentions doesn't run, even in the directory of the file
-run.
+other declares at its top level, including a type such as `Box<Int>`.
+Importing a directory mentions every file in it.
+
+The file you run mentions what it needs, those files mention what they
+need, and so on. Each file runs its effects before the files that mention
+it. The file you run performs its own effects last. A file that nothing
+mentions doesn't run, even in the same directory.
 
 In a module with these two files:
 
