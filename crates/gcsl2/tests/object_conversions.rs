@@ -263,6 +263,21 @@ fn f(flag: Bool): Result {
 }
 
 #[test]
+fn an_object_bound_is_not_the_exact_shape_of_an_argument() {
+    check(
+        "fn result<T: { a: Int }>(x: T): { a: Int } { x }
+fn binding<T: { a: Int }>(x: T) { let y: { a: Int } = x; y }
+fn nested<T: { a: Int }>(x: T): { row: { a: Int } } { { row = x } }
+fn optional<T: { a: Int }>(x: T): { a: Int }? { x }
+fn row<T: { row: { a: Int } }>(x: T): { row: { a: Int } } { x }
+fn keep<T: { a: Int }>(x: T): T | { a: Int } { x }
+let item = { a = 1; hidden = 2 }
+[result(item), binding(item), nested(item), optional(item), row({ row = item }), keep(item)]",
+        "[{ a = 1 }, { a = 1 }, { row = { a = 1 } }, { a = 1 }, { row = { a = 1 } }, { a = 1; hidden = 2 }]",
+    );
+}
+
+#[test]
 fn opaque_identical_shapes_never_panic_in_a_projection() {
     let mut sources = SourceMap::new();
     let text = r#"fn make(t: Bool) {

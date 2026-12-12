@@ -38,7 +38,22 @@ struct AliasPlans {
 
 /// For a conversion from a known type, the source, target and whether
 /// fields are stripped all matter.
-type FieldPlans = HashMap<(AliasPair, bool), Option<Arc<Coercion>>>;
+#[derive(Default)]
+struct FieldPlans {
+    cached: HashMap<(AliasPair, bool), Option<Arc<Coercion>>>,
+    /// A bound guarantees the listed fields, but can hide additional
+    /// fields, including in objects nested inside it.
+    through_bound: bool,
+}
+
+fn through_bound(ty: &Ty) -> bool {
+    match ty.unfold() {
+        Ty::Var(_) => true,
+        Ty::Union(members) => members.iter().any(through_bound),
+        Ty::Named(named) if !named.def.is_recursive() => through_bound(named.payload()),
+        _ => false,
+    }
+}
 
 /// Expose alternatives hidden behind aliases before grouping lists.
 /// Recursive aliases must keep their own conversion-table entries, and
@@ -271,7 +286,7 @@ impl Checker<'_> {
     /// fields, and only integers are converted. A value given a type that
     /// keeps no mark for it loses its mark: see [`loses_mark`].
     pub(crate) fn coercion(&mut self, source: &Ty, target: &Ty, strip: bool) -> Option<Coercion> {
-        self.coerce_with(source, target, strip, &mut FieldPlans::new())
+        self.coerce_with(source, target, strip, &mut FieldPlans::default())
     }
 
     fn coerce_with(
@@ -299,12 +314,12 @@ impl Checker<'_> {
         plans: &mut FieldPlans,
     ) -> Option<Arc<Coercion>> {
         let key = AliasPair::of(source, target).map(|pair| (pair, strip));
-        if let Some(plan) = key.and_then(|pair| plans.get(&pair)) {
+        if let Some(plan) = key.and_then(|pair| plans.cached.get(&pair)) {
             return plan.clone();
         }
         let plan = self.coerce_with(source, target, strip, plans).map(Arc::new);
         if let Some(pair) = key {
-            plans.insert(pair, plan.clone());
+            plans.cached.insert(pair, plan.clone());
         }
         plan
     }
@@ -356,6 +371,31 @@ impl Checker<'_> {
         // A distinct type's value, or a type parameter's, converts as its
         // payload or its bound does, and a value given another type loses
         // its mark with the fields it loses.
+        if strip
+            && matches!(source.unfold(), Ty::Var(_))
+            && target
+                .members()
+                .iter()
+                .any(|member| member == source.unfold())
+        {
+            return None;
+        }
+        if strip
+            && !plans.through_bound
+            && matches!(
+                target.unfold(),
+                Ty::Object(_) | Ty::List(_) | Ty::Tuple(_) | Ty::Union(_)
+            )
+            && through_bound(source)
+        {
+            // Conversion through an open bound cannot reuse a cached
+            // no-op proved for the same record with an exact shape.
+            let mut open = FieldPlans {
+                through_bound: true,
+                ..FieldPlans::default()
+            };
+            return self.marked_coercion(source, target, strip, &mut open);
+        }
         let source = &source.operational();
         match target.unfold() {
             Ty::Float => source
@@ -391,7 +431,8 @@ impl Checker<'_> {
             // passed often gives us the exact same type allocation.
             // Reuse the proof that no field needs conversion or rebinding.
             Ty::Object(target_object)
-                if matches!(source, Ty::Object(row) if Arc::ptr_eq(row, target_object))
+                if !plans.through_bound
+                    && matches!(source, Ty::Object(row) if Arc::ptr_eq(row, target_object))
                     && target_object.is_data_record() =>
             {
                 None
@@ -423,7 +464,8 @@ impl Checker<'_> {
                     fields.push(self.field_plan(&field_source, field_target, strip, plans));
                 }
                 // Every object it can be already has exactly these fields.
-                let exact = target_object.rests().is_empty()
+                let exact = !plans.through_bound
+                    && target_object.rests().is_empty()
                     && objects.iter().all(|object| {
                         object.fields().len() == target_object.fields().len()
                             && object.keyed_fields().len() == target_object.keyed_fields().len()
@@ -545,7 +587,9 @@ impl Checker<'_> {
             // object it is taken from.
             Ty::Function(_) | Ty::Callable if strip => Some(Coercion::Method),
             Ty::List(target_element) => {
-                if let Some(plan) = record_items(source, target_element, strip) {
+                if !plans.through_bound
+                    && let Some(plan) = record_items(source, target_element, strip)
+                {
                     return plan;
                 }
                 // Joining a tuple's item types first can lose the only
@@ -896,7 +940,7 @@ mod tests {
             Ty::Int,
         )])))));
         let narrower = alias(&declaration(Ty::empty_object()));
-        let mut fields = FieldPlans::new();
+        let mut fields = FieldPlans::default();
         assert!(
             checker
                 .field_plan(&wider, &narrower, true, &mut fields)
