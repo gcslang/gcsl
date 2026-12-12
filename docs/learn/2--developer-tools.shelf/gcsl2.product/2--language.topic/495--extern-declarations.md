@@ -95,6 +95,10 @@ instead.
 A callable parameter of an `extern fn` is call-only unless it's written
 `escaping`, as any function's is. See [Functions](~gcsl2/language/functions).
 
+Use [`inspect.isPure`](~gcsl2/language/inspection) to ask whether GCSL
+can guarantee that a callable needs no host operation. An unordered
+function can still need the host.
+
 A lambda given to an operation can't change bindings of the code it's
 written in. A host runs a callable it's given separately from the code
 that called the operation, so a change could never come back. Giving such

@@ -140,8 +140,10 @@ computes, so two bodies that differ only in their properties are one
 piece of work. A kind that wants a property to count, such as a target
 architecture, reads it and passes it on in what it does.
 
-Reading a property from a definition in GCSL, with `inspect`, is not
-available in this version of GCSL 2. A host reads a definition's
-properties without running the program.
+Use `inspect.property(f, p)` to read property `p` on definition `f`.
+You can also read it from the thunk a kind receives. See
+[Inspecting GCSL Values](~gcsl2/language/inspection) for a test runner
+that reads a timeout. A host can read the properties without running
+the program.
 
 See [Kinds](~gcsl2/language/kinds) for definitions written with a kind.

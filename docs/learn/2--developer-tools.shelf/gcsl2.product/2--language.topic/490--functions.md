@@ -455,6 +455,11 @@ callable parameter is. Since `Thunk<R>` is unordered, an ordered argument,
 such as `print(1)`, is an error; a parameter that takes ordered code is
 written `() -> R`.
 
+Use `inspect.explain` to run a thunk and see the expression and values
+behind its result. The type `Callable` lets you inspect a function
+without knowing the types of its arguments. See
+[Inspecting GCSL Values](~gcsl2/language/inspection).
+
 ## Generic functions
 
 A function can take types as well as values. Its type parameters go in
