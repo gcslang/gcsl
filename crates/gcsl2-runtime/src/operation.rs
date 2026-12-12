@@ -44,7 +44,7 @@
 //!
 //! [`NodeKind::Operation`]: crate::ir::NodeKind::Operation
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::{any::Any, fmt, num::NonZeroU64};
@@ -585,7 +585,7 @@ struct Record {
     next: u64,
     /// The numbers of the calls answered with a pending result that was
     /// not yet received.
-    pending: HashSet<u64>,
+    pending: HashMap<u64, CallId>,
     /// The first outstanding failure. An earlier failure overtakes a
     /// later one even if the host has already supplied the later answer.
     /// Once received, no later failure can affect recovery work.
@@ -651,7 +651,7 @@ impl Line {
         // An earlier failure may have overtaken this call while its
         // callback was running. Its result will never be needed.
         if !record.overtook.contains(&call) {
-            record.pending.insert(number);
+            record.pending.insert(number, call);
         }
     }
 
@@ -667,7 +667,7 @@ impl Line {
     /// host that keeps the order knows it now, and performs none of them.
     pub(crate) fn given_failure(&self, number: u64) {
         let mut record = self.record();
-        if !record.pending.contains(&number) || record.failed.is_some_and(|n| n <= number) {
+        if !record.pending.contains_key(&number) || record.failed.is_some_and(|n| n <= number) {
             return;
         }
         record.overtake_after(number);
@@ -679,7 +679,7 @@ impl Line {
     /// now was overtaken.
     pub(crate) fn received(&self, number: u64, failed: bool) {
         let mut record = self.record();
-        if !record.pending.remove(&number) {
+        if record.pending.remove(&number).is_none() {
             return;
         }
         if record.failed == Some(number) {
@@ -691,6 +691,18 @@ impl Line {
         if record.pending.is_empty() {
             record.issued.clear();
         }
+    }
+
+    /// A failed parallel group abandons the pending ordered work of its
+    /// other lines. Unordered work may be shared with unrelated requests.
+    pub(crate) fn cancel(&self, branch: &Line) {
+        let calls: Vec<_> = branch
+            .record()
+            .pending
+            .drain()
+            .map(|(_, call)| call)
+            .collect();
+        self.record().overtaken.extend(calls);
     }
 
     /// The calls found overtaken since this was last asked.

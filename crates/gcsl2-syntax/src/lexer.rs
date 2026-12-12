@@ -104,7 +104,7 @@ fn lex_ending(text: &str, ending: Option<usize>) -> (Vec<Token>, Strings) {
         text: cut.map_or(text, |(_, at)| &text[..at]),
         pos: 0,
         modes: vec![Mode::Code { braces: 0 }],
-        raw_next: false,
+        string_mode: StringMode::default(),
         spanning: None,
     };
     let mut tokens = Vec::new();
@@ -126,9 +126,9 @@ fn lex_ending(text: &str, ending: Option<usize>) -> (Vec<Token>, Strings) {
             Mode::Code { .. } => lexer.token(),
             Mode::Text {
                 quotes,
-                raw,
+                mode,
                 opened,
-            } => lexer.string_token(quotes, raw, opened),
+            } => lexer.string_token(quotes, mode, opened),
         };
         let len = u32::try_from(lexer.pos - start).expect("checked above");
         tokens.push(Token { kind, len });
@@ -145,6 +145,14 @@ fn lex_ending(text: &str, ending: Option<usize>) -> (Vec<Token>, Strings) {
 }
 
 /// What the lexer is inside.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum StringMode {
+    #[default]
+    Normal,
+    Raw,
+    Regex,
+}
+
 #[derive(Clone, Copy)]
 enum Mode {
     /// Code: the file itself, or an interpolation. `braces` counts the
@@ -155,7 +163,7 @@ enum Mode {
     /// `opened`.
     Text {
         quotes: usize,
-        raw: bool,
+        mode: StringMode,
         opened: usize,
     },
 }
@@ -215,9 +223,8 @@ struct Lexer<'t> {
     pos: usize,
     /// What the lexer is inside, innermost last.
     modes: Vec<Mode>,
-    /// Whether the string about to open is raw, because the tag `r` was
-    /// just lexed.
-    raw_next: bool,
+    /// The most recent tag determines how the next string handles braces.
+    string_mode: StringMode,
     /// The first string opened with one quote whose text spans a line
     /// break, by the offset of its quote, if one has been lexed.
     spanning: Option<usize>,
@@ -408,7 +415,11 @@ impl Lexer<'_> {
         self.eat_while(word_tail);
         let kind = word_kind(&self.text[start..self.pos]);
         if kind == K::Ident && self.peek(0) == Some('"') {
-            self.raw_next = &self.text[start..self.pos] == "r";
+            self.string_mode = match &self.text[start..self.pos] {
+                "r" => StringMode::Raw,
+                "re" => StringMode::Regex,
+                _ => StringMode::Normal,
+            };
             return K::StringTag;
         }
         kind
@@ -429,10 +440,9 @@ impl Lexer<'_> {
             self.pos -= 1;
             quotes = 1;
         }
-        let raw = std::mem::take(&mut self.raw_next);
         self.modes.push(Mode::Text {
             quotes,
-            raw,
+            mode: std::mem::take(&mut self.string_mode),
             opened,
         });
         SyntaxKind::StringOpen
@@ -440,7 +450,8 @@ impl Lexer<'_> {
 
     /// The next token of the text of a string opened with `quotes` quotes,
     /// at offset `opened`.
-    fn string_token(&mut self, quotes: usize, raw: bool, opened: usize) -> SyntaxKind {
+    fn string_token(&mut self, quotes: usize, mode: StringMode, opened: usize) -> SyntaxKind {
+        let raw = mode == StringMode::Raw;
         let start = self.pos;
         loop {
             match self.peek(0) {
@@ -455,6 +466,13 @@ impl Lexer<'_> {
                     }
                     self.pos += run;
                 }
+                // Counts in patterns, e.g. {2,4}, belong to the regex.
+                Some('{')
+                    if mode == StringMode::Regex
+                        && self.peek(1).is_some_and(|c| c.is_ascii_digit()) =>
+                {
+                    self.pos += 1
+                }
                 Some('{') if !raw => {
                     if self.peek(1) != Some('{') {
                         break;
@@ -467,7 +485,22 @@ impl Lexer<'_> {
                     // so that `\"` and `\{` never end the text, and so are
                     // the braces of `\u{…}`.
                     self.bump();
-                    if self.peek(0).is_some() && self.bump() == 'u' && self.eat('{') {
+                    if self.peek(0).is_some() {
+                        let escape = self.bump();
+                        // Braced regex escapes include \p{Letter}, \x{FF}
+                        // and \b{start}. Leave their contents untouched.
+                        // Other braces following \b can interpolate a word.
+                        let pattern_escape = mode == StringMode::Regex
+                            && match escape {
+                                'p' | 'P' | 'x' | 'U' => true,
+                                'b' => ["{start}", "{end}", "{start-half}", "{end-half}"]
+                                    .iter()
+                                    .any(|name| self.text[self.pos..].starts_with(name)),
+                                _ => false,
+                            };
+                        if !(escape == 'u' || pattern_escape) || !self.eat('{') {
+                            continue;
+                        }
                         self.eat_while(|c| !matches!(c, '}' | '"' | '\n' | '\r'));
                         self.eat('}');
                     }

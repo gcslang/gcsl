@@ -1421,6 +1421,28 @@ pub enum NodeKind {
     /// makes, which runs before its block gives its value. There are at
     /// least two nodes.
     Guarded(Vec<NodeId>),
+    /// Evaluate the branches on independent ordered lines. Each is a
+    /// read of a fresh slot. Only named branches contribute fields.
+    Parallel {
+        /// Names in source order, or None for a standalone call.
+        names: Vec<Option<Arc<str>>>,
+        /// One slot read per branch.
+        branches: Vec<NodeId>,
+    },
+    /// Register cleanup while evaluating the rest of this block.
+    Defer {
+        /// The continuation after registration.
+        body: NodeId,
+        /// Run on normal exit, early exit, or failure.
+        cleanup: NodeId,
+    },
+    /// The normal edge out of a block within a shared control plan.
+    EndDefers {
+        /// Number of registrations in this block.
+        count: usize,
+        /// The continuation in the enclosing scope.
+        next: NodeId,
+    },
     /// A failure: the error the first node gives, a member of `Error`,
     /// computed in full, is thrown, with the error the second gives, if
     /// there is one, as its cause. An error that was caught keeps the
@@ -1486,6 +1508,7 @@ impl NodeKind {
             | NodeKind::SpreadItems(operand)
             | NodeKind::Builtin(_, operand)
             | NodeKind::Abort(operand)
+            | NodeKind::EndDefers { next: operand, .. }
             | NodeKind::Not(operand)
             | NodeKind::Is(_, operand)
             | NodeKind::OutermostIs(_, operand)
@@ -1510,6 +1533,10 @@ impl NodeKind {
             NodeKind::TestType { value, ty, .. } => (Some(*value), Some(*ty), &[]),
             NodeKind::TypeUnion(left, right) => (Some(*left), Some(*right), &[]),
             NodeKind::Arith(_, _, lhs, rhs)
+            | NodeKind::Defer {
+                body: lhs,
+                cleanup: rhs,
+            }
             | NodeKind::Compare(_, _, lhs, rhs)
             | NodeKind::And(lhs, rhs)
             | NodeKind::Or(lhs, rhs)
@@ -1547,6 +1574,7 @@ impl NodeKind {
             NodeKind::Chain(operands, _)
             | NodeKind::Diverge(operands)
             | NodeKind::Guarded(operands) => (None, None, operands),
+            NodeKind::Parallel { branches, .. } => (None, None, branches),
             NodeKind::BuiltinMany(_, operands) => (None, None, operands),
             NodeKind::Report(report) => (None, report.message, &report.shown),
             NodeKind::Interpolate { values, .. } => (None, None, values),
@@ -1645,6 +1673,9 @@ impl NodeKind {
             | NodeKind::Try(_)
             | NodeKind::Report(_)
             | NodeKind::Guarded(_)
+            | NodeKind::Parallel { .. }
+            | NodeKind::Defer { .. }
+            | NodeKind::EndDefers { .. }
             | NodeKind::Throw(..)
             | NodeKind::Abort(_)
             | NodeKind::Diverge(_) => {}
@@ -1683,6 +1714,7 @@ impl NodeKind {
             | NodeKind::KeepOwn(a)
             | NodeKind::Builtin(_, a)
             | NodeKind::Abort(a)
+            | NodeKind::EndDefers { next: a, .. }
             | NodeKind::CheckLength { list: a, .. }
             | NodeKind::HasLength { list: a, .. }
             | NodeKind::FieldNamed { object: a, .. }
@@ -1690,6 +1722,10 @@ impl NodeKind {
             | NodeKind::Call { callee: a, .. }
             | NodeKind::CallInPlace { callee: a, .. } => *a = node(*a),
             NodeKind::Arith(_, _, a, b)
+            | NodeKind::Defer {
+                body: a,
+                cleanup: b,
+            }
             | NodeKind::Compare(_, _, a, b)
             | NodeKind::And(a, b)
             | NodeKind::Or(a, b)
@@ -1741,6 +1777,9 @@ impl NodeKind {
             NodeKind::View { object, .. } => *object = node(*object),
             NodeKind::Chain(operands, _)
             | NodeKind::Guarded(operands)
+            | NodeKind::Parallel {
+                branches: operands, ..
+            }
             | NodeKind::Diverge(operands)
             | NodeKind::Interpolate {
                 values: operands, ..

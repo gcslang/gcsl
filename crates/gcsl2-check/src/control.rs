@@ -395,16 +395,35 @@ pub(crate) enum PlanItem {
     Exit(usize),
     /// Compute the guard in a slot, then go on.
     Guard(SlotAt),
+    /// Register a cleanup when this point in the plan is reached.
+    Defer(SlotAt),
+    /// Close this block before continuing in the outer plan.
+    EndDefers(usize),
     /// Choose one of the sequences, then go on with what follows.
     Branch(Selector, Vec<Vec<PlanItem>>),
 }
 
 impl PlanItem {
+    /// A callable's implicit return still needs its final expression.
+    /// On every path that reaches it, keep the innermost cleanups around
+    /// that expression, just as for an explicit return. Stop at the first
+    /// intervening statement. Loop items deliberately remain lazy.
+    pub(crate) fn returning(plan: &mut Vec<Self>) {
+        while matches!(plan.last(), Some(Self::EndDefers(_))) {
+            plan.pop();
+        }
+        if let Some(Self::Branch(_, arms)) = plan.last_mut() {
+            for arm in arms {
+                Self::returning(arm);
+            }
+        }
+    }
+
     fn has_guard(&self) -> bool {
         match self {
-            Self::Guard(_) => true,
+            Self::Guard(_) | Self::Defer(_) => true,
             Self::Branch(_, branches) => branches.iter().flatten().any(Self::has_guard),
-            Self::Exit(_) => false,
+            Self::Exit(_) | Self::EndDefers(_) => false,
         }
     }
 }
@@ -631,6 +650,14 @@ impl Checker<'_> {
             "continue"
         };
         let span = self.span(node);
+        if self.flow.loops.is_empty() && self.callables.last().is_some_and(|c| c.parallel.is_some())
+        {
+            self.report(Diagnostic::error(
+                format!("`{word}` cannot leave a `parallel` branch"),
+                span,
+            ));
+            return Typed::ERROR;
+        }
         if self.flow.loops.is_empty() && self.trying {
             self.report(Diagnostic::error(
                 format!("`{word}` cannot leave a `try` or a `catch`"),
@@ -1577,6 +1604,23 @@ impl Checker<'_> {
         let mut node = next;
         for item in plan.iter().rev() {
             node = match item {
+                PlanItem::Defer(slot) => {
+                    let cleanup = self.load(*slot, span);
+                    self.add(
+                        NodeKind::Defer {
+                            body: node,
+                            cleanup,
+                        },
+                        span,
+                    )
+                }
+                PlanItem::EndDefers(count) => self.add(
+                    NodeKind::EndDefers {
+                        count: *count,
+                        next: node,
+                    },
+                    span,
+                ),
                 PlanItem::Exit(index) => leaf(self, *index)?,
                 PlanItem::Guard(slot) => {
                     let guard = self.load(*slot, span);

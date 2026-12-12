@@ -144,7 +144,7 @@ pub enum ErrorKind {
         /// The operation, as a host binds it.
         operation: Arc<str>,
         /// The host's answer, in its debug form, shortened if it is long.
-        answer: Arc<str>,
+        answer: Arc<String>,
         /// What the declaration allows: the type it gives, or the errors
         /// it throws, `None` if it throws none.
         allowed: Option<Arc<str>>,
@@ -369,6 +369,8 @@ pub struct EvalError {
     pub trace: Vec<TraceStep>,
     /// The error this one was thrown from, with `from`.
     pub cause: Option<Arc<EvalError>>,
+    /// Additional failures during block cleanup, in occurrence order.
+    pub secondary: Option<Arc<Vec<EvalError>>>,
     /// The call whose callable argument produced this failure.
     pub argument_of: Option<crate::CallId>,
 }
@@ -389,7 +391,17 @@ impl EvalError {
             error: None,
             trace: Vec::new(),
             cause: None,
+            secondary: None,
             argument_of: None,
+        }
+    }
+
+    pub(crate) fn also(&mut self, mut error: EvalError) {
+        let extra = error.secondary.take();
+        let errors = Arc::make_mut(self.secondary.get_or_insert_with(Arc::default));
+        errors.push(error);
+        if let Some(more) = extra {
+            errors.extend(Arc::unwrap_or_clone(more));
         }
     }
 
@@ -413,12 +425,22 @@ impl EvalError {
     /// have messages of their own.
     pub fn to_diagnostic_with(&self, message: &dyn Fn(&EvalError) -> String) -> Diagnostic {
         let mut diagnostic = self.own_diagnostic(message);
+
         for step in &self.trace {
             let text = match step {
                 TraceStep::Value(_) => "needed by this",
                 TraceStep::Call(_) | TraceStep::DefinedCall { .. } => "in this call",
             };
             diagnostic = diagnostic.with_related(step.span(), text);
+        }
+        for other in self.secondary.iter().flat_map(|errors| errors.iter()) {
+            diagnostic = diagnostic.with_related(
+                other.span,
+                format!(
+                    "another failure on leaving the block: {}",
+                    other.message(message)
+                ),
+            );
         }
         let mut cause = self.cause.as_deref();
         while let Some(error) = cause {

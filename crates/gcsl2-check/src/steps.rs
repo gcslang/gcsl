@@ -278,7 +278,7 @@ impl Checker<'_> {
     /// effects at its top level that `entry` mentions, or that one it
     /// mentions does, and so on, each before those of the files that
     /// mention it, and `entry`'s own last.
-    pub(crate) fn main_lines(&mut self, entry: Option<FileId>) -> Vec<SlotAt> {
+    pub(crate) fn main_lines(&mut self, entry: Option<FileId>) -> Vec<(FileId, FileLine)> {
         if self.file_lines.is_empty() {
             return Vec::new();
         }
@@ -372,7 +372,7 @@ impl Checker<'_> {
             .collect();
         execution_order(&running, reached)
             .into_iter()
-            .flat_map(|file| self.file_lines[&file].slots.iter().copied())
+            .map(|file| (file, self.file_lines.remove(&file).expect("scheduled file")))
             .collect()
     }
 
@@ -536,6 +536,8 @@ pub(crate) fn is_step(checker: &Checker<'_>, node: Option<NodeId>) -> bool {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FileLine {
     pub(crate) slots: Vec<SlotAt>,
+    /// Indexes of registrations among the ordered steps.
+    pub(crate) deferred: Vec<usize>,
     /// Where its first ordered statement is, if it has one.
     pub(crate) first: Option<Span>,
 }

@@ -2613,6 +2613,8 @@ impl Checker<'_> {
             }
             if !this.flow.diverging {
                 let slot = value.node.map(|node| this.slot(node));
+                let context = this.flow.loops.last_mut().expect("the callable's own context");
+                crate::control::PlanItem::returning(context.plan.last_mut().expect("a sequence is open"));
                 this.exit(ExitKind::Stop, Some(slot), value.ty.clone(), body_span);
             }
             let unplanned = this.end_steps();

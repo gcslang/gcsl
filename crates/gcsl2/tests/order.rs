@@ -525,6 +525,283 @@ fn issued(text: &str) -> Vec<String> {
 }
 
 #[test]
+fn deferred_calls_run_at_scope_exit_in_reverse_registration_order() {
+    let text = r#"
+        fn work() -> Int {
+            defer write("outer")
+            if true { defer write("inner"); write("start") }
+            write("end")
+            defer write("last")
+            return 7
+        }
+        defer write("file")
+        work()
+    "#;
+    assert_eq!(
+        issued(text),
+        [
+            "write(\"start\") #0",
+            "write(\"inner\") #1",
+            "write(\"end\") #2",
+            "write(\"last\") #3",
+            "write(\"outer\") #4",
+            "write(\"file\") #5",
+        ]
+    );
+    let (result, _, _) = calls(text, true, true);
+    assert_eq!(result.unwrap().to_string(), "7");
+}
+
+#[test]
+fn defer_survives_abort_and_skips_registrations_that_were_not_reached() {
+    for later in [false, true] {
+        let (result, order, _) = calls(
+            r#"
+            defer write("clean")
+            defer fails("close")
+            abort "original"
+            defer write("late")
+            1
+        "#,
+            true,
+            later,
+        );
+        assert_eq!(order, ["fails(\"close\") #0", "write(\"clean\") #1"]);
+        let error = result.unwrap_err();
+        assert!(error.is_abort());
+        assert_eq!(error.to_diagnostic().message, "original");
+        assert_eq!(error.secondary.unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn defer_does_not_force_lazy_fields_and_each_iteration_has_its_own_scope() {
+    let text = r#"
+        fn work() -> { value: Int; unused: Int } {
+            defer write("closed")
+            for i in [1, 2, 3] {
+                defer write("{i}")
+                if i == 1 { continue }
+                if i == 2 { break }
+            }
+            { value = 7; unused = 1 // 0 }
+        }
+        work().value
+    "#;
+    let (result, order, _) = calls(text, true, true);
+    assert_eq!(result.unwrap().to_string(), "7");
+    assert_eq!(
+        order,
+        ["write(\"1\") #0", "write(\"2\") #1", "write(\"closed\") #2"]
+    );
+}
+
+#[test]
+fn parallel_waits_for_the_enclosing_line_before_starting_new_lines() {
+    for body in [
+        r#"parallel { a = read("a"); b = read("b") }"#,
+        r#"try parallel { a = read("a"); b = fails("b") } catch 0"#,
+    ] {
+        let text = format!(r#"write("before"); {body}; write("after")"#);
+        let host = Arc::new(Recorder::new(true));
+        let code = program(&text, true);
+        let mut run = Run::new(Arc::new(Graph::with_operations(code, host.clone())));
+        let RunStop::Waiting(first) = run.step() else {
+            panic!("expected first write")
+        };
+        assert_eq!(first.len(), 1);
+        assert_eq!(
+            host.calls.lock().unwrap().as_slice(),
+            ["write(\"before\") #0"]
+        );
+        let (fulfil, RawAnswer::Value(value)) = host.kept.lock().unwrap().pop().unwrap() else {
+            panic!()
+        };
+        fulfil.value(value);
+        let RunStop::Waiting(branches) = run.step() else {
+            panic!("expected both branches")
+        };
+        assert_eq!(branches.len(), 2);
+        assert_eq!(host.calls.lock().unwrap().len(), 3);
+    }
+}
+
+#[test]
+fn parallel_keeps_independent_lines_and_waits_for_each_result() {
+    let text = r#"
+        fn twice(s: String) -> Int { read(s) + read(s) }
+        let r = parallel { left = twice("a"); right = twice("bb"); write("started") }
+        write("done")
+        r.left + r.right
+    "#;
+    let (result, order, stops) = calls(text, true, true);
+    assert_eq!(result.unwrap().to_string(), "6");
+    assert_eq!(
+        order,
+        [
+            "read(\"a\") #0",
+            "read(\"bb\") #0",
+            "write(\"started\") #0",
+            "read(\"a\") #1",
+            "read(\"bb\") #1",
+            "write(\"done\") #0"
+        ]
+    );
+    assert_eq!(stops, 3);
+}
+
+#[test]
+fn a_parallel_failure_cancels_a_pending_sibling_without_waiting_for_it() {
+    let host = Arc::new(Recorder::new(true));
+    let code = program(
+        r#"try parallel { a = read("slow"); b = fails("bad") } catch 17"#,
+        true,
+    );
+    let mut run = Run::new(Arc::new(Graph::with_operations(code, host.clone())));
+    let RunStop::Waiting(demands) = run.step() else {
+        panic!("expected pending reads")
+    };
+    assert_eq!(demands.len(), 2);
+    let (fulfil, RawAnswer::Error(error)) = host.kept.lock().unwrap().pop().unwrap() else {
+        panic!()
+    };
+    fulfil.error(error);
+    let RunStop::Finished(Ok(value)) = run.step() else {
+        panic!("the slow call was not cancelled")
+    };
+    assert_eq!(value.to_string(), "17");
+    assert_eq!(run.overtaken(), [demands[0].call]);
+}
+
+#[test]
+fn a_cancelled_branch_runs_cleanup_even_if_it_was_already_waiting() {
+    for started in [false, true] {
+        let host = Arc::new(Recorder::new(true));
+        let work = if started { "1" } else { "read(\"slow\")" };
+        let text = format!(
+            r#"
+            fn work() -> Int {{ defer write("closed"); {work} }}
+            try parallel {{ a = work(); b = fails("bad") }} catch 17
+        "#
+        );
+        let code = program(&text, true);
+        let mut run = Run::new(Arc::new(Graph::with_operations(code, host.clone())));
+        let RunStop::Waiting(first) = run.step() else {
+            panic!("expected branches")
+        };
+        assert_eq!(first.len(), 2);
+        let (fulfil, RawAnswer::Error(error)) = host.kept.lock().unwrap().pop().unwrap() else {
+            panic!()
+        };
+        fulfil.error(error);
+        let RunStop::Waiting(second) = run.step() else {
+            panic!("cleanup should wait")
+        };
+        assert_eq!(second.len(), 1);
+        if started {
+            assert_eq!(second[0].call, first[0].call);
+            assert!(run.overtaken().is_empty());
+        } else {
+            assert_ne!(second[0].call, first[0].call);
+            assert_eq!(run.overtaken(), [first[0].call]);
+        }
+        let (fulfil, RawAnswer::Value(value)) = host.kept.lock().unwrap().pop().unwrap() else {
+            panic!()
+        };
+        fulfil.value(value);
+        let RunStop::Finished(Ok(value)) = run.step() else {
+            panic!("cleanup should finish")
+        };
+        assert_eq!(value.to_string(), "17");
+        assert_eq!(
+            host.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.starts_with("write"))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn defer_preserves_the_first_failure_unless_cleanup_aborts() {
+    let cases = [
+        (
+            r#"defer fails("a"); defer fails("b"); fails("body")"#,
+            "body",
+            2,
+        ),
+        (r#"defer fails("a"); defer fails("b"); 1"#, "b", 1),
+        (
+            r#"fn f() -> Int { defer fails("a"); throw "body" }; f()"#,
+            "body",
+            1,
+        ),
+        (r#"defer abort "fatal"; fails("body")"#, "fatal", 1),
+    ];
+    for (text, primary, extras) in cases {
+        for later in [false, true] {
+            let (result, _, _) = calls(text, true, later);
+            let failure = result.unwrap_err();
+            assert!(
+                failure.to_diagnostic().message.contains(primary),
+                "{text}: {failure:?}"
+            );
+            assert_eq!(
+                failure.secondary.as_deref().map_or(0, Vec::len),
+                extras,
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn defer_keeps_the_implicit_result_inside_its_scope() {
+    for expr in [
+        r#"{ defer throw "cleanup"; bad() }"#,
+        r#"if true { defer throw "cleanup"; bad() } else { 4 }"#,
+        r#"match true { true => { defer throw "cleanup"; bad() }; else => 4 }"#,
+    ] {
+        let text = format!(
+            r#"
+            fn bad(): Int {{ abort "body" }}
+            fn f() -> Int {{ {expr} }}
+            try f() catch 17
+        "#
+        );
+        let failure = calls(&text, true, true).0.unwrap_err();
+        assert!(failure.is_abort());
+        assert_eq!(failure.to_diagnostic().message, "body");
+        assert_eq!(failure.secondary.unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn failed_acquisition_never_registers_a_cleanup() {
+    let text = r#"fails("open"); defer write("late"); 0"#;
+    assert_eq!(issued(text), ["fails(\"open\") #0"]);
+}
+
+#[test]
+fn nested_parallel_groups_share_one_pending_unordered_value() {
+    let text = r#"
+        let shared = compile("source")
+        let r = parallel { a = parallel { x = shared; y = read("a") }; b = shared }
+        [r.a.x, r.a.y, r.b]
+    "#;
+    let (result, order, stops) = calls(text, true, true);
+    assert_eq!(
+        result.unwrap().to_string(),
+        r#"["source.o", 1, "source.o"]"#
+    );
+    assert_eq!(order, ["compile(\"source\")", "read(\"a\") #0"]);
+    assert_eq!(stops, 1);
+}
+
+#[test]
 fn a_host_is_given_ordered_calls_in_the_order_written() {
     let cases: &[(&str, &[&str])] = &[
         // Statements in a block, at a file's top level and in a definition.
@@ -617,6 +894,27 @@ fn a_run_goes_on_ahead_of_ordered_calls_answered_later() {
             ["write(\"a\") #0", "write(\"b\") #1", "write(\"c\") #2"]
         );
         assert_eq!(stops, 1, "every call is issued before the first stop");
+    }
+}
+
+#[test]
+fn a_dependency_finishes_cleanup_before_its_importer_starts() {
+    let files = [
+        ("main.gcsl", "write(\"main\")\nw = y\n"),
+        ("ops.gcsl", OPS),
+        ("a.gcsl", "defer write(\"closed\")\nwrite(\"a\")\ny = 1\n"),
+    ];
+    for apart in [false, true] {
+        let (result, order, _) = calls_of(program_of(&files, true, apart), true);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            order,
+            [
+                "write(\"a\") #0",
+                "write(\"closed\") #1",
+                "write(\"main\") #2"
+            ]
+        );
     }
 }
 

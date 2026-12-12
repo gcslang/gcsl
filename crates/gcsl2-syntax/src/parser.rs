@@ -1110,6 +1110,16 @@ impl Parser<'_> {
             kind if kind.is_name() && matches!(self.nth(1), K::Eq | K::Colon) => self.binding(),
             kind if kind.is_name() && self.dotted_declaration_follows(0) => self.binding(),
             kind if kind.is_name() && is_assignment_operator(self.nth(1)) => self.assignment(),
+            K::Ident
+                if self.current_text() == "defer" && self.gap_after_next() == (true, false) =>
+            {
+                self.start(K::DeferStmt);
+                let keyword = self.current_range();
+                self.bump();
+                let depth = self.keyword_operand(keyword);
+                self.finish();
+                depth + 1
+            }
             // After the forms above, which it never is, so that most
             // statements that start with a name are not looked through for
             // it.
@@ -3914,6 +3924,21 @@ impl Parser<'_> {
             K::Ident if self.current_text() == "type" && self.type_value_follows() => {
                 Some(self.type_value())
             }
+            // Keep `parallel` available as a normal identifier outside
+            // this form, including in `if parallel { ... }`.
+            K::Ident
+                if !self.no_block
+                    && self.current_text() == "parallel"
+                    && self.nth(1) == K::LBrace
+                    && self.gap_after_next() == (true, false) =>
+            {
+                self.start(K::ParallelExpr);
+                let keyword = self.current_range();
+                self.bump();
+                let depth = self.body(keyword);
+                self.finish();
+                Some(depth + 1)
+            }
             kind if kind.is_name() && self.nth(1) == K::ColonColon => {
                 self.skip_trivia();
                 let checkpoint = self.builder.checkpoint();
@@ -4220,7 +4245,7 @@ impl Parser<'_> {
     fn string(&mut self) -> u32 {
         use SyntaxKind as K;
         self.start(K::StringExpr);
-        let raw = self.current() == K::StringTag && self.current_text() == "r";
+        let raw = self.current() == K::StringTag && matches!(self.current_text(), "r" | "re");
         if self.current() == K::StringTag {
             self.bump();
         }

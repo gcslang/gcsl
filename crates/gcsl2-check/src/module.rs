@@ -1073,6 +1073,7 @@ fn declares_field(statement: &Stmt) -> bool {
         Stmt::FnDef(_)
         | Stmt::TypeDecl(_)
         | Stmt::Assignment(_)
+        | Stmt::Defer(_)
         | Stmt::Impl(_)
         | Stmt::Expr(_)
         | Stmt::KindDef(_)
@@ -1442,6 +1443,9 @@ impl Checker<'_> {
         }
         for (file, taken) in &answer.lines {
             let line = self.file_lines.entry(*file).or_default();
+            let offset = line.slots.len();
+            line.deferred
+                .extend(taken.deferred.iter().map(|i| offset + i));
             line.slots.extend(taken.slots.iter().copied().map(slot));
             line.first = line.first.or(taken.first);
         }
@@ -1681,7 +1685,10 @@ impl Checker<'_> {
                 }
             }
             let reads = names_read(statement.syntax());
-            if matches!(statement, Stmt::Expr(_) | Stmt::Assignment(_)) {
+            if matches!(
+                statement,
+                Stmt::Expr(_) | Stmt::Defer(_) | Stmt::Assignment(_)
+            ) {
                 syntax.changed.extend(reads.iter().cloned());
             }
             let place = crate::Place::new(file, statement.syntax());

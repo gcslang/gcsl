@@ -259,6 +259,36 @@ anything. A call of a callable parameter whose type doesn't say throws what
 its argument throws; a call of any other callable whose type doesn't say
 can throw anything.
 
+## Cleanup with `defer`
+
+`defer expression` registers an expression to run when the enclosing
+block finishes. Register cleanup immediately after acquiring a resource.
+If that operation fails, the program never reaches the registration.
+
+```gcsl
+import Dir from "fs"
+
+fn work() -> {} {
+    let scratch = Dir.makeTemp()
+    defer scratch.remove(recursive = true)
+    print("Working in {scratch}")
+}
+```
+
+[Cleanup](~gcsl2/language/functions#cleanup-with-defer) runs in reverse
+order, including on `return`, `break`, `continue`, a thrown error, or
+an abort.
+
+Ordered reads finish before cleanup. Returning an object or a list
+leaves its fields or items lazy. A function that captures a handle
+doesn't keep it open. Calling that function after cleanup can fail
+because the handle is closed.
+
+Every registered cleanup gets a turn. If the block failed, that failure
+stays primary. Otherwise the first cleanup failure is primary. An abort
+takes precedence over a catchable error. When a failure reaches the
+host, the diagnostic includes any other failures during cleanup.
+
 ## Aborts
 
 Use `abort` when the program cannot sensibly go on. It stops the

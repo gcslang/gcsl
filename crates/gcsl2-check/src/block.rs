@@ -47,6 +47,8 @@ use crate::suggest::{similar, splits};
 use crate::ty::ObjectTy;
 use crate::{Checker, SlotAt, Ty, Typed};
 
+mod parallel;
+
 /// Identifies a binding.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub(crate) struct BindingId(pub(crate) usize);
@@ -995,6 +997,8 @@ impl Checker<'_> {
         // The guards that run before the block gives its value, unless the
         // control plan runs them.
         let mut guards: Vec<SlotAt> = Vec::new();
+        let mut deferred = Vec::new();
+        let mut planned_cleanups = 0;
         // Where the narrowings that guards taught were added, and how many:
         // they hold only in this block, which runs its guards.
         let mut taught: Vec<(usize, usize)> = Vec::new();
@@ -1084,6 +1088,50 @@ impl Checker<'_> {
                     }
                 }
                 Stmt::Assignment(assignment) => self.assignment(assignment),
+                Stmt::Defer(stmt) => {
+                    self.note_defer_evaluation(stmt);
+                    let Some(expr) = stmt.expr() else { continue };
+                    self.flow.control = false;
+                    let branch =
+                        self.branch(&[], |this| this.lazily(false, at, |this| this.expr(&expr)));
+                    if !branch.ends.is_empty() {
+                        self.report(
+                            Diagnostic::error(
+                                "a deferred expression cannot assign to an outside binding",
+                                at,
+                            )
+                            .with_help("pass the value to a cleanup function instead"),
+                        );
+                    }
+                    self.maybe_ordered();
+                    let Some(node) = branch.value.node else {
+                        continue;
+                    };
+                    let slot = self.slot(node);
+                    self.builder.set_step(slot.body, slot.slot);
+                    if let (true, Some(context)) = (control, self.flow.loops.last_mut()) {
+                        let plan = context.plan.last_mut().expect("a sequence is open");
+                        plan.push(crate::control::PlanItem::Defer(slot));
+                        planned_cleanups += 1;
+                    } else if let Some(file) = file {
+                        crate::steps::place(
+                            &mut guards,
+                            &mut lines,
+                            Some(file),
+                            vec![slot],
+                            true,
+                            at,
+                        );
+                        let (_, line) = lines
+                            .iter_mut()
+                            .find(|(id, _)| *id == file)
+                            .expect("just added");
+                        line.deferred.push(line.slots.len() - 1);
+                    } else {
+                        deferred.push(guards.len());
+                        guards.push(slot);
+                    }
+                }
                 Stmt::Spread(spread) => self.spread(spread),
                 Stmt::FnDef(def) => self.fn_def_statement(def),
                 // Declared where its block begins.
@@ -1312,7 +1360,24 @@ impl Checker<'_> {
             self.object(span)
         };
         // Its guards run before it gives its value.
-        let mut typed = self.guarded(typed, &guards, span);
+        if planned_cleanups > 0 {
+            // A final throw or abort leaves the block before the normal
+            // continuation. It must remain primary if cleanup also fails.
+            if !self.flow.diverging
+                && typed.ty.unfold() == &Ty::Never
+                && let Some(node) = typed.node
+            {
+                let failure = self.slot(node);
+                self.plan_guard(true, failure);
+            }
+            let context = self.flow.loops.last_mut().expect("a control plan is open");
+            context
+                .plan
+                .last_mut()
+                .expect("a sequence is open")
+                .push(crate::control::PlanItem::EndDefers(planned_cleanups));
+        }
+        let mut typed = self.guarded_scope(typed, &guards, &deferred, span);
         // A block that always leaves a loop's iteration gives no value.
         if self.flow.diverging && !diverging_before {
             typed.ty = Ty::Never;
@@ -1325,6 +1390,27 @@ impl Checker<'_> {
             }
         }
         (typed, Vec::new())
+    }
+
+    /// Wrap only the suffix after each registration. A failure before
+    /// registration must not cause a later cleanup to run.
+    pub(crate) fn guarded_scope(
+        &mut self,
+        mut typed: Typed,
+        guards: &[SlotAt],
+        deferred: &[usize],
+        span: Span,
+    ) -> Typed {
+        let mut end = guards.len();
+        for &at in deferred.iter().rev() {
+            typed = self.guarded(typed, &guards[at + 1..end], span);
+            if let Some(body) = typed.node {
+                let cleanup = self.load(guards[at], span);
+                typed.node = Some(self.add(NodeKind::Defer { body, cleanup }, span));
+            }
+            end = at;
+        }
+        self.guarded(typed, &guards[..end], span)
     }
 
     /// `typed`, given once each of `guards` has run.
@@ -2518,6 +2604,14 @@ impl Checker<'_> {
             };
             let diagnostic = if built_in {
                 built_in_changed(&shown, target_span)
+            } else if self.changed_across_parallel(found) {
+                declared(Diagnostic::error(
+                    format!(
+                        "a `parallel` branch cannot change {shown}, which is declared outside it"
+                    ),
+                    target_span,
+                ))
+                .with_help("return the new value as a named result and assign it after the block")
             } else if self.changed_across_try(found) {
                 declared(Diagnostic::error(
                     format!("a `try` cannot change {shown}, which is declared outside it"),
@@ -3521,6 +3615,22 @@ impl Checker<'_> {
     /// meant.
     fn unknown_name(&mut self, name_ref: &NameRef, name: &str) {
         let span = self.span(name_ref.syntax());
+        if let Some(at) = self
+            .callables
+            .iter()
+            .rev()
+            .find_map(|scope| scope.parallel.as_ref()?.get(name).copied())
+        {
+            self.report(
+                Diagnostic::error(
+                    format!("{} is a result of this `parallel` block", quoted(name)),
+                    span,
+                )
+                .with_label(at, "this result is available after the block finishes")
+                .with_help("move the work that needs this result after the block"),
+            );
+            return;
+        }
         if let Some(declared) = self.declared_later(name) {
             let shown = quoted(name);
             self.report(

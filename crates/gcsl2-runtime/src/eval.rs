@@ -101,6 +101,7 @@ mod inspect_types;
 mod joined;
 mod keys;
 mod lists;
+mod parallel;
 mod show;
 mod slices;
 pub(crate) use slices::SteppedSlice;
@@ -285,6 +286,13 @@ enum Task {
     /// ordered code the strand can run ahead of: see "Ordered calls" in
     /// the module's documentation.
     Step(NodeId),
+    /// Continue a group or accept one branch's outer value.
+    Parallel(Box<parallel::Group>),
+    Branch(Box<parallel::Group>),
+    /// Run this cleanup on either exit path. A cleanup that fails while
+    /// unwinding cannot discard the original failure.
+    Deferred(Cleanup),
+    Cleaning(Cleanup, Option<(Arc<EvalError>, Context)>),
     /// Compute in full the value on the top of the value stack, taking it
     /// off.
     CompletePopped(Lazy),
@@ -580,6 +588,15 @@ struct Unwinding {
     context: Context,
 }
 
+/// The actual slot and line are kept so that cancellation can still
+/// complete cleanup after a parallel branch's environments are released.
+#[derive(Clone)]
+struct Cleanup {
+    value: Lazy,
+    place: Span,
+    line: Arc<Line>,
+}
+
 /// A loop being run.
 struct Looping {
     /// The loop node.
@@ -769,6 +786,10 @@ impl Strand {
                 | Task::CompleteLazy(value)
                 | Task::Prepare(value, _) => values.push(value.clone()),
                 Task::EndEntry(steps) => steps.dependencies(values),
+                Task::Deferred(cleanup) | Task::Cleaning(cleanup, _) => {
+                    values.push(cleanup.value.clone())
+                }
+                Task::Parallel(group) | Task::Branch(group) => group.dependencies(values),
                 Task::TryEnd(frame) => frame.dependencies(values),
                 Task::Unwinding(unwinding) => unwinding.frame.dependencies(values),
                 Task::CallFromHost(args, ..) => {
@@ -1096,6 +1117,9 @@ pub(crate) struct Machine<'p> {
     /// What the strand must stop and wait for, once the task that found
     /// it has pushed the task that goes on when it is settled.
     stopping: Option<RawDemand>,
+    /// Other branches waiting alongside the first one.
+    siblings: Vec<RawDemand>,
+    sibling_needs: Vec<Needed>,
     /// Whether what it must wait for is the pending result of an ordered
     /// call just issued, which it can run ahead of.
     ahead: bool,
@@ -1138,6 +1162,10 @@ pub(crate) struct Machine<'p> {
     /// will need on strands of their own.
     #[cfg(feature = "cut-check")]
     helping: usize,
+    /// When handing an interior piece to a helper, the branch or cleanup
+    /// owning its ordered calls may be below the cut.
+    #[cfg(feature = "cut-check")]
+    inherited_line: Option<Arc<Line>>,
 }
 
 impl<'p> Machine<'p> {
@@ -1196,6 +1224,8 @@ impl<'p> Machine<'p> {
             text: text::Cache::default(),
             call_slots: Vec::new(),
             stopping: None,
+            siblings: Vec::new(),
+            sibling_needs: Vec::new(),
             ahead: false,
             step: false,
             awaits_line: true,
@@ -1214,6 +1244,8 @@ impl<'p> Machine<'p> {
             hands: true,
             #[cfg(feature = "cut-check")]
             helping: 0,
+            #[cfg(feature = "cut-check")]
+            inherited_line: None,
         }
     }
 
@@ -1264,6 +1296,7 @@ impl<'p> Machine<'p> {
         loop {
             if let Some(demand) = self.stopping.take() {
                 if std::mem::take(&mut self.ahead)
+                    && self.scoped_line(&self.tasks).is_none()
                     && let Some(at) = self.step_waiting()
                 {
                     self.run_ahead(at);
@@ -1283,9 +1316,22 @@ impl<'p> Machine<'p> {
                 // work in the value; and so are the calls of the steps set
                 // aside that the strand waits for, so that a host's answer
                 // to one, which may be a failure, wakes the run.
+                if let Some(at) = self
+                    .tasks
+                    .iter()
+                    .rposition(|task| matches!(task, Task::Branch(_)))
+                {
+                    self.park_branch(at, demand);
+                    continue;
+                }
                 let mut demands = vec![demand];
+                let mut unique = Demands::new(&mut demands);
+                for sibling in self.siblings.drain(..) {
+                    unique.add(sibling.call, || sibling);
+                }
                 self.steps_waiting(&mut demands);
-                let found = self.needed();
+                let mut found = self.needed();
+                found.append(&mut self.sibling_needs);
                 self.cut();
                 let strand = Strand {
                     tasks: std::mem::take(&mut self.tasks),
@@ -1387,6 +1433,21 @@ impl<'p> Machine<'p> {
                 }
                 Task::Restore(context) => self.context = context,
                 Task::RestoreEntry(entry) => self.entry = entry,
+                Task::Deferred(cleanup) => {
+                    self.clean(cleanup, Some((Arc::new(error), context.clone())));
+                    return Ok(());
+                }
+                Task::Cleaning(_, Some((original, from))) => {
+                    if error.is_abort() && !original.is_abort() {
+                        error.also((*original).clone());
+                    } else {
+                        let mut primary = Arc::unwrap_or_clone(original);
+                        primary.also(error);
+                        self.tasks.push(Task::Rethrow(Arc::new(primary), from));
+                        return Ok(());
+                    }
+                }
+                Task::Branch(group) => self.cancel_siblings(*group),
                 Task::ResumeData(plan) if !error.is_abort() => {
                     error = plan.failure(self.program, error);
                 }
@@ -1562,6 +1623,18 @@ impl<'p> Machine<'p> {
     fn step(&mut self, task: Task) -> Result<(), EvalError> {
         match task {
             Task::Eval(id) => self.eval(id),
+            Task::Parallel(group) => self.advance_group(group),
+            Task::Branch(group) => {
+                self.pop();
+                self.tasks.push(Task::Parallel(group));
+            }
+            Task::Deferred(cleanup) => self.clean(cleanup, None),
+            Task::Cleaning(_, failure) => {
+                self.pop();
+                if let Some((error, context)) = failure {
+                    self.tasks.push(Task::Rethrow(error, context));
+                }
+            }
             Task::DecodeData(span) => self.decode_data(span)?,
             Task::ConstructData(span) => self.construct_data(span)?,
             Task::ResumeData(plan) => self.resume_data(*plan),
@@ -2682,7 +2755,7 @@ impl<'p> Machine<'p> {
                     self.ready.clear();
                     // From the value itself, so that its own work is followed
                     // with the rest.
-                    match self.follow(Wait::Value(lazy.clone())) {
+                    match self.follow(Wait::Value(lazy.clone()), true) {
                         Ok(passed) => {
                             // Each value passed is taken up next, in turn,
                             // by the top task of the work before: it need
@@ -2772,10 +2845,12 @@ impl<'p> Machine<'p> {
     /// the work then needs it, and finds a cycle.
     /// Otherwise the call whose result is not given, what settles it, where
     /// the call is written, and the marks of the work, innermost first.
-    fn follow(&self, wait: Wait) -> Result<Vec<Lazy>, FollowedTo> {
+    fn follow(&self, wait: Wait, resume: bool) -> Result<Vec<Lazy>, FollowedTo> {
         let mut found = Vec::new();
         let mut passed = Vec::new();
+        let mut step = self.step;
         let waiting = follow_wait(wait, |lazy, work| {
+            step |= matches!(work.tasks.last(), Some(Task::Resume(_, _, true)));
             // The piece followed last is the top of the work. Append
             // each piece bottom first so one reversal orders them all.
             found.extend(marks(&work.tasks).rev());
@@ -2783,6 +2858,10 @@ impl<'p> Machine<'p> {
             true
         });
         match waiting {
+            // A helper above the step could not tell whether the owner
+            // can run ahead of this ordered call. Rejoin the step and let
+            // its owner decide with the whole continuation present.
+            Some((_, _, _, true)) if resume && step => Ok(passed),
             Some((call, settle, place, _)) => {
                 found.reverse();
                 Err((call, settle, place, found))
@@ -2951,11 +3030,66 @@ impl<'p> Machine<'p> {
         self.graph.wait_taken(self.run, &lowest);
     }
 
+    fn clean(&mut self, cleanup: Cleanup, failure: Option<(Arc<EvalError>, Context)>) {
+        let value = cleanup.value.clone();
+        let place = cleanup.place;
+        self.tasks.push(Task::Cleaning(cleanup, failure));
+        self.force_at(&value, Some(place));
+    }
+
+    /// An independent line can't inherit the ordering of a previous
+    /// pending call. Neither may cleanup be registered if acquisition
+    /// fails. Drain the enclosing scopes from outermost to innermost.
+    fn before_scope(&mut self, id: NodeId) -> bool {
+        let mut earlier = match self.entry.upgrade() {
+            Some(steps) => steps.take(),
+            None => self.line.steps().take(),
+        };
+        let mut parents = Vec::new();
+        let mut context = self.context.as_ref();
+        while let Some(active) = context {
+            if let Some(steps) = active.steps() {
+                parents.push(steps);
+            }
+            context = active.parent().as_ref();
+        }
+        for steps in parents.into_iter().rev() {
+            earlier.extend(steps.take());
+        }
+        if earlier.is_empty() {
+            return false;
+        }
+        self.tasks.push(Task::Eval(id));
+        self.await_steps(earlier);
+        true
+    }
+
     fn eval(&mut self, id: NodeId) {
         let code = self.code();
         let kind = &code.node(id).kind;
         match kind {
             NodeKind::Const(value) => self.values.push(value.clone()),
+            NodeKind::Parallel { .. } | NodeKind::Defer { .. } if self.before_scope(id) => {}
+            NodeKind::Parallel { names, branches } => self.start_group(names, branches),
+            &NodeKind::Defer { body, cleanup } => {
+                let node = code.node(cleanup);
+                let value = match node.kind {
+                    NodeKind::Load(slot) => self.env().slot(self.program, slot).clone(),
+                    NodeKind::Global(global) => self
+                        .graph
+                        .global(self.program.linked(self.env().fragment, global)),
+                    _ => unreachable!("cleanup has its own slot"),
+                };
+                self.tasks.push(Task::Deferred(Cleanup {
+                    value,
+                    place: node.span,
+                    line: self.order_line().clone(),
+                }));
+                self.tasks.push(Task::Eval(body));
+            }
+            &NodeKind::EndDefers { count, next } => {
+                self.end_defers(count, next);
+            }
             NodeKind::Load(slot) => {
                 let lazy = self.env().slot(self.program, *slot).clone();
                 self.load(*slot, lazy, code.node(id).span);
@@ -3361,6 +3495,9 @@ impl<'p> Machine<'p> {
             | NodeKind::KeepOwn(_)
             | NodeKind::Fail(_)
             | NodeKind::Try(_)
+            | NodeKind::Parallel { .. }
+            | NodeKind::Defer { .. }
+            | NodeKind::EndDefers { .. }
             | NodeKind::Field(..)
             | NodeKind::FieldNamed { .. }
             | NodeKind::Definition { .. }
@@ -4067,6 +4204,19 @@ impl Machine<'_> {
         } else {
             Vec::new()
         };
+        let inherited = if self.hands && (self.handed + 1).is_multiple_of(3) {
+            let mut fills = self
+                .tasks
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| matches!(t, Task::Fill { .. }));
+            let middle = fills.clone().count() / 2;
+            fills
+                .nth(middle)
+                .and_then(|(at, _)| self.scoped_line(&self.tasks[..at]).cloned())
+        } else {
+            None
+        };
         let cut = self.cut();
         self.help(needed);
         if cut.is_empty() {
@@ -4100,6 +4250,7 @@ impl Machine<'_> {
             // stops, waiting for a host, leaves its work in the values, as
             // a run's helpers do, for this strand to take up.
             let mut machine = Machine::resume(graph, strand, line, true);
+            machine.inherited_line = inherited;
             machine.hands = false;
             drop(machine.run_until_stopped());
         };
@@ -4323,10 +4474,27 @@ impl Machine<'_> {
         }
     }
 
+    fn scoped_line<'a>(&'a self, tasks: &'a [Task]) -> Option<&'a Arc<Line>> {
+        if let Some(line) = tasks.iter().rev().find_map(|task| match task {
+            Task::Branch(group) => Some(group.line()),
+            Task::Deferred(cleanup) | Task::Cleaning(cleanup, _) => Some(&cleanup.line),
+            _ => None,
+        }) {
+            return Some(line);
+        }
+        #[cfg(feature = "cut-check")]
+        return self.inherited_line.as_ref();
+        #[cfg(not(feature = "cut-check"))]
+        None
+    }
+
     /// The main line the ordered calls the strand issues now are numbered
     /// on: the entry's, while it computes the entry's work, whichever run
     /// it is a strand of; otherwise its run's.
     fn order_line(&self) -> &Arc<Line> {
+        if let Some(line) = self.scoped_line(&self.tasks) {
+            return line;
+        }
         if self.entry.strong_count() > 0 {
             self.graph.entry_line()
         } else {
@@ -4439,7 +4607,7 @@ impl Machine<'_> {
         }
         let mut demands = Demands::new(demands);
         for (step, need, _) in self.awaited(true) {
-            let Err((call, settle, place, found)) = self.follow(Wait::Value(step)) else {
+            let Err((call, settle, place, found)) = self.follow(Wait::Value(step), false) else {
                 continue;
             };
             demands.add(call, || {
@@ -5006,6 +5174,7 @@ fn thrown(error: Value, span: Span) -> EvalError {
         error: Some(Box::new(error)),
         trace: Vec::new(),
         cause: None,
+        secondary: None,
         argument_of: None,
     }
 }
@@ -5047,6 +5216,16 @@ fn steps(tasks: &[Task]) -> impl Iterator<Item = TraceStep> + '_ {
 /// the value its top task needs, or the result its top task receives.
 /// `None` if it waits for nothing.
 fn waits_for(work: &Strand) -> Option<Wait> {
+    // The scheduler below a suspended branch can still advance another
+    // branch. Following its first wait directly would serialize the group
+    // when a different strand starts the branch above a cut.
+    if work
+        .tasks
+        .iter()
+        .any(|task| matches!(task, Task::Branch(_)))
+    {
+        return None;
+    }
     match work.tasks.last()? {
         Task::Resume(lazy, ..) => Some(Wait::Value(lazy.clone())),
         Task::Receive {

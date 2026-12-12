@@ -1399,6 +1399,27 @@ impl CodeIdentities {
                 out.push(48);
                 next.push(Work::Node(*reason));
             }
+            NodeKind::Parallel { names, branches } => {
+                out.push(58);
+                number(out, names.len());
+                for name in names {
+                    flag(out, name.is_some());
+                    if let Some(name) = name {
+                        text(out, name);
+                    }
+                }
+                nodes(&mut next, branches);
+            }
+            NodeKind::Defer { body, cleanup } => {
+                out.push(59);
+                next.push(Work::Node(*body));
+                next.push(Work::Node(*cleanup));
+            }
+            NodeKind::EndDefers { count, next: after } => {
+                out.push(60);
+                number(out, *count);
+                next.push(Work::Node(*after));
+            }
         }
         frame.work.extend(next.into_iter().rev());
     }

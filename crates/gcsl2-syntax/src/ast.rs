@@ -43,6 +43,8 @@ pub enum Stmt {
     Import(Import),
     /// An expression used as a statement.
     Expr(ExprStmt),
+    /// `defer expression`.
+    Defer(ExprStmt),
     /// `defkind test<R>(name: String, body: () -> R) -> R { … }`.
     KindDef(KindDef),
     /// `test boots() { … }`: a definition written with its kind.
@@ -63,6 +65,7 @@ impl Stmt {
             SyntaxKind::ImplDecl => Stmt::Impl(ImplDecl(node)),
             SyntaxKind::Import => Stmt::Import(Import(node)),
             SyntaxKind::ExprStmt => Stmt::Expr(ExprStmt(node)),
+            SyntaxKind::DeferStmt => Stmt::Defer(ExprStmt(node)),
             SyntaxKind::KindDef => Stmt::KindDef(KindDef(node)),
             SyntaxKind::KindedDef => Stmt::KindedDef(KindedDef(node)),
             SyntaxKind::PropertyDecl => Stmt::Property(PropertyDecl(node)),
@@ -81,6 +84,7 @@ impl Stmt {
             Stmt::Impl(stmt) => &stmt.0,
             Stmt::Import(stmt) => &stmt.0,
             Stmt::Expr(stmt) => &stmt.0,
+            Stmt::Defer(stmt) => &stmt.0,
             Stmt::KindDef(stmt) => &stmt.0,
             Stmt::KindedDef(stmt) => &stmt.0,
             Stmt::Property(stmt) => &stmt.0,
@@ -423,6 +427,8 @@ syntax_choices! {
         Abort(AbortExpr),
         /// `try value catch fallback`.
         Try(TryExpr),
+        /// `parallel { name = value; run() }`.
+        Parallel(ParallelExpr),
         /// `assert condition`.
         Assert(AssertExpr),
         /// `test@boots` or `Toolchain::C@gcc`.
@@ -1844,6 +1850,22 @@ impl AbortExpr {
     }
 }
 
+/// `parallel { name = value; run() }`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ParallelExpr(SyntaxNode);
+
+impl ParallelExpr {
+    /// The contextual `parallel` keyword.
+    pub fn keyword(&self) -> Option<SyntaxToken> {
+        token(&self.0, SyntaxKind::Ident)
+    }
+
+    /// The independent branches.
+    pub fn block(&self) -> Option<BlockExpr> {
+        BlockExpr::first_in(&self.0)
+    }
+}
+
 /// `try value`, perhaps with a `catch`.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct TryExpr(SyntaxNode);
@@ -2853,6 +2875,7 @@ syntax_accessors!(
     ThrowExpr,
     AbortExpr,
     TryExpr,
+    ParallelExpr,
     CatchClause,
     AssertExpr,
     ThrowsClause,

@@ -137,6 +137,8 @@ kinds! {
     Spread,
     /// An expression used as a statement.
     ExprStmt,
+    /// A statement that registers an expression for block exit.
+    DeferStmt,
     /// The name a binding declares.
     Name,
     /// `: Int`.
@@ -262,6 +264,8 @@ kinds! {
     AbortExpr,
     /// `try value`, perhaps with a `catch`.
     TryExpr,
+    /// `parallel { name = value; run() }`.
+    ParallelExpr,
     /// `catch fallback`, or `catch err { arms }`, after a `try`'s value.
     CatchClause,
     /// `assert condition`, perhaps with a message after a comma.
@@ -407,6 +411,7 @@ impl SyntaxKind {
             | K::Assignment
             | K::Spread
             | K::ExprStmt
+            | K::DeferStmt
             | K::Name
             | K::TypeAnnotation
             | K::Literal
@@ -464,6 +469,7 @@ impl SyntaxKind {
             K::ThrowExpr => "a `throw`",
             K::AbortExpr => "an `abort`",
             K::TryExpr => "a `try`",
+            K::ParallelExpr => "a `parallel` block",
             K::CatchClause => "a `catch`",
             K::AssertExpr => "an `assert`",
             K::ThrowsClause => "a `throws` clause",

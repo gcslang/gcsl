@@ -171,7 +171,8 @@ impl Run {
     /// overtook, found since this was last asked: calls issued while the
     /// run went on ahead of an earlier call's pending result, which was
     /// then found to have failed. A host that keeps the order performs none
-    /// of them. Ask after each stop.
+    /// of them. This includes pending ordered calls of cancelled parallel
+    /// branches. Calls shared with other readers stay live. Ask after each stop.
     ///
     /// The entry's ordered calls are numbered on a line of the graph's own,
     /// whichever run computes them, and the calls found overtaken on it are

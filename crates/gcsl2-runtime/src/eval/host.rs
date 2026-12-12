@@ -482,10 +482,10 @@ impl Machine<'_> {
                 }
                 self.received_answer(call, op, place, given)?;
             }
-            // Work is taken up once what it waits for is given, so this
-            // is only when another run took it up and set it aside
-            // again since that was seen: wait again.
+            // A step resumed after a helper issued the call can now
+            // decide whether its continuation permits running ahead.
             None => {
+                self.ahead = order.is_some();
                 let demand = RawDemand {
                     call,
                     place,

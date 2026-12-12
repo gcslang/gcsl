@@ -2026,7 +2026,26 @@ impl Checker<'_> {
         } else {
             let open = self.enter_fragment(entry);
             let span = Span::new(file, self.root(file).text_range());
-            let typed = self.guarded(typed, &lines, span);
+            let mut typed = typed;
+            let mut before = Vec::new();
+            for (owner, line) in lines {
+                if owner == file {
+                    typed = self.guarded_scope(typed, &line.slots, &line.deferred, span);
+                } else if line.deferred.is_empty() {
+                    before.extend(line.slots);
+                } else {
+                    // An imported file finishes before its importer starts.
+                    let at = Span::new(owner, self.root(owner).text_range());
+                    let unit = self.empty_object(at);
+                    let work = self.guarded_scope(unit, &line.slots, &line.deferred, at);
+                    if let Some(node) = work.node {
+                        let slot = self.slot(node);
+                        self.builder.set_step(slot.body, slot.slot);
+                        before.push(slot);
+                    }
+                }
+            }
+            let typed = self.guarded(typed, &before, span);
             self.builder.reopen_only(open);
             typed
         };
@@ -3481,6 +3500,9 @@ impl Checker<'_> {
         self.prelude.collect_items = private(self, "collectItems");
         self.prelude.equal_by_of = private(self, "equalByOf");
         self.prelude.debug_string_of = private(self, "debugStringOf");
+        self.prelude.regex_literal = private(self, "regexLiteral");
+        self.prelude.regex_interpolated = private(self, "regexInterpolated");
+        self.prelude.regex_escape = private(self, "regexEscape");
         self.collect_impls_in(&statements, Some(&statement_files));
         self.in_prelude = false;
         self.switch_file(file);

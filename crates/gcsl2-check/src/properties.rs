@@ -755,7 +755,11 @@ impl Checker<'_> {
             Stmt::Binding(_) | Stmt::TypeDecl(_) | Stmt::Impl(_) => {
                 self.check_properties(statement.properties());
             }
-            Stmt::Expr(_) | Stmt::Assignment(_) | Stmt::Spread(_) | Stmt::Import(_) => {
+            Stmt::Expr(_)
+            | Stmt::Defer(_)
+            | Stmt::Assignment(_)
+            | Stmt::Spread(_)
+            | Stmt::Import(_) => {
                 for property in statement.properties() {
                     let span = self.span(property.syntax());
                     self.report(
