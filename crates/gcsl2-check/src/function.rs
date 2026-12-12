@@ -2874,28 +2874,33 @@ impl Checker<'_> {
             && def.in_object
             && self.scopes.bindings[def.binding.0].current.slot.is_some();
         let fields = self.this_fields(scope);
-        let mut reads = Vec::new();
+        let capacity = fields.size_hint().1.unwrap_or(0);
+        let mut reads = Vec::with_capacity(if verified { 0 } else { capacity });
         let mut mutable = false;
-        let mut listed = Vec::with_capacity(fields.len());
-        for (name, ty, place) in &fields {
+        let mut listed = Vec::with_capacity(capacity);
+        let mut places = (!self.unlinked()).then(|| Vec::with_capacity(capacity));
+        for (name, ty, place) in fields {
             if !verified && let crate::block::ThisField::Slot(_, id) = place {
                 mutable |= self.scopes.bindings[id.0].mut_range.is_some();
                 reads.push(OuterRead {
                     kind: ReadKind::Default,
-                    binding: *id,
+                    binding: id,
                     seq: self.scopes.bindings[id.0].current.seq,
                     span,
                 });
             }
-            listed.push((name.clone(), ty.clone()));
+            listed.push((name, ty));
+            if let Some(places) = &mut places {
+                places.push(place);
+            }
         }
         let origins = self.block_origins(scope, &listed);
         let ty = ObjectTy::new(listed).with_origins(origins);
         // Checking a module still needs the type and any unverified reads.
         // Only a linked body needs the default object's shape and slots.
         // Retaining all those prefixes in the builder costs quadratic space.
-        if !self.unlinked() {
-            self.this_default(fields, &ty, span);
+        if let Some(places) = places {
+            self.this_default(places, &ty, span);
         }
         let this = This {
             scope,
@@ -2906,14 +2911,9 @@ impl Checker<'_> {
         (this, reads)
     }
 
-    fn this_default(
-        &mut self,
-        fields: Vec<(Arc<str>, Ty, crate::block::ThisField)>,
-        ty: &ObjectTy,
-        span: Span,
-    ) {
-        let mut sources = Vec::with_capacity(fields.len());
-        for (name, _, place) in fields {
+    fn this_default(&mut self, places: Vec<crate::block::ThisField>, ty: &ObjectTy, span: Span) {
+        let mut sources = Vec::with_capacity(places.len());
+        for ((name, _), place) in ty.fields().iter().zip(places) {
             let slot = match place {
                 crate::block::ThisField::Slot(slot, _) => slot,
                 crate::block::ThisField::Spread { object, hint } => {
@@ -2921,7 +2921,7 @@ impl Checker<'_> {
                     let node = self.add(
                         NodeKind::FieldNamed {
                             object,
-                            name: name.into(),
+                            name: name.clone().into(),
                             hint,
                             bind: false,
                         },

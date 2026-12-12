@@ -840,7 +840,7 @@ impl Checker<'_> {
             .fields
             .iter()
             .filter(|field| !field.hidden && field.key.is_none())
-            .map(|field| (field.name.clone(), self.field_ty(field)))
+            .map(|field| (field.name.clone(), self.field_ty(field).clone()))
             .collect();
         let origins = self.block_origins(self.scopes.scopes.len() - 1, &fields);
         Ty::Object(Arc::new(ObjectTy::new(fields).with_origins(origins)))
@@ -1322,10 +1322,10 @@ impl Checker<'_> {
     /// The type of `field`, a field of the current block, now. A declared
     /// field has its binding's current type, so a `mut` field's type is
     /// its type when its block ends.
-    fn field_ty(&self, field: &FieldEntry) -> Ty {
+    fn field_ty<'a>(&'a self, field: &'a FieldEntry) -> &'a Ty {
         match field.binding {
-            Some(id) => self.scopes.bindings[id.0].current.ty.clone(),
-            None => field.ty.clone(),
+            Some(id) => &self.scopes.bindings[id.0].current.ty,
+            None => &field.ty,
         }
     }
 
@@ -1371,13 +1371,16 @@ impl Checker<'_> {
     /// The fields of the block whose scope is `scope`, so far: each one's
     /// name, its type widened, and where its value is, as a function in the
     /// block's object reads them. A field whose value is wrong is left out.
-    pub(crate) fn this_fields(&self, scope: usize) -> Vec<(Arc<str>, Ty, ThisField)> {
+    pub(crate) fn this_fields(
+        &self,
+        scope: usize,
+    ) -> impl Iterator<Item = (Arc<str>, Ty, ThisField)> {
         let scope_info = &self.scopes.scopes[scope];
         scope_info
             .fields
             .iter()
             .filter(|field| !field.hidden)
-            .filter_map(|field| {
+            .filter_map(move |field| {
                 let place = match field.source {
                     Source::Binding(id) => {
                         ThisField::Slot(self.scopes.bindings[id.0].current.slot?, id)
@@ -1389,7 +1392,6 @@ impl Checker<'_> {
                 };
                 Some((field.name.clone(), self.field_ty(field).widen(), place))
             })
-            .collect()
     }
 
     /// The fields of the current unit declared by the file run.
@@ -1482,7 +1484,7 @@ impl Checker<'_> {
                         .iter()
                         .filter_map(|entry| {
                             let spread = entry.spread?;
-                            (!entry.hidden && has_function(&self.field_ty(entry))).then_some(spread)
+                            (!entry.hidden && has_function(self.field_ty(entry))).then_some(spread)
                         })
                         .min()
                 });
@@ -1522,13 +1524,13 @@ impl Checker<'_> {
             .fields
             .iter()
             .filter(|field| !field.hidden && field.key.is_none())
-            .map(|field| (field.name.clone(), self.field_ty(field)))
+            .map(|field| (field.name.clone(), self.field_ty(field).clone()))
             .collect();
         let own_keyed: Vec<(Ty, Ty)> = scope
             .fields
             .iter()
             .filter(|field| !field.hidden)
-            .filter_map(|field| Some((field.key.clone()?, self.field_ty(field))))
+            .filter_map(|field| Some((field.key.clone()?, self.field_ty(field).clone())))
             .collect();
         let mut keyed: Vec<(Ty, Ty)> = scope
             .open_keyed
@@ -3190,7 +3192,13 @@ impl Checker<'_> {
                         .iter()
                         .filter(|field| !field.hidden)
                         .filter(|field| field.binding.is_none() || field.key.is_some())
-                        .map(|field| (field.key.clone(), field.name.clone(), self.field_ty(field))),
+                        .map(|field| {
+                            (
+                                field.key.clone(),
+                                field.name.clone(),
+                                self.field_ty(field).clone(),
+                            )
+                        }),
                 )
                 .collect();
             for (key, name, own) in listed {
