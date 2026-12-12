@@ -61,17 +61,37 @@ def collections(n):
     yield "iterate-head", even + head, total
 
 
-def run(path, binaries, repeat, expected):
+def effects(directory, n):
+    for case in ("independent", "chain"):
+        with tempfile.TemporaryDirectory(dir=directory) as module:
+            path = Path(module)
+            (path / "mod.gcsl").write_text("fn step(n: Int) -> Int { n }\n")
+            for i in range(n):
+                value = f"n{i-1}" if case == "chain" and i else "1"
+                (path / f"f{i:06}.gcsl").write_text(f"n{i} = step({value})\n")
+            yield case, path, n - 1 if case == "chain" else 0
+
+
+def run(path, binaries, repeat, expected, warnings=None):
     elapsed = {binary: [] for binary in binaries}
+    command = "run" if warnings is None else "check"
+    diagnostics = None
     for i in range(repeat):
         for binary in (binaries if i % 2 == 0 else reversed(binaries)):
             start = time.perf_counter()
             result = subprocess.run(
-                [binary, "run", path], capture_output=True, text=True, timeout=120
+                [binary, command, path], capture_output=True, text=True, timeout=120
             )
             elapsed[binary].append((time.perf_counter() - start) * 1000)
-            if result.returncode or result.stdout.strip() != expected or result.stderr:
+            if result.returncode or result.stdout.strip() != expected:
                 raise RuntimeError(f"{binary}: {result.stdout!r} {result.stderr!r}")
+            if diagnostics is None:
+                diagnostics = result.stderr
+                warning = "warning: this is an effect at the top level"
+                if diagnostics.count(warning) != (warnings or 0) or (not warnings and diagnostics):
+                    raise RuntimeError(f"{binary}: unexpected diagnostics {diagnostics[:250]}")
+            elif result.stderr != diagnostics:
+                raise RuntimeError(f"{binary}: diagnostics differ from the first run")
     return [round(statistics.median(times), 2) for times in elapsed.values()]
 
 
@@ -79,7 +99,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binaries", type=Path, nargs="+")
     parser.add_argument("--repeat", type=int, default=3)
-    parser.add_argument("--suite", choices=("records", "collections", "unions", "both"), default="both")
+    parser.add_argument("--suite", choices=("records", "collections", "unions", "effects", "both"), default="both")
     parser.add_argument("--sizes", nargs="+", type=int)
     args = parser.parse_args()
     if args.repeat < 1 or any(n < 1 for n in args.sizes or []):
@@ -87,6 +107,12 @@ def main():
     binaries = [path.resolve(strict=True) for path in args.binaries]
     print("median ms", *binaries)
     with tempfile.TemporaryDirectory(dir="target") as directory:
+        if args.suite == "effects":
+            for n in args.sizes or [500, 1000, 2000]:
+                for name, path, warnings in effects(directory, n):
+                    times = run(path, binaries, args.repeat, "", warnings)
+                    print(name, n, *times, flush=True)
+            return
         path = Path(directory) / "bench.gcsls"
         selected = ("records", "collections") if args.suite == "both" else (args.suite,)
         for suite, sizes in [

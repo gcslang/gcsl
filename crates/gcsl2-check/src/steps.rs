@@ -321,15 +321,12 @@ impl Checker<'_> {
             })
             .collect();
         effects.sort_by_key(|file| self.modules.place(*file));
-        let reaches: HashMap<FileId, HashSet<FileId>> =
-            effects.iter().map(|file| (*file, reached(*file))).collect();
-        // Two that mention each other: neither can run first.
-        let mut cyclic: HashSet<FileId> = HashSet::new();
+        // Report pairs in source order, even when two cycles interleave.
+        let cycles = effect_cycles(&mentions, &effects);
         for (index, a) in effects.iter().enumerate() {
-            for b in &effects[index + 1..] {
-                if reaches[a].contains(b) && reaches[b].contains(a) {
-                    cyclic.insert(*a);
-                    cyclic.insert(*b);
+            if let Some(others) = cycles.get(a) {
+                for &other in &others[others.partition_point(|&i| i <= index)..] {
+                    let b = &effects[other];
                     let first = |file: &FileId| self.file_lines[file].first.expect("a main line");
                     self.report(
                         Diagnostic::error(
@@ -345,7 +342,7 @@ impl Checker<'_> {
         }
         // An effect at the top level of a file another file mentions.
         for file in &effects {
-            if cyclic.contains(file) {
+            if cycles.contains_key(file) {
                 continue;
             }
             let Some((_, at)) = first_mention.get(file) else {
@@ -373,14 +370,9 @@ impl Checker<'_> {
             .copied()
             .filter(|file| running.contains(file))
             .collect();
-        let mut order: Vec<FileId> = Vec::new();
-        let mut visited: HashSet<FileId> = HashSet::new();
-        for file in &running {
-            visit(*file, &running, &reaches, &mut visited, &mut order);
-        }
-        order
-            .iter()
-            .flat_map(|file| self.file_lines[file].slots.clone())
+        execution_order(&running, reached)
+            .into_iter()
+            .flat_map(|file| self.file_lines[&file].slots.iter().copied())
             .collect()
     }
 
@@ -396,25 +388,142 @@ impl Checker<'_> {
     }
 }
 
-/// Puts `file` in `order` after each file of `running` it reaches, as
-/// `reaches` says, unless it is `visited`. Files that reach each other have
-/// been reported, and are put in either order.
-fn visit(
-    file: FileId,
-    running: &[FileId],
-    reaches: &HashMap<FileId, HashSet<FileId>>,
-    visited: &mut HashSet<FileId>,
-    order: &mut Vec<FileId>,
-) {
-    if !visited.insert(file) {
-        return;
+/// The effectful files of each cycle, indexed in source order. A path
+/// between two effects may go through files without effects. Include
+/// those in the graph, but exclude them from the pairs to report.
+fn effect_cycles(
+    mentions: &HashMap<FileId, Vec<FileId>>,
+    effects: &[FileId],
+) -> HashMap<FileId, std::sync::Arc<[usize]>> {
+    if effects.len() < 2 || mentions.is_empty() {
+        return HashMap::new();
     }
-    for other in running {
-        if *other != file && reaches[&file].contains(other) {
-            visit(*other, running, reaches, visited, order);
+    // Files with no outgoing mentions cannot be on a cycle.
+    let nodes: HashMap<_, _> = mentions.keys().copied().zip(0..).collect();
+    let mut edges = vec![Vec::new(); nodes.len()];
+    for (file, targets) in mentions {
+        edges[nodes[file]].extend(targets.iter().filter_map(|other| nodes.get(other).copied()));
+    }
+    let mut component = HashMap::new();
+    for group in crate::strongly_connected(&edges) {
+        if group.len() > 1 {
+            for &node in &group {
+                component.insert(node, group[0]);
+            }
         }
     }
-    order.push(file);
+    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (index, file) in effects.iter().enumerate() {
+        if let Some(&id) = nodes.get(file).and_then(|node| component.get(node)) {
+            groups.entry(id).or_default().push(index);
+        }
+    }
+    let mut cycles = HashMap::new();
+    for group in groups.into_values().filter(|group| group.len() > 1) {
+        let group: std::sync::Arc<[_]> = group.into();
+        for &index in group.iter() {
+            cycles.insert(effects[index], group.clone());
+        }
+    }
+    cycles
+}
+
+/// Only execution needs the transitive dependencies of each running
+/// file. Visit those in source order, as before, even when a path goes
+/// through another effect. Keep the traversal off the host stack.
+fn execution_order(running: &[FileId], reached: impl Fn(FileId) -> HashSet<FileId>) -> Vec<FileId> {
+    let mut visited = HashSet::new();
+    let mut order = Vec::with_capacity(running.len());
+    let mut stack = Vec::new();
+    for &root in running {
+        if !visited.insert(root) {
+            continue;
+        }
+        stack.push((root, reached(root), running.iter()));
+        while let Some((file, dependencies, remaining)) = stack.last_mut() {
+            if let Some(&next) =
+                remaining.find(|&id| dependencies.contains(id) && visited.insert(*id))
+            {
+                stack.push((next, reached(next), running.iter()));
+            } else {
+                order.push(*file);
+                stack.pop();
+            }
+        }
+    }
+    order
+}
+
+#[test]
+fn effect_cycles_and_execution_agree_with_transitive_file_order() {
+    // All directed graphs on four files. One has no effects but can
+    // still close a cycle. File numbers differ from discovery order.
+    let files = [8, 3, 7, 0].map(FileId::from_index);
+    let effects = &files[..3];
+    for mask in 0..4096 {
+        let mut mentions: HashMap<_, Vec<_>> = HashMap::new();
+        let mut bit = 1;
+        for from in files {
+            for to in files {
+                if from != to {
+                    if mask & bit != 0 {
+                        mentions.entry(from).or_default().push(to);
+                    }
+                    bit <<= 1;
+                }
+            }
+        }
+        let reached = |file| {
+            let mut seen = HashSet::from([file]);
+            for _ in 1..files.len() {
+                for (from, to) in &mentions {
+                    if seen.contains(from) {
+                        seen.extend(to.iter().copied());
+                    }
+                }
+            }
+            seen
+        };
+        let cycles = effect_cycles(&mentions, effects);
+        for &from in effects {
+            let mut expected: Vec<_> = effects
+                .iter()
+                .enumerate()
+                .filter(|&(_, &to)| reached(from).contains(&to) && reached(to).contains(&from))
+                .map(|(i, _)| i)
+                .collect();
+            if expected.len() == 1 {
+                expected.clear();
+            }
+            assert_eq!(
+                cycles.get(&from).map_or(&[][..], |group| &**group),
+                expected,
+                "{mask}"
+            );
+        }
+        let mut expected = Vec::new();
+        fn visit(
+            file: FileId,
+            effects: &[FileId],
+            reached: &impl Fn(FileId) -> HashSet<FileId>,
+            seen: &mut HashSet<FileId>,
+            order: &mut Vec<FileId>,
+        ) {
+            if seen.insert(file) {
+                for &other in effects {
+                    if reached(file).contains(&other) {
+                        visit(other, effects, reached, seen, order);
+                    }
+                }
+                order.push(file);
+            }
+        }
+        let mut seen = HashSet::new();
+        for &file in effects {
+            visit(file, effects, &reached, &mut seen, &mut expected);
+        }
+        assert_eq!(execution_order(effects, reached), expected, "{mask}");
+    }
 }
 
 /// The node of a step's read, if `node` is one: see [`Checker::step`].
