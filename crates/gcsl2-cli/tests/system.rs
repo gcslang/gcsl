@@ -2,6 +2,40 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+#[cfg(unix)]
+#[test]
+fn command_output_can_be_displayed_captured_or_both() {
+    for (mode, show, capture) in [
+        ("both", true, true),
+        ("capture", false, true),
+        ("show", true, false),
+    ] {
+        let source = format!(
+            r#"
+            import "process"
+            let result = process.shell("printf out; printf err >&2", output = "{mode}")
+            assert result.stdout == "{out}"
+            assert result.stderr == "{err}"
+            {{}}
+        "#,
+            out = if capture { "out" } else { "" },
+            err = if capture { "err" } else { "" }
+        );
+        let output = Command::new(env!("CARGO_BIN_EXE_gcsl2"))
+            .args(["run", "-e", &source])
+            .env_clear()
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, if show { "out" } else { "" }.as_bytes());
+        assert_eq!(output.stderr, if show { "err" } else { "" }.as_bytes());
+    }
+}
+
 #[test]
 fn the_command_can_construct_a_core_prelude_argument_error() {
     let output = Command::new(env!("CARGO_BIN_EXE_gcsl2"))

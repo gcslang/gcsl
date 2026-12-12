@@ -263,6 +263,12 @@ fn intersect_member(member: &Ty, part: &Ty, walk: &mut Narrowing) -> Ty {
         (Ty::Named(named), _) if nominal(member) => {
             return if named.payload().intersect_in(part, walk) == Ty::Never {
                 Ty::Never
+            } else if nominal(part) {
+                // Overlapping payloads alone do not prove that a value
+                // has the pattern's mark. The successful test does. If
+                // neither nominal type fits the other, retain the tested
+                // type so its fields and methods are available in the arm.
+                part.clone()
             } else {
                 member.clone()
             };

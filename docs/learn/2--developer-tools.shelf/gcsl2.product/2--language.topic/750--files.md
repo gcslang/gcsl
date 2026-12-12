@@ -25,6 +25,7 @@ The command executes operations that touch disk in source order.
 parent directories by default. Pass `createParents = false` to require
 the directory to exist. `read()` gives the whole text, `size()` gives
 the byte count, and `hash()` gives the SHA-256 digest in lowercase hex.
+`modified()` gives the time of the last change as an `Instant`.
 
 For incremental access, use `open()` for reading or pass `mode = "write"`
 or `mode = "append"`. The result is an `io.Handle`. Its `lines()` pulls

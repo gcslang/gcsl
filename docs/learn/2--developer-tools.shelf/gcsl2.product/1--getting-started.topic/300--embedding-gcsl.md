@@ -133,7 +133,8 @@ rest of the program use the same replacement.
 
 Use `Bindings::system(arguments)` only when you trust the script and all
 of its imports with the same access as the command line. This gives the
-program the host's standard streams, environment, and file system access.
+program the host's standard streams, environment, file system access,
+and permission to run other programs.
 The argument vector
 contains strings after the program name, which the script can read
 through `env.args()`.
