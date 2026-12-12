@@ -1,0 +1,6 @@
+# The tag and the constructor share the same sealed type.
+type Regex = typeof(re"")
+
+fn Regex(pattern: String, ignoreCase: Bool = false, multiLine: Bool = false): Regex throws Error::Pattern {
+    Regex.compile(pattern, ignoreCase = ignoreCase, multiLine = multiLine)
+}

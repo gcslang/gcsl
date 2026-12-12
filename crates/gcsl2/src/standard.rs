@@ -38,6 +38,7 @@ pub(crate) fn module(name: &str) -> Option<(&'static str, &'static str)> {
         "data" => Some(("data", include_str!("standard/data.gcsl"))),
         "json" => Some(("json", include_str!("standard/json.gcsl"))),
         "toml" => Some(("toml", include_str!("standard/toml.gcsl"))),
+        "regex" => Some(("regex", include_str!("standard/regex.gcsl"))),
         "io" => Some(("io", include_str!("standard/io.gcsl"))),
         "path" => Some(("path", include_str!("standard/path.gcsl"))),
         "builtins" => Some(("builtins", include_str!("standard/builtins.gcsl"))),

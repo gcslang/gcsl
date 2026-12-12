@@ -8,5 +8,5 @@ error: there is no string tag `sh`
 1 │ sh"ls"
   │ ━━
   │
-  ├ note: use `r` for raw text or `cmd` for command arguments
+  ├ note: use `r` for raw text, `re` for a pattern, or `cmd` for command arguments
   ╰ note: a name directly before a quote is a tag

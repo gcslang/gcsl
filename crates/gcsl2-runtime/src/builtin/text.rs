@@ -49,7 +49,7 @@ pub(super) fn class(args: &[Value]) -> Answer {
     Ok(Value::from(!text.is_empty() && text.chars().all(predicate)))
 }
 
-fn append(output: &mut String, text: &str) -> Result<(), ErrorKind> {
+pub(super) fn append(output: &mut String, text: &str) -> Result<(), ErrorKind> {
     if text.len() > MAX_EXPANDED_BYTES.saturating_sub(output.len()) {
         return Err(ErrorKind::string_too_large());
     }
@@ -64,13 +64,7 @@ pub(super) fn replace(args: &[Value]) -> Answer {
     let text = string(&args[0]);
     let old = string(&args[1]);
     let new = string(&args[2]);
-    let limit = match args[3].plain_ref() {
-        Value::None => usize::MAX,
-        Value::Int(limit) => {
-            nonnegative(limit).unwrap_or_else(|| if limit < &0.into() { 0 } else { usize::MAX })
-        }
-        _ => unreachable!("an optional integer"),
-    };
+    let limit = count_limit(&args[3]);
     let mut matches = text.match_indices(old).take(limit).peekable();
     if old == new || matches.peek().is_none() {
         return Ok(args[0].plain_ref().clone());
@@ -136,6 +130,15 @@ fn trim_where<'a>(text: &'a str, side: &str, matches: impl FnMut(char) -> bool) 
         "start" => text.trim_start_matches(matches),
         "end" => text.trim_end_matches(matches),
         _ => unreachable!("a trimming direction"),
+    }
+}
+
+pub(super) fn count_limit(value: &Value) -> usize {
+    match value.plain_ref() {
+        Value::None => usize::MAX,
+        Value::Int(limit) if limit < &1.into() => 0,
+        Value::Int(limit) => nonnegative(limit).unwrap_or(usize::MAX),
+        _ => unreachable!("an optional integer"),
     }
 }
 
@@ -240,12 +243,7 @@ pub(super) fn lines(args: &[Value]) -> Answer {
 
 pub(super) fn split(args: &[Value]) -> Answer {
     let text = string(&args[0]);
-    let limit = match args[2].plain_ref() {
-        Value::None => usize::MAX,
-        Value::Int(limit) if limit < &1.into() => 0,
-        Value::Int(limit) => nonnegative(limit).unwrap_or(usize::MAX),
-        _ => unreachable!("an optional integer"),
-    };
+    let limit = count_limit(&args[2]);
     let pieces = match args[1].plain_ref() {
         Value::String(separator) => {
             Value::list(text.splitn(limit, separator.as_ref()).map(Value::from))

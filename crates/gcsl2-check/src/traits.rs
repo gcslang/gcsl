@@ -785,6 +785,10 @@ pub(crate) struct Prelude {
     pub(crate) equal_by_of: Option<DefId>,
     /// The function a debug form gives a value's own `debugString()` with.
     pub(crate) debug_string_of: Option<DefId>,
+    /// Private constructors for a checked literal and an interpolated pattern.
+    pub(crate) regex_literal: Option<DefId>,
+    pub(crate) regex_interpolated: Option<DefId>,
+    pub(crate) regex_escape: Option<DefId>,
 }
 
 /// The prelude's traits that the language's operations go through, where
@@ -5400,7 +5404,7 @@ impl Checker<'_> {
     /// The call at `span` of `callee`, a method an operation shown as
     /// `shown` found, with the operands `given`, each converted to its
     /// parameter's type, as a call converts its arguments.
-    fn call_with_operands(
+    pub(crate) fn call_with_operands(
         &mut self,
         callee: Typed,
         given: &[(usize, Ty, SlotAt, Span)],

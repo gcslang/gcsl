@@ -5,11 +5,16 @@ description: Methods for searching Unicode strings, making new strings, and read
 related:
   - gcsl2/language/strings
   - gcsl2/language/number-methods
+  - gcsl2/language/regex
 ---
 
 String methods search and transform Unicode text. Lengths, positions, and
 widths count code points. For example, a letter followed by a combining
 accent counts as two code points.
+
+Use a regular expression like `re"\d+"` wherever one of the following
+methods takes a substring. For example, `"pkg42".contains(re"\d+")`
+gives `true`.
 
 ## Searching and classifying
 

@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use gcsl2_diagnostics::{Diagnostic, Span};
-use gcsl2_runtime::Value;
 use gcsl2_runtime::ir::{NodeId, NodeKind};
+use gcsl2_runtime::{Builtin, Value};
 use gcsl2_syntax::ast::{Expr, StringExpr, StringPart};
 use gcsl2_syntax::string::{Cooked, Piece, cook};
 
@@ -22,13 +22,17 @@ impl Checker<'_> {
         if string.tag().is_some_and(|tag| tag.text() == "cmd") {
             return self.command_words(&parts, span, ok);
         }
+        let regex = string.tag().is_some_and(|tag| tag.text() == "re");
         if let Some(tag) = string.tag()
+            && !regex
             && tag.text() != "r"
         {
             let tag_span = Span::new(self.file, tag.text_range());
             self.report(
                 Diagnostic::error(format!("there is no string tag `{}`", tag.text()), tag_span)
-                    .with_note("use `r` for raw text or `cmd` for command arguments")
+                    .with_note(
+                        "use `r` for raw text, `re` for a pattern, or `cmd` for command arguments",
+                    )
                     .with_note("a name directly before a quote is a tag"),
             );
             ok = false;
@@ -44,6 +48,19 @@ impl Checker<'_> {
                     let value = interpolation
                         .expr()
                         .and_then(|expr| self.interpolated(&expr));
+                    let value = if regex {
+                        let at = self.span(interpolation.syntax());
+                        value.and_then(|node| {
+                            // As in ordinary strings, text_of leaves primitive
+                            // numbers and booleans to the interpolation node.
+                            let text =
+                                self.string_value(vec!["".into(), "".into()], vec![node], at);
+                            self.regex_call(self.prelude.regex_escape, text.node?, at)
+                                .node
+                        })
+                    } else {
+                        value
+                    };
                     ok &= value.is_some();
                     values.extend(value);
                 }
@@ -58,14 +75,46 @@ impl Checker<'_> {
 
         let mut texts: Vec<Arc<str>> = Vec::with_capacity(values.len() + 1);
         let mut text = String::new();
-        for piece in cook(&pieces, string.is_raw()) {
+        for piece in cook(&pieces, regex || string.is_raw()) {
             match piece {
                 Cooked::Text(more) => text.push_str(&more),
                 Cooked::Interpolation => texts.push(std::mem::take(&mut text).into()),
             }
         }
         texts.push(text.into());
-        self.string_value(texts, values, span)
+        if !regex {
+            return self.string_value(texts, values, span);
+        }
+        let constructor = if values.is_empty() {
+            if let Some(reason) = Builtin::regex_error(&texts[0]) {
+                self.report(
+                    Diagnostic::error("invalid regular expression", span).with_note(reason),
+                );
+                return Typed::ERROR;
+            }
+            self.prelude.regex_literal
+        } else {
+            self.prelude.regex_interpolated
+        };
+        let pattern = self.string_value(texts, values, span);
+        match pattern.node {
+            Some(node) => self.regex_call(constructor, node, span),
+            None => Typed::ERROR,
+        }
+    }
+
+    fn regex_call(
+        &mut self,
+        function: Option<crate::function::DefId>,
+        node: NodeId,
+        span: Span,
+    ) -> Typed {
+        let Some(id) = function else {
+            return Typed::ERROR;
+        };
+        let callee = self.def_ref(id, span);
+        let argument = self.slot(node);
+        self.call_with_operands(callee, &[(0, Ty::String, argument, span)], None, "re", span)
     }
 
     fn string_value(&mut self, mut texts: Vec<Arc<str>>, values: Vec<NodeId>, span: Span) -> Typed {

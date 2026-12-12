@@ -4,6 +4,7 @@ mod bytes;
 pub(crate) mod document;
 mod json;
 mod number;
+mod regex;
 mod text;
 mod time;
 pub(crate) mod toml;
@@ -185,6 +186,34 @@ primitives! {
     /// The pieces separated by a literal separator or runs of Unicode whitespace.
     StringSplit: "stringSplit"(StringType, optional(StringType), optional(IntType)) -> list(StringType),
         &[], text::split;
+    /// A pattern diagnostic, or none for a well-formed pattern.
+    RegexError: "regexError"(StringType) -> optional(StringType), &[], regex::error;
+    /// Text quoted for interpolation in a regex.
+    RegexEscape: "regexEscape"(StringType) -> StringType, &[], regex::escape;
+    /// Whether a pattern matches all, part or one edge of the text.
+    RegexTest: "regexTest"(StringType, StringType, words(&["whole", "part", "start", "end"])) -> Bool,
+        &[], regex::test;
+    /// The first or last match's position in code points.
+    RegexIndex: "regexIndex"(StringType, StringType, Bool) -> optional(IntType), &[], regex::index;
+    /// A match at one edge removed if present.
+    RegexRemove: "regexRemove"(StringType, StringType, Bool) -> StringType, &[], regex::remove;
+    /// The next match, its code point positions and continuation.
+    RegexNext: "regexNext"(StringType, StringType, IntType, IntType) -> optional(record([
+        ("matched", StringType), ("fromByte", IntType), ("toByte", IntType),
+        ("first", IntType), ("past", IntType), ("names", list(optional(StringType))),
+        ("captures", list(optional(StringType))),
+    ])), &[], regex::next;
+    /// A replacement template applied to successive matches.
+    RegexReplace: "regexReplace"(StringType, StringType, StringType, optional(IntType)) -> StringType,
+        &[], regex::replace;
+    /// Splice the strings produced by a callback into the matched spans.
+    RegexSplice: "regexSplice"(StringType, list(record([
+        ("start", IntType), ("end", IntType), ("text", StringType)
+    ]))) -> StringType,
+        &[1], regex::splice;
+    /// Split on a pattern, optionally limiting the number of pieces.
+    RegexSplit: "regexSplit"(StringType, StringType, optional(IntType)) -> list(StringType),
+        &[], regex::split;
     /// The Unicode scalar values of the characters.
     StringCodePoints: "stringCodePoints"(StringType) -> list(IntType), &[], text::code_points;
     /// Text made of valid Unicode scalar values.

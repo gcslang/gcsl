@@ -163,16 +163,24 @@ impl String {
     fn isBlank(): Bool { this.isEmpty() or this.isWhitespace() }
 
     # Asks whether the string starts with a prefix.
-    fn startsWith(prefix: String): Bool { stringEdge(this, prefix, false) }
+    fn startsWith(prefix: String | Regex): Bool {
+        if prefix is Regex { regexTest(this, prefix.source, "start") } else { stringEdge(this, prefix, false) }
+    }
 
     # Asks whether the string ends with a suffix.
-    fn endsWith(suffix: String): Bool { stringEdge(this, suffix, true) }
+    fn endsWith(suffix: String | Regex): Bool {
+        if suffix is Regex { regexTest(this, suffix.source, "end") } else { stringEdge(this, suffix, true) }
+    }
 
     # Gives the first position of a substring, in code points.
-    fn indexOf(part: String): Int? { stringFind(this, part, false) }
+    fn indexOf(part: String | Regex): Int? {
+        if part is Regex { regexIndex(this, part.source, false) } else { stringFind(this, part, false) }
+    }
 
     # Gives the last position of a substring, in code points.
-    fn lastIndexOf(part: String): Int? { stringFind(this, part, true) }
+    fn lastIndexOf(part: String | Regex): Int? {
+        if part is Regex { regexIndex(this, part.source, true) } else { stringFind(this, part, true) }
+    }
 
     # Asks whether every code point is whitespace. False when empty.
     fn isWhitespace(): Bool { stringClass(this, "whitespace") }
@@ -187,17 +195,21 @@ impl String {
     fn isAscii(): Bool { stringClass(this, "ascii") }
 
     # Removes the prefix if present.
-    fn removePrefix(prefix: String): String { stringRemoveEdge(this, prefix, false) }
+    fn removePrefix(prefix: String | Regex): String {
+        if prefix is Regex { regexRemove(this, prefix.source, false) } else { stringRemoveEdge(this, prefix, false) }
+    }
 
     # Removes the suffix if present.
-    fn removeSuffix(suffix: String): String { stringRemoveEdge(this, suffix, true) }
+    fn removeSuffix(suffix: String | Regex): String {
+        if suffix is Regex { regexRemove(this, suffix.source, true) } else { stringRemoveEdge(this, suffix, true) }
+    }
 
     # Replaces every occurrence, or the first limit occurrences.
-    fn replace(old: String, new: String, limit: Int? = none): String throws Error::InvalidArgument {
+    fn replace(old: String | Regex, new: String, limit: Int? = none): String throws Error::InvalidArgument {
         if limit is Int and limit < 0 {
             throw Error::InvalidArgument{ parameter = "limit"; reason = "must be non-negative" }
         }
-        stringReplace(this, old, new, limit)
+        if old is Regex { regexReplace(this, old.source, new, limit) } else { stringReplace(this, old, new, limit) }
     }
 
     # Gives the string in upper case.
@@ -451,14 +463,14 @@ impl String {
     fn trimEnd(chars: String? = none): String { stringTrim(this, chars, "end") }
 
     # Splits at a separator or at runs of whitespace, keeping the remainder at the limit.
-    fn split(separator: String? = none, limit: Int? = none): List<String> throws Error::InvalidArgument {
+    fn split(separator: (String | Regex)? = none, limit: Int? = none): List<String> throws Error::InvalidArgument {
         if limit is Int and limit < 1 {
             throw Error::InvalidArgument{ parameter = "limit"; reason = "expected at least one piece" }
         }
         if separator == "" {
             throw Error::InvalidArgument{ parameter = "separator"; reason = "expected a nonempty separator" }
         }
-        stringSplit(this, separator, limit)
+        if separator is Regex { regexSplit(this, separator.source, limit) } else { stringSplit(this, separator, limit) }
     }
 }
 
@@ -898,9 +910,11 @@ impl<T: Comparable> Comparable for List<T> {
     }
 }
 
-impl Contains<String> for String {
-    # Asks whether the string contains a substring.
-    fn contains(part: String): Bool { part in this }
+impl Contains<String | Regex> for String {
+    # Asks whether the string contains a substring or a match.
+    fn contains(part: String | Regex): Bool {
+        if part is Regex { regexTest(this, part.source, "part") } else { part in this }
+    }
 }
 
 impl Contains<Int> for Range {
@@ -992,7 +1006,7 @@ let extern "builtin" fn listTake<T>(list: List<T>, count: Int): List<T>
 let extern "builtin" fn listChunk<T>(list: List<T>, size: Int): List<List<T>>
 let extern "builtin" fn listWindows<T>(list: List<T>, size: Int): List<List<T>>
 let extern "builtin" fn listNext<T>(list: List<T>): [T, List<T>]?
-let extern "builtin" fn listPulled<T>(iterator: Any, escaping pull: (Iterator<T>): [T, Iterator<T>]?): List<T>
+let extern "builtin" fn listPulled<S, T>(state: S, escaping step: (S): [T, S]?): List<T>
 
 # A list computes only as much as is asked of it: these methods give lists
 # whose items, and whose length, are found as they are needed. The list
@@ -1098,3 +1112,94 @@ let fn lastTestInOrder<T>(items: Iterable<T>, test: (T) -> Bool): T? {
     }
     found
 }
+
+# Regular expressions, shared by the re tag and the regex module.
+type Regex = sealed distinct { source: String }
+type Error::Pattern = { pattern: String; reason: String }
+
+impl Error for Error::Pattern {
+    fn message(): String { this.reason }
+}
+
+let type MatchDetails = {
+    matched: String; fromByte: Int; toByte: Int; first: Int; past: Int
+    names: List<String?>; captures: List<String?>
+}
+
+type Match = sealed distinct MatchDetails
+
+impl Match {
+    # Gives the matched text, excluding any surrounding text.
+    fn text(): String { this.matched }
+
+    # Gives the first code point of the match.
+    fn start(): Int { this.first }
+
+    # Gives the position past the end of the match, in code points.
+    fn end(): Int { this.past }
+
+    # Gives the whole match at zero, or a capture by number or name.
+    fn group(which: Int | String): String? {
+        if which == 0 { return this.matched }
+        let index = if which is Int { which - 1 } else { this.names.indexOf(which) }
+        if index is None or index < 0 { return none }
+        try this.captures[index] catch _error { Error::IndexOutOfRange => none }
+    }
+
+    # Gives the captures in order. A group that did not participate gives none.
+    fn groups(): List<String?> { this.captures }
+}
+
+let fn regexLiteral(pattern: String): Regex { Regex{ source = pattern } }
+let fn regexInterpolated(pattern: String): Regex throws Error::Pattern { Regex.compile(pattern) }
+
+impl Regex {
+    # Checks a pattern computed at run time.
+    static fn compile(pattern: String, ignoreCase: Bool = false, multiLine: Bool = false): Regex throws Error::Pattern {
+        let source = (if ignoreCase { "(?i)" } else { "" }) + (if multiLine { "(?m)" } else { "" }) + pattern
+        let reason = regexError(source)
+        if reason is String { throw Error::Pattern{ pattern = pattern; reason = reason } }
+        regexLiteral(source)
+    }
+
+    # Asks whether this pattern matches the entire string.
+    fn matches(text: String): Bool { regexTest(text, this.source, "whole") }
+
+    # Gives the first match.
+    fn find(text: String): Match? {
+        let found = regexNext(text, this.source, -1, 0)
+        if found is None { none } else { Match{ found } }
+    }
+
+    # Searches for another non-overlapping match as each item is requested.
+    fn findAll(text: String): List<Match> {
+        listPulled({ byte = -1; position = 0 }, (state: { byte: Int; position: Int }) => {
+            let found = regexNext(text, this.source, state.byte, state.position)
+            if found is None { none } else { [Match{ found }, { byte = found.toByte; position = found.past }] }
+        })
+    }
+
+    # Replaces matches with a template or with the result of a callback.
+    fn replace(text: String, with: String | ((Match): String)): String {
+        if with is String {
+            regexReplace(text, this.source, with, none)
+        } else {
+            regexSplice(text, for item in this.findAll(text) {
+                { start = item.fromByte; end = item.toByte; text = with(item) }
+            })
+        }
+    }
+
+    # Gives the pieces between matches.
+    fn split(text: String): List<String> { regexSplit(text, this.source, none) }
+}
+
+let extern "builtin" fn regexError(source: String): String?
+let extern "builtin" fn regexEscape(text: String): String
+let extern "builtin" fn regexTest(text: String, source: String, mode: "whole" | "part" | "start" | "end"): Bool
+let extern "builtin" fn regexIndex(text: String, source: String, last: Bool): Int?
+let extern "builtin" fn regexRemove(text: String, source: String, end: Bool): String
+let extern "builtin" fn regexNext(text: String, source: String, byte: Int, position: Int): MatchDetails?
+let extern "builtin" fn regexReplace(text: String, source: String, replacement: String, limit: Int?): String
+let extern "builtin" fn regexSplice(text: String, edits: List<{ start: Int; end: Int; text: String }>): String
+let extern "builtin" fn regexSplit(text: String, source: String, limit: Int?): List<String>

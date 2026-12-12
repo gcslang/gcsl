@@ -8,6 +8,7 @@ related:
   - gcsl2/language/lists-and-ranges
   - gcsl2/language/expressions
   - gcsl2/language/types
+  - gcsl2/language/regex
 ---
 
 A `String` is Unicode text. It never changes once made: every operation on
@@ -126,7 +127,9 @@ A raw string still loses the indentation of a multi-line string. A raw
 string can't hold its own delimiter; open it with more quotes instead:
 `r"""say "hi" """`.
 
-A name directly before a quote is always a tag.
+A name directly before a quote is always a tag. Use `re"…"` for a
+regular expression. Backslashes stay in the pattern and interpolated
+values match literally.
 
 ## Command arguments
 

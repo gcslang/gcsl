@@ -9,12 +9,12 @@ error: the methods `abs` this can have differ in type
   2 │ Num.abs(2.5)
     │ ━━━━━━━
     │
-    ⸬  <prelude>:370:1
+    ⸬  <prelude>:382:1
     │
-370 │ impl Float {
+382 │ impl Float {
     │ ────────── this one is `(): Float`
     ┆
-400 │ impl Int {
+412 │ impl Int {
     │ ──────── this one is `(): Int`
     │
     ╰ note: which one is called is found while the program runs, so they must have one type
