@@ -467,12 +467,7 @@ impl Program {
 
     /// Whether every value of type `a` is a value of type `b`.
     pub fn type_fits(&self, a: &RtType, b: &RtType) -> bool {
-        Fitting {
-            program: self,
-            assumed: Vec::new(),
-            inspect: false,
-        }
-        .fits(a, b)
+        Fitting::new(self, false).fits(a, b)
     }
 
     /// Whether two types have the same values.
@@ -524,10 +519,39 @@ struct Fitting<'p> {
     /// being worked out, so that types that refer to themselves can be
     /// compared: they fit if nothing tells them apart.
     assumed: Vec<(RtType, RtType)>,
+    visits: usize,
+    /// Results for this exact set of assumptions. Hold both types alive
+    /// since temporarily instantiated payloads can supply the keys.
+    complete: HashMap<(Branch, Branch), (RtType, RtType, bool)>,
 }
 
-impl Fitting<'_> {
+impl<'p> Fitting<'p> {
+    fn new(program: &'p Program, inspect: bool) -> Self {
+        Self {
+            program,
+            inspect,
+            assumed: Vec::new(),
+            visits: 0,
+            complete: HashMap::new(),
+        }
+    }
+
     fn fits(&mut self, a: &RtType, b: &RtType) -> bool {
+        self.visits += 1;
+        if self.visits > 32
+            && let (Some(x), Some(y)) = (a.branch(), b.branch())
+        {
+            if let Some((_, _, result)) = self.complete.get(&(x, y)) {
+                return *result;
+            }
+            let result = self.compare(a, b);
+            self.complete.insert((x, y), (a.clone(), b.clone(), result));
+            return result;
+        }
+        self.compare(a, b)
+    }
+
+    fn compare(&mut self, a: &RtType, b: &RtType) -> bool {
         use RtType as T;
         match (a, b) {
             (_, T::Any) | (T::Never, _) => return true,
@@ -552,7 +576,11 @@ impl Fitting<'_> {
             return true;
         }
         self.assumed.push((a.clone(), b.clone()));
+        // A recursive comparison can succeed here on an assumption
+        // that fails later. Its results must not escape this scope.
+        let outer = std::mem::take(&mut self.complete);
         let fits = self.unfold(a, b);
+        self.complete = outer;
         self.assumed.pop();
         fits
     }
@@ -790,6 +818,56 @@ mod tests {
             leaf = RtType::Tuple(Arc::new([leaf.clone(), leaf]));
         }
         leaf
+    }
+
+    #[test]
+    fn fitting_different_shared_types_does_not_expand_every_path() {
+        use crate::ir::{NodeKind, ProgramBuilder};
+        use gcsl2_diagnostics::{SourceMap, Span, TextRange};
+
+        let span = Span::new(SourceMap::new().add("test", ""), TextRange::default());
+        let mut builder = ProgramBuilder::new();
+        let root = builder.add(NodeKind::Unreachable, span);
+        let program = builder.finish(root);
+        let narrow = shared(RtType::Literal(Value::Bool(false)), 32);
+        let wide = shared(RtType::Bool, 32);
+        assert!(program.type_fits(&narrow, &wide));
+        assert!(!program.type_fits(&wide, &narrow));
+    }
+
+    #[test]
+    fn cached_fits_cannot_outlive_a_recursive_assumption() {
+        use crate::ir::{NodeKind, ProgramBuilder};
+        use gcsl2_diagnostics::{SourceMap, Span, TextRange};
+
+        let mut builder = ProgramBuilder::new();
+        let mut recursive = |name: &str, leaf| {
+            let name: Arc<str> = name.into();
+            let def = builder.add_type_def(TypeDef {
+                name: name.clone(),
+                kind: TypeDefKind::Alias,
+                target: RtType::Any,
+            });
+            let named = RtType::Named(Arc::new(RtNamed {
+                def,
+                name,
+                args: vec![],
+            }));
+            let link = RtType::Tuple(Arc::new([named.clone()]));
+            builder.set_type_def(def, RtType::Tuple(Arc::new([link.clone(), leaf])));
+            (named, link)
+        };
+        let (a, link_a) = recursive("A", RtType::Int);
+        let (b, link_b) = recursive("B", RtType::Bool);
+        let span = Span::new(SourceMap::new().add("test", ""), TextRange::default());
+        let root = builder.add(NodeKind::Unreachable, span);
+        let program = builder.finish(root);
+        let mut fitting = Fitting::new(&program, false);
+        fitting.visits = 32;
+        // The link comparison succeeds under the assumption A fits B.
+        // The mismatched leaf invalidates that assumption.
+        assert!(!fitting.fits(&a, &b));
+        assert!(!fitting.fits(&link_a, &link_b));
     }
 
     #[test]

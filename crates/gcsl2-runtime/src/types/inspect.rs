@@ -22,13 +22,7 @@ impl Program {
         let RtType::Named(named) = self.inspected_base(target) else {
             return false;
         };
-        self.inspected_trait(named.def).is_some()
-            && Fitting {
-                program: self,
-                assumed: Vec::new(),
-                inspect: true,
-            }
-            .fits(ty, target)
+        self.inspected_trait(named.def).is_some() && Fitting::new(self, true).fits(ty, target)
     }
 }
 
