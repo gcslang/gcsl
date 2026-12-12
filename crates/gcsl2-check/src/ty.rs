@@ -2096,10 +2096,12 @@ impl Ty {
     pub fn members(&self) -> Cow<'_, [Ty]> {
         match self.unfold() {
             Ty::Union(members) => {
-                let aliased = members
-                    .iter()
-                    .any(|member| matches!(member, Ty::Named(named) if named.def.is_alias()));
-                if !aliased {
+                let flat = members.iter().all(|member| match member {
+                    Ty::Never | Ty::Union(_) => false,
+                    Ty::Named(named) => !named.def.is_alias(),
+                    _ => true,
+                });
+                if flat {
                     return Cow::Borrowed(members);
                 }
                 let mut flat = Vec::with_capacity(members.len());
@@ -2875,7 +2877,10 @@ impl Ty {
                 // `Checker::report_indistinct`.
                 Ty::Var(_) | Ty::Type(_) | Ty::Exact(_) => return None,
                 Ty::Any => return None,
-                Ty::Union(_) | Ty::Never | Ty::Error => {
+                // An invalid alias has already been diagnosed at its
+                // declaration. It adds no test during error recovery.
+                Ty::Error => continue,
+                Ty::Union(_) | Ty::Never => {
                     unreachable!("a union's members are none of these")
                 }
             });

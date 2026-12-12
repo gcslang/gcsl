@@ -1113,6 +1113,31 @@ fn types_that_refer_to_themselves_are_compared_as_values() {
 }
 
 #[test]
+fn never_contributes_no_alternative_to_a_runtime_test() {
+    values(&[
+        ("1 is Int | Never", "true"),
+        ("1 is Never | Never", "false"),
+        ("type N = Never | Int\n\"s\" is N", "false"),
+        ("type F<T> = T | Int\n2 is F<Never>", "true"),
+        ("fn f(x: Any) { x is Never | Int }\nf(1)", "true"),
+    ]);
+}
+
+#[test]
+fn testing_an_invalid_alias_preserves_its_declaration_error() {
+    for (text, expected) in [
+        ("type Bad = Missing\n1 is Bad", "there is no type"),
+        (
+            "type Bad = Missing\n{ v = 1 } is { v: Bad }",
+            "there is no type",
+        ),
+        ("type Bad = Bad\n1 is Bad", "defined as itself"),
+    ] {
+        assert!(failure(text).contains(expected), "{text}");
+    }
+}
+
+#[test]
 fn validation_shares_repeated_aliases_but_follows_cycles_in_arguments() {
     let mut source = String::from("type A0<T> = T\ntype B0<T> = String\n");
     for i in 1..=16 {
