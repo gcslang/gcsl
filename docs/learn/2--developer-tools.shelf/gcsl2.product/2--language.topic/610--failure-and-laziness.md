@@ -43,6 +43,9 @@ code that can't fail, since nothing written inside it can.
 Each value remembers the `try` that was running where it was made, if any.
 However late the value is computed, a failure in it goes to that `try`, if
 it is still running, or to the nearest `try` around that one that is.
+The rule also holds when an argument waits for a host. GCSL 2 can compute
+another argument while it waits. Whether the host answers immediately or
+later has no effect on which `catch` handles a failure in that argument.
 
 ## A try is lazy
 

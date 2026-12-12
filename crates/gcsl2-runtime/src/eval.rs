@@ -1269,7 +1269,7 @@ impl<'p> Machine<'p> {
                         Some(Task::Restore(needing)) => entered_outside(lazy.context(), needing),
                         _ => None,
                     };
-                    let waited = lazy.fail(&mut error, |error| {
+                    let waited = lazy.fail(&mut error, &target, |error| {
                         if let Some(call) = made {
                             record(error, call);
                         }
@@ -1305,7 +1305,7 @@ impl<'p> Machine<'p> {
                 // Otherwise the strand waits for the call, as it was about
                 // to.
                 Task::Overtaking { awaiter, values } => match self.awaiter_at(&awaiter) {
-                    Some(at) => self.give_up(at, &error),
+                    Some(at) => self.give_up(at, &error, &target),
                     None => {
                         self.values.truncate(values);
                         return Ok(());
@@ -2375,12 +2375,11 @@ impl<'p> Machine<'p> {
                 let value = lazy.computed().expect("a value is set before it is done");
                 self.values.push(value.clone());
             }
-            // A value that failed fails again, where it was made.
-            State::Failed(error) => {
-                let error = error.clone();
-                drop(state);
+            // Another strand may have computed the value, including a
+            // failing input defined outside this value's own try.
+            State::Failed(error, target) => {
                 self.tasks
-                    .push(Task::Rethrow(error, lazy.context().clone()));
+                    .push(Task::Rethrow(error.clone(), target.clone()));
             }
             // A call answered with an error throws it here, where this call
             // is written, as the first call that needed the answer did.
@@ -4256,7 +4255,7 @@ impl Machine<'_> {
             };
             let state = lazy.lock();
             wait = match &*state {
-                State::Failed(_) | State::Refused(_) => return true,
+                State::Failed(..) | State::Refused(_) => return true,
                 State::Suspended { work, .. } => match waits_for(work) {
                     Some(next) => next,
                     None => return false,
@@ -4319,11 +4318,11 @@ impl Machine<'_> {
     /// a host that keeps the order never answers the call. Each `try` in
     /// the work finishes without waiting for its steps, whose calls were
     /// issued after the step's, and were overtaken too.
-    fn give_up(&mut self, at: usize, error: &EvalError) {
+    fn give_up(&mut self, at: usize, error: &EvalError, target: &Context) {
         while self.tasks.len() > at {
             match self.tasks.pop().expect("there are more than `at`") {
                 Task::Fill { lazy, .. } => {
-                    let waited = lazy.fail(&mut error.clone(), |_| {});
+                    let waited = lazy.fail(&mut error.clone(), target, |_| {});
                     self.finished(waited);
                 }
                 Task::Leave => {

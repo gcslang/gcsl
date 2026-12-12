@@ -361,7 +361,7 @@ impl State {
             | State::Running { .. }
             | State::Suspended { .. }
             | State::Done
-            | State::Failed(_)
+            | State::Failed(..)
             | State::Refused(_) => 0,
         }
     }
@@ -602,8 +602,10 @@ pub(crate) enum State {
     /// Computed. Only a private input to a kept slot recipe can have
     /// discarded its value.
     Done,
-    /// Computing it failed, with this error, which needing it again gives.
-    Failed(Arc<EvalError>),
+    /// Computing it failed, with this error and the try that could catch
+    /// it. A value that needed a failing input may have been made inside a
+    /// different try. Reading it again must not move the failure there.
+    Failed(Arc<EvalError>, Context),
     /// The answer of a call that the host answered with this error, which
     /// each call that needs it throws where it is written, in its own
     /// context: see [`crate::operation`].
@@ -638,7 +640,7 @@ impl State {
             State::Entry
             | State::Running { .. }
             | State::Done
-            | State::Failed(_)
+            | State::Failed(..)
             | State::Refused(_) => {}
         }
     }
@@ -912,7 +914,7 @@ impl Lazy {
         }
         match &*self.lock() {
             State::Done => false,
-            State::Failed(_) | State::Refused(_) => true,
+            State::Failed(..) | State::Refused(_) => true,
             _ => self.0.fails,
         }
     }
@@ -1140,7 +1142,12 @@ impl Lazy {
     /// to `error` what needed it. But a value of a cycle fails with its own
     /// failure, which replaces `error`, and `needed` is not called: see
     /// [`Lazy::doom`]. Returns whether a run waits for it.
-    pub(crate) fn fail(&self, error: &mut EvalError, needed: impl FnOnce(&mut EvalError)) -> bool {
+    pub(crate) fn fail(
+        &self,
+        error: &mut EvalError,
+        target: &Context,
+        needed: impl FnOnce(&mut EvalError),
+    ) -> bool {
         let mut state = self.lock();
         let State::Running { waited, doom, .. } = &mut *state else {
             unreachable!("only a value being computed fails");
@@ -1156,7 +1163,7 @@ impl Lazy {
                 Arc::new(error.clone())
             }
         };
-        *state = State::Failed(failure);
+        *state = State::Failed(failure, target.clone());
         waited
     }
 
@@ -1248,7 +1255,7 @@ impl fmt::Debug for Lazy {
             Ok(State::Rest { .. }) => f.write_str("Lazy(rest)"),
             Ok(State::Running { .. }) => f.write_str("Lazy(running)"),
             Ok(State::Suspended { .. }) => f.write_str("Lazy(suspended)"),
-            Ok(State::Failed(_)) => f.write_str("Lazy(failed)"),
+            Ok(State::Failed(..)) => f.write_str("Lazy(failed)"),
             Ok(State::Refused(_)) => f.write_str("Lazy(refused)"),
             Err(_) => f.write_str("Lazy(locked)"),
         }

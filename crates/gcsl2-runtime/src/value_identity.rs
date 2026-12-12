@@ -634,7 +634,7 @@ impl ValueIdentities {
             ),
             State::Running { .. }
             | State::Suspended { .. }
-            | State::Failed(_)
+            | State::Failed(..)
             | State::Refused(_) => {
                 unreachable!("the evaluator saves the value's fingerprint before taking its recipe")
             }

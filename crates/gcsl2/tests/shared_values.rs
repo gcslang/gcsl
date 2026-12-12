@@ -80,6 +80,127 @@ fn completing_the_same_container_still_reports_a_failed_part() {
     }
 }
 
+fn failing_argument_program(body: &str, deferred: bool) -> Program {
+    let mut bindings = Bindings::new();
+    bindings.function(
+        "test:consume",
+        |_: &gcsl2::OperationCall<'_>, _: Vec<i64>| -> i64 {
+            panic!("a failed argument prevents the call")
+        },
+    );
+    if deferred {
+        bindings.defer_all();
+    } else {
+        bindings.function("test:read", |_: &gcsl2::OperationCall<'_>| 1_i64);
+    }
+    program(
+        &format!(
+            "extern fn read(): Int throws Error::Message\nextern fn consume(xs: List<Int>): Int throws Error::Message\n{body}"
+        ),
+        bindings,
+    )
+}
+
+#[test]
+fn waiting_for_one_argument_keeps_the_other_arguments_original_catcher() {
+    // Preparing the list for `consume` can start a second strand to
+    // evaluate the next item while the first waits. A failure of `bad`
+    // must escape the inner try, even if the strand cached it on an
+    // expression that was made inside that try.
+    let before = gcsl2_runtime::count::live();
+    let mut origin = None;
+    for deferred in [false, true] {
+        for (body, expected) in [
+            (
+                "let bad = 1 // 0\ntry consume([read(), bad + 1]) catch 0",
+                None,
+            ),
+            (
+                "try { let bad = 1 // 0; try consume([read(), bad + 1]) catch 0 } catch 4",
+                Some(4),
+            ),
+            (
+                "try { let bad = 1 // 0; consume([read(), bad + 1]) } catch 5",
+                Some(5),
+            ),
+        ] {
+            let program = failing_argument_program(body, deferred);
+            let request = || program.request(Want::Complete(program.root()));
+            let mut first = request();
+            if deferred {
+                let Stop::Waiting(demands) = first.run() else {
+                    panic!("the first item waits")
+                };
+                assert_eq!(demands.len(), 1);
+                demands[0]
+                    .take_fulfil()
+                    .unwrap()
+                    .value(Value::Int(1.into()));
+            }
+            for result in [first.run(), request().run()] {
+                let Stop::Finished(result) = result else {
+                    panic!("one answer suffices")
+                };
+                if let Some(number) = expected {
+                    assert_eq!(
+                        Value::from_gcsl(&result.unwrap()).unwrap().to_string(),
+                        number.to_string(),
+                        "{body}"
+                    );
+                } else {
+                    let failure = result.expect_err("an outside failure must propagate");
+                    assert!(failure.diagnostic.message.contains("division by zero"));
+                    let seen = (
+                        failure.error.unwrap().identity(),
+                        failure.diagnostic.primary.span,
+                    );
+                    assert_eq!(&seen, origin.get_or_insert(seen.clone()));
+                }
+            }
+        }
+    }
+    assert_eq!(gcsl2_runtime::count::live(), before);
+}
+
+#[test]
+fn separate_reads_of_a_failed_rest_share_its_error_after_a_wait() {
+    let program = failing_argument_program(
+        r#"fn check(n: Int): Bool { if n == 3 { throw "three" }; n > 1 }
+let ys = [1, 2, 3, 4].filter(check)
+[try consume([read(), ys.len()]) catch 0, try ys[1] catch 7]"#,
+        true,
+    );
+    let Stop::Finished(Ok(root)) = program.request(Want::Look(program.root())).run() else {
+        panic!("a list with a known length")
+    };
+    let Some(View::List(reads)) = root.view() else {
+        panic!("two reads")
+    };
+    let read = |index: usize| program.request(Want::Complete(reads[index].clone())).run();
+    let Stop::Waiting(demands) = read(0) else {
+        panic!("the first argument waits")
+    };
+    assert_eq!(demands.len(), 1);
+    demands[0]
+        .take_fulfil()
+        .unwrap()
+        .value(Value::Int(1.into()));
+    let mut origin = None;
+    // Resume the abandoned request after a different path asks for the
+    // same failing part. Each read can contribute its own outer trace.
+    for index in [1, 0, 0, 1] {
+        let Stop::Finished(Err(failure)) = read(index) else {
+            panic!("the failure escaped both tries")
+        };
+        assert_eq!(failure.diagnostic.message, "three");
+        let seen = (
+            failure.error.unwrap().identity(),
+            failure.diagnostic.primary.span,
+        );
+        assert_eq!(&seen, origin.get_or_insert(seen.clone()));
+    }
+}
+
 #[test]
 fn abandoning_a_request_does_not_complete_a_shared_container() {
     let mut bindings = Bindings::new();
