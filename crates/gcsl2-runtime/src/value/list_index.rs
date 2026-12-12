@@ -1,10 +1,11 @@
 //! Seeking in a list whose length is still unknown.
 //!
 //! Filtering and pulling often deliver one item per rest. Starting a
-//! cursor at the head for every `xs[i]` makes a loop quadratic, even when
-//! it never asks for an item twice. Remember a position every STRIDE items
-//! reached by indexing. A cursor can then skip the already reached prefix
-//! with a single lookup. The index neither forces a rest nor owns a slot.
+//! cursor at the head for every index, slice or skip makes a loop
+//! quadratic, even when it never asks for an item twice. Remember a
+//! position every STRIDE items reached by seeking. A cursor can then
+//! skip the reached prefix with a single lookup. The index neither
+//! forces a rest nor owns a slot.
 
 use std::sync::{Arc, Mutex, Weak};
 
@@ -46,9 +47,43 @@ impl Index {
             entries.push((Arc::downgrade(&cursor.part.0), cursor.at));
         }
     }
+
+    /// A slice or skip first checks whether it can use a flat view.
+    /// Prove the list unfinished from the last checkpoint without
+    /// walking the reached prefix all over again.
+    pub(super) fn unfinished(&self, list: &List) -> bool {
+        let mut cursor = self.start(list, list.known_len(), usize::MAX);
+        cursor.reach(usize::MAX).is_err()
+    }
 }
 
 impl List {
+    /// A cursor positioned at or before `target`, ready to reach it.
+    /// Advance the shared index in whole strides, stopping early at the
+    /// end or where a rest still needs computing. A request for the end
+    /// alone does not need an index.
+    pub(crate) fn cursor_near(&self, target: usize) -> Cursor {
+        let Some(rest) = &self.0.rest else {
+            return Cursor::new(self);
+        };
+        let prefix = self.known_len();
+        if target == usize::MAX
+            || target.saturating_sub(prefix) < STRIDE
+            || rest.whole.get().is_some()
+        {
+            return Cursor::new(self);
+        }
+        let index = rest.index.get_or_init(Box::default);
+        let mut cursor = index.start(self, prefix, target);
+        while target - cursor.position >= STRIDE {
+            if !matches!(cursor.reach(cursor.position + STRIDE), Ok(true)) {
+                break;
+            }
+            index.remember(prefix, &cursor);
+        }
+        cursor
+    }
+
     /// The item at `target`, the end if sooner, or the cursor where an
     /// uncomputed rest stopped the search. Do not look past the item to
     /// check whether the list is finished.
@@ -62,21 +97,7 @@ impl List {
         if let Some(item) = self.known_item(target) {
             return Ok(Some(item.clone()));
         }
-        let prefix = self.known_len();
-        let mut cursor = if target == usize::MAX || target - prefix < STRIDE {
-            Cursor::new(self)
-        } else {
-            let index = rest.index.get_or_init(Box::default);
-            let mut cursor = index.start(self, prefix, target);
-            while target - cursor.position >= STRIDE {
-                match cursor.reach(cursor.position + STRIDE) {
-                    Ok(true) => index.remember(prefix, &cursor),
-                    Ok(false) => return Ok(None),
-                    Err(_) => return Err(cursor),
-                }
-            }
-            cursor
-        };
+        let mut cursor = self.cursor_near(target);
         match cursor.reach(target) {
             Ok(true) => Ok(Some(cursor.part.known()[cursor.at].clone())),
             Ok(false) => Ok(None),

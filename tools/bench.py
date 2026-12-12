@@ -29,6 +29,8 @@ def collections(n):
     even = f"let xs = (0..{2*n}).toList().filter(x => x % 2 == 0)\nlet mut sum = 0\n"
     total = str(n * (n - 1))
     yield "index", even + f"for i in 0..{n} {{ sum += xs[i] }}\nsum", total
+    yield "get", even + f"for i in 0..{n} {{ sum += xs.get(i) ?? -1 }}\nsum", total
+    yield "slice", even + f"for i in 0..{n} {{ sum += xs[i..=i][0] }}\nsum", total
     yield "iterate", even + "for x in xs { sum += x }\nsum", total
 
 

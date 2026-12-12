@@ -798,7 +798,7 @@ struct Rest {
     /// computed, so that reading a finished list costs what reading one
     /// whose length was known does.
     whole: OnceLock<List>,
-    /// Only allocated on indexed reads of a long, unfinished list. Each
+    /// Only allocated on seeks across a long, unfinished list. Each
     /// entry points weakly into the chain already held by `cell`.
     index: OnceLock<Box<list_index::Index>>,
 }
@@ -1074,6 +1074,9 @@ impl List {
         };
         if let Some(whole) = rest.whole.get() {
             return Some(whole.known());
+        }
+        if rest.index.get().is_some_and(|index| index.unfinished(self)) {
+            return None;
         }
         let parts = self.finished_parts()?;
         let whole = rest.whole.get_or_init(|| {

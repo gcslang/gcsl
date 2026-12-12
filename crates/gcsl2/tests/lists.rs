@@ -408,6 +408,39 @@ let ys = [7, 8, 9] + xs.filter(x => x % 2 == 0)
 }
 
 #[test]
+fn skipping_and_slicing_share_seek_positions_without_forcing_the_tail() {
+    let text = numbers(401)
+        + "
+let ys = [7, 8, 9] + xs.filter(x => if x == 400 { throw \"past the prefix\" } else { x % 2 == 0 })
+let mut sum = 0
+for i in 3..203 {
+    sum += ys.get(i) ?? -1
+    sum += ys[i..=i][0]
+}
+[sum, ys[34..37], ys[67..].first(), ys.skip(99).first(), ys[202..203]]";
+    assert_eq!(
+        counted(&text),
+        ("[79600, [62, 64, 66], 128, 192, [398]]".into(), 399)
+    );
+}
+
+#[test]
+fn seeking_near_the_end_checks_the_reached_length_and_propagates_failures() {
+    let text = "let ys = (0..129).filter(x => x % 2 == 0)\n";
+    assert_eq!(
+        value(&format!(
+            "{text}[ys[64..65], ys.get(65), ys.skip(99), ys[65..], ys[-1]]"
+        )),
+        "[[128], none, [], [], 128]"
+    );
+    assert!(failure(&format!("{text}ys[64..66]")).contains("list has 65 items"));
+    let text = "let ys = (0..130).filter(x => if x == 129 { throw \"failed tail\" } else { x % 2 == 0 })\n";
+    for access in ["ys.get(65)", "ys[64..66]", "ys[65..].first()"] {
+        assert!(failure(&format!("{text}[ys[64], {access}]")).contains("failed tail"));
+    }
+}
+
+#[test]
 fn patterns_reach_a_list_only_as_far_as_their_items() {
     let text = numbers(1000)
         + "let ys = xs.filter(x => x % 2 == 0)\nlet [a, b, ...rest] = ys\n[a, b, rest.first()]";

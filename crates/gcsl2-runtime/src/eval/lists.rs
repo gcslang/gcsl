@@ -398,7 +398,13 @@ impl Machine<'_> {
             unreachable!("a window's work")
         };
         let (skip, take) = (*skip, *take);
-        let cursor = work.cursor.get_or_insert_with(|| Cursor::at(source, *from));
+        let cursor = work.cursor.get_or_insert_with(|| {
+            if *from == 0 {
+                source.cursor_near(skip)
+            } else {
+                Cursor::at(source, *from)
+            }
+        });
         match cursor.reach(skip) {
             Err(rest) => return self.rest_waits(work, &rest, true),
             Ok(false) => return self.values.push(Value::List(List::new(Vec::new()))),
@@ -580,7 +586,7 @@ impl Machine<'_> {
         if list.rest().is_none() {
             return false;
         }
-        let mut cursor = Cursor::new(list);
+        let mut cursor = list.cursor_near(target);
         if cursor.reach(target).is_ok() {
             return false;
         }
@@ -882,7 +888,7 @@ pub(super) fn items_between(list: &List, from: usize, to: usize) -> List {
     if from >= to {
         return List::new(Vec::new());
     }
-    let mut cursor = Cursor::new(list);
+    let mut cursor = list.cursor_near(from);
     let found = cursor.reach(from);
     debug_assert!(matches!(found, Ok(true)), "the list was reached");
     let (part, at) = cursor.part();
@@ -902,7 +908,7 @@ pub(super) fn items_between(list: &List, from: usize, to: usize) -> List {
 /// The items of `list` from `from`, which it has been reached as far as,
 /// with the same rest: no rest is made.
 pub(super) fn items_from(list: &List, from: usize) -> List {
-    let mut cursor = Cursor::new(list);
+    let mut cursor = list.cursor_near(from);
     // Reached as far as the item before: the cursor stops at `from`, at
     // the end of a part's known items if the next part is not computed,
     // whose rest is then the slice's.
