@@ -1108,21 +1108,21 @@ impl Checker<'_> {
         let scope = self.scopes.scopes.len() - 1;
         self.callables
             .push(crate::function::Callable::barrier(scope, catches));
-        let loops = std::mem::take(&mut self.loops);
+        let loops = std::mem::take(&mut self.flow.loops);
         let trying = std::mem::replace(&mut self.trying, true);
-        let diverging = std::mem::take(&mut self.diverging);
-        let control = std::mem::take(&mut self.control);
-        let narrowings = self.narrowings.len();
+        let diverging = std::mem::take(&mut self.flow.diverging);
+        let control = std::mem::take(&mut self.flow.control);
+        let narrowings = self.flow.narrowings.len();
         self.begin_errors();
         let typed = check(self);
         let errors = self.end_errors();
         // It runs where it is written, as part of the code around it.
         self.merge_ordered(&errors);
-        self.narrowings.truncate(narrowings);
-        self.control = control;
-        self.diverging = diverging;
+        self.flow.narrowings.truncate(narrowings);
+        self.flow.control = control;
+        self.flow.diverging = diverging;
         self.trying = trying;
-        self.loops = loops;
+        self.flow.loops = loops;
         self.callables.pop();
         self.pop_scope();
         if let Some(node) = typed.node {

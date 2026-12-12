@@ -255,7 +255,7 @@ impl Checker<'_> {
             })
         });
         if !diverges.is_empty() && diverges.iter().all(|diverges| *diverges) {
-            self.diverging = true;
+            self.flow.diverging = true;
         }
 
         let ty = Ty::union(
@@ -320,7 +320,7 @@ fn arm_value(checker: &mut Checker, arm: &MatchArm, control: bool) -> Typed {
             return Typed::ERROR;
         }
         arm.body().map_or(Typed::ERROR, |body| {
-            checker.control = control;
+            checker.flow.control = control;
             checker.expr(&body)
         })
     })
@@ -503,13 +503,16 @@ enum LoopSpec {
 impl Checker<'_> {
     /// How many exits the innermost loop has recorded.
     pub(crate) fn exit_count(&self) -> usize {
-        self.loops.last().map_or(0, |context| context.exits.len())
+        self.flow
+            .loops
+            .last()
+            .map_or(0, |context| context.exits.len())
     }
 
     /// Starts recording a branch's control plan, if the branch is in
     /// `control` position in a loop.
     pub(crate) fn plan_open(&mut self, control: bool) {
-        if let (true, Some(context)) = (control, self.loops.last_mut()) {
+        if let (true, Some(context)) = (control, self.flow.loops.last_mut()) {
             context.plan.push(Vec::new());
         }
     }
@@ -517,7 +520,7 @@ impl Checker<'_> {
     /// Finishes recording a branch's control plan, which `plan_open`
     /// started with the same `control`.
     pub(crate) fn plan_close(&mut self, control: bool) -> Vec<PlanItem> {
-        match (control, self.loops.last_mut()) {
+        match (control, self.flow.loops.last_mut()) {
             (true, Some(context)) => context.plan.pop().expect("a sequence was opened"),
             _ => Vec::new(),
         }
@@ -532,7 +535,7 @@ impl Checker<'_> {
         selector: Option<Selector>,
         arms: Vec<Vec<PlanItem>>,
     ) {
-        let (true, Some(selector), Some(context)) = (control, selector, self.loops.last_mut())
+        let (true, Some(selector), Some(context)) = (control, selector, self.flow.loops.last_mut())
         else {
             return;
         };
@@ -549,7 +552,7 @@ impl Checker<'_> {
     /// code is in `control` position in a loop or a callable's body.
     /// Returns whether it did.
     pub(crate) fn plan_guard(&mut self, control: bool, slot: SlotAt) -> bool {
-        let (true, Some(context)) = (control, self.loops.last_mut()) else {
+        let (true, Some(context)) = (control, self.flow.loops.last_mut()) else {
             return false;
         };
         context
@@ -563,7 +566,7 @@ impl Checker<'_> {
     /// The versions the innermost loop's carried bindings have now. Their
     /// values are used, by the next iteration or after the loop.
     fn snapshot(&mut self) -> Vec<Version> {
-        let context = self.loops.last().expect("a loop is being checked");
+        let context = self.flow.loops.last().expect("a loop is being checked");
         context
             .carried
             .iter()
@@ -586,7 +589,7 @@ impl Checker<'_> {
         span: Span,
     ) {
         let carried = self.snapshot();
-        let context = self.loops.last_mut().expect("a loop is being checked");
+        let context = self.flow.loops.last_mut().expect("a loop is being checked");
         let index = context.exits.len();
         context.exits.push(ExitPlan {
             kind,
@@ -611,14 +614,19 @@ impl Checker<'_> {
             "continue"
         };
         let span = self.span(node);
-        if self.loops.is_empty() && self.trying {
+        if self.flow.loops.is_empty() && self.trying {
             self.report(Diagnostic::error(
                 format!("`{word}` cannot leave a `try` or a `catch`"),
                 span,
             ));
             return Typed::ERROR;
         }
-        if self.loops.last().is_none_or(|context| context.callable) {
+        if self
+            .flow
+            .loops
+            .last()
+            .is_none_or(|context| context.callable)
+        {
             self.report(Diagnostic::error(
                 format!("`{word}` can only be used in a loop"),
                 span,
@@ -635,7 +643,7 @@ impl Checker<'_> {
             return Typed::ERROR;
         }
         self.exit(kind, None, Ty::Never, span);
-        self.diverging = true;
+        self.flow.diverging = true;
         Typed::new(self.add(NodeKind::Unreachable, span), Ty::Never)
     }
 
@@ -1143,7 +1151,7 @@ impl Checker<'_> {
         let value = field(self, at + 1);
         // What is around the loop: a callable's body, which ends there, or
         // another loop, which returns too.
-        let kind = if self.loops.last().is_some_and(|outer| outer.callable) {
+        let kind = if self.flow.loops.last().is_some_and(|outer| outer.callable) {
             ExitKind::Stop
         } else {
             ExitKind::Return
@@ -1232,7 +1240,7 @@ impl Checker<'_> {
             .map(|(index, id)| (*id, input(&self.builder, item_count + index)))
             .collect();
         let branch = self.branch(&[], |this| {
-            this.loops.push(LoopContext {
+            this.flow.loops.push(LoopContext {
                 callable: false,
                 carried: inputs.clone(),
                 exits: Vec::new(),
@@ -1303,14 +1311,14 @@ impl Checker<'_> {
 
             this.never_guards = Default::default();
             let value = body.map_or(Typed::ERROR, |body| {
-                this.control = true;
+                this.flow.control = true;
                 this.expr(&Expr::Block(body.clone()))
             });
             // A `for` whose body gives `{}` is there for what it changes,
             // and gives `{}` too.
             let collect = collect && value.ty != Ty::empty_object();
             let never_guards = this.never_guards;
-            if !this.diverging {
+            if !this.flow.diverging {
                 // The body's last expression is its value, so the block
                 // did not put it in the plan. Force a result with a
                 // `Never` guard or an empty result that can throw.
@@ -1333,7 +1341,7 @@ impl Checker<'_> {
                     LoopSpec::For { .. } => ExitKind::Skip,
                     LoopSpec::While { .. } => ExitKind::Stop,
                 };
-                let context = this.loops.last_mut().expect("this loop");
+                let context = this.flow.loops.last_mut().expect("this loop");
                 let index = context.exits.len();
                 context.exits.push(ExitPlan {
                     kind,
@@ -1349,6 +1357,7 @@ impl Checker<'_> {
             debug_assert!(unplanned.is_empty(), "a loop's steps are planned");
 
             let plan = this
+                .flow
                 .loops
                 .last_mut()
                 .expect("this loop")
@@ -1358,7 +1367,7 @@ impl Checker<'_> {
             let control = this.control_node(&plan, span);
             let guarded = !collect && plan.iter().any(PlanItem::has_guard);
             this.pop_scope();
-            let context = this.loops.pop().expect("this loop");
+            let context = this.flow.loops.pop().expect("this loop");
             Round {
                 body: body_id,
                 context,

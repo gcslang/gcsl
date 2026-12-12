@@ -277,7 +277,7 @@ impl Checker<'_> {
         Context {
             scopes,
             versions,
-            narrowings: self.narrowings.clone(),
+            narrowings: self.flow.narrowings.clone(),
             callables: self.callables.clone(),
             open: self.builder.open_bodies().to_vec(),
         }
@@ -805,12 +805,12 @@ impl Checker<'_> {
         Saved {
             scopes: std::mem::replace(&mut self.scopes.scopes, context.scopes),
             versions,
-            narrowings: std::mem::replace(&mut self.narrowings, context.narrowings),
+            narrowings: std::mem::replace(&mut self.flow.narrowings, context.narrowings),
             callables: std::mem::replace(&mut self.callables, context.callables),
-            loops: std::mem::take(&mut self.loops),
+            loops: std::mem::take(&mut self.flow.loops),
             declaring: self.declaring.take(),
-            control: std::mem::take(&mut self.control),
-            diverging: std::mem::take(&mut self.diverging),
+            control: std::mem::take(&mut self.flow.control),
+            diverging: std::mem::take(&mut self.flow.diverging),
             probe: self.probe.take(),
             open: self.builder.open_only(context.open),
         }
@@ -821,12 +821,12 @@ impl Checker<'_> {
     fn leave_context(&mut self, saved: Saved) {
         self.builder.reopen_only(saved.open);
         self.probe = saved.probe;
-        self.diverging = saved.diverging;
-        self.control = saved.control;
+        self.flow.diverging = saved.diverging;
+        self.flow.control = saved.control;
         self.declaring = saved.declaring;
-        self.loops = saved.loops;
+        self.flow.loops = saved.loops;
         self.callables = saved.callables;
-        self.narrowings = saved.narrowings;
+        self.flow.narrowings = saved.narrowings;
         self.scopes.scopes = saved.scopes;
         for (id, version) in saved.versions.into_iter().rev() {
             self.scopes.bindings[id.0].current = version;

@@ -546,12 +546,7 @@ pub(crate) struct Suspended {
     bodies: Vec<gcsl2_runtime::ir::BodyId>,
     file: FileId,
     declaring: Option<Arc<str>>,
-    changes: Vec<(crate::block::BindingId, crate::block::Version)>,
-    branch_start: u64,
-    narrowings: Vec<crate::flow::Narrowing>,
-    diverging: bool,
-    loops: Vec<crate::control::LoopContext>,
-    control: bool,
+    flow: crate::flow::Flow,
     callables: Vec<crate::function::Callable>,
     probe: Option<crate::function::Probe>,
     call_only_ok: Option<gcsl2_diagnostics::TextRange>,
@@ -974,17 +969,11 @@ impl Checker<'_> {
     /// Suspends checking after the root of the fragment to build has been opened.
     pub(crate) fn suspend_bodies(&mut self, bodies: Vec<gcsl2_runtime::ir::BodyId>) -> Suspended {
         self.units_begun_at.push(self.on_demand.len());
-        let branch_start = std::mem::replace(&mut self.branch_start, self.next_seq);
         Suspended {
             bodies,
             file: self.file,
             declaring: self.declaring.take(),
-            changes: std::mem::take(&mut self.changes),
-            branch_start,
-            narrowings: std::mem::take(&mut self.narrowings),
-            diverging: std::mem::take(&mut self.diverging),
-            loops: std::mem::take(&mut self.loops),
-            control: std::mem::take(&mut self.control),
+            flow: self.flow.suspend(self.next_seq),
             callables: std::mem::take(&mut self.callables),
             probe: self.probe.take(),
             call_only_ok: self.call_only_ok.take(),
@@ -1009,12 +998,7 @@ impl Checker<'_> {
         self.builder.reopen_only(suspended.bodies);
         self.switch_file(suspended.file);
         self.declaring = suspended.declaring;
-        self.changes = suspended.changes;
-        self.branch_start = suspended.branch_start;
-        self.narrowings = suspended.narrowings;
-        self.diverging = suspended.diverging;
-        self.loops = suspended.loops;
-        self.control = suspended.control;
+        self.flow = suspended.flow;
         self.callables = suspended.callables;
         self.probe = suspended.probe;
         self.call_only_ok = suspended.call_only_ok;

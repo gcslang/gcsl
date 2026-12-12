@@ -131,6 +131,64 @@ impl Facts {
     }
 }
 
+/// Flow of control and binding versions within one body. A new unit
+/// starts with no knowledge from the caller's branches or loop exits.
+#[derive(Default)]
+pub(crate) struct Flow {
+    /// Each version a change replaced, in order, for rollback.
+    pub(crate) changes: Vec<(BindingId, Version)>,
+    /// Earlier versions may still be used on another path.
+    pub(crate) branch_start: u64,
+    /// What is known about bindings' types, latest last.
+    pub(crate) narrowings: Vec<Narrowing>,
+    /// Whether the current path already left its branch for good.
+    pub(crate) diverging: bool,
+    /// The loops being checked, innermost last.
+    pub(crate) loops: Vec<crate::control::LoopContext>,
+    /// Whether the very next expression can use break and continue.
+    pub(crate) control: bool,
+}
+
+impl Flow {
+    pub(crate) fn suspend(&mut self, next_seq: u64) -> Self {
+        std::mem::replace(
+            self,
+            Self {
+                branch_start: next_seq,
+                ..Self::default()
+            },
+        )
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.changes.is_empty() && self.narrowings.is_empty() && self.loops.is_empty()
+    }
+
+    /// Restore outer bindings in reverse assignment order. Swapping the
+    /// versions makes the undo log itself the branch result. Stable sort
+    /// keeps the last assignment first for each binding, even if that
+    /// binding changed repeatedly in nested branches.
+    fn restore_bindings(
+        &mut self,
+        scopes: &mut crate::block::Scopes,
+        mark: usize,
+        bindings_before: usize,
+    ) -> Vec<(BindingId, Version)> {
+        let mut ends = self.changes.split_off(mark);
+        ends.reverse();
+        ends.retain_mut(|(id, version)| {
+            if id.0 >= bindings_before {
+                return false;
+            }
+            std::mem::swap(version, &mut scopes.bindings[id.0].current);
+            true
+        });
+        ends.sort_by_key(|(id, _)| *id);
+        ends.dedup_by_key(|(id, _)| *id);
+        ends
+    }
+}
+
 /// A checked branch: its value, the versions it leaves the bindings it
 /// changed from outside it with, and whether it never finishes.
 pub(crate) struct Branch<T> {
@@ -158,13 +216,14 @@ impl Checker<'_> {
     /// Gives binding `id` the version `version`, logging the change.
     pub(crate) fn set_version(&mut self, id: BindingId, version: Version) {
         let old = std::mem::replace(&mut self.scopes.bindings[id.0].current, version);
-        self.changes.push((id, old));
+        self.flow.changes.push((id, old));
     }
 
     /// The type binding `id` is known to have now.
     pub(crate) fn narrowed(&self, id: BindingId) -> Ty {
         let binding = &self.scopes.bindings[id.0];
-        self.narrowings
+        self.flow
+            .narrowings
             .iter()
             .rev()
             .find(|narrowing| narrowing.binding == id && narrowing.seq == binding.current.seq)
@@ -242,7 +301,7 @@ impl Checker<'_> {
     /// changed since it was learned tells nothing.
     pub(crate) fn assume(&mut self, facts: &[Fact]) {
         for fact in facts {
-            self.narrowings.push(Narrowing {
+            self.flow.narrowings.push(Narrowing {
                 binding: fact.binding,
                 seq: fact.seq,
                 ty: fact.ty.clone(),
@@ -258,30 +317,19 @@ impl Checker<'_> {
         check: impl FnOnce(&mut Self) -> T,
     ) -> Branch<T> {
         let bindings_before = self.scopes.bindings.len();
-        let changes_mark = self.changes.len();
-        let narrowings_mark = self.narrowings.len();
-        let outer_start = std::mem::replace(&mut self.branch_start, self.next_seq);
-        let outer_diverging = std::mem::replace(&mut self.diverging, false);
+        let changes_mark = self.flow.changes.len();
+        let narrowings_mark = self.flow.narrowings.len();
+        let outer_start = std::mem::replace(&mut self.flow.branch_start, self.next_seq);
+        let outer_diverging = std::mem::replace(&mut self.flow.diverging, false);
         self.assume(facts);
         let value = check(self);
-        self.narrowings.truncate(narrowings_mark);
-        self.branch_start = outer_start;
-        let diverges = std::mem::replace(&mut self.diverging, outer_diverging);
+        self.flow.narrowings.truncate(narrowings_mark);
+        self.flow.branch_start = outer_start;
+        let diverges = std::mem::replace(&mut self.flow.diverging, outer_diverging);
 
-        let mut ends: Vec<(BindingId, Version)> = Vec::new();
-        let undone = self.changes.split_off(changes_mark);
-        for (id, old) in undone.into_iter().rev() {
-            if id.0 >= bindings_before {
-                continue;
-            }
-            if !ends.iter().any(|(binding, _)| *binding == id) {
-                ends.push((id, self.scopes.bindings[id.0].current.clone()));
-            }
-            self.scopes.bindings[id.0].current = old;
-        }
-        // In the order the bindings were declared, so that merges are made
-        // in a stable order.
-        ends.sort_by_key(|(id, _)| *id);
+        let ends = self
+            .flow
+            .restore_bindings(&mut self.scopes, changes_mark, bindings_before);
         Branch {
             value,
             ends,
@@ -310,19 +358,18 @@ impl Checker<'_> {
         changed.sort();
         changed.dedup();
         for id in changed {
-            let before = self.scopes.bindings[id.0].current.clone();
-            let versions: Vec<Option<Version>> = ends
+            let before = &self.scopes.bindings[id.0].current;
+            let versions: Vec<Option<&Version>> = ends
                 .iter()
                 .zip(diverges)
                 .map(|(ends, diverges)| {
                     (!diverges).then(|| {
-                        ends.iter()
-                            .find(|(binding, _)| *binding == id)
-                            .map_or_else(|| before.clone(), |(_, version)| version.clone())
+                        ends.binary_search_by_key(&id, |(binding, _)| *binding)
+                            .map_or(before, |at| &ends[at].1)
                     })
                 })
                 .collect();
-            let finishing: Vec<&Version> = versions.iter().flatten().collect();
+            let finishing: Vec<&Version> = versions.iter().flatten().copied().collect();
             if let [only] = finishing[..] {
                 let only = only.clone();
                 self.set_version(id, only);
@@ -378,7 +425,7 @@ impl Checker<'_> {
             Some(block) => {
                 let block_span = this.span(block.syntax());
                 this.lazily(control, block_span, |this| {
-                    this.control = control;
+                    this.flow.control = control;
                     this.expr(&Expr::Block(block))
                 })
             }
@@ -392,7 +439,7 @@ impl Checker<'_> {
             Some(ElseBranch::Block(block)) => {
                 let block_span = this.span(block.syntax());
                 this.lazily(control, block_span, |this| {
-                    this.control = control;
+                    this.flow.control = control;
                     this.expr(&Expr::Block(block))
                 })
             }
@@ -461,7 +508,7 @@ impl Checker<'_> {
         match diverges {
             [true, false] => self.assume(&facts.when_false),
             [false, true] => self.assume(&facts.when_true),
-            [true, true] => self.diverging = true,
+            [true, true] => self.flow.diverging = true,
             [false, false] => {}
         }
 

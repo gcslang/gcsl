@@ -6,6 +6,23 @@ use std::sync::Arc;
 use gcsl2::diagnostics::{Color, render};
 use gcsl2::{MAX_CHECK_DEPTH, MAX_NESTING, MemoryHost, Options, SourceMap, run, run_file};
 
+#[test]
+fn a_branch_merges_the_last_version_and_restores_the_entry_for_its_sibling() {
+    let text = "fn pair(b: Bool, c: Bool) {
+        let mut x = 1
+        let mut y = 2
+        if b {
+            x += 3
+            y += x
+            if c { x += 10 }
+            x += y
+        } else { y += x }
+        [x, y]
+    }
+    [pair(true, true), pair(true, false), pair(false, true)]";
+    assert_eq!(value(text), "[[20, 6], [10, 6], [1, 3]]");
+}
+
 /// The value of `text`, as it is shown. The program must run without any
 /// diagnostic, not even a warning.
 fn value(text: &str) -> String {

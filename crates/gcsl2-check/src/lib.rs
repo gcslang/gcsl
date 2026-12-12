@@ -103,9 +103,8 @@ pub use ty::{
     DeclId, DefKind, FnTy, Literal, NamedTy, ObjectTy, ParamTy, Role, Ty, TypeDef, TypeVar,
 };
 
-use crate::block::{BindingId, Scopes, Version};
-use crate::control::LoopContext;
-use crate::flow::{Narrowing, Read};
+use crate::block::{BindingId, Scopes};
+use crate::flow::Read;
 
 /// How much of the stack checking takes before it stops, in units of
 /// about a kibibyte of a build without optimizations: a thread's stack is
@@ -2222,13 +2221,8 @@ impl Checker<'_> {
             diagnostics: reports::Reports::default(),
             scopes: Scopes::default(),
             declaring: None,
-            changes: Vec::new(),
+            flow: flow::Flow::default(),
             next_seq: 0,
-            branch_start: 0,
-            narrowings: Vec::new(),
-            diverging: false,
-            loops: Vec::new(),
-            control: false,
             reads: layered::Layered::default(),
             defs: layered::Table::default(),
             def_at: layered::Layered::default(),
@@ -2350,9 +2344,7 @@ impl Checker<'_> {
         debug_assert!(
             self.unit_stack.is_empty()
                 && self.file_values.is_empty()
-                && self.changes.is_empty()
-                && self.narrowings.is_empty()
-                && self.loops.is_empty()
+                && self.flow.is_empty()
                 && self.callables.is_empty()
                 && self.on_demand.is_empty()
                 && self.generics.is_empty()
@@ -2482,13 +2474,8 @@ impl Checker<'_> {
             },
             scopes,
             declaring: None,
-            changes: Vec::new(),
+            flow: flow::Flow::default(),
             next_seq: declared.next_seq,
-            branch_start: 0,
-            narrowings: Vec::new(),
-            diverging: false,
-            loops: Vec::new(),
-            control: false,
             reads: layered::Layered::over(declared.reads.clone()),
             defs: layered::Table::over(declared.defs.clone()),
             def_at: layered::Layered::over(declared.def_at.clone()),
@@ -2832,26 +2819,10 @@ pub(crate) struct Checker<'a> {
     /// The name of the binding whose value is being checked, which is not
     /// defined yet.
     declaring: Option<std::sync::Arc<str>>,
-    /// Every change to a binding's version, with the version it replaced,
-    /// so that a branch's changes can be undone.
-    changes: Vec<(BindingId, Version)>,
-    /// The number the next version made gets.
+    /// The current body's flow state, suspended together across units.
+    flow: flow::Flow,
+    /// Version numbers remain unique even across a suspended body.
     next_seq: u64,
-    /// The number of the first version made in the innermost branch being
-    /// checked: versions before it may be used on another path.
-    branch_start: u64,
-    /// What is known about bindings' types, latest last.
-    narrowings: Vec<Narrowing>,
-    /// Whether the code being checked has left its branch for good, by
-    /// `break` or `continue`, so that what follows never runs.
-    diverging: bool,
-    /// The loops being checked, innermost last.
-    loops: Vec<LoopContext>,
-    /// Whether the expression about to be checked is in control position:
-    /// a statement in a loop's body, or in a block, branch or arm that is
-    /// one, where `break` and `continue` can be used. Each expression
-    /// takes this when it is checked, so it applies to one expression.
-    control: bool,
     /// What each name checked read, by the name's place in the source.
     reads: layered::Layered<Span, Read>,
     /// Every definition declared so far.

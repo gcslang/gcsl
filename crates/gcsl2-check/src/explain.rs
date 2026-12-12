@@ -191,7 +191,7 @@ impl Checker<'_> {
             return Typed::ERROR;
         };
         // Where the condition is false, what made it false holds.
-        let narrowings = self.narrowings.len();
+        let narrowings = self.flow.narrowings.len();
         self.assume(&facts.when_false);
         let error = match thrown_instead {
             Some(node) => node,
@@ -200,7 +200,7 @@ impl Checker<'_> {
                 self.assertion(&condition_expr, detail, span)
             }
         };
-        self.narrowings.truncate(narrowings);
+        self.flow.narrowings.truncate(narrowings);
         let (Some(error), true) = (error, ok) else {
             return Typed::ERROR;
         };

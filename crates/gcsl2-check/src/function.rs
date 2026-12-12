@@ -782,7 +782,7 @@ impl Checker<'_> {
                 scope: self.scopes.scopes.len() - 1,
                 parent: self.builder.current_body(),
                 depth: self.builder.depth(),
-                narrowings: self.narrowings.len(),
+                narrowings: self.flow.narrowings.len(),
                 state: DefState::Unchecked,
                 reads: Vec::new(),
                 attached: type_binding.is_some(),
@@ -848,7 +848,7 @@ impl Checker<'_> {
             scope: self.scopes.scopes.len() - 1,
             parent: self.builder.current_body(),
             depth: self.builder.depth(),
-            narrowings: self.narrowings.len(),
+            narrowings: self.flow.narrowings.len(),
             state: DefState::Unchecked,
             reads: Vec::new(),
             attached: false,
@@ -1246,12 +1246,13 @@ impl Checker<'_> {
             self.units[unit.index()].scope = Some(scope);
         }
         let hidden_narrowings = self
+            .flow
             .narrowings
-            .split_off(narrowings.min(self.narrowings.len()));
-        let loops = std::mem::take(&mut self.loops);
+            .split_off(narrowings.min(self.flow.narrowings.len()));
+        let loops = std::mem::take(&mut self.flow.loops);
         let callables = std::mem::take(&mut self.callables);
         let declaring = self.declaring.take();
-        let control = std::mem::take(&mut self.control);
+        let control = std::mem::take(&mut self.flow.control);
         self.on_demand.push(id);
         // A method sees its `impl`'s or its trait's type parameters, and
         // `This`.
@@ -1348,11 +1349,11 @@ impl Checker<'_> {
         }
 
         self.on_demand.pop();
-        self.control = control;
+        self.flow.control = control;
         self.declaring = declaring;
         self.callables = callables;
-        self.loops = loops;
-        self.narrowings.extend(hidden_narrowings);
+        self.flow.loops = loops;
+        self.flow.narrowings.extend(hidden_narrowings);
         for unit in &hidden_units {
             let scope = self.units[unit.index()]
                 .scope
@@ -1629,7 +1630,7 @@ impl Checker<'_> {
             scope: self.scopes.scopes.len() - 1,
             parent: self.builder.current_body(),
             depth: self.builder.depth(),
-            narrowings: self.narrowings.len(),
+            narrowings: self.flow.narrowings.len(),
             state: DefState::Unchecked,
             reads: Vec::new(),
             attached: false,
@@ -2192,13 +2193,15 @@ impl Checker<'_> {
             params: Vec::new(),
             def_id: spec.def,
         });
-        let outer_loops =
-            std::mem::replace(&mut self.loops, vec![LoopContext::callable(Vec::new())]);
+        let outer_loops = std::mem::replace(
+            &mut self.flow.loops,
+            vec![LoopContext::callable(Vec::new())],
+        );
         if lambda
             && let Some((span, param)) = &self.wrapped_thunk
             && *span == spec.span
         {
-            self.loops[0].thunk = Some(param.clone());
+            self.flow.loops[0].thunk = Some(param.clone());
         }
         // What it is written to throw, which is checked against what its
         // body throws, and is what a call of it while it is checked throws.
@@ -2406,7 +2409,7 @@ impl Checker<'_> {
                     escaping,
                 });
             }
-            this.loops
+            this.flow.loops
                 .last_mut()
                 .expect("the callable's own context")
                 .carried = carried;
@@ -2436,7 +2439,7 @@ impl Checker<'_> {
                 ok = false;
             }
             let result = result.flatten();
-            this.loops
+            this.flow.loops
                 .last_mut()
                 .expect("the callable's own context")
                 .result = result.clone();
@@ -2479,12 +2482,12 @@ impl Checker<'_> {
             let body_span = this.span(spec.body.syntax());
             // Its steps are items of its plan, between its exits.
             this.begin_steps(true);
-            this.control = true;
+            this.flow.control = true;
             let mut value = match &spec.body {
                 BodySyntax::Block(block) => this.expr(&Expr::Block(block.clone())),
                 BodySyntax::Expr(expr) => this.expr(expr),
                 BodySyntax::Assignment(assignment) => {
-                    this.control = false;
+                    this.flow.control = false;
                     this.assignment(assignment);
                     this.empty_object(body_span)
                 }
@@ -2494,7 +2497,7 @@ impl Checker<'_> {
                     this.kinded_call(id, def, body_span)
                 }
             };
-            this.control = false;
+            this.flow.control = false;
             // A lambda given where a callable that gives `{}` is expected has
             // nothing to give: its last value is not used.
             let gives_nothing = lambda
@@ -2502,13 +2505,13 @@ impl Checker<'_> {
                     .expected
                     .as_ref()
                     .is_some_and(|expected| expected.result == Ty::empty_object());
-            if gives_nothing && !this.diverging && !value.ty.fits(&Ty::empty_object()) {
+            if gives_nothing && !this.flow.diverging && !value.ty.fits(&Ty::empty_object()) {
                 value = this.empty_object(body_span);
             }
             if let Some(result) = &result {
                 value = this.settle(value, result, body_span);
             }
-            if !this.diverging {
+            if !this.flow.diverging {
                 let slot = value.node.map(|node| this.slot(node));
                 this.exit(ExitKind::Stop, Some(slot), value.ty.clone(), body_span);
             }
@@ -2536,8 +2539,8 @@ impl Checker<'_> {
             ok = false;
         }
 
-        let context = self.loops.pop().expect("the callable's own context");
-        self.loops = outer_loops;
+        let context = self.flow.loops.pop().expect("the callable's own context");
+        self.flow.loops = outer_loops;
         let errors = self.end_errors();
         self.trying = trying;
         let callable = self.callables.pop().expect("this callable");
@@ -3053,7 +3056,7 @@ impl Checker<'_> {
         carried: Vec<(BindingId, Ty)>,
     ) -> (Typed, Vec<Ty>) {
         let declaring = self.declaring.take();
-        let control = std::mem::take(&mut self.control);
+        let control = std::mem::take(&mut self.flow.control);
         // A parameter that nothing gives a type to takes the type its first
         // use wants, found by checking the body on trial. A lambda inside
         // one being checked on trial takes `Any` there.
@@ -3106,7 +3109,7 @@ impl Checker<'_> {
             !carried.is_empty(),
         ) {
             let typed = self.generic_lambda(params, body, span, inferred, undecided);
-            self.control = control;
+            self.flow.control = control;
             self.declaring = declaring;
             return (typed, Vec::new());
         }
@@ -3128,7 +3131,7 @@ impl Checker<'_> {
             span,
         };
         let (checked, _, left) = self.function(spec);
-        self.control = control;
+        self.flow.control = control;
         self.declaring = declaring;
         let typed = match checked {
             Ok((body, ty)) => {
@@ -3173,14 +3176,14 @@ impl Checker<'_> {
             Some(value) => self.expr(value),
             None => self.empty_object(span),
         };
-        if self.loops.is_empty() && self.trying {
+        if self.flow.loops.is_empty() && self.trying {
             self.report(
                 Diagnostic::error("`return` cannot leave a `try` or a `catch`", span)
                     .with_note("a `try` gives a value of its own: return it after the `try`"),
             );
             return Typed::ERROR;
         }
-        if !self.loops.iter().any(|context| context.callable) {
+        if !self.flow.loops.iter().any(|context| context.callable) {
             self.report(Diagnostic::error(
                 "`return` can only be used in a function or a lambda",
                 span,
@@ -3190,6 +3193,7 @@ impl Checker<'_> {
         // An argument given to a `Thunk` parameter does not look like a
         // function, so a `return` that would leave it is refused.
         if let Some(param) = self
+            .flow
             .loops
             .iter()
             .rev()
@@ -3216,7 +3220,12 @@ impl Checker<'_> {
             return Typed::ERROR;
         }
         // In a loop, it ends the iteration, and the loop, which returns.
-        let kind = if self.loops.last().is_some_and(|context| context.callable) {
+        let kind = if self
+            .flow
+            .loops
+            .last()
+            .is_some_and(|context| context.callable)
+        {
             ExitKind::Stop
         } else {
             ExitKind::Return
@@ -3233,6 +3242,7 @@ impl Checker<'_> {
             .as_ref()
             .map_or(span, |value| self.span(value.syntax()));
         let result = self
+            .flow
             .loops
             .iter()
             .rev()
@@ -3244,7 +3254,7 @@ impl Checker<'_> {
         };
         let slot = typed.node.map(|node| self.slot(node));
         self.exit(kind, Some(slot), typed.ty, value_span);
-        self.diverging = true;
+        self.flow.diverging = true;
         Typed::new(self.add(NodeKind::Unreachable, span), Ty::Never)
     }
 

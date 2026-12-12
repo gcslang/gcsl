@@ -73,7 +73,7 @@ impl Checker<'_> {
 
     fn expr_nested(&mut self, expr: &Expr) -> Typed {
         // Only a block, a branch or an arm passes control position on.
-        let control = std::mem::take(&mut self.control);
+        let control = std::mem::take(&mut self.flow.control);
         // An `if`, a `match` or a block with ordered code in it runs where
         // it is written: in control position, its steps are items of the
         // plan already.
@@ -637,7 +637,7 @@ impl Checker<'_> {
                     None => Facts::default(),
                 })
             });
-            let narrowings = self.narrowings.len();
+            let narrowings = self.flow.narrowings.len();
             match (&facts, op) {
                 (Some(facts), BinaryOp::And) => self.assume(&facts.when_true),
                 (Some(facts), BinaryOp::Or) => self.assume(&facts.when_false),
@@ -658,7 +658,7 @@ impl Checker<'_> {
                 self.operand(&rhs)
             };
             let stepped = facts.is_some() && self.stepped_since(mark);
-            self.narrowings.truncate(narrowings);
+            self.flow.narrowings.truncate(narrowings);
             left_facts = facts.map(|facts| {
                 let right_facts = self.facts(&rhs);
                 facts.joined(op, right_facts)

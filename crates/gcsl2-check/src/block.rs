@@ -813,7 +813,7 @@ impl Checker<'_> {
             }
         }
         let mut dotted_groups = self.dotted_groups(statements, files);
-        let diverging_before = self.diverging;
+        let diverging_before = self.flow.diverging;
         let mut unreachable_reported = false;
         let mut exprs = Vec::new();
         let mut never_guards = crate::NeverGuards::default();
@@ -840,7 +840,7 @@ impl Checker<'_> {
             if self.recorder.is_some() {
                 self.note_statement(Some(statement.syntax().text_range().end()));
             }
-            if self.diverging && !diverging_before && !unreachable_reported {
+            if self.flow.diverging && !diverging_before && !unreachable_reported {
                 let end = statements
                     .last()
                     .expect("there is this one")
@@ -931,9 +931,9 @@ impl Checker<'_> {
                 }
                 Stmt::Expr(stmt) => {
                     let bindings_before = self.scopes.bindings.len();
-                    let changes_before = self.changes.len();
+                    let changes_before = self.flow.changes.len();
                     let exits_before = self.exit_count();
-                    self.control = control;
+                    self.flow.control = control;
                     self.begin_errors();
                     self.guard_facts = None;
                     self.never_guards = Default::default();
@@ -949,7 +949,7 @@ impl Checker<'_> {
                         )
                     });
                     let errors = self.end_errors();
-                    self.control = false;
+                    self.flow.control = false;
                     let throws = errors.can_throw();
                     let ordered = errors.steps > 0;
                     self.merge_errors(errors);
@@ -960,7 +960,7 @@ impl Checker<'_> {
                     // can leave a loop's iteration, is there for that,
                     // whatever its value.
                     let mut purposeful = self.exit_count() != exits_before
-                        || self.changes[changes_before..]
+                        || self.flow.changes[changes_before..]
                             .iter()
                             .any(|(id, _)| id.0 < bindings_before);
                     // So is a guard: a statement, not the block's value,
@@ -987,8 +987,9 @@ impl Checker<'_> {
                         );
                     // An ordered statement is a step, which is never "never
                     // used": it ran.
-                    let never =
-                        !self.diverging && typed.node.is_some() && typed.ty.unfold() == &Ty::Never;
+                    let never = !self.flow.diverging
+                        && typed.node.is_some()
+                        && typed.ty.unfold() == &Ty::Never;
                     let mut inner_guards = self.never_guards;
                     inner_guards.result |= never;
                     let guard = !is_value
@@ -1022,7 +1023,7 @@ impl Checker<'_> {
                             }
                         }
                         if let Some(facts) = guard_facts {
-                            taught.push((self.narrowings.len(), facts.len()));
+                            taught.push((self.flow.narrowings.len(), facts.len()));
                             self.assume(&facts);
                         }
                     }
@@ -1118,14 +1119,14 @@ impl Checker<'_> {
         // Its guards run before it gives its value.
         let mut typed = self.guarded(typed, &guards, span);
         // A block that always leaves a loop's iteration gives no value.
-        if self.diverging && !diverging_before {
+        if self.flow.diverging && !diverging_before {
             typed.ty = Ty::Never;
         }
         // What its guards taught holds only in it: code after it may run
         // though it never does.
         for (start, count) in taught.into_iter().rev() {
-            if start + count <= self.narrowings.len() {
-                self.narrowings.drain(start..start + count);
+            if start + count <= self.flow.narrowings.len() {
+                self.flow.narrowings.drain(start..start + count);
             }
         }
         (typed, Vec::new(), Vec::new())
@@ -2337,7 +2338,7 @@ impl Checker<'_> {
         if binding.local
             && !binding.current.read
             && slot.is_some()
-            && binding.current.seq >= self.branch_start
+            && binding.current.seq >= self.flow.branch_start
             && !self.near_syntax_error(binding.name_span)
         {
             let shown = quoted(&name);
