@@ -706,6 +706,23 @@ fn a_function_put_in_another_object_reads_its_own_block() {
             "let b = { size = 1; fn boots(): Int { size }; g = boots; o = { size = 5; h = g } }\nb.o.h()",
             "1",
         ),
+        // Even when the field could hold something else. An alias in the
+        // same block still follows the receiver of a spread.
+        (
+            "let b = {
+    size = 1
+    fn boots(): Int { size }
+    g: ((): Int) | None = boots
+    alias = g
+    nested = { size = 9; h = g }
+    plain = { h = g }
+}
+let copy = { ...b; size = 5 }
+[if b.nested.h is (): Int { b.nested.h() } else { 0 },
+ if b.plain.h is (): Int { b.plain.h() } else { 0 },
+ if copy.alias is (): Int { copy.alias() } else { 0 }]",
+            "[1, 1, 5]",
+        ),
     ]);
 }
 

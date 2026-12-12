@@ -3205,9 +3205,9 @@ impl Checker<'_> {
                 // A field that holds a function, as `g = boots` does, read
                 // by name anywhere but as another field of its own block:
                 // kept to its own block's fields, as the function is when
-                // named itself.
+                // named itself. A union may hold that same function.
                 if !self.scopes.bindings[id.0].local
-                    && matches!(ty.unfold(), Ty::Function(_))
+                    && has_function(&ty)
                     && !self.stays_bindable(span, found, name, id)
                 {
                     node = self.add(NodeKind::KeepOwn(node), span);
