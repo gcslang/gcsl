@@ -1265,15 +1265,8 @@ impl Declared {
             .expect("the unit's chain is entered")
             .clone();
         let statements = checker.unit_statements(unit);
-        let all: Vec<FileId> = self
-            .modules
-            .unit(unit)
-            .files
-            .iter()
-            .map(|file| file.file)
-            .collect();
         let span = checker.unit_span(unit);
-        let (guards, _) = checker.unit_block(&statements, &all, span, false, Some(index));
+        let guards = checker.unit_block(&statements, span, None, Some(index));
         let added = checker
             .scopes
             .scopes
@@ -1924,7 +1917,7 @@ impl Checker<'_> {
     fn check_program(mut self, entry: UnitId, file: FileId) -> Checked {
         self.check_unit(entry);
         let has_listed = self.check_listed_units(entry);
-        let typed = self.file_values.get(&file).cloned().unwrap_or(Typed::ERROR);
+        let typed = self.entry_value.take().unwrap_or(Typed::ERROR);
         self.check_standard_replacements();
         if self._declared.as_ref().is_some_and(|d| d.command_debug)
             && typed.node.is_some()
@@ -2275,7 +2268,7 @@ impl Checker<'_> {
             unit_stack: Vec::new(),
             files: Arc::new(files),
             sources: std::cell::RefCell::new(sources),
-            file_values: std::collections::HashMap::new(),
+            entry_value: None,
             entry_file: None,
             imported: layered::LayeredOrdered::default(),
             unit_imports: layered::Fixed::default(),
@@ -2415,7 +2408,7 @@ impl Checker<'_> {
     fn into_declared(mut self) -> Declared {
         debug_assert!(
             self.unit_stack.is_empty()
-                && self.file_values.is_empty()
+                && self.entry_value.is_none()
                 && self.flow.is_empty()
                 && self.callables.is_empty()
                 && self.on_demand.is_empty()
@@ -2521,7 +2514,7 @@ impl Checker<'_> {
             unit_stack: Vec::new(),
             files: declared.files.clone(),
             sources: std::cell::RefCell::new(HashMap::from([(declared.file, source)])),
-            file_values: HashMap::new(),
+            entry_value: None,
             entry_file: entry,
             imported: layered::LayeredOrdered::over(declared.imported.clone()),
             unit_imports: declared.unit_imports.share(),
@@ -2872,8 +2865,8 @@ pub(crate) struct Checker<'a> {
     /// The root of each file's tree this checker has made, by the file's
     /// identifier: see [`Checker::root`].
     sources: std::cell::RefCell<HashMap<FileId, SyntaxNode>>,
-    /// The value of each file of each unit checked.
-    file_values: std::collections::HashMap<FileId, Typed>,
+    /// The result of the file run, once its unit has been checked.
+    entry_value: Option<Typed>,
     /// The file run, whose value is the program's, if there is one.
     entry_file: Option<FileId>,
     /// What each binding an import made refers to, in the order of the

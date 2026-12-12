@@ -277,6 +277,28 @@ fn a_built_in_type_has_no_place_in_the_file_run() {
 }
 
 #[test]
+fn only_the_file_run_supplies_the_result_of_a_shared_scope() {
+    // Declaration dependencies can interleave the files' statements.
+    // A sibling's last expression is its value even when it isn't run.
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        ("/proj/a.gcsl", "x = 1\nz = y + 1"),
+        ("/proj/b.gcsl", "y = x + 1"),
+        ("/proj/c.gcsl", "z * 2"),
+        ("/proj/d.gcsl", "y + z"),
+    ];
+    for (path, expected) in [
+        ("/proj/mod.gcsl", "{}"),
+        ("/proj/a.gcsl", "{ x = 1; z = 3 }"),
+        ("/proj/b.gcsl", "{ y = 2 }"),
+        ("/proj/c.gcsl", "6"),
+        ("/proj/d.gcsl", "5"),
+    ] {
+        assert_eq!(value(&files, path), expected, "{path}");
+    }
+}
+
+#[test]
 fn a_file_with_no_fields_gives_its_last_expression() {
     let files = [
         ("/proj/mod.gcsl", "greeting = \"hello\""),

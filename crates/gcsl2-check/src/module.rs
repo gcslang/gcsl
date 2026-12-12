@@ -975,11 +975,10 @@ fn names_read(node: &SyntaxNode) -> HashSet<Arc<str>> {
     name_references(node).collect()
 }
 
-/// Whether a file's statements declare or spread any field, so that its
-/// value is an object of its fields, as a block's is, rather than its last
-/// expression. Its definitions and types are then fields too.
-pub(crate) fn declares_fields(statements: &[Stmt]) -> bool {
-    statements.iter().any(|statement| match statement {
+/// A field declaration, spread or export makes the file's value an
+/// object of its fields, including its definitions and types.
+pub(crate) fn declares_field(statement: &Stmt) -> bool {
+    match statement {
         Stmt::Binding(binding) => {
             binding.let_token().is_none()
                 && (binding.name().is_some()
@@ -997,10 +996,21 @@ pub(crate) fn declares_fields(statements: &[Stmt]) -> bool {
         | Stmt::KindDef(_)
         | Stmt::KindedDef(_)
         | Stmt::Property(_) => false,
-    })
+    }
 }
 
 impl Checker<'_> {
+    /// The file run, if it belongs to this unit.
+    fn entry_in(&self, id: UnitId) -> Option<FileId> {
+        self.entry_file.filter(|&file| {
+            self.modules
+                .unit(id)
+                .files
+                .iter()
+                .any(|unit_file| unit_file.file == file)
+        })
+    }
+
     /// The unit whose scope is at position `index` of the stack, if one is.
     pub(crate) fn unit_at(&self, index: usize) -> Option<UnitId> {
         self.unit_stack
@@ -1182,17 +1192,11 @@ impl Checker<'_> {
         // The answer for its statements, if they were checked alone, which
         // the file run's are not, since only the program makes its value:
         // all at once, or each statement alone.
-        let entry = self.entry_file.is_some_and(|file| {
-            self.modules
-                .unit(id)
-                .files
-                .iter()
-                .any(|unit_file| unit_file.file == file)
-        });
+        let entry = self.entry_in(id);
         let answers: Vec<Arc<crate::CheckedUnit>> = match self.answers {
             Some(answers)
                 if !self.answering
-                    && !entry
+                    && entry.is_none()
                     && (answers.units_first() || self.meets_checking(id)) =>
             {
                 match answers.unit(id) {
@@ -1238,20 +1242,8 @@ impl Checker<'_> {
             .get_mut(id.index())
             .and_then(Option::take)
             .unwrap_or_else(|| self.unit_statements(id));
-        let all: Vec<FileId> = self
-            .modules
-            .unit(id)
-            .files
-            .iter()
-            .map(|file| file.file)
-            .collect();
         let span = self.unit_span(id);
-        // Only the file run gives its own value.
-        let values = self.entry_file.is_some_and(|file| all.contains(&file));
-        let (guards, files) = self.unit_block(&statements, &all, span, values, None);
-        for (file, value) in files {
-            self.file_values.insert(file, value);
-        }
+        let guards = self.unit_block(&statements, span, entry, None);
         // A host reads a module's top directory, and another module
         // imports it: its fields leave the module.
         let unit = self.modules.unit(id);
@@ -2664,15 +2656,8 @@ impl Checker<'_> {
             state.guards.clear();
             state.exports.clear();
             self.restore_scope(id, scope);
-            let files: Vec<FileId> = self
-                .modules
-                .unit(id)
-                .files
-                .iter()
-                .map(|file| file.file)
-                .collect();
-            for file in files {
-                self.file_values.remove(&file);
+            if self.entry_in(id).is_some() {
+                self.entry_value = None;
             }
         }
     }

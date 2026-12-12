@@ -31,7 +31,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use gcsl2_diagnostics::{Applicability, Diagnostic, Edit, Span, TextRange};
+use gcsl2_diagnostics::{Applicability, Diagnostic, Edit, FileId, Span, TextRange};
 use gcsl2_runtime::ir::{FieldSource, NodeKind, ObjectNode};
 use gcsl2_runtime::{Int, Sequence, Value};
 use gcsl2_syntax::ast::{
@@ -225,7 +225,7 @@ pub(crate) struct ScopeData {
     /// imports are private to each: see [`crate::module`].
     pub(crate) unit: bool,
     /// In a unit's scope, the names private to each of its files.
-    pub(crate) private: HashMap<gcsl2_diagnostics::FileId, HashMap<Arc<str>, BindingId>>,
+    pub(crate) private: HashMap<FileId, HashMap<Arc<str>, BindingId>>,
     /// Whether a clash is possible, before looking up its first file.
     /// Only merged files need this index.
     private_names: std::sync::OnceLock<Arc<HashSet<Arc<str>>>>,
@@ -266,7 +266,7 @@ pub(crate) struct ScopeData {
 #[test]
 fn cached_private_names_follow_scope_copies_and_statement_additions() {
     let mut original = Scope::default();
-    let file = gcsl2_diagnostics::FileId::from_index(1);
+    let file = FileId::from_index(1);
     original.put_private(file, "first".into(), BindingId(1));
     assert!(original.has_private("first"));
     let mut copy = original.clone();
@@ -294,7 +294,7 @@ impl ScopeData {
                 .contains(name)
     }
 
-    fn put_private(&mut self, file: gcsl2_diagnostics::FileId, name: Arc<str>, id: BindingId) {
+    fn put_private(&mut self, file: FileId, name: Arc<str>, id: BindingId) {
         if let Some(names) = self.private_names.get_mut() {
             Arc::make_mut(names).insert(name.clone());
         }
@@ -565,7 +565,7 @@ pub(crate) struct Scopes {
     pub(crate) bindings: crate::layered::Table<BindingInfo>,
     /// The file the code being checked is in, whose private names a
     /// unit's scope offers.
-    pub(crate) file: Option<gcsl2_diagnostics::FileId>,
+    pub(crate) file: Option<FileId>,
 }
 
 /// Most trials begin without any spread warnings, even in deeply
@@ -743,8 +743,8 @@ impl Checker<'_> {
 
     /// Checks a unit's statements, each in the file paired with it, in its
     /// scope, which is the current one, and whose declarations are made
-    /// already. Returns the unit's object, of every field its files
-    /// declare, and each file's own value: see [`crate::module`].
+    /// already. Keeps the result of the file run, if any. The unit's
+    /// object is built separately from the fields of all its files.
     ///
     /// If `only` is given, only the statement at that place among them is
     /// checked, as it would be among them, for an answer for it alone: what
@@ -752,32 +752,24 @@ impl Checker<'_> {
     /// [`Declared::check_statement`](crate::Declared::check_statement).
     pub(crate) fn unit_block(
         &mut self,
-        statements: &[(gcsl2_diagnostics::FileId, Stmt)],
-        all: &[gcsl2_diagnostics::FileId],
+        statements: &[(FileId, Stmt)],
         span: Span,
-        values: bool,
+        entry: Option<FileId>,
         only: Option<usize>,
-    ) -> (Vec<SlotAt>, Vec<(gcsl2_diagnostics::FileId, Typed)>) {
+    ) -> Vec<SlotAt> {
         let (files, statements): (Vec<_>, Vec<_>) = statements.iter().cloned().unzip();
-        let (_, mut file_values, guards) =
-            self.block_with(&statements, Some((&files, values)), only, span, false);
-        if values {
-            // A file with no statements gives the empty object.
-            for file in all {
-                if !file_values.iter().any(|(other, _)| other == file) {
-                    let range = self.root(*file).text_range();
-                    let value = self.fields_object(Span::new(*file, range), Some(*file));
-                    file_values.push((*file, value));
-                }
-            }
+        let (value, guards) =
+            self.block_with(&statements, Some((&files, entry)), only, span, false);
+        if entry.is_some() {
+            self.entry_value = Some(value);
         }
-        (guards, file_values)
+        guards
     }
 
     /// A unit's object, of every field its files declare, whose scope is
     /// the current one.
     pub(crate) fn unit_object(&mut self, span: Span) -> Typed {
-        self.fields_object(span, None)
+        self.object(span)
     }
 
     /// The type of an object of the current block's fields that have
@@ -870,19 +862,18 @@ impl Checker<'_> {
     }
 
     /// Checks a block's statements, or, if `files` is given, a unit's,
-    /// each in the file `files` pairs with it. Returns the block's value,
-    /// and, for a unit, each file's value, if they are wanted, and its
-    /// guards, which its object is made with later: see
-    /// [`crate::module`].
+    /// each in the file `files` pairs with it. Returns the block's value
+    /// or the entry file's, and the guards used to build a unit's object.
     fn block_with(
         &mut self,
         statements: &[Stmt],
-        unit: Option<(&[gcsl2_diagnostics::FileId], bool)>,
+        unit: Option<(&[FileId], Option<FileId>)>,
         only: Option<usize>,
         span: Span,
         control: bool,
-    ) -> (Typed, Vec<(gcsl2_diagnostics::FileId, Typed)>, Vec<SlotAt>) {
+    ) -> (Typed, Vec<SlotAt>) {
         let files = unit.map(|(files, _)| files);
+        let entry = unit.and_then(|(_, entry)| entry);
         // Names declared before the statements can be used anywhere in
         // the block.
         let statement_before = self.note_statement(None);
@@ -898,19 +889,14 @@ impl Checker<'_> {
         }
         // For a unit, each file's last statement, which is its value if it
         // declares no fields, and whether it does.
-        let mut file_ends: HashMap<gcsl2_diagnostics::FileId, (usize, bool)> = HashMap::new();
+        let mut file_ends: HashMap<FileId, (usize, bool)> = HashMap::new();
         if let Some(files) = files {
-            for (index, file) in files.iter().enumerate() {
-                file_ends.entry(*file).or_insert((0, false)).0 = index;
-            }
-            for (file, (_, fields)) in &mut file_ends {
-                let own: Vec<Stmt> = files
-                    .iter()
-                    .zip(statements)
-                    .filter(|(other, _)| *other == file)
-                    .map(|(_, statement)| statement.clone())
-                    .collect();
-                *fields = crate::module::declares_fields(&own);
+            for (index, (&file, statement)) in files.iter().zip(statements).enumerate() {
+                let (last, fields) = file_ends.entry(file).or_default();
+                *last = index;
+                if !*fields {
+                    *fields = crate::module::declares_field(statement);
+                }
             }
         }
         let mut dotted_groups = self.dotted_groups(statements, files);
@@ -927,7 +913,7 @@ impl Checker<'_> {
         // Its ordered code's steps, which join its guards in the order
         // written; for a unit, each file's main line: see `crate::steps`.
         self.begin_steps(control);
-        let mut lines: Vec<(gcsl2_diagnostics::FileId, crate::steps::FileLine)> = Vec::new();
+        let mut lines: Vec<(FileId, crate::steps::FileLine)> = Vec::new();
         for (index, statement) in statements.iter().enumerate() {
             if only.is_some_and(|only| only != index) {
                 continue;
@@ -1163,7 +1149,6 @@ impl Checker<'_> {
             .filter(|last| !exports && matches!(statements[*last], Stmt::Expr(_)));
 
         let mut value = None;
-        let mut file_values: Vec<(gcsl2_diagnostics::FileId, Typed)> = Vec::new();
         for (index, stmt, typed, purposeful, hint) in exprs {
             let file = files.map(|files| files[index]);
             if let Some(file) = file {
@@ -1172,7 +1157,9 @@ impl Checker<'_> {
             let is_file_value =
                 file.is_some_and(|file| file_ends.get(&file) == Some(&(index, false)));
             if is_file_value {
-                file_values.push((file.expect("a unit's"), typed));
+                if file == entry {
+                    value = Some(typed);
+                }
             } else if files.is_none() && Some(index) == value_index {
                 value = Some(typed);
             } else if typed.node.is_some() && !stmt.has_error() && !purposeful {
@@ -1201,13 +1188,22 @@ impl Checker<'_> {
                     self.file_lines.insert(file, line);
                 }
             }
-            let values = unit.is_some_and(|(_, values)| values);
-            let file_values = if values {
-                self.unit_values(&guards, file_ends, file_values)
-            } else {
-                Vec::new()
+            let Some(file) = entry else {
+                return (Typed::ERROR, guards);
             };
-            return (Typed::ERROR, file_values, guards);
+            // Resolve exports for the whole unit, including siblings.
+            if !file_ends.is_empty()
+                && let Some(unit) = self.unit_stack.last().copied()
+            {
+                let exports = self.units[unit.index()].exports.clone();
+                self.resolve_exports(&exports);
+            }
+            let span = Span::new(file, self.root(file).text_range());
+            let mut result = value.unwrap_or_else(|| self.file_object(span));
+            if file_ends.contains_key(&file) {
+                result = self.guarded(result, &guards, span);
+            }
+            return (result, guards);
         }
         let typed = if exports {
             self.object(span)
@@ -1229,7 +1225,7 @@ impl Checker<'_> {
                 self.flow.narrowings.drain(start..start + count);
             }
         }
-        (typed, Vec::new(), Vec::new())
+        (typed, Vec::new())
     }
 
     /// `typed`, given once each of `guards` has run.
@@ -1243,43 +1239,6 @@ impl Checker<'_> {
             typed.node = Some(self.add(NodeKind::Guarded(nodes), span));
         }
         typed
-    }
-
-    /// A unit's object, of every field its files declare, and each file's
-    /// own value: an object of the fields it declares, unless it declares
-    /// none, and then its last expression, if it ends in one. Each is
-    /// given once the unit's guards have run.
-    fn unit_values(
-        &mut self,
-        guards: &[SlotAt],
-        file_ends: HashMap<gcsl2_diagnostics::FileId, (usize, bool)>,
-        mut file_values: Vec<(gcsl2_diagnostics::FileId, Typed)>,
-    ) -> Vec<(gcsl2_diagnostics::FileId, Typed)> {
-        // What the unit exports is found first, for the fields that hold
-        // it.
-        if let Some(unit) = self.unit_stack.last().copied() {
-            let exports = self.units[unit.index()].exports.clone();
-            self.resolve_exports(&exports);
-        }
-        let mut files: Vec<_> = file_ends.into_iter().collect();
-        files.sort_by_key(|(_, (end, _))| *end);
-        let mut values = Vec::new();
-        for (file, (_, fields)) in files {
-            let range = self.root(file).text_range();
-            let file_span = Span::new(file, range);
-            let own = file_values
-                .iter()
-                .position(|(other, _)| *other == file)
-                .filter(|_| !fields)
-                .map(|index| file_values.swap_remove(index).1);
-            let value = match own {
-                Some(value) => value,
-                None => self.fields_object(file_span, Some(file)),
-            };
-            let value = self.guarded(value, guards, file_span);
-            values.push((file, value));
-        }
-        values
     }
 
     /// The type of `field`, a field of the current block, now. A declared
@@ -1355,34 +1314,34 @@ impl Checker<'_> {
             .collect()
     }
 
-    /// The object of the current block's fields, or, if `only` is given,
-    /// of those of the current unit's that file `only` declares.
-    fn fields_object(&mut self, span: Span, only: Option<gcsl2_diagnostics::FileId>) -> Typed {
-        let Some(file) = only else {
-            return self.object(span);
-        };
-        let scope = self.scopes.current();
-        let spreads = scope.spreads.clone();
-        let fields = scope.fields.clone();
+    /// The fields of the current unit declared by the file run.
+    fn file_object(&mut self, span: Span) -> Typed {
+        let file = span.file;
+        let scope: &mut ScopeData = self.scopes.current();
+        let spreads = &scope.spreads;
+        let fields = std::mem::take(&mut scope.fields);
         let field_index = std::mem::take(&mut scope.field_index);
-        let definitions = scope.definitions.clone();
+        let definitions = std::mem::take(&mut scope.definitions);
         let dynamic = std::mem::take(&mut scope.dynamic);
         let open_vars = std::mem::take(&mut scope.open_vars);
         let open_fields = std::mem::take(&mut scope.open_fields);
         let open_keyed = std::mem::take(&mut scope.open_keyed);
         let open_rests = std::mem::take(&mut scope.open_rests);
-        scope.fields.retain(|field| {
-            let declared = field
-                .declared
-                .or_else(|| field.spread.map(|spread| spreads[spread].span));
-            declared.is_some_and(|span| span.file == file)
-        });
-        scope.definitions.retain(|definition| {
-            let declared = definition
-                .declared
-                .or_else(|| definition.spread.map(|spread| spreads[spread].span));
-            declared.is_some_and(|span| span.file == file)
-        });
+        let own = |declared: Option<Span>, spread: Option<usize>| {
+            declared
+                .or_else(|| spread.map(|at| spreads[at].span))
+                .is_some_and(|span| span.file == file)
+        };
+        scope.fields = fields
+            .iter()
+            .filter(|item| own(item.declared, item.spread))
+            .cloned()
+            .collect();
+        scope.definitions = definitions
+            .iter()
+            .filter(|item| own(item.declared, item.spread))
+            .cloned()
+            .collect();
         let typed = self.object(span);
         let scope = self.scopes.current();
         scope.fields = fields;
