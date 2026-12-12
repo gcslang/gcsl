@@ -106,18 +106,15 @@ next(1)    # 2
 
 ## Guards
 
-A guard is a statement written for the check it makes. A statement is a
-guard when all of these hold:
+A guard is a statement that must run before its block gives a value.
+An `assert`, a `throw`, an `abort`, and a call that gives `Never` are
+guards. A standalone call that gives `{}` is a guard too, even if it
+cannot throw. You can move a check into a helper without having to
+declare which errors the helper can throw.
 
-1. It is not a declaration: not a field, a `let`, or a definition.
-2. It is not its block's value.
-3. It can throw, has type `Never`, or contains a guard in a branch or loop.
-4. It gives `{}`, has type `Never`, or is an `if`, `while`, or `match`
-   statement, or a `for` statement that doesn't collect a list.
-
-Guards include `assert`, a call of a function that returns `{}` and can
-throw, and a call whose result type is `Never`. The call to `stop()`
-ensures that the addition only runs when there's a port.
+An `if`, `match`, or loop used as a statement runs as a guard when
+it contains a guard. Only the chosen branch runs. In this example the
+call to `stop()` ensures that the addition only runs when there's a port.
 
 ```gcsl
 fn stop(): Never { abort "no port configured" }
@@ -192,5 +189,17 @@ fn checkAll(xs: List<Int>): Int {
 }
 ```
 
-An `if` that changes a binding and can throw is a guard too, so it runs
-whether or not the binding is used after it.
+An assignment alone doesn't make a branch or loop a guard, even
+when its condition or the value being assigned can throw. Here the
+caller only needs the previous value, so the division never runs.
+
+```gcsl
+let mut n = 1
+let before = n
+if 1 // 0 == 1 { n += 1 }
+before    # 1
+```
+
+Reading `n` after the branch instead would need the condition and
+report division by zero. [Ordered calls](~gcsl2/language/functions#how-ordered-code-runs)
+still run where they are written.

@@ -255,19 +255,43 @@ fn a_function_that_returns_cannot_declare_never() {
 }
 
 #[test]
-fn an_unordered_call_needs_a_visible_reason_to_be_a_guard() {
-    for body in [
-        r#"abort "stopped""#,
-        r#"let reason = "stopped"; abort reason"#,
+fn a_standalone_unit_call_runs_even_without_a_declared_failure() {
+    for stmt in [
+        "stop(true)",
+        "if true { stop(true) }",
+        "match true { true => stop(true); else => {} }",
+        "for x in [true] { stop(x) }",
+        "for x in [true] { if x { stop(true) }; {} }",
+        "while true { stop(true) }",
     ] {
-        let shown = failure(&format!(
-            "fn stop(): {{}} {{ {body} }}\nfn run(): Int {{ stop(); 7 }}\nrun()"
-        ));
-        assert!(shown.contains("this value is never used"), "{shown}");
-        assert!(
-            shown.contains("to run this for its abort, declare it to return `Never`, or throw"),
-            "{shown}"
+        let text = format!(
+            r#"fn stop(b: Bool): {{}} throws Never {{ if b {{ abort "stopped" }}; {{}} }}
+               fn run(): Int {{ {stmt}; 7 }}
+               run()"#
         );
+        let shown = failure(&text);
+        assert!(shown.contains("error: stopped"), "{stmt}: {shown}");
+    }
+    assert_eq!(value("fn noop(): {} { {} }\nnoop()\n7"), "7");
+    assert_eq!(
+        value("fn stop(): {} { abort \"unused\" }\nlet _x = stop()\n7"),
+        "7"
+    );
+    assert!(failure("fn row() { x = 1 }\nrow()\n7").contains("never used"));
+}
+
+#[test]
+fn assignment_alone_does_not_force_a_fallible_branch_or_loop() {
+    for stmt in [
+        "if 1 // 0 == 1 { n += 1 }",
+        "if true { n += 1 // 0 }",
+        "match 1 // 0 { 1 => { n += 1 }; else => {} }",
+        "for x in [1] { if 1 // 0 == x { n += 1 } }",
+        "while 1 // 0 == 1 { n += 1 }",
+    ] {
+        let code = format!("let mut n = 1\nlet before = n\n{stmt}\nbefore");
+        assert_eq!(value(&code), "1", "{stmt}");
+        assert!(failure(&format!("{code} + n")).contains("zero"), "{stmt}");
     }
 }
 

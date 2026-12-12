@@ -991,7 +991,7 @@ impl Checker<'_> {
         let diverging_before = self.flow.diverging;
         let mut unreachable_reported = false;
         let mut exprs = Vec::new();
-        let mut never_guards = crate::NeverGuards::default();
+        let mut statement_guards = crate::StatementGuards::default();
         // The guards that run before the block gives its value, unless the
         // control plan runs them.
         let mut guards: Vec<SlotAt> = Vec::new();
@@ -1118,7 +1118,7 @@ impl Checker<'_> {
                     self.flow.control = control;
                     self.begin_errors();
                     self.guard_facts = None;
-                    self.never_guards = Default::default();
+                    self.statement_guards = Default::default();
                     let typed = stmt.expr().map_or(Typed::ERROR, |expr| self.expr(&expr));
                     // Only an `if` or an `assert` that is the statement
                     // itself teaches what holds after it: one inside
@@ -1145,9 +1145,7 @@ impl Checker<'_> {
                         || self.flow.changes[changes_before..]
                             .iter()
                             .any(|(id, _)| id.0 < bindings_before);
-                    // So is a guard: a statement, not the block's value,
-                    // that gives `Never`, or can throw and gives `{}` or
-                    // is a branch or loop with a guard.
+                    // The last expression can be a result instead of a statement.
                     let scope = self.scopes.current();
                     let exports = !scope.fields.is_empty() || !scope.spreads.is_empty();
                     let is_value = match files {
@@ -1162,26 +1160,20 @@ impl Checker<'_> {
                     // list computes none of its items.
                     let collecting = matches!(stmt.expr(), Some(Expr::For(_) | Expr::While(_)))
                         && !typed.ty.fits(&Ty::empty_object());
-                    let branching = !collecting
-                        && matches!(
-                            stmt.expr(),
-                            Some(Expr::If(_) | Expr::For(_) | Expr::While(_) | Expr::Match(_))
-                        );
+                    // Only an actual guard in a branch makes its selector
+                    // required. An assignment can fail and still be lazy.
                     // An ordered statement is a step, which is never "never
                     // used": it ran.
                     let never = !self.flow.diverging
                         && typed.node.is_some()
                         && typed.ty.unfold() == &Ty::Never;
-                    let mut inner_guards = self.never_guards;
+                    let mut inner_guards = self.statement_guards;
                     inner_guards.result |= never;
-                    let guard = !is_value
-                        && (never
-                            || ((throws || inner_guards.any())
-                                && (branching || typed.ty.fits(&Ty::empty_object()))));
+                    let guard = !is_value && !collecting && inner_guards.any();
                     if is_value {
-                        never_guards.merge(inner_guards);
+                        statement_guards.merge(inner_guards);
                     } else if guard {
-                        never_guards.statements |= inner_guards.any();
+                        statement_guards.statements = true;
                     }
                     if let Some(node) = typed.node
                         && !is_value
@@ -1275,7 +1267,7 @@ impl Checker<'_> {
             }
         }
 
-        self.never_guards = never_guards;
+        self.statement_guards = statement_guards;
         if files.is_some() {
             // Each file whose top level does something ordered has a main
             // line, which runs before the effects of the files that
@@ -1732,7 +1724,7 @@ impl Checker<'_> {
             }
             Unused::Aborts => Diagnostic::error("this value is never used", span)
                 .with_note("it has no effect, so it would never be computed")
-                .with_note("to run this for its abort, declare it to return `Never`, or throw"),
+                .with_note("to run this for its abort, declare it to return `Never`"),
             Unused::Plain => Diagnostic::error("this value is never used", span)
                 .with_note("it has no effect, so it would never be computed"),
         };

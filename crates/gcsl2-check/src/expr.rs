@@ -34,7 +34,7 @@ impl Checker<'_> {
     /// Checks `expr`. Checking recurses on the thread's stack, as deeply as
     /// the expression nests: see [`Checker::nest`], which bounds it.
     pub(crate) fn expr(&mut self, expr: &Expr) -> Typed {
-        self.never_guards = Default::default();
+        self.statement_guards = Default::default();
         // What each kind of expression takes of the stack, per level, in
         // units of about a kibibyte of a build without optimizations. A
         // lambda's cost is taken where its body is checked.
@@ -52,20 +52,24 @@ impl Checker<'_> {
         if self.explaining.is_some() {
             self.note_part(expr, &mut typed);
         }
-        // Only blocks and branches pass their guards on. An expression
-        // used as an operand or a call argument need never be evaluated.
-        if self.never_guards.any()
-            && !matches!(
-                expr,
-                Expr::Paren(_)
-                    | Expr::Block(_)
-                    | Expr::If(_)
-                    | Expr::Match(_)
-                    | Expr::For(_)
-                    | Expr::While(_)
-            )
-        {
-            self.never_guards = Default::default();
+        // Blocks and choices pass their guards on. A call's arguments
+        // may never run, so only its own result decides whether a call
+        // used as a statement must run. In particular, whether a helper
+        // can throw should not change the meaning of calling it.
+        match expr {
+            Expr::Paren(_)
+            | Expr::Block(_)
+            | Expr::If(_)
+            | Expr::Match(_)
+            | Expr::For(_)
+            | Expr::While(_) => {}
+            _ => {
+                self.statement_guards = Default::default();
+                if matches!(expr, Expr::Call(_) | Expr::Assert(_) | Expr::Try(_)) {
+                    self.statement_guards.result = matches!(typed.ty.unfold(), Ty::Object(row)
+                        if row.is_plain() && row.fields().is_empty() && row.definitions().is_empty());
+                }
+            }
         }
         self.depth -= cost;
         if self.recorder.is_some() {

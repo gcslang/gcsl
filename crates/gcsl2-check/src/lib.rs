@@ -2439,7 +2439,7 @@ impl Checker<'_> {
             next_call: 0,
             changed_defs: Vec::new(),
             guard_facts: None,
-            never_guards: NeverGuards::default(),
+            statement_guards: StatementGuards::default(),
             callee_binding: None,
             operation_used: None,
             callee_operation: None,
@@ -2712,7 +2712,7 @@ impl Checker<'_> {
             next_call: 0,
             changed_defs: Vec::new(),
             guard_facts: None,
-            never_guards: NeverGuards::default(),
+            statement_guards: StatementGuards::default(),
             callee_binding: None,
             operation_used: None,
             callee_operation: None,
@@ -2825,15 +2825,15 @@ impl Typed {
     }
 }
 
-/// Guards of type `Never` in a block or choice of branches. A loop can
+/// Required statements in a block or choice of branches. A loop can
 /// already have the statements in its plan while the result is still lazy.
 #[derive(Clone, Copy, Default)]
-struct NeverGuards {
+struct StatementGuards {
     statements: bool,
     result: bool,
 }
 
-impl NeverGuards {
+impl StatementGuards {
     fn any(self) -> bool {
         self.statements || self.result
     }
@@ -3206,8 +3206,8 @@ pub(crate) struct Checker<'a> {
     /// What the statement just checked tells about types after it, once it
     /// has run: so, if it is a guard.
     guard_facts: Option<Vec<flow::Fact>>,
-    /// The `Never` guards of the block or branch just checked.
-    never_guards: NeverGuards,
+    /// The guards of the block or branch just checked.
+    statement_guards: StatementGuards,
     /// The binding a call's callee names, if it is a name.
     callee_binding: Option<block::BindingId>,
     /// Where an `extern fn` was last used, as a call's callee is checked,

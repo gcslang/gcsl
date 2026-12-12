@@ -418,7 +418,7 @@ impl Checker<'_> {
 
         self.plan_open(control);
         // A branch's steps run only if it is chosen.
-        self.never_guards = Default::default();
+        self.statement_guards = Default::default();
         let then = self.branch(&facts.when_true, |this| match expr.then_branch() {
             Some(block) => {
                 let block_span = this.span(block.syntax());
@@ -429,10 +429,10 @@ impl Checker<'_> {
             }
             None => Typed::ERROR,
         });
-        let mut guards = self.branch_never_guards(&then);
+        let mut guards = self.branch_statement_guards(&then);
         let then_plan = self.plan_close(control);
         self.plan_open(control);
-        self.never_guards = Default::default();
+        self.statement_guards = Default::default();
         let otherwise = self.branch(&facts.when_false, |this| match expr.else_branch() {
             Some(ElseBranch::Block(block)) => {
                 let block_span = this.span(block.syntax());
@@ -465,7 +465,7 @@ impl Checker<'_> {
             }
             None => Typed::new(this.add(NodeKind::Const(Value::None), span), Ty::None),
         });
-        guards.merge(self.branch_never_guards(&otherwise));
+        guards.merge(self.branch_statement_guards(&otherwise));
         let else_plan = self.plan_close(control);
         self.plan_branch(
             control,
@@ -523,7 +523,7 @@ impl Checker<'_> {
             },
         ];
         let ty = Ty::union(sources.iter().cloned());
-        self.never_guards = guards;
+        self.statement_guards = guards;
         self.report_implicit_conflicts(&ty, span);
         let (Some(slot), Some(then), Some(otherwise)) =
             (cond_slot, then.value.node, otherwise.value.node)
@@ -542,10 +542,10 @@ impl Checker<'_> {
         Typed::new(node, ty)
     }
 
-    /// Whether running this branch reaches a `Never` guard, or computes
-    /// a final expression of that type. A control exit has its own plan.
-    pub(crate) fn branch_never_guards(&self, branch: &Branch<Typed>) -> crate::NeverGuards {
-        let mut guards = self.never_guards;
+    /// Whether running this branch reaches a guard, or computes
+    /// a final expression of type `Never`. A control exit has its own plan.
+    pub(crate) fn branch_statement_guards(&self, branch: &Branch<Typed>) -> crate::StatementGuards {
+        let mut guards = self.statement_guards;
         guards.result |= !branch.diverges
             && branch.value.node.is_some()
             && branch.value.ty.unfold() == &Ty::Never;

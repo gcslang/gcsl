@@ -201,9 +201,10 @@ mut jobs = 1
 if true { jobs := 8 }
 ```
 
-A statement that can throw, and gives `{}` or is an `if`, `for`, `while`,
-or `match`, isn't reported either. It is a guard: it is there for the check
-it makes, and it runs before its block gives its value. An `assert` is one:
+A standalone call that gives `{}` runs before its block gives its value,
+even when the call can't throw. This makes it a guard. An `assert` is
+also a guard, as is a branch or loop used as a statement that contains
+one.
 
 ```gcsl
 fn half(n: Int): Int {

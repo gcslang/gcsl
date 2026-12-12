@@ -1171,10 +1171,8 @@ fn branches_change_bindings() {
             "let mut x = 1\nlet before = x\nif true { x := 2 }\nbefore * 10 + x",
             "12",
         ),
-        // The branch is not computed unless the binding is used after it. A
-        // branch that can fail is a guard of its block, which runs before
-        // the block gives its value, so this one is in a block that nothing
-        // uses.
+        // An assignment alone leaves the branch lazy, even if its
+        // condition could fail. The block is itself unused here.
         (
             "let mut x = 1\nlet _unused = { if 1 // 0 == 1 { x := 2 }; x }\n5",
             "5",

@@ -103,7 +103,7 @@ impl Checker<'_> {
         let mut branches: Vec<Branch<Typed>> = Vec::new();
         let mut ok = true;
         let mut has_else = false;
-        let mut never_guards = crate::NeverGuards::default();
+        let mut statement_guards = crate::StatementGuards::default();
         let mut plans = Vec::new();
         for arm in arms {
             let is_else = arm.else_token().is_some();
@@ -200,7 +200,7 @@ impl Checker<'_> {
                 .collect();
             self.plan_open(control);
             let branch = self.branch(&facts, |this| arm_value(this, arm, control));
-            never_guards.merge(self.branch_never_guards(&branch));
+            statement_guards.merge(self.branch_statement_guards(&branch));
             plans.push(self.plan_close(control));
             branches.push(branch);
             tests.push(test);
@@ -265,7 +265,7 @@ impl Checker<'_> {
                 .filter(|branch| !branch.diverges)
                 .map(|branch| branch.value.ty.clone()),
         );
-        self.never_guards = never_guards;
+        self.statement_guards = statement_guards;
         self.report_implicit_conflicts(&ty, span);
         let arms: Option<Vec<_>> = branches.iter().map(|branch| branch.value.node).collect();
         let (true, Some(slot), Some(mut arms)) = (ok, slot, arms) else {
@@ -324,7 +324,7 @@ pub(crate) struct Subject {
 /// been reported, but is checked, so that the binding counts as changed.
 fn arm_value(checker: &mut Checker, arm: &MatchArm, control: bool) -> Typed {
     // Its steps run only if it is chosen.
-    checker.never_guards = Default::default();
+    checker.statement_guards = Default::default();
     let span = checker.span(arm.syntax());
     checker.lazily(control, span, |checker| {
         if let Some(assignment) = arm.assignment() {
@@ -437,7 +437,6 @@ struct Round {
     value: Typed,
     collect: bool,
     guarded: bool,
-    never_guard: bool,
 }
 
 /// Undo records needed by the open trials. An inner trial that commits
@@ -1062,10 +1061,9 @@ impl Checker<'_> {
             value,
             collect,
             guarded,
-            never_guard,
         } = round;
-        self.never_guards = crate::NeverGuards {
-            result: never_guard,
+        self.statement_guards = crate::StatementGuards {
+            result: guarded,
             ..Default::default()
         };
 
@@ -1329,22 +1327,21 @@ impl Checker<'_> {
                 this.plan_open(true);
             }
 
-            this.never_guards = Default::default();
+            this.statement_guards = Default::default();
             let value = body.map_or(Typed::ERROR, |body| {
                 this.flow.control = true;
                 this.expr(&Expr::Block(body.clone()))
             });
             // A `for` whose body gives `{}` is there for what it changes,
             // and gives `{}` too.
-            let collect = collect && value.ty != Ty::empty_object();
-            let never_guards = this.never_guards;
+            let collect = collect && value.ty.unfold() != &Ty::empty_object();
+            let statement_guards = this.statement_guards;
             if !this.flow.diverging {
                 // The body's last expression is its value, so the block
-                // did not put it in the plan. Force a result with a
-                // `Never` guard or an empty result that can throw.
+                // did not put it in the plan. Run a guard in that
+                // position before advancing to the next iteration.
                 if let Some(node) = value.node
-                    && (never_guards.result
-                        || (value.ty == Ty::empty_object() && this.builder.fails(node)))
+                    && statement_guards.result
                 {
                     let slot = this.slot(node);
                     this.plan_guard(true, slot);
@@ -1395,7 +1392,6 @@ impl Checker<'_> {
                 value,
                 collect,
                 guarded,
-                never_guard: never_guards.any(),
             }
         });
         self.builder.end_body();
