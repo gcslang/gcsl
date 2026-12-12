@@ -321,6 +321,17 @@ impl ScopeData {
 }
 
 impl Scope {
+    /// A spread has a field of this name, but a bare name reads a
+    /// different binding. Rechecking a definition after such a spread
+    /// could introduce a warning that didn't apply at its declaration.
+    pub(crate) fn conflicting_spread(&self, name: &str, id: BindingId) -> Option<usize> {
+        if self.spreads.is_empty() || self.warned.contains(name) {
+            return None;
+        }
+        let field = &self.fields[self.field(name)?];
+        field.spread.filter(|_| field.binding != Some(id))
+    }
+
     fn field(&self, name: &str) -> Option<usize> {
         if self.fields.len() < 32 {
             return self
@@ -640,17 +651,23 @@ impl Scopes {
     }
 
     pub(crate) fn in_scope(&self, scope: &Scope, name: &str) -> Option<BindingId> {
+        self.in_scope_from(scope, name, self.file)
+    }
+
+    pub(crate) fn in_scope_from(
+        &self,
+        scope: &Scope,
+        name: &str,
+        file: Option<FileId>,
+    ) -> Option<BindingId> {
         let public = scope.names.get(name).copied();
         if !scope.unit {
             return public;
         }
-        let private = self
-            .file
-            .and_then(|file| scope.private.get(&file)?.get(name).copied());
+        let private = file.and_then(|file| scope.private.get(&file)?.get(name).copied());
         match (public, private) {
             (Some(public), Some(private))
-                if public > private
-                    && Some(self.bindings[public.0].name_span.file) == self.file =>
+                if public > private && Some(self.bindings[public.0].name_span.file) == file =>
             {
                 Some(public)
             }
@@ -3435,16 +3452,9 @@ impl Checker<'_> {
     fn warn_if_spread_differs(&mut self, name: &str, id: BindingId, found: usize, span: Span) {
         for index in found..self.scopes.scopes.len() {
             let scope = &self.scopes.scopes[index];
-            let Some(field) = scope.field(name) else {
+            let Some(spread) = scope.conflicting_spread(name, id) else {
                 continue;
             };
-            let field = &scope.fields[field];
-            let Some(spread) = field.spread else {
-                continue;
-            };
-            if field.binding == Some(id) || scope.warned.contains(name) {
-                continue;
-            }
             let spread = &scope.spreads[spread];
             let (spread_span, reference) = (spread.span, spread.reference.clone());
             let binding = &self.scopes.bindings[id.0];

@@ -89,6 +89,14 @@ fn a_module_definition_captures_the_version_where_it_was_declared() {
         ("let mut x = 3\nfn read() { x }\nx := 4\ny = x", "3"),
         ("mut x = 3\nfn read() { x }\nx := 4", "3"),
         ("mut x = 3\nfn read() { this.x }\nx := 4", "3"),
+        ("x = 3\nfn read() { x }\nlet x = 4\ny = x", "3"),
+        ("let x = 3\nfn read() { x }\nlet x = 4\ny = x", "3"),
+        ("x = 3\nfn read() { x }\n...{x = 4}", "3"),
+        ("let x = 3\nfn read() { x }\n...{x = 4}", "3"),
+        (
+            "mut x = 3\nfn read() { let fn f() { x }; f() }\nx := 4",
+            "3",
+        ),
     ] {
         assert_eq!(
             value(

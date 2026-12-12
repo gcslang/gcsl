@@ -1305,19 +1305,6 @@ impl Checker<'_> {
         };
         self.body_proper = None;
         let (checked, reads, _) = self.function(spec);
-        // A unit answer holds the last version of each binding. The
-        // program checks a definition without its own answer again
-        // against those versions. A capture must see the one at the
-        // statement instead, including a private mutable binding.
-        if self.answering_unit.is_some()
-            && self.defs[id.0].is_top_level()
-            && reads.iter().any(|read| {
-                !matches!(read.kind, ReadKind::Default)
-                    && self.scopes.bindings[read.binding.0].mut_range.is_some()
-            })
-        {
-            self.unanswerable = true;
-        }
         let body_proper = self.body_proper.take();
         let checked_ty = match &checked {
             Ok((_, ty)) | Err(Some(ty)) => Some(ty.clone()),

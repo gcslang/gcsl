@@ -1256,6 +1256,9 @@ impl Declared {
             .scope
             .clone()
             .expect("a unit's scope is kept once it is checked");
+        if !checker.captures_still_visible(&scope) {
+            return Ok(None);
+        }
         let guards = checker.units[unit.index()].guards.clone();
         let exports = checker.units[unit.index()].exports.clone();
         let answer = Self::unit_answer(&mut checker, unit, None, scope, guards, exports);
@@ -2480,6 +2483,7 @@ impl Checker<'_> {
             stopped: false,
             declared_defs: 0,
             checked_top_level: Vec::new(),
+            unit_captures: Vec::new(),
             answering_unit: None,
             reached: Vec::new(),
             split_units: HashSet::new(),
@@ -2760,6 +2764,7 @@ impl Checker<'_> {
             stopped: false,
             declared_defs: declared.defs.len(),
             checked_top_level: Vec::new(),
+            unit_captures: Vec::new(),
             answering_unit: None,
             reached: Vec::new(),
             split_units: HashSet::new(),
@@ -3290,6 +3295,8 @@ pub(crate) struct Checker<'a> {
     /// The top-level definitions an answering computation has checked, in
     /// the order they were finished.
     checked_top_level: Vec<function::Dependency>,
+    /// Values a definition checked in place read in this unit's scope.
+    unit_captures: Vec<module::UnitCapture>,
     /// The unit whose statements an answering computation answers for, if
     /// it does: see [`Declared::check_unit_statements`].
     answering_unit: Option<UnitId>,

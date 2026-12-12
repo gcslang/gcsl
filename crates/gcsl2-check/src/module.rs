@@ -525,6 +525,16 @@ pub(crate) enum Progress {
     Checked,
 }
 
+/// Replaying a unit checks definitions without their own answer again,
+/// in the unit's final scope. Keep the binding and version that each
+/// name resolved to in a definition, even inside nested functions.
+pub(crate) struct UnitCapture {
+    file: FileId,
+    name: Arc<str>,
+    binding: BindingId,
+    seq: Option<u64>,
+}
+
 /// What the checker keeps about a unit. Each independent definition
 /// takes its own copy when entering the unit. Share the declaration
 /// tables and the lazy index of bound names across those copies.
@@ -1986,8 +1996,42 @@ impl Checker<'_> {
                     continue 'search;
                 }
             }
+            if let Some(unit) = self.answering_unit
+                && let Some((binding, at)) = found
+                && self.unit_at(at) == Some(unit)
+                && self.checking_definition().is_some()
+            {
+                let info = &self.scopes.bindings[binding.0];
+                self.unit_captures.push(UnitCapture {
+                    file: self.file,
+                    name: if &*info.name == name {
+                        info.name.clone()
+                    } else {
+                        name.into()
+                    },
+                    binding,
+                    // A forward reference can precede the statement
+                    // that gives a definition its slot.
+                    seq: info.def.is_none().then_some(info.current.seq),
+                });
+            }
             return self.host_prelude_lookup(name, found, true);
         }
+    }
+
+    /// A later declaration can hide a name in just one file. Assignment
+    /// and spread can instead replace the value of the very same binding.
+    /// In either case the program must check the statements in place.
+    pub(crate) fn captures_still_visible(&self, scope: &Scope) -> bool {
+        self.unit_captures.iter().all(|read| {
+            self.scopes
+                .in_scope_from(scope, &read.name, Some(read.file))
+                == Some(read.binding)
+                && scope.conflicting_spread(&read.name, read.binding).is_none()
+                && read
+                    .seq
+                    .is_none_or(|seq| self.scopes.bindings[read.binding.0].current.seq == seq)
+        })
     }
 
     /// `found`, what `name` refers to in the scopes, unless it is a
