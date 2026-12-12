@@ -61,8 +61,9 @@ use std::sync::Arc;
 use gcsl2_check::{Declarations, Modules, Unit, UnitFile, UnitId};
 use gcsl2_diagnostics::{Diagnostic, FileId, Span, TextRange};
 use gcsl2_engine::Jobs;
-use gcsl2_syntax::ast::{Import, ImportPath, Name, is_field_name};
-use gcsl2_syntax::{SyntaxKind, name};
+use gcsl2_syntax::SyntaxKind;
+use gcsl2_syntax::ast::ImportPath;
+use gcsl2_syntax::green::GreenRef;
 
 use crate::Target;
 use crate::declared::{Declared, Shared};
@@ -755,7 +756,7 @@ impl<'a> Loader<'a> {
         let mut reads = self.reads.remove(&unit).unwrap_or_default();
         let mut methods = std::mem::take(&mut self.methods);
         // Only names the prelude's library declares can decide anything.
-        let library = library_declared();
+        let library = (!self.whole_prelude).then(library_declared);
         for (file, file_path) in files {
             // A file of the prelude that imports nothing: what it reads
             // decides nothing, and walking it would cost a walk of its
@@ -763,53 +764,15 @@ impl<'a> Loader<'a> {
             if self.unwalked.contains(&file.file) {
                 continue;
             }
-            let imports: Vec<Import> = if self.whole_prelude {
-                // Editor analyses load every prelude file. Only imports
-                // matter here, so avoid walking every body on every edit.
-                file.parse.imports().collect()
-            } else {
-                file.parse
-                    .syntax()
-                    .descendants()
-                    .inspect(|node| {
-                        // The names it reads, and the methods it can use or
-                        // declares, for which of the prelude's files the
-                        // program can use.
-                        match node.kind() {
-                            SyntaxKind::NameRef => {
-                                if let Some(token) =
-                                    node.first_token().filter(|t| t.kind().is_name())
-                                    && let Ok(name) = name::text(token.kind(), token.text())
-                                {
-                                    if is_field_name(node) {
-                                        if !methods.contains(name) {
-                                            methods.insert(Arc::from(name));
-                                        }
-                                    } else if library.contains(name) && !reads.contains(name) {
-                                        reads.insert(Arc::from(name));
-                                    }
-                                }
-                            }
-                            // Over all the program's definitions, not only its
-                            // `impl`s' and traits' members: a name declared
-                            // in a body costs a load, never a different answer.
-                            SyntaxKind::FnDef | SyntaxKind::KindedDef | SyntaxKind::StaticValue => {
-                                if let Some(name) = node
-                                    .children()
-                                    .find_map(Name::cast)
-                                    .and_then(|name| name.text())
-                                    && !methods.contains(&*name)
-                                {
-                                    methods.insert(Arc::from(name));
-                                }
-                            }
-                            _ => {}
-                        }
-                    })
-                    .filter_map(Import::cast)
-                    .collect()
-            };
-            for import in imports {
+            if let Some(library) = library {
+                library_uses(
+                    GreenRef::of(&file.parse.syntax()),
+                    library,
+                    &mut reads,
+                    &mut methods,
+                );
+            }
+            for import in file.parse.imports() {
                 let Some(path) = import.path() else {
                     continue;
                 };
@@ -947,6 +910,51 @@ fn import_error(error: &ImportError, text: &str, span: Span) -> Diagnostic {
     }
 }
 
+/// Read the names that determine which library files can be needed.
+/// The sets do not depend on traversal order. Walk the borrowed green
+/// children directly so checking a file needs no syntax cursor for
+/// every expression in every function.
+fn library_uses(
+    root: GreenRef<'_>,
+    library: &HashSet<Arc<str>>,
+    reads: &mut HashSet<Arc<str>>,
+    methods: &mut HashSet<Arc<str>>,
+) {
+    let mut pending = vec![root];
+    while let Some(parent) = pending.pop() {
+        // A matching definition can clash with a library method.
+        // Count even local declarations, as a conservative overestimate.
+        let mut declaration = matches!(
+            parent.kind(),
+            SyntaxKind::FnDef | SyntaxKind::KindedDef | SyntaxKind::StaticValue
+        );
+        for (node, field) in parent.children_with_field_names() {
+            match node.kind() {
+                SyntaxKind::NameRef if !field => {
+                    if let Some(name) = node.name()
+                        && let Some(public) = library.get(name)
+                        && !reads.contains(name)
+                    {
+                        reads.insert(public.clone());
+                    }
+                }
+                SyntaxKind::Name if !declaration => {}
+                SyntaxKind::Name | SyntaxKind::NameRef => {
+                    if !field {
+                        declaration = false;
+                    }
+                    if let Some(name) = node.name()
+                        && !methods.contains(name)
+                    {
+                        methods.insert(Arc::from(name));
+                    }
+                }
+                _ => pending.push(node),
+            }
+        }
+    }
+}
+
 /// Every name the prelude's library files declare publicly.
 fn library_declared() -> &'static HashSet<Arc<str>> {
     static NAMES: std::sync::OnceLock<HashSet<Arc<str>>> = std::sync::OnceLock::new();
@@ -1003,4 +1011,58 @@ fn library_names() -> &'static [LibraryFile] {
             })
             .collect()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gcsl2_syntax::ast::{Name, is_field_name};
+
+    #[test]
+    fn library_selection_matches_reading_names_from_syntax_nodes() {
+        let examples = [
+            "print.print; x?.eprint; x.$print; x.`quoted method`",
+            "fn tools.print(v) { v }\nfn `quoted`() { print(0) }",
+            "fn bad(x) { x. }\nfn another() { a?.; x.`unclosed",
+        ];
+        for text in examples.into_iter().chain(
+            std::iter::once(&gcsl2_check::PRELUDE_FILE)
+                .chain(gcsl2_check::PRELUDE_LIBRARY)
+                .map(|file| file.text),
+        ) {
+            let root = gcsl2_syntax::parse(FileId::from_index(0), text).syntax();
+            let public = library_declared();
+            let mut expected_reads = HashSet::new();
+            let mut expected_methods = HashSet::new();
+            for node in root.descendants() {
+                match node.kind() {
+                    SyntaxKind::NameRef => {
+                        if let Some(token) = node.first_token().filter(|t| t.kind().is_name())
+                            && let Ok(name) = gcsl2_syntax::name::text(token.kind(), token.text())
+                        {
+                            if is_field_name(&node) {
+                                expected_methods.insert(Arc::<str>::from(name));
+                            } else if public.contains(name) {
+                                expected_reads.insert(Arc::<str>::from(name));
+                            }
+                        }
+                    }
+                    SyntaxKind::FnDef | SyntaxKind::KindedDef | SyntaxKind::StaticValue => {
+                        if let Some(name) = node
+                            .children()
+                            .find_map(Name::cast)
+                            .and_then(|name| name.text())
+                        {
+                            expected_methods.insert(name.into());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let (mut reads, mut methods) = (HashSet::new(), HashSet::new());
+            library_uses(GreenRef::of(&root), public, &mut reads, &mut methods);
+            assert_eq!(reads, expected_reads);
+            assert_eq!(methods, expected_methods);
+        }
+    }
 }

@@ -31,6 +31,41 @@ impl<'a> GreenRef<'a> {
         <Lang as rowan::Language>::kind_from_raw(self.0.kind())
     }
 
+    /// Direct child nodes in source order, with the field position
+    /// distinguished as in [`crate::ast::is_field_name`]. Two equal
+    /// tokens in `name.name` can share a green node, so use the dot's
+    /// position among the siblings to tell them apart.
+    pub fn children_with_field_names(self) -> impl Iterator<Item = (Self, bool)> {
+        let field = self.kind() == SyntaxKind::FieldExpr;
+        let mut after_dot = false;
+        self.0.children().filter_map(move |child| match child {
+            NodeOrToken::Token(token) => {
+                if field
+                    && matches!(
+                        <Lang as rowan::Language>::kind_from_raw(token.kind()),
+                        SyntaxKind::Dot | SyntaxKind::QuestionDot
+                    )
+                {
+                    after_dot = true;
+                }
+                None
+            }
+            NodeOrToken::Node(node) => {
+                let node = Self(node);
+                Some((node, after_dot && node.kind() == SyntaxKind::NameRef))
+            }
+        })
+    }
+
+    /// The name held by a `Name` or `NameRef` node, without backticks.
+    pub fn name(self) -> Option<&'a str> {
+        let (kind, text) = self.first_token()?;
+        if !kind.is_name() {
+            return None;
+        }
+        crate::name::text(kind, text).ok()
+    }
+
     /// Its first token that is not trivia, among its own children, with
     /// its kind and its text: what an `ast` node's `token()` gives.
     pub fn first_token(self) -> Option<(SyntaxKind, &'a str)> {
@@ -72,6 +107,35 @@ mod tests {
     use super::GreenRef;
     use crate::{SyntaxKind, parse};
     use gcsl2_diagnostics::FileId;
+
+    #[test]
+    fn field_positions_agree_with_syntax_even_after_recovery() {
+        for text in [
+            "print.print; print?.print; a.b.c; x.$key; a.`quoted name`",
+            "fn a.b(x) { x.foo() }\nlet a = object.\na?.; a..x",
+            "let x = bad?.\nother.`unclosed",
+        ] {
+            let parsed = parse(FileId::from_index(0), text);
+            let root = parsed.syntax();
+            for parent in root.descendants() {
+                let syntax: Vec<_> = parent
+                    .children()
+                    .map(|child| {
+                        (
+                            child.kind(),
+                            child.kind() == SyntaxKind::NameRef
+                                && crate::ast::is_field_name(&child),
+                        )
+                    })
+                    .collect();
+                let green: Vec<_> = GreenRef::of(&parent)
+                    .children_with_field_names()
+                    .map(|(child, field)| (child.kind(), field))
+                    .collect();
+                assert_eq!(syntax, green, "{parent}");
+            }
+        }
+    }
 
     #[test]
     fn descendants_are_in_the_order_of_syntax_nodes() {
