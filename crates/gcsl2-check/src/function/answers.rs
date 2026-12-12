@@ -140,10 +140,9 @@ impl Checker<'_> {
             }
             Err(ty) => DefState::Failed { ty: ty.clone() },
         };
-        let ty = match &answer.result {
-            Ok(ty) | Err(Some(ty)) => Ty::Function(ty.clone()),
-            Err(None) => Ty::Error,
-        };
+        // The binding holds the declaration's value. For a property this
+        // differs from the signature used to check its arguments.
+        let ty = answer.ty.clone().unwrap_or(Ty::Error);
         self.log_def(id);
         let def = &mut self.defs[id.0];
         def.state = state;
