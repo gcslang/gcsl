@@ -469,7 +469,8 @@ pub struct EvaluationFact {
     pub span: Span,
     /// The keyword or callee to show the rule on.
     pub at: Span,
-    /// A direct operand whose evaluation the rule can help explain.
+    /// The body of a try or the receiver of a list operation. For an
+    /// immutable local receiver, this points to its initializer.
     pub input: Option<Span>,
     /// What the checker established at this use.
     pub kind: EvaluationKind,
@@ -486,10 +487,34 @@ pub enum EvaluationKind {
     /// An ordered step inside a function whose caller supplies the
     /// callback, which might itself be unordered.
     ForwardedCallback,
+    /// A standalone check, throw, abort or call returning Never.
+    Guard,
+    /// A standalone call returning the empty object.
+    UnitGuard,
+    /// A selector or loop required by a guard in its body.
+    ControlGuard,
+    /// A list computes each mapped value on demand.
+    Map,
+    /// Finding each output can require testing multiple inputs.
+    Filter,
+    /// A filter whose test is known to have a nonempty error type.
+    FallibleFilter,
+    /// A prefix of a list.
+    Take,
+    /// The first item of a list, if present.
+    First,
+    /// The first item passing an optional test.
+    FirstMatching,
+    /// The number of items in a list.
+    Length,
+    /// Ordering a list by key before its items can be read.
+    Sort,
     /// The checker has seen both the body and the handler of a `try`.
     Try {
         /// Whether this `try` is lowered as an ordered step.
         ordered: bool,
+        /// Whether a standalone `try` must run as a guard.
+        guard: bool,
         /// Whether the body has any potential errors to catch.
         fallible: bool,
         /// Whether its successful result is a list.
@@ -1289,6 +1314,11 @@ impl Checker<'_> {
     pub(crate) fn note_expr(&mut self, expr: &gcsl2_syntax::ast::Expr, typed: &crate::Typed) {
         let span = self.span(expr.syntax());
         self.note_type(span, &typed.ty);
+        if let Expr::Call(call) = expr
+            && typed.node.is_some()
+        {
+            self.note_list_evaluation(span, call);
+        }
         let token = match expr {
             Expr::KindedName(name) => name.at_token(),
             Expr::KindedField(field) => field.at_token(),
@@ -1349,6 +1379,140 @@ impl Checker<'_> {
         }
     }
 
+    /// The bundled list operations have known demand rules. Require
+    /// both the resolved definition and a list receiver. A user method
+    /// called `filter`, or even the prelude's String.len, has its own
+    /// behaviour. An ordered callback takes precedence over these rules.
+    #[inline(never)]
+    fn note_list_evaluation(&mut self, span: Span, call: &CallExpr) {
+        let Some(fact) = self.list_evaluation(span, call) else {
+            return;
+        };
+        if let Some((recorder, owner)) = self.recording() {
+            recorder.evaluations.insert(span, (fact, owner));
+        }
+    }
+
+    fn list_evaluation(&self, span: Span, call: &CallExpr) -> Option<EvaluationFact> {
+        use EvaluationKind::*;
+
+        let recorder = self.recorder.as_deref()?;
+        let (record, _) = recorder.calls.get(&span)?;
+        let at = record.callee;
+        let (Target::Binding(id), _, _) = recorder.occurrences.get(&at)? else {
+            return None;
+        };
+        let method = &self.scopes.bindings[id.0];
+        let kind = match method.name.as_ref() {
+            "map" => Map,
+            "filter" => {
+                if let [test] = record.arguments.as_slice()
+                    && let Some((RecordedType::Later(ty), _)) = recorder.types.get(&test.span)
+                    && let Ty::Function(f) = ty.unfold()
+                    && f.throws
+                        .as_ref()
+                        .is_some_and(|throws| throws.errors != Ty::Never)
+                {
+                    FallibleFilter
+                } else {
+                    Filter
+                }
+            }
+            "take" => Take,
+            "first" if record.arguments.is_empty() => First,
+            "first" => FirstMatching,
+            "len" => Length,
+            "sort" => Sort,
+            _ => return None,
+        };
+        let file = method.name_span.file;
+        let bundled = match kind {
+            Sort => self.bundled_joined(file),
+            _ => self.bundled_prelude(file),
+        };
+        if !bundled || recorder.evaluations.contains_key(&span) {
+            return None;
+        }
+        let Expr::Field(field) = call.callee()? else {
+            return None;
+        };
+        let receiver = crate::function::unparenthesized(&field.object()?);
+        let mut input = self.span(receiver.syntax());
+        let (RecordedType::Later(ty), _) = recorder.types.get(&input)? else {
+            return None;
+        };
+        if !matches!(ty.unfold(), Ty::List(_) | Ty::Tuple(_)) {
+            return None;
+        }
+        if let Expr::Name(_) = receiver
+            && let Some((Target::Binding(id), _, _)) = recorder.occurrences.get(&input)
+        {
+            let binding = &self.scopes.bindings[id.0];
+            if binding.local
+                && binding.mut_range.is_none()
+                && binding.current.span.file == span.file
+            {
+                input = binding.current.span;
+            }
+        }
+        Some(EvaluationFact {
+            span,
+            at,
+            input: Some(input),
+            kind,
+        })
+    }
+
+    /// Only the surrounding statement knows if this is a guard. An
+    /// identical call used as a block's result can still be lazy.
+    #[inline(never)]
+    pub(crate) fn note_guard_evaluation(&mut self, expr: &Expr, never: bool) {
+        use EvaluationKind::*;
+        let expr = crate::function::unparenthesized(expr);
+        let span = self.span(expr.syntax());
+        let Some((recorder, owner)) = self.recording() else {
+            return;
+        };
+        if let Some((fact, _)) = recorder.evaluations.get_mut(&span) {
+            if let Try { guard, .. } = &mut fact.kind {
+                *guard = true;
+            }
+            return;
+        }
+        let (at, kind) = match expr {
+            Expr::Call(_) => {
+                let Some((call, _)) = recorder.calls.get(&span) else {
+                    return;
+                };
+                (call.callee, if never { Guard } else { UnitGuard })
+            }
+            Expr::If(_)
+            | Expr::Match(_)
+            | Expr::For(_)
+            | Expr::While(_)
+            | Expr::Assert(_)
+            | Expr::Throw(_)
+            | Expr::Abort(_) => {
+                let Some(token) = expr.syntax().first_token() else {
+                    return;
+                };
+                let kind = match expr {
+                    Expr::Assert(_) | Expr::Throw(_) | Expr::Abort(_) => Guard,
+                    _ => ControlGuard,
+                };
+                (Span::new(span.file, token.text_range()), kind)
+            }
+            _ => return,
+        };
+        let fact = EvaluationFact {
+            span,
+            at,
+            input: None,
+            kind,
+        };
+        recorder.evaluations.insert(span, (fact, owner));
+    }
+
     /// Record the same ordering decision that lowers this call. The
     /// declared signature alone cannot say how a callback was supplied.
     #[inline(never)]
@@ -1386,6 +1550,7 @@ impl Checker<'_> {
         let list = matches!(ty.unfold(), Ty::List(_) | Ty::Tuple(_));
         let kind = EvaluationKind::Try {
             ordered,
+            guard: false,
             fallible,
             list,
         };

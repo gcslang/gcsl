@@ -1180,6 +1180,13 @@ impl Checker<'_> {
                         && (ordered || guard)
                     {
                         purposeful = true;
+                        if guard
+                            && !ordered
+                            && self.recorder.is_some()
+                            && let Some(expr) = stmt.expr()
+                        {
+                            self.note_guard_evaluation(&expr, never);
+                        }
                         // One that is a step already, an ordered call, is
                         // not made one again.
                         if !crate::steps::is_step(self, typed.node) {
