@@ -899,6 +899,39 @@ fn deep_merges_check_a_shared_pair_once_including_a_bad_replacement() {
 }
 
 #[test]
+fn merge_checks_each_alias_application_once_on_both_sides() {
+    use std::fmt::Write;
+    let mut defs = String::from("type A0<T> = { jobs: T }\n");
+    for i in 1..=9 {
+        writeln!(defs, "type A{i}<T> = A{prev}<T> | A{prev}<T>", prev = i - 1).unwrap();
+    }
+    let source = format!(
+        "{defs}
+fn f(x: A9<Int>) {{ [x.merge(x), x.mergeDeep(x), {{ config = x }}.mergeDeep({{ config = x }})] }}
+f({{ jobs = 1 }})"
+    );
+    assert_eq!(
+        value(&source),
+        "[{ jobs = 1 }, { jobs = 1 }, { config = { jobs = 1 } }]"
+    );
+
+    for types in ["A0<Int> | A0<Int>", "A0<String> | A0<Int> | A0<Int>"] {
+        let bad = format!(
+            r#"{defs}
+fn f(x: {types}) {{ {{ config = x }}.mergeDeep({{ config = {{ jobs = "bad" }} }}) }}
+let _unused = f
+1"#
+        );
+        let error = failure(&bad);
+        assert_eq!(error.matches("error:").count(), 1, "{error}");
+        assert!(
+            error.contains("could replace `jobs` in `config`"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn deep_replacements_fit_each_object_they_can_change() {
     // The result as a whole fits the second arm. Replacing the first
     // arm's integer is still a type error.

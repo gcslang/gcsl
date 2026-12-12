@@ -378,19 +378,21 @@ pub(crate) struct Unfit {
 
 /// The object types a value of type `ty` is, as `merge` sees them: a type
 /// parameter as a spread of itself, which keeps every field its value has.
-fn merge_members(ty: &Ty) -> Option<Vec<ObjectTy>> {
+/// The result is a simplified union. Repeating an alias on either side
+/// would only produce the same rows and the same diagnostics again.
+fn merge_members(ty: &Ty) -> Option<Vec<Arc<ObjectTy>>> {
     let mut found = Vec::new();
-    for member in ty.unfold().members().iter() {
-        match member.unfold() {
+    for member in ty.test_members().iter() {
+        match member {
             Ty::Var(var) if var.bound().operational().is_object() => {
-                found.push(ObjectTy::spreading(vec![member.clone()], Vec::new()));
+                found.push(Arc::new(ObjectTy::spreading(
+                    vec![member.clone()],
+                    Vec::new(),
+                )));
             }
             Ty::Never | Ty::Error => {}
-            other => {
-                for object in object_members(other)? {
-                    found.push((*object).clone());
-                }
-            }
+            Ty::Object(object) => found.push(object.clone()),
+            other => found.extend(object_members(other)?),
         }
     }
     Some(found)
@@ -578,8 +580,8 @@ impl Merge<'_> {
         let start = self.unfit.len();
         self.active.push(pair);
         let mut made = Vec::new();
-        let mine = own.members();
-        let theirs = value.members();
+        let mine = own.test_members();
+        let theirs = value.test_members();
         for given in theirs.iter() {
             let Ty::Object(given_object) = given.unfold() else {
                 made.push(given.clone());
@@ -594,7 +596,10 @@ impl Merge<'_> {
         }
         self.active.pop();
         let result = Ty::union(made);
-        if mine.len() > 1 || theirs.len() > 1 {
+        // The wording depends on the written alternatives, even if we
+        // already checked a repeated one above.
+        if self.unfit.len() > start && (own.has_multiple_members() || value.has_multiple_members())
+        {
             for error in &mut self.unfit[start..] {
                 error.certain = false;
             }
