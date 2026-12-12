@@ -1151,12 +1151,19 @@ mod tests {
         ] {
             let source = rows(value.clone());
             let separate = rows(value);
+            let tuple = Ty::Tuple(source.members().into());
+            let list = Ty::List(Arc::new(source.clone()));
+            let separate_list = Ty::List(Arc::new(separate.clone()));
             assert!(objects::same_plain_rows(&source, &source));
             assert!(!objects::same_plain_rows(&source, &separate));
+            assert!(objects::same_plain_rows(&tuple, &list));
+            assert!(!objects::same_plain_rows(&tuple, &separate_list));
             // Separately constructed records take the ordinary path.
             for strip in [false, true] {
                 assert!(checker.coercion(&source, &separate, strip).is_none());
                 assert!(checker.coercion(&source, &source, strip).is_none());
+                assert!(checker.coercion(&tuple, &list, strip).is_none());
+                assert!(checker.coercion(&tuple, &separate_list, strip).is_none());
             }
         }
         for value in [
@@ -1168,6 +1175,11 @@ mod tests {
         ] {
             let source = rows(value);
             assert!(!objects::same_plain_rows(&source, &source));
+            let tuple = Ty::Tuple(source.members().into());
+            assert!(!objects::same_plain_rows(
+                &tuple,
+                &Ty::List(Arc::new(source))
+            ));
         }
     }
 

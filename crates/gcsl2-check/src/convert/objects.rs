@@ -66,7 +66,14 @@ pub(super) fn same_plain_rows(source: &Ty, target: &Ty) -> bool {
         }
     }
 
-    let (Ty::Union(inputs), Ty::Union(rows)) = (source, target) else {
+    // For a List<T> parameter the tuple supplies the alternatives
+    // directly, before the item types have been joined.
+    let (inputs, target) = match (source, target) {
+        (Ty::Union(inputs), _) => (inputs, target),
+        (Ty::Tuple(items), Ty::List(element)) => (items, element.as_ref()),
+        _ => return false,
+    };
+    let Ty::Union(rows) = target else {
         return false;
     };
     let Some(Ty::Object(first)) = rows.first() else {
