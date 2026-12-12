@@ -16,7 +16,7 @@ use crate::error::{ErrorKind, EvalError, Sequence};
 use crate::int::Int;
 use crate::ir::{Coercion, NodeId, NodeKind, Program};
 use crate::lazy::Lazy;
-use crate::rest::{Making, Step, calling_fails};
+use crate::rest::{JoinTail, Making, Step, calling_fails};
 use crate::value::{Cursor, Function, List, Next, PreviousWindow, Range, Value};
 
 /// A comparison of two lists whose lengths are being found, before their
@@ -327,34 +327,31 @@ impl Machine<'_> {
     pub(super) fn joined(
         &self,
         rest: Option<Lazy>,
-        then: &[List],
+        then: &JoinTail,
         span: gcsl2_diagnostics::Span,
     ) -> Option<Lazy> {
-        match (rest, then) {
-            (rest, []) => rest,
-            (None, [only]) => Some(Lazy::done(Value::List(only.clone()))),
-            (None, [first, others @ ..]) => {
-                let fails = then
-                    .iter()
-                    .any(|list| list.rest().is_some_and(Lazy::may_fail));
+        match (rest, then.split_first()) {
+            (rest, None) => rest,
+            (None, Some((only, _))) if then.len() == 1 => {
+                Some(Lazy::done(Value::List(only.clone())))
+            }
+            (None, Some((first, others))) => {
+                let fails = then.may_fail();
                 Some(self.next_rest(
                     Step::Join {
                         first: Lazy::done(Value::List(first.clone())),
-                        then: others.into(),
+                        then: others.clone(),
                     },
                     span,
                     fails,
                 ))
             }
-            (Some(rest), then) => {
-                let fails = rest.may_fail()
-                    || then
-                        .iter()
-                        .any(|list| list.rest().is_some_and(Lazy::may_fail));
+            (Some(rest), Some(_)) => {
+                let fails = rest.may_fail() || then.may_fail();
                 Some(self.next_rest(
                     Step::Join {
                         first: rest,
-                        then: then.into(),
+                        then: then.clone(),
                     },
                     span,
                     fails,
@@ -570,7 +567,8 @@ impl Machine<'_> {
         match left.appended(right) {
             Some(list) => list,
             None => {
-                let rest = self.joined(left.rest().cloned(), std::slice::from_ref(right), span);
+                let then = JoinTail::new(std::iter::once(right.clone()));
+                let rest = self.joined(left.rest().cloned(), &then, span);
                 left.known_from(0, rest)
             }
         }
@@ -938,7 +936,7 @@ pub(super) fn joined_parts(
             Some(known) => items.extend_from_slice(known),
             None => {
                 items.extend_from_slice(part.known());
-                let then: Vec<List> = parts.collect();
+                let then = JoinTail::new(parts);
                 let rest = machine.joined(part.rest().cloned(), &then, span);
                 return List::with_rest(items, rest);
             }

@@ -703,7 +703,7 @@ impl ValueIdentities {
                 recipe.hash.write(b"j");
                 recipe.input(first);
                 recipe.count(then.len());
-                for list in then {
+                for list in then.iter() {
                     recipe.list(list);
                 }
             }

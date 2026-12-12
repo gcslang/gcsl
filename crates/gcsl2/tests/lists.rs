@@ -658,6 +658,34 @@ fn a_filter_that_keeps_every_item_of_a_long_list_takes_time_in_proportion() {
 }
 
 #[test]
+fn shared_spread_suffixes_keep_the_order_and_failure_of_the_original_lists() {
+    let text = numbers(64)
+        + "
+let a = xs.filter(x => x >= 0)
+let b = xs.filter(x => if x == 32 { throw \"late spread\" } else { x >= 0 })
+let ys = [...a, -1, ...a, ...b, ...a, ...b]
+";
+    let head = text.clone() + "[ys[0], ys[63], ys[64], ys[65], ys[129], ys[160]]";
+    assert_eq!(counted(&head), ("[0, 63, -1, 0, 0, 31]".into(), 96));
+    assert!(failure(&(text + "ys[161]")).contains("late spread"));
+}
+
+#[test]
+fn shared_spread_suffixes_give_the_same_slots_as_pairwise_joins() {
+    let program = load(
+        "let xs = (0..128).toList().filter(x => x % 2 == 0)
+let ys = xs.map(x => x + 1)
+joined = [...xs, ...ys, ...ys, ...xs]
+copy = xs + ys + ys + xs",
+    );
+    let fields = fields(&program);
+    assert_eq!(
+        fields[0].contents_identity().unwrap(),
+        fields[1].contents_identity().unwrap()
+    );
+}
+
+#[test]
 fn a_long_chain_of_lazy_lists_is_computed_and_dropped_without_recursing() {
     let text = numbers(10)
         + "let mut ys = xs\nfor _ in 0..20000 { ys := ys.filter(x => x > 0) }\n[ys.first(), ys.len()]";

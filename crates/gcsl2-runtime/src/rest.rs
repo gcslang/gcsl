@@ -27,6 +27,9 @@ use crate::ir::{Coercion, Program};
 use crate::lazy::Lazy;
 use crate::value::{Function, List, PreviousWindow, Value};
 
+mod joins;
+pub(crate) use joins::JoinTail;
+
 /// How a rest is computed, and the code it is reported at.
 #[derive(Clone)]
 pub(crate) struct Making {
@@ -47,7 +50,7 @@ pub(crate) enum Step {
         test: Function,
     },
     /// The items of the list `first` gives, then those of each of `then`.
-    Join { first: Lazy, then: Box<[List]> },
+    Join { first: Lazy, then: JoinTail },
     /// The items of `source` from `from`, after skipping `skip`, and at
     /// most `take` of them.
     Window {
@@ -110,12 +113,7 @@ impl Step {
             Step::Filter { source, .. }
             | Step::Window { source, .. }
             | Step::Chunks { source, .. } => source.held_depth(),
-            Step::Join { first, then } => then
-                .iter()
-                .map(List::held_depth)
-                .max()
-                .unwrap_or(0)
-                .max(first.depth()),
+            Step::Join { first, then } => then.held_depth().max(first.depth()),
         };
         let captured = function.map_or(0, |function| {
             function
@@ -143,9 +141,7 @@ impl Step {
             | Step::Chunks { source, .. } => list(source),
             Step::Join { first, then } => {
                 let mut taken = vec![lazy(first)];
-                for part in then.iter_mut() {
-                    taken.extend(list(part));
-                }
+                then.take_inputs(&mut taken);
                 taken
             }
         }
