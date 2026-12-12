@@ -543,21 +543,9 @@ impl Checker<'_> {
                 (Some(bound), _) => {
                     self.resolve_trait(bound, None);
                     traits_declared.push(bound.clone());
-                    Some(bound.clone())
+                    Some(Arc::new(NamedTy::new(bound.clone(), Vec::new())))
                 }
-                (None, Ty::Named(named))
-                    if named.def.is_trait()
-                        && !named.args.is_empty()
-                        && matches!(def.kind, DefKind::Enum { .. }) =>
-                {
-                    self.report(Diagnostic::error(
-                        "an enum cannot be bounded by a trait with type parameters yet",
-                        span,
-                    ));
-                    def.set_target(Ty::Error);
-                    continue;
-                }
-                (None, Ty::Named(named)) if named.def.is_trait() => Some(named.def.clone()),
+                (None, Ty::Named(named)) if named.def.is_trait() => Some(named.clone()),
                 _ => None,
             };
             if let (Some(bound), DefKind::Enum { .. }) = (bound_trait, &def.kind) {

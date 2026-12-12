@@ -1,9 +1,0 @@
----
-source: crates/gcsl2/tests/traits.rs
-expression: "failure(\"type Source<Item> = trait { fn first(): Item }\\ntype E = enum Source<Int>\\n1\")"
----
-error: an enum cannot be bounded by a trait with type parameters yet
-  ╭▸ input:2:6
-  │
-2 │ type E = enum Source<Int>
-  ╰╴     ━

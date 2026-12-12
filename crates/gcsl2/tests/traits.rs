@@ -351,6 +351,67 @@ x",
 }
 
 #[test]
+fn enums_keep_their_trait_bounds_type_arguments() {
+    let source = "type Source<Item> = trait {
+    fn first(): Item
+    fn both(): List<Item> { [this.first(), this.first()] }
+}
+type E = enum Source<Int>
+type E::A = Int
+type E::B = Int
+impl E for E::A { fn first(): Int { 1 } }
+impl Source<Int> for E::B { fn first(): Int { 2 } }
+";
+    values(&[
+        (
+            &format!(
+                "{source}let a: E = E::A{{ 1 }}\nlet b: E = E::B{{ 2 }}\n[typeof a.first(), a.first(), b.both(), E.first(b)]"
+            ),
+            "[Int, 1, [2, 2], 2]",
+        ),
+        (
+            &format!(
+                "{source}fn read(x: Source<Int>): Int {{ x.first() }}\nlet a: E = E::A{{ 1 }}\nread(a)"
+            ),
+            "1",
+        ),
+        (
+            "type Echo<Item> = trait { fn echo(item: Item): Item { item } }
+type E = enum implicit Echo<Int>
+let x: E = E::A{ n = 1 }
+[typeof x.echo(1), x.echo(2)]",
+            "[Int, 2]",
+        ),
+        (
+            "type Source<Item> = trait { fn first(): Item }
+type E = enum Source<Int | String>
+type E::A = Int
+impl Source<Int> for E::A { fn first(): Int { 1 } }
+let x: E = E::A{ 0 }
+[typeof x.first(), x.first()]",
+            "[Int | String, 1]",
+        ),
+    ]);
+    let message = failure(
+        r#"type Source<Item> = trait { fn first(): Item }
+type E = enum Source<Int>
+type E::A = Int
+impl Source<String> for E::A { fn first(): String { "oops" } }
+1"#,
+    );
+    assert!(message.contains("must implement `E`"), "{message}");
+    assert!(message.contains("fn first(): Int"), "{message}");
+    let message = failure(
+        "type Source<Item> = trait { fn first(): Item }
+type E = enum Source<Int>
+type E::A = String
+impl<T> Source<T> for T { fn first(): T { this } }
+1",
+    );
+    assert!(message.contains("must implement `E`"), "{message}");
+}
+
+#[test]
 fn the_prelude() {
     values(&[
         // `ToString` for strings, numbers and booleans.
@@ -1493,7 +1554,6 @@ failures! {
     trait_used_without_its_arguments: "type Source<Item> = trait { fn first(): Item }\nfn f(s: Source): Int { 1 }\n1",
     overloaded_method_read_without_a_call: "type Sink<Item> = trait { fn put(item: Item): Int }\ntype Box = distinct Int\nimpl Sink<Int> for Box { fn put(item: Int): Int { item } }\nimpl Sink<String> for Box { fn put(_item: String): Int { 0 } }\nlet f = Box{ 1 }.put\n1",
     overloaded_method_given_what_none_takes: "type Sink<Item> = trait { fn put(item: Item): Int }\ntype Box = distinct Int\nimpl Sink<Int> for Box { fn put(item: Int): Int { item } }\nimpl Sink<String> for Box { fn put(_item: String): Int { 0 } }\nBox{ 1 }.put(true)",
-    enum_bounded_by_a_trait_with_type_parameters: "type Source<Item> = trait { fn first(): Item }\ntype E = enum Source<Int>\n1",
     traits_with_type_parameters_whose_impls_are_for_each_other: "type A<T> = trait { fn a(): T }\ntype B<T> = trait { fn b(): T }\nimpl<T> A<T> for B<T> { fn a(): T { this.b() } }\nimpl<T> B<T> for A<T> { fn b(): T { this.a() } }\nfn f(x: A<Int>): Int { x.a() }\nf(1)",
     impl_for_a_type_that_refers_to_its_trait_with_growing_arguments: "type A<T> = trait { fn a(): T }\nimpl<T> A<T> for { next: A<List<T>>? } { fn a(): T { this.a() } }\nfn f(x: A<Int>): Int { x.a() }\nf({ next = none })",
     trait_member_of_the_wrong_type_given_the_impls_arguments: "type Source<Item> = trait { fn first(): Item }\nimpl Source<Int> for Bool { fn first(): String { \"\" } }\n1",

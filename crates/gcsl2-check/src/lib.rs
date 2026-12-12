@@ -636,7 +636,7 @@ pub struct Declared {
     methods: layered::Fixed<HashMap<Arc<str>, Vec<traits::Candidate>>>,
     method_index: layered::Fixed<HashMap<Arc<str>, traits::MethodIndex>>,
     statics: layered::Fixed<HashMap<Arc<str>, Vec<usize>>>,
-    enum_traits: layered::Fixed<HashMap<ty::DeclId, Arc<ty::TypeDef>>>,
+    enum_traits: layered::Fixed<HashMap<ty::DeclId, Arc<ty::NamedTy>>>,
     prelude: layered::Fixed<traits::Prelude>,
     file_scope: usize,
     root_depth: usize,
@@ -3028,7 +3028,7 @@ pub(crate) struct Checker<'a> {
     static_values: HashMap<BindingId, Option<traits::StaticComputed>>,
     /// The trait each enum bounded by one is bounded by, by the enum's
     /// identity.
-    enum_traits: layered::Fixed<HashMap<ty::DeclId, std::sync::Arc<ty::TypeDef>>>,
+    enum_traits: layered::Fixed<HashMap<ty::DeclId, std::sync::Arc<ty::NamedTy>>>,
     /// Whether every `impl` is known, and so what each trait means.
     traits_ready: bool,
     /// The members of enums declared before that, to check then.

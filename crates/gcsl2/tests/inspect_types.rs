@@ -21,6 +21,19 @@ fn check(source: &str, expected: &str) {
 }
 
 #[test]
+fn a_bounded_enum_and_its_members_implement_the_applied_trait() {
+    check(
+        "type Source<T> = trait { fn first(): T }
+type E = enum Source<Int>
+type E::A = Int
+impl E for E::A { fn first(): Int { 1 } }
+[inspect.implements(E, Source<Int>), inspect.implements(E::A, Source<Int>),
+ inspect.implements(E, Source<String>), inspect.implements(E::A, Source<String>)]",
+        "[true, true, false, false]",
+    );
+}
+
+#[test]
 fn named_fields_substitute_parameters_and_keep_declaration_order() {
     check(
         "type Pair<T> = { z: T; a: List<T>; [3]: Int }

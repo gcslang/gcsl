@@ -909,33 +909,32 @@ impl Checker<'_> {
 
     /// The trait a name in an `impl`'s trait position stands for: a trait,
     /// or an enum whose bound is one, which means that trait.
-    fn trait_of(&self, ty: &Ty) -> Option<Arc<TypeDef>> {
+    fn trait_of(&self, ty: &Ty) -> Option<Arc<NamedTy>> {
         let Ty::Named(named) = ty else {
             return None;
         };
         if named.def.is_trait() {
-            return Some(named.def.clone());
+            return Some(named.clone());
         }
         self.enum_traits.get(named.def.id()).cloned()
     }
 
-    /// Records that `family`, an enum, is bounded by `trait_def`: each
+    /// Records that `family`, an enum, is bounded by `bound`: each
     /// member must implement it, and one with no `impl` of its own takes
     /// its default methods.
     pub(crate) fn bound_enum_by_trait(
         &mut self,
         family: &Arc<TypeDef>,
-        trait_def: Arc<TypeDef>,
+        bound: Arc<NamedTy>,
         span: Span,
     ) {
-        self.enum_traits
-            .insert(family.id().clone(), trait_def.clone());
+        self.enum_traits.insert(family.id().clone(), bound.clone());
         let ty = Ty::Named(Arc::new(NamedTy::new(family.clone(), Vec::new())));
         let this = self.type_var_at(span, Role::BoundThis, "This");
         this.set_bound(ty.clone());
         self.impls.push(ImplInfo {
-            trait_def: Some(trait_def),
-            trait_args: Vec::new(),
+            trait_def: Some(bound.def.clone()),
+            trait_args: bound.args.clone(),
             bounded: ty.clone(),
             ty,
             vars: Vec::new(),
@@ -1085,13 +1084,9 @@ impl Checker<'_> {
                     return;
                 };
                 match self.trait_of(&ty) {
-                    Some(def) => {
-                        if let Ty::Named(named) = &ty
-                            && named.def.id() == def.id()
-                        {
-                            trait_args = named.args.clone();
-                        }
-                        Some(def)
+                    Some(bound) => {
+                        trait_args = bound.args.clone();
+                        Some(bound.def.clone())
                     }
                     None => {
                         let at = self.span(written.syntax());
@@ -1625,10 +1620,10 @@ impl Checker<'_> {
         payload: &Ty,
         span: Span,
     ) {
-        let Some(trait_def) = self.enum_traits.get(family.id()).cloned() else {
+        let Some(bound) = self.enum_traits.get(family.id()) else {
             return;
         };
-        let names: Vec<Arc<str>> = self.traits[trait_def.id()]
+        let names: Vec<Arc<str>> = self.traits[bound.def.id()]
             .members
             .iter()
             .map(|member| member.name.clone())
@@ -1907,8 +1902,8 @@ impl Checker<'_> {
     /// The first method, if any, of the trait `family`, an enum, is bounded
     /// by, that has no default.
     pub(crate) fn required_without_default(&self, family: &TypeDef) -> Option<Arc<str>> {
-        let trait_def = self.enum_traits.get(family.id())?;
-        self.traits[trait_def.id()]
+        let bound = self.enum_traits.get(family.id())?;
+        self.traits[bound.def.id()]
             .members
             .iter()
             .find(|member| member.default.is_none())
@@ -1936,7 +1931,7 @@ impl Checker<'_> {
             def.id()
         } else {
             match self.enum_traits.get(def.id()) {
-                Some(bound) if decl.trait_members().is_some() => bound.id(),
+                Some(bound) if decl.trait_members().is_some() => bound.def.id(),
                 _ => return,
             }
         };
@@ -1962,42 +1957,59 @@ impl Checker<'_> {
         let Some(family) = member.family() else {
             return;
         };
-        let Some(trait_def) = self.enum_traits.get(family.id()).cloned() else {
+        let Some(bound) = self.enum_traits.get(family.id()).cloned() else {
             return;
         };
         let ty = Ty::Named(Arc::new(NamedTy::new(member.clone(), Vec::new())));
         self.warn_fields_hiding_trait_members(family, &shown_name(&member.name), &ty, span);
-        let required: Vec<(Arc<str>, String)> = self.traits[trait_def.id()]
-            .members
-            .iter()
-            .filter(|member| member.default.is_none())
-            .map(|member| {
-                (
-                    member.name.clone(),
-                    self.fn_def(&member.syntax).syntax().text().to_string(),
-                )
-            })
-            .collect();
-        if required.is_empty() {
+        let members = &self.traits[bound.def.id()].members;
+        if members.iter().all(|member| member.default.is_some()) {
             return;
         }
+        let variance = bound.def.variance();
         let implemented = self.impls.iter().any(|info| {
             info.kind.is_written()
                 && info
                     .trait_def
                     .as_ref()
-                    .is_some_and(|def| def.id() == trait_def.id())
-                && ty.fits(&info.bounded)
+                    .is_some_and(|def| def.id() == bound.def.id())
+                && receiver_for_use(info, &bound.args, &variance)
+                    .is_some_and(|receiver| ty.fits(&receiver))
         });
         if implemented {
             return;
         }
         let shown = shown_name(&member.name);
         let family_shown = shown_name(&family.name);
-        let names: Vec<String> = required.iter().map(|(name, _)| quoted(name)).collect();
-        let stubs: String = required
+        // Only build the proposed stubs on an error. The implementation
+        // is written outside the trait, so use its actual type arguments.
+        let args = bound
+            .def
+            .params
             .iter()
-            .map(|(_, signature)| format!("    {signature} {{\n    }}\n"))
+            .zip(&bound.args)
+            .map(|(param, arg)| (param.id().clone(), arg.clone()))
+            .collect::<HashMap<_, _>>();
+        let required = members.iter().filter(|member| member.default.is_none());
+        let names: Vec<String> = required
+            .clone()
+            .map(|member| quoted(&member.name))
+            .collect();
+        let stubs: String = required
+            .map(|member| {
+                let signature = if !args.is_empty()
+                    && let Some(ty) = &member.ty
+                {
+                    format!(
+                        "fn {}{}",
+                        name::display(&member.name),
+                        substitute_fn(ty, &args)
+                    )
+                } else {
+                    self.fn_def(&member.syntax).syntax().text().to_string()
+                };
+                format!("    {signature} {{\n    }}\n")
+            })
             .collect();
         let at = Span::new(span.file, TextRange::empty(self.statement_end(span)));
         self.report(
@@ -2486,14 +2498,12 @@ impl Checker<'_> {
         let Ty::Named(named) = member else {
             return false;
         };
-        self.enum_traits
-            .get(named.def.id())
-            .is_some_and(|trait_def| {
-                self.traits[trait_def.id()]
-                    .members
-                    .iter()
-                    .any(|member| &*member.name == name)
-            })
+        self.enum_traits.get(named.def.id()).is_some_and(|bound| {
+            self.traits[bound.def.id()]
+                .members
+                .iter()
+                .any(|member| &*member.name == name)
+        })
     }
 
     /// The most specific of `candidates`, which all apply to one value:
@@ -3487,16 +3497,11 @@ impl Checker<'_> {
         loop {
             match &bound {
                 Ty::Var(var) => bound = var.bound(),
-                Ty::Named(named) if named.def.is_trait() => {
-                    return Some((named.def.clone(), named.args.clone()));
-                }
-                Ty::Named(named) => {
+                _ => {
                     return self
-                        .enum_traits
-                        .get(named.def.id())
-                        .map(|def| (def.clone(), Vec::new()));
+                        .trait_of(&bound)
+                        .map(|ty| (ty.def.clone(), ty.args.clone()));
                 }
-                _ => return None,
             }
         }
     }
@@ -5651,19 +5656,22 @@ fn inside_nominal(inner: &Ty, outer: &Ty) -> bool {
 /// trait given `args`, used as `variance` says, means: always, for a trait
 /// without type parameters.
 fn applies_to_use(info: &ImplInfo, args: &[Ty], variance: &[Variance]) -> bool {
-    let Some(owner) = &info.trait_def else {
-        return true;
-    };
+    args.is_empty() || receiver_for_use(info, args, variance).is_some()
+}
+
+/// The receiver this `impl` covers for one particular use of its trait.
+/// For example, `impl<T> Source<T> for T` covers only `Int` when checking
+/// whether an enum member implements `Source<Int>`.
+fn receiver_for_use(info: &ImplInfo, args: &[Ty], variance: &[Variance]) -> Option<Ty> {
     if args.is_empty() || info.trait_args.len() != args.len() {
-        return true;
+        return Some(info.bounded.clone());
     }
     Head {
         vars: info.vars.clone(),
         args: info.trait_args.clone(),
         ty: info.ty.clone(),
     }
-    .kept(owner.id(), args, variance)
-    .is_some()
+    .kept(info.trait_def.as_ref()?.id(), args, variance)
 }
 
 /// The method takes this parameter as an argument, directly or through
