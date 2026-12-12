@@ -108,6 +108,7 @@ impl Machine<'_> {
         if rest {
             inputs.push(Some(Lazy::done(Value::List(List::new(tail)))));
         }
+        let ordinary_inputs = inputs.len();
         for param in &shape.params {
             if param.call_only {
                 inputs.push(Some(Lazy::done(Value::object(std::iter::empty::<(
@@ -121,6 +122,12 @@ impl Machine<'_> {
                 place,
                 "the arguments do not supply the callable's inputs",
             ));
+        }
+        if inputs.len() > ordinary_inputs {
+            // Like a call written in GCSL, a host call gets field zero.
+            // The other fields are states for call-only parameters, and
+            // a host has no GCSL bindings to update from them.
+            self.tasks.push(Task::GetField(0));
         }
         goals.reverse();
         self.tasks.push(Task::StartHostCall(Box::new(HostCall {

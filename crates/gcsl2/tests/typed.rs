@@ -432,6 +432,66 @@ fn constructing_distinct_and_error_values_checks_the_payload_and_seal() {
     );
 }
 
+fn callback_pair(source: &str) -> (Program, Callable, gcsl2::Handle) {
+    let p = program(load(Bindings::new(), source));
+    let root = drive(p.test_request(Want::Look(p.root()))).unwrap();
+    let Some(View::Object(fields)) = root.view() else {
+        panic!("expected an object with run and arg")
+    };
+    let field = |name| {
+        fields
+            .iter()
+            .find(|(key, _)| key.is(name))
+            .unwrap()
+            .1
+            .clone()
+    };
+    let function = drive(p.test_request(Want::Look(field("run")))).unwrap();
+    let Some(View::Callable(function)) = function.view() else {
+        panic!("expected a callable")
+    };
+    (p, function, field("arg"))
+}
+
+#[test]
+fn host_calls_see_the_result_without_hidden_callback_state() {
+    let (p, callable, arg) = callback_pair(
+        "type Callback<T> = (): T
+         fn apply(f: Callback<Int>, other: Callback<Int> = () => 4): Int { f() + other() }
+         { run = apply; arg = () => 9 }",
+    );
+    for (args, expected) in [(vec![arg.clone()], 13), (vec![arg.clone(), arg], 18)] {
+        let result = drive(p.test_request(Want::Call {
+            callable: callable.clone(),
+            args,
+        }))
+        .unwrap();
+        assert_eq!(i64::from_gcsl(&result).unwrap(), expected);
+    }
+}
+
+#[test]
+fn projecting_a_host_call_keeps_the_failure_and_only_looks_one_level_deep() {
+    for (ty, body, lazy) in [("Int", "f()", false), ("[Int]", "[f()]", true)] {
+        let (p, callable, arg) = callback_pair(&format!(
+            "fn apply(f: (): Int): {ty} {{ {body} }}
+             {{ run = apply; arg = () => throw \"callback\" }}"
+        ));
+        let result = drive(p.test_request(Want::Call {
+            callable,
+            args: vec![arg],
+        }));
+        let failure = if lazy {
+            let list = result.unwrap();
+            assert!(matches!(list.view(), Some(View::List(_))));
+            drive(p.test_request(Want::Complete(list))).unwrap_err()
+        } else {
+            result.unwrap_err()
+        };
+        assert_eq!(failure.diagnostic.message, "callback");
+    }
+}
+
 #[test]
 fn a_host_can_call_a_callable_with_arguments_including_rest_arguments() {
     let program = program(load(
@@ -549,7 +609,7 @@ fn a_deferred_method_keeps_its_receiver_offset_and_each_calls_own_scope() {
         "type Callback = (): Int
          type Job = distinct Int
          impl Job {
-             extern fn schedule(n: Int, first: Callback, escaping later: (): Int): Int
+             extern fn schedule(n: Int, first: Callback, escaping later: Callback): Int
          }
          [Job{ 4 }.schedule(1, () => 3, () => 9),
           Job{ 4 }.schedule(2, () => 5, () => 11)]",
