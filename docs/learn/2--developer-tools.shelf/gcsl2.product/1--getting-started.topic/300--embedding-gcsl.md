@@ -5,6 +5,8 @@ description: Load a program in a Rust host, bind its operations, and
   request the values your application needs.
 related:
   - gcsl2/language/extern-declarations
+  - gcsl2/language/kinds
+  - gcsl2/language/properties
   - gcsl2/language/when-values-are-computed
   - gcsl2/language/imports-and-exports
 ---
@@ -201,6 +203,72 @@ on from the failed call instead, as the program would have, so it never
 waits for a call you skip.
 Once a `catch` handles the failure, calls issued during recovery can run
 even if the host already reported another failure for an overtaken call.
+
+## Find a test and run it
+
+A test runner can list the [definitions of a kind](~gcsl2/language/kinds)
+before deciding which tests to run. `Program::definitions()` gives one
+entry for each top-level declaration written with a kind, such as
+`test boots()`. Reading the entries performs no host operations. Calling
+one runs its kind, which decides what to do with the body.
+
+This runner reads a test's timeout, then asks to run it. With
+`Bindings::nothing()`, the request stops at the call to `boot`.
+
+```rust
+use std::sync::Arc;
+
+use gcsl2::{Bindings, Load, MemoryHost, Options, Program, Sequential, Stop, Want};
+
+let loaded = Program::load_text(
+    Load {
+        files: Arc::new(MemoryHost::new()),
+        options: Options::new(),
+        module_name: Some("suite"),
+        jobs: &Sequential,
+        bindings: Bindings::nothing(),
+    },
+    "tests.gcsls",
+    r#"
+property timeout(seconds: Int)
+defkind test<R>(_name: String, body: () -> R) -> R { body() }
+extern fn boot() -> Bool
+#[timeout(30)] test boots() { boot() }
+"#,
+);
+let program = loaded.program.expect("a checked program");
+let entry = program.definitions()
+    .find(|e| &*e.kind_key == "suite:test" && &*e.definition.name == "boots")
+    .expect("the boot test");
+let (key, value) = &entry.definition.properties()[0];
+assert_eq!(&**key, "suite:timeout");
+assert_eq!(value.to_string(), "{ seconds = 30 }");
+
+let mut request = program.request(Want::Call {
+    callable: entry.callable,
+    args: vec![],
+});
+assert!(matches!(request.run(), Stop::Waiting(_)));
+```
+
+`kind_key` names the module that declared the kind, even when a test
+uses a kind imported from a library. It contains just the kind's name
+if that module has no name. For a keyed kind such as `Tool::C gcc()`,
+`kind_name` is `Tool` and `member` holds the runtime type of `Tool::C`.
+The definition's `place` points to its name. Its [properties](~gcsl2/language/properties)
+have their arguments as objects. A repeated property gives a list of
+those objects in source order.
+
+The listing covers the files merged into the loaded file's directory,
+or just the file if it stands alone. It includes declarations private
+to a file. Two such declarations can have the same name, so use their
+places to tell them apart. Ordinary functions, imports, re-exports and
+definitions inside objects don't add entries.
+
+To list a library or another loaded directory, pass its directory path
+to `Program::definitions_in`. This reads no new files. An unknown path
+gives an empty iterator. A standalone script contributes no entries to
+the directory that contains it.
 
 ## Run a callable from the host
 
