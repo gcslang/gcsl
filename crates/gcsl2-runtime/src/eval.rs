@@ -91,6 +91,7 @@
 //! and if one of them fails, that failure is the one caught, or the run's:
 //! the step was written first. An abort waits for nothing.
 
+mod explain;
 mod host;
 mod inspect;
 mod inspect_types;
@@ -462,6 +463,10 @@ enum Task {
     /// Take the function on the top of the value stack and call it, as
     /// call node `NodeId` asks.
     Call(NodeId),
+    /// Call a thunk and keep the operands it actually evaluated.
+    Explain(NodeId),
+    /// Pack the thunk's result with its parts and call-only state.
+    Explained(Box<explain::Report>),
     /// Return from a call, made at the span, to the code that made it.
     Return(Span),
 }
@@ -1609,6 +1614,11 @@ impl<'p> Machine<'p> {
             Task::MatchFrom(id, from, value) => self.match_from(id, from, value),
             Task::Fail(error) => return Err(*error),
             Task::Call(id) => self.call(id)?,
+            Task::Explain(id) => self.explain(id)?,
+            Task::Explained(report) => {
+                let result = self.pop();
+                self.values.push(report.finish(result));
+            }
             Task::Return(_) => {
                 self.envs.pop();
                 self.calls -= 1;
@@ -2295,6 +2305,16 @@ impl<'p> Machine<'p> {
         inputs: Vec<Option<Lazy>>,
         span: Span,
     ) -> Result<(), EvalError> {
+        self.enter_call(function, inputs, span, None)
+    }
+
+    fn enter_call(
+        &mut self,
+        function: &Function,
+        inputs: Vec<Option<Lazy>>,
+        span: Span,
+        explain: Option<Lazy>,
+    ) -> Result<(), EvalError> {
         if self.calls == MAX_CALL_DEPTH {
             return Err(EvalError::new(ErrorKind::CallTooDeep, span));
         }
@@ -2309,7 +2329,7 @@ impl<'p> Machine<'p> {
             self.context = Some(Activation::entering(outer.clone(), call));
             self.tasks.push(Task::Restore(outer));
         }
-        let (_, env) = run(
+        let (slots, env) = run(
             program,
             fragment,
             body_id,
@@ -2319,6 +2339,10 @@ impl<'p> Machine<'p> {
         );
         self.calls += 1;
         self.tasks.push(Task::Return(span));
+        if let Some(state) = explain {
+            let report = explain::Report::new(program, function, &slots, state);
+            self.tasks.push(Task::Explained(Box::new(report)));
+        }
         self.tasks.push(Task::Eval(
             body.entry_node().expect("a function's body has an entry"),
         ));
@@ -3145,6 +3169,10 @@ impl<'p> Machine<'p> {
                     self.tasks.push(Task::Complete);
                 }
                 self.tasks.push(Task::Eval(value));
+            }
+            NodeKind::BuiltinMany(crate::Builtin::InspectExplain, inputs) => {
+                self.tasks.push(Task::Explain(id));
+                self.tasks.push(Task::Eval(inputs[0]));
             }
             NodeKind::BuiltinMany(builtin, arguments) => {
                 self.tasks.push(Task::Apply(id));

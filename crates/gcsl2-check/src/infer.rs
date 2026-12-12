@@ -103,7 +103,17 @@ impl Checker<'_> {
                         lambdas.push(index);
                         continue;
                     }
+                    // Inference reads the argument first. Preserve the
+                    // permission that give() would have granted to pass
+                    // a call-only parameter on, but never to store it.
+                    let outer = self.call_only_ok;
+                    if is_call_only(param)
+                        && let Expr::Name(name) = unparenthesized(&value)
+                    {
+                        self.call_only_ok = Some(name.syntax().text_range());
+                    }
                     let typed = self.arg_value(arg, None);
+                    self.call_only_ok = outer;
                     unify(&param.ty, &typed.ty, vars, &mut found, at);
                     checked.push((value.syntax().text_range(), typed, param.ty.clone(), at));
                 }

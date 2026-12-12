@@ -304,6 +304,11 @@ primitives! {
     InspectArgs: "args"(RtType::AnyCallable) -> RtType::StringMap(Arc::new(Any)), &[], by_machine;
     /// The errors a call can throw.
     InspectThrows: "throws"(RtType::AnyCallable) -> type_arg(), &[], by_machine;
+    /// A thunk's value together with its source and the operands it used.
+    InspectExplain: "explain"(RtType::AnyCallable) -> record([
+        ("value", Any), ("text", StringType),
+        ("parts", list(record([("text", StringType), ("value", Any)]))),
+    ]), &[], by_machine;
     /// A property's declaration determines the result type.
     InspectProperty: "property"(RtType::AnyCallable, Any) -> Any, &[], by_machine;
     /// A type's declared name.

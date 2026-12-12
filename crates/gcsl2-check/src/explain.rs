@@ -12,18 +12,20 @@
 //! value each time, so this shows the values the condition saw. A part is
 //! checked again rather than shared with the condition so that what the
 //! condition narrows, as in `x != none and x > 0`, narrows it in the same
-//! way. `inspect.explain` can use the same parts once it exists.
+//! way. `inspect.explain` uses the same syntax but keeps the actual
+//! operands of the thunk, so even a host call happens just once.
 //!
 //! [`ReportNode`]: gcsl2_runtime::ir::ReportNode
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gcsl2_diagnostics::{Diagnostic, Span};
 use gcsl2_runtime::ir::{
-    FieldSource, ListNode, ListSource, NodeId, NodeKind, ObjectNode, ReportNode,
+    BodyId, FieldSource, ListNode, ListSource, NodeId, NodeKind, ObjectNode, ReportNode, Slot,
 };
 use gcsl2_runtime::{Shape, Value};
-use gcsl2_syntax::ast::{Arg, AssertExpr, CompareOp, Expr};
+use gcsl2_syntax::ast::{Arg, AssertExpr, CompareOp, Expr, Stmt};
 use gcsl2_syntax::{SyntaxKind, SyntaxNode};
 
 use crate::function::unparenthesized;
@@ -67,20 +69,98 @@ pub(crate) fn condition_parts(condition: &Expr) -> (Vec<Expr>, bool) {
         _ => Vec::new(),
     };
     let mut parts = operands.clone();
-    let mut seen: Vec<String> = operands
+    let mut seen: HashSet<String> = operands
         .iter()
         .map(|operand| operand.syntax().text().to_string())
         .collect();
     for operand in &operands {
         for name in names_in(operand.syntax()) {
             let text = name.syntax().text().to_string();
-            if !seen.contains(&text) {
-                seen.push(text);
+            if seen.insert(text) {
                 parts.push(name);
             }
         }
     }
     (parts, compares)
+}
+
+/// Parts in source order. A trial can forget the slots it found without
+/// reconstructing the syntax. The same source in another body (for
+/// instance another lambda specialization) cannot supply a part.
+pub(crate) struct Parts {
+    body: BodyId,
+    positions: HashMap<Span, usize>,
+    pub(crate) found: Vec<(usize, Span, Slot)>,
+}
+
+impl Checker<'_> {
+    /// Make the terms of a single expression available to an explanation.
+    /// Binding each term once makes explaining the result an observation
+    /// of the same call, including its lazy and short-circuited operands.
+    pub(crate) fn explainable(&mut self, expr: &Expr) -> (Typed, Span, Vec<(Span, Slot)>) {
+        let single = match expr {
+            Expr::Block(block) => {
+                let mut statements = block.statements();
+                match (statements.next(), statements.next()) {
+                    (Some(Stmt::Expr(stmt)), None) => stmt.expr(),
+                    _ => None,
+                }
+            }
+            _ => Some(expr.clone()),
+        };
+        let Some(single) = single else {
+            return (self.expr(expr), self.span(expr.syntax()), Vec::new());
+        };
+        let source = self.span(single.syntax());
+        let (parts, _) = condition_parts(&single);
+        if parts.is_empty() {
+            return (self.expr(expr), source, Vec::new());
+        }
+        let positions = parts
+            .iter()
+            .enumerate()
+            .map(|(index, part)| (self.span(part.syntax()), index))
+            .collect();
+        let outer = self.explaining.replace(Box::new(Parts {
+            body: self.builder.current_body(),
+            positions,
+            found: Vec::new(),
+        }));
+        let result = self.expr(expr);
+        let mut parts = std::mem::replace(&mut self.explaining, outer)
+            .expect("recording parts")
+            .found;
+        parts.sort_by_key(|(index, _, _)| *index);
+        parts.dedup_by_key(|(index, _, _)| *index);
+        (
+            result,
+            source,
+            parts
+                .into_iter()
+                .map(|(_, span, slot)| (span, slot))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn note_part(&mut self, expr: &Expr, typed: &mut Typed) {
+        let Some(node) = typed.node else { return };
+        let span = self.span(expr.syntax());
+        let Some(parts) = &mut self.explaining else {
+            return;
+        };
+        if parts.body != self.builder.current_body() || self.call_only_ok == Some(span.range) {
+            return;
+        }
+        let Some(&index) = parts.positions.get(&span) else {
+            return;
+        };
+        let slot = self.builder.slot(node);
+        parts.found.push((index, span, slot));
+        typed.node = Some(self.add(
+            NodeKind::Load(gcsl2_runtime::ir::SlotRef::local(slot)),
+            span,
+        ));
+    }
 }
 
 /// The names read as values in `node`, in order: not the names of fields
@@ -112,7 +192,8 @@ fn is_value_name(name: &SyntaxNode) -> bool {
     let first_child = parent.children().next().as_ref() == Some(name);
     match parent.kind() {
         // `object.field`: only the object.
-        SyntaxKind::FieldExpr | SyntaxKind::CallExpr | SyntaxKind::IsExpr => first_child,
+        SyntaxKind::FieldExpr | SyntaxKind::IsExpr => first_child,
+        SyntaxKind::CallExpr => false,
         SyntaxKind::UnionType
         | SyntaxKind::OptionalType
         | SyntaxKind::GenericType

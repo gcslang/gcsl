@@ -459,6 +459,7 @@ impl Trials {
 #[must_use = "keep or restore this trial before ending its enclosing trial"]
 pub(crate) struct Checkpoint {
     builder: gcsl2_runtime::ir::Checkpoint,
+    explained: usize,
     diagnostics: usize,
     bindings: usize,
     warned: crate::block::Warnings,
@@ -1393,6 +1394,10 @@ impl Checker<'_> {
         self.trials.depth += 1;
         Checkpoint {
             builder: self.builder.checkpoint(),
+            explained: self
+                .explaining
+                .as_ref()
+                .map_or(0, |parts| parts.found.len()),
             diagnostics: self.diagnostics.len(),
             bindings: self.scopes.bindings.len(),
             warned: self.scopes.warned(),
@@ -1427,6 +1432,9 @@ impl Checker<'_> {
         self.restore_units(checkpoint.units);
         self.pending_fields.truncate(checkpoint.pending_fields);
         self.builder.restore(checkpoint.builder);
+        if let Some(parts) = &mut self.explaining {
+            parts.found.truncate(checkpoint.explained);
+        }
         self.forget_diagnostics(checkpoint.diagnostics);
         if !self.constants.is_empty() {
             for index in checkpoint.bindings..self.scopes.bindings.len() {

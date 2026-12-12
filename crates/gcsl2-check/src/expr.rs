@@ -48,7 +48,10 @@ impl Checker<'_> {
         if !self.nest(cost, expr.syntax()) {
             return Typed::ERROR;
         }
-        let typed = self.expr_nested(expr);
+        let mut typed = self.expr_nested(expr);
+        if self.explaining.is_some() {
+            self.note_part(expr, &mut typed);
+        }
         // Only blocks and branches pass their guards on. An expression
         // used as an operand or a call argument need never be evaluated.
         if self.never_guards.any()

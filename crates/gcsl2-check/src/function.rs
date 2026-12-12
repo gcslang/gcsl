@@ -2198,6 +2198,8 @@ impl Checker<'_> {
         let builtin = spec.def.is_some_and(|id| {
             self.defs[id.0].provider == Some(crate::operation::Provider::Builtin)
         });
+        let mut source = self.span(spec.body.syntax());
+        let mut parts = Vec::new();
 
         let branch = self.branch(&[], |this| {
             let mut ok = true;
@@ -2328,7 +2330,10 @@ impl Checker<'_> {
                     Some(Pattern::Name(name)) => name.text().map(Arc::from),
                     _ => None,
                 };
-                if matches!(spec.body, BodySyntax::Kinded(_)) {
+                // A call-only argument lives only for the entry's call.
+                // It cannot be captured in the escaping thunk or stored
+                // in the object returned by inspect.args.
+                if matches!(spec.body, BodySyntax::Kinded(_)) && !call_only[index] {
                     // Even an unused, destructured argument contributes
                     // to the identity of the resulting thunk.
                     fixed.push((name.clone(), slot.slot));
@@ -2472,6 +2477,12 @@ impl Checker<'_> {
             this.flow.control = true;
             let mut value = match &spec.body {
                 BodySyntax::Block(block) => this.expr(&Expr::Block(block.clone())),
+                BodySyntax::Expr(expr) if params.is_empty() => {
+                    let (checked, text, operands) = this.explainable(expr);
+                    source = text;
+                    parts = operands;
+                    checked
+                }
                 BodySyntax::Expr(expr) => this.expr(expr),
                 BodySyntax::Assignment(assignment) => {
                     this.flow.control = false;
@@ -2671,7 +2682,12 @@ impl Checker<'_> {
                         Some(Provider::Invalid) | None => None,
                     };
                     call.map(|call| {
-                        if states == 0 {
+                        if states == 0
+                            || matches!(
+                                self.builder.kind(call),
+                                NodeKind::BuiltinMany(gcsl2_runtime::Builtin::InspectExplain, _)
+                            )
+                        {
                             return call;
                         }
                         let mut fields = vec![self.slot(call)];
@@ -2688,7 +2704,9 @@ impl Checker<'_> {
         if let Some(entry) = entry {
             self.builder.set_entry(body, entry);
             self.builder.set_shape(body, Arc::new(ty.shape()));
-            self.record_body_signature(body, &ty, !errors.params.is_empty());
+            let explanation = (self.modules.inspects() && ty.params.iter().all(|p| p.default))
+                .then(|| Box::new(gcsl2_runtime::ir::Explanation { source, parts }));
+            self.record_body_signature(body, &ty, !errors.params.is_empty(), explanation);
             if !self.standard_host_only() {
                 let params = ty
                     .params

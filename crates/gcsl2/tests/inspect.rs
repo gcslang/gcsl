@@ -8,13 +8,17 @@ use gcsl2::{
 };
 
 fn program(text: &str) -> Program {
+    with_bindings(text, Bindings::nothing())
+}
+
+fn with_bindings(text: &str, bindings: Bindings) -> Program {
     let loaded = Program::load_text(
         Load {
             files: Arc::new(MemoryHost::new()),
             options: Options::new(),
             module_name: Some("sample"),
             jobs: &Sequential,
-            bindings: Bindings::nothing(),
+            bindings,
         },
         "input.gcsls",
         &format!("import \"inspect\"\n{text}"),
@@ -236,6 +240,94 @@ type Error::Oops = {}
 fn bad(): Int { throw Error::Oops{} }
 [inspect.throws(ok) == Never, inspect.throws(call) == Error, inspect.throws(bad) == Error::Oops]"#;
     assert_eq!(value(text), "[true, true, true]");
+}
+
+#[test]
+fn explains_a_wrapped_argument_forwarded_through_a_function() {
+    let text = r#"fn check(t: Thunk<Bool>) { inspect.explain(t) }
+let n = 4
+let e = check(n + 1 == 9)
+[e.value, e.text, e.parts.map(p => [p.text, p.value])]"#;
+    assert_eq!(
+        value(text),
+        r#"[false, "n + 1 == 9", [["n + 1", 5], ["9", 9], ["n", 4]]]"#
+    );
+}
+
+#[test]
+fn explains_lambda_expressions_and_falls_back_to_the_written_body() {
+    let text = r#"fn answer(): Int { 42 }
+let f = () => 4 + 5
+let a = inspect.explain(f)
+let b = inspect.explain(() => { let x = 6; x + 1 })
+let c = inspect.explain(answer)
+[a.value, a.text, a.parts.map(p => p.value), b.value, b.text, b.parts, c.value, c.text, c.parts]"#;
+    assert_eq!(
+        value(text),
+        r#"[9, "4 + 5", [4, 5], 7, "{{ let x = 6; x + 1 }}", [], 42, "{{ 42 }}", []]"#
+    );
+}
+
+#[test]
+fn explanation_leaves_short_circuited_parts_lazy_and_propagates_failure() {
+    let text = r#"extern fn read(): Bool
+let e = inspect.explain(false and read())
+let broken = () => 1 // 0
+[e.value, e.parts.map(p => p.text), try inspect.explain(broken).value catch 7]"#;
+    assert_eq!(value(text), r#"[false, ["false", "read()"], 7]"#);
+}
+
+#[test]
+fn a_call_only_argument_cannot_escape_through_a_kind_thunk() {
+    let text = r#"defkind test(_name: String, body: Thunk<Int>) { body }
+test foo(_f: (): Int) { 1 }
+test bar(escaping _f: (): Int) { 2 }
+fn outer() {
+    let mut n = 0
+    let b = test@foo(() => { n += 1; n })
+    let f = try inspect.args(b)["_f"] catch none
+    if f is (): Any { f() } else { n }
+}
+[outer(), inspect.args(test@bar(() => 1))["_f"] is Callable]"#;
+    assert_eq!(value(text), "[0, true]");
+}
+
+#[test]
+fn a_forwarded_thunk_returns_its_state_and_explanation_together() {
+    let text = r#"fn check(t: Thunk<Int>) { inspect.explain(t) }
+let mut n = 12
+let e = check(() => { n += 1; n })
+[e.value, n, e.parts]"#;
+    assert_eq!(value(text), "[13, 13, []]");
+}
+
+#[test]
+fn explaining_a_host_result_shares_the_original_call_across_suspension() {
+    let mut bindings = Bindings::new();
+    bindings.defer_all();
+    let program = with_bindings(
+        "extern fn read(): Int\nlet e = inspect.explain(read() + 1)\n[e.value, e.parts[0].value]",
+        bindings,
+    );
+    let mut request = program.request(Want::Complete(program.root()));
+    let Stop::Waiting(waiting) = request.run() else {
+        panic!("the operand must wait")
+    };
+    assert_eq!(waiting.len(), 1);
+    waiting[0].take_fulfil().unwrap().value(Value::from(41_i64));
+    let Stop::Finished(Ok(root)) = request.run() else {
+        panic!("the part called the host again")
+    };
+    assert_eq!(Value::from_gcsl(&root).unwrap().to_string(), "[42, 41]");
+}
+
+#[test]
+fn a_host_operation_in_an_explained_thunk_is_not_pure() {
+    let text = r#"extern fn read(): Int
+fn readIt() { inspect.explain(read() + 2) }
+fn add() { inspect.explain(1 + 2) }
+[inspect.isPure(readIt), inspect.isPure(add)]"#;
+    assert_eq!(value(text), "[false, true]");
 }
 
 #[test]

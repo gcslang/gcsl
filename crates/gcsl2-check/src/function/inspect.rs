@@ -7,10 +7,16 @@ use gcsl2_runtime::types::RtType;
 
 impl Checker<'_> {
     pub(crate) fn record_signature(&mut self, body: BodyId, ty: &FnTy) {
-        self.record_body_signature(body, ty, false);
+        self.record_body_signature(body, ty, false, None);
     }
 
-    pub(super) fn record_body_signature(&mut self, body: BodyId, ty: &FnTy, calls_parameter: bool) {
+    pub(super) fn record_body_signature(
+        &mut self,
+        body: BodyId,
+        ty: &FnTy,
+        calls_parameter: bool,
+        explanation: Option<Box<gcsl2_runtime::ir::Explanation>>,
+    ) {
         if !self.modules.inspects() {
             return;
         }
@@ -31,8 +37,14 @@ impl Checker<'_> {
         } else {
             self.inspected_throws(ty)
         };
-        self.builder
-            .set_signature(body, Signature { params, throws });
+        self.builder.set_signature(
+            body,
+            Signature {
+                params,
+                throws,
+                explanation,
+            },
+        );
     }
 
     pub(super) fn inspected_throws(&mut self, ty: &FnTy) -> RtType {

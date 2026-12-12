@@ -7,6 +7,9 @@ extern "builtin" fn identical(a: Any, b: Any): Bool
 # The language's own debug form, ignoring Debug.
 extern "builtin" fn raw(value: Any): String
 
+# The result and source of a thunk, with the operands that made it.
+extern "builtin" fn explain<T>(thunk: Thunk<T>): { value: T; text: String; parts: List<{ text: String; value: Any }> }
+
 # Where the callable was declared, if it has a declaration.
 extern "builtin" fn definition(f: Callable): { kind: String; name: String; directory: String; file: String; line: Int }?
 

@@ -2289,6 +2289,7 @@ impl Checker<'_> {
             operations: Vec::new(),
             extern_uses: Vec::new(),
             prechecked: Vec::new(),
+            explaining: None,
             generic_ok: None,
             bindable_ok: None,
             implicit_scope: None,
@@ -2551,6 +2552,7 @@ impl Checker<'_> {
                 .map(|found| (None, found.clone()))
                 .collect(),
             prechecked: Vec::new(),
+            explaining: None,
             generic_ok: None,
             bindable_ok: None,
             implicit_scope: None,
@@ -2954,6 +2956,8 @@ pub(crate) struct Checker<'a> {
     /// already, to work out its type arguments, by their places in the
     /// source.
     prechecked: Vec<(gcsl2_diagnostics::TextRange, Typed)>,
+    /// Parts of a thunk expression currently being checked.
+    explaining: Option<Box<explain::Parts>>,
     /// Where a generic definition is named where it may be: as what a call
     /// calls, or given its type arguments.
     generic_ok: Option<gcsl2_diagnostics::TextRange>,

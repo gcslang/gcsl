@@ -17,6 +17,19 @@ pub(crate) struct Locations {
 }
 
 impl Program {
+    pub(crate) fn source_text(&self, span: Span) -> crate::Value {
+        let Some(locations) = self
+            .inspected_types
+            .as_ref()
+            .and_then(|info| info.locations.as_ref())
+        else {
+            return crate::Value::from("");
+        };
+        crate::Value::from(
+            &locations.sources.file(span.file).text()[std::ops::Range::<usize>::from(span.range)],
+        )
+    }
+
     /// Makes the source locations of inspected definitions available.
     pub fn set_inspection_sources(
         &mut self,
@@ -63,6 +76,17 @@ pub struct Signature {
     pub params: Vec<(Arc<str>, RtType, bool)>,
     /// The union of possible errors.
     pub throws: RtType,
+    /// The source of a thunk and the slots of its parts.
+    pub explanation: Option<Box<Explanation>>,
+}
+
+/// How to observe an invocation of a thunk.
+#[derive(Clone, Debug)]
+pub struct Explanation {
+    /// Where the body expression was written.
+    pub source: Span,
+    /// Each part in report order, with its slot in this invocation.
+    pub parts: Vec<(Span, Slot)>,
 }
 
 #[derive(Clone, Debug)]

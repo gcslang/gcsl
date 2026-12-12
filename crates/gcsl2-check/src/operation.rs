@@ -459,6 +459,24 @@ impl Checker<'_> {
                     && matches!(&property.ty, Ty::Named(named)
                         if self.prelude.property.as_ref().is_some_and(|def| def.id() == named.def.id())
                         && named.args.as_slice() == std::slice::from_ref(&ty.result)))
+        } else if builtin == Builtin::InspectExplain {
+            // The thunk and the value in the report have the same type.
+            // A declaration with a wider callable shape could leave the
+            // runtime without the arguments it must supply.
+            if let ([t], [f], Ty::Object(record)) =
+                (&*ty.type_params, &*ty.params, primitive_type(&result))
+            {
+                let mut fields = record.fields().to_vec();
+                fields[0].1 = Ty::Var(t.clone());
+                matches!(&f.ty, Ty::Function(thunk)
+                    if thunk.thunk && thunk.params.is_empty() && !thunk.ordered
+                    && matches!(&thunk.result, Ty::Var(var) if var.id() == t.id()))
+                    && ty
+                        .result
+                        .same_as(&Ty::Object(Arc::new(record.with_fields(fields))))
+            } else {
+                false
+            }
         } else {
             input.zip(&params).all(|(input, param)| {
                 // Only inspection accepts a callable without a signature.
@@ -490,6 +508,12 @@ impl Checker<'_> {
             let slot = this.builder.input(index);
             this.add(NodeKind::Load(SlotRef::local(slot)), span)
         };
+        if builtin == Builtin::InspectExplain {
+            // Like a call in place, explanation takes and returns the
+            // callable's state alongside its result.
+            let args = vec![load(self, 0), load(self, 1)];
+            return Some(self.add(NodeKind::BuiltinMany(builtin, args.into()), span));
+        }
         // The object primitives whose keys follow `Equatable` are nodes of
         // the language's own, which do.
         let gathered = match builtin {

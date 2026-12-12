@@ -313,6 +313,16 @@ impl Walk<'_> {
 
     fn value(&mut self, (body, node): Node) {
         let kind = &self.program.fragment(body.0).node(node).kind;
+        if let NodeKind::BuiltinMany(crate::Builtin::InspectExplain, inputs) = kind {
+            self.todo.push(Need::Invoke(
+                (body, inputs[0]),
+                Args {
+                    supplied: Some(Vec::new()),
+                    ..Args::default()
+                },
+            ));
+            return;
+        }
         let projection = match kind {
             NodeKind::Field(object, index) => Some((*object, Ok(*index))),
             NodeKind::FieldNamed { object, name, .. } => Some((*object, Err(name))),

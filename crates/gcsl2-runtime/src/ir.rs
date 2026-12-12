@@ -77,7 +77,7 @@
 mod inspect_types;
 mod signatures;
 
-pub use signatures::Signature;
+pub use signatures::{Explanation, Signature};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
