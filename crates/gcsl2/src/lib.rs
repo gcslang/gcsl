@@ -30,6 +30,8 @@
 
 mod analysis;
 mod checked;
+#[doc(hidden)]
+pub mod command;
 mod completion;
 mod conversion;
 mod declared;
@@ -121,7 +123,7 @@ pub fn run(sources: &mut SourceMap, name: &str, text: &str) -> Outcome {
         bindings: Bindings::standard_with_writers(stdout.clone(), stderr.clone()),
     };
     finish(
-        Program::text(load, sources, name, text, true),
+        Program::text(load, sources, name, text, program::RunMode::Standard),
         stdout,
         stderr,
     )
@@ -185,7 +187,7 @@ pub fn run_file_with(
         jobs,
         bindings: Bindings::standard_with_writers(stdout.clone(), stderr.clone()),
     };
-    Program::file_then(load, sources, path, true, |loaded| {
+    Program::file_then(load, sources, path, program::RunMode::Standard, |loaded| {
         finish(loaded, stdout, stderr)
     })
 }

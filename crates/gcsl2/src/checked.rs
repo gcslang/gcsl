@@ -147,12 +147,15 @@ impl Question<Env> for ProgramDeclared {
         let (prelude_file, prelude) = &loaded.prelude;
         let declare = if loaded.analyze {
             Declared::recording
-        } else if cx.env().standard_host_only {
+        } else if cx.env().mode != crate::program::RunMode::Host {
             Declared::for_standard_host
         } else {
             Declared::new
         };
         let mut declared = declare(loaded.modules.clone(), (*prelude_file, prelude));
+        if cx.env().mode == crate::program::RunMode::Command {
+            declared.enable_command_debug();
+        }
         if !loaded.link {
             declared.set_unlinked();
         }

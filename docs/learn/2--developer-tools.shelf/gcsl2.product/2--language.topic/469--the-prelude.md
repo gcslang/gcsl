@@ -98,16 +98,17 @@ impl Debug for Version { fn debugString(): String { "v{this}" } }
 Version{ "1.3" }.debugString()    # "v1.3"
 ```
 
-A type's own form is used wherever a value of it is shown in a debug
-form, inside a list or an object too: by `debugString()`, by `print`, and
-in an assertion's report. The value `gcsl2 run` prints at the end is
-written after the program has run, in the language's form.
+A type's own form applies inside lists and objects too. You see it in
+`debugString()`, in output from `print`, in assertion reports, and in the
+result of `gcsl2 run`. The command computes the whole result before it
+calls your debug methods. If a method fails, the command reports the
+failure instead of printing the result.
 
 ```gcsl
 type Version = distinct String
 impl Debug for Version { fn debugString(): String { "v{this}" } }
 
-[Version{ "1.3" }, 2].debugString()    # "[v1.3, 2]"
+[Version{ "1.3" }, 2]    # [v1.3, 2]
 ```
 
 An `impl` of `Debug` for any other type is an error: a value's debug form

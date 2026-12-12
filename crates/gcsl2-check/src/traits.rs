@@ -4997,6 +4997,29 @@ impl Checker<'_> {
     /// shown. `None` if the program has none, which is most, and the form
     /// is the language's own.
     pub(crate) fn show_by(&mut self, span: Span) -> Option<Box<gcsl2_runtime::ir::EqualBy>> {
+        let tests = self.debug_tests()?;
+        self.debug_projection(tests, span)
+    }
+
+    /// Only the executable needs a function to format a completed root.
+    /// Keep the ordinary result as its argument so formatting cannot
+    /// duplicate its effects or hide a failure in one of its children.
+    pub(crate) fn command_debug_body(&mut self, span: Span) {
+        let Some(tests) = self.debug_tests() else {
+            return;
+        };
+        let body = self.builder.begin_body(1);
+        let input = crate::SlotAt::at(&self.builder, self.builder.depth(), self.builder.input(0));
+        let value = self.load(input, span);
+        if let Some(by) = self.debug_projection(tests, span) {
+            let root = self.add(NodeKind::ShowBy { value, by }, span);
+            self.builder.set_entry(body, root);
+            self.builder.set_debug_body(body);
+        }
+        self.builder.end_body();
+    }
+
+    fn debug_tests(&self) -> Option<Arc<[gcsl2_runtime::ir::TypeTest]>> {
         let debug = self.prelude.debug.as_ref()?.id().clone();
         let candidates = self.methods.get("debugString")?;
         let mut tests: Vec<gcsl2_runtime::ir::TypeTest> = Vec::new();
@@ -5016,14 +5039,16 @@ impl Checker<'_> {
                 }
             }
         }
-        if tests.is_empty() {
-            return None;
-        }
+        (!tests.is_empty()).then(|| tests.into())
+    }
+
+    fn debug_projection(
+        &mut self,
+        tests: Arc<[gcsl2_runtime::ir::TypeTest]>,
+        span: Span,
+    ) -> Option<Box<gcsl2_runtime::ir::EqualBy>> {
         let project = self.def_ref(self.prelude.debug_string_of?, span).node?;
-        Some(Box::new(gcsl2_runtime::ir::EqualBy {
-            project,
-            tests: tests.into(),
-        }))
+        Some(Box::new(gcsl2_runtime::ir::EqualBy { project, tests }))
     }
 
     /// The tests of the distinct types and members with an `impl` of

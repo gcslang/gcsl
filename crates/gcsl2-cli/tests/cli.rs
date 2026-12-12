@@ -28,6 +28,104 @@ fn run_prints_the_value() {
 }
 
 #[test]
+fn run_keeps_the_builtin_forms_and_the_quotes_on_debug_strings() {
+    let source = r#"type Version = distinct String
+{ version = Version{ "1" }; notes = [1, "one", none] }"#;
+    let output = gcsl2(&["run", "-e", source]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "{ version = Version{ \"1\" }; notes = [1, \"one\", none] }\n"
+    );
+
+    let source = r#"import "inspect"
+type Version = distinct String
+impl Debug for Version { fn debugString(): String { "custom" } }
+let v = Version{ "1" }
+[v, v.debugString(), inspect.raw(v)]"#;
+    let output = gcsl2(&["run", "-e", source]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "[custom, \"custom\", \"Version{{ \\\"1\\\" }}\"]\n"
+    );
+}
+
+#[test]
+fn run_formats_shared_results_once_after_the_main_line() {
+    let source = r#"type Version = distinct String
+impl ToString for Version { fn toString(): String { "ignored" } }
+impl Debug for Version { fn debugString(): String { debug("v{(this: String)}", label = "render") } }
+let common = { version = Version{ "1" } }
+eprint("before")
+[common, common, { version = Version{ "2" } }]"#;
+    let output = gcsl2(&["run", "-e", source]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "[{ version = v1 }, { version = v1 }, { version = v2 }]\n"
+    );
+    assert_eq!(stderr(&output), "before\nrender: \"v2\"\nrender: \"v1\"\n");
+}
+
+#[test]
+fn run_uses_debug_from_an_imported_module_and_preserves_its_globals() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("run_imported_debug");
+    write_tree(
+        &dir,
+        &[
+            ("mod.gcsl", ""),
+            (
+                "lib/version.gcsl",
+                r#"type Version = distinct String
+let prefix = "version "
+impl Debug for Version { fn debugString(): String { "{prefix}{this}" } }
+fn release(): Version { Version{ "2" } }"#,
+            ),
+            ("main.gcsls", "import release from lib\nrelease()"),
+        ],
+    );
+    let output = gcsl2(&["run", dir.join("main.gcsls").to_str().unwrap()]);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "version 2\n");
+}
+
+#[test]
+fn run_suppresses_only_an_actual_empty_object() {
+    let source = r#"type Shape = enum {}
+type Shape::Dot = {}
+impl Debug for Shape::Dot { fn debugString(): String { "{{}}" } }
+"#;
+    for (expr, expected) in [("Shape::Dot{}", "{}\n"), ("{}", "")] {
+        let output = gcsl2(&["run", "-e", &format!("{source}{expr}")]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(stdout(&output), expected);
+    }
+}
+
+#[test]
+fn run_completes_the_value_before_reporting_a_formatter_failure() {
+    let source = r#"type Version = distinct String
+impl Debug for Version { fn debugString(): String { abort "bad rendering" } }
+fn bad(n: Int): Int { [1][n] }
+print("before")
+"#;
+    for (expr, expected) in [
+        (
+            r#"[Version{ "1" }, bad(2)]"#,
+            "error: this index is out of range",
+        ),
+        (r#"Version{ "1" }"#, "error: bad rendering"),
+    ] {
+        let output = gcsl2(&["run", "--color=never", "-e", &format!("{source}{expr}")]);
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        assert_eq!(stdout(&output), "before\n");
+        assert!(stderr(&output).contains(expected), "{}", stderr(&output));
+    }
+}
+
+#[test]
 fn run_hides_library_locations_unless_requested() {
     let source = r#"let read = Int.parse
 read("zz")"#;

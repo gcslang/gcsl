@@ -2058,6 +2058,8 @@ pub struct Program {
     /// A body whose one input is an error, and whose entry gives its
     /// message.
     message: Option<(FragmentId, BodyId)>,
+    /// The command's optional formatter for a completed result.
+    pub(crate) debug_body: Option<(FragmentId, BodyId)>,
     /// What is the library's code: see [`Program::set_library_files`].
     library: Library,
     pub(crate) inspected_types: Option<Box<inspect_types::InspectedTypes>>,
@@ -2429,6 +2431,7 @@ pub struct ProgramBuilder {
     steps: std::collections::HashSet<NodeId>,
     error_family: Option<u64>,
     message: Option<BodyId>,
+    debug_body: Option<BodyId>,
     /// First node that can require `Error.message`, so restoring a trial
     /// can clear the flag without scanning the remaining code.
     first_message: Option<usize>,
@@ -2455,6 +2458,7 @@ impl Default for ProgramBuilder {
             steps: std::collections::HashSet::new(),
             error_family: None,
             message: None,
+            debug_body: None,
             first_message: None,
             properties: Vec::new(),
             signatures: Vec::new(),
@@ -2711,6 +2715,11 @@ impl ProgramBuilder {
     /// is the error.
     pub fn set_message_body(&mut self, body: BodyId) {
         self.message = Some(body);
+    }
+
+    /// Records the command's one-input formatter for the program result.
+    pub fn set_debug_body(&mut self, body: BodyId) {
+        self.debug_body = Some(body);
     }
 
     /// Asserts that a loop's body is ended, and that its parts exist.
@@ -3494,6 +3503,7 @@ impl ProgramBuilder {
             self.message
                 .map(|message| (fragment_of(message), body(message))),
         );
+        let debug_body = self.debug_body.map(|id| (fragment_of(id), body(id)));
         // What each node was is no longer needed: let it go before the
         // bodies are moved, so as not to hold both.
         drop(local_bodies);
@@ -3574,6 +3584,7 @@ impl ProgramBuilder {
             pure_operation: None,
             error_family: self.error_family,
             message,
+            debug_body,
             library: Library::default(),
             inspected_types: None,
         }

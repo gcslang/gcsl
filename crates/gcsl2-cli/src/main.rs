@@ -8,8 +8,8 @@ use std::sync::Arc;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use gcsl2::diagnostics::{Color, display};
 use gcsl2::{
-    Bindings, Diagnostic, DirEntry, Files, FromGcsl, Load, MemoryHost, Options, Program,
-    Sequential, SourceMap, Stop, Target, Value, Want, check_file, check_module, classify,
+    Diagnostic, DirEntry, Files, FromGcsl, Options, Sequential, SourceMap, Stop, Target, Value,
+    View, Want, check_file, check_module, classify, command,
 };
 
 /// GCSL 2.
@@ -97,23 +97,15 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let load = |files: Arc<dyn Files>| Load {
-                files,
-                options: Options {
-                    library_trace,
-                    ..Options::new()
-                },
-                module_name: None,
-                jobs: &Sequential,
-                bindings: Bindings::standard(),
+            let options = Options {
+                library_trace,
+                ..Options::new()
             };
             let loaded = match program {
-                Input::Text { name, text } => {
-                    Program::load_text(load(Arc::new(MemoryHost::new())), &name, &text)
-                }
+                Input::Text { name, text } => command::load_text(&name, &text, options),
                 Input::File(path) => {
                     let host = Arc::new(DiskHost::new());
-                    match Program::load_file(load(host.clone()), &path) {
+                    match command::load_file(host.clone(), &path, options) {
                         Ok(loaded) => loaded,
                         Err(error) => {
                             eprintln!("error: cannot read `{}`: {error}", host.display(&path));
@@ -126,13 +118,27 @@ fn main() -> ExitCode {
             let Some(program) = loaded.program else {
                 return ExitCode::FAILURE;
             };
-            match program.request(Want::Complete(program.root())).run() {
+            let stop = match program.request(Want::Complete(program.root())).run() {
                 Stop::Finished(Ok(handle)) => {
                     let value =
                         Value::from_gcsl(&handle).expect("a complete request gives a value");
-                    if !value.is_empty_object() {
-                        println!("{value}");
+                    if value.is_empty_object() {
+                        return ExitCode::SUCCESS;
                     }
+                    let Some(mut render) = command::debug_result(&program) else {
+                        println!("{value}");
+                        return ExitCode::SUCCESS;
+                    };
+                    render.run()
+                }
+                stop => stop,
+            };
+            match stop {
+                Stop::Finished(Ok(handle)) => {
+                    let Some(View::String(text)) = handle.view() else {
+                        unreachable!("debugString returns a String")
+                    };
+                    println!("{text}");
                     ExitCode::SUCCESS
                 }
                 Stop::Finished(Err(failure)) => {

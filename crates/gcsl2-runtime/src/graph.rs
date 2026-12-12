@@ -304,6 +304,21 @@ impl Graph {
         crate::LazyValue(self.entry.get_or_init(Lazy::entry).clone())
     }
 
+    /// Format the same entry the command has already completed, in this
+    /// graph so the user's methods still have access to their globals.
+    pub fn debug_result(&self, place: Span) -> Option<LazyValue> {
+        let body = self.program.debug_body?;
+        let function =
+            crate::value::Function::new("debugString".into(), body, Box::new([]), None, false);
+        Some(LazyValue(Lazy::call(
+            function,
+            vec![Some(self.entry().0)],
+            place,
+            None,
+            true,
+        )))
+    }
+
     /// The main line the entry's ordered calls are numbered on.
     pub(crate) fn entry_line(&self) -> &Arc<Line> {
         &self.entry_line

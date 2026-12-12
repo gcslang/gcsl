@@ -598,6 +598,7 @@ pub struct Declared {
     /// Answers whose input units are unchanged since a previous analysis.
     reused: Option<reuse::Reused>,
     standard_host_only: bool,
+    command_debug: bool,
     /// Whether no program is linked from it: see [`Declared::set_unlinked`].
     unlinked: bool,
     /// The program's definitions' callees and the groups they make, once
@@ -799,6 +800,12 @@ impl Declared {
         let mut declared = Self::new(modules, prelude);
         declared.standard_host_only = true;
         declared
+    }
+
+    /// Link a separate formatter for the command's completed result.
+    #[doc(hidden)]
+    pub fn enable_command_debug(&mut self) {
+        self.command_debug = true;
     }
 
     /// Declares `modules` as [`Declared::new`] does, recording what it
@@ -1920,6 +1927,14 @@ impl Checker<'_> {
         let has_listed = self.check_listed_units(entry);
         let typed = self.file_values.get(&file).cloned().unwrap_or(Typed::ERROR);
         self.check_standard_replacements();
+        if self._declared.as_ref().is_some_and(|d| d.command_debug)
+            && typed.node.is_some()
+            && self.diagnostics.error_count() == 0
+        {
+            let open = self.enter_fragment(entry);
+            self.command_debug_body(Span::new(file, self.root(file).text_range()));
+            self.builder.reopen_only(open);
+        }
         self.resolve_fields();
         self.finish_units();
         // The main lines of the files whose effects run, before the value,
@@ -2429,6 +2444,7 @@ impl Checker<'_> {
         Declared {
             reused: None,
             standard_host_only: false,
+            command_debug: false,
             unlinked: false,
             graph: None,
             file: self.file,

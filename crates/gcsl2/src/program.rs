@@ -16,6 +16,15 @@ use crate::{
     OperationSignature, Options, Order, RtType, Session, SourceMap, Span, Value,
 };
 
+/// What the caller can ask of a linked program. The two one-shot modes
+/// have only the standard callbacks. Only the command prints the result.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunMode {
+    Host,
+    Standard,
+    Command,
+}
+
 /// The files, checker jobs and operation bindings used to load a program.
 pub struct Load<'a> {
     /// The source of files and imports.
@@ -296,7 +305,7 @@ impl Program {
     /// Loads a standalone file from text. Relative imports start at the
     /// directory in `name`.
     pub fn load_text(load: Load<'_>, name: &str, text: &str) -> Loaded {
-        Self::text(load, &mut SourceMap::new(), name, text, false)
+        Self::text(load, &mut SourceMap::new(), name, text, RunMode::Host)
     }
 
     pub(crate) fn file(
@@ -304,7 +313,7 @@ impl Program {
         sources: &mut SourceMap,
         path: &Path,
     ) -> std::io::Result<Loaded> {
-        Self::file_then(load, sources, path, false, std::convert::identity)
+        Self::file_then(load, sources, path, RunMode::Host, std::convert::identity)
     }
 
     /// Lets a one-shot run evaluate while the checked request and its
@@ -313,11 +322,10 @@ impl Program {
         load: Load<'_>,
         sources: &mut SourceMap,
         path: &Path,
-        standard_host_only: bool,
+        mode: RunMode,
         finish: impl FnOnce(Loaded) -> T,
     ) -> std::io::Result<T> {
-        let mut session =
-            Session::one_request(load.files, &load.options, sources, standard_host_only);
+        let mut session = Session::one_request(load.files, &load.options, sources, mode);
         let checked = session.file_checked(load.jobs, path, false, load.module_name);
         session.add_files(sources);
         let mut checked = checked?;
@@ -339,10 +347,9 @@ impl Program {
         sources: &mut SourceMap,
         name: &str,
         text: &str,
-        standard_host_only: bool,
+        mode: RunMode,
     ) -> Loaded {
-        let mut session =
-            Session::one_request(load.files, &load.options, sources, standard_host_only);
+        let mut session = Session::one_request(load.files, &load.options, sources, mode);
         let checked = session.text_checked(load.jobs, name, text, load.module_name);
         session.add_files(sources);
         Self::from_checked(
