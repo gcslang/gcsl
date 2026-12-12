@@ -4,7 +4,7 @@ use super::{Answer, ErrorKind, Value, flag, integer, length, string};
 
 // A count or a short pattern can ask for a string many times larger than
 // the inputs. Refuse the request before reserving that amount of memory.
-const MAX_EXPANDED_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_EXPANDED_BYTES: usize = 64 * 1024 * 1024;
 
 fn strip<'text>(text: &'text str, part: &str, end: bool) -> Option<&'text str> {
     if end {

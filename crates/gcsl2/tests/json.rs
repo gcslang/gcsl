@@ -112,10 +112,12 @@ assert Dir("c").toData() == "c"
 fn nested_documents_use_the_same_limit_on_read_and_write() {
     check(
         r####"
-let deep = "[".repeat(100) + "0" + "]".repeat(100)
+let deep = "[".repeat(128) + "0" + "]".repeat(128)
 assert json.write(json.parse(deep)) == deep
-let tooDeep = "[".repeat(130) + "0" + "]".repeat(130)
+let tooDeep = "[".repeat(129) + "]".repeat(129)
 assert (try json.parse(tooDeep)) is Error::Syntax
+assert (try json.write([1], indent = 2 ** 40)) is Error::NotData
+assert (try json.write([1], indent = -1)) is Error::NotData
 "####,
     );
 }

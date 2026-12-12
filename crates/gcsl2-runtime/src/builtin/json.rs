@@ -81,7 +81,7 @@ fn decode(source: &str, part: &str, depth: usize) -> Result<Value, Value> {
         problem(line, column, why.to_owned())
     };
     let error = |e| syntax(source, part, &e);
-    if depth > MAX_DEPTH {
+    if depth == MAX_DEPTH && matches!(part.as_bytes()[0], b'[' | b'{') {
         return Err(invalid("the document is nested too deeply"));
     }
     match part.as_bytes()[0] {
@@ -134,6 +134,7 @@ pub(super) fn write(args: &[Value]) -> Answer {
         path: "$".to_owned(),
         sort: flag(&args[2]),
         indent: None,
+        remaining_indent: super::text::MAX_EXPANDED_BYTES,
     };
     if let Value::Int(width) = args[1].plain_ref() {
         let Some(width) = width.to_i64().and_then(|n| usize::try_from(n).ok()) else {
@@ -156,12 +157,18 @@ struct Writer {
     path: String,
     sort: bool,
     indent: Option<usize>,
+    // Bound the extra space an indentation argument alone can generate.
+    remaining_indent: usize,
 }
 
 impl Writer {
     fn line(&mut self, depth: usize) -> Result<(), &'static str> {
         if let Some(width) = self.indent {
             let size = depth.checked_mul(width).ok_or("indentation too large")?;
+            self.remaining_indent = self
+                .remaining_indent
+                .checked_sub(size)
+                .ok_or("indentation too large")?;
             self.text
                 .try_reserve(size.checked_add(1).ok_or("indentation too large")?)
                 .map_err(|_| "indentation too large")?;
@@ -179,7 +186,7 @@ impl Writer {
     }
 
     fn value(&mut self, value: &Value, depth: usize) -> Result<(), &'static str> {
-        if depth > MAX_DEPTH {
+        if depth == MAX_DEPTH && matches!(value.plain_ref(), Value::List(_) | Value::Object(_)) {
             return Err("too many nested values");
         }
         match value.plain_ref() {

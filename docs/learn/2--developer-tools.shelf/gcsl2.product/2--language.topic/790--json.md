@@ -45,6 +45,8 @@ key can be absent. Extra fields are an error unless you pass
 `json.write(value)` gives one line in the object's field order.
 Use `indent = 2` to put items on separate lines with two spaces per
 level. Use `sortKeys = true` to sort the keys of each object.
+The writer accepts up to 128 nested arrays and objects. Indentation must
+be nonnegative and can add up to 64 MiB of spaces to the document.
 
 A distinct value normally contributes its payload. Implement `ToData`
 from `"data"` to choose what to write, including for a value inside
