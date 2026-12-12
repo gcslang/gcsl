@@ -1,8 +1,12 @@
 //! Compare the static metadata a host reads with ordinary GCSL values.
 
+use std::path::Path;
 use std::sync::Arc;
 
-use gcsl2::{Bindings, Load, Loaded, MemoryHost, Options, Program, Sequential, Stop, View, Want};
+use gcsl2::{
+    Bindings, Load, Loaded, MemoryHost, Options, Program, RtType, Sequential, Session, Stop, Value,
+    View, Want,
+};
 
 fn load(text: &str) -> Loaded {
     Program::load_text(
@@ -123,6 +127,90 @@ fn rest_parameters_convert_each_item() {
         metadata("property p(...xs: Float)\n#[p(1, 2)] fn f(): Int { 1 }\nf"),
         "{ xs = [1.0, 2.0] }"
     );
+}
+
+#[test]
+fn a_property_preserves_member_marks_and_converts_union_payloads() {
+    assert_eq!(
+        metadata(
+            "type AB = { a: Int } | { b: Float }\nproperty p(x: AB | { c: Int })\n#[p({ b = 3 })] fn f(): Int { 1 }\nf"
+        ),
+        "{ x = { b = 3.0 } }"
+    );
+    assert_eq!(
+        metadata(
+            "type B = distinct { b: Int }\nproperty p(x: { a: Int } | B)\n#[p(B{ b = 3 })] fn f(): Int { 1 }\nf"
+        ),
+        "{ x = B{ b = 3 } }"
+    );
+}
+
+#[test]
+fn types_inside_metadata_use_the_linked_programs_table() {
+    let loaded = load(
+        "type First = distinct String\ntype Second = distinct Float\nproperty p(types: List<Type<Any>> = [Second, First])\n#[p] fn f(): Int { 1 }\n[First, Second, f]",
+    );
+    assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+    let program = loaded.program.expect("checked");
+    let Stop::Finished(Ok(handle)) = program.request(Want::Complete(program.root())).run() else {
+        panic!("looking at the definition should finish")
+    };
+    let Some(View::List(items)) = handle.view() else {
+        panic!("expected a list")
+    };
+    let Some(View::Callable(callable)) = items[2].view() else {
+        panic!("expected a callable")
+    };
+    let definition = callable.definition().expect("a named definition");
+    let [(_, Value::Object(fields))] = definition.properties() else {
+        panic!("expected one property")
+    };
+    let Some(Value::List(types)) = fields.get("types") else {
+        panic!("expected a list")
+    };
+    for (index, handle) in items[..2].iter().rev().enumerate() {
+        let Some(View::Type(expected)) = handle.view() else {
+            panic!("expected a type")
+        };
+        let Some(Value::Type(actual)) = types.get(index) else {
+            panic!("expected a type")
+        };
+        let (RtType::Named(expected), RtType::Named(actual)) = (&*expected, &*actual) else {
+            panic!("expected declared types")
+        };
+        assert_eq!(actual.name, expected.name);
+        assert_eq!(actual.def, expected.def);
+    }
+}
+
+#[test]
+fn an_edit_can_introduce_the_first_property_in_a_different_directory() {
+    let files = MemoryHost::new()
+        .with_file("/proj/mod.gcsl", "")
+        .with_file("/proj/lib/lib.gcsl", "limit = { seconds = 30 }")
+        .with_file("/proj/main.gcsl", "import limit from lib\nlimit");
+    let mut session = Session::new(Arc::new(files), &Options::new());
+    let main = Path::new("/proj/main.gcsl");
+    let extra = Path::new("/proj/extra.gcsl");
+    let check = |session: &mut Session| {
+        let checked = session.check_module(&Sequential, main).unwrap();
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let analyzed = session.analyze_module(&Sequential, main).unwrap();
+        assert!(
+            analyzed.diagnostics.is_empty(),
+            "{:?}",
+            analyzed.diagnostics
+        );
+    };
+    check(&mut session);
+    let code =
+        "import limit from lib\nproperty p(x: { seconds: Int })\n#[p(limit)] fn f(): Int { 1 }";
+    for path in [main, extra] {
+        session.set_text(path, code);
+        check(&mut session);
+        session.clear_text(path);
+        check(&mut session);
+    }
 }
 
 #[test]
