@@ -1019,15 +1019,59 @@ impl IndexedOrigins {
 
 impl PartialEq for ObjectTy {
     fn eq(&self, other: &Self) -> bool {
-        self.fields == other.fields
-            && self.spreads == other.spreads
-            && self.keyed == other.keyed
-            && self.rests == other.rests
-            && self.definitions == other.definitions
+        RecordComparison::default().same(self, other)
     }
 }
 
 impl Eq for ObjectTy {}
+
+/// Two computations can infer the same record independently. The fields
+/// stay borrowed for this comparison, so a pair of addresses is enough
+/// to recognize a subtree that appeared under another field. Field order
+/// and the other written parts of each type still matter for exact equality.
+#[derive(Default)]
+struct RecordComparison {
+    visits: usize,
+    seen: Option<HashSet<(*const ObjectTy, *const ObjectTy)>>,
+}
+
+impl RecordComparison {
+    fn same(&mut self, a: &ObjectTy, b: &ObjectTy) -> bool {
+        if std::ptr::eq(a, b) {
+            return true;
+        }
+        self.visits += 1;
+        if self.visits > 32 && !self.seen.get_or_insert_default().insert((a, b)) {
+            return true;
+        }
+        self.fields(&a.fields, &b.fields)
+            && a.spreads == b.spreads
+            && self.fields(&a.keyed, &b.keyed)
+            && self.fields(&a.rests, &b.rests)
+            && self.fields(&a.definitions, &b.definitions)
+    }
+
+    fn fields<K: Eq>(&mut self, a: &[(K, Ty)], b: &[(K, Ty)]) -> bool {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .all(|((ka, a), (kb, b))| ka == kb && self.value(a, b))
+    }
+
+    fn value(&mut self, a: &Ty, b: &Ty) -> bool {
+        match (a, b) {
+            (Ty::Object(a), Ty::Object(b)) => self.same(a, b),
+            (Ty::List(a), Ty::List(b))
+            | (Ty::Type(a), Ty::Type(b))
+            | (Ty::Exact(a), Ty::Exact(b)) => Arc::ptr_eq(a, b) || self.value(a, b),
+            (Ty::Tuple(a), Ty::Tuple(b)) | (Ty::Union(a), Ty::Union(b)) => {
+                Arc::ptr_eq(a, b)
+                    || (a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| self.value(a, b)))
+            }
+            _ => a == b,
+        }
+    }
+}
 
 impl fmt::Debug for ObjectTy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -3592,6 +3636,22 @@ mod tests {
         assert!(!Ty::Int.may_equal(&Ty::Bool));
         assert!(Ty::union([Ty::Int, Ty::None]).may_equal(&Ty::None));
         assert!(Ty::List(Arc::new(Ty::Int)).may_equal(&Ty::List(Arc::new(Ty::String))));
+    }
+
+    #[test]
+    fn exact_record_equality_checks_all_fields_of_independently_shared_graphs() {
+        fn graph(mut ty: Ty) -> Ty {
+            for _ in 0..24 {
+                ty = object(&[("a", Ty::List(Arc::new(ty.clone()))), ("b", ty)]);
+            }
+            ty
+        }
+        let a = graph(Ty::Int);
+        let b = graph(Ty::Int);
+        assert!(a == b);
+        let pair = |left, right| object(&[("first", left), ("last", right)]);
+        assert!(pair(a.clone(), a.clone()) != pair(b.clone(), graph(Ty::Float)));
+        assert!(pair(a.clone(), a) != object(&[("last", b.clone()), ("first", b)]));
     }
 
     #[test]
