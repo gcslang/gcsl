@@ -1645,6 +1645,19 @@ fn dotted_declarations_merge() {
 }
 
 #[test]
+fn dotted_declarations_count_implied_objects_towards_check_depth() {
+    let entry = "/proj/main.gcsl";
+    let short = format!("{}leaf = 1", "a.".repeat(128));
+    let nested = value(&[(entry, &short)], entry);
+    assert_eq!(nested.matches("a = ").count(), 128);
+    assert!(nested.contains("leaf = 1"));
+
+    let deep = format!("{}leaf = 1\na.other = 2", "a.".repeat(4096));
+    let error = failure(&[(entry, &deep)], entry);
+    assert_eq!(error.matches("nested too deeply to check").count(), 1);
+}
+
+#[test]
 fn a_dotted_import_binds_a_dotted_name() {
     let files = [
         ("/proj/mod.gcsl", ""),

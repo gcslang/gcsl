@@ -950,8 +950,10 @@ impl Checker<'_> {
             }
             self.statement_properties(statement);
             // A part of a dotted declaration.
-            if !dotted_groups.is_empty() && self.dotted_part(statement).is_some() {
-                self.dotted_statement(statement, index, &mut dotted_groups);
+            if !dotted_groups.is_empty()
+                && let Some(dotted) = self.dotted_part(statement)
+            {
+                self.dotted_statement(statement, dotted, index, &mut dotted_groups);
                 let taken = self.take_steps(gathered);
                 crate::steps::place(&mut guards, &mut lines, file, taken, true, at);
                 continue;

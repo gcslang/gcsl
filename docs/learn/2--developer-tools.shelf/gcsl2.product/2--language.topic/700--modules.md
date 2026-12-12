@@ -218,3 +218,6 @@ object.
 The object is made from the parts once its last part is declared, so code
 before that can't use it. A name declared both whole, as in `dev = { … }`,
 and in parts is an error.
+
+Each dot adds a level of object nesting. If a generated declaration is
+too deep to check, shorten the path or split the data into smaller objects.

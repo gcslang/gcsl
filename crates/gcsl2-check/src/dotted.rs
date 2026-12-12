@@ -86,19 +86,14 @@ pub(crate) fn dotted_names(statement: &Stmt) -> Option<DottedNames> {
         ),
         _ => return None,
     };
-    let mut names: Vec<Arc<str>> = prefix
-        .names()
-        .iter()
-        .map(|name| name.text().map(Arc::from))
-        .collect::<Option<_>>()?;
-    let first = prefix.names().first()?.syntax().text_range();
-    names.push(name.text()?.into());
-    let ranges = prefix
-        .names()
-        .iter()
-        .map(|name| name.syntax().text_range())
-        .chain([name.syntax().text_range()])
-        .collect();
+    let prefix = prefix.names();
+    let first = prefix.first()?.syntax().text_range();
+    let mut names = Vec::with_capacity(prefix.len() + 1);
+    let mut ranges = Vec::with_capacity(prefix.len() + 1);
+    for part in prefix.iter().chain([&name]) {
+        names.push(Arc::from(part.text()?));
+        ranges.push(part.syntax().text_range());
+    }
     Some(DottedNames {
         names,
         private,
@@ -159,6 +154,9 @@ impl Checker<'_> {
                     );
                 }
             }
+        }
+        if groups.is_empty() {
+            return groups;
         }
         // A name declared whole and in parts.
         for (index, statement) in statements.iter().enumerate() {
@@ -233,14 +231,12 @@ impl Checker<'_> {
     pub(crate) fn dotted_statement(
         &mut self,
         statement: &Stmt,
+        dotted: DottedNames,
         index: usize,
         groups: &mut HashMap<Arc<str>, DottedGroup>,
     ) {
-        let Some(dotted) = self.dotted_part(statement) else {
-            return;
-        };
         let span = Span::new(self.file, dotted.last);
-        let typed = self.dotted_value(statement);
+        let typed = self.dotted_value(statement, &dotted);
         let slot = typed.node.map(|node| self.slot(node));
         let head = dotted.names[0].clone();
         if let Some(group) = groups.get(&head) {
@@ -250,8 +246,18 @@ impl Checker<'_> {
         let Some(group) = groups.get_mut(&head) else {
             return;
         };
+        // The parser sees a flat list of names. Constructing and later
+        // inspecting the object takes one stack frame per implied object.
+        // Each path starts at this block's depth, independently of its
+        // siblings and the expression on its right.
+        let cost = 4 * (dotted.names.len() - 1);
+        if !self.nest(cost, statement.syntax()) {
+            group.broken = true;
+            return;
+        }
+        self.depth -= cost;
         group.parts.push(Part {
-            names: dotted.names[1..].to_vec(),
+            names: dotted.names.into_iter().skip(1).collect(),
             slot,
             ty: typed.ty,
             span,
@@ -270,7 +276,7 @@ impl Checker<'_> {
             return;
         }
         let parts: Vec<&Part> = group.parts.iter().collect();
-        let Some(object) = self.dotted_object(&head, &parts, group.span) else {
+        let Some(object) = self.dotted_object(&mut head.to_string(), &parts, 0, group.span) else {
             return;
         };
         let slot = object.node.map(|node| self.slot(node));
@@ -307,7 +313,7 @@ impl Checker<'_> {
     }
 
     /// The value of a part of a dotted binding, `statement`.
-    fn dotted_value(&mut self, statement: &Stmt) -> Typed {
+    fn dotted_value(&mut self, statement: &Stmt, dotted: &DottedNames) -> Typed {
         match statement {
             Stmt::Binding(binding) => {
                 if let Some(token) = binding.mut_token() {
@@ -370,9 +376,6 @@ impl Checker<'_> {
                 self.dotted_def_value(id, span)
             }
             Stmt::TypeDecl(decl) => {
-                let Some(dotted) = dotted_names(statement) else {
-                    return Typed::ERROR;
-                };
                 let full = dotted
                     .names
                     .iter()
@@ -407,82 +410,78 @@ impl Checker<'_> {
         }
     }
 
-    /// The object of `parts`, the parts of the dotted binding `name`, or of
-    /// an object inside it, whose names are what follows: each part with
-    /// one name left is a field, and parts with more make an object of
-    /// their own. `None` if two parts clash, having reported it.
-    fn dotted_object(&mut self, name: &str, parts: &[&Part], span: Span) -> Option<Typed> {
-        let mut order: Vec<Arc<str>> = Vec::new();
-        let mut by_name: HashMap<Arc<str>, Vec<&Part>> = HashMap::new();
-        for part in parts {
-            let first = part.names[0].clone();
-            if !by_name.contains_key(&first) {
-                order.push(first.clone());
-            }
-            by_name.entry(first).or_default().push(part);
+    /// Build the fields in first-declaration order. Each level borrows
+    /// the same parts, looking one name further into their paths. Copying
+    /// the remaining names at each step would cost quadratic space.
+    fn dotted_object(
+        &mut self,
+        path: &mut String,
+        parts: &[&Part],
+        level: usize,
+        span: Span,
+    ) -> Option<Typed> {
+        let mut groups: Vec<Vec<&Part>> = Vec::new();
+        let mut by_name = HashMap::new();
+        for &part in parts {
+            let index = by_name.entry(&part.names[level]).or_insert_with(|| {
+                groups.push(Vec::new());
+                groups.len() - 1
+            });
+            groups[*index].push(part);
         }
-        let mut fields: Vec<(Arc<str>, Option<SlotAt>, Ty)> = Vec::new();
+        let mut fields = Vec::with_capacity(groups.len());
         // Where each field is written, if facts are kept: as the first part
         // that writes it writes it, which is its symbol.
         let mut origins: Vec<(Arc<str>, Arc<[crate::facts::SymbolKey]>)> = Vec::new();
-        for field in order {
-            let group = &by_name[&field];
+        let prefix = path.len();
+        for group in groups {
+            let field = group[0].names[level].clone();
+            path.push('.');
+            path.push_str(&field);
             if self.recorder.is_some()
                 && let Some((part, at)) = group
                     .iter()
-                    .find_map(|part| Some((part, *part.names_at.first()?)))
+                    .find_map(|part| Some((part, *part.names_at.get(level)?)))
             {
-                let path: Arc<str> = format!("{name}.{field}").into();
-                let declared = (part.names.len() == 1)
-                    .then(|| self.dotted_declared(&path, at))
+                let declared = (part.names.len() == level + 1)
+                    .then(|| self.dotted_declared(path, at))
                     .flatten();
                 let key = match declared {
                     Some(binding) => self.binding_key(binding),
-                    None => crate::facts::dotted_key(at, &path),
+                    None => crate::facts::dotted_key(at, &Arc::from(path.as_str())),
                 };
                 origins.push((field.clone(), Arc::from([key])));
             }
-            let whole: Vec<&&Part> = group.iter().filter(|part| part.names.len() == 1).collect();
-            let shown = quoted(&format!("{name}.{field}"));
-            if let [first, second, ..] = &whole[..] {
-                self.report(
-                    Diagnostic::error(format!("{shown} is declared twice"), second.span)
+            let mut whole = group.iter().filter(|part| part.names.len() == level + 1);
+            if let Some(first) = whole.next() {
+                if let Some(second) = whole.next() {
+                    self.report(
+                        Diagnostic::error(
+                            format!("{} is declared twice", quoted(path)),
+                            second.span,
+                        )
                         .with_label(first.span, "first declared here"),
-                );
-                return None;
-            }
-            if let (Some(whole), Some(deeper)) = (
-                whole.first(),
-                group.iter().find(|part| part.names.len() > 1),
-            ) {
-                self.report(
-                    Diagnostic::error(
-                        format!("{shown} is declared both whole and in parts"),
-                        deeper.span,
-                    )
-                    .with_label(whole.span, format!("{shown} is declared whole here")),
-                );
-                return None;
-            }
-            match whole.first() {
-                Some(part) => fields.push((field, part.slot, part.ty.clone())),
-                None => {
-                    let inner: Vec<Part> = group
-                        .iter()
-                        .map(|part| Part {
-                            names: part.names[1..].to_vec(),
-                            slot: part.slot,
-                            ty: part.ty.clone(),
-                            span: part.span,
-                            names_at: part.names_at.get(1..).unwrap_or_default().to_vec(),
-                        })
-                        .collect();
-                    let inner: Vec<&Part> = inner.iter().collect();
-                    let object = self.dotted_object(&format!("{name}.{field}"), &inner, span)?;
-                    let slot = object.node.map(|node| self.slot(node));
-                    fields.push((field, slot, object.ty));
+                    );
+                    return None;
                 }
+                if let Some(deeper) = group.iter().find(|part| part.names.len() > level + 1) {
+                    let shown = quoted(path);
+                    self.report(
+                        Diagnostic::error(
+                            format!("{shown} is declared both whole and in parts"),
+                            deeper.span,
+                        )
+                        .with_label(first.span, format!("{shown} is declared whole here")),
+                    );
+                    return None;
+                }
+                fields.push((field, first.slot, first.ty.clone()));
+            } else {
+                let object = self.dotted_object(path, &group, level + 1, span)?;
+                let slot = object.node.map(|node| self.slot(node));
+                fields.push((field, slot, object.ty));
             }
+            path.truncate(prefix);
         }
         let origins = self.recorder.is_some().then(|| origins.into());
         let ty = Ty::Object(Arc::new(
