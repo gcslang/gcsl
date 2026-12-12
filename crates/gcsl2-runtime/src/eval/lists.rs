@@ -10,6 +10,8 @@
 
 use std::sync::Arc;
 
+use gcsl2_diagnostics::Span;
+
 use super::{Equal, Machine, Task, call_inputs, coerce, int, position};
 use crate::Builtin;
 use crate::error::{ErrorKind, EvalError, Sequence};
@@ -31,16 +33,13 @@ pub(super) struct EqualLengths {
     pub(super) equal: Equal,
 }
 
-/// The computation of a list's rest under way, with what it has found so
-/// far: see [`Machine::rest_step`].
-pub(super) struct RestWork {
-    making: Making,
-    /// Where `Filter` and `Chunks` are in their source.
-    cursor: Option<Cursor>,
-    /// The item whose test `Filter` waits for, or whether `Pull` has
-    /// called and waits for what it gave.
-    waiting: Option<Lazy>,
-    called: bool,
+/// Only chunking needs a buffer and a second cursor. The other list
+/// operations keep their smaller continuations directly in their tasks.
+pub(super) struct ChunkWork {
+    span: Span,
+    size: usize,
+    windows: bool,
+    cursor: Cursor,
     /// The chunk under construction and where the next window starts.
     chunk: Chunk,
     next_window: Option<Cursor>,
@@ -51,30 +50,6 @@ enum Chunk {
     Gathering(Vec<Lazy>),
     /// The cursor is already at the end of this overlapping window.
     Sliding(List),
-}
-
-impl RestWork {
-    pub(super) fn new(making: Making) -> Self {
-        let previous = match &making.step {
-            Step::Chunks {
-                previous: Some(hint),
-                ..
-            } => hint.resume(),
-            _ => None,
-        };
-        let (chunk, cursor) = match previous {
-            Some((window, end)) => (Chunk::Sliding(window), Some(end)),
-            None => (Chunk::Gathering(Vec::new()), None),
-        };
-        Self {
-            making,
-            cursor,
-            waiting: None,
-            called: false,
-            chunk,
-            next_window: None,
-        }
-    }
 }
 
 impl Machine<'_> {
@@ -104,7 +79,7 @@ impl Machine<'_> {
                     self.values.push(Value::List(list));
                     self.values.push(Value::Int(index));
                     self.tasks.push(Task::GetItem(id));
-                    self.tasks.push(Task::Reach(Box::new(cursor), target));
+                    self.tasks.push(Task::Reach(cursor, target));
                     return Ok(());
                 }
                 Ok(None) => {}
@@ -209,8 +184,8 @@ impl Machine<'_> {
 
     /// Pushes `work` again, then forces `lazy`, whose value the work takes
     /// off the value stack when it goes on, or discards if `discard`.
-    fn rest_waits(&mut self, work: Box<RestWork>, lazy: &Lazy, discard: bool) {
-        self.tasks.push(Task::Rest(work));
+    fn rest_waits(&mut self, work: Task, lazy: &Lazy, discard: bool) {
+        self.tasks.push(work);
         if discard {
             self.tasks.push(Task::Discard);
         }
@@ -225,13 +200,13 @@ impl Machine<'_> {
 
     /// Goes on computing a list's rest, which is the value being computed:
     /// pushes the list it is, once it is found.
-    pub(super) fn rest_step(&mut self, mut work: Box<RestWork>) {
-        let span = work.making.span;
-        match &work.making.step {
+    pub(super) fn rest_step(&mut self, making: Making) {
+        let span = making.span;
+        match &making.step {
             Step::Map { source, f } => {
                 let Some(Value::List(part)) = source.computed() else {
                     let source = source.clone();
-                    return self.rest_waits(work, &source, true);
+                    return self.rest_waits(Task::Rest(making), &source, true);
                 };
                 let fails = self.calling_fails(f);
                 let rest = part.rest().map(|rest| {
@@ -251,7 +226,7 @@ impl Machine<'_> {
             Step::Convert { source, coercion } => {
                 let Some(Value::List(part)) = source.computed() else {
                     let source = source.clone();
-                    return self.rest_waits(work, &source, true);
+                    return self.rest_waits(Task::Rest(making), &source, true);
                 };
                 let rest = part.rest().map(|rest| {
                     let step = Step::Convert {
@@ -270,56 +245,91 @@ impl Machine<'_> {
             Step::Join { first, then } => {
                 let Some(Value::List(part)) = first.computed() else {
                     let first = first.clone();
-                    return self.rest_waits(work, &first, true);
+                    return self.rest_waits(Task::Rest(making), &first, true);
                 };
                 let rest = self.joined(part.rest().cloned(), then, span);
                 self.values.push(Value::List(part.known_from(0, rest)));
             }
-            Step::Filter { test, .. } => {
-                let test = test.clone();
-                self.filter_step(work, test);
+            Step::Filter { source, from, test } => {
+                self.filter_step(Cursor::at(source, *from), test.clone(), None, span);
             }
-            Step::Window { .. } => self.window_step(work),
-            Step::Chunks { .. } => self.chunks_step(work),
-            Step::Pull { iterator, pull } => {
-                if !work.called {
-                    work.called = true;
-                    let fails = self.calling_fails(pull);
-                    let call = self.call_given(pull, iterator.clone(), span, fails);
-                    return self.rest_waits(work, &call, false);
-                }
-                let pull = pull.clone();
-                let list = match self.pop().plain() {
-                    Value::None => List::new(Vec::new()),
-                    Value::List(pair) => {
-                        let [item, rest] = pair.known() else {
-                            unreachable!(
-                                "the checker guarantees an iterator gives an item and the rest"
-                            );
-                        };
-                        // A rest that is a list already is the list's rest
-                        // as it is.
-                        let rest = match rest.computed() {
-                            Some(Value::List(_)) => rest.clone(),
-                            _ => {
-                                let fails = self.calling_fails(&pull) || rest.may_fail();
-                                self.next_rest(
-                                    Step::Pull {
-                                        iterator: rest.clone(),
-                                        pull,
-                                    },
-                                    span,
-                                    fails,
-                                )
-                            }
-                        };
-                        List::one(item.clone(), Some(rest))
-                    }
-                    _ => unreachable!("the checker guarantees what an iterator gives"),
+            Step::Window {
+                source,
+                from,
+                skip,
+                take,
+            } => {
+                let cursor = if *from == 0 {
+                    source.cursor_near(*skip)
+                } else {
+                    Cursor::at(source, *from)
                 };
-                self.values.push(Value::List(list));
+                self.window_step(cursor, *skip, *take, span);
+            }
+            Step::Chunks {
+                source,
+                from,
+                size,
+                windows,
+                previous,
+            } => {
+                let mut start = Cursor::at(source, *from);
+                let (chunk, cursor, next_window) =
+                    match previous.as_ref().and_then(|hint| hint.resume()) {
+                        Some((window, end)) => {
+                            // Advance the recipe's start by one slot, as for
+                            // a normal window. Only its new last slot can wait.
+                            let first = start.next();
+                            debug_assert!(matches!(first, Next::Item(_)));
+                            (Chunk::Sliding(window), end, Some(start))
+                        }
+                        None => (Chunk::Gathering(Vec::new()), start, None),
+                    };
+                self.chunks_step(Box::new(ChunkWork {
+                    span,
+                    size: *size,
+                    windows: *windows,
+                    cursor,
+                    chunk,
+                    next_window,
+                }));
+            }
+            Step::Pull { iterator, pull } => {
+                let fails = self.calling_fails(pull);
+                let call = self.call_given(pull, iterator.clone(), span, fails);
+                self.rest_waits(Task::Pulled(pull.clone(), span), &call, false);
             }
         }
+    }
+
+    pub(super) fn pulled(&mut self, pull: Function, span: Span) {
+        let list = match self.pop().plain() {
+            Value::None => List::new(Vec::new()),
+            Value::List(pair) => {
+                let [item, rest] = pair.known() else {
+                    unreachable!("the checker guarantees an iterator gives an item and the rest");
+                };
+                // A rest that is a list already is the list's rest
+                // as it is.
+                let rest = match rest.computed() {
+                    Some(Value::List(_)) => rest.clone(),
+                    _ => {
+                        let fails = self.calling_fails(&pull) || rest.may_fail();
+                        self.next_rest(
+                            Step::Pull {
+                                iterator: rest.clone(),
+                                pull,
+                            },
+                            span,
+                            fails,
+                        )
+                    }
+                };
+                List::one(item.clone(), Some(rest))
+            }
+            _ => unreachable!("the checker guarantees what an iterator gives"),
+        };
+        self.values.push(Value::List(list));
     }
 
     /// The rest of a join after a part whose own rest is `rest`, when the
@@ -362,13 +372,14 @@ impl Machine<'_> {
 
     /// Goes on with `Filter`: tests its source's items in turn, each once,
     /// until one passes, which it gives with a rest that goes on after it.
-    fn filter_step(&mut self, mut work: Box<RestWork>, test: Function) {
-        let span = work.making.span;
-        let Step::Filter { source, from, .. } = &work.making.step else {
-            unreachable!("a filter's work")
-        };
-        let cursor = work.cursor.get_or_insert_with(|| Cursor::at(source, *from));
-        if let Some(item) = work.waiting.take() {
+    pub(super) fn filter_step(
+        &mut self,
+        mut cursor: Cursor,
+        test: Function,
+        waiting: Option<Lazy>,
+        span: Span,
+    ) {
+        if let Some(item) = waiting {
             let Value::Bool(passed) = self.pop().plain() else {
                 unreachable!("the checker guarantees a test gives a `Bool`")
             };
@@ -389,37 +400,28 @@ impl Machine<'_> {
             Next::Item(item) => {
                 let fails = self.calling_fails(&test);
                 let call = self.call_given(&test, item.clone(), span, fails);
-                work.waiting = Some(item);
-                self.rest_waits(work, &call, false);
+                self.rest_waits(Task::Filter(cursor, test, Some(item), span), &call, false);
             }
             Next::End => self.values.push(Value::List(List::new(Vec::new()))),
-            Next::Need(rest) => self.rest_waits(work, &rest, true),
+            Next::Need(rest) => {
+                self.rest_waits(Task::Filter(cursor, test, None, span), &rest, true)
+            }
         }
     }
 
     /// Goes on with `Window`: skips what it skips, then gives what its
     /// source knows of what it takes, with a rest for what is left.
-    fn window_step(&mut self, mut work: Box<RestWork>) {
-        let span = work.making.span;
-        let Step::Window {
-            source,
-            from,
-            skip,
-            take,
-        } = &work.making.step
-        else {
-            unreachable!("a window's work")
-        };
-        let (skip, take) = (*skip, *take);
-        let cursor = work.cursor.get_or_insert_with(|| {
-            if *from == 0 {
-                source.cursor_near(skip)
-            } else {
-                Cursor::at(source, *from)
-            }
-        });
+    pub(super) fn window_step(
+        &mut self,
+        mut cursor: Cursor,
+        skip: usize,
+        take: Option<usize>,
+        span: Span,
+    ) {
         match cursor.reach(skip) {
-            Err(rest) => return self.rest_waits(work, &rest, true),
+            Err(rest) => {
+                return self.rest_waits(Task::Window(cursor, skip, take, span), &rest, true);
+            }
             Ok(false) => return self.values.push(Value::List(List::new(Vec::new()))),
             Ok(true) => {}
         }
@@ -449,20 +451,9 @@ impl Machine<'_> {
 
     /// Goes on with `Chunks`: gathers the next chunk or window, and gives
     /// it with a rest for those after it.
-    fn chunks_step(&mut self, mut work: Box<RestWork>) {
-        let span = work.making.span;
-        let Step::Chunks {
-            source,
-            from,
-            size,
-            windows,
-            ..
-        } = &work.making.step
-        else {
-            unreachable!("a chunk's work")
-        };
-        let (size, windows) = (*size, *windows);
-        let cursor = work.cursor.get_or_insert_with(|| Cursor::at(source, *from));
+    pub(super) fn chunks_step(&mut self, mut work: Box<ChunkWork>) {
+        let (span, size, windows) = (work.span, work.size, work.windows);
+        let cursor = &mut work.cursor;
         let chunk = match &mut work.chunk {
             Chunk::Gathering(items) => {
                 while items.len() < size {
@@ -474,26 +465,18 @@ impl Machine<'_> {
                             items.push(item);
                         }
                         Next::End => break,
-                        Next::Need(rest) => return self.rest_waits(work, &rest, true),
+                        Next::Need(rest) => {
+                            return self.rest_waits(Task::Chunks(work), &rest, true);
+                        }
                     }
                 }
                 List::new(std::mem::take(items))
             }
-            Chunk::Sliding(previous) => {
-                // Advance the recipe's start by exactly one slot as for
-                // a normal window. Only the new last slot can need work.
-                work.next_window.get_or_insert_with(|| {
-                    let mut start = Cursor::at(source, *from);
-                    let first = start.next();
-                    debug_assert!(matches!(first, Next::Item(_)));
-                    start
-                });
-                match cursor.next() {
-                    Next::Item(item) => previous.shifted(item),
-                    Next::End => return self.values.push(Value::List(List::new(Vec::new()))),
-                    Next::Need(rest) => return self.rest_waits(work, &rest, true),
-                }
-            }
+            Chunk::Sliding(previous) => match cursor.next() {
+                Next::Item(item) => previous.shifted(item),
+                Next::End => return self.values.push(Value::List(List::new(Vec::new()))),
+                Next::Need(rest) => return self.rest_waits(Task::Chunks(work), &rest, true),
+            },
         };
         let ended = chunk.known_len() < size;
         if chunk.known_len() == 0 || (windows && ended) {
@@ -621,7 +604,7 @@ impl Machine<'_> {
             return false;
         }
         self.tasks.push(Task::Apply(id));
-        self.tasks.push(Task::Reach(Box::new(cursor), target));
+        self.tasks.push(Task::Reach(cursor, target));
         true
     }
 }

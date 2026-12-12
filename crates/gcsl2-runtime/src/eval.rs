@@ -264,9 +264,17 @@ enum Task {
     Finish,
     /// Move the cursor to the position, or to the end of its list if that
     /// is sooner, computing the rests on the way and no item.
-    Reach(Box<Cursor>, usize),
-    /// Go on computing a list's rest: see [`crate::rest`].
-    Rest(Box<lists::RestWork>),
+    Reach(Cursor, usize),
+    /// Start a list's rest, or retry after its source became ready.
+    Rest(crate::rest::Making),
+    /// Use the pair or end marker the iterator just returned.
+    Pulled(Function, Span),
+    /// Resume a filter after computing its source or testing an item.
+    Filter(Cursor, Function, Option<Lazy>, Span),
+    /// Resume skipping to the start of a list window.
+    Window(Cursor, usize, Option<usize>, Span),
+    /// Resume collecting a chunk or sliding window.
+    Chunks(Box<lists::ChunkWork>),
     /// Go on finding two lists' lengths, to compare them.
     EqualLengths(Box<lists::EqualLengths>),
     /// Compute a node that is a step of a block, not its value: the block
@@ -1576,7 +1584,7 @@ impl<'p> Machine<'p> {
                     && list.len().is_none()
                     && lists::converts_to_tuple(self.program, &coercion, value)
                 {
-                    let cursor = Box::new(Cursor::new(list));
+                    let cursor = Cursor::new(list);
                     self.tasks.push(Task::Convert(coercion, span));
                     self.tasks.push(Task::Reach(cursor, usize::MAX));
                     return Ok(());
@@ -1816,7 +1824,7 @@ impl<'p> Machine<'p> {
                 if let Value::List(list) = value.plain_ref()
                     && list.len().is_none()
                 {
-                    let cursor = Box::new(Cursor::new(list));
+                    let cursor = Cursor::new(list);
                     self.tasks.push(Task::Reach(cursor, usize::MAX));
                 }
             }
@@ -1828,6 +1836,12 @@ impl<'p> Machine<'p> {
                 }
             }
             Task::Rest(work) => self.rest_step(work),
+            Task::Pulled(pull, span) => self.pulled(pull, span),
+            Task::Filter(cursor, test, waiting, span) => {
+                self.filter_step(cursor, test, waiting, span)
+            }
+            Task::Window(cursor, skip, take, span) => self.window_step(cursor, skip, take, span),
+            Task::Chunks(work) => self.chunks_step(work),
             Task::EqualLengths(work) => self.equal_lengths(work),
             Task::CompletePopped(lazy) => {
                 let value = self.pop();
@@ -2405,8 +2419,7 @@ impl<'p> Machine<'p> {
                 *state = State::running(making.span, self.run);
                 drop(state);
                 self.begin_computing(lazy, need);
-                self.tasks
-                    .push(Task::Rest(Box::new(lists::RestWork::new(making))));
+                self.tasks.push(Task::Rest(making));
             }
             State::Fold { plan, source } => {
                 let initial = source.take().expect("a reduction starts with a value");
@@ -5363,10 +5376,10 @@ mod tests {
     }
 
     #[test]
-    fn a_task_is_no_larger_than_before_several_strands() {
-        // Every value computed pushes a `Fill`, and every node evaluated a
-        // task: a larger task costs every program. 112 bytes at `56a8c66`.
-        assert!(std::mem::size_of::<Task>() <= 112);
+    fn list_continuations_do_not_enlarge_a_task() {
+        // Every value pushes a Fill. Inlining the chunk buffer would
+        // grow even unrelated calls from 80 to 104 bytes per task.
+        assert!(std::mem::size_of::<Task>() <= 80);
     }
 
     #[test]

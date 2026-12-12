@@ -114,21 +114,58 @@ fn abandoning_a_request_does_not_complete_a_shared_container() {
 
 #[test]
 fn a_paused_list_rest_resumes_once_and_keeps_its_identity() {
+    for (expression, expected) in [
+        ("source", "[1, 2, 4]"),
+        ("source.map(x => x + 10)", "[11, 12, 14]"),
+        ("source.skip(2).take(1)", "[4]"),
+        ("source.chunk(2)", "[[1, 2], [4]]"),
+        ("source.windows(2)", "[[1, 2], [2, 4]]"),
+        ("source + [8]", "[1, 2, 4, 8]"),
+        ("(source: List<Float>)", "[1.0, 2.0, 4.0]"),
+    ] {
+        paused_list(
+            &format!(
+                "let source = [1, 2, 3, 4].filter(x => x != 3 or accept())\nlet xs = {expression}"
+            ),
+            expected,
+        );
+    }
+    // Stop on the first item after a wide window, while the next one
+    // has already reused the overlap with its predecessor.
+    paused_list(
+        "let xs = (0..37).filter(i => i != 34 or accept()).windows(34).map(w => [w[0], w[-1]])",
+        "[[0, 33], [1, 35], [2, 36]]",
+    );
+    paused_list(
+        "type Count = distinct Int
+impl Iterator<Int> for Count {
+    fn next(): [Int, Iterator<Int>]? {
+        let n = (this: Int)
+        if n == 3 and not accept() { none }
+        else { [n, Count{ n + 1 }] }
+    }
+}
+let xs = Count{ 1 }.take(5)",
+        "[1, 2]",
+    );
+}
+
+fn paused_list(body: &str, expected: &str) {
     let mut bindings = Bindings::new();
     bindings.defer_all();
     let program = program(
-        "extern fn accept(): Bool\nlet xs = [1, 2, 3].filter(x => x != 2 or accept())\n[xs, xs]",
+        &format!("extern fn accept(): Bool\n{body}\n[xs, xs]"),
         bindings,
     );
     let Stop::Finished(Ok(root)) = program.request(Want::Look(program.root())).run() else {
-        panic!("the outer list does not need the filter")
+        panic!("the outer list does not need its items")
     };
     let Some(View::List(items)) = root.view() else {
         panic!("a pair of lists")
     };
     let identity = items[0].identity();
     let Stop::Waiting(first) = program.request(Want::Complete(items[0].clone())).run() else {
-        panic!("the second item needs the operation")
+        panic!("the list should wait for the operation in {body}")
     };
     let mut again = program.request(Want::Complete(items[1].clone()));
     let Stop::Waiting(next) = again.run() else {
@@ -141,14 +178,19 @@ fn a_paused_list_rest_resumes_once_and_keeps_its_identity() {
     let Stop::Finished(Ok(list)) = again.run() else {
         panic!("the rest should be available")
     };
-    assert_eq!(Value::from_gcsl(&list).unwrap().to_string(), "[1, 3]");
+    assert_eq!(
+        Value::from_gcsl(&list).unwrap().to_string(),
+        expected,
+        "{body}"
+    );
     assert_eq!(items[0].identity(), identity);
     let Stop::Finished(Ok(whole)) = program.request(Want::Complete(root)).run() else {
         panic!("both uses should share the completed rest")
     };
     assert_eq!(
         Value::from_gcsl(&whole).unwrap().to_string(),
-        "[[1, 3], [1, 3]]"
+        format!("[{expected}, {expected}]"),
+        "{body}"
     );
 }
 
