@@ -200,16 +200,87 @@ pub enum TypeDefKind {
 
 #[derive(Clone, Copy)]
 enum Rewrite<'a> {
-    Substitute(&'a [RtType]),
+    Substitute(&'a [RtType], Option<&'a Program>),
     Retable(&'a [u32]),
 }
 
 impl Rewrite<'_> {
     fn index(self, old: u32) -> u32 {
         match self {
-            Self::Substitute(_) => old,
+            Self::Substitute(..) => old,
             Self::Retable(types) => types[old as usize],
         }
+    }
+
+    fn shape(self, callable: &RtCallable) -> Arc<CallShape> {
+        let mut shape = callable.shape.clone();
+        let Self::Substitute(args, program) = self else {
+            return shape;
+        };
+        // A parameter written T takes a value, even when T turns out
+        // to be a callable. Match the checker's FnTy substitution. No
+        // hidden state slot is added to the body for this parameter.
+        for (index, (ty, param)) in callable
+            .params
+            .iter()
+            .zip(&callable.shape.params)
+            .enumerate()
+        {
+            if !param.call_only
+                && !param.escaping
+                && let RtType::Param(i) = outer_type(ty, program)
+                && let Some(arg) = args.get(*i as usize)
+                && matches!(outer_type(arg, program), RtType::Callable(_))
+            {
+                Arc::make_mut(&mut shape).params[index].escaping = true;
+            }
+        }
+        shape
+    }
+}
+
+/// Follow only the head of an alias, without substituting inside a
+/// callback like `type Visit<T> = (Visit<T>): T`. For an alias of a
+/// parameter remember which argument it selects, not what that argument
+/// was on this visit: `Id<Id<T>>` visits the same declaration twice.
+fn outer_type<'a>(mut ty: &'a RtType, program: Option<&'a Program>) -> &'a RtType {
+    let Some(program) = program else { return ty };
+    let mut path: Vec<&RtNamed> = Vec::new();
+    let mut heads: HashMap<u32, Option<usize>> = HashMap::new();
+    loop {
+        let (named, index) = match ty {
+            RtType::Named(named) => {
+                let def = program.type_def(named.def);
+                if !matches!(def.kind, TypeDefKind::Alias)
+                    || program.inspected_trait(named.def).is_some()
+                {
+                    return ty;
+                }
+                match heads.get(&named.def) {
+                    Some(Some(index)) => (named.as_ref(), *index),
+                    Some(None) => return ty,
+                    None => {
+                        if !matches!(def.target, RtType::Named(_) | RtType::Param(_)) {
+                            return &def.target;
+                        }
+                        heads.insert(named.def, None);
+                        path.push(named);
+                        ty = &def.target;
+                        continue;
+                    }
+                }
+            }
+            RtType::Param(index) => {
+                let Some(named) = path.pop() else { return ty };
+                heads.insert(named.def, Some(*index as usize));
+                (named, *index as usize)
+            }
+            _ => return ty,
+        };
+        let Some(next) = named.args.get(index) else {
+            return &RtType::Any;
+        };
+        ty = next;
     }
 }
 
@@ -243,10 +314,14 @@ struct Comparisons {
 impl RtType {
     /// The type with each parameter replaced by the type `args` gives it.
     pub fn substitute(&self, args: &[RtType]) -> RtType {
+        self.substitute_in(args, None)
+    }
+
+    fn substitute_in(&self, args: &[RtType], program: Option<&Program>) -> RtType {
         if args.is_empty() {
             return self.clone();
         }
-        self.rewrite(Rewrite::Substitute(args), &mut Copies::default())
+        self.rewrite(Rewrite::Substitute(args, program), &mut Copies::default())
     }
 
     /// Remap type declarations when moving a fragment to another table.
@@ -293,7 +368,7 @@ impl RtType {
                     .collect(),
             })),
             RtType::Callable(callable) => RtType::Callable(Arc::new(RtCallable {
-                shape: callable.shape.clone(),
+                shape: rewrite.shape(callable),
                 params: callable.params.iter().map(&mut each).collect(),
                 result: each(&callable.result),
                 written: callable.written.clone(),
@@ -312,7 +387,7 @@ impl RtType {
             RtType::Type(inner) => RtType::Type(Arc::new(each(inner))),
             RtType::Exact(inner) => RtType::Exact(Arc::new(each(inner))),
             RtType::Param(index) => match rewrite {
-                Rewrite::Substitute(args) => {
+                Rewrite::Substitute(args, _) => {
                     args.get(*index as usize).cloned().unwrap_or(RtType::Any)
                 }
                 Rewrite::Retable(_) => self.clone(),
@@ -472,7 +547,9 @@ impl Program {
     }
 
     fn declared_payload(&self, named: &RtNamed) -> RtType {
-        self.type_def(named.def).target.substitute(&named.args)
+        self.type_def(named.def)
+            .target
+            .substitute_in(&named.args, Some(self))
     }
 
     /// Whether every value of type `a` is a value of type `b`.
@@ -1053,6 +1130,60 @@ mod tests {
             leaf = RtType::Tuple(Arc::new([leaf.clone(), leaf]));
         }
         leaf
+    }
+
+    #[test]
+    fn substituting_a_callback_changes_only_the_value_parameters_shape() {
+        use crate::ir::ParamShape;
+
+        let callback = RtType::Callable(Arc::new(RtCallable {
+            shape: Arc::new(CallShape {
+                params: vec![],
+                ordered: false,
+            }),
+            params: vec![],
+            result: RtType::Int,
+            written: "(): Int".into(),
+        }));
+        let value = ParamShape {
+            default: false,
+            rest: false,
+            escaping: false,
+            call_only: false,
+        };
+        let called = ParamShape {
+            call_only: true,
+            ..value
+        };
+        let original = Arc::new(CallShape {
+            params: vec![value, called],
+            ordered: false,
+        });
+        let template = RtType::Callable(Arc::new(RtCallable {
+            shape: original.clone(),
+            params: vec![RtType::Param(0), callback.clone()],
+            result: RtType::Param(0),
+            written: "(T, (): Int): T".into(),
+        }));
+        let RtType::Callable(concrete) = template.substitute(&[callback]) else {
+            unreachable!()
+        };
+        assert_eq!(
+            concrete.shape.params,
+            [
+                ParamShape {
+                    escaping: true,
+                    ..value
+                },
+                called
+            ]
+        );
+        for ty in [template.substitute(&[RtType::Int]), template.retabled(&[])] {
+            let RtType::Callable(f) = ty else {
+                unreachable!()
+            };
+            assert!(Arc::ptr_eq(&f.shape, &original));
+        }
     }
 
     #[test]

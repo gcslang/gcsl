@@ -617,6 +617,52 @@ fn host_calls_check_the_selected_instance_and_return_its_value() {
 }
 
 #[test]
+fn specializing_a_value_parameter_with_a_callback_keeps_it_escaping() {
+    for (parameter, concrete, argument) in [
+        ("T", "(): Int", "wrap"),
+        ("T", "Callback", "wrap"),
+        ("T", "Callback", "_erased"),
+        ("Id<Id<T>>", "Id<Id<Callback>>", "_erased"),
+        ("Second<Int, T>", "Second<String, Callback>", "_erased"),
+    ] {
+        let (p, callable, arg) = callback_pair(&format!(
+            "type Callback = (): Int
+             type Id<T> = T
+             type Second<A, B> = B
+             type Wrapper<T> = ({parameter}): T
+             fn wrap(escaping g: Callback): Callback {{ g }}
+             fn apply(f: Wrapper<{concrete}>): Int {{ f(() => 4)() }}
+             let _erased: Any = wrap
+             {{ run = apply; arg = {argument} }}",
+        ));
+        let result = drive(p.test_request(Want::Call {
+            callable,
+            args: vec![arg],
+        }))
+        .unwrap();
+        assert_eq!(i64::from_gcsl(&result).unwrap(), 4);
+    }
+}
+
+#[test]
+fn a_call_only_parameter_cannot_stand_in_for_a_specialized_value_parameter() {
+    let (p, callable, arg) = callback_pair(
+        "type Callback = (): Int
+         type Wrapper<T> = (T): T
+         fn wrap(_g: Callback): Callback { () => 1 }
+         fn apply(f: Wrapper<Callback>): Int { f(() => 4)() }
+         let erased: Any = wrap
+         { run = apply; arg = erased }",
+    );
+    let failure = drive(p.test_request(Want::Call {
+        callable,
+        args: vec![arg],
+    }))
+    .unwrap_err();
+    assert!(failure.diagnostic.primary.message.contains("does not fit"));
+}
+
+#[test]
 fn a_generic_host_call_can_return_a_callable_as_a_value() {
     let (p, callable, arg) = callback_pair(
         "type Callback = (): Int

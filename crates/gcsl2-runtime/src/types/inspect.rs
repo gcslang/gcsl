@@ -145,18 +145,21 @@ impl<'p> Fitting<'p> {
             if bound[index].is_none() {
                 // The checker stores dependency bounds first. As in
                 // Head::kept, substitute them once, leaving cycles open.
-                types[index] = limit.substitute(&types);
+                types[index] = limit.substitute_in(&types, Some(self.program));
             } else if !matches!(limit, RtType::Any) {
-                types[index] = self.within_impl_bound(&types[index], &limit.substitute(&types))?;
+                types[index] = self.within_impl_bound(
+                    &types[index],
+                    &limit.substitute_in(&types, Some(self.program)),
+                )?;
             }
         }
         let mine: Vec<_> = head
             .args
             .iter()
-            .map(|pattern| pattern.substitute(&types))
+            .map(|pattern| pattern.substitute_in(&types, Some(self.program)))
             .collect();
         self.arguments_fit(&mine, args, variance)
-            .then(|| head.receiver.substitute(&types))
+            .then(|| head.receiver.substitute_in(&types, Some(self.program)))
     }
 }
 
