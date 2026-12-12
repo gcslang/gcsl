@@ -454,6 +454,118 @@ fn callback_pair(source: &str) -> (Program, Callable, gcsl2::Handle) {
 }
 
 #[test]
+fn a_host_argument_needs_the_right_callback_types_and_state_slots() {
+    for source in [
+        "fn apply(f: (Any): Int): Int { f(1) }
+         fn take(g: (): Int): Int { g() }
+         { run = apply; arg = take }",
+        "fn apply(f: ((): Int): Int): Int { f(() => 1) }
+         fn take(_g: Any): Int { 0 }
+         let t: Any = take
+         { run = apply; arg = t }",
+        "fn apply(f: (Int): Int): Int { f(1) }
+         fn take(g: String): Int { g.len() }
+         let t: Any = take
+         { run = apply; arg = t }",
+        "fn apply(f: (Int): String): Int { f(1).len() }
+         fn take(g: Int): Int { g }
+         let t: Any = take
+         { run = apply; arg = t }",
+        "{ run = String.len; arg = 1 }",
+    ] {
+        let (p, callable, arg) = callback_pair(source);
+        let failure = drive(p.test_request(Want::Call {
+            callable,
+            args: vec![arg],
+        }))
+        .unwrap_err();
+        assert!(
+            failure.diagnostic.primary.message.contains("does not fit"),
+            "{source}: {failure:?}"
+        );
+    }
+}
+
+#[test]
+fn a_host_can_supply_callbacks_with_defaults_aliases_and_erased_types() {
+    for (source, expected) in [
+        (
+            "fn apply(f: (Int): Int): Int { f(1) }
+          fn take(g: Int, more: Int = 4): Int { g + more }
+          let t: Any = take
+          { run = apply; arg = t }",
+            5,
+        ),
+        (
+            "type Callback<T> = (): T
+          fn apply(f: (Callback<Int>): Int): Int { f(() => 9) }
+          fn take(g: Callback<Int>): Int { g() }
+          let t: Any = take
+          { run = apply; arg = t }",
+            9,
+        ),
+        (
+            "type Callback<T> = (): T
+          fn apply(f: (Callback<Int>): Int): Int { f(() => 9) }
+          fn take<T>(g: Callback<T>): T { g() }
+          { run = apply; arg = take<Int> }",
+            9,
+        ),
+        (
+            "fn apply(f: (String): Int): Int { f(\"abc\") }
+          let t: Any = String.len
+          { run = apply; arg = t }",
+            3,
+        ),
+    ] {
+        let (p, callable, arg) = callback_pair(source);
+        let result = drive(p.test_request(Want::Call {
+            callable,
+            args: vec![arg],
+        }))
+        .unwrap();
+        assert_eq!(i64::from_gcsl(&result).unwrap(), expected);
+    }
+}
+
+#[test]
+fn a_host_cannot_answer_with_a_callback_of_the_wrong_type() {
+    struct Echo;
+    impl Operation for Echo {
+        fn needs(&self) -> &[Need] {
+            &[]
+        }
+        fn call(&self, call: &OperationCall<'_>) -> Answer {
+            Answer::Handle(call.args()[0].clone())
+        }
+    }
+    for deferred in [false, true] {
+        let mut bindings = Bindings::new();
+        if deferred {
+            bindings.defer_all();
+        } else {
+            bindings.operation("test:echo", Echo);
+        }
+        let p = program(load(
+            bindings,
+            "extern fn echo(escaping f: (String): Int): (Int): Int
+             fn length(s: String): Int { s.len() }
+             echo(length)(1)",
+        ));
+        let mut req = p.test_request(Want::Complete(p.root()));
+        if deferred {
+            let Stop::Waiting(calls) = req.run() else {
+                panic!("deferred call")
+            };
+            let arg = calls[0].deferred_call().unwrap().args()[0].clone();
+            calls[0].take_fulfil().unwrap().handle(arg);
+        }
+        let failure = drive(req).unwrap_err();
+        assert!(failure.diagnostic.message.contains("echo"), "{failure:?}");
+    }
+}
+
+#[test]
 fn host_calls_see_the_result_without_hidden_callback_state() {
     let (p, callable, arg) = callback_pair(
         "type Callback<T> = (): T

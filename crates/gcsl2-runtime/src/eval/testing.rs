@@ -15,9 +15,14 @@ pub(super) struct TypeTesting {
     frames: Vec<TestFrame>,
     /// The answer to the last test made, if one was.
     answer: Option<bool>,
-    /// Whether an integer passes where a float is expected, as a value
-    /// that is to be converted to the type does.
-    ints_as_floats: bool,
+    purpose: Purpose,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Language,
+    HostArgument,
+    HostAnswer,
 }
 
 enum TestFrame {
@@ -104,10 +109,18 @@ impl Machine<'_> {
 
 impl TypeTesting {
     pub(super) fn new(program: &Program, value: Value, ty: RtType) -> Self {
+        Self::value(program, value, ty, Purpose::Language)
+    }
+
+    pub(super) fn host_answer(program: &Program, value: Value, ty: RtType) -> Self {
+        Self::value(program, value, ty, Purpose::HostAnswer)
+    }
+
+    fn value(program: &Program, value: Value, ty: RtType, purpose: Purpose) -> Self {
         let mut testing = Self {
             frames: Vec::new(),
             answer: None,
-            ints_as_floats: false,
+            purpose,
         };
         testing.step(program, value, ty);
         testing
@@ -117,7 +130,7 @@ impl TypeTesting {
         Self {
             frames: vec![TestFrame::All(goals)],
             answer: Some(true),
-            ints_as_floats: true,
+            purpose: Purpose::HostArgument,
         }
     }
 
@@ -213,7 +226,7 @@ impl TypeTesting {
             RtType::Float => {
                 let fits = match value.plain_ref() {
                     Value::Float(_) => true,
-                    Value::Int(_) => self.ints_as_floats,
+                    Value::Int(_) => self.purpose == Purpose::HostArgument,
                     _ => false,
                 };
                 answer(self, fits);
@@ -328,11 +341,19 @@ impl TypeTesting {
                 self.frames.push(TestFrame::All(goals));
                 answer(self, true);
             }
-            RtType::Callable(callable) => answer(
-                self,
-                matches!(value.plain_ref(), Value::Function(function)
-                    if program.body(function.body()).shape().is_some_and(|own| own.fits(&callable.shape))),
-            ),
+            RtType::Callable(callable) => {
+                let Value::Function(function) = value.plain_ref() else {
+                    return answer(self, false);
+                };
+                let body = program.body(function.body());
+                let fits = match self.purpose {
+                    Purpose::Language => body.shape().is_some_and(|own| own.fits(&callable.shape)),
+                    Purpose::HostArgument | Purpose::HostAnswer => {
+                        !body.is_stateful() && program.host_callable_fits(body, &callable)
+                    }
+                };
+                answer(self, fits);
+            }
             RtType::Named(named) => {
                 let def = program.type_def(named.def);
                 match &def.kind {

@@ -480,6 +480,31 @@ impl Program {
         Fitting::new(self).fits(a, b)
     }
 
+    /// A host can supply a callable behind a broader type. Its shape
+    /// alone doesn't prove the body can take the advertised arguments.
+    pub(crate) fn host_callable_fits(&self, body: &crate::ir::Body, expected: &RtCallable) -> bool {
+        let Some(shape) = body.shape() else {
+            return false;
+        };
+        let mut fitting = Fitting::new(self);
+        if body.needs_instance() || body.host_params().len() != shape.params.len() {
+            // Never -> Any can only observe the shape, even for a body
+            // whose generic parameter and result types were erased.
+            return shape.fits(&expected.shape)
+                && expected
+                    .params
+                    .iter()
+                    .all(|p| fitting.fits(p, &RtType::Never))
+                && fitting.fits(&RtType::Any, &expected.result);
+        }
+        fitting.callable(
+            shape,
+            body.host_params(),
+            body.host_result().unwrap_or(&RtType::Any),
+            expected,
+        )
+    }
+
     /// Whether two types have the same values.
     pub fn same_type(&self, a: &RtType, b: &RtType) -> bool {
         self.type_fits(a, b) && self.type_fits(b, a)
@@ -783,6 +808,25 @@ impl<'p> Fitting<'p> {
         fits
     }
 
+    fn callable(
+        &mut self,
+        shape: &CallShape,
+        params: &[RtType],
+        result: &RtType,
+        expected: &RtCallable,
+    ) -> bool {
+        shape.fits(&expected.shape)
+            && params
+                .iter()
+                .zip(&expected.params)
+                .zip(shape.params.iter().zip(&expected.shape.params))
+                .all(|((a, b), (given, wanted))| {
+                    (given.call_only == wanted.call_only || self.fits(b, &RtType::Never))
+                        && self.fits(b, a)
+                })
+            && self.fits(result, &expected.result)
+    }
+
     /// Whether `a` fits `b`, taking any declared type on either side as
     /// what it means.
     fn unfold(&mut self, a: &RtType, b: &RtType) -> bool {
@@ -891,17 +935,7 @@ impl<'p> Fitting<'p> {
                     })
             }
             (T::Callable(mine), T::Callable(theirs)) => {
-                mine.shape.fits(&theirs.shape)
-                    && mine
-                        .params
-                        .iter()
-                        .zip(&theirs.params)
-                        .zip(mine.shape.params.iter().zip(&theirs.shape.params))
-                        .all(|((a, b), (given, expected))| {
-                            (given.call_only == expected.call_only || self.fits(b, &T::Never))
-                                && self.fits(b, a)
-                        })
-                    && self.fits(&mine.result, &theirs.result)
+                self.callable(&mine.shape, &mine.params, &mine.result, theirs)
             }
             (T::Callable(_), T::AnyCallable) => true,
             (T::Int, T::Int)

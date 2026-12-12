@@ -332,7 +332,7 @@ impl Machine<'_> {
             failure,
         });
         self.values.push(value.clone());
-        self.test_type(Box::new(TypeTesting::new(self.program, value, ty)));
+        self.test_type(Box::new(TypeTesting::host_answer(self.program, value, ty)));
         Ok(())
     }
 

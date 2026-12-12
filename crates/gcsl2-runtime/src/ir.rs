@@ -317,8 +317,13 @@ pub struct Body {
     stateful: bool,
     /// For a function's body, how the function is called.
     shape: Option<Arc<CallShape>>,
-    /// The types of positional arguments supplied by a host.
-    host_params: Vec<crate::types::RtType>,
+    /// Positional parameters and, for a known signature, the result.
+    /// Keep these together so a callable needs at most one allocation.
+    host_types: Box<[crate::types::RtType]>,
+    has_host_result: bool,
+    /// At least one parameter depends on an unknown type. A host call
+    /// needs a concrete instantiation before supplying those arguments.
+    needs_instance: bool,
     /// How each argument a host supplies is converted to its parameter's
     /// type, as a call written in GCSL converts it, in the order of
     /// `host_params`.
@@ -351,7 +356,16 @@ pub struct Body {
 impl Body {
     /// The positional parameter types used for host calls.
     pub fn host_params(&self) -> &[crate::types::RtType] {
-        &self.host_params
+        &self.host_types[..self.host_types.len() - usize::from(self.has_host_result)]
+    }
+
+    pub(crate) fn host_result(&self) -> Option<&crate::types::RtType> {
+        self.has_host_result
+            .then(|| self.host_types.last().expect("the result was recorded"))
+    }
+
+    pub(crate) fn needs_instance(&self) -> bool {
+        self.needs_instance
     }
 
     /// How each argument a host supplies is converted, as
@@ -1840,7 +1854,7 @@ impl Fragment {
         }
         let mut bodies = self.bodies.clone();
         for body in &mut bodies {
-            for ty in &mut body.host_params {
+            for ty in &mut body.host_types {
                 *ty = ty.retabled(types);
             }
             for coercion in body.host_coercions.iter_mut().flatten() {
@@ -3265,7 +3279,24 @@ impl ProgramBuilder {
 
     /// Records the types of positional arguments for a host call.
     pub fn set_host_params(&mut self, body: BodyId, params: Vec<crate::types::RtType>) {
-        self.bodies[body.index()].host_params = params;
+        self.set_host_signature(body, params, None, false);
+    }
+
+    /// Records the types for calling this body from a host and checking
+    /// it when a host supplies it as a callback. A generic parameter that
+    /// couldn't be lowered needs the signature of the specific instance.
+    pub fn set_host_signature(
+        &mut self,
+        body: BodyId,
+        mut params: Vec<crate::types::RtType>,
+        result: Option<crate::types::RtType>,
+        needs_instance: bool,
+    ) {
+        let body = &mut self.bodies[body.index()];
+        body.has_host_result = result.is_some();
+        params.extend(result);
+        body.host_types = params.into();
+        body.needs_instance = needs_instance;
     }
 
     /// Records how each argument a host supplies to the function whose

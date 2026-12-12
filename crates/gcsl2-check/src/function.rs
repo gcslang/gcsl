@@ -2785,25 +2785,7 @@ impl Checker<'_> {
             let explanation = (self.modules.inspects() && ty.params.iter().all(|p| p.default))
                 .then(|| Box::new(gcsl2_runtime::ir::Explanation { source, parts }));
             self.record_body_signature(body, &ty, !errors.params.is_empty(), explanation);
-            if !self.standard_host_only() {
-                let params = ty
-                    .params
-                    .iter()
-                    .map(|param| {
-                        self.rt_type(&param.ty, &HashMap::new())
-                            .unwrap_or(gcsl2_runtime::types::RtType::Any)
-                    })
-                    .collect();
-                self.builder.set_host_params(body, params);
-                // A host's argument is converted as a call written here
-                // converts it: whatever its own type, to the parameter's.
-                let coercions = ty
-                    .params
-                    .iter()
-                    .map(|param| self.full_coercion(&param.ty).map(Arc::new))
-                    .collect();
-                self.builder.set_host_coercions(body, coercions);
-            }
+            self.record_host_signature(body, &ty);
             if let Some(def) = spec.def {
                 let name = self.scopes.bindings[self.defs[def.0].binding().0].name_span;
                 self.builder.set_definition(body, name);

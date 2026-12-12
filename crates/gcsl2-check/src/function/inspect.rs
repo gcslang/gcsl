@@ -1,11 +1,45 @@
 //! Callable inspection records the declaration's types, independently
 //! of which arguments reach it at run time.
 
+use std::sync::Arc;
+
 use super::{BodyId, Checker, FnTy, HashMap, Ty};
 use gcsl2_runtime::ir::Signature;
 use gcsl2_runtime::types::RtType;
 
 impl Checker<'_> {
+    /// Keep the types a host needs to call this body, or to supply it
+    /// as another callable's argument. A generic stand-in can't prove a
+    /// signature after the type of the specific instance has been lost.
+    pub(crate) fn record_host_signature(&mut self, body: BodyId, ty: &FnTy) {
+        if self.standard_host_only() {
+            return;
+        }
+        let mut params = Vec::with_capacity(ty.params.len() + 1);
+        let mut needs_instance = false;
+        for param in &ty.params {
+            params.push(self.rt_type(&param.ty, &HashMap::new()).unwrap_or_else(|| {
+                needs_instance = true;
+                RtType::Any
+            }));
+        }
+        let result = if needs_instance {
+            None
+        } else {
+            self.rt_type(&ty.result, &HashMap::new())
+        };
+        self.builder
+            .set_host_signature(body, params, result, needs_instance);
+        // A host's argument is converted as a call written here
+        // converts it: whatever its own type, to the parameter's.
+        let coercions = ty
+            .params
+            .iter()
+            .map(|param| self.full_coercion(&param.ty).map(Arc::new))
+            .collect();
+        self.builder.set_host_coercions(body, coercions);
+    }
+
     pub(crate) fn record_signature(&mut self, body: BodyId, ty: &FnTy) {
         self.record_body_signature(body, ty, false, None);
     }
