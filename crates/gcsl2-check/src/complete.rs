@@ -20,7 +20,7 @@
 //! not listed. The members of values of one type read in one file are
 //! worked out once, since the `impl`s visible depend only on the file.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gcsl2_diagnostics::Span;
@@ -193,14 +193,27 @@ impl Checker<'_> {
             .as_deref_mut()
             .map(|recorder| std::mem::take(&mut recorder.texts))
             .unwrap_or_default();
-        let mut inner: Vec<(Expr, Ty)> = Vec::new();
+        // Only block-valued bindings can have expectations of their own.
+        // Find them in one walk, preserving repeated writes of a name in
+        // statement order, then visit them in the expected field order.
+        let mut nested: HashMap<String, Vec<Expr>> = HashMap::new();
+        for statement in block.statements() {
+            if let gcsl2_syntax::ast::Stmt::Binding(binding) = statement
+                && let Some(value @ (Expr::Block(_) | Expr::Paren(_))) = binding.value()
+                && let Some(name) = binding.name().and_then(|written| written.text())
+            {
+                nested.entry(name).or_default().push(value);
+            }
+        }
+        let mut inner = Vec::new();
+        let mut seen = HashSet::new();
         for member in operational.members().iter() {
             let Ty::Object(object) = member else {
                 continue;
             };
             let optional = object.optional_fields();
             for (name, ty) in object.fields().iter().chain(&optional) {
-                if fields.iter().any(|field| field.name == *name) {
+                if !seen.insert(name.clone()) {
                     continue;
                 }
                 let signature = match ty {
@@ -216,15 +229,8 @@ impl Checker<'_> {
                     from: MemberFrom::Field,
                     hides: None,
                 });
-                // A block the block gives this field has to fit its type.
-                for statement in block.statements() {
-                    if let gcsl2_syntax::ast::Stmt::Binding(binding) = statement
-                        && binding.name().and_then(|written| written.text()).as_deref()
-                            == Some(&**name)
-                        && let Some(value) = binding.value()
-                    {
-                        inner.push((value, ty.clone()));
-                    }
+                if let Some(values) = nested.remove(&**name) {
+                    inner.extend(values.into_iter().map(|value| (value, ty.clone())));
                 }
             }
         }

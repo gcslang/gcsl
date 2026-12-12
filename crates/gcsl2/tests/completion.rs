@@ -842,6 +842,30 @@ fn a_first_default_is_filled_by_an_argument_given_by_position() {
 // Fields of a block that has to fit a type.
 
 #[test]
+fn nested_block_completions_follow_the_written_name_through_parentheses() {
+    let fields = (0..64)
+        .map(|i| format!("item{i}: {{ value{i}: Int; note{i}: String }}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let asked = one(&format!(
+        "type Package = {{ {fields} }}
+         package: Package = {{
+             item63 = {{ value63 = 1; note63 = \"ok\" }}
+             item2 = (({{ value2 = 2; ‸ }}))
+             item1 = {{ value1 = 3 }}
+         }}"
+    ));
+    let found = asked.completions();
+    let fields: Vec<_> = found
+        .candidates
+        .iter()
+        .filter(|candidate| candidate.origin == Origin::ExpectedField)
+        .map(|candidate| &*candidate.name)
+        .collect();
+    assert_eq!(fields, ["note2"]);
+}
+
+#[test]
 fn fields_a_block_given_a_type_has_not_written() {
     let source = "type Size = { width: Int; height: Int; depth: Int }
 fn volume(s: Size): Int { s.width * s.height * s.depth }
