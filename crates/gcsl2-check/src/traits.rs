@@ -3424,6 +3424,7 @@ impl Checker<'_> {
         self.begin_errors();
         let body = self.builder.begin_body(callable.params.len());
         self.builder.set_shape(body, Arc::new(callable.shape()));
+        self.record_signature(body, &callable);
         let depth = self.builder.depth();
         let input =
             |this: &Self, index: usize| SlotAt::at(&this.builder, depth, this.builder.input(index));

@@ -132,6 +132,113 @@ fn local() {
 }
 
 #[test]
+fn definition_points_at_the_written_name_for_an_entry_and_its_thunk() {
+    let text = r#"defkind test(_name: String, body: Thunk<Int>) {
+    inspect.definition(body)
+}
+test boots() { 1 // 0 }
+fn work(): Int { 3 }
+let f = inspect.definition(work)
+let g = test@boots()
+[f?.kind, f?.name, f?.file, f?.line, g?.kind, g?.name, g?.line,
+ inspect.identical(g, inspect.definition(test@boots)), inspect.definition(() => 2)]"#;
+    assert_eq!(
+        value(text),
+        r#"["fn", "work", "input.gcsls", 6, "test", "boots", 5, true, none]"#
+    );
+}
+
+#[test]
+fn parameters_keep_declared_types_and_defaults() {
+    let text = r#"type ID = distinct Int
+fn work(value: ID, _label: String = "unknown"): ID { value }
+let p = inspect.parameters(work)
+[p.map(x => x.name), p.map(x => x.hasDefault),
+ p[0].`type` == ID, p[1].`type` == String, inspect.parameters(() => 2)]"#;
+    assert_eq!(
+        value(text),
+        r#"[["value", "_label"], [false, true], true, true, []]"#
+    );
+}
+
+#[test]
+fn generic_parameters_describe_their_bounds_and_undecided_lambdas() {
+    let text = r#"fn first<T: Int>(items: List<T>): T { items[0] }
+let id = x => x
+let p = inspect.parameters(id)
+[inspect.parameters(first<Int>)[0].`type` == List<Int>, p[0].name, p[0].`type` == Any]"#;
+    assert_eq!(value(text), r#"[true, "x", true]"#);
+}
+
+#[test]
+fn separately_checked_definitions_keep_their_own_files_and_type_numbers() {
+    let files = MemoryHost::new()
+        .with_file("/proj/mod.gcsl", "")
+        .with_file(
+            "/proj/lib/part.gcsl",
+            "type ID = distinct String\nfn id(x: ID): ID { x }",
+        )
+        .with_file(
+            "/proj/main.gcsl",
+            r#"import "inspect"
+import id, ID from lib
+type Other = distinct String
+let p = inspect.parameters(id)[0]
+let place = inspect.definition(id)
+[place?.directory, place?.file, place?.line, p.`type` == ID, p.`type` == Other]"#,
+        );
+    let mut sources = gcsl2::SourceMap::new();
+    let result = gcsl2::run_file(
+        &mut sources,
+        Arc::new(files),
+        &Options::new(),
+        "/proj/main.gcsl".as_ref(),
+    )
+    .unwrap();
+    assert!(
+        result.diagnostics.is_empty(),
+        "{}",
+        render(&result.diagnostics, &sources, Color::Never)
+    );
+    assert_eq!(
+        result.value.unwrap().to_string(),
+        r#"["/proj/lib", "/proj/lib/part.gcsl", 2, true, false]"#
+    );
+}
+
+#[test]
+fn thunks_with_different_unused_arguments_have_different_identities() {
+    let text = r#"defkind test(_name: String, body: Thunk<Int>) { body }
+test boots(_x: Int) { 1 }
+let a = test@boots(10)
+let b = test@boots(11)
+[inspect.identical(a, b), inspect.args(a)["_x"], inspect.args(b)["_x"]]"#;
+    assert_eq!(value(text), "[false, 10, 11]");
+}
+
+#[test]
+fn unused_named_arguments_are_fixed_and_stay_lazy() {
+    let text = r#"extern fn read(): Int
+defkind test(_name: String, body: Thunk<Int>) {
+    inspect.args(body)
+}
+test boots(_n: Int, _later: Int, _label: String = "first") { 4 }
+let fixed = test@boots(12, read())
+[fixed["_n"], fixed["_label"], inspect.args(() => 1)]"#;
+    assert_eq!(value(text), r#"[12, "first", {}]"#);
+}
+
+#[test]
+fn throws_keeps_known_errors_and_widens_callback_errors() {
+    let text = r#"fn ok(): Int { 1 }
+fn call(f: (): Int): Int { f() }
+type Error::Oops = {}
+fn bad(): Int { throw Error::Oops{} }
+[inspect.throws(ok) == Never, inspect.throws(call) == Error, inspect.throws(bad) == Error::Oops]"#;
+    assert_eq!(value(text), "[true, true, true]");
+}
+
+#[test]
 fn raw_and_identical_ignore_overridden_display_and_equality() {
     let text = r#"type Version = distinct String
 impl Equatable for Version { fn equalBy(): Any { (this: String).replace(".0", "") } }

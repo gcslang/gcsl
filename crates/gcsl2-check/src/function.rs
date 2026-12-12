@@ -52,6 +52,7 @@
 
 mod answers;
 mod arguments;
+mod inspect;
 
 pub(crate) use arguments::Matched;
 
@@ -1544,6 +1545,12 @@ impl Checker<'_> {
             ..(**caller_ty).clone()
         });
         let body = *body;
+        if let DefBody::Built(body) = body
+            && self.modules.inspects()
+        {
+            let throws = self.inspected_throws(&ty);
+            self.builder.set_throws(body, throws);
+        }
         self.log_def(caller);
         self.defs[caller.0].state = DefState::Checked {
             body,
@@ -2195,6 +2202,7 @@ impl Checker<'_> {
         let branch = self.branch(&[], |this| {
             let mut ok = true;
             let mut param_tys: Vec<ParamTy> = Vec::with_capacity(params.len());
+            let mut fixed = Vec::new();
             let mut rest_seen: Option<Span> = None;
             // The bindings it changes start with the values it is given.
             let mut carried: Vec<(BindingId, SlotAt)> = Vec::new();
@@ -2320,6 +2328,9 @@ impl Checker<'_> {
                     Some(Pattern::Name(name)) => name.text().map(Arc::from),
                     _ => None,
                 };
+                if matches!(spec.body, BodySyntax::Kinded(_)) && let Some(name) = &name {
+                    fixed.push((Arc::clone(name), slot.slot));
+                }
                 if let Some(pattern) = param.pattern() {
                     let binding = BindingId(this.scopes.bindings.len());
                     if let Some(recorder) = &mut this.recorder {
@@ -2468,7 +2479,15 @@ impl Checker<'_> {
                 BodySyntax::Operation(_) => unreachable!("an `extern fn` has no code"),
                 BodySyntax::Kinded(def) => {
                     let id = spec.def.expect("a definition of a kind is a definition");
-                    this.kinded_call(id, def, body_span)
+                    let call = this.kinded_call(id, def, body_span);
+                    if let Some(thunk) = this.body_proper {
+                        let binding = this.defs[id.0].binding();
+                        this.builder.set_definition(thunk, this.scopes.bindings[binding.0].name_span);
+                        if !fixed.is_empty() {
+                            this.builder.set_fixed_args(thunk, fixed);
+                        }
+                    }
+                    call
                 }
                 BodySyntax::Property(_) => this.property_body(body_span),
             };
@@ -2667,6 +2686,7 @@ impl Checker<'_> {
         if let Some(entry) = entry {
             self.builder.set_entry(body, entry);
             self.builder.set_shape(body, Arc::new(ty.shape()));
+            self.record_signature(body, &ty);
             if !self.standard_host_only() {
                 let params = ty
                     .params

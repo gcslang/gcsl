@@ -1970,14 +1970,20 @@ impl Ty {
     /// This type with each type parameter in it, but in a declared type's
     /// meaning, replaced by `Any`.
     pub(crate) fn vars_as_any(&self) -> Ty {
-        let mut vars: Vec<DeclId> = Vec::new();
+        self.substitute_with(&|_| Some(Ty::Any))
+    }
+
+    /// A signature may also mention variables from an enclosing function
+    /// or impl. Follow each bound once, erasing variables within it so
+    /// that a recursive constraint such as `T: Add<T, T>` stops.
+    pub(crate) fn vars_as_bounds(&self) -> Ty {
+        let mut bounds = HashMap::new();
         self.each_var(&mut |var| {
-            if !vars.contains(&var.id) {
-                vars.push(var.id.clone());
-            }
+            bounds
+                .entry(var.id.clone())
+                .or_insert_with(|| var.bound().vars_as_any());
         });
-        let map: HashMap<DeclId, Ty> = vars.into_iter().map(|id| (id, Ty::Any)).collect();
-        self.substitute(&map)
+        self.substitute(&bounds)
     }
 
     /// Calls `found` with each type parameter this type holds, anywhere in

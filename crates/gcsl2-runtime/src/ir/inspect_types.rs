@@ -7,6 +7,7 @@ use crate::types::{InspectedTrait, TypeDefKind};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct InspectedTypes {
+    pub(crate) locations: Option<super::signatures::Locations>,
     members: HashMap<u32, Vec<u32>>,
     traits: HashMap<u32, InspectedTrait>,
 }

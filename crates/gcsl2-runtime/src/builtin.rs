@@ -291,6 +291,19 @@ primitives! {
     InspectOrdered: "isOrdered"(RtType::AnyCallable) -> Bool, &[], by_machine;
     /// Whether the callable is known to need no host.
     InspectPure: "isPure"(RtType::AnyCallable) -> Bool, &[], by_machine;
+    /// Where a function was declared.
+    InspectDefinition: "definition"(RtType::AnyCallable) -> optional(record([
+        ("kind", StringType), ("name", StringType), ("directory", StringType),
+        ("file", StringType), ("line", IntType),
+    ])), &[], by_machine;
+    /// The parameters a callable takes.
+    InspectParameters: "parameters"(RtType::AnyCallable) -> list(record([
+        ("name", StringType), ("type", type_arg()), ("hasDefault", Bool),
+    ])), &[], by_machine;
+    /// The named arguments fixed in a kind's thunk.
+    InspectArgs: "args"(RtType::AnyCallable) -> RtType::StringMap(Arc::new(Any)), &[], by_machine;
+    /// The errors a call can throw.
+    InspectThrows: "throws"(RtType::AnyCallable) -> type_arg(), &[], by_machine;
     /// A property's declaration determines the result type.
     InspectProperty: "property"(RtType::AnyCallable, Any) -> Any, &[], by_machine;
     /// A type's declared name.
@@ -403,6 +416,20 @@ fn by_machine(_: &[Value]) -> Answer {
 }
 
 impl Builtin {
+    /// Whether the primitive takes one callable of any signature and
+    /// inspects it without calling it.
+    pub fn inspects_callable(self) -> bool {
+        matches!(
+            self,
+            Self::InspectPure
+                | Self::InspectOrdered
+                | Self::InspectDefinition
+                | Self::InspectParameters
+                | Self::InspectArgs
+                | Self::InspectThrows
+        )
+    }
+
     /// Whether the machine runs it itself, since it makes lazy values: the
     /// list primitives.
     pub(crate) fn is_run_by_machine(self) -> bool {
@@ -451,6 +478,16 @@ impl Builtin {
     pub(crate) fn run(self, arguments: &[Value]) -> Answer {
         (self.primitive().run)(arguments)
     }
+}
+
+fn record<const N: usize>(fields: [(&str, RtType); N]) -> RtType {
+    RtType::Object(Arc::new(crate::types::RtObject {
+        fields: fields
+            .into_iter()
+            .map(|(name, ty)| (name.into(), name.into(), ty))
+            .collect(),
+        rests: Vec::new(),
+    }))
 }
 
 fn type_arg() -> RtType {

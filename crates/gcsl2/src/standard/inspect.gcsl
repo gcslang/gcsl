@@ -7,6 +7,18 @@ extern "builtin" fn identical(a: Any, b: Any): Bool
 # The language's own debug form, ignoring Debug.
 extern "builtin" fn raw(value: Any): String
 
+# Where the callable was declared, if it has a declaration.
+extern "builtin" fn definition(f: Callable): { kind: String; name: String; directory: String; file: String; line: Int }?
+
+# Parameters in declaration order.
+extern "builtin" fn parameters(f: Callable): List<{ name: String; `type`: Type; hasDefault: Bool }>
+
+# The named arguments of a kind's thunk, still lazy.
+extern "builtin" fn args(thunk: Callable): { [String]: Any }
+
+# The errors the callable can throw.
+extern "builtin" fn `throws`(f: Callable): Type
+
 # Whether calling this function is ordered.
 extern "builtin" fn isOrdered(f: Callable): Bool
 

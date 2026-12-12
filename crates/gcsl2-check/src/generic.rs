@@ -205,10 +205,11 @@ impl Checker<'_> {
         };
         let (checked, _, _) = self.function(spec);
         let failed = self.diagnostics.error_count() > errors;
-        let param_tys = match checked {
-            Ok((_, ty)) | Err(Some(ty)) => ty.params.clone(),
+        let prototype = match checked {
+            Ok((_, ty)) | Err(Some(ty)) => ty,
             Err(None) => return Typed::ERROR,
         };
+        let param_tys = prototype.params.clone();
 
         let shape = CallShape {
             params: param_tys
@@ -225,6 +226,7 @@ impl Checker<'_> {
         let lambda = self.builder.begin_body(0);
         self.builder.end_body();
         self.builder.set_shape(lambda, Arc::new(shape.clone()));
+        self.record_signature(lambda, &prototype);
         let id = (span.range, self.builder.current_body());
         let ty = LambdaTy {
             id,

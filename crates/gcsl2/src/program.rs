@@ -178,7 +178,7 @@ impl std::fmt::Debug for Program {
 pub(crate) struct ProgramData {
     pub(crate) graph: Arc<Graph>,
     pub(crate) sources: Arc<SourceMap>,
-    pub(crate) paths: HashMap<FileId, PathBuf>,
+    pub(crate) paths: Arc<HashMap<FileId, PathBuf>>,
     pub(crate) library_files: Vec<FileId>,
     pub(crate) library_trace: bool,
     pub(crate) root_type: RtType,
@@ -362,7 +362,7 @@ impl Program {
         library_trace: bool,
     ) -> Loaded {
         let sources = Arc::new(sources.clone());
-        let paths = session.paths();
+        let paths = Arc::new(session.paths());
         let library_files = session.library_files();
         let mut program = None;
         if let Some(mut ir) = checked.program.take()
@@ -373,6 +373,7 @@ impl Program {
             // So that a failure in the library is reported at the author's
             // call it arose in, even once the call has returned.
             ir.set_library_files(&library_files);
+            ir.set_inspection_sources(&sources, &paths);
             let ir = Arc::new(ir);
             if !checked.diagnostics.iter().any(Diagnostic::is_error) {
                 program = Some(Self(Arc::new_cyclic(|this| {

@@ -97,6 +97,18 @@ fn primitive_type(ty: &RtType) -> Ty {
         RtType::Tuple(items) => Ty::Tuple(items.iter().map(primitive_type).collect()),
         // `{ [Any]: Any }`, every object, which the prelude names `Object`.
         RtType::Object(object) if object.fields.is_empty() => crate::ty::every_object(),
+        RtType::Object(object) => Ty::Object(Arc::new(crate::ty::ObjectTy::new(
+            object
+                .fields
+                .iter()
+                .map(|(key, _, ty)| {
+                    (
+                        Arc::from(key.as_name().expect("a primitive record field")),
+                        primitive_type(ty),
+                    )
+                })
+                .collect(),
+        ))),
         _ => unreachable!("the primitive table uses only known types"),
     }
 }
@@ -450,8 +462,7 @@ impl Checker<'_> {
         } else {
             input.zip(&params).all(|(input, param)| {
                 // Only inspection accepts a callable without a signature.
-                matches!(builtin, Builtin::InspectOrdered | Builtin::InspectPure)
-                    && matches!(input, Ty::Callable)
+                builtin.inspects_callable() && matches!(input, Ty::Callable)
                     || fits_primitive(input, param)
             }) && fits_primitive(&ty.result, &result)
         };

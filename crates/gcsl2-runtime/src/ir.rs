@@ -75,6 +75,9 @@
 //! lazy.
 
 mod inspect_types;
+mod signatures;
+
+pub use signatures::Signature;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -1720,6 +1723,7 @@ pub struct Fragment {
     /// entry's and, for a definition of a kind, its body proper's. Kept
     /// apart from the bodies, which few definitions have.
     properties: Vec<(BodyId, Arc<DefinitionProperties>)>,
+    signatures: Vec<(BodyId, signatures::InspectedBody)>,
 }
 
 impl Fragment {
@@ -1798,6 +1802,11 @@ impl Fragment {
             bodies,
             fails: self.fails.clone(),
             properties: self.properties.clone(),
+            signatures: self
+                .signatures
+                .iter()
+                .map(|(body, info)| (*body, info.retabled(types)))
+                .collect(),
         }
     }
 }
@@ -2284,6 +2293,7 @@ pub struct Checkpoint {
     nodes: usize,
     bodies: usize,
     properties: usize,
+    signatures: usize,
     globals: usize,
     switches: usize,
     /// The bodies open then, with how many initializers each had.
@@ -2334,6 +2344,7 @@ pub struct ProgramBuilder {
     /// The properties put on the definitions whose bodies these are: see
     /// [`Fragment::properties`].
     properties: Vec<(BodyId, Arc<DefinitionProperties>)>,
+    signatures: Vec<signatures::Record>,
     /// The fragment each body belongs to, by its place in `roots`.
     fragments: Vec<u32>,
     /// The root body of each fragment, in the order they were begun.
@@ -2393,6 +2404,7 @@ impl Default for ProgramBuilder {
             message: None,
             first_message: None,
             properties: Vec::new(),
+            signatures: Vec::new(),
         }
     }
 }
@@ -2726,6 +2738,7 @@ impl ProgramBuilder {
             nodes: self.node_bodies.len(),
             bodies: self.bodies.len(),
             properties: self.properties.len(),
+            signatures: self.signatures.len(),
             globals: self.globals.len(),
             switches: self.switches.len(),
             open: self
@@ -2762,6 +2775,7 @@ impl ProgramBuilder {
             .retain(|node| (node.0 as usize) < checkpoint.nodes);
         self.bodies.truncate(checkpoint.bodies);
         self.properties.truncate(checkpoint.properties);
+        self.signatures.truncate(checkpoint.signatures);
         self.fragments.truncate(checkpoint.bodies);
         self.roots.retain(|root| root.index() < checkpoint.bodies);
         // The earliest record of each body opened since is the one that
@@ -3277,7 +3291,10 @@ impl ProgramBuilder {
             root_body,
             "root must be a node of a fragment's root body"
         );
-        self.find_captures(root);
+        // A thunk fixes its arguments even when no module asks about
+        // them. Importing inspect must never change its identity.
+        let (signatures, mut fixed) = self.take_signatures();
+        self.find_captures(root, &fixed);
         for body in &mut self.bodies {
             body.fails = body
                 .initializers
@@ -3346,8 +3363,18 @@ impl ProgramBuilder {
                 bodies: Vec::with_capacity(*bodies as usize),
                 fails: Vec::new(),
                 properties: Vec::new(),
+                signatures: Vec::new(),
             })
             .collect();
+        for (owner, signature) in signatures {
+            let info = signatures::InspectedBody {
+                signature,
+                fixed: fixed.remove(&owner).unwrap_or_default(),
+            };
+            fragments[fragment_of(owner).index()]
+                .signatures
+                .push((body(owner), info));
+        }
         for (owner, properties) in std::mem::take(&mut self.properties) {
             let properties = Arc::new(DefinitionProperties {
                 keys: properties.keys.clone(),
@@ -3360,6 +3387,9 @@ impl ProgramBuilder {
         }
         // Nested definitions finish before their enclosing bodies.
         for fragment in &mut fragments {
+            fragment
+                .signatures
+                .sort_unstable_by_key(|(body, _)| body.index());
             fragment
                 .properties
                 .sort_unstable_by_key(|(body, _)| body.index());
@@ -3499,7 +3529,7 @@ impl ProgramBuilder {
     /// bodies from the last begun to the first does that. Functions can
     /// refer to each other in any order, so the search is repeated until
     /// it finds nothing more: the slots found only grow, so it ends.
-    fn find_captures(&mut self, root: NodeId) {
+    fn find_captures(&mut self, root: NodeId, fixed: &signatures::Fixed) {
         let mut entries = vec![None; self.bodies.len()];
         entries[self.node_bodies[root.0 as usize].index()] = Some(root);
         let mut functions = false;
@@ -3565,6 +3595,11 @@ impl ProgramBuilder {
                 }
                 for instance in &body.instances {
                     outer.extend(self.bodies[instance.index()].outer.iter());
+                }
+                if !fixed.is_empty()
+                    && let Some(args) = fixed.get(&BodyId::new(index))
+                {
+                    outer.extend(args.iter().map(|(_, slot)| SlotRef::local(*slot)));
                 }
                 outer.sort_unstable();
                 outer.dedup();

@@ -3922,10 +3922,7 @@ impl<'p> Machine<'p> {
                 let (b, a) = (self.pop(), self.pop());
                 Ok(Value::Bool(self.identical(a, b)))
             }
-            NodeKind::Builtin(
-                builtin @ (crate::Builtin::InspectOrdered | crate::Builtin::InspectPure),
-                _,
-            ) => {
+            NodeKind::Builtin(builtin, _) if builtin.inspects_callable() => {
                 let Value::Function(function) = self.pop().plain() else {
                     unreachable!("only callables fit Callable")
                 };
