@@ -35,7 +35,7 @@ uses backticks because `in` is a keyword.
 import File, Dir from "fs"
 
 let tool = File("/bin/echo")
-let result = tool.run(arguments = ["hello"], `in` = Dir.current(), output = "capture")
+let result = tool.run(cmd"hello", `in` = Dir.current(), output = "capture")
 assert result.stdout == "hello\n"
 ```
 
@@ -65,3 +65,13 @@ Pass `check = false` to inspect the result yourself instead.
 
 The optional `timeout` takes a `Duration` from `"time"`. If the deadline
 expires, the host stops the command and throws `Error::Timeout`.
+
+## End a script
+
+`process.exit(status)` ends the script, even inside a `try`. The default
+status is zero. The command returns the low eight bits of the status
+without printing a result. For example, `process.exit(-1)` returns 255.
+
+With `Bindings::system`, the embedding process stays alive. The request
+ends with a failure whose `exit_status()` gives the requested status.
+Other failures give `None`.
