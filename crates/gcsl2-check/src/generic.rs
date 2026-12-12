@@ -351,7 +351,7 @@ impl Checker<'_> {
         let mut spreads: HashMap<TextRange, Spreading> = self.spreads(args);
         let matched = self.match_args(
             &function.params,
-            &lambda.shown,
+            crate::function::ArgumentTarget::Function(&lambda.shown),
             args,
             trailing,
             &spreads,

@@ -160,6 +160,23 @@ fn what_is_not_a_constant_is_reported() {
 }
 
 #[test]
+fn property_arguments_name_the_property_in_errors() {
+    for (args, problem) in [
+        ("()", "this property is missing"),
+        ("(secnds = 3)", "this property has no parameter `secnds`"),
+    ] {
+        let report = failure(&format!(
+            "property timeout(seconds: Int)\n#[timeout{args}] fn f() {{ 1 }}\nf()"
+        ));
+        assert!(report.contains(problem), "{report}");
+        assert!(
+            report.contains("`property timeout(seconds: Int)`"),
+            "{report}"
+        );
+    }
+}
+
+#[test]
 fn a_property_is_checked_as_a_call_of_it_is() {
     let check = "property timeout(seconds: Int)\nproperty slow()\nproperty repeated tag(name: String)\nfn f(): Int { 1 }\n";
     for (name, put) in [

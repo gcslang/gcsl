@@ -54,7 +54,7 @@ mod answers;
 mod arguments;
 mod inspect;
 
-pub(crate) use arguments::Matched;
+pub(crate) use arguments::{ArgumentTarget, Matched};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -3634,7 +3634,14 @@ impl Checker<'_> {
         };
 
         let mut spreads = self.spreads(args);
-        let matched = self.match_args(&function.params, &function, args, trailing, &spreads, span);
+        let matched = self.match_args(
+            &function.params,
+            ArgumentTarget::Function(&function),
+            args,
+            trailing,
+            &spreads,
+            span,
+        );
         if let Some(call) = &site {
             self.note_call_site(call, &function, Vec::new(), &matched, span);
         }

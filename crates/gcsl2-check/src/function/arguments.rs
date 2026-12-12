@@ -16,6 +16,12 @@ use crate::suggest::similar;
 use crate::ty::ParamTy;
 use crate::{Checker, Ty};
 
+/// The signature in an argument diagnostic, rendered only on error.
+pub(crate) enum ArgumentTarget<'a> {
+    Function(&'a dyn Display),
+    Property(&'a str, &'a crate::ty::FnTy),
+}
+
 /// What fills a parameter. A known-length spread can fill several
 /// consecutive positional parameters with the same argument.
 enum Source<'a> {
@@ -88,17 +94,26 @@ impl Checker<'_> {
     /// ones in order to the parameters that allow them, named ones by
     /// name, the trailing block to the last positional parameter,
     /// and those left to a rest parameter. Report mismatches, showing
-    /// the callable as `shown` only when a diagnostic needs it.
+    /// the target only when a diagnostic needs it.
     pub(crate) fn match_args<'a>(
         &mut self,
         params: &[ParamTy],
-        shown: &dyn Display,
+        target: ArgumentTarget<'_>,
         args: &'a [Arg],
         trailing: Option<&'a BlockExpr>,
         spreads: &HashMap<TextRange, Spreading>,
         span: Span,
     ) -> Matched<'a> {
-        let shown = LazyCell::new(|| shown.to_string());
+        let noun = match target {
+            ArgumentTarget::Function(_) => "function",
+            ArgumentTarget::Property(..) => "property",
+        };
+        let shown = LazyCell::new(|| match target {
+            ArgumentTarget::Function(signature) => signature.to_string(),
+            ArgumentTarget::Property(name, ty) => {
+                format!("property {name}{}", crate::properties::params_shown(ty))
+            }
+        });
         let mut given: Vec<Source> = params.iter().map(|_| Source::Default).collect();
         let mut by_name = None;
         let mut fill: Vec<usize> = (0..params.len())
@@ -166,7 +181,7 @@ impl Checker<'_> {
                         None => {
                             let names = params.iter().filter_map(|param| param.name.as_deref());
                             let mut diagnostic = Diagnostic::error(
-                                format!("this function has no parameter {}", quoted(&name)),
+                                format!("this {noun} has no parameter {}", quoted(&name)),
                                 name_span,
                             )
                             .with_note(format!("it is `{}`", *shown));
@@ -251,7 +266,7 @@ impl Checker<'_> {
                     } else {
                         let mut diagnostic = Diagnostic::error(
                             format!(
-                                "this function takes {} by position",
+                                "this {noun} takes {} by position",
                                 match fill.len() {
                                     0 => "no arguments".to_owned(),
                                     1 => "1 argument".to_owned(),
@@ -296,8 +311,12 @@ impl Checker<'_> {
         // A call that is wrong already can lack arguments only because of
         // that.
         if ok && !missing.is_empty() {
+            let (subject, action) = match target {
+                ArgumentTarget::Function(_) => ("call", "calls"),
+                ArgumentTarget::Property(..) => ("property", "is"),
+            };
             let message = match &missing[..] {
-                [(index, one)] => format!("this call is missing {}", param_name(one, *index)),
+                [(index, one)] => format!("this {subject} is missing {}", param_name(one, *index)),
                 several => {
                     let names: Vec<String> = several
                         .iter()
@@ -306,11 +325,14 @@ impl Checker<'_> {
                             None => format!("parameter {}", index + 1),
                         })
                         .collect();
-                    format!("this call is missing the parameters {}", join_names(&names))
+                    format!(
+                        "this {subject} is missing the parameters {}",
+                        join_names(&names)
+                    )
                 }
             };
             self.report(
-                Diagnostic::error(message, span).with_note(format!("it calls `{}`", *shown)),
+                Diagnostic::error(message, span).with_note(format!("it {action} `{}`", *shown)),
             );
             ok = false;
         }

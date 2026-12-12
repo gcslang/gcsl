@@ -568,8 +568,14 @@ impl Checker<'_> {
         let reported = self.diagnostics.len();
         let checkpoint = self.checkpoint();
         let mut spreads = self.spreads(&args);
-        let callee = format!("property {shown}{}", params_shown(&ty));
-        let matched = self.match_args(&ty.params, &callee, &args, None, &spreads, span);
+        let matched = self.match_args(
+            &ty.params,
+            crate::function::ArgumentTarget::Property(&shown, &ty),
+            &args,
+            None,
+            &spreads,
+            span,
+        );
         if self.recorder.is_some() {
             self.note_property_site(&named, &list, &ty, &matched, span);
         }
@@ -1191,7 +1197,7 @@ impl Checker<'_> {
 
 /// `ty`'s parameters as a property's declaration writes them, as in
 /// `(seconds: Int)`.
-fn params_shown(ty: &FnTy) -> String {
+pub(crate) fn params_shown(ty: &FnTy) -> String {
     let params: Vec<String> = ty
         .params
         .iter()
