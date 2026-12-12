@@ -293,6 +293,16 @@ primitives! {
     InspectPure: "isPure"(RtType::AnyCallable) -> Bool, &[], by_machine;
     /// A property's declaration determines the result type.
     InspectProperty: "property"(RtType::AnyCallable, Any) -> Any, &[], by_machine;
+    /// A type's declared name.
+    InspectName: "name"(type_arg()) -> optional(StringType), &[], by_machine;
+    /// The named fields of an object type.
+    InspectFields: "fields"(type_arg()) -> optional(RtType::StringMap(Arc::new(type_arg()))), &[], by_machine;
+    /// Explicitly declared members of an enumeration.
+    InspectMembers: "members"(type_arg()) -> list(type_arg()), &[], by_machine;
+    /// The type under a distinct type or enum member.
+    InspectPayload: "payload"(type_arg()) -> optional(type_arg()), &[], by_machine;
+    /// Whether a trait implementation applies to a type.
+    InspectImplements: "implements"(type_arg(), type_arg()) -> Bool, &[], by_machine;
 }
 
 /// The objects of `value`, a list that [`keys_with`] made, or an empty one,
@@ -441,6 +451,10 @@ impl Builtin {
     pub(crate) fn run(self, arguments: &[Value]) -> Answer {
         (self.primitive().run)(arguments)
     }
+}
+
+fn type_arg() -> RtType {
+    RtType::Type(Arc::new(Any))
 }
 
 fn optional(ty: RtType) -> RtType {

@@ -633,6 +633,19 @@ impl Meanings {
     pub(crate) fn own(&mut self, def: Arc<TypeDef>) {
         self.0.push(def);
     }
+
+    /// Members declared in source, including ones no expression mentions.
+    pub(crate) fn enum_members(&self) -> impl Iterator<Item = &Arc<TypeDef>> {
+        self.0.iter().filter(|def| {
+            matches!(
+                def.kind,
+                DefKind::Member {
+                    implicit: false,
+                    ..
+                }
+            )
+        })
+    }
 }
 
 impl Drop for Meanings {

@@ -15,3 +15,18 @@ extern "builtin" fn isPure(f: Callable): Bool
 
 # The record or records put on the callable's declaration.
 extern "builtin" fn property<P>(f: Callable, p: Property<P>): P
+
+# The declared name of a type, if it has one.
+extern "builtin" fn name(T: Type): String?
+
+# The named fields of an object type.
+extern "builtin" fn fields(T: Type): { [String]: Type }?
+
+# An enum's declared members.
+extern "builtin" fn members(E: Type): List<Type>
+
+# The type under a distinct type or an enum member.
+extern "builtin" fn payload(T: Type): Type?
+
+# Whether an implementation of the trait applies to the type.
+extern "builtin" fn implements(T: Type, Trait: Type): Bool

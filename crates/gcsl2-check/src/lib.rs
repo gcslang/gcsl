@@ -1992,8 +1992,12 @@ impl Checker<'_> {
                 if let Some(ty) = self.rt_type(&typed.ty, &HashMap::new()) {
                     root_type = ty;
                 }
+                let inspected = self.modules.inspects().then(|| self.inspected_types());
                 operations = self.operation_places();
                 let mut program = self.builder.finish_linked(node, linked);
+                if let Some((members, traits)) = inspected {
+                    program.set_inspected_types(members, traits);
+                }
                 if self.modules.prelude().is_some()
                     && let Some(debug) = host_declarations
                         .iter()

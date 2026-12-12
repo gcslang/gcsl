@@ -74,6 +74,8 @@
 //! result that can fail before it chooses a side, and leaves the rest
 //! lazy.
 
+mod inspect_types;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -2006,6 +2008,7 @@ pub struct Program {
     message: Option<(FragmentId, BodyId)>,
     /// What is the library's code: see [`Program::set_library_files`].
     library: Library,
+    pub(crate) inspected_types: Option<Box<inspect_types::InspectedTypes>>,
 }
 
 /// What of a program is the library's code, which a failure is not
@@ -3484,6 +3487,7 @@ impl ProgramBuilder {
             error_family: self.error_family,
             message,
             library: Library::default(),
+            inspected_types: None,
         }
     }
 

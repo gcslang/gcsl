@@ -86,6 +86,13 @@ fn primitive_type(ty: &RtType) -> Ty {
             Ty::Literal(Literal::String(text.clone()))
         }
         RtType::List(item) => Ty::List(Arc::new(primitive_type(item))),
+        RtType::Type(inner) => Ty::Type(Arc::new(primitive_type(inner))),
+        RtType::StringMap(item) => Ty::Object(Arc::new(crate::ty::ObjectTy::keyed(
+            vec![],
+            vec![],
+            vec![],
+            vec![(Ty::String, primitive_type(item))],
+        ))),
         RtType::Union(types) => Ty::written_union(types.iter().map(primitive_type)),
         RtType::Tuple(items) => Ty::Tuple(items.iter().map(primitive_type).collect()),
         // `{ [Any]: Any }`, every object, which the prelude names `Object`.

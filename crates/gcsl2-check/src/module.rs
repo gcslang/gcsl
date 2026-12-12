@@ -247,6 +247,12 @@ impl Modules {
         self.standard_modules.push(module);
     }
 
+    pub(crate) fn inspects(&self) -> bool {
+        self.standard_modules
+            .iter()
+            .any(|unit| self.module_name(*unit) == Some("inspect"))
+    }
+
     pub(crate) fn is_standard_module(&self, unit: UnitId) -> bool {
         self.standard_modules.contains(&unit)
             || self

@@ -19,7 +19,8 @@ use gcsl2_diagnostics::{Diagnostic, Span};
 use gcsl2_runtime::Value;
 use gcsl2_runtime::ir::NodeKind;
 use gcsl2_runtime::types::{
-    RtCallable, RtImplicit, RtNamed, RtObject, RtType, TypeDef, TypeDefKind,
+    InspectedImpl, InspectedTrait, RtCallable, RtImplicit, RtNamed, RtObject, RtType, TypeDef,
+    TypeDefKind,
 };
 
 use crate::named::{TypeBinding, shown_name};
@@ -31,6 +32,90 @@ use crate::{Checker, Ty, Typed};
 type Params = HashMap<DeclId, u32>;
 
 impl Checker<'_> {
+    /// Build inspection metadata only at final link, where every unit's
+    /// declarations and the local types in separate answers are available.
+    /// An enum member need not be used as a value to be discoverable.
+    pub(crate) fn inspected_types(&mut self) -> (Vec<u32>, HashMap<u32, InspectedTrait>) {
+        let declarations = self
+            ._declared
+            .iter()
+            .map(|declared| &declared._meanings)
+            .chain(std::iter::once(&self.type_defs))
+            .chain(
+                self.linked
+                    .values()
+                    .map(|(_, answer)| &answer.computation._meanings),
+            )
+            .chain(
+                self.linked_units
+                    .values()
+                    .map(|(answer, _)| &*answer._meanings),
+            );
+        // Several globals can come from the same computation. Visit it
+        // once and restore source order independently of link order.
+        let mut seen = std::collections::HashSet::new();
+        let mut members: Vec<_> = declarations
+            .filter(|defs| seen.insert(std::ptr::from_ref(*defs)))
+            .flat_map(crate::ty::Meanings::enum_members)
+            .cloned()
+            .collect();
+        members.sort_by_key(|def| match def.id() {
+            DeclId::At(span, _) | DeclId::Member(span, _) => {
+                (span.file.index(), span.range.start())
+            }
+        });
+        members.dedup_by(|left, right| left.id() == right.id());
+        let members = members.iter().map(|def| self.rt_def(def)).collect();
+
+        // Only traits represented in the runtime type table can be
+        // inspected. The ordinary table already holds the union for a
+        // plain trait. A generic trait additionally needs its impl heads.
+        let mut traits = HashMap::new();
+        for id in self.trait_order.clone() {
+            let Some(&index) = self.rt_defs.get(&id) else {
+                continue;
+            };
+            let mut info = InspectedTrait::default();
+            if let Some(shape) = self.traits[&id].def.shape() {
+                info.variance = shape.variance.iter().map(|v| (v.given, v.taken)).collect();
+                info.heads = shape
+                    .heads
+                    .iter()
+                    .filter_map(|head| self.inspected_impl(head))
+                    .collect();
+            }
+            traits.insert(index, info);
+        }
+        (members, traits)
+    }
+
+    fn inspected_impl(&mut self, head: &crate::ty::Head) -> Option<InspectedImpl> {
+        let params: Params = head
+            .vars
+            .iter()
+            .enumerate()
+            .map(|(index, var)| {
+                (
+                    var.id().clone(),
+                    u32::try_from(index).expect("few parameters"),
+                )
+            })
+            .collect();
+        Some(InspectedImpl {
+            bounds: head
+                .vars
+                .iter()
+                .map(|var| self.rt_type(&var.bound(), &params))
+                .collect::<Option<_>>()?,
+            args: head
+                .args
+                .iter()
+                .map(|arg| self.rt_type(arg, &params))
+                .collect::<Option<_>>()?,
+            receiver: self.rt_type(&head.ty, &params)?,
+        })
+    }
+
     /// A type's runtime name, including the module that declares it.
     fn runtime_type_name(&self, def: &crate::TypeDef) -> Arc<str> {
         let name = shown_name(&def.name);

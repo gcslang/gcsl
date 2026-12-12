@@ -147,6 +147,29 @@ pub struct TypeDef {
     pub target: RtType,
 }
 
+/// The type information inspection needs about a trait with parameters.
+/// A plain trait already has its full meaning in [`TypeDef::target`].
+#[derive(Clone, Debug, Default)]
+pub struct InspectedTrait {
+    /// In parameter order, whether a member gives out and takes in that
+    /// type. An unused parameter must fit both ways.
+    pub variance: Vec<(bool, bool)>,
+    /// The implementations that can contribute to this trait's meaning.
+    pub heads: Vec<InspectedImpl>,
+}
+
+/// The types in one generic `impl`, with its type parameters represented
+/// by [`RtType::Param`]. Inspection never needs a method's code.
+#[derive(Clone, Debug)]
+pub struct InspectedImpl {
+    /// Each parameter's bound, used when no argument supplies its type.
+    pub bounds: Vec<RtType>,
+    /// The arguments given to the trait.
+    pub args: Vec<RtType>,
+    /// The type the implementation is for.
+    pub receiver: RtType,
+}
+
 /// What a type declaration declares.
 #[derive(Clone, Debug)]
 pub enum TypeDefKind {
@@ -182,6 +205,16 @@ impl RtType {
             RtType::StringMap(element) => RtType::StringMap(Arc::new(each(element))),
             RtType::Tuple(items) => RtType::Tuple(items.iter().map(each).collect()),
             RtType::Union(members) => RtType::Union(members.iter().map(each).collect()),
+            RtType::Callable(callable) => RtType::Callable(Arc::new(RtCallable {
+                shape: callable.shape.clone(),
+                params: callable.params.iter().map(each).collect(),
+                result: each(&callable.result),
+                written: callable.written.clone(),
+            })),
+            RtType::Implicit(member) => RtType::Implicit(Arc::new(RtImplicit {
+                payload: each(&member.payload),
+                ..(**member).clone()
+            })),
             RtType::Object(object) => RtType::Object(Arc::new(RtObject {
                 fields: object
                     .fields

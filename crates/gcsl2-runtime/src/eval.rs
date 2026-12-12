@@ -93,6 +93,7 @@
 
 mod host;
 mod inspect;
+mod inspect_types;
 mod keys;
 mod lists;
 mod testing;
@@ -3879,6 +3880,20 @@ impl<'p> Machine<'p> {
                 Ok(Value::Function(function.with_body(*body)))
             }
             NodeKind::Not(_) => Ok(Value::Bool(!boolean(self.pop()))),
+            NodeKind::Builtin(
+                builtin @ (crate::Builtin::InspectName
+                | crate::Builtin::InspectFields
+                | crate::Builtin::InspectMembers
+                | crate::Builtin::InspectPayload),
+                _,
+            ) => {
+                let value = self.pop();
+                Ok(self.inspect_type(*builtin, value))
+            }
+            NodeKind::BuiltinMany(crate::Builtin::InspectImplements, _) => {
+                let (trait_ty, ty) = (self.pop(), self.pop());
+                Ok(self.inspect_implements(ty, trait_ty))
+            }
             NodeKind::BuiltinMany(crate::Builtin::InspectProperty, _) => {
                 let (property, function) = (self.pop(), self.pop());
                 self.inspect_property(function, property, node.span)
