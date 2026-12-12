@@ -73,6 +73,8 @@ impl Dir {
 
     extern fn exists() -> Bool
     extern fn entries() -> List<File | Dir> throws Error::NotFound | Error::Io
+    extern fn files(pattern: String = "*") -> List<File> throws Error::NotFound | Error::Io
+    extern fn dirs(pattern: String = "*") -> List<Dir> throws Error::NotFound | Error::Io
     extern fn create() -> {} throws Error::PermissionDenied | Error::WrongKind | Error::Io
     extern fn remove(recursive: Bool = false, missingOk: Bool = false) -> {} throws Error::NotFound | Error::NotEmpty | Error::PermissionDenied | Error::Io
 

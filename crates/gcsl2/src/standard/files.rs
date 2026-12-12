@@ -116,16 +116,67 @@ fn as_text(path: PathBuf) -> Result<String> {
 }
 
 fn entries(call: &OperationCall<'_>, path: String) -> Result<Vec<Value>> {
-    let mut entries = fs::read_dir(&path)
-        .and_then(|items| items.collect::<io::Result<Vec<_>>>())
-        .map_err(|e| read_error(&path, e))?;
-    entries.sort_unstable_by_key(|entry| entry.file_name());
-    entries
+    list(call, path, "*".into(), None)
+}
+
+fn list(
+    call: &OperationCall<'_>,
+    path: String,
+    pattern: String,
+    directories: Option<bool>,
+) -> Result<Vec<Value>> {
+    use glob::{MatchOptions, Pattern};
+    let invalid = |e| Error::io(&path, e);
+    let glob = Pattern::new(&pattern).map_err(invalid)?;
+    let options = MatchOptions {
+        require_literal_separator: true,
+        ..MatchOptions::new()
+    };
+    // Never interpolate the directory into a glob. In particular a
+    // directory name containing brackets is ordinary text. Prune each
+    // level before **, and never follow links while descending.
+    let prefix: Vec<_> = pattern
+        .split('/')
+        .take_while(|s| *s != "**")
+        .map(Pattern::new)
+        .collect::<std::result::Result<_, _>>()
+        .map_err(invalid)?;
+    let recursive = pattern.split('/').any(|part| part == "**");
+    let root = Path::new(&path);
+    let mut pending = vec![(root.to_owned(), 0)];
+    let mut matches = Vec::new();
+    while let Some((dir, depth)) = pending.pop() {
+        let read = |e| read_error(&dir.to_string_lossy(), e);
+        for item in fs::read_dir(&dir).map_err(read)? {
+            let entry = item.map_err(read)?;
+            let file = entry.path();
+            let Some(name) = file.file_name().and_then(|s| s.to_str()) else {
+                return Err(Error::io(&file.to_string_lossy(), "the path is not UTF-8"));
+            };
+            if let Some(part) = prefix.get(depth)
+                && !part.matches(name)
+            {
+                continue;
+            }
+            let is_dir = entry.file_type().map_err(read)?.is_dir();
+            if directories.is_none_or(|wanted| wanted == is_dir)
+                && glob.matches_path_with(
+                    file.strip_prefix(root).expect("a child of this directory"),
+                    options,
+                )
+            {
+                matches.push((as_text(file.clone())?, is_dir));
+            }
+            if is_dir && (recursive || depth + 1 < prefix.len()) {
+                pending.push((file, depth + 1));
+            }
+        }
+    }
+    matches.sort_unstable();
+    matches
         .into_iter()
-        .map(|entry| {
-            let kind = entry.file_type().map_err(|e| read_error(&path, e))?;
-            let name = if kind.is_dir() { "fs:Dir" } else { "fs:File" };
-            let text = as_text(entry.path())?;
+        .map(|(text, is_dir)| {
+            let name = if is_dir { "fs:Dir" } else { "fs:File" };
             call.program()
                 .make(name, Value::String(text.into()))
                 .map_err(|e| Error::io(&path, e))
@@ -198,6 +249,18 @@ pub(super) fn bind(bindings: &mut Bindings, streams: &Streams) {
     });
     bindings.function("fs:Dir.exists", |p: String| Path::new(&p).is_dir());
     bindings.function("fs:Dir.entries", entries);
+    bindings.function(
+        "fs:Dir.files",
+        |call: &OperationCall<'_>, path: String, pattern: String| {
+            list(call, path, pattern, Some(false))
+        },
+    );
+    bindings.function(
+        "fs:Dir.dirs",
+        |call: &OperationCall<'_>, path: String, pattern: String| {
+            list(call, path, pattern, Some(true))
+        },
+    );
     bindings.function("fs:Dir.create", |p: String| {
         fs::create_dir_all(&p).map_err(|e| write_error(&p, e))
     });

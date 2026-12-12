@@ -34,7 +34,15 @@ whole file into a list.
 
 `Dir.current()` and `Dir.home()` give the starting directory and home
 directory. `dir(relative)` and `file(relative)` join a relative path.
-`entries()` lists immediate children sorted by path. `exists()` checks
+`entries()` lists immediate children sorted by path. Use `files()` or
+`dirs()` to list one kind. Both accept a pattern relative to the
+directory. `*` matches within a name, `?` matches one character,
+`[abc]` matches any of the three letters, and `**` crosses directory
+boundaries. For example, `dir.files("**/*.gcsl")` finds source files
+in the directory and its descendants. Recursive matching skips
+directory links. An invalid pattern throws `Error::Io`.
+
+`exists()` checks
 the kind, so naming a directory with `File` gives `false`.
 
 `create()` creates a directory and missing parents. `Dir.makeTemp()`

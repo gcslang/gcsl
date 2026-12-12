@@ -116,6 +116,51 @@ fn reads_writes_and_directory_listing_are_live() {
 }
 
 #[test]
+fn directory_globs_are_relative_sorted_and_respect_separators() {
+    check(
+        r#"
+        let tree = root.dir("tree[1]")
+        let source = tree.dir("src")
+        let nested = source.dir("nested")
+        let files = [tree.file("b.rs"), tree.file("a.rs"), source.file("β.rs"), nested.file("demo.rs")]
+        for file in files { file.write("test") }
+        let note = tree.file("z.txt")
+        note.write("note")
+        assert tree.files() == [files[1], files[0], note]
+        assert tree.files("[ab].rs") == [files[1], files[0]]
+        assert tree.files("*/?.rs") == [files[2]]
+        assert tree.files("**/*.rs") == [files[1], files[0], files[3], files[2]]
+        assert tree.files("src/*.rs") == [files[2]]
+        assert tree.files("missing/**") == []
+        assert tree.dirs() == [source]
+        assert tree.dirs("**") == [source, nested]
+        assert tree.dirs("**/nested") == [nested]
+        assert (try tree.files("[")) is Error::Io
+        assert (try tree.dir("missing").dirs()) is Error::NotFound
+    "#,
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn recursive_globs_do_not_follow_directory_links() {
+    let tree = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    std::os::unix::fs::symlink(".", tree.path().join("loop")).unwrap();
+    let bindings = Bindings::system(vec![tree.path().to_str().unwrap().into()]);
+    system::check(
+        bindings,
+        r#"
+        import Dir from "fs"
+        import "env"
+        let root = Dir(env.args()[0])
+        root.file("ok.txt").write("yes")
+        assert root.files("**/*.txt") == [root.file("ok.txt")]
+        assert root.dirs("**") == []
+    "#,
+    )
+}
+
+#[test]
 fn file_handles_share_cursors_and_writers() {
     check(
         r#"
