@@ -56,7 +56,7 @@
 //! union, so the call checks that the argument is of the type of the
 //! method it found, and fails if it is not.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gcsl2_diagnostics::{Diagnostic, Span, TextRange};
@@ -5565,7 +5565,15 @@ fn receiver_members(ty: &Ty) -> Vec<Ty> {
     let mut vars: Vec<DeclId> = Vec::new();
     let mut pending = vec![ty.clone()];
     while let Some(ty) = pending.pop() {
-        for member in ty.members().iter() {
+        let members = ty.members();
+        // Member completion asks this for each method. Index large
+        // literal unions once per walk, preserving the first instance
+        // and its origins. A later bound can overlap a previous batch
+        // and must compare against everything already found.
+        let index = found.is_empty() && members.len() >= 16;
+        let mut literals = HashSet::new();
+        let mut rows = HashSet::new();
+        for member in members.iter() {
             match member {
                 Ty::Var(var) => {
                     if !vars.contains(var.id()) {
@@ -5575,7 +5583,15 @@ fn receiver_members(ty: &Ty) -> Vec<Ty> {
                 }
                 Ty::Never | Ty::Error => {}
                 other => {
-                    if !found.contains(other) {
+                    let fresh = match other {
+                        Ty::Literal(value) if index => literals.insert(value),
+                        Ty::Object(_) if index => match other.literal_row() {
+                            Some(row) => rows.insert(row),
+                            None => !found.contains(other),
+                        },
+                        _ => !found.contains(other),
+                    };
+                    if fresh {
                         found.push(other.clone());
                     }
                 }
@@ -5583,6 +5599,29 @@ fn receiver_members(ty: &Ty) -> Vec<Ty> {
         }
     }
     found
+}
+
+#[test]
+fn large_receiver_unions_keep_the_first_equal_row_and_distinct_field_orders() {
+    use crate::ty::ObjectTy;
+
+    let name = Ty::Literal(Literal::String("a".into()));
+    let record = |reverse: bool| {
+        let mut fields = vec![("id".into(), name.clone()), ("label".into(), Ty::None)];
+        if reverse {
+            fields.reverse();
+        }
+        Ty::Object(Arc::new(ObjectTy::new(fields)))
+    };
+    let rows: Vec<_> = (0..16)
+        .flat_map(|i| [record(i % 2 == 1), name.clone(), Ty::Int])
+        .collect();
+    let found = receiver_members(&Ty::written_union(rows.iter().cloned()));
+    assert_eq!(found, &rows[..4]);
+    let (Ty::Object(actual), Ty::Object(first)) = (&found[0], &rows[0]) else {
+        unreachable!()
+    };
+    assert!(Arc::ptr_eq(actual, first));
 }
 
 /// Whether every member of `ty` is a distinct type, an enum or an enum's

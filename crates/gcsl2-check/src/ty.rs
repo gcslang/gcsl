@@ -899,30 +899,51 @@ pub(crate) fn origins_of<'a>(
         .find_map(|(field, places)| (**field == *name).then_some(places))
 }
 
-/// The origins of `a` and `b` together: for each field, the places
-/// either says, in order.
-pub(crate) fn merge_origins(a: Option<&Origins>, b: Option<&Origins>) -> Option<Origins> {
-    let (a, b) = match (a, b) {
-        (None, None) => return None,
-        (Some(one), None) | (None, Some(one)) => return Some(one.clone()),
-        (Some(a), Some(b)) if Arc::ptr_eq(a, b) => return Some(a.clone()),
-        (Some(a), Some(b)) => (a, b),
-    };
-    let mut merged: Vec<(Arc<str>, Arc<[crate::facts::SymbolKey]>)> = a.to_vec();
-    for (name, places) in b.iter() {
-        match merged.iter_mut().find(|(field, _)| field == name) {
-            Some((_, known)) if Arc::ptr_eq(known, places) => {}
-            Some((_, known)) => {
-                let mut all: Vec<crate::facts::SymbolKey> =
-                    known.iter().chain(places.iter()).cloned().collect();
-                all.sort();
-                all.dedup();
-                *known = all.into();
+/// For each field in order of first appearance, all the places it
+/// could have been written. When many records widen to the same type,
+/// collect and sort each field's places once, sharing unchanged lists.
+fn merge_origins<'a>(mut sources: impl Iterator<Item = &'a Origins>) -> Option<Origins> {
+    let first = sources.next()?;
+    let mut rest = sources
+        .skip_while(|other| Arc::ptr_eq(first, other))
+        .peekable();
+    if rest.peek().is_none() {
+        return Some(first.clone());
+    }
+    let mut merged: Vec<_> = first
+        .iter()
+        .map(|(name, places)| (name, places, None))
+        .collect();
+    for source in rest {
+        for (name, places) in source.iter() {
+            match merged.iter_mut().find(|(field, ..)| *field == name) {
+                Some((_, known, extra)) => {
+                    if !Arc::ptr_eq(known, places) {
+                        extra
+                            .get_or_insert_with(|| known.to_vec())
+                            .extend_from_slice(places);
+                    }
+                }
+                None => merged.push((name, places, None)),
             }
-            None => merged.push((name.clone(), places.clone())),
         }
     }
-    Some(merged.into())
+    Some(
+        merged
+            .into_iter()
+            .map(|(name, known, extra)| {
+                let places = match extra {
+                    None => known.clone(),
+                    Some(mut all) => {
+                        all.sort();
+                        all.dedup();
+                        all.into()
+                    }
+                };
+                (name.clone(), places)
+            })
+            .collect(),
+    )
 }
 
 impl ObjectTy {
@@ -1496,19 +1517,7 @@ impl RecordIndex {
     }
 
     fn key(ty: &Ty) -> Option<Vec<(&str, Option<&Literal>)>> {
-        let Ty::Object(row) = ty else { return None };
-        if !row.is_plain() || !row.definitions.is_empty() {
-            return None;
-        }
-        let mut key = Vec::with_capacity(row.fields.len());
-        for (name, ty) in &row.fields {
-            let value = match ty {
-                Ty::Literal(value) => Some(value),
-                Ty::None => None,
-                _ => return None,
-            };
-            key.push((&**name, value));
-        }
+        let mut key = ty.literal_row()?;
         key.sort_unstable_by_key(|&(name, _)| name);
         if key.windows(2).any(|pair| pair[0].0 == pair[1].0) {
             return None;
@@ -1546,10 +1555,14 @@ impl RecordIndex {
         }
         // Where a dropped object's fields were written is where those of
         // the object that holds it could have been.
+        let mut placed: HashMap<usize, Vec<Origins>> = HashMap::new();
         for (position, &dropped) in absorbed.iter().enumerate() {
             let member = &members[position].1;
             let Ty::Object(object) = member else { continue };
-            if !dropped || object.origins.is_none() {
+            let Some(origins) = &object.origins else {
+                continue;
+            };
+            if !dropped {
                 continue;
             }
             let index = self.find(position, members.len(), |i| {
@@ -1557,12 +1570,16 @@ impl RecordIndex {
                     && matches!(members[i].1, Ty::Object(_))
                     && member.fits_strictly(&members[i].1)
             });
-            let Some(i) = index else { continue };
-            let Ty::Object(holder) = &members[i].1 else {
+            if let Some(i) = index {
+                placed.entry(i).or_default().push(origins.clone());
+            }
+        }
+        for (i, sources) in placed {
+            let Ty::Object(holder) = &mut members[i].1 else {
                 unreachable!()
             };
-            let origins = merge_origins(holder.origins.as_ref(), object.origins.as_ref());
-            members[i].1 = Ty::Object(Arc::new((**holder).clone().with_origins(origins)));
+            let origins = merge_origins(holder.origins.iter().chain(&sources));
+            Arc::make_mut(holder).origins = origins;
         }
         let mut absorbed = absorbed.into_iter();
         members.retain(|_| !absorbed.next().expect("each member was considered"));
@@ -1570,6 +1587,25 @@ impl RecordIndex {
 }
 
 impl Ty {
+    /// For a plain record of literals, its fields in the order type
+    /// equality compares them. An absent literal stands for `none`.
+    pub(crate) fn literal_row(&self) -> Option<Vec<(&str, Option<&Literal>)>> {
+        let Ty::Object(row) = self else { return None };
+        if !row.is_plain() || !row.definitions.is_empty() {
+            return None;
+        }
+        let mut fields = Vec::with_capacity(row.fields.len());
+        for (name, ty) in &row.fields {
+            let value = match ty {
+                Ty::Literal(value) => Some(value),
+                Ty::None => None,
+                _ => return None,
+            };
+            fields.push((&**name, value));
+        }
+        Some(fields)
+    }
+
     /// The empty object's type, `{}`.
     pub fn empty_object() -> Self {
         Ty::Object(Arc::new(ObjectTy::new(Vec::new())))
@@ -2202,9 +2238,8 @@ impl Ty {
                         (key.clone(), ty)
                     })
                     .collect();
-                let origins = objects.iter().fold(None, |origins, object| {
-                    merge_origins(origins.as_ref(), object.origins.as_ref())
-                });
+                let origins =
+                    merge_origins(objects.iter().filter_map(|object| object.origins.as_ref()));
                 // The definitions every object holds, of the same type.
                 let definitions = first
                     .definitions
@@ -2955,7 +2990,7 @@ fn join_payloads(a: &Ty, b: &Ty) -> Ty {
                     })
                     .collect(),
             )
-            .with_origins(merge_origins(a.origins.as_ref(), b.origins.as_ref())),
+            .with_origins(merge_origins(a.origins.iter().chain(&b.origins))),
         )),
         _ => Ty::union([a.clone(), b.clone()]),
     }
@@ -3642,6 +3677,36 @@ mod tests {
             }
             rows.rotate_left(1);
         }
+    }
+
+    #[test]
+    fn merging_many_origins_preserves_field_order_and_shares_unchanged_places() {
+        use crate::facts::SymbolKey;
+
+        let keys = |names: &[&str]| -> Arc<[SymbolKey]> {
+            names
+                .iter()
+                .map(|&name| SymbolKey::BuiltIn(name.into()))
+                .collect()
+        };
+        let shared = keys(&["q"]);
+        let first: Origins = vec![("y".into(), shared.clone()), ("x".into(), keys(&["c"]))].into();
+        let second: Origins = vec![("z".into(), keys(&["f"])), ("x".into(), keys(&["a"]))].into();
+        let third: Origins = vec![
+            ("x".into(), keys(&["a", "b"])),
+            ("y".into(), shared.clone()),
+        ]
+        .into();
+        let same = merge_origins([&first, &first].into_iter()).unwrap();
+        assert!(Arc::ptr_eq(&first, &same));
+        let all = merge_origins([&first, &second, &first, &third, &second].into_iter()).unwrap();
+        assert_eq!(
+            all.iter().map(|(name, _)| &**name).collect::<Vec<_>>(),
+            ["y", "x", "z"]
+        );
+        assert!(Arc::ptr_eq(&all[0].1, &shared));
+        assert_eq!(all[1].1, keys(&["a", "b", "c"]));
+        assert_eq!(all[2].1, keys(&["f"]));
     }
 
     #[test]
