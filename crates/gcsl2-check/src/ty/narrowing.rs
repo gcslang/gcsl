@@ -3,9 +3,10 @@
 //! Written annotations and the order of runtime tests remain separate.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::{Literal, ObjectTy, Ty};
+use super::{Literal, ObjectTy, Scalar, Ty};
 
 impl Ty {
     /// The values of this type that are also values of `pattern`.
@@ -40,10 +41,20 @@ impl Ty {
             } else {
                 (members, parts)
             };
+            let index = LiteralPattern::new(&members, &parts);
             let mut kept = Vec::new();
             for member in members.iter() {
+                if let Some(found) = index.as_ref().and_then(|index| index.accepts(member)) {
+                    if found {
+                        kept.push(member.clone());
+                    }
+                    continue;
+                }
                 for part in parts.iter() {
-                    kept.push(intersect_member(member, part, walk));
+                    let common = intersect_member(member, part, walk);
+                    if !matches!(common, Ty::Never) {
+                        kept.push(common);
+                    }
                 }
             }
             Ty::union(kept)
@@ -65,7 +76,12 @@ impl Ty {
         walk.narrow(self, pattern, |walk| {
             let mut objects = None;
             let mut kept = Vec::new();
-            for member in self.narrowing_members().iter() {
+            let members = self.narrowing_members();
+            let index = match pattern.unfold() {
+                Ty::Union(parts) => LiteralPattern::new(&members, parts),
+                _ => None,
+            };
+            for member in members.iter() {
                 let expanded = match member {
                     Ty::Bool => &[
                         Ty::Literal(Literal::Bool(true)),
@@ -74,7 +90,11 @@ impl Ty {
                     other => std::slice::from_ref(other),
                 };
                 for part in expanded {
-                    if part.fits(pattern) {
+                    if index
+                        .as_ref()
+                        .and_then(|index| index.accepts(part))
+                        .unwrap_or_else(|| part.fits(pattern))
+                    {
                         continue;
                     }
                     // Only a record can lose part of itself when it
@@ -120,7 +140,7 @@ impl Ty {
                 None
             }
         });
-        Ty::union(kept.collect::<Vec<_>>())
+        Ty::union(kept)
     }
 }
 
@@ -147,6 +167,53 @@ impl Narrowing {
         let narrowed = step(self);
         self.path.pop();
         narrowed
+    }
+}
+
+/// Large lists of literal choices can occur on both sides of a pattern.
+/// A literal intersects a scalar pattern in exactly itself or nothing.
+/// Index only the pattern, so results still follow the input's order.
+/// Broader inputs such as `String` still visit each matching alternative.
+#[derive(Default)]
+struct LiteralPattern<'a> {
+    exact: HashSet<Scalar<'a>>,
+    ints: bool,
+    strings: bool,
+    bools: bool,
+}
+
+impl<'a> LiteralPattern<'a> {
+    fn new(members: &[Ty], parts: &'a [Ty]) -> Option<Self> {
+        if members.len() < 16
+            || parts.len() < 16
+            || !members.iter().any(|ty| Scalar::of(ty).is_some())
+        {
+            return None;
+        }
+        let mut index = Self::default();
+        for part in parts {
+            match part {
+                Ty::Int => index.ints = true,
+                Ty::String => index.strings = true,
+                Ty::Bool => index.bools = true,
+                Ty::Float | Ty::Range | Ty::Bytes | Ty::Never => {}
+                _ => {
+                    index.exact.insert(Scalar::of(part)?);
+                }
+            }
+        }
+        Some(index)
+    }
+
+    fn accepts(&self, ty: &Ty) -> Option<bool> {
+        let key = Scalar::of(ty)?;
+        let open = match key {
+            Scalar::Literal(Literal::Int(_)) => self.ints,
+            Scalar::Literal(Literal::String(_)) => self.strings,
+            Scalar::Literal(Literal::Bool(_)) => self.bools,
+            Scalar::None => false,
+        };
+        Some(open || self.exact.contains(&key))
     }
 }
 
@@ -328,4 +395,56 @@ fn subtract_object(member: &Ty, pattern: &Ty, walk: &mut Narrowing) -> Ty {
         Field::Keyed(index) => result.keyed[index].1 = narrowed,
     }
     Ty::Object(Arc::new(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ty::tests::{int, string};
+
+    #[test]
+    fn indexed_patterns_agree_with_pairwise_narrowing_in_source_order() {
+        let mut values: Vec<Ty> = (0..48).rev().map(int).collect();
+        values.extend([
+            string("lib"),
+            Ty::None,
+            Ty::Literal(Literal::Bool(true)),
+            int(2),
+        ]);
+        let mut parts: Vec<Ty> = (0..32).map(int).collect();
+        parts.extend([
+            Ty::None,
+            int(1),
+            string("pkg"),
+            Ty::Literal(Literal::Bool(false)),
+        ]);
+        for extra in [
+            Ty::Float,
+            Ty::String,
+            Ty::Int,
+            Ty::Bool,
+            Ty::Bytes,
+            Ty::Range,
+            string("lib"),
+        ] {
+            let mut patterns = parts.clone();
+            patterns.push(extra);
+            let pattern = Ty::written_union(patterns.iter().cloned());
+            assert!(LiteralPattern::new(&values, &patterns).is_some());
+            for tail in [Ty::None, Ty::Bool, Ty::Int, Ty::String] {
+                let members = values.iter().cloned().chain([tail]).collect::<Vec<_>>();
+                let ty = Ty::written_union(members.iter().cloned());
+                let common = Ty::union(members.iter().flat_map(|member| {
+                    patterns
+                        .iter()
+                        .map(move |part| intersect_member(member, part, &mut Narrowing::default()))
+                }));
+                let left = Ty::union(members.iter().map(|member| member.subtract(&pattern)));
+                assert_eq!(ty.intersect(&pattern), common);
+                assert_eq!(ty.subtract(&pattern), left);
+            }
+        }
+        parts.push(Ty::Any);
+        assert!(LiteralPattern::new(&values, &parts).is_none());
+    }
 }
