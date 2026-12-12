@@ -455,6 +455,45 @@ fn later() { 1 }");
 }
 
 #[test]
+fn shadowing_is_resolved_before_filtering_by_role() {
+    let typed = one("type Shape = { x: Int }
+fn f(Shape: Int) { let v: Sha‸pe = Shape; v }");
+    let found = typed.completions();
+    assert_eq!(found.place, Place::TypeName, "{}", typed.diagnostics());
+    assert!(!offers(&found, "Shape"));
+    assert!(offers(&found, "Int"));
+
+    let property = one("property tag()
+property flag()
+fn f(tag: Int) { #[ta‸g] fn nested() { tag }; nested() }");
+    let found = property.completions();
+    assert_eq!(found.place, Place::Property, "{}", property.diagnostics());
+    assert_eq!(names(&found.candidates), ["flag"]);
+}
+
+#[test]
+fn a_shadowed_binding_yields_its_place_in_the_list_to_the_later_declaration() {
+    let asked = one("fn f() {
+    let x = 1
+    let y = x
+    let x = x + 1
+    let z = x
+    let y = y + 1
+    let result = x‸
+    let z = 3
+    result
+}");
+    let found = asked.completions();
+    let local: Vec<_> = found
+        .candidates
+        .iter()
+        .filter(|candidate| candidate.origin == Origin::Block)
+        .map(|candidate| candidate.name.as_ref())
+        .collect();
+    assert_eq!(local, ["x", "z", "y"]);
+}
+
+#[test]
 fn a_binding_is_not_visible_in_its_own_value_and_shadows_after() {
     let asked = one("fn f(): Int {
     let x = 1

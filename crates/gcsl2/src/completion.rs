@@ -217,6 +217,36 @@ struct Named {
     private: Option<FileId>,
 }
 
+/// A spelling can be ruled out before resolving shadowing. A role cannot:
+/// for example, a local value may hide a type of the same name.
+enum NameQuery<'a> {
+    Expression,
+    Type,
+    Property,
+    Exact(&'a str),
+    Kind(&'a str),
+    Enum { name: &'a str, prefix: &'a str },
+}
+
+impl NameQuery<'_> {
+    fn matches(&self, spelling: &str) -> bool {
+        match self {
+            Self::Exact(name) => spelling == *name,
+            Self::Kind(prefix) => spelling.starts_with(prefix),
+            Self::Enum { name, prefix } => spelling == *name || spelling.starts_with(prefix),
+            Self::Expression | Self::Type | Self::Property => !spelling.contains("::"),
+        }
+    }
+
+    fn keeps(&self, analysis: &Analysis, symbol: SymbolId) -> bool {
+        match self {
+            Self::Type => analysis.names_type(symbol),
+            Self::Property => analysis.symbol(analysis.definition(symbol)).role == Role::Property,
+            _ => true,
+        }
+    }
+}
+
 /// A scope inside a file.
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct BlockScope {
@@ -702,24 +732,29 @@ impl Tables {
         }
     }
 
-    /// Every name visible at `offset` in `file`, as a lookup would find
-    /// them, nearest first, each once, with where each comes from: see
-    /// [`Analysis::completions`].
-    fn visible(
-        &self,
+    /// Every matching name visible at `offset`, nearest first, each once.
+    fn visible<'a>(
+        &'a self,
         analysis: &Analysis,
         file: FileId,
         offset: TextSize,
+        query: NameQuery<'_>,
     ) -> Vec<(Arc<str>, SymbolId, Origin)> {
-        let mut found: Vec<(Arc<str>, SymbolId, Origin)> = Vec::new();
-        let mut seen: HashSet<Arc<str>> = HashSet::new();
-        let mut add = |names: Vec<(&Named, Origin)>, found: &mut Vec<_>| {
-            for (named, origin) in names {
-                if seen.insert(named.name.clone()) {
-                    found.push((named.name.clone(), named.symbol, origin));
-                }
+        // Ordinary names always consider the prelude and built-ins. A
+        // qualified lookup usually needs only a handful of matches.
+        let ordinary = self.prelude.len() + self.builtins.len();
+        let capacity = match query {
+            NameQuery::Expression | NameQuery::Type | NameQuery::Property => ordinary,
+            _ => 0,
+        };
+        let mut seen = HashSet::<&str>::with_capacity(capacity);
+        let mut found = Vec::new();
+        let mut add = |named: &'a Named, origin, found: &mut Vec<_>| {
+            if seen.insert(&named.name) && query.keeps(analysis, named.symbol) {
+                found.push((named.name.clone(), named.symbol, origin));
             }
         };
+        let matching = |named: &&Named| query.matches(&named.name);
         // The scopes inside the file, innermost first.
         if let Some(scopes) = self.blocks.get(&file) {
             let mut at = self.innermost(file, offset);
@@ -729,7 +764,9 @@ impl Tables {
             let mut in_definition = false;
             while let Some(index) = at {
                 let scope = &scopes[index];
-                add(latest(&scope.names, offset, origin), &mut found);
+                for named in latest(scope.names.iter().filter(matching), offset) {
+                    add(named, origin, &mut found);
+                }
                 // `this`, in a definition called on an object, as a name
                 // its parameters' scope declares: a keyword, which no other
                 // name can be.
@@ -737,7 +774,10 @@ impl Tables {
                     && !in_definition
                 {
                     in_definition = true;
-                    if let Some(symbol) = this {
+                    if let Some(symbol) = this
+                        && query.matches("this")
+                        && query.keeps(analysis, symbol)
+                    {
                         found.push(("this".into(), symbol, origin));
                     }
                 }
@@ -760,43 +800,35 @@ impl Tables {
                 Role::ImportedModule | Role::ImportedName => Origin::Imported,
                 _ => Origin::Directory,
             };
-            let private: Vec<&Named> = scope
+            let private = scope
                 .names
                 .iter()
                 .filter(|named| named.private == Some(file))
-                .collect();
-            let private = latest_of(private, offset);
-            add(
-                private
-                    .into_iter()
-                    .map(|named| (named, origin_of(named)))
-                    .collect(),
-                &mut found,
-            );
-            let public: Vec<&Named> = scope
+                .filter(matching);
+            for named in latest(private, offset) {
+                add(named, origin_of(named), &mut found);
+            }
+            for named in scope
                 .names
                 .iter()
                 .filter(|named| named.private.is_none())
+                .filter(matching)
                 .filter(|named| !in_file(named) || named.from.is_none_or(|from| from < offset))
-                .collect();
-            add(
-                public
-                    .into_iter()
-                    .map(|named| (named, origin_of(named)))
-                    .collect(),
-                &mut found,
-            );
+            {
+                add(named, origin_of(named), &mut found);
+            }
             // The directories above it, nearest first.
             let mut above = scope.parent;
             let mut steps = 0;
             while let Some(parent) = above.and_then(|unit| self.units.get(&unit)) {
-                let public: Vec<(&Named, Origin)> = parent
+                for named in parent
                     .names
                     .iter()
                     .filter(|named| named.private.is_none())
-                    .map(|named| (named, Origin::DirectoryAbove))
-                    .collect();
-                add(public, &mut found);
+                    .filter(matching)
+                {
+                    add(named, Origin::DirectoryAbove, &mut found);
+                }
                 above = parent.parent;
                 steps += 1;
                 if steps > self.units.len() {
@@ -809,30 +841,36 @@ impl Tables {
                 .get(&file)
                 .and_then(|unit| self.units.get(unit))
             {
-                let public: Vec<(&Named, Origin)> = prelude
+                for named in prelude
                     .names
                     .iter()
                     .filter(|named| named.private.is_none())
-                    .map(|named| (named, Origin::Prelude))
-                    .collect();
-                add(public, &mut found);
+                    .filter(matching)
+                {
+                    add(named, Origin::Prelude, &mut found);
+                }
             }
         }
-        add(
-            self.prelude
-                .iter()
-                .map(|named| (named, Origin::Prelude))
-                .collect(),
-            &mut found,
-        );
-        add(
-            self.builtins
-                .iter()
-                .map(|named| (named, Origin::BuiltIn))
-                .collect(),
-            &mut found,
-        );
+        for named in self.prelude.iter().filter(matching) {
+            add(named, Origin::Prelude, &mut found);
+        }
+        for named in self.builtins.iter().filter(matching) {
+            add(named, Origin::BuiltIn, &mut found);
+        }
         found
+    }
+
+    /// The first binding of one name, with the same shadowing as completion.
+    fn lookup(
+        &self,
+        analysis: &Analysis,
+        file: FileId,
+        offset: TextSize,
+        name: &str,
+    ) -> Option<SymbolId> {
+        self.visible(analysis, file, offset, NameQuery::Exact(name))
+            .first()
+            .map(|(_, symbol, _)| *symbol)
     }
 }
 
@@ -880,36 +918,31 @@ impl Tables {
     }
 }
 
-/// Of `names`, declared in one scope, those that can be used at
-/// `offset`, each name once: where one is declared twice, as `let x = 1;
-/// let x = x + 1` does, the one declared last before the offset.
-fn latest(names: &[Named], offset: TextSize, origin: Origin) -> Vec<(&Named, Origin)> {
-    latest_of(names.iter().collect(), offset)
-        .into_iter()
-        .map(|named| (named, origin))
-        .collect()
-}
-
-/// [`latest`], of names given as references.
-fn latest_of(names: Vec<&Named>, offset: TextSize) -> Vec<&Named> {
-    // At the very end of the statement that declares it, the author is
-    // still writing its value.
-    let visible = |named: &Named| named.from.is_none_or(|from| from < offset);
-    let mut chosen: HashMap<&str, usize> = HashMap::new();
-    for (index, named) in names.iter().enumerate() {
-        if !visible(named) {
+/// For each spelling visible here, keep its latest binding. Preserve the
+/// order of the winners in the original scope, including when a later
+/// entry wins a tie.
+fn latest<'a>(
+    names: impl Iterator<Item = &'a Named>,
+    offset: TextSize,
+) -> impl Iterator<Item = &'a Named> {
+    let mut positions = HashMap::<&str, usize>::new();
+    let mut visible: Vec<Option<&Named>> = Vec::new();
+    for named in names {
+        // At its statement's end the author is still writing the value.
+        if named.from.is_some_and(|from| from >= offset) {
             continue;
         }
-        match chosen.get(&*named.name) {
-            Some(&other) if names[other].from > named.from => {}
-            _ => {
-                chosen.insert(&named.name, index);
+        let place = positions.entry(&named.name).or_insert(visible.len());
+        if let Some(previous) = visible.get_mut(*place) {
+            if previous.is_some_and(|other| other.from > named.from) {
+                continue;
             }
+            *previous = None;
+            *place = visible.len();
         }
+        visible.push(Some(named));
     }
-    let mut kept: Vec<usize> = chosen.into_values().collect();
-    kept.sort_unstable();
-    kept.into_iter().map(|index| names[index]).collect()
+    visible.into_iter().flatten()
 }
 
 impl Analysis {
@@ -920,12 +953,9 @@ impl Analysis {
         property: &gcsl2_check::facts::UnattachedProperty,
     ) -> Option<(SymbolId, Option<SymbolId>)> {
         let span = property.span;
-        let visible = self.tables.visible(self, span.file, span.range.start());
         let lookup = |name: &str| {
-            visible
-                .iter()
-                .find(|(known, ..)| &**known == name)
-                .map(|(_, id, _)| *id)
+            self.tables
+                .lookup(self, span.file, span.range.start(), name)
         };
         let (symbol, directory) = match &property.directory {
             Some((_, name)) => {
@@ -1005,9 +1035,7 @@ impl Analysis {
         let found = match at.before.as_ref().map(SyntaxToken::kind) {
             Some(SyntaxKind::LBracket) if at.before.as_ref().is_some_and(property_open) => Some((
                 Place::Property,
-                self.names_at(file, offset, |symbol| {
-                    self.symbol(self.definition(symbol)).role == Role::Property
-                }),
+                self.names_at(file, offset, NameQuery::Property).collect(),
             )),
             Some(SyntaxKind::Dot | SyntaxKind::QuestionDot) => {
                 let dot = at.before.as_ref().expect("matched above");
@@ -1083,7 +1111,7 @@ impl Analysis {
             }
             SyntaxKind::KindedName => self
                 .tables
-                .visible(self, file, offset)
+                .visible(self, file, offset, NameQuery::Kind(&prefix))
                 .into_iter()
                 .filter_map(|(key, symbol, origin)| {
                     let name = key.strip_prefix(&prefix)?;
@@ -1169,8 +1197,8 @@ impl Analysis {
             .and_then(|name| name.parent())
             .is_some_and(|parent| parent.kind() == SyntaxKind::Name);
         if !declaring && in_type(&anchor, offset) {
-            let names = self.names_at(file, offset, |symbol| self.names_type(symbol));
-            return Some((Place::TypeName, names));
+            let names = self.names_at(file, offset, NameQuery::Type);
+            return Some((Place::TypeName, names.collect()));
         }
         if let Some(found) = self.argument_at(file, offset, at) {
             return Some(found);
@@ -1209,7 +1237,10 @@ impl Analysis {
         file: FileId,
         offset: TextSize,
     ) {
-        candidates.extend(self.names_at(file, offset, |_| true));
+        let names = self.names_at(file, offset, NameQuery::Expression);
+        // Make room for both keywords together with the visible bindings.
+        candidates.reserve(names.len() + 2);
+        candidates.extend(names);
         for name in ["abort", "throw"] {
             if !candidates
                 .iter()
@@ -1362,7 +1393,15 @@ impl Analysis {
         let name = name.trim_matches('`');
         let span = Span::new(file, family.text_range());
         let prefix = format!("{name}::");
-        let visible = self.tables.visible(self, file, offset);
+        let visible = self.tables.visible(
+            self,
+            file,
+            offset,
+            NameQuery::Enum {
+                name,
+                prefix: &prefix,
+            },
+        );
         let enum_symbol = visible
             .iter()
             .find(|(found, ..)| **found == *name)
@@ -1479,7 +1518,15 @@ impl Analysis {
     fn members_named(&self, file: FileId, offset: TextSize, name: &str) -> Option<Vec<Candidate>> {
         // As after `name::`, without the syntax.
         let prefix = format!("{name}::");
-        let visible = self.tables.visible(self, file, offset);
+        let visible = self.tables.visible(
+            self,
+            file,
+            offset,
+            NameQuery::Enum {
+                name,
+                prefix: &prefix,
+            },
+        );
         let mut seen: HashSet<Arc<str>> = HashSet::new();
         let mut found = Vec::new();
         let mut units: Vec<u32> = self.tables.imports_of(file);
@@ -1575,11 +1622,7 @@ impl Analysis {
             && name.prev_token().as_ref().is_some_and(property_open)
         {
             let directory = gcsl2_syntax::name::text(name.kind(), name.text()).ok()?;
-            let (_, symbol, _) = self
-                .tables
-                .visible(self, file, offset)
-                .into_iter()
-                .find(|(known, ..)| &**known == directory)?;
+            let symbol = self.tables.lookup(self, file, offset, directory)?;
             let unit = self.tables.unit_of_directory(self.definition(symbol))?;
             let properties = self
                 .tables
@@ -1598,11 +1641,9 @@ impl Analysis {
             .find_map(|element| element.into_node())
             .filter(|node| node.kind() == SyntaxKind::NameRef)?;
             let name = name.text().to_string();
-            let (_, symbol, _) = self
+            let symbol = self
                 .tables
-                .visible(self, file, offset)
-                .into_iter()
-                .find(|(found, ..)| **found == *name.trim_matches('`'))?;
+                .lookup(self, file, offset, name.trim_matches('`'))?;
             let unit = self.tables.unit_of_directory(self.definition(symbol))?;
             let candidates = self
                 .tables
@@ -1670,21 +1711,17 @@ impl Analysis {
         }
     }
 
-    /// The candidates for the names visible at `offset` in `file` that
-    /// `keep` keeps.
+    /// Candidates for the matching names visible at `offset` in `file`.
     fn names_at(
         &self,
         file: FileId,
         offset: TextSize,
-        keep: impl Fn(SymbolId) -> bool,
-    ) -> Vec<Candidate> {
+        query: NameQuery<'_>,
+    ) -> impl ExactSizeIterator<Item = Candidate> {
         self.tables
-            .visible(self, file, offset)
+            .visible(self, file, offset, query)
             .into_iter()
-            // A member of an enum is named after `::`, not here.
-            .filter(|(name, symbol, _)| !name.contains("::") && keep(*symbol))
             .map(|(name, symbol, origin)| self.candidate(name, symbol, origin))
-            .collect()
     }
 
     /// The candidate for `symbol`, written `name`, from `origin`.
