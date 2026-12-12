@@ -11,7 +11,7 @@ use gcsl2::{Files, Session};
 use lsp_server::{Connection, ErrorCode, RequestId, Response};
 
 use crate::analysis::{Documents, Program, Snapshot, session};
-use crate::source::{Encoding, file_path};
+use crate::source::{Encoding, file_path, file_uri};
 use crate::{Failure, protect};
 
 use super::{ClientOptions, Query};
@@ -233,12 +233,30 @@ impl State {
         if Arc::ptr_eq(&self.documents, documents) {
             return true;
         }
-        self.documents.len() == documents.len()
-            && self
+        if self.documents.len() == documents.len() {
+            return self
                 .documents
                 .iter()
                 .zip(documents.iter())
-                .all(|((a, old), (b, new))| a == b && old.uri == new.uri)
+                .all(|((a, old), (b, new))| a == b && old.uri.as_str() == new.uri.as_str());
+        }
+        // Opening or closing an existing member with the same spelling
+        // as its disk URI only changes the overlay. Keep the engine and
+        // its dependencies. A new source or a different URI spelling
+        // still needs a fresh host and source map.
+        let known = |path: &Path, uri: &str| {
+            self.session.file(path).is_some()
+                && file_uri(path).is_some_and(|disk| disk.as_str() == uri)
+        };
+        self.documents
+            .iter()
+            .all(|(path, old)| match documents.get(path) {
+                Some(new) => old.uri.as_str() == new.uri.as_str(),
+                None => known(path, old.uri.as_str()),
+            })
+            && documents.iter().all(|(path, new)| {
+                self.documents.contains_key(path) || known(path, new.uri.as_str())
+            })
     }
 
     fn refresh(&mut self, job: &Job) {
@@ -251,8 +269,19 @@ impl State {
         if Arc::ptr_eq(&self.documents, &job.documents) {
             return;
         }
+        if self.documents.len() != job.documents.len() {
+            for path in self.documents.keys() {
+                if !job.documents.contains_key(path) {
+                    self.session.clear_text(path);
+                }
+            }
+        }
         for (path, updated) in job.documents.iter() {
-            if !Arc::ptr_eq(&updated.text, &self.documents[path].text) {
+            if self
+                .documents
+                .get(path)
+                .is_none_or(|old| !Arc::ptr_eq(&updated.text, &old.text))
+            {
                 self.session.set_text(path, updated.text.clone());
             }
         }
@@ -450,16 +479,41 @@ mod tests {
             }
         }
         let disk = Arc::new(Disk {
-            files: MemoryHost::new().with_file("/m/other.gcsl", "answer = 42"),
+            files: MemoryHost::new()
+                .with_file("/m/other.gcsl", "answer = 42")
+                .with_file("/m/join.gcsl", "quantity = 1"),
             reads: AtomicUsize::new(0),
         });
         let uri = "file:///m/m%6Fd.gcsl";
         let path = Path::new("/m/mod.gcsl");
         let mut cached = None;
         let mut first: Option<Arc<Snapshot>> = None;
-        for (revision, text) in [(1, "result = answer + missing"), (2, "result = answer + 1")] {
+        let member = Path::new("/m/join.gcsl");
+        let canonical = "file:///m/join.gcsl";
+        // Opening and closing a known member can keep the untouched file.
+        // A different URI spelling for the same path must update locations.
+        for (revision, open, reads) in [
+            (1, None, 1),
+            (2, None, 1),
+            (3, Some(canonical), 1),
+            (4, None, 1),
+            (5, Some("file:///m/%6Aoin.gcsl"), 2),
+            (6, Some("file:///m/%6aoin.gcsl"), 3),
+            (7, None, 4),
+        ] {
+            let text = if revision == 1 {
+                "result = answer + missing"
+            } else {
+                "result = answer + quantity"
+            };
             let document = Document::new(uri.parse().unwrap(), text.to_owned(), revision);
-            let documents: Documents = Arc::new([(path.to_owned(), document)].into());
+            let mut documents: Documents = Arc::new([(path.to_owned(), document)].into());
+            if let Some(open) = open {
+                Arc::make_mut(&mut documents).insert(
+                    member.to_owned(),
+                    Document::new(open.parse().unwrap(), "quantity = 2".to_owned(), 1),
+                );
+            }
             let token = Arc::new(());
             let query = Query::parse(lsp_server::Request::new(
                 revision.into(),
@@ -493,7 +547,18 @@ mod tests {
                     .unwrap()
                     .contains("answer")
             );
-            let snapshot = cached.as_ref().unwrap().snapshot.clone();
+            let state = cached.as_ref().unwrap();
+            let snapshot = state.snapshot.clone();
+            let source = snapshot.sources.file(state.session.file(member).unwrap());
+            assert_eq!(source.name(), open.unwrap_or(canonical));
+            assert_eq!(
+                source.text().as_ref(),
+                if open.is_some() {
+                    "quantity = 2"
+                } else {
+                    "quantity = 1"
+                }
+            );
             first.get_or_insert_with(|| snapshot.clone());
             let reports = analysis::check(
                 disk.clone(),
@@ -508,7 +573,7 @@ mod tests {
                 false,
             );
             assert_eq!(reports.contains_key(uri), revision == 1);
-            assert_eq!(disk.reads.load(Ordering::Relaxed), 1);
+            assert_eq!(disk.reads.load(Ordering::Relaxed), reads);
         }
         assert!(!first.unwrap().analysis.diagnostics.is_empty());
     }

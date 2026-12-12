@@ -573,6 +573,79 @@ fn semantic_reuse_respects_watched_and_unwatched_disk_changes() {
 }
 
 #[test]
+fn closing_a_member_or_module_marker_reveals_the_current_disk_state() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let file = dir.join("main.gcsl");
+    let marker = dir.join("mod.gcsl");
+    let member = dir.join("answer.gcsl");
+    std::fs::write(&marker, "").unwrap();
+    std::fs::write(&member, "fn answer(): Int { 1 }").unwrap();
+    let mut server = Server::start(dir);
+    server.request(
+        1,
+        "initialize",
+        json!({
+            "capabilities": {"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":true}}}
+        }),
+    );
+    server.notify("initialized", json!({}));
+    let Message::Request(watch) = server.receive() else {
+        panic!("missing watch request")
+    };
+    server.send(Response::new_ok(watch.id, Value::Null).into());
+    server.open(&file, "answer()");
+    let at = json!({"textDocument":{"uri":uri(&file)}, "position":{"line":0,"character":1}});
+    let hover = |server: &mut Server, id| {
+        server.request(id, "textDocument/hover", at.clone())["contents"]["value"].clone()
+    };
+    let changed = |server: &mut Server, path: &Path, kind: u32| {
+        server.notify(
+            "workspace/didChangeWatchedFiles",
+            json!({"changes":[{"uri":uri(path),"type":kind}]}),
+        );
+    };
+    let close = |server: &mut Server, path: &Path| {
+        server.notify(
+            "textDocument/didClose",
+            json!({"textDocument":{"uri":uri(path)}}),
+        );
+    };
+    assert_eq!(hover(&mut server, 2), "fn answer(): Int");
+    server.open(&member, "fn answer(): String { \"overlay\" }");
+    assert_eq!(hover(&mut server, 3), "fn answer(): String");
+    std::fs::remove_file(&member).unwrap();
+    changed(&mut server, &member, 3);
+    assert_eq!(hover(&mut server, 4), "fn answer(): String");
+    close(&mut server, &member);
+    assert_eq!(
+        server.request(5, "textDocument/definition", at.clone()),
+        json!([])
+    );
+
+    server.open(&member, "fn answer(): String { \"overlay\" }");
+    std::fs::write(&member, "fn answer(): Bool { true }").unwrap();
+    changed(&mut server, &member, 1);
+    assert_eq!(hover(&mut server, 6), "fn answer(): String");
+    close(&mut server, &member);
+    assert_eq!(hover(&mut server, 7), "fn answer(): Bool");
+
+    server.open(&marker, "");
+    std::fs::remove_file(&marker).unwrap();
+    changed(&mut server, &marker, 3);
+    assert_eq!(hover(&mut server, 8), "fn answer(): Bool");
+    close(&mut server, &marker);
+    assert_eq!(
+        server.request(9, "textDocument/definition", at.clone()),
+        json!([])
+    );
+    std::fs::write(&marker, "").unwrap();
+    changed(&mut server, &marker, 1);
+    assert_eq!(hover(&mut server, 10), "fn answer(): Bool");
+    server.stop(11);
+}
+
+#[test]
 fn registering_a_watcher_refreshes_changes_missed_during_registration() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let dir = directory.path();
