@@ -12,46 +12,78 @@ const MAX_SEPARATORS: usize = 10;
 pub(crate) fn splits(name: &str, is_known: impl Fn(&str) -> bool) -> Vec<String> {
     // Where a `+` or `-` could be an operator: not first, since a name
     // cannot start with one.
-    let separators: Vec<usize> = name
-        .char_indices()
-        .skip(1)
-        .filter(|(_, c)| matches!(c, '+' | '-'))
-        .map(|(index, _)| index)
-        .collect();
-    if separators.is_empty() || separators.len() > MAX_SEPARATORS {
-        return Vec::new();
+    let mut separators = [0; MAX_SEPARATORS];
+    let mut len = 0;
+    for (at, c) in name.char_indices().skip(1) {
+        if matches!(c, '+' | '-') {
+            if len == MAX_SEPARATORS {
+                return Vec::new();
+            }
+            separators[len] = at;
+            len += 1;
+        }
     }
+    let separators = &separators[..len];
 
     let is_number =
         |part: &str| part.starts_with(|c: char| c.is_ascii_digit()) && parse_number(part).is_ok();
     let is_operand = |part: &str| !part.is_empty() && (is_known(part) || is_number(part));
+    match separators {
+        [] => return Vec::new(),
+        [at] => {
+            return if is_operand(&name[..*at]) && is_operand(&name[at + 1..]) {
+                vec![spaced(name, separators, 1)]
+            } else {
+                Vec::new()
+            };
+        }
+        _ => {}
+    }
+
     let mut found = Vec::new();
-    // Each choice of separators to treat as operators; zero is the name
-    // itself, which is unknown.
-    for choice in 1u32..(1 << separators.len()) {
-        let mut text = String::new();
-        let mut start = 0;
-        let mut ok = true;
-        for (bit, &at) in separators.iter().enumerate() {
-            if choice & (1 << bit) == 0 {
-                continue;
+    // Keep only valid prefixes. Each separator owns a range of choices
+    // ending there, so every possible operand is checked at most once.
+    // Grouping by the last (highest) bit keeps suggestions in mask order.
+    let mut choices = Vec::new();
+    let mut ranges = [const { 0..0 }; MAX_SEPARATORS];
+    for (bit, &at) in separators.iter().enumerate() {
+        let mark = 1u16 << bit;
+        let first = choices.len();
+        if is_operand(&name[..at]) {
+            choices.push(mark);
+        }
+        for (previous, &start) in separators[..bit].iter().enumerate() {
+            let range = ranges[previous].clone();
+            if !range.is_empty() && is_operand(&name[start + 1..at]) {
+                for i in range {
+                    choices.push(choices[i] | mark);
+                }
             }
-            let part = &name[start..at];
-            ok &= is_operand(part);
-            text.push_str(part);
+        }
+        ranges[bit] = first..choices.len();
+        if first < choices.len() && is_operand(&name[at + 1..]) {
+            for &choice in &choices[first..] {
+                found.push(spaced(name, &separators[..=bit], choice));
+            }
+        }
+    }
+    found
+}
+
+fn spaced(name: &str, separators: &[usize], choice: u16) -> String {
+    let mut text = String::with_capacity(name.len() + 2 * choice.count_ones() as usize);
+    let mut start = 0;
+    for (bit, &at) in separators.iter().enumerate() {
+        if choice & (1 << bit) != 0 {
+            text.push_str(&name[start..at]);
             text.push(' ');
             text.push_str(&name[at..=at]);
             text.push(' ');
             start = at + 1;
         }
-        let last = &name[start..];
-        ok &= is_operand(last);
-        text.push_str(last);
-        if ok {
-            found.push(text);
-        }
     }
-    found
+    text.push_str(&name[start..]);
+    text
 }
 
 /// The candidate closest to `name` in spelling, if any is close enough to
@@ -179,8 +211,65 @@ mod tests {
         assert_eq!(splits("x-1", known), Vec::<String>::new());
         assert_eq!(splits("i-x", known), Vec::<String>::new());
         assert_eq!(splits("i+0x1f", known), ["i + 0x1f"]);
+        assert_eq!(splits("i+1e-3", known), ["i + 1e-3"]);
+        assert_eq!(splits("γ-1+2", |part| part == "γ"), ["γ - 1 + 2"]);
         assert_eq!(splits("i-", known), Vec::<String>::new());
         assert_eq!(splits("i", known), Vec::<String>::new());
+    }
+
+    #[test]
+    fn splits_agree_with_trying_every_spacing_in_order() {
+        fn known(part: &str) -> bool {
+            matches!(part, "x" | "x-x" | "x+x" | "x-1" | "x+1-x")
+        }
+        fn check(name: &str) {
+            let mut all = vec![name.to_owned()];
+            // Adding spaces around the next operator sets a higher bit.
+            // Duplicate the list so the previous choices stay in order.
+            for (at, c) in name.char_indices().skip(1) {
+                if matches!(c, '+' | '-') {
+                    for i in 0..all.len() {
+                        let mut text = all[i].clone();
+                        let pos = at + text.len() - name.len();
+                        text.insert(pos + 1, ' ');
+                        text.insert(pos, ' ');
+                        all.push(text);
+                    }
+                }
+            }
+            let expected: Vec<_> = all
+                .into_iter()
+                .skip(1)
+                .filter(|text| {
+                    text.split(' ').step_by(2).all(|part| {
+                        known(part) || (part.starts_with('1') && parse_number(part).is_ok())
+                    })
+                })
+                .collect();
+            assert_eq!(splits(name, known), expected, "{name:?}");
+            if name.len() < 6 {
+                for c in ['x', '1', '-', '+'] {
+                    check(&format!("{name}{c}"));
+                }
+            }
+        }
+        check("");
+    }
+
+    #[test]
+    fn splits_bound_operand_lookups_even_when_every_spacing_is_valid() {
+        let calls = std::cell::Cell::new(0);
+        let known = |_: &str| {
+            calls.set(calls.get() + 1);
+            true
+        };
+        let name = "x-x-x-x-x-x-x-x-x-x-x";
+        assert_eq!(splits(name, known).len(), 1023);
+        // Every contiguous range of operands except the name itself.
+        assert!(calls.get() < 11 * 12 / 2);
+        calls.set(0);
+        assert!(splits(&format!("{name}-x"), known).is_empty());
+        assert_eq!(calls.get(), 0);
     }
 
     #[test]
