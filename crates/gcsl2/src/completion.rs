@@ -22,13 +22,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use gcsl2_check::facts::{
-    CasesFact, ExpectedFact, MemberFact, MemberFrom, Receiver, ReceiverFact, ScopeAt, ScopeFact,
-    StringArguments, SymbolKey, UnitFact,
+    Facts, MemberFact, MemberFrom, Receiver, ScopeAt, ScopeName, StringArguments, SymbolKey,
 };
 use gcsl2_diagnostics::{FileId, SourceMap, Span, TextRange, TextSize};
 use gcsl2_syntax::{SyntaxKind, SyntaxNode, SyntaxToken};
 
-use crate::analysis::{Analysis, Role, Signature, SymbolId, TypeText};
+use crate::analysis::{Analysis, Role, Signature, SymbolId, TypeText, last_by_key};
 
 /// What can be written at a place: what [`Analysis::completions`] gives.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -221,7 +220,7 @@ struct BlockScope {
     parent: Option<usize>,
     names: Vec<Named>,
     /// For a definition's parameters' scope, what `this` is in it: see
-    /// [`ScopeFact::this`].
+    /// [`gcsl2_check::facts::ScopeFact::this`].
     this: Option<Option<SymbolId>>,
 }
 
@@ -254,47 +253,84 @@ struct Case {
     open: bool,
 }
 
-/// What every computation recorded for completion, merged in the order
-/// added: see [`Tables::new`].
-#[derive(Default)]
-pub(crate) struct Recorded {
-    pub(crate) scopes: Vec<ScopeFact>,
-    pub(crate) units: Vec<UnitFact>,
-    pub(crate) receivers: Vec<ReceiverFact>,
-    pub(crate) expected: Vec<ExpectedFact>,
-    pub(crate) cases: Vec<CasesFact>,
+/// The checker already shares a type's member list. Keep it intact:
+/// copying and hashing every method signature on every edit is costly.
+/// Only symbol numbers depend on this analysis. Most members have one
+/// symbol or none, so store all the numbers in one flat list.
+#[derive(PartialEq, Eq)]
+struct Members {
+    facts: Arc<[MemberFact]>,
+    symbols: Vec<SymbolId>,
+    ends: Vec<usize>,
 }
 
-impl Recorded {
-    /// Adds what `facts` recorded, taking it from them.
-    pub(crate) fn add(&mut self, facts: &mut gcsl2_check::facts::Facts) {
-        self.scopes.append(&mut facts.scopes);
-        self.units.append(&mut facts.units);
-        self.receivers.append(&mut facts.receivers);
-        self.expected.append(&mut facts.expected);
-        self.cases.append(&mut facts.cases);
+impl Members {
+    fn new(facts: Arc<[MemberFact]>, id: &dyn Fn(&SymbolKey) -> Option<SymbolId>) -> Self {
+        let mut symbols = Vec::with_capacity(facts.len());
+        let mut ends = Vec::with_capacity(facts.len());
+        for fact in &*facts {
+            let start = symbols.len();
+            symbols.extend(fact.symbols.iter().filter_map(id));
+            // In declaration order, with files in the request's order.
+            symbols[start..].sort_unstable();
+            ends.push(symbols.len());
+        }
+        Self {
+            facts,
+            symbols,
+            ends,
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&MemberFact, &[SymbolId])> {
+        let mut start = 0;
+        self.facts.iter().zip(&self.ends).map(move |(fact, &end)| {
+            let symbols = &self.symbols[start..end];
+            start = end;
+            (fact, symbols)
+        })
     }
 }
 
-/// A member of a value read with a dot, as the analysis keeps it.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-struct Member {
-    name: Arc<str>,
-    role: Role,
-    symbols: Vec<SymbolId>,
-    ty: Option<TypeText>,
-    signature: Option<Signature>,
-    origin: Origin,
-    hides: Option<Arc<str>>,
+impl std::fmt::Debug for Members {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Show the resolved symbols, independent of the order of the
+        // original keys (which depends on the session's file numbers).
+        struct Resolved<'a>(&'a MemberFact, &'a [SymbolId]);
+        impl std::fmt::Debug for Resolved<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("Member")
+                    .field("name", &self.0.name)
+                    .field("role", &self.0.role)
+                    .field("symbols", &self.1)
+                    .field("ty", &self.0.ty)
+                    .field("signature", &self.0.signature)
+                    .field("origin", &member_origin(self.0.from))
+                    .field("hides", &self.0.hides)
+                    .finish()
+            }
+        }
+        f.debug_list()
+            .entries(self.iter().map(|(fact, symbols)| Resolved(fact, symbols)))
+            .finish()
+    }
 }
 
-/// The fields of a type an object block has to fit.
-type Fields = Arc<[Member]>;
+fn member_origin(from: MemberFrom) -> Origin {
+    match from {
+        MemberFrom::Field => Origin::Field,
+        MemberFrom::Method { span, extension } => Origin::Method { span, extension },
+        MemberFrom::TraitMember => Origin::TraitMember,
+        MemberFrom::ThroughType { span, extension } => Origin::ThroughType { span, extension },
+    }
+}
+
+type Fields = Arc<Members>;
 
 /// What a value read with a dot has.
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Has {
-    Members(Arc<[Member]>),
+    Members(Arc<Members>),
     Unit(u32),
 }
 
@@ -369,62 +405,47 @@ impl Tables {
             .collect()
     }
 
-    /// The tables of what `recorded`, merged from every computation in
-    /// the order added, with symbols numbered by `id`.
-    pub(crate) fn new(recorded: Recorded, id: &dyn Fn(&SymbolKey) -> Option<SymbolId>) -> Self {
-        let Recorded {
-            scopes,
-            units,
-            receivers,
-            expected,
-            cases,
-        } = recorded;
+    /// Read the facts in merge order, borrowing the checker's shared
+    /// answers throughout. Only the resolved names are copied.
+    pub(crate) fn new(all: &[&Facts], id: &dyn Fn(&SymbolKey) -> Option<SymbolId>) -> Self {
         let mut tables = Self::default();
         // A later fact about one place replaces an earlier one.
-        let mut latest: HashMap<Span, Arc<[Member]>> = HashMap::new();
-        for fact in expected {
-            let fields = fact
-                .fields
-                .iter()
-                .map(|field| self::member(field, id))
-                .collect();
-            latest.insert(fact.block, fields);
-        }
-        for (span, fields) in latest {
+        // The table holds each list alive until all its uses are
+        // resolved, so a different list cannot reuse the same address.
+        let mut shared = HashMap::new();
+        let mut list = |facts: &Arc<[MemberFact]>| {
+            shared
+                .entry(Arc::as_ptr(facts))
+                .or_insert_with(|| Arc::new(Members::new(facts.clone(), id)))
+                .clone()
+        };
+        for fact in all.iter().flat_map(|facts| &facts.expected) {
             tables
                 .expected
-                .entry(span.file)
+                .entry(fact.block.file)
                 .or_default()
-                .push((span.range, fields));
+                .push((fact.block.range, list(&fact.fields)));
         }
-        let mut latest: HashMap<Span, Cases> = HashMap::new();
-        for fact in cases {
+        for fact in all.iter().flat_map(|facts| &facts.cases) {
             let cases = fact
                 .cases
-                .into_iter()
+                .iter()
                 .map(|case| Case {
-                    written: case.written,
-                    ty: case.ty,
+                    written: case.written.clone(),
+                    ty: case.ty.clone(),
                     symbol: case.symbol.as_ref().and_then(id),
                     open: case.open,
                 })
                 .collect();
-            latest.insert(
-                fact.at,
+            tables.cases.entry(fact.at.file).or_default().push((
+                fact.at.range,
                 Cases {
                     cases,
                     has_else: fact.has_else,
                 },
-            );
+            ));
         }
-        for (span, cases) in latest {
-            tables
-                .cases
-                .entry(span.file)
-                .or_default()
-                .push((span.range, cases));
-        }
-        for unit in &units {
+        for unit in all.iter().flat_map(|facts| &facts.units) {
             for (path, target) in &unit.targets {
                 tables
                     .targets
@@ -434,143 +455,105 @@ impl Tables {
             }
         }
         for found in tables.expected.values_mut() {
-            found.sort_by_key(|(range, _)| (range.start(), range.end()));
+            last_by_key(found, |(range, _)| (range.start(), range.end()));
         }
         for found in tables.cases.values_mut() {
-            found.sort_by_key(|(range, _)| (range.start(), range.end()));
+            last_by_key(found, |(range, _)| (range.start(), range.end()));
         }
         for found in tables.targets.values_mut() {
             found.sort_by_key(|(range, _)| (range.start(), range.end()));
             found.dedup();
         }
-        // A later fact about one value replaces an earlier one. Lists of
-        // members shared by many values are made once, and lists that are
-        // the same, as computations that each checked values of one type
-        // make, are one. Each list is held while the lists are made, so
-        // that no other takes its place in memory.
-        type Made = (Arc<[MemberFact]>, Arc<[Member]>);
-        let mut shared: HashMap<*const [MemberFact], Made> = HashMap::new();
-        let mut same: HashSet<Arc<[Member]>> = HashSet::new();
-        let mut latest: HashMap<Span, (bool, Has)> = HashMap::new();
-        for fact in receivers {
+        // A later fact about one value replaces an earlier one.
+        for fact in all.iter().flat_map(|facts| &facts.receivers) {
             let has = match &fact.receiver {
                 Receiver::Unit(unit) => Has::Unit(*unit),
-                Receiver::Members(members) => Has::Members(
-                    shared
-                        .entry(Arc::as_ptr(members))
-                        .or_insert_with(|| {
-                            let made: Arc<[Member]> = members
-                                .iter()
-                                .map(|member| self::member(member, id))
-                                .collect();
-                            let made = match same.get(&made) {
-                                Some(known) => known.clone(),
-                                None => {
-                                    same.insert(made.clone());
-                                    made
-                                }
-                            };
-                            (members.clone(), made)
-                        })
-                        .1
-                        .clone(),
-                ),
+                Receiver::Members(members) => Has::Members(list(members)),
             };
-            latest.insert(fact.span, (fact.of_type, has));
-        }
-        drop(shared);
-        for (span, (of_type, has)) in latest {
             tables
                 .receivers
-                .entry(span.file)
+                .entry(fact.span.file)
                 .or_default()
                 .push(ReadWithDot {
-                    range: span.range,
-                    of_type,
+                    range: fact.span.range,
+                    of_type: fact.of_type,
                     has,
                 });
         }
+        drop(shared);
         for receivers in tables.receivers.values_mut() {
-            receivers.sort_by_key(|receiver| (receiver.range.start(), receiver.range.end()));
+            last_by_key(receivers, |receiver| {
+                (receiver.range.start(), receiver.range.end())
+            });
         }
-        // A later scope at one place replaces an earlier: it was checked
-        // again, or by the computation whose facts win.
-        type Block = (
-            Vec<gcsl2_check::facts::ScopeName>,
-            Option<Option<SymbolKey>>,
-        );
-        let mut blocks: HashMap<Span, Block> = HashMap::new();
-        let mut outer: HashMap<ScopeAt, Vec<gcsl2_check::facts::ScopeName>> = HashMap::new();
-        for scope in scopes {
+        let mut outer: HashMap<ScopeAt, Vec<_>> = HashMap::new();
+        let resolved = |name: &ScopeName| {
+            Some(Named {
+                symbol: id(&name.symbol)?,
+                name: name.name.clone(),
+                from: name.from,
+                private: name.private,
+            })
+        };
+        for scope in all.iter().flat_map(|facts| &facts.scopes) {
             match scope.at {
                 ScopeAt::Block(span) => {
-                    blocks.insert(span, (scope.names, scope.this));
+                    tables
+                        .blocks
+                        .entry(span.file)
+                        .or_default()
+                        .push(BlockScope {
+                            range: span.range,
+                            parent: None,
+                            names: scope.names.iter().filter_map(resolved).collect(),
+                            this: scope.this.as_ref().map(|key| key.as_ref().and_then(id)),
+                        });
                 }
-                at => outer.entry(at).or_default().extend(scope.names),
+                at => outer.entry(at).or_default().extend(&scope.names),
             }
         }
-        // A block's names come from one computation, each once; those of a
-        // scope around files, from several.
-        let plain = |names: Vec<gcsl2_check::facts::ScopeName>| -> Vec<Named> {
-            names
-                .into_iter()
-                .filter_map(|name| {
-                    Some(Named {
-                        symbol: id(&name.symbol)?,
-                        name: name.name,
-                        from: name.from,
-                        private: name.private,
-                    })
-                })
-                .collect()
-        };
-        let named = |names: Vec<gcsl2_check::facts::ScopeName>| -> Vec<Named> {
-            gcsl2_check::facts::once_each(names)
-                .into_iter()
-                .filter_map(|name| {
-                    Some(Named {
-                        symbol: id(&name.symbol)?,
-                        name: name.name,
-                        from: name.from,
-                        private: name.private,
-                    })
-                })
-                .collect()
-        };
+        // Outer scopes combine names from several computations. As in
+        // once_each, keep the first spelling and the earliest visibility.
         for (at, names) in outer {
+            let mut seen = HashMap::with_capacity(names.len());
+            let mut kept: Vec<Named> = Vec::with_capacity(names.len());
+            for name in names.into_iter().filter_map(resolved) {
+                let index = *seen.entry(name.symbol).or_insert(kept.len());
+                if index == kept.len() {
+                    kept.push(name);
+                } else {
+                    kept[index].from = kept[index].from.min(name.from);
+                }
+            }
             match at {
-                ScopeAt::BuiltIn => tables.builtins = named(names),
-                ScopeAt::Prelude => tables.prelude = named(names),
-                ScopeAt::Unit(unit) => tables.units.entry(unit).or_default().names = named(names),
+                ScopeAt::BuiltIn => tables.builtins = kept,
+                ScopeAt::Prelude => tables.prelude = kept,
+                ScopeAt::Unit(unit) => tables.units.entry(unit).or_default().names = kept,
                 ScopeAt::Block(_) => {}
             }
         }
-        for unit in units {
+        for unit in all.iter().flat_map(|facts| &facts.units) {
             for file in &unit.files {
                 tables.unit_of.insert(*file, unit.id);
             }
             let scope = tables.units.entry(unit.id).or_default();
-            scope.name = unit.name;
+            scope.name = unit.name.clone();
             scope.is_directory = unit.is_directory;
             scope.parent = unit.parent;
-            scope.imports = unit.imports.into_iter().collect();
-            scope.preludes = unit.preludes.into_iter().collect();
+            scope.imports = unit.imports.iter().cloned().collect();
+            scope.preludes = unit.preludes.iter().copied().collect();
             scope.directory = unit.directory.as_ref().and_then(id);
         }
-        let mut by_file: BTreeMap<FileId, Vec<BlockScope>> = BTreeMap::new();
-        for (span, (names, this)) in blocks {
-            by_file.entry(span.file).or_default().push(BlockScope {
-                range: span.range,
-                parent: None,
-                names: plain(names),
-                this: this.map(|key| key.as_ref().and_then(id)),
+        let mut open: Vec<usize> = Vec::new();
+        for scopes in tables.blocks.values_mut() {
+            // Stable sort: a scope checked again at the same place
+            // replaces the earlier one, including its list of names.
+            last_by_key(scopes, |scope| {
+                (scope.range.start(), std::cmp::Reverse(scope.range.end()))
             });
-        }
-        for scopes in by_file.values_mut() {
-            scopes.sort_by_key(|scope| (scope.range.start(), std::cmp::Reverse(scope.range.end())));
             // Scopes nest: each is inside the last one still open that
             // holds it.
-            let mut open: Vec<usize> = Vec::new();
+            open.clear();
             for index in 0..scopes.len() {
                 let range = scopes[index].range;
                 while let Some(&top) = open.last() {
@@ -583,7 +566,6 @@ impl Tables {
                 open.push(index);
             }
         }
-        tables.blocks = by_file;
         tables
     }
 
@@ -627,7 +609,7 @@ impl Tables {
 
     /// The fields of the type the object block at exactly `range` in
     /// `file` has to fit, if it has to fit one.
-    fn expected(&self, file: FileId, range: TextRange) -> Option<&Arc<[Member]>> {
+    fn expected(&self, file: FileId, range: TextRange) -> Option<&Fields> {
         let found = self.expected.get(&file)?;
         let index = found
             .binary_search_by_key(&(range.start(), range.end()), |(at, _)| {
@@ -887,28 +869,6 @@ impl Tables {
     }
 }
 
-/// The member `fact` describes, with its symbols numbered by `id`.
-fn member(fact: &MemberFact, id: &dyn Fn(&SymbolKey) -> Option<SymbolId>) -> Member {
-    // In the order of their symbols, which is that of where they are
-    // declared, with files in the order the request found them.
-    let mut symbols: Vec<SymbolId> = fact.symbols.iter().filter_map(id).collect();
-    symbols.sort_unstable();
-    Member {
-        name: fact.name.clone(),
-        role: fact.role,
-        symbols,
-        ty: fact.ty.clone(),
-        signature: fact.signature.as_deref().cloned(),
-        origin: match fact.from {
-            MemberFrom::Field => Origin::Field,
-            MemberFrom::Method { span, extension } => Origin::Method { span, extension },
-            MemberFrom::TraitMember => Origin::TraitMember,
-            MemberFrom::ThroughType { span, extension } => Origin::ThroughType { span, extension },
-        },
-        hides: fact.hides.clone(),
-    }
-}
-
 /// Of `names`, declared in one scope, those that can be used at
 /// `offset`, each name once: where one is declared twice, as `let x = 1;
 /// let x = x + 1` does, the one declared last before the offset.
@@ -1102,9 +1062,9 @@ impl Analysis {
                 let written = written_fields(&block, at.name.as_ref());
                 let mut candidates: Vec<Candidate> = fields
                     .iter()
-                    .filter(|field| !written.contains(&field.name))
-                    .map(|field| {
-                        let mut candidate = self.member_candidate(field);
+                    .filter(|(field, _)| !written.contains(&field.name))
+                    .map(|(field, symbols)| {
+                        let mut candidate = self.member_candidate(field, symbols);
                         candidate.origin = Origin::ExpectedField;
                         candidate
                     })
@@ -1541,7 +1501,7 @@ impl Analysis {
                 };
                 let candidates = members
                     .iter()
-                    .map(|member| self.member_candidate(member))
+                    .map(|(member, symbols)| self.member_candidate(member, symbols))
                     .collect();
                 (place, candidates)
             }
@@ -1549,8 +1509,8 @@ impl Analysis {
     }
 
     /// The candidate for `member`, a member of a value.
-    fn member_candidate(&self, member: &Member) -> Candidate {
-        let symbol = member.symbols.first().copied();
+    fn member_candidate(&self, member: &MemberFact, symbols: &[SymbolId]) -> Candidate {
+        let symbol = symbols.first().copied();
         let known = symbol.map(|symbol| self.symbol(symbol));
         Candidate {
             name: member.name.clone(),
@@ -1561,12 +1521,13 @@ impl Analysis {
                 .or_else(|| known.and_then(|known| known.ty.clone())),
             signature: member
                 .signature
-                .clone()
+                .as_deref()
+                .cloned()
                 .or_else(|| known.and_then(|known| known.signature.clone())),
             documentation: known.and_then(|known| known.documentation.clone()),
             symbol,
-            more: member.symbols.iter().skip(1).copied().collect(),
-            origin: member.origin,
+            more: symbols.iter().skip(1).copied().collect(),
+            origin: member_origin(member.from),
             hides: member.hides.clone(),
         }
     }

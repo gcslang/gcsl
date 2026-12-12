@@ -13,7 +13,7 @@
 //! it checks, and gives it with its answer, as plain data (see
 //! [`gcsl2_check::facts`]). The analysis is those facts merged: what the
 //! program declares, then what the program's own computation found, then
-//! what each top-level definition's answer found, a later fact about a
+//! the retained statement and definition answers, a later fact about a
 //! place replacing an earlier one.
 //!
 //! What could be written at a place, for completion, is answered from
@@ -24,8 +24,8 @@
 //! It holds no types and no syntax: types are shown as text when the facts
 //! are finished, and places are a file and a range, as diagnostics' are.
 //! So it can be sent and shared between threads, and outlives the request
-//! that made it. Merging moves the facts, rather than copying them, and
-//! sorts each kind in place, so that few are held twice at once.
+//! that made it. Merging borrows the checker's facts and numbers the
+//! symbols once before building the editor's indexes.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -33,9 +33,7 @@ use std::sync::Arc;
 pub use gcsl2_check::facts::{
     Access, Argument, ArgumentKind, Cold, HintKind, Param, Role, Signature, Throws, TypeText,
 };
-use gcsl2_check::facts::{
-    CallFact, ColdFact, Facts, OccurrenceFact, ProgramFacts, SpanKey, SymbolFact, SymbolKey,
-};
+use gcsl2_check::facts::{Facts, ProgramFacts, SpanKey, SymbolKey};
 use gcsl2_diagnostics::{Diagnostic, FileId, SourceMap, Span, TextSize};
 
 /// What checking a program learned: its diagnostics, and the facts tools
@@ -45,7 +43,7 @@ use gcsl2_diagnostics::{Diagnostic, FileId, SourceMap, Span, TextSize};
 /// syntax, so it can be shared between threads and outlives the request
 /// that made it. Facts come from every computation that checked part of
 /// the program: what the program declares, what its own computation
-/// found, then what each top-level definition's answer found, a later
+/// found, then the retained statement and definition answers, a later
 /// fact about a place replacing an earlier one.
 #[derive(Debug, Default)]
 pub struct Analysis {
@@ -244,20 +242,112 @@ impl Analysis {
             };
         };
         let mut all = Vec::with_capacity(facts.answers.len() + 2);
-        all.push(facts.declared);
-        all.push(Arc::new(facts.program));
-        all.extend(facts.answers);
-        let mut merged = Merged::with_room(&all, Places::new(&facts.order));
-        // A session may retain every answer. Clone shared facts one
-        // answer at a time, after sizing the destination from references.
-        let mut all = all.into_iter().map(Arc::unwrap_or_clone);
-        let mut declared = all.next().expect("declarations come first");
-        let impls = std::mem::take(&mut declared.impls);
-        merged.add(declared);
-        for facts in all {
-            merged.add(facts);
+        all.push(&*facts.declared);
+        all.push(&facts.program);
+        all.extend(facts.answers.iter().map(Arc::as_ref));
+        let places = Places::new(&facts.order);
+        let (index, symbols) = SymbolIndex::resolve(&all, &places, sources);
+        let id = |key: &SymbolKey| index.id(key);
+        let (occurrences, more) = index.occurrences(&all);
+        let (linked, groups) = index.field_groups(&all);
+        let mut types = Vec::with_capacity(all.iter().map(|facts| facts.types.len()).sum());
+        for facts in &all {
+            types.extend_from_slice(&facts.types);
         }
-        merged.finish(diagnostics, &impls, sources)
+        last_of_each(&mut types, |(span, _)| *span);
+        let mut cold: Vec<ColdPlace> = all
+            .iter()
+            .flat_map(|facts| &facts.cold)
+            .filter_map(|fact| {
+                Some(ColdPlace {
+                    field: id(&fact.field)?,
+                    span: fact.span,
+                    kind: fact.kind,
+                })
+            })
+            .collect();
+        cold.sort_by_key(|place| (place.field, places.span(place.span), place.kind));
+        cold.dedup();
+        let impls = facts
+            .declared
+            .impls
+            .iter()
+            .map(|info| Impl {
+                span: info.span,
+                ty: info.ty.as_ref().and_then(id),
+                implements: info.implements.as_ref().and_then(id),
+                methods: info
+                    .methods
+                    .iter()
+                    .filter_map(|(method, member)| {
+                        Some((id(method)?, member.as_ref().and_then(id)))
+                    })
+                    .collect(),
+            })
+            .collect();
+        let mut analysis = Self {
+            diagnostics,
+            symbols,
+            occurrences,
+            more,
+            linked,
+            groups,
+            cold,
+            types,
+            hints: merged_hints(&all),
+            impls,
+            calls: BTreeMap::new(),
+            tables: crate::completion::Tables::new(&all, &id),
+        };
+        analysis.merge_calls(&all);
+        analysis
+    }
+
+    /// Resolve each call's symbol, then fill in defaults from its declaration.
+    fn merge_calls(&mut self, all: &[&Facts]) {
+        let mut defaulted: HashMap<(*const Signature, SymbolId), Arc<Signature>> = HashMap::new();
+        // Calls of one callable, which the checker gives signatures of
+        // their own, share one.
+        let mut shared: HashSet<Arc<Signature>> = HashSet::new();
+        let mut share = |signature: Arc<Signature>| match shared.get(&*signature) {
+            Some(known) => known.clone(),
+            None => {
+                shared.insert(signature.clone());
+                signature
+            }
+        };
+        let mut found = collect_column(all, |facts| &facts.calls);
+        last_of_each(&mut found, |call| call.span);
+        for call in found {
+            if let Some(strings) = &call.strings {
+                self.tables.record_strings(call.span, strings.clone());
+            }
+            let symbol = self
+                .occurrences(call.callee.file)
+                .binary_search_by_key(&SpanKey::of(call.callee), |occurrence| {
+                    SpanKey::of(occurrence.span)
+                })
+                .ok()
+                .map(|index| self.occurrences(call.callee.file)[index].symbol);
+            // The defaults a call's type does not hold, from the signature
+            // of the symbol it calls.
+            let signature = match symbol {
+                Some(symbol) => defaulted
+                    .entry((Arc::as_ptr(&call.signature), symbol))
+                    .or_insert_with(|| with_defaults(&call.signature, self, symbol))
+                    .clone(),
+                None => call.signature.clone(),
+            };
+            self.calls.entry(call.span.file).or_default().push(Call {
+                span: call.span,
+                callee: call.callee,
+                symbol,
+                inside: call.inside,
+                signature: share(signature),
+                instantiated: call.instantiated.clone().map(&mut share),
+                arguments: call.arguments.clone(),
+            });
+        }
     }
 
     /// The symbol `id` names.
@@ -681,8 +771,6 @@ const _: fn() = {
     analysis
 };
 
-/// The facts of `facts`, taken from it if nothing else holds them, as
-/// nothing does once the check that made them is dropped.
 /// Where each file comes in the order the request found its files, which
 /// is what puts places in different files, and the symbols declared at
 /// them, in order, rather than the numbers the files were given: see
@@ -712,208 +800,203 @@ impl Places {
     }
 }
 
-/// Facts being merged: see [`Analysis::new`].
-#[derive(Default)]
-struct Merged {
-    /// Where each file comes.
-    places: Places,
-    /// Where in `known` each symbol is, by its key, in their order.
-    symbols: HashMap<SymbolKey, usize>,
-    /// What is known of each symbol, in the order found, and whether a
-    /// computation that declared or checked it gave its type, which no
-    /// later fact replaces: apart from `symbols`, so that the map moves
-    /// only places.
-    known: Vec<Option<(SymbolFact, bool)>>,
-    /// Each fact about a place, in the order added, which a later one
-    /// about the same place replaces: see [`last_of_each`].
-    occurrences: Vec<OccurrenceFact>,
-    /// Each further occurrence, with the facts it came from, by their
-    /// place in the order added: kept only if no later facts named a
-    /// symbol at its place.
-    more: Vec<(usize, OccurrenceFact)>,
-    /// The facts, by their place in the order added, that last named a
-    /// symbol at each place a further occurrence is at.
-    latest: HashMap<Span, usize>,
-    /// How many facts have been added.
-    added: usize,
-    links: Vec<(SymbolKey, SymbolKey)>,
-    cold: Vec<ColdFact>,
-    types: Vec<(Span, TypeText)>,
-    hints: Vec<gcsl2_check::facts::HintFact>,
-    calls: Vec<CallFact>,
-    /// What was recorded for completion.
-    recorded: crate::completion::Recorded,
+/// Give each symbol its final number before merging the facts about it.
+/// All declarations in a file occupy one consecutive run, ordered by
+/// span and name, even when the file numbers differ from request order.
+/// Most lookups are then small local searches with no name hashing.
+struct SymbolIndex<'a> {
+    keys: Vec<&'a SymbolKey>,
+    starts: Vec<u32>,
+    files: Vec<std::ops::Range<usize>>,
+    other: HashMap<&'a SymbolKey, usize>,
 }
 
-impl Merged {
-    /// Facts being merged, with room for every fact about a place in
-    /// `all`, which are merged into lists made once, not grown, and files
-    /// in order by `places`.
-    fn with_room(all: &[Arc<Facts>], places: Places) -> Self {
-        let room = |count: fn(&Facts) -> usize| all.iter().map(|facts| count(facts)).sum();
-        Self {
-            places,
-            occurrences: Vec::with_capacity(room(|facts| facts.occurrences.len())),
-            more: Vec::with_capacity(room(|facts| facts.more.len())),
-            latest: all
-                .iter()
-                .flat_map(|facts| &facts.more)
-                .map(|occurrence| (occurrence.span, 0))
-                .collect(),
-            types: Vec::with_capacity(room(|facts| facts.types.len())),
-            hints: Vec::with_capacity(room(|facts| facts.hints.len())),
-            calls: Vec::with_capacity(room(|facts| facts.calls.len())),
-            ..Self::default()
+impl<'a> SymbolIndex<'a> {
+    fn resolve(all: &[&'a Facts], places: &Places, sources: &SourceMap) -> (Self, Vec<Symbol>) {
+        // The stable sort preserves declaration, program, then answer
+        // precedence within a key. No intermediate SymbolFact is cloned.
+        let mut sorted = collect_column(all, |facts| &facts.symbols);
+        sorted.sort_by_cached_key(|fact| fact.key.ordered_by(|file| places.of(file)));
+        let groups = || sorted.chunk_by(|a, b| a.key == b.key);
+        let mut result = Self {
+            keys: Vec::with_capacity(sorted.len()),
+            starts: Vec::with_capacity(sorted.len()),
+            files: vec![0..0; sources.len()],
+            other: HashMap::new(),
+        };
+        for (index, group) in groups().enumerate() {
+            let key = &group[0].key;
+            if let SymbolKey::At { span, .. } = key
+                && let Some(range) = result.files.get_mut(span.file.index() as usize)
+            {
+                if range.end == 0 {
+                    range.start = index;
+                }
+                range.end = index + 1;
+                result.starts.push(span.start);
+            } else {
+                result.other.insert(key, index);
+                result.starts.push(0);
+            }
+            result.keys.push(key);
         }
-    }
-
-    /// Adds `facts`, which replace what is known of each place they are
-    /// about, and add to what is known of each symbol.
-    fn add(&mut self, mut facts: Facts) {
-        self.recorded.add(&mut facts);
-        let added = self.added;
-        self.added += 1;
-        if !self.latest.is_empty() {
-            for occurrence in &facts.occurrences {
-                if let Some(latest) = self.latest.get_mut(&occurrence.span) {
-                    *latest = added;
+        let mut symbols = Vec::with_capacity(result.keys.len());
+        let mut comments = vec![None; sources.len()];
+        for group in groups() {
+            // Prefer the first typed fact from the symbol's owner. Otherwise
+            // keep the first declaration and fill in its first known type.
+            // A new type replaces any provisional signature too.
+            let owner = group.iter().position(|f| f.owned && f.ty.is_some());
+            let fact = group[owner.unwrap_or(0)];
+            let typed = owner
+                .or_else(|| group.iter().position(|f| f.ty.is_some()))
+                .unwrap_or(0);
+            let mut declared = group[0].declared.clone();
+            for other in &group[1..] {
+                if other.declared != group[0].declared {
+                    declared.extend_from_slice(&other.declared);
                 }
             }
-        }
-        self.more
-            .extend(facts.more.into_iter().map(|occurrence| (added, occurrence)));
-        self.links.extend(facts.links);
-        self.cold.extend(facts.cold);
-        for fact in facts.symbols {
-            let found = self.symbols.get(&fact.key).copied();
-            match found.and_then(|index| self.known[index].as_mut()) {
-                None => {
-                    let settled = fact.owned && fact.ty.is_some();
-                    self.symbols.insert(fact.key.clone(), self.known.len());
-                    self.known.push(Some((fact, settled)));
+            declared.sort_by_key(|span| places.span(*span));
+            declared.dedup();
+            let documentation = declared.first().and_then(|span| {
+                let has_comments = comments.get_mut(span.file.index() as usize)?;
+                let text = sources.file(span.file).text();
+                if !*has_comments.get_or_insert_with(|| text.contains('#')) {
+                    return None;
                 }
-                Some((known, settled)) => {
-                    // What the computation that declared or checked it
-                    // knows of it is the most: one that checked a
-                    // definition knows its type, and its defaults, where
-                    // one that only declared it, or read it, does not.
-                    if fact.owned && fact.ty.is_some() && !*settled {
-                        *settled = true;
-                        let mut declared = std::mem::take(&mut known.declared);
-                        let definition = known.definition.take();
-                        declared.extend(fact.declared.iter().copied());
-                        *known = fact;
-                        declared.sort_by_key(|span| self.places.span(*span));
-                        declared.dedup();
-                        known.declared = declared;
-                        known.definition = known.definition.take().or(definition);
-                        continue;
-                    }
-                    for span in &fact.declared {
-                        if !known.declared.contains(span) {
-                            known.declared.push(*span);
-                        }
-                    }
-                    known.declared.sort_by_key(|span| self.places.span(*span));
-                    if known.ty.is_none() && fact.ty.is_some() {
-                        known.ty = fact.ty;
-                        known.signature = fact.signature;
-                        known.type_definition = fact.type_definition;
-                    } else if known.signature.is_none() {
-                        known.signature = fact.signature;
-                    }
-                    if known.definition.is_none() {
-                        known.definition = fact.definition;
-                    }
-                }
-            }
+                documentation(text, *span, &fact.name)
+            });
+            symbols.push(Symbol {
+                documentation,
+                type_definition: group[typed]
+                    .type_definition
+                    .as_ref()
+                    .and_then(|key| result.id(key)),
+                definition: fact
+                    .definition
+                    .as_ref()
+                    .or_else(|| group.iter().find_map(|f| f.definition.as_ref()))
+                    .and_then(|key| result.id(key)),
+                name: fact.name.clone(),
+                role: fact.role,
+                declared,
+                ty: group[typed].ty.clone(),
+                signature: group[typed..]
+                    .iter()
+                    .find_map(|f| f.signature.as_deref())
+                    .cloned(),
+            });
         }
-        self.occurrences.extend(facts.occurrences);
-        self.types.extend(facts.types);
-        self.hints.extend(facts.hints);
-        self.calls.extend(facts.calls);
+        (result, symbols)
     }
 
-    /// The analysis these facts make, with `diagnostics`, and `impls`,
-    /// those declaring the program found. Each symbol's documentation is
-    /// read from `sources`.
-    fn finish(
-        self,
-        diagnostics: Vec<Diagnostic>,
-        impls: &[gcsl2_check::facts::ImplFact],
-        sources: &SourceMap,
-    ) -> Analysis {
-        let mut known = self.known;
-        let places = &self.places;
-        // Symbols are numbered by where they are declared, with files in
-        // the order the request found them, so that one program's symbols
-        // are numbered the same by any request that found its files in
-        // that order, whatever numbers the files were given.
-        // The ordering key includes the file identifier and the name,
-        // so it uniquely orders distinct symbols. Reuse the lookup table
-        // from merging, translating discovery order to source order.
-        let mut order: Vec<_> = (0..known.len()).collect();
-        order.sort_by_cached_key(|&index| {
-            let (fact, _) = known[index].as_ref().expect("each symbol once");
-            fact.key.ordered_by(|file| places.of(file))
-        });
-        let mut ids = vec![SymbolId(0); order.len()];
-        for (number, &index) in order.iter().enumerate() {
-            ids[index] = SymbolId(u32::try_from(number).expect("fewer than 2 ** 32 symbols"));
+    fn id(&self, key: &SymbolKey) -> Option<SymbolId> {
+        self.get(key)
+            .map(|index| SymbolId(u32::try_from(index).expect("fewer than 2 ** 32 symbols")))
+    }
+
+    fn get(&self, key: &SymbolKey) -> Option<usize> {
+        if let SymbolKey::At { span, .. } = key
+            && let Some(range) = self.files.get(span.file.index() as usize)
+        {
+            let at = self.starts[range.clone()].binary_search(&span.start).ok()?;
+            let index = range.start + at;
+            if self.keys[index] == key {
+                return Some(index);
+            }
+            // Several names can be declared together, for example the
+            // type parameters of an impl. Resolve ties by the full key.
+            self.keys[range.clone()]
+                .binary_search(&key)
+                .ok()
+                .map(|i| range.start + i)
+        } else {
+            self.other.get(key).copied()
         }
-        let id = |key: &SymbolKey| self.symbols.get(key).map(|&index| ids[index]);
-        // Each kind of fact about places in turn, the facts merged let go
-        // as the analysis's are made, so that few are held twice at once.
-        let mut types = self.types;
-        last_of_each(&mut types, |(span, _)| *span);
-        let mut found = self.occurrences;
+    }
+}
+
+type Occurrences = BTreeMap<FileId, Vec<Occurrence>>;
+
+impl SymbolIndex<'_> {
+    fn occurrences(&self, all: &[&Facts]) -> (Occurrences, Occurrences) {
+        let id = |key: &SymbolKey| self.id(key);
+        let mut found = collect_column(all, |facts| &facts.occurrences);
         last_of_each(&mut found, |occurrence| occurrence.span);
         let mut occurrences: BTreeMap<FileId, Vec<Occurrence>> = BTreeMap::new();
-        for occurrence in found {
+        for group in found.chunk_by(|a, b| a.span.file == b.span.file) {
+            let mut file = Vec::with_capacity(group.len());
             // A part of a dotted declaration whose binding was never made,
             // because it is wrong, names nothing.
-            if let Some(symbol) = id(&occurrence.symbol) {
-                let span = occurrence.span;
-                occurrences.entry(span.file).or_default().push(Occurrence {
-                    span,
-                    symbol,
+            file.extend(group.iter().filter_map(|occurrence| {
+                Some(Occurrence {
+                    span: occurrence.span,
+                    symbol: id(&occurrence.symbol)?,
                     access: occurrence.access,
-                });
+                })
+            }));
+            if !file.is_empty() {
+                occurrences.insert(group[0].span.file, file);
             }
         }
-        // Further occurrences, of the facts that last named a symbol at
-        // their places.
-        let mut more: BTreeMap<FileId, Vec<Occurrence>> = BTreeMap::new();
-        for (added, occurrence) in self.more {
-            if self.latest.get(&occurrence.span) != Some(&added) {
-                continue;
+        drop(found);
+
+        // A further occurrence belongs only to the computation that last
+        // named a symbol at this place. Track provenance only where needed.
+        let mut more = Occurrences::new();
+        let mut latest: HashMap<Span, usize> = all
+            .iter()
+            .flat_map(|facts| &facts.more)
+            .map(|occurrence| (occurrence.span, 0))
+            .collect();
+        if latest.is_empty() {
+            return (occurrences, more);
+        }
+        for (index, facts) in all.iter().enumerate() {
+            for occurrence in &facts.occurrences {
+                if let Some(last) = latest.get_mut(&occurrence.span) {
+                    *last = index;
+                }
             }
-            let Some(symbol) = id(&occurrence.symbol) else {
-                continue;
-            };
-            let primary = occurrences.get(&occurrence.span.file).and_then(|found| {
-                let index = found
-                    .binary_search_by_key(&SpanKey::of(occurrence.span), |primary| {
-                        SpanKey::of(primary.span)
-                    })
-                    .ok()?;
-                Some(found[index].symbol)
-            });
-            if primary.is_none_or(|primary| primary == symbol) {
-                continue;
-            }
-            more.entry(occurrence.span.file)
-                .or_default()
-                .push(Occurrence {
-                    span: occurrence.span,
-                    symbol,
-                    access: occurrence.access,
+        }
+        for (index, facts) in all.iter().enumerate() {
+            for occurrence in &facts.more {
+                if latest.get(&occurrence.span) != Some(&index) {
+                    continue;
+                }
+                let Some(symbol) = id(&occurrence.symbol) else {
+                    continue;
+                };
+                let primary = occurrences.get(&occurrence.span.file).and_then(|found| {
+                    let index = found
+                        .binary_search_by_key(&SpanKey::of(occurrence.span), |primary| {
+                            SpanKey::of(primary.span)
+                        })
+                        .ok()?;
+                    Some(found[index].symbol)
                 });
+                if primary.is_none_or(|primary| primary == symbol) {
+                    continue;
+                }
+                more.entry(occurrence.span.file)
+                    .or_default()
+                    .push(Occurrence {
+                        span: occurrence.span,
+                        symbol,
+                        access: occurrence.access,
+                    });
+            }
         }
         for found in more.values_mut() {
             found.sort_by_key(|occurrence| (SpanKey::of(occurrence.span), occurrence.symbol));
             found.dedup();
         }
+        (occurrences, more)
+    }
+
+    fn field_groups(&self, all: &[&Facts]) -> (BTreeMap<SymbolId, usize>, Vec<Vec<SymbolId>>) {
+        let id = |key: &SymbolKey| self.id(key);
         // Fields linked to each other, in groups.
         let mut parent: HashMap<SymbolId, SymbolId> = HashMap::new();
         fn root(parent: &mut HashMap<SymbolId, SymbolId>, mut at: SymbolId) -> SymbolId {
@@ -927,7 +1010,7 @@ impl Merged {
             }
             at
         }
-        for (a, b) in &self.links {
+        for (a, b) in all.iter().flat_map(|facts| &facts.links) {
             let (Some(a), Some(b)) = (id(a), id(b)) else {
                 continue;
             };
@@ -957,131 +1040,32 @@ impl Merged {
             groups[group].push(member);
             linked.insert(member, group);
         }
-        let mut cold: Vec<ColdPlace> = self
-            .cold
-            .iter()
-            .filter_map(|fact| {
-                Some(ColdPlace {
-                    field: id(&fact.field)?,
-                    span: fact.span,
-                    kind: fact.kind,
-                })
-            })
-            .collect();
-        cold.sort_by_key(|place| (place.field, places.span(place.span), place.kind));
-        cold.dedup();
-        let mut found = self.hints;
-        last_of_each(&mut found, |hint| hint.at);
-        let mut hints: BTreeMap<FileId, Vec<InlayHint>> = BTreeMap::new();
-        for hint in found {
-            hints.entry(hint.at.file).or_default().push(InlayHint {
-                at: hint.at,
-                kind: hint.kind,
-                ty: hint.ty,
-            });
-        }
-        let symbols = order
-            .into_iter()
-            .map(|index| known[index].take().expect("each symbol once").0)
-            .map(|mut fact| {
-                // One computation's facts give a symbol's places in the
-                // order of the files' numbers.
-                fact.declared.sort_by_key(|span| places.span(*span));
-                fact
-            })
-            .map(|fact| Symbol {
-                documentation: fact
-                    .declared
-                    .first()
-                    .and_then(|span| documentation(sources, *span, &fact.name)),
-                type_definition: fact.type_definition.as_ref().and_then(id),
-                definition: fact.definition.as_ref().and_then(id),
-                name: fact.name,
-                role: fact.role,
-                declared: fact.declared,
-                ty: fact.ty,
-                signature: fact.signature.map(|signature| *signature),
-            })
-            .collect();
-        drop(known);
-        let impls = impls
-            .iter()
-            .map(|info| Impl {
-                span: info.span,
-                ty: info.ty.as_ref().and_then(id),
-                implements: info.implements.as_ref().and_then(id),
-                methods: info
-                    .methods
-                    .iter()
-                    .filter_map(|(method, member)| {
-                        Some((id(method)?, member.as_ref().and_then(id)))
-                    })
-                    .collect(),
-            })
-            .collect();
-        let mut analysis = Analysis {
-            diagnostics,
-            symbols,
-            occurrences,
-            more,
-            linked,
-            groups,
-            cold,
-            types,
-            hints,
-            impls,
-            calls: BTreeMap::new(),
-            tables: crate::completion::Tables::new(self.recorded, &id),
-        };
-        let mut defaulted: HashMap<(*const Signature, SymbolId), Arc<Signature>> = HashMap::new();
-        // Calls of one callable, which the checker gives signatures of
-        // their own, share one.
-        let mut shared: HashSet<Arc<Signature>> = HashSet::new();
-        let mut share = |signature: Arc<Signature>| match shared.get(&*signature) {
-            Some(known) => known.clone(),
-            None => {
-                shared.insert(signature.clone());
-                signature
-            }
-        };
-        let mut found = self.calls;
-        last_of_each(&mut found, |call| call.span);
-        for call in found {
-            if let Some(strings) = call.strings {
-                analysis.tables.record_strings(call.span, strings);
-            }
-            let symbol = analysis
-                .occurrences(call.callee.file)
-                .binary_search_by_key(&SpanKey::of(call.callee), |occurrence| {
-                    SpanKey::of(occurrence.span)
-                })
-                .ok()
-                .map(|index| analysis.occurrences(call.callee.file)[index].symbol);
-            // The defaults a call's type does not hold, from the signature
-            // of the symbol it calls.
-            let signature = match symbol {
-                Some(symbol) => defaulted
-                    .entry((Arc::as_ptr(&call.signature), symbol))
-                    .or_insert_with(|| with_defaults(&call.signature, &analysis, symbol))
-                    .clone(),
-                None => call.signature,
-            };
-            analysis
-                .calls
-                .entry(call.span.file)
-                .or_default()
-                .push(Call {
-                    span: call.span,
-                    callee: call.callee,
-                    symbol,
-                    inside: call.inside,
-                    signature: share(signature),
-                    instantiated: call.instantiated.map(&mut share),
-                    arguments: call.arguments,
-                });
-        }
-        analysis
+        (linked, groups)
     }
+}
+
+/// Gather just one kind of fact at a time, borrowing the checker's
+/// answers. Relative order matters whenever two facts overlap.
+fn collect_column<'a, T>(all: &[&'a Facts], column: impl Fn(&Facts) -> &[T]) -> Vec<&'a T> {
+    let mut found = Vec::with_capacity(all.iter().map(|facts| column(facts).len()).sum());
+    for facts in all {
+        found.extend(column(facts));
+    }
+    found
+}
+
+fn merged_hints(all: &[&Facts]) -> BTreeMap<FileId, Vec<InlayHint>> {
+    let mut found = collect_column(all, |facts| &facts.hints);
+    last_of_each(&mut found, |hint| hint.at);
+    let mut hints: BTreeMap<FileId, Vec<InlayHint>> = BTreeMap::new();
+    for hint in found {
+        hints.entry(hint.at.file).or_default().push(InlayHint {
+            at: hint.at,
+            kind: hint.kind,
+            ty: hint.ty.clone(),
+        });
+    }
+    hints
 }
 
 /// `signature`, a call's of `symbol`, with the defaults, as written, of
@@ -1118,12 +1102,17 @@ fn with_defaults(
 /// Keeps, of `facts`, in the order they were added, each about the place
 /// `place` gives, the last about each place, in the order of the places.
 fn last_of_each<T>(facts: &mut Vec<T>, place: impl Fn(&T) -> Span) {
+    last_by_key(facts, |fact| SpanKey::of(place(fact)));
+}
+
+/// Stable ordering with the most recent answer for each key.
+pub(crate) fn last_by_key<T, K: Ord>(facts: &mut Vec<T>, key: impl Fn(&T) -> K) {
     // Stable, so that facts about one place stay in the order added.
-    facts.sort_by_key(|fact| SpanKey::of(place(fact)));
+    facts.sort_by_key(&key);
     // Of two about one place, the later is given, and is dropped: it
     // takes the earlier's place first.
     facts.dedup_by(|later, kept| {
-        let same = place(later) == place(kept);
+        let same = key(later) == key(kept);
         if same {
             std::mem::swap(later, kept);
         }
@@ -1132,18 +1121,14 @@ fn last_of_each<T>(facts: &mut Vec<T>, place: impl Fn(&T) -> Span) {
 }
 
 /// The comment lines written directly above the line where `span`
-/// starts, in its file of `sources`, without their `#`s: a symbol's
+/// starts in `text`, without their `#`s: a symbol's
 /// documentation. Only a name that its line starts with, after words such
 /// as `fn`, `let mut` or `export type`, has any: a parameter, or a field
 /// of an object type written on one line, is not what the comment above
 /// its line is about.
 /// `This`, declared at its trait's name, is not what the trait's comment
 /// is about either.
-fn documentation(sources: &SourceMap, span: Span, name: &str) -> Option<String> {
-    if span.file.index() as usize >= sources.len() {
-        return None;
-    }
-    let text = sources.file(span.file).text();
+fn documentation(text: &str, span: Span, name: &str) -> Option<String> {
     if !text
         .get(usize::from(span.range.start())..usize::from(span.range.end()))
         .is_some_and(|written| name.ends_with(written))
@@ -1179,4 +1164,91 @@ fn documentation(sources: &SourceMap, span: Span, name: &str) -> Option<String> 
     }
     lines.reverse();
     Some(lines.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gcsl2_check::facts::SymbolFact;
+
+    fn named(file: FileId, name: &str) -> SymbolFact {
+        let span = SpanKey {
+            file,
+            start: 0,
+            end: 1,
+        };
+        SymbolFact {
+            key: SymbolKey::At {
+                span,
+                name: name.into(),
+            },
+            name: name.into(),
+            role: Role::TypeParameter,
+            declared: vec![span.span()],
+            ty: None,
+            signature: None,
+            type_definition: None,
+            definition: None,
+            owned: false,
+        }
+    }
+
+    #[test]
+    fn symbol_lookup_distinguishes_names_at_one_span_in_request_order() {
+        let mut sources = SourceMap::new();
+        let second = sources.add("second", "x");
+        let first = sources.add("first", "y");
+        let a = named(first, "A");
+        let b = named(first, "B");
+        let c = named(second, "A");
+        let facts = Facts {
+            symbols: vec![c.clone(), b.clone(), a.clone(), b.clone()],
+            ..Facts::default()
+        };
+        let places = Places::new(&[first, second]);
+        let (index, symbols) = SymbolIndex::resolve(&[&facts], &places, &sources);
+        assert_eq!(symbols.len(), 3);
+        assert_eq!(index.id(&a.key), Some(SymbolId(0)));
+        assert_eq!(index.id(&b.key), Some(SymbolId(1)));
+        assert_eq!(index.id(&c.key), Some(SymbolId(2)));
+        assert_eq!(index.id(&named(first, "C").key), None);
+    }
+
+    #[test]
+    fn first_typed_owner_supersedes_provisional_facts_and_keeps_the_import() {
+        let mut sources = SourceMap::new();
+        let file = sources.add("module", "x");
+        let ty = |name: &str| TypeText {
+            full: name.into(),
+            widened: name.into(),
+        };
+        let target = named(file, "target");
+        let mut provisional = named(file, "x");
+        provisional.definition = Some(target.key.clone());
+        provisional.ty = Some(ty("Any"));
+        provisional.signature = Some(Box::new(Signature {
+            type_params: Vec::new(),
+            params: Vec::new(),
+            result: ty("Any"),
+            ordered: false,
+            throws: None,
+        }));
+        let mut winner = named(file, "x");
+        winner.owned = true;
+        winner.ty = Some(ty("Int"));
+        let later = SymbolFact {
+            ty: Some(ty("String")),
+            ..winner.clone()
+        };
+        let facts = Facts {
+            symbols: vec![target.clone(), provisional, winner.clone(), later],
+            ..Facts::default()
+        };
+        let (index, symbols) = SymbolIndex::resolve(&[&facts], &Places::new(&[file]), &sources);
+        let symbol = &symbols[index.get(&winner.key).unwrap()];
+        assert_eq!(symbol.ty, Some(ty("Int")));
+        assert_eq!(symbol.signature, None);
+        assert_eq!(symbol.definition, index.id(&target.key));
+        assert_eq!(symbol.declared, winner.declared);
+    }
 }
