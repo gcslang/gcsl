@@ -1,5 +1,6 @@
 //! File URIs and positions in editor buffers.
 
+use std::cell::Cell;
 use std::ops::Range as Bytes;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -34,6 +35,15 @@ impl Encoding {
 pub(crate) struct Lines<'a> {
     text: &'a str,
     index: LineIndex,
+    utf16: Cell<Column>,
+}
+
+/// The last boundary converted by this request, never shared across edits.
+#[derive(Clone, Copy, Default)]
+struct Column {
+    start: usize,
+    bytes: usize,
+    units: usize,
 }
 
 /// Line starts shared by requests on the same immutable document.
@@ -65,6 +75,7 @@ impl LineIndex {
         Lines {
             text,
             index: self.clone(),
+            utf16: Cell::default(),
         }
     }
 
@@ -99,6 +110,7 @@ impl<'a> Lines<'a> {
         Self {
             text,
             index: LineIndex::new(text),
+            utf16: Cell::default(),
         }
     }
 
@@ -139,9 +151,35 @@ impl<'a> Lines<'a> {
         let prefix = self.text[starts[line]..offset].trim_end_matches(['\r', '\n']);
         let column = match encoding {
             Encoding::Utf8 => prefix.len(),
-            Encoding::Utf16 => prefix.encode_utf16().count(),
+            Encoding::Utf16 => self.utf16_column(starts[line], prefix),
         };
         Position::new(line as u32, column as u32)
+    }
+
+    // Tokens and highlights usually arrive in order. On a long line,
+    // count only the characters since the previous boundary. For a jump
+    // backwards, use whichever boundary is closer.
+    fn utf16_column(&self, start: usize, prefix: &str) -> usize {
+        let last = self.utf16.get();
+        let bytes = prefix.len();
+        let units = if last.start != start {
+            prefix.encode_utf16().count()
+        } else if bytes >= last.bytes {
+            last.units + prefix[last.bytes..].encode_utf16().count()
+        } else if last.bytes - bytes < bytes {
+            last.units
+                - self.text[start + bytes..start + last.bytes]
+                    .encode_utf16()
+                    .count()
+        } else {
+            prefix.encode_utf16().count()
+        };
+        self.utf16.set(Column {
+            start,
+            bytes,
+            units,
+        });
+        units
     }
 
     pub(crate) fn range(&self, range: TextRange, encoding: Encoding) -> Range {
@@ -155,6 +193,35 @@ impl<'a> Lines<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utf16_columns_match_full_prefixes_in_any_order() {
+        let mut text = format!("{}\r\nα📦x\n\rend", "aβ😀e\u{301}".repeat(80));
+        let mut index = LineIndex::new(&text);
+        for replacement in ["", "🦀"] {
+            index.replace(&mut text, 0..0, replacement);
+            let lines = index.lines(&text);
+            let offsets = 0..=text.len() + 1;
+            for offset in offsets
+                .clone()
+                .chain(offsets.clone().rev())
+                .chain(offsets.map(|i| (i * 137) % (text.len() + 1)))
+            {
+                let end = text.floor_char_boundary(offset);
+                let row = index.0.partition_point(|&start| start <= end) - 1;
+                let prefix = text[index.0[row]..end].trim_end_matches(['\r', '\n']);
+                for (encoding, column) in [
+                    (Encoding::Utf16, prefix.encode_utf16().count()),
+                    (Encoding::Utf8, prefix.len()),
+                ] {
+                    assert_eq!(
+                        lines.position(offset, encoding),
+                        Position::new(row as u32, column as u32),
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn rescanned_line_boundaries_match_a_fresh_index() {

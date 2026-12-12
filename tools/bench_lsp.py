@@ -5,7 +5,9 @@ binaries. For module hovers, first generate a module with the scale example
 and pass e.g. --member target/m1000/pkgs/p0500/a.gcsl. Use --grid 1000
 to time opening a record union and hovering its field. Use --wide-fields 3200
 to check inferred and annotated records. Use --packages 250 to edit a package
-version and hover in a dependent package. No edits are saved.
+version and hover in a dependent package. Use --diagnostics 600 to open many
+unsaved documents and wait for all diagnostic notifications, or --references
+6000 to measure UTF-16 positions on a long line. No edits are saved.
 """
 
 import argparse
@@ -86,6 +88,63 @@ class Client:
                     raise RuntimeError(message)
                 return message["result"]
 
+    async def diagnostics(self, root, case, count):
+        """Include the server's edit pause and all diagnostic notifications."""
+        documents = {}
+        for i in range(count):
+            if case == "scripts":
+                path, prefix = root / f"f{i}.gcsls", ""
+            else:
+                name = "mod.gcsl" if case == "modules" else "pkg.gcsl"
+                path, prefix = root / f"p{i}" / name, "x = "
+            documents[path.as_uri()] = (prefix, f"unknown{i}")
+        start = time.perf_counter()
+        if case == "members":
+            self.open((root / "mod.gcsl").as_uri(), "")
+        for uri, (prefix, missing) in documents.items():
+            self.open(uri, prefix + missing)
+        await self.server.stdin.drain()
+        pending = set(documents)
+        while pending:
+            message = await self.receive()
+            if message.get("method") != "textDocument/publishDiagnostics":
+                raise RuntimeError(message)
+            params = message["params"]
+            uri = params["uri"]
+            prefix, missing = documents[uri]
+            diagnostic, = params["diagnostics"]
+            if (params.get("version") != 1 or diagnostic["severity"] != 1
+                    or f"`{missing}`" not in diagnostic["message"]
+                    or diagnostic["range"] != {
+                        "start": {"line": 0, "character": len(prefix)},
+                        "end": {"line": 0, "character": len(prefix + missing)},
+                    }):
+                raise RuntimeError(params)
+            pending.discard(uri)
+        return [(time.perf_counter() - start) * 1000]
+
+    def open(self, uri, text):
+        self.send(method="textDocument/didOpen", params={"textDocument": {
+            "uri": uri, "languageId": "gcsl2", "version": 1, "text": text
+        }})
+
+    async def references(self, path, count, queries):
+        """Measure both cold and repeated tokens with a surrogate pair per use."""
+        document = {"uri": path.as_uri()}
+        source = 'let id = "v"\n[' + ', '.join(['"β📦",id'] * count) + ']'
+        # First use at column 7 on the second line, then 10 units apart.
+        expected = [0, 4, 2, 0, 1, 1, 7, 2, 0, 0] + [0, 10, 2, 0, 0] * (count - 1)
+        times = []
+        self.open(document["uri"], source)
+        for _ in range(queries + 1):
+            start = time.perf_counter()
+            tokens = await self.request("textDocument/semanticTokens/full",
+                                        {"textDocument": document})
+            times.append((time.perf_counter() - start) * 1000)
+            if tokens["data"] != expected:
+                raise RuntimeError("unexpected UTF-16 token positions or kinds")
+        return [times[0], statistics.median(times[1:])]
+
     async def measure(self, path, method, args):
         watching = args.watched
         caps = {"workspace": {"didChangeWatchedFiles": {"dynamicRegistration": watching}}}
@@ -97,12 +156,25 @@ class Client:
             if registration.get("method") != "client/registerCapability":
                 raise RuntimeError(registration)
             self.send(id=registration["id"], result=None)
+        if method in ("scripts", "modules", "members"):
+            times = await self.diagnostics(path, method, args.diagnostics)
+        elif method == "references":
+            times = await self.references(path, args.references, args.queries)
+        else:
+            times = await self.queries(path, method, args)
+        await self.request("shutdown", None)
+        self.send(method="exit", params=None)
+        await self.server.stdin.drain()
+        self.server.stdin.close()
+        if await self.server.wait():
+            raise RuntimeError("language server failed")
+        return times
+
+    async def queries(self, path, method, args):
         text = path.read_text()
         document = {"uri": path.as_uri()}
         opened = time.perf_counter()
-        self.send(method="textDocument/didOpen", params={"textDocument": {
-            **document, "languageId": "gcsl2", "version": 1, "text": text
-        }})
+        self.open(document["uri"], text)
         target = document
         version = "1.0"
         wide = method in ("inferred", "annotated")
@@ -112,13 +184,8 @@ class Client:
             if args.open_all:
                 for other in sorted(path.parent.parent.glob("*/package.gcsl")):
                     if other != app and other != path:
-                        self.send(method="textDocument/didOpen", params={"textDocument": {
-                            "uri": other.as_uri(), "languageId": "gcsl2", "version": 1,
-                            "text": other.read_text()
-                        }})
-            self.send(method="textDocument/didOpen", params={"textDocument": {
-                **target, "languageId": "gcsl2", "version": 1, "text": app.read_text()
-            }})
+                        self.open(other.as_uri(), other.read_text())
+            self.open(target["uri"], app.read_text())
             line, column = 1, 2
         elif method == "grid":
             line = text.count("\n")
@@ -212,12 +279,6 @@ class Client:
                 })
                 edits.append(await ask())
                 await ask()
-        await self.request("shutdown", None)
-        self.send(method="exit", params=None)
-        await self.server.stdin.drain()
-        self.server.stdin.close()
-        if await self.server.wait():
-            raise RuntimeError("language server failed")
         return [first, statistics.median(hot)] + ([statistics.median(edits)] if edits else [])
 
 
@@ -239,6 +300,10 @@ async def main():
     parser.add_argument("binaries", type=Path, nargs="+")
     parser.add_argument("--functions", type=int, default=5000)
     fixture = parser.add_mutually_exclusive_group()
+    fixture.add_argument("--diagnostics", type=int, metavar="FILES",
+                         help="publish errors for scripts, separate modules and module members")
+    fixture.add_argument("--references", type=int, metavar="USES",
+                         help="request semantic tokens for repeated uses on one Unicode line")
     fixture.add_argument("--packages", type=int, metavar="PAIRS",
                          help="edit a package version and hover in its importer")
     parser.add_argument("--shared", action="store_true",
@@ -257,11 +322,16 @@ async def main():
     if (args.shared or args.open_all) and not args.packages:
         parser.error("--shared and --open-all require --packages")
     if any(n is not None and n < 1 for n in
-           (args.functions, args.repeat, args.queries, args.grid, args.packages, args.wide_fields)):
+           (args.functions, args.repeat, args.queries, args.grid, args.packages, args.wide_fields,
+            args.diagnostics, args.references)):
         parser.error("counts must be positive")
     binaries = [path.resolve(strict=True) for path in args.binaries]
     with tempfile.TemporaryDirectory(dir="target") as directory:
-        if args.packages:
+        if args.diagnostics:
+            cases = [(case, Path(directory).resolve()) for case in ("scripts", "modules", "members")]
+        elif args.references:
+            cases = [("references", Path(directory).resolve() / "refs.gcsls")]
+        elif args.packages:
             cases = [("packages", packages(Path(directory).resolve(), args.packages, args.shared))]
         elif args.wide_fields:
             cases = list(wide_records(Path(directory).resolve(), args.wide_fields))
@@ -286,8 +356,10 @@ async def main():
                 for binary in (binaries if i % 2 == 0 else reversed(binaries)):
                     elapsed[binary].append(await run(binary, path, method, args))
             first = "didOpen to hover" if method in ("grid", "inferred", "annotated") else "first"
-            print(method, f"median ms, {first} / repeat" +
-                  (" / edit" if method in ("hover", "packages") else ""))
+            columns = "all diagnostics" if method in ("scripts", "modules", "members") else (
+                f"{first} / repeat" + (" / edit" if method in ("hover", "packages") else "")
+            )
+            print(method, f"median ms, {columns}")
             for binary, rows in elapsed.items():
                 print(binary, *(round(statistics.median(v), 3) for v in zip(*rows)))
 
