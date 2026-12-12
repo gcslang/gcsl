@@ -1506,36 +1506,81 @@ impl fmt::Display for Value {
 /// The debug form of `value`, as [`Value`]'s `Display` writes it, but with
 /// the form `own` gives for a marked value in place of the language's: the
 /// form a type with an `impl` of `Debug` of its own gives.
-pub(crate) fn write_shown(
+pub(crate) fn write_shown<'a>(
     f: &mut impl fmt::Write,
     value: &Value,
-    own: &dyn Fn(&Arc<Marked>) -> Option<Arc<str>>,
+    own: &dyn Fn(&Arc<Marked>) -> Option<&'a str>,
 ) -> fmt::Result {
-    /// What is left to write, last first.
-    enum Piece {
-        Value(Value),
-        Text(String),
+    /// One continuation per enclosing value. Borrow the original slots
+    /// and stream the output, even for a long list or a wide object.
+    enum Piece<'v> {
+        Value(&'v Value),
+        EndMark,
+        Object(&'v Object, usize),
+        List {
+            part: &'v List,
+            at: usize,
+            first: bool,
+        },
     }
 
-    let mut pieces = vec![Piece::Value(value.clone())];
-    while let Some(piece) = pieces.pop() {
+    let mut next = Some(Piece::Value(value));
+    let mut pieces = Vec::new();
+    while let Some(piece) = next.take().or_else(|| pieces.pop()) {
         let value = match piece {
-            Piece::Text(text) => {
-                f.write_str(&text)?;
+            Piece::Value(value) => Some(value),
+            Piece::EndMark => {
+                f.write_str(" }")?;
                 continue;
             }
-            Piece::Value(value) => value,
+            Piece::Object(object, at) => {
+                let Some(field) = object.fields().get(at) else {
+                    f.write_str(if at == 0 { "{}" } else { " }" })?;
+                    continue;
+                };
+                let name = &object.shape().fields()[at].written;
+                let separator = if at == 0 { "{ " } else { "; " };
+                write!(f, "{separator}{name} = ")?;
+                pieces.push(Piece::Object(object, at + 1));
+                field.computed()
+            }
+            Piece::List { part, at, first } => {
+                let Some(item) = part.known_item(at) else {
+                    match part.rest().map(Lazy::computed) {
+                        Some(Some(Value::List(part))) => {
+                            next = Some(Piece::List { part, at: 0, first })
+                        }
+                        Some(Some(_)) => unreachable!("a list's rest is a list"),
+                        Some(None) => f.write_str(if first { "…]" } else { ", …]" })?,
+                        None => f.write_char(']')?,
+                    }
+                    continue;
+                };
+                if !first {
+                    f.write_str(", ")?;
+                }
+                pieces.push(Piece::List {
+                    part,
+                    at: at + 1,
+                    first: false,
+                });
+                item.computed()
+            }
+        };
+        let Some(value) = value else {
+            f.write_str("…")?;
+            continue;
         };
         match value {
-            Value::Marked(marked) if let Some(text) = own(&marked) => f.write_str(&text)?,
+            Value::Marked(marked) if let Some(text) = own(marked) => f.write_str(text)?,
             Value::Int(value) => write!(f, "{value}")?,
             Value::Float(value) => write!(f, "{value}")?,
             Value::Bool(value) => write!(f, "{value}")?,
-            Value::String(text) => write_string_literal(f, &text)?,
+            Value::String(text) => write_string_literal(f, text)?,
             // As it is made, since bytes have no literal.
             Value::Bytes(bytes) => {
                 f.write_str("Bytes.fromHex(\"")?;
-                write_hex(f, &bytes)?;
+                write_hex(f, bytes)?;
                 f.write_str("\")")?;
             }
             Value::None => f.write_str("none")?,
@@ -1549,62 +1594,23 @@ pub(crate) fn write_shown(
             Value::Marked(marked) => {
                 f.write_str(marked.mark.display_name())?;
                 match &marked.value {
-                    Value::Object(object) if object.is_empty() => f.write_str("{}")?,
-                    Value::Object(_) => pieces.push(Piece::Value(marked.value.clone())),
+                    Value::Object(object) => next = Some(Piece::Object(object, 0)),
                     inner => {
-                        pieces.push(Piece::Text(" }".to_owned()));
-                        pieces.push(Piece::Value(inner.clone()));
-                        pieces.push(Piece::Text("{ ".to_owned()));
+                        f.write_str("{ ")?;
+                        pieces.push(Piece::EndMark);
+                        next = Some(Piece::Value(inner));
                     }
                 }
             }
             Value::List(list) => {
-                // The items reached, and `…` for a rest not computed.
-                let mut items: Vec<Option<Value>> = Vec::new();
-                let mut cursor = Cursor::new(&list);
-                loop {
-                    match cursor.next() {
-                        Next::Item(item) => items.push(item.value()),
-                        Next::End => break,
-                        Next::Need(_) => {
-                            items.push(None);
-                            break;
-                        }
-                    }
-                }
-                if items.is_empty() {
-                    f.write_str("[]")?;
-                    continue;
-                }
-                // Pushed in reverse, so that they are written in order.
-                pieces.push(Piece::Text("]".to_owned()));
-                for (index, item) in items.into_iter().enumerate().rev() {
-                    pieces.push(match item {
-                        Some(value) => Piece::Value(value),
-                        None => Piece::Text("…".to_owned()),
-                    });
-                    if index > 0 {
-                        pieces.push(Piece::Text(", ".to_owned()));
-                    }
-                }
-                pieces.push(Piece::Text("[".to_owned()));
+                f.write_char('[')?;
+                next = Some(Piece::List {
+                    part: list,
+                    at: 0,
+                    first: true,
+                });
             }
-            Value::Object(object) if object.is_empty() => f.write_str("{}")?,
-            Value::Object(object) => {
-                // Pushed in reverse, so that they are written in order.
-                pieces.push(Piece::Text(" }".to_owned()));
-                let fields = object.shape().fields().iter().zip(object.fields());
-                for (index, (name, field)) in fields.enumerate().rev() {
-                    pieces.push(match field.value() {
-                        Some(value) => Piece::Value(value),
-                        None => Piece::Text("…".to_owned()),
-                    });
-                    let separator = if index == 0 { "{ " } else { "; " };
-                    let mut label = separator.to_owned();
-                    write!(label, "{} = ", name.written)?;
-                    pieces.push(Piece::Text(label));
-                }
-            }
+            Value::Object(object) => next = Some(Piece::Object(object, 0)),
         }
     }
     Ok(())
@@ -1750,6 +1756,48 @@ mod tests {
         assert_eq!(list.len(), None);
         assert_eq!(list.is_empty(), Some(false));
         assert_eq!(Value::List(list).to_string(), "[1, …]");
+    }
+
+    #[test]
+    fn displaying_partial_parts_keeps_unknown_items_and_rests_separate() {
+        let last = List::with_rest(vec![Lazy::entry()], Some(Lazy::entry()));
+        let empty = List::with_rest(vec![], Some(Lazy::done(Value::List(last))));
+        let first = List::with_rest(
+            vec![Lazy::done(Value::from(1))],
+            Some(Lazy::done(Value::List(empty))),
+        );
+        let object = Value::object([
+            ("some", Value::List(first)),
+            ("empty", Value::List(List::new(Vec::new()))),
+        ]);
+        assert_eq!(object.to_string(), "{ some = [1, …, …]; empty = [] }");
+        let unfinished = List::with_rest(vec![], Some(Lazy::entry()));
+        assert_eq!(Value::List(unfinished).to_string(), "[…]");
+    }
+
+    #[test]
+    fn displaying_lists_respects_caches_views_and_join_boundaries() {
+        let list = chain(4);
+        assert_eq!(list.len(), Some(4));
+        assert_eq!(Value::List(list).to_string(), "[0, 1, 2, 3]");
+        let joined = numbers(64).appended(&numbers(4)).unwrap();
+        assert_eq!(
+            Value::List(joined.slice(62, 67)).to_string(),
+            "[62, 63, 0, 1, 2]"
+        );
+    }
+
+    #[test]
+    fn displaying_deeply_nested_values_uses_an_explicit_stack() {
+        let mut value = Value::from(1);
+        for _ in 0..20_000 {
+            value = Value::List(List::new(vec![Lazy::done(value)]));
+        }
+        let text = value.to_string();
+        assert_eq!(
+            text,
+            format!("{}1{}", "[".repeat(20_000), "]".repeat(20_000))
+        );
     }
 
     #[test]

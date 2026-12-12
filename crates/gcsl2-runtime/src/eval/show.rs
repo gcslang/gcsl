@@ -76,7 +76,7 @@ impl Machine<'_> {
             let Value::String(text) = self.values[base + index].plain_ref() else {
                 unreachable!("the checker guarantees `debugString` gives a string")
             };
-            Some(text.clone())
+            Some(text.as_ref())
         })
         .expect("writing to a string cannot fail");
         self.values.truncate(base);
