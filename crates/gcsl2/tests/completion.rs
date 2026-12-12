@@ -116,7 +116,7 @@ fn a_kind_is_offered_at_a_statement_and_only_its_definitions_after_at() {
     let code = "defkind test<R>(_name: String, body: () -> R) -> R { body() }\ndefkind build<R>(_name: String, body: () -> R) -> R { body() }\ntest boots(port: Int) { port }\ntest dev.fast() { 1 }\nbuild kernel() { 2 }";
     let found = one(&format!("{code}\nte‸")).completions();
     assert_eq!(named(&found, "test").role, Some(Role::Kind));
-    for suffix in ["", "bo", "dev.f"] {
+    for suffix in ["", "bo", "dev.", "dev.f"] {
         let asked = one(&format!("{code}\nresult = test@{suffix}‸"));
         let found = asked.completions();
         assert_eq!(found.place, Place::Kinded, "{}", asked.diagnostics());
@@ -129,6 +129,9 @@ fn a_kind_is_offered_at_a_statement_and_only_its_definitions_after_at() {
             Some("port")
         );
     }
+    let called = one(&format!("{code}\nresult = test@boots.‸")).completions();
+    assert!(matches!(called.place, Place::Member { .. }));
+    assert!(offers(&called, "debugString"));
 }
 
 #[test]
@@ -192,7 +195,12 @@ fn only_properties_are_offered_after_the_open_bracket() {
         assert_eq!(found.place, Place::Property, "{}", asked.diagnostics());
         assert_eq!(names(&found.candidates), ["timeout"]);
     }
-    for marker in ["#[lib.‸", "#[lib.t‸ag] fn run() { 1 }"] {
+    for marker in [
+        "#[lib.‸",
+        "#[ lib.‸",
+        "#[lib.t‸ag] fn run() { 1 }",
+        "#[ # comment\n lib.t‸ag] fn run() { 1 }",
+    ] {
         let asked = ask(&[
             (MOD, &format!("import lib\n{marker}")),
             (
@@ -1215,6 +1223,14 @@ fn bundled_methods_offer_signatures_and_documentation_without_a_call() {
         &*split.throws.as_ref().unwrap().errors,
         "Error::InvalidArgument"
     );
+
+    let bytes = one("fn f(x: Bytes) { x.‸ }").completions();
+    let base64 = named(&bytes, "base64").signature.as_ref().unwrap();
+    assert_eq!(&*base64.result.full, "String");
+    assert_eq!(base64.params.len(), 1);
+    assert_eq!(base64.params[0].name.as_deref(), Some("urlSafe"));
+    assert_eq!(&*base64.params[0].ty.full, "Bool");
+    assert_eq!(base64.params[0].default.as_deref(), Some("false"));
 
     let ints = one("value = (10).‸").completions();
     let floats = one("value = 10.0.‸").completions();

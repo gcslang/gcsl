@@ -1833,6 +1833,27 @@ fn completion_replaces_one_name_and_keeps_existing_separators() {
             "dev.peios.build",
             "dev.peios.build",
         ),
+        (
+            "x = test@",
+            "dev.peios.‸",
+            " # choose",
+            "dev.peios.build",
+            "dev.peios.build",
+        ),
+        (
+            "import lib; x = lib.check@",
+            "dev.‸",
+            "",
+            "dev.build",
+            "dev.build",
+        ),
+        (
+            "import lib; x = lib.",
+            "ch‸eck@boots",
+            "()",
+            "check@dev.build",
+            "check@dev.build",
+        ),
         ("extern \"", "ho‸st", "\" fn demo(): Int", "host", "host"),
         ("x = ", "te‸st", "@dev.peios.build()", "test", "test"),
         (

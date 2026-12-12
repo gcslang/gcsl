@@ -1056,7 +1056,19 @@ impl Analysis {
             }
             Some(SyntaxKind::Dot | SyntaxKind::QuestionDot) => {
                 let dot = at.before.as_ref().expect("matched above");
-                self.after_dot(file, offset, dot)
+                let found = self.after_dot(file, offset, dot);
+                // In `test@dev.` the parser leaves the trailing dot outside
+                // the key until the next name is typed. If the prefix isn't
+                // already a receiver with members, continue the key.
+                if dot.kind() == SyntaxKind::Dot
+                    && dot.text_range().end() == offset
+                    && found.as_ref().is_none_or(|(_, members)| members.is_empty())
+                    && let Some(last) = dot.prev_token().filter(|token| token.kind().is_name())
+                    && let Some(separator) = path_separator(&last)
+                {
+                    return self.after_kind(file, offset, &separator).unwrap_or(empty);
+                }
+                found
             }
             Some(SyntaxKind::ColonColon) => {
                 let colons = at.before.as_ref().expect("matched above");
@@ -1653,7 +1665,10 @@ impl Analysis {
         // In an unfinished `#[lib.` the parser has no field expression
         // yet. Recognize the same directory prefix in either tree.
         if let Some(name) = dot.prev_token().filter(|name| name.kind().is_name())
-            && name.prev_token().as_ref().is_some_and(property_open)
+            && std::iter::successors(name.prev_token(), SyntaxToken::prev_token)
+                .find(|token| !token.kind().is_trivia())
+                .as_ref()
+                .is_some_and(property_open)
         {
             let directory = gcsl2_syntax::name::text(name.kind(), name.text()).ok()?;
             let symbol = self.tables.lookup(self, file, offset, directory)?;
@@ -1687,7 +1702,10 @@ impl Analysis {
                 .collect();
             return Some((Place::TypeName, candidates));
         }
-        if parent.kind() != SyntaxKind::FieldExpr {
+        if !matches!(
+            parent.kind(),
+            SyntaxKind::FieldExpr | SyntaxKind::KindedField
+        ) {
             return None;
         }
         let before = dot.text_range().start();
@@ -2036,22 +2054,25 @@ struct At {
 fn kind_separator(before: &SyntaxToken) -> Option<SyntaxToken> {
     match before.kind() {
         SyntaxKind::At => Some(before.clone()),
-        SyntaxKind::Dot => {
-            let parent = before.parent()?;
-            if !matches!(
-                parent.kind(),
-                SyntaxKind::KindedName | SyntaxKind::KindedField
-            ) {
-                return None;
-            }
-            parent
-                .children_with_tokens()
-                .take_while(|element| element.text_range().end() <= before.text_range().start())
-                .find(|element| element.kind() == SyntaxKind::At)?
-                .into_token()
-        }
+        SyntaxKind::Dot => path_separator(before),
         _ => None,
     }
+}
+
+/// The `@` before a dot or a name inside a definition key.
+fn path_separator(token: &SyntaxToken) -> Option<SyntaxToken> {
+    let parent = token.parent()?;
+    if !matches!(
+        parent.kind(),
+        SyntaxKind::KindedName | SyntaxKind::KindedField
+    ) {
+        return None;
+    }
+    parent
+        .children_with_tokens()
+        .take_while(|element| element.text_range().end() <= token.text_range().start())
+        .find(|element| element.kind() == SyntaxKind::At)?
+        .into_token()
 }
 
 fn property_open(token: &SyntaxToken) -> bool {

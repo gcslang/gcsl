@@ -158,7 +158,9 @@ Type `#[` for properties in scope or `#[lib.` for properties from an
 imported directory named `lib`. Inside the parentheses, completion and
 signature help work as they do in a function call.
 
-Type `test@` to list definitions of the kind `test` in scope. After
+Type `test@` to list definitions of the kind `test` in scope. For a dotted
+name such as `test@dev.build`, you can keep typing through `test@dev.`
+to narrow the list. After
 `suite.test@`, completion lists the definitions of that kind held by
 `suite`. A kind keyed on an enum has a separate list for each member,
 such as `Toolchain::C@`. In an import, completion puts a dotted
