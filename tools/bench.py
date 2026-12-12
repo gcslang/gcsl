@@ -1,0 +1,72 @@
+"""Compare built gcsl2 binaries on generated programs, checking each result.
+
+Run from the repository root with Python 3.10+. Pass two release binaries to
+alternate their order. Timings include process startup, checking and execution.
+Use the scale and session examples for whole-module measurements.
+"""
+
+import argparse
+import statistics
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+
+def records(n):
+    rows = "[" + ", ".join(f"{{ a = {i} }}" for i in range(n)) + "]"
+    yield "annotated", f"let xs: List<{{ a: Int }}> = {rows}\nxs[0].a", "0"
+    yield "convert", f"let xs: List<{{ a: Float }}> = {rows}\nxs[0].a", "0.0"
+    yield "position", f"let xs = {rows}\nxs[0].a", "0"
+    yield "spread", f"let xs = {rows}\nlet ys = [...xs]\nys[0].a", "0"
+    yield "dynamic", f"let xs = {rows}\nlet i: Int = 0\nxs[i].a", "0"
+
+
+def collections(n):
+    append = f"let mut xs: List<Int> = []\nfor i in 0..{n} {{ xs := xs + [i] }}"
+    yield "append", append + "\nxs.len()", str(n)
+    yield "collect", f"let xs: List<Int> = for i in 0..{n} {{ i }}\nxs.len()", str(n)
+    even = f"let xs = (0..{2*n}).toList().filter(x => x % 2 == 0)\nlet mut sum = 0\n"
+    total = str(n * (n - 1))
+    yield "index", even + f"for i in 0..{n} {{ sum += xs[i] }}\nsum", total
+    yield "iterate", even + "for x in xs { sum += x }\nsum", total
+
+
+def run(path, binaries, repeat, expected):
+    elapsed = {binary: [] for binary in binaries}
+    for i in range(repeat):
+        for binary in (binaries if i % 2 == 0 else reversed(binaries)):
+            start = time.perf_counter()
+            result = subprocess.run(
+                [binary, "run", path], capture_output=True, text=True, timeout=120
+            )
+            elapsed[binary].append((time.perf_counter() - start) * 1000)
+            if result.returncode or result.stdout.strip() != expected or result.stderr:
+                raise RuntimeError(f"{binary}: {result.stdout!r} {result.stderr!r}")
+    return [round(statistics.median(times), 2) for times in elapsed.values()]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binaries", type=Path, nargs="+")
+    parser.add_argument("--repeat", type=int, default=3)
+    parser.add_argument("--suite", choices=("records", "collections", "both"), default="both")
+    parser.add_argument("--sizes", nargs="+", type=int)
+    args = parser.parse_args()
+    if args.repeat < 1 or any(n < 1 for n in args.sizes or []):
+        parser.error("sizes and repeat count must be positive")
+    binaries = [path.resolve(strict=True) for path in args.binaries]
+    print("median ms", *binaries)
+    with tempfile.TemporaryDirectory(dir="target") as directory:
+        path = Path(directory) / "bench.gcsls"
+        for suite, sizes in [(records, [500, 1000, 2000]), (collections, [2000, 4000, 8000])]:
+            if args.suite not in ("both", suite.__name__):
+                continue
+            for n in args.sizes or sizes:
+                for name, text, expected in suite(n):
+                    path.write_text(text)
+                    print(name, n, *run(path, binaries, args.repeat, expected), flush=True)
+
+
+if __name__ == "__main__":
+    main()
