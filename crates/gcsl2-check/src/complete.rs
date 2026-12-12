@@ -368,33 +368,43 @@ impl Checker<'_> {
             .map(|recorder| std::mem::take(&mut recorder.texts))
             .unwrap_or_default();
         // Yield names in the original order. Only membership is indexed.
-        for (name, _) in members.iter().flat_map(|member| match member {
+        for (name, listed) in members.iter().flat_map(|member| match member {
             Ty::Object(object) => object.fields(),
             _ => &[],
         }) {
             if !field_names.insert(&**name) {
                 continue;
             }
-            let hiding = match self.member_kind_on(&receiver, name, span) {
-                MemberKind::Field => true,
-                MemberKind::Methods(Lookup::None) => false,
-                _ => continue,
-            };
-            let Some(field_ty) = Ty::field_of(&members, name) else {
-                continue;
+            // A single record with no method of this name already
+            // supplies the first listed type. A written union still
+            // needs the simplification that a field read performs.
+            let (field_ty, hides) = if matches!(ty, Ty::Object(_))
+                && !self.methods.contains_key(name)
+            {
+                (Ty::union([listed.clone()]), None)
+            } else {
+                let hiding = match self.member_kind_on(&receiver, name, span) {
+                    MemberKind::Field => true,
+                    MemberKind::Methods(Lookup::None) => false,
+                    _ => continue,
+                };
+                let Some(field_ty) = Ty::field_of(&members, name) else {
+                    continue;
+                };
+                // The method it hides, as it is reached through a type.
+                let hides = match self.find_methods_on(&receiver, name, &|_| true) {
+                    Lookup::Found(candidates) if hiding => {
+                        Some(match self.type_reaching(ty, &candidates) {
+                            Some(through) => format!("{through}.{}", name::display(name)).into(),
+                            None => name.clone(),
+                        })
+                    }
+                    _ => None,
+                };
+                (field_ty, hides)
             };
             let signature = match &field_ty {
                 Ty::Function(function) => Some(Box::new(texts.signature(function, None))),
-                _ => None,
-            };
-            // The method it hides, as it is reached through a type.
-            let hides = match self.find_methods_on(&receiver, name, &|_| true) {
-                Lookup::Found(candidates) if hiding => {
-                    Some(match self.type_reaching(ty, &candidates) {
-                        Some(through) => format!("{through}.{}", name::display(name)).into(),
-                        None => name.clone(),
-                    })
-                }
                 _ => None,
             };
             found.push(MemberFact {

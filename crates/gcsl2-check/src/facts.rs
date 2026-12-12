@@ -980,6 +980,14 @@ struct DottedPaths {
     longest: usize,
 }
 
+/// Most types are displayed after declarations settle. A method's
+/// receiver is already displayed for its `this` symbol. Save that text
+/// instead of keeping every prefix of the same object alive.
+enum RecordedType {
+    Later(Ty),
+    Shown(TypeText),
+}
+
 /// What a checker records while it checks: see the [module](self).
 #[derive(Default)]
 pub(crate) struct Recorder {
@@ -1007,7 +1015,10 @@ pub(crate) struct Recorder {
     /// What each binding an import made stands for.
     definitions: HashMap<BindingId, Target>,
     /// The type of each expression checked, by its place.
-    types: Fast<Span, (Ty, Within)>,
+    types: Fast<Span, (RecordedType, Within)>,
+    /// The object most recently displayed by `note_this`. Its expression
+    /// and parentheses can use the same text if the type is unchanged.
+    shown_this: Option<(Arc<crate::ty::ObjectTy>, TypeText)>,
     /// Each callable's result whose type is not written, by where a hint
     /// for it belongs.
     results: Fast<Span, (Ty, Within)>,
@@ -1565,7 +1576,13 @@ impl Checker<'_> {
     #[inline(never)]
     pub(crate) fn note_type(&mut self, span: Span, ty: &Ty) {
         if let Some((recorder, owner)) = self.recording() {
-            recorder.types.insert(span, (ty.clone(), owner));
+            let recorded = match (ty, &recorder.shown_this) {
+                (Ty::Object(object), Some((known, text))) if Arc::ptr_eq(object, known) => {
+                    RecordedType::Shown(text.clone())
+                }
+                _ => RecordedType::Later(ty.clone()),
+            };
+            recorder.types.insert(span, (recorded, owner));
         }
     }
 
@@ -1618,6 +1635,9 @@ impl Checker<'_> {
         let Some((recorder, owner)) = self.recording() else {
             return;
         };
+        if let (Ty::Object(object), Some(text)) = (ty, &fact.ty) {
+            recorder.shown_this = Some((object.clone(), text.clone()));
+        }
         if let Some((known, _)) = recorder.keyed.get_mut(&key) {
             // A directory's object, recorded without its type until used.
             if known.ty.is_none() {
@@ -2443,7 +2463,13 @@ impl Checker<'_> {
             .types
             .into_iter()
             .filter(|(_, (_, owner))| keep(owner))
-            .map(|(span, (ty, _))| (SpanKey::of(span), texts.text(&ty)))
+            .map(|(span, (ty, _))| {
+                let text = match ty {
+                    RecordedType::Later(ty) => texts.text(&ty),
+                    RecordedType::Shown(text) => text,
+                };
+                (SpanKey::of(span), text)
+            })
             .collect();
         types.sort_unstable_by_key(|(span, _)| *span);
         // What the types shown hold is let go too.
