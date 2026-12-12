@@ -547,11 +547,10 @@ impl TypeDef {
     }
 
     /// Before declaration finishes, a negative answer can still change as
-    /// forward references are filled in. Do not remember it yet.
-    fn recursive_when_widening(&self) -> bool {
+    /// forward references are filled in. Only reuse it in this walk.
+    fn recursive_when_widening(&self, references: &mut crate::named::References) -> bool {
         self.is_recursive()
-            || (!self.recursion_checked.load(Ordering::Relaxed)
-                && crate::named::refers_to(&self.target(), self.id(), &mut Vec::new()))
+            || (!self.recursion_checked.load(Ordering::Relaxed) && references.recursive(self))
     }
 
     /// Whether it is another name for a type: an alias, or a trait,
@@ -1548,6 +1547,14 @@ fn has_lambda_in(ty: &Ty, seen: &mut Vec<Ty>) -> bool {
     }
 }
 
+/// Local to one widening. No declaration or provisional answer is kept
+/// while the rest of the block's declarations are being resolved.
+#[derive(Default)]
+struct Widening {
+    unchanged: Vec<*const TypeDef>,
+    references: crate::named::References,
+}
+
 impl Ty {
     /// The empty object's type, `{}`.
     pub fn empty_object() -> Self {
@@ -1968,14 +1975,14 @@ impl Ty {
     /// that is meant to change has: `1` becomes `Int`, `{ kind: "git" }`
     /// becomes `{ kind: String }`, and a tuple becomes a list.
     pub fn widen(&self) -> Ty {
-        self.widen_in(&mut Vec::new())
+        self.widen_in(&mut Widening::default())
     }
 
     /// Within this walk, remember the parameterless aliases that keep
     /// their names. Two fields can name the same alias at every level,
     /// so expanding each use separately would make a tree of a graph.
     /// The input keeps the declarations alive throughout the walk.
-    fn widen_in(&self, unchanged: &mut Vec<*const TypeDef>) -> Ty {
+    fn widen_in(&self, walk: &mut Widening) -> Ty {
         match self {
             // An alias keeps its name unless what it names widens. One that
             // refers to itself is kept as it is, and so is a trait, whose
@@ -1983,16 +1990,16 @@ impl Ty {
             Ty::Named(named) if named.def.is_alias() => {
                 let def = Arc::as_ptr(&named.def);
                 if named.def.is_trait()
-                    || unchanged.contains(&def)
-                    || named.def.recursive_when_widening()
+                    || walk.unchanged.contains(&def)
+                    || named.def.recursive_when_widening(&mut walk.references)
                 {
                     return self.clone();
                 }
                 let payload = named.payload();
-                let widened = payload.widen_in(unchanged);
+                let widened = payload.widen_in(walk);
                 if widened == *payload {
                     if named.def.params.is_empty() && !matches!(payload, Ty::Error) {
-                        unchanged.push(def);
+                        walk.unchanged.push(def);
                     }
                     self.clone()
                 } else {
@@ -2001,20 +2008,20 @@ impl Ty {
             }
             Ty::Exact(inner) => Ty::Type(inner.clone()),
             Ty::Literal(literal) => literal.base(),
-            Ty::List(element) => Ty::List(Arc::new(element.widen_in(unchanged))),
+            Ty::List(element) => Ty::List(Arc::new(element.widen_in(walk))),
             Ty::Tuple(items) => Ty::List(Arc::new(Ty::union(
-                items.iter().map(|ty| ty.widen_in(unchanged)),
+                items.iter().map(|ty| ty.widen_in(walk)),
             ))),
             Ty::Object(object) => {
                 let fields = object
                     .fields
                     .iter()
-                    .map(|(name, ty)| (name.clone(), ty.widen_in(unchanged)))
+                    .map(|(name, ty)| (name.clone(), ty.widen_in(walk)))
                     .collect();
                 let mut widen = |pairs: &[(Ty, Ty)]| -> Vec<(Ty, Ty)> {
                     pairs
                         .iter()
-                        .map(|(key, ty)| (key.clone(), ty.widen_in(unchanged)))
+                        .map(|(key, ty)| (key.clone(), ty.widen_in(walk)))
                         .collect()
                 };
                 Ty::Object(Arc::new(
@@ -2027,11 +2034,11 @@ impl Ty {
                     .carrying(object),
                 ))
             }
-            Ty::Union(members) => Ty::union(members.iter().map(|ty| ty.widen_in(unchanged))),
+            Ty::Union(members) => Ty::union(members.iter().map(|ty| ty.widen_in(walk))),
             // A callable's result widens too: `() => 1` stands for callables
             // that give an `Int`.
             Ty::Function(function) => Ty::Function(Arc::new(FnTy {
-                result: function.result.widen_in(unchanged),
+                result: function.result.widen_in(walk),
                 ..(**function).clone()
             })),
             other => other.clone(),

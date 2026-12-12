@@ -2011,16 +2011,35 @@ fn each_named(ty: &Ty, found: &mut dyn FnMut(&Arc<crate::NamedTy>) -> bool) -> b
 /// Whether `ty` refers to the declaration `id` anywhere, through the
 /// declarations it names, none of which is on `path` twice.
 pub(crate) fn refers_to(ty: &Ty, id: &DeclId, path: &mut Vec<DeclId>) -> bool {
-    reaches(ty, id, path, &mut HashSet::new())
+    reaches(ty, id, path, &mut References::default())
 }
 
-fn reaches(
-    ty: &Ty,
-    id: &DeclId,
-    path: &mut Vec<DeclId>,
-    visited: &mut HashSet<*const TypeDef>,
-) -> bool {
-    let mut each = |ty: &Ty| reaches(ty, id, path, visited);
+/// The declarations reached by one search. Widening asks about each
+/// alias in turn while the block's meanings are still being declared.
+/// When a search found no cycles at all, none of the declarations it
+/// traversed can refer back to themselves.
+#[derive(Default)]
+pub(crate) struct References {
+    visited: HashSet<*const TypeDef>,
+    cycle: bool,
+}
+
+impl References {
+    pub(crate) fn recursive(&mut self, def: &TypeDef) -> bool {
+        if self.visited.contains(&std::ptr::from_ref(def)) {
+            return false;
+        }
+        let found = reaches(&def.target(), def.id(), &mut Vec::new(), self);
+        if found || self.cycle {
+            self.visited.clear();
+            self.cycle = false;
+        }
+        found
+    }
+}
+
+fn reaches(ty: &Ty, id: &DeclId, path: &mut Vec<DeclId>, references: &mut References) -> bool {
+    let mut each = |ty: &Ty| reaches(ty, id, path, references);
     match ty {
         Ty::Named(named) => {
             if named.def.id() == id {
@@ -2029,9 +2048,11 @@ fn reaches(
             if named.args.iter().any(&mut each) {
                 return true;
             }
-            if path.contains(named.def.id())
-                || !(named.def.is_resolved() || named.def.is_implicit())
-            {
+            if path.contains(named.def.id()) {
+                references.cycle = true;
+                return false;
+            }
+            if !(named.def.is_resolved() || named.def.is_implicit()) {
                 return false;
             }
             // Arguments belong to the use, but the declaration's written
@@ -2040,7 +2061,7 @@ fn reaches(
             // the path test alone while one is on the path.
             if !named.def.is_implicit()
                 && !path.iter().any(|id| matches!(id, DeclId::Member(..)))
-                && !visited.insert(Arc::as_ptr(&named.def))
+                && !references.visited.insert(Arc::as_ptr(&named.def))
             {
                 return false;
             }
@@ -2051,7 +2072,7 @@ fn reaches(
             } else {
                 named.def.target()
             };
-            let found = reaches(&target, id, path, visited);
+            let found = reaches(&target, id, path, references);
             path.pop();
             found
         }

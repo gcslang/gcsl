@@ -1902,8 +1902,14 @@ fn a_field_can_name_a_recursive_alias_while_types_are_still_being_declared() {
 type Box = { tree: Tree }
 type Node<T> = { value: T; next: List<Node<T>> }
 type Chain = { head: Node<Int> }
+type Wrapper = { container: Box; chain: Chain }
 ");
-    for (field, expected) in [("tree", "Tree"), ("head", "Node<Int>")] {
+    for (field, expected) in [
+        ("tree", "Tree"),
+        ("head", "Node<Int>"),
+        ("container", "Box"),
+        ("chain", "Chain"),
+    ] {
         let ty = a
             .analysis
             .type_at(a.find(MOD, &format!("{field}:"), field))
