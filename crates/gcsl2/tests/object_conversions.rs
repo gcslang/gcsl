@@ -317,6 +317,20 @@ x"#
 }
 
 #[test]
+fn a_bound_can_hide_a_mark_on_a_plain_payload() {
+    check(
+        r#"type Name = distinct String
+fn plain<T: String>(x: T): String { x }
+fn row<T: { name: String }>(x: T): { name: String } { x }
+fn items<T: List<String>>(xs: T): List<String> { xs }
+fn keep<T: String>(x: T): T { x }
+let item = Name{ "vm" }
+[plain(item), row({ name = item }).name, items([item]), keep(item)]"#,
+        r#"["vm", "vm", ["vm"], Name{ "vm" }]"#,
+    );
+}
+
+#[test]
 fn opaque_identical_shapes_never_panic_in_a_projection() {
     let mut sources = SourceMap::new();
     let text = r#"fn make(t: Bool) {

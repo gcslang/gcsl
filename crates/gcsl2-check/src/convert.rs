@@ -190,6 +190,9 @@ fn union_plan(members: &[Ty], mut plans: Vec<Coercion>) -> Option<Coercion> {
 /// becomes a plain value of that type, as an object given a type with fewer
 /// fields loses the others.
 pub(crate) fn loses_mark(source: &Ty, target: &Ty) -> bool {
+    if !matches!(source, Ty::Named(_) | Ty::Var(_) | Ty::Union(_)) {
+        return false;
+    }
     let targets = target.unfold().members();
     let keeps = |def: &crate::TypeDef| {
         targets.iter().any(|member| match member.unfold() {
@@ -227,6 +230,32 @@ pub(crate) fn loses_mark(source: &Ty, target: &Ty) -> bool {
         }
     }
     false
+}
+
+/// A value satisfying a bound can carry a mark that the bound does not
+/// mention, even on a field of a record or an item of a list. Giving
+/// that value a plain type drops the mark. A trait, in contrast, keeps
+/// its implementations as they are, even if its meaning is a built-in.
+fn plain_payload(target: &Ty) -> bool {
+    match target {
+        Ty::Named(named)
+            if matches!(named.def.kind, crate::DefKind::Alias) && !named.def.is_recursive() =>
+        {
+            plain_payload(named.payload())
+        }
+        Ty::Union(members) => members.iter().all(plain_payload),
+        Ty::Int
+        | Ty::Float
+        | Ty::Bool
+        | Ty::String
+        | Ty::Bytes
+        | Ty::Range
+        | Ty::None
+        | Ty::Literal(_)
+        | Ty::Tuple(_)
+        | Ty::List(_) => true,
+        _ => false,
+    }
 }
 
 /// A uniform conversion for a tuple of scalar records. Each column is
@@ -297,7 +326,12 @@ impl Checker<'_> {
         plans: &mut FieldPlans,
     ) -> Option<Coercion> {
         let inner = self.marked_coercion(source, target, strip, plans);
-        if strip && loses_mark(source, target) {
+        if strip
+            && (loses_mark(source, target)
+                || (inner.is_none()
+                    && (plans.through_bound || matches!(source.unfold(), Ty::Var(_)))
+                    && plain_payload(target)))
+        {
             return Some(Coercion::Plain(inner.map(Arc::new)));
         }
         inner
