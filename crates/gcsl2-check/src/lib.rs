@@ -3358,6 +3358,24 @@ impl Checker<'_> {
         self.prelude.pull_next == Some(def) && self.bundled_prelude(file)
     }
 
+    /// The private joining helper lives in the bundled iterable library.
+    /// Its list operations also depend on the language file and the
+    /// other files loaded into its module.
+    fn bundled_joined(&self, file: FileId) -> bool {
+        let Some(unit) = self.modules.prelude() else {
+            return false;
+        };
+        let files = &self.modules.unit(unit).files;
+        files.iter().any(|part| {
+            part.file == file
+                && PRELUDE_LIBRARY
+                    .iter()
+                    .any(|source| source.name == "iterable.gcsl" && source.owns(&part.parse))
+        }) && files
+            .first()
+            .is_some_and(|part| self.bundled_prelude(part.file))
+    }
+
     /// The language file and all loaded prelude additions come from
     /// the bundled sources. A host can replace any of them.
     fn bundled_prelude(&self, file: FileId) -> bool {

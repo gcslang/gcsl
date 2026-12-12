@@ -97,6 +97,7 @@ mod fold;
 mod host;
 mod inspect;
 mod inspect_types;
+mod joined;
 mod keys;
 mod lists;
 mod show;
@@ -492,6 +493,8 @@ enum Task {
     /// Take the function on the top of the value stack and call it, as
     /// call node `NodeId` asks.
     Call(NodeId),
+    /// A right subtree of the bundled iterable library's text join.
+    Joined(joined::Joined),
     /// Call a thunk and keep the operands it actually evaluated.
     Explain(NodeId),
     /// Pack the thunk's result with its parts and call-only state.
@@ -1615,6 +1618,7 @@ impl<'p> Machine<'p> {
             Task::MatchFrom(id, from, value) => self.match_from(id, from, value),
             Task::Fail(error) => return Err(*error),
             Task::Call(id) => self.call(id)?,
+            Task::Joined(work) => self.join_parts(work)?,
             Task::Explain(id) => self.explain(id)?,
             Task::Explained(report) => {
                 let result = self.pop();
@@ -2011,6 +2015,13 @@ impl<'p> Machine<'p> {
             _ => unreachable!("only a call calls"),
         };
         let body = program.body(function.body());
+        if body.joined
+            && state.is_none()
+            && function.body() == (env.fragment, env.body)
+            && let Some(work) = self.joined_right(body, args, id)
+        {
+            return self.start_joined(work);
+        }
         let mut inputs = call_inputs(
             program,
             &function,

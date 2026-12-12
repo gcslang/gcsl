@@ -2831,10 +2831,13 @@ impl Checker<'_> {
             self.record_body_signature(body, &ty, !errors.params.is_empty(), explanation);
             self.record_host_signature(body, &ty);
             if let Some(def) = spec.def {
-                let name = self.scopes.bindings[self.defs[def.0].binding().0].name_span;
+                let binding = &self.scopes.bindings[self.defs[def.0].binding().0];
+                let name = binding.name_span;
                 self.builder.set_definition(body, name);
                 if self.bundled_iterator_pull(def, name.file) {
                     self.builder.set_iterator_pull(body);
+                } else if &*binding.name == "joined" && self.bundled_joined(name.file) {
+                    self.builder.set_joined(body);
                 }
             }
         }

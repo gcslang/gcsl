@@ -311,6 +311,8 @@ pub struct Body {
     /// The bundled prelude's iterator pull helper. Kept on the body so
     /// it follows the code when fragments are linked into another program.
     iterator_pull: bool,
+    /// The bundled iterable library's private recursive text join.
+    pub(crate) joined: bool,
     /// Whether the body is a lambda that changes its caller's bindings,
     /// whose last input is their values and whose entry gives an object
     /// of its result and their new values.
@@ -3134,6 +3136,12 @@ impl ProgramBuilder {
     #[doc(hidden)]
     pub fn set_iterator_pull(&mut self, body: BodyId) {
         self.bodies[body.index()].iterator_pull = true;
+    }
+
+    /// Marks the bundled iterable library's private `joined` definition.
+    #[doc(hidden)]
+    pub fn set_joined(&mut self, body: BodyId) {
+        self.bodies[body.index()].joined = true;
     }
 
     /// Records the properties put on the definition with this body.

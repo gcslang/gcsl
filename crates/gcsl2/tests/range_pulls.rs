@@ -7,68 +7,20 @@ use gcsl2::{
     Answer, Bindings, Load, MemoryHost, OperationCall, Options, Program, Range, Sequential,
     SourceMap, Stop, Value, Want,
 };
-use gcsl2_check::{Declared, Modules, PRELUDE, PRELUDE_FILE, Unit, UnitFile, prelude_declarations};
+use gcsl2_check::{PRELUDE, PRELUDE_FILE};
 use gcsl2_runtime::{Graph, Identity, Run, RunStop, count};
+
+#[path = "support/bundled.rs"]
+mod bundled;
+use bundled::Source;
 
 fn graph(text: &str, prelude: Option<&str>) -> Arc<Graph> {
     graph_with_extra(text, prelude, None)
 }
 
 fn graph_with_extra(text: &str, prelude: Option<&str>, extra: Option<&str>) -> Arc<Graph> {
-    let mut sources = SourceMap::new();
-    let file = sources.add("main.gcsl", text);
-    let parse = gcsl2_syntax::parse(file, text);
-    let language = sources.add("prelude.gcsl", prelude.unwrap_or(PRELUDE));
-    let prelude = prelude.map_or_else(
-        || PRELUDE_FILE.parse(language),
-        |text| gcsl2_syntax::parse(language, text),
-    );
-    let mut modules = Modules::new();
-    if let Some(extra) = extra {
-        let more = sources.add("more.gcsl", extra);
-        let more_parse = gcsl2_syntax::parse(more, extra);
-        let declarations = prelude_declarations(&[(language, &prelude), (more, &more_parse)]);
-        let library = modules.add(Unit {
-            name: "prelude".into(),
-            files: vec![
-                UnitFile {
-                    file: language,
-                    parse: prelude.clone(),
-                    prelude: None,
-                },
-                UnitFile {
-                    file: more,
-                    parse: more_parse,
-                    prelude: None,
-                },
-            ],
-            parent: None,
-            directory: false,
-            declarations: Some(Arc::new(declarations)),
-            shared: None,
-        });
-        modules.set_prelude(library);
-    }
-    let unit = modules.add(Unit {
-        name: String::new(),
-        files: vec![UnitFile {
-            file,
-            parse,
-            prelude: None,
-        }],
-        parent: None,
-        directory: false,
-        declarations: None,
-        shared: None,
-    });
-    let declared = Arc::new(Declared::new(modules, (language, &prelude)));
-    let checked = declared.check_program(unit, file, None);
-    assert!(
-        !checked.diagnostics.iter().any(|d| d.is_error()),
-        "{:?}",
-        checked.diagnostics
-    );
-    Arc::new(Graph::new(checked.program.unwrap()))
+    let language = prelude.map_or(Source::Bundled(&PRELUDE_FILE), Source::Text);
+    bundled::graph(text, language, extra.map(Source::Text))
 }
 
 fn identities(graph: &Arc<Graph>) -> (String, Vec<Identity>, usize) {
