@@ -308,6 +308,8 @@ impl Reader for Handle {
     extern fn readLine() -> String? throws Error::Io | Error::NotText
 }
 impl Handle {
+    extern fn readBytes(count: Int) -> Bytes throws Error::InvalidArgument | Error::Io
+    extern fn writeBytes(bytes: Bytes) -> {} throws Error::Io
     extern fn flush() -> {} throws Error::Io
     extern fn close() -> {} throws Error::Io
     extern fn isTerminal(): Bool
@@ -331,7 +333,7 @@ fn a_host_can_replace_io_for_the_program_and_the_prelude() {
         &mut SourceMap::new(),
         Arc::new(host.with_file(
             "/input.gcsls",
-            "import \"io\"\nprint(\"out\")\nprint(\"explicit\", to = io.stdout)\neprint(\"err\")",
+            "import \"io\"\nprint(\"out\")\nprint(\"explicit\", to = io.stdout)\nio.stdout.writeBytes(\"binary\".toBytes())\neprint(\"err\")",
         )),
         &Options::new(),
         Path::new("/input.gcsls"),
@@ -340,7 +342,7 @@ fn a_host_can_replace_io_for_the_program_and_the_prelude() {
     assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
     assert!(outcome.succeeded());
     assert_eq!(outcome.stdout, "err\n");
-    assert_eq!(outcome.stderr, "out\nexplicit\n");
+    assert_eq!(outcome.stderr, "out\nexplicit\nbinary");
 }
 
 #[test]
