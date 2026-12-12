@@ -1266,9 +1266,7 @@ impl Declared {
             .last()
             .expect("the unit's chain is entered")
             .clone();
-        let statements = checker.unit_statements(unit);
-        let span = checker.unit_span(unit);
-        let guards = checker.unit_block(&statements, span, None, Some(index));
+        let guards = checker.statement_guards(unit, index);
         let added = checker
             .scopes
             .scopes

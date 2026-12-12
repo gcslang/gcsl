@@ -737,33 +737,53 @@ impl Checker<'_> {
     }
 }
 
+/// When answering for one statement, either find it in the whole block
+/// or supply just that statement and its original position in the file.
+#[derive(Clone, Copy)]
+pub(crate) enum Selection {
+    All,
+    At(usize),
+    Single {
+        /// Some if this is the file's last statement, with whether the
+        /// file declares fields.
+        last: Option<bool>,
+        previous_end: Option<gcsl2_diagnostics::TextSize>,
+    },
+}
+
 impl Checker<'_> {
     /// Checks a block's statements, in a scope already pushed for it. If
     /// `control` is set, the block is where `break` and `continue` can be
     /// used: a loop's body, or a block in one.
     pub(crate) fn block(&mut self, statements: &[Stmt], span: Span, control: bool) -> Typed {
-        self.block_with(statements, None, None, span, control).0
+        self.block_with(statements, None, Selection::All, span, control)
+            .0
     }
 
     /// Checks a unit's statements, each in the file paired with it, in its
     /// scope, which is the current one, and whose declarations are made
     /// already. Keeps the result of the file run, if any. The unit's
     /// object is built separately from the fields of all its files.
-    ///
-    /// If `only` is given, only the statement at that place among them is
-    /// checked, as it would be among them, for an answer for it alone: what
-    /// it reads of the others is in the scope already. See
-    /// [`Declared::check_statement`](crate::Declared::check_statement).
     pub(crate) fn unit_block(
         &mut self,
         statements: &[(FileId, Stmt)],
         span: Span,
         entry: Option<FileId>,
-        only: Option<usize>,
+        selection: Selection,
     ) -> Vec<SlotAt> {
-        let (files, statements): (Vec<_>, Vec<_>) = statements.iter().cloned().unzip();
-        let (value, guards) =
-            self.block_with(&statements, Some((&files, entry)), only, span, false);
+        let (value, guards) = match statements {
+            [(file, statement)] => self.block_with(
+                std::slice::from_ref(statement),
+                Some((std::slice::from_ref(file), entry)),
+                selection,
+                span,
+                false,
+            ),
+            _ => {
+                let (files, statements): (Vec<_>, Vec<_>) = statements.iter().cloned().unzip();
+                self.block_with(&statements, Some((&files, entry)), selection, span, false)
+            }
+        };
         if entry.is_some() {
             self.entry_value = Some(value);
         }
@@ -872,7 +892,7 @@ impl Checker<'_> {
         &mut self,
         statements: &[Stmt],
         unit: Option<(&[FileId], Option<FileId>)>,
-        only: Option<usize>,
+        selection: Selection,
         span: Span,
         control: bool,
     ) -> (Typed, Vec<SlotAt>) {
@@ -891,18 +911,18 @@ impl Checker<'_> {
                 self.finish_traits();
             }
         }
-        // For a unit, each file's last statement, which is its value if it
-        // declares no fields, and whether it does.
-        let mut file_ends: HashMap<FileId, (usize, bool)> = HashMap::new();
-        if let Some(files) = files {
-            for (index, (&file, statement)) in files.iter().zip(statements).enumerate() {
-                let (last, fields) = file_ends.entry(file).or_default();
-                *last = index;
-                if !*fields {
-                    *fields = crate::module::declares_field(statement);
-                }
+        let file_ends = match files {
+            Some(files) if !matches!(selection, Selection::Single { .. }) => {
+                crate::module::file_ends(files.iter().copied().zip(statements))
             }
-        }
+            _ => HashMap::new(),
+        };
+        let file_end = |file, index| match selection {
+            Selection::Single { last, .. } => last,
+            _ => file_ends
+                .get(&file)
+                .and_then(|&(at, fields)| (index == at).then_some(fields)),
+        };
         let mut dotted_groups = self.dotted_groups(statements, files);
         let diverging_before = self.flow.diverging;
         let mut unreachable_reported = false;
@@ -919,7 +939,7 @@ impl Checker<'_> {
         self.begin_steps(control);
         let mut lines: Vec<(FileId, crate::steps::FileLine)> = Vec::new();
         for (index, statement) in statements.iter().enumerate() {
-            if only.is_some_and(|only| only != index) {
+            if matches!(selection, Selection::At(at) if at != index) {
                 continue;
             }
             if let Some(files) = files {
@@ -1063,7 +1083,7 @@ impl Checker<'_> {
                     let is_value = match files {
                         // A file of a unit ends in its value, unless it
                         // declares fields.
-                        Some(files) => file_ends.get(&files[index]) == Some(&(index, false)),
+                        Some(files) => file_end(files[index], index) == Some(false),
                         None => index + 1 == statements.len() && !exports,
                     };
                     // A loop that collects a list is a value like any
@@ -1160,8 +1180,7 @@ impl Checker<'_> {
             if let Some(file) = file {
                 self.switch_file(file);
             }
-            let is_file_value =
-                file.is_some_and(|file| file_ends.get(&file) == Some(&(index, false)));
+            let is_file_value = file.is_some_and(|file| file_end(file, index) == Some(false));
             if is_file_value {
                 if file == entry {
                     value = Some(typed);
@@ -1169,15 +1188,17 @@ impl Checker<'_> {
             } else if files.is_none() && Some(index) == value_index {
                 value = Some(typed);
             } else if typed.node.is_some() && !stmt.has_error() && !purposeful {
-                let previous = index
-                    .checked_sub(1)
-                    .filter(|previous| files.is_none_or(|files| files[*previous] == files[index]));
-                let previous_end =
-                    previous.map(|previous| statements[previous].syntax().text_range().end());
+                let previous_end = match selection {
+                    Selection::Single { previous_end, .. } => previous_end,
+                    _ => index
+                        .checked_sub(1)
+                        .filter(|previous| {
+                            files.is_none_or(|files| files[*previous] == files[index])
+                        })
+                        .map(|previous| statements[previous].syntax().text_range().end()),
+                };
                 let last = match (files, file) {
-                    (Some(_), Some(file)) => {
-                        file_ends.get(&file).map(|(end, _)| *end) == Some(index)
-                    }
+                    (Some(_), Some(file)) => file_end(file, index).is_some(),
                     _ => index + 1 == statements.len(),
                 };
                 self.unused_value(&stmt, &typed.ty, previous_end, last, hint);

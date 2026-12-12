@@ -203,12 +203,22 @@ impl Checker<'_> {
     /// binding: a dotted declaration, or an import whose last segment holds
     /// dots.
     pub(crate) fn dotted_part(&self, statement: &Stmt) -> Option<DottedNames> {
+        self.dotted_part_in(statement, self.file)
+    }
+
+    pub(crate) fn dotted_part_in(
+        &self,
+        statement: &Stmt,
+        file: gcsl2_diagnostics::FileId,
+    ) -> Option<DottedNames> {
         if let Stmt::Import(import) = statement {
             let path = import.path()?;
             if import.has_from() || import.alias().is_some() {
                 return None;
             }
-            let target = self.modules.target(self.span(path.syntax()))?;
+            let target = self
+                .modules
+                .target(Span::new(file, path.syntax().text_range()))?;
             let name = self.bound_name(&path, Some(target))?;
             if !name.contains('.') {
                 return None;

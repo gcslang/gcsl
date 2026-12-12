@@ -1461,6 +1461,28 @@ fn each_request(files: &[(&str, &str)], runs: &[&str]) -> Vec<(String, String)> 
 }
 
 #[test]
+fn cyclic_units_keep_each_files_value_and_previous_statement() {
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        ("/proj/a/a.gcsl", "import b\nx = 1\nz = b.y + 1\n-2"),
+        ("/proj/a/value.gcsl", "100"),
+        ("/proj/b/b.gcsl", "import a\ny = a.x + 1"),
+    ];
+    for (request, shown) in each_request(&files, &["/proj/a/a.gcsl", "/proj/b/b.gcsl"]) {
+        assert_eq!(
+            shown.matches("this value is never used").count(),
+            1,
+            "{request}: {shown}"
+        );
+        assert!(
+            shown.contains("a block that has fields"),
+            "{request}: {shown}"
+        );
+        assert!(shown.contains("to subtract"), "{request}: {shown}");
+    }
+}
+
+#[test]
 fn directories_that_read_each_other_through_a_definition() {
     // `a`'s `z` calls `h`, which reads `b.y`, which reads `a.x`: no value
     // needs itself, whichever file runs, as when `z` reads `b.y` itself.

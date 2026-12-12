@@ -568,6 +568,11 @@ pub(crate) struct SplitIndex(std::sync::OnceLock<Box<[SplitCell]>>);
 type SplitCell = std::sync::OnceLock<Option<Box<SplitSyntax>>>;
 
 struct SplitSyntax {
+    /// For the value and unused-expression rules, even when a statement
+    /// is checked alone.
+    file_ends: HashMap<FileId, (usize, bool)>,
+    /// Dotted imports can join across files and need the whole block.
+    grouped: bool,
     /// The name each statement binds, if any, and the names it reads.
     statements: Vec<SplitStatement>,
     /// All declarations of each binding in statement order. A repeated
@@ -581,6 +586,7 @@ struct SplitSyntax {
 }
 
 struct SplitStatement {
+    place: crate::Place,
     bound: Option<Arc<str>>,
     reads: HashSet<Arc<str>>,
 }
@@ -1016,9 +1022,23 @@ fn names_read(node: &SyntaxNode) -> HashSet<Arc<str>> {
     name_references(node).collect()
 }
 
+/// Each file's last statement in checking order, and whether it declares
+/// fields. A file without fields gives its last expression as its value.
+pub(crate) fn file_ends<'a>(
+    statements: impl Iterator<Item = (FileId, &'a Stmt)>,
+) -> HashMap<FileId, (usize, bool)> {
+    let mut ends = HashMap::new();
+    for (index, (file, statement)) in statements.enumerate() {
+        let (last, fields) = ends.entry(file).or_default();
+        *last = index;
+        *fields = *fields || declares_field(statement);
+    }
+    ends
+}
+
 /// A field declaration, spread or export makes the file's value an
 /// object of its fields, including its definitions and types.
-pub(crate) fn declares_field(statement: &Stmt) -> bool {
+fn declares_field(statement: &Stmt) -> bool {
     match statement {
         Stmt::Binding(binding) => {
             binding.let_token().is_none()
@@ -1284,7 +1304,7 @@ impl Checker<'_> {
             .and_then(Option::take)
             .unwrap_or_else(|| self.unit_statements(id));
         let span = self.unit_span(id);
-        let guards = self.unit_block(&statements, span, entry, None);
+        let guards = self.unit_block(&statements, span, entry, crate::block::Selection::All);
         // A host reads a module's top directory, and another module
         // imports it: its fields leave the module.
         let unit = self.modules.unit(id);
@@ -1604,18 +1624,24 @@ impl Checker<'_> {
     fn index_statements(&self, id: UnitId) -> Option<SplitSyntax> {
         let statements = self.unit_statements(id);
         let mut syntax = SplitSyntax {
+            file_ends: file_ends(statements.iter().map(|(file, stmt)| (*file, stmt))),
+            grouped: false,
             statements: Vec::with_capacity(statements.len()),
             bindings: HashMap::new(),
             changed: HashSet::new(),
             defs: HashMap::new(),
         };
-        for (index, (_, statement)) in statements.iter().enumerate() {
+        for (index, &(file, ref statement)) in statements.iter().enumerate() {
             if crate::dotted::dotted_names(statement).is_some() {
                 return None;
             }
             let def = match statement {
                 Stmt::Spread(_) => return None,
                 Stmt::Import(import) if import.is_export() => return None,
+                Stmt::Import(_) => {
+                    syntax.grouped |= self.dotted_part_in(statement, file).is_some();
+                    None
+                }
                 Stmt::Binding(binding) if binding.name().is_none() => return None,
                 Stmt::FnDef(def) => def.name().and_then(|name| name.text()),
                 Stmt::KindDef(def) => def.name().and_then(|name| name.text()),
@@ -1642,9 +1668,45 @@ impl Checker<'_> {
             if matches!(statement, Stmt::Expr(_) | Stmt::Assignment(_)) {
                 syntax.changed.extend(reads.iter().cloned());
             }
-            syntax.statements.push(SplitStatement { bound, reads });
+            let place = crate::Place::new(file, statement.syntax());
+            syntax.statements.push(SplitStatement {
+                place,
+                bound,
+                reads,
+            });
         }
         Some(syntax)
+    }
+
+    /// Check an individual statement with the same file context it would
+    /// have among its siblings. Only the node of interest needs a syntax
+    /// tree handle on this thread. Keep the general path for grouped
+    /// imports and incomplete syntax that cannot be found by range.
+    pub(crate) fn statement_guards(&mut self, unit: UnitId, index: usize) -> Vec<SlotAt> {
+        use crate::block::Selection;
+
+        let span = self.unit_span(unit);
+        if let Some(syntax) = self.split_syntax(unit)
+            && !syntax.grouped
+        {
+            let place = &syntax.statements[index].place;
+            let file = place.file;
+            if let Some(statement) = place.ptr.try_to_node(&self.root(file)).and_then(Stmt::cast) {
+                let (at, fields) = syntax.file_ends[&file];
+                let previous_end = index
+                    .checked_sub(1)
+                    .map(|i| &syntax.statements[i].place)
+                    .filter(|previous| previous.file == file)
+                    .map(|previous| previous.span().range.end());
+                let selection = Selection::Single {
+                    last: (at == index).then_some(fields),
+                    previous_end,
+                };
+                return self.unit_block(&[(file, statement)], span, None, selection);
+            }
+        }
+        let statements = self.unit_statements(unit);
+        self.unit_block(&statements, span, None, Selection::At(index))
     }
 
     /// For checking statement `index` of unit `id` alone: each name it
