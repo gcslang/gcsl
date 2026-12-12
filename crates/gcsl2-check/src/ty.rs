@@ -1643,13 +1643,16 @@ pub(crate) fn escaping_note(value: &Ty, expected: &Ty) -> Option<&'static str> {
 /// Whether a value of type `ty` can be, or hold, a lambda checked at each
 /// call.
 pub(crate) fn has_lambda(ty: &Ty) -> bool {
-    has_lambda_in(ty, &mut Vec::new())
+    has_lambda_in(ty, &mut Vec::new(), &mut Visits::default())
 }
 
 /// [`has_lambda`], with the aliases that refer to themselves already
 /// looked inside in `seen`: what one holds when it comes round again, it
 /// held the first time.
-fn has_lambda_in(ty: &Ty, seen: &mut Vec<Ty>) -> bool {
+fn has_lambda_in(ty: &Ty, seen: &mut Vec<Ty>, visits: &mut Visits) -> bool {
+    if visits.repeated(ty) {
+        return false;
+    }
     if let Ty::Named(named) = ty
         && named.def.is_alias()
     {
@@ -1659,18 +1662,18 @@ fn has_lambda_in(ty: &Ty, seen: &mut Vec<Ty>) -> bool {
             }
             seen.push(ty.clone());
         }
-        return has_lambda_in(named.payload(), seen);
+        return has_lambda_in(named.payload(), seen, visits);
     }
     match ty {
         Ty::Lambda(_) => true,
-        Ty::Union(members) | Ty::Tuple(members) => {
-            members.iter().any(|member| has_lambda_in(member, seen))
-        }
-        Ty::List(element) => has_lambda_in(element, seen),
+        Ty::Union(members) | Ty::Tuple(members) => members
+            .iter()
+            .any(|member| has_lambda_in(member, seen, visits)),
+        Ty::List(element) => has_lambda_in(element, seen, visits),
         Ty::Object(object) => object
             .fields()
             .iter()
-            .any(|(_, field)| has_lambda_in(field, seen)),
+            .any(|(_, field)| has_lambda_in(field, seen, visits)),
         _ => false,
     }
 }
@@ -1686,30 +1689,39 @@ enum Part {
 /// Most types are small. Once a walk visits enough parts to be worth
 /// indexing, remember each part by its address in the borrowed graph.
 /// A shared subtree can have exponentially many paths to the same field.
-struct Search {
-    part: Part,
+#[derive(Default)]
+struct Visits {
     visits: usize,
     seen: Option<HashSet<*const Ty>>,
+}
+
+impl Visits {
+    fn repeated(&mut self, ty: &Ty) -> bool {
+        self.visits += 1;
+        self.visits > 32
+            && matches!(
+                ty,
+                Ty::Object(_) | Ty::Function(_) | Ty::Tuple(_) | Ty::Union(_) | Ty::Named(_)
+            )
+            && !self.seen.get_or_insert_default().insert(ty)
+    }
+}
+
+struct Search {
+    part: Part,
+    visits: Visits,
 }
 
 impl Search {
     fn new(part: Part) -> Self {
         Self {
             part,
-            visits: 0,
-            seen: None,
+            visits: Visits::default(),
         }
     }
 
     fn in_type(&mut self, ty: &Ty) -> bool {
-        self.visits += 1;
-        if self.visits > 32
-            && matches!(
-                ty,
-                Ty::Object(_) | Ty::Function(_) | Ty::Tuple(_) | Ty::Union(_) | Ty::Named(_)
-            )
-            && !self.seen.get_or_insert_default().insert(ty)
-        {
+        if self.visits.repeated(ty) {
             return false;
         }
         match ty {
@@ -3554,6 +3566,7 @@ mod tests {
         let row = tree();
         assert!(!row.holds_uses());
         assert!(!row.mentions_lambda());
+        assert!(!has_lambda(&row));
         assert!(!row.holds_var());
         assert!(row.fits(&tree()));
         let span = Span::new(gcsl2_diagnostics::FileId::from_index(0), Default::default());
