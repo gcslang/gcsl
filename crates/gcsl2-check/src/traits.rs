@@ -3698,8 +3698,8 @@ impl Checker<'_> {
             return computed;
         }
         self.static_values.insert(value.binding, None);
-        if self.trials > 0 {
-            self.static_log.push(value.binding);
+        if self.trials.active() {
+            self.trials.statics.push(value.binding);
         }
         let suspended = if let Some(unit) = unit {
             self.suspend(unit)

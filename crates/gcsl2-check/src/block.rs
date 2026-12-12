@@ -458,6 +458,13 @@ pub(crate) struct Scopes {
     pub(crate) file: Option<gcsl2_diagnostics::FileId>,
 }
 
+/// Most trials begin without any spread warnings, even in deeply
+/// nested scopes. Keep only the scopes with names to restore.
+pub(crate) struct Warnings {
+    depth: usize,
+    sets: Vec<(usize, HashSet<Arc<str>>)>,
+}
+
 impl Scopes {
     pub(crate) fn push(&mut self) {
         self.scopes.push(Scope::default());
@@ -500,19 +507,29 @@ impl Scopes {
     }
 
     /// The names each scope has warned about, outermost first.
-    pub(crate) fn warned(&self) -> Vec<HashSet<Arc<str>>> {
-        self.scopes
+    pub(crate) fn warned(&self) -> Warnings {
+        let sets = self
+            .scopes
             .iter()
-            .map(|scope| scope.warned.clone())
-            .collect()
+            .enumerate()
+            .filter(|(_, scope)| !scope.warned.is_empty())
+            .map(|(index, scope)| (index, scope.warned.clone()))
+            .collect();
+        Warnings {
+            depth: self.scopes.len(),
+            sets,
+        }
     }
 
     /// Goes back to having warned about only `warned`, which
     /// [`warned`](Self::warned) gave while the same scopes were open.
-    pub(crate) fn restore_warned(&mut self, warned: Vec<HashSet<Arc<str>>>) {
-        debug_assert_eq!(warned.len(), self.scopes.len(), "the same scopes are open");
-        for (scope, warned) in self.scopes.iter_mut().zip(warned) {
-            scope.warned = warned;
+    pub(crate) fn restore_warned(&mut self, warned: Warnings) {
+        debug_assert_eq!(warned.depth, self.scopes.len(), "the same scopes are open");
+        for scope in &mut self.scopes {
+            scope.warned.clear();
+        }
+        for (index, names) in warned.sets {
+            self.scopes[index].warned = names;
         }
     }
 

@@ -1115,14 +1115,16 @@ impl Checker<'_> {
         self.checking.push(id);
         // So that checking it on trial, as part of a loop's body, can be
         // undone.
-        let scope = match self.unit_stack.iter().position(|unit| *unit == id) {
-            Some(at) => self.scopes.scopes[CHAIN_START + at].clone(),
-            None => self.units[id.index()]
-                .scope
-                .clone()
-                .expect("a unit's scope is kept while it is not on the stack"),
-        };
-        self.unit_log.push(Logged::Begun(id, Box::new(scope)));
+        if self.trials.active() {
+            let scope = match self.unit_stack.iter().position(|unit| *unit == id) {
+                Some(at) => self.scopes.scopes[CHAIN_START + at].clone(),
+                None => self.units[id.index()]
+                    .scope
+                    .clone()
+                    .expect("a unit's scope is kept while it is not on the stack"),
+            };
+            self.trials.units.push(Logged::Begun(id, Box::new(scope)));
+        }
         let suspended = self.suspend(id);
         let entered = self.enter_chain(id);
         self.file_scope = self.scopes.scopes.len() - 1;
@@ -1723,7 +1725,9 @@ impl Checker<'_> {
         let made = object.node.map(|node| (self.slot(node), object.ty));
         self.leave_chain(entered);
         self.resume(suspended);
-        self.unit_log.push(Logged::Made(id));
+        if self.trials.active() {
+            self.trials.units.push(Logged::Made(id));
+        }
         self.units[id.index()].object = Some(made);
     }
 
@@ -2445,8 +2449,8 @@ impl Checker<'_> {
     /// Undoes the checking of units begun since the unit log was `len`
     /// long: they were checked on trial.
     pub(crate) fn restore_units(&mut self, len: usize) {
-        while self.unit_log.len() > len {
-            let (id, scope) = match self.unit_log.pop().expect("longer than `len`") {
+        while self.trials.units.len() > len {
+            let (id, scope) = match self.trials.units.pop().expect("longer than `len`") {
                 Logged::Made(id) => {
                     self.units[id.index()].object = None;
                     continue;

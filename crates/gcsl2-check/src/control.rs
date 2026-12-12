@@ -22,7 +22,6 @@
 //! its types at the end of every iteration, which depend on the body, so
 //! the body can be checked more than once: see [`Checker::run_loop`].
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use gcsl2_diagnostics::{Diagnostic, Span};
@@ -429,12 +428,38 @@ struct Round {
     never_guard: bool,
 }
 
+/// Undo records needed by the open trials. An inner trial that commits
+/// may still be rolled back by an enclosing trial.
+#[derive(Default)]
+pub(crate) struct Trials {
+    depth: usize,
+    pub(crate) units: Vec<crate::module::Logged>,
+    pub(crate) defs: Vec<crate::function::DefLogged>,
+    pub(crate) statics: Vec<BindingId>,
+}
+
+impl Trials {
+    pub(crate) fn active(&self) -> bool {
+        self.depth != 0
+    }
+
+    fn end(&mut self) {
+        self.depth -= 1;
+        if !self.active() {
+            self.units.clear();
+            self.defs.clear();
+            self.statics.clear();
+        }
+    }
+}
+
 /// What [`Checker::checkpoint`] records.
+#[must_use = "keep or restore this trial before ending its enclosing trial"]
 pub(crate) struct Checkpoint {
     builder: gcsl2_runtime::ir::Checkpoint,
     diagnostics: usize,
     bindings: usize,
-    warned: Vec<HashSet<Arc<str>>>,
+    warned: crate::block::Warnings,
     defs: crate::function::DefsCheckpoint,
     statics: usize,
     bodies: usize,
@@ -1352,18 +1377,18 @@ impl Checker<'_> {
     /// [`restore`](Self::restore) after checking code on trial, as a
     /// loop's body or a lambda's is.
     pub(crate) fn checkpoint(&mut self) -> Checkpoint {
-        self.trials += 1;
+        self.trials.depth += 1;
         Checkpoint {
             builder: self.builder.checkpoint(),
             diagnostics: self.diagnostics.len(),
             bindings: self.scopes.bindings.len(),
             warned: self.scopes.warned(),
             defs: self.defs_checkpoint(),
-            statics: self.static_log.len(),
+            statics: self.trials.statics.len(),
             bodies: self.builder.body_count(),
             clashes: self.reported_clashes.len(),
             too_deep: self.too_deep,
-            units: self.unit_log.len(),
+            units: self.trials.units.len(),
             steps: self.steps_gathered(),
         }
     }
@@ -1372,16 +1397,7 @@ impl Checker<'_> {
     /// to.
     pub(crate) fn keep(&mut self, checkpoint: Checkpoint) {
         self.builder.keep(checkpoint.builder);
-        self.end_trial();
-    }
-
-    /// Ends a trial: once none is open, no change needs to be undone.
-    fn end_trial(&mut self) {
-        self.trials -= 1;
-        if self.trials == 0 {
-            self.def_log.clear();
-            self.static_log.clear();
-        }
+        self.trials.end();
     }
 
     /// Goes back to `checkpoint`, forgetting the nodes, diagnostics and
@@ -1402,7 +1418,7 @@ impl Checker<'_> {
             .forget_from(&crate::block::BindingId(checkpoint.bindings));
         self.scopes.restore_warned(checkpoint.warned);
         self.restore_defs(checkpoint.defs);
-        for binding in self.static_log.drain(checkpoint.statics..) {
+        for binding in self.trials.statics.drain(checkpoint.statics..) {
             self.static_values.remove(&binding);
             self.scopes.bindings[binding.0].declared = Ty::Error;
             self.scopes.bindings[binding.0].current.ty = Ty::Error;
@@ -1418,7 +1434,7 @@ impl Checker<'_> {
         // So are the steps made on trial, whose slots are gone.
         self.take_steps(checkpoint.steps);
         self.last_step = None;
-        self.end_trial();
+        self.trials.end();
     }
 
     /// The loop node, unless a part of it is wrong.

@@ -475,7 +475,7 @@ impl Checker<'_> {
     pub(crate) fn defs_checkpoint(&self) -> DefsCheckpoint {
         DefsCheckpoint {
             count: self.defs.len(),
-            log: self.def_log.len(),
+            log: self.trials.defs.len(),
             calls: self.def_calls.len(),
         }
     }
@@ -493,8 +493,12 @@ impl Checker<'_> {
         self.defs.truncate(count);
         // Latest first, so that each definition ends with the state it had
         // before its first change.
-        while self.def_log.len() > checkpoint.log {
-            let logged = self.def_log.pop().expect("longer than the checkpoint's");
+        while self.trials.defs.len() > checkpoint.log {
+            let logged = self
+                .trials
+                .defs
+                .pop()
+                .expect("longer than the checkpoint's");
             if let Some(def) = self.defs.get_mut(logged.id.0) {
                 def.state = logged.state;
                 def.reads = logged.reads;
@@ -525,9 +529,9 @@ impl Checker<'_> {
     /// checked on trial, so that the change can be undone.
     fn log_def(&mut self, id: DefId) {
         self.changed_defs.push(id);
-        if self.trials > 0 {
+        if self.trials.active() {
             let def = &self.defs[id.0];
-            self.def_log.push(DefLogged {
+            self.trials.defs.push(DefLogged {
                 id,
                 state: def.state.clone(),
                 reads: def.reads.clone(),

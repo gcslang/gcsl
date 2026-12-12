@@ -2211,7 +2211,6 @@ impl Checker<'_> {
             files: Arc::new(files),
             sources: std::cell::RefCell::new(sources),
             file_values: std::collections::HashMap::new(),
-            unit_log: Vec::new(),
             entry_file: None,
             imported: layered::LayeredOrdered::default(),
             unit_imports: layered::Fixed::default(),
@@ -2233,8 +2232,7 @@ impl Checker<'_> {
             reads: layered::Layered::default(),
             defs: layered::Table::default(),
             def_at: layered::Layered::default(),
-            def_log: Vec::new(),
-            trials: 0,
+            trials: control::Trials::default(),
             on_demand: Vec::new(),
             callables: Vec::new(),
             excused: std::collections::HashSet::new(),
@@ -2269,7 +2267,6 @@ impl Checker<'_> {
             methods: layered::Fixed::default(),
             statics: layered::Fixed::default(),
             static_values: HashMap::new(),
-            static_log: Vec::new(),
             method_index: layered::Fixed::default(),
             enum_traits: layered::Fixed::default(),
             traits_ready: false,
@@ -2353,13 +2350,11 @@ impl Checker<'_> {
         debug_assert!(
             self.unit_stack.is_empty()
                 && self.file_values.is_empty()
-                && self.unit_log.is_empty()
                 && self.changes.is_empty()
                 && self.narrowings.is_empty()
                 && self.loops.is_empty()
                 && self.callables.is_empty()
                 && self.on_demand.is_empty()
-                && self.def_log.is_empty()
                 && self.generics.is_empty()
                 && self.generic_log.is_empty()
                 && self.members_to_check.is_empty()
@@ -2376,7 +2371,7 @@ impl Checker<'_> {
                 && self.throwing.len() == 1
                 && self.traits_ready
                 && self.declaring.is_none()
-                && self.trials == 0
+                && !self.trials.active()
                 && self.depth == 0
                 && self.scopes.file == Some(self.file),
             "declaring a program checks none of its code"
@@ -2462,7 +2457,6 @@ impl Checker<'_> {
             files: declared.files.clone(),
             sources: std::cell::RefCell::new(HashMap::from([(declared.file, source)])),
             file_values: HashMap::new(),
-            unit_log: Vec::new(),
             entry_file: entry,
             imported: layered::LayeredOrdered::over(declared.imported.clone()),
             unit_imports: declared.unit_imports.share(),
@@ -2498,8 +2492,7 @@ impl Checker<'_> {
             reads: layered::Layered::over(declared.reads.clone()),
             defs: layered::Table::over(declared.defs.clone()),
             def_at: layered::Layered::over(declared.def_at.clone()),
-            def_log: Vec::new(),
-            trials: 0,
+            trials: control::Trials::default(),
             on_demand: Vec::new(),
             callables: Vec::new(),
             excused: HashSet::new(),
@@ -2542,7 +2535,6 @@ impl Checker<'_> {
             methods: declared.methods.share(),
             statics: declared.statics.share(),
             static_values: HashMap::new(),
-            static_log: Vec::new(),
             method_index: declared.method_index.share(),
             enum_traits: declared.enum_traits.share(),
             traits_ready: true,
@@ -2815,9 +2807,6 @@ pub(crate) struct Checker<'a> {
     sources: std::cell::RefCell<HashMap<FileId, SyntaxNode>>,
     /// The value of each file of each unit checked.
     file_values: std::collections::HashMap<FileId, Typed>,
-    /// The units begun, with their scopes before, and the units' objects
-    /// made, in order, so that checking them on trial can be undone.
-    unit_log: Vec<module::Logged>,
     /// The file run, whose value is the program's, if there is one.
     entry_file: Option<FileId>,
     /// What each binding an import made refers to, in the order of the
@@ -2869,13 +2858,8 @@ pub(crate) struct Checker<'a> {
     defs: layered::Table<function::Def>,
     /// The definition declared by each `fn`, by its place in the source.
     def_at: layered::Layered<Span, function::DefId>,
-    /// The states of definitions as they were before each change made
-    /// while code is checked on trial, so that the changes can be undone:
-    /// see [`Checker::checkpoint`].
-    def_log: Vec<function::DefLogged>,
-    /// How many checkpoints are open: code is checked on trial while any
-    /// is.
-    trials: usize,
+    /// Changes a speculative check must undo. See [`Checker::checkpoint`].
+    trials: control::Trials,
     /// The definitions being checked before their declarations, innermost
     /// last.
     on_demand: Vec<function::DefId>,
@@ -2985,7 +2969,6 @@ pub(crate) struct Checker<'a> {
     /// Static initializers already reached in this computation. A `None`
     /// value is being checked, and cannot be used to infer its own type.
     static_values: HashMap<BindingId, Option<traits::StaticComputed>>,
-    static_log: Vec<BindingId>,
     /// The trait each enum bounded by one is bounded by, by the enum's
     /// identity.
     enum_traits: layered::Fixed<HashMap<ty::DeclId, std::sync::Arc<ty::TypeDef>>>,
