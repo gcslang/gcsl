@@ -137,6 +137,11 @@ fn hash_gives_each_algorithms_digest_in_hex() {
 #[test]
 fn bytes_have_a_length_and_are_indexed_and_sliced_as_a_list_is() {
     cases(&[
+        (
+            r#"let b = "é".toBytes()
+               [b[..], b[-2..=-1], b[1..]]"#,
+            r#"[Bytes.fromHex("c3a9"), Bytes.fromHex("c3a9"), Bytes.fromHex("a9")]"#,
+        ),
         ("[Bytes.of([1, 2, 3]).len(), Bytes.of([]).len()]", "[3, 0]"),
         (
             "[Bytes.of([]).isEmpty(), Bytes.of([0]).isEmpty()]",

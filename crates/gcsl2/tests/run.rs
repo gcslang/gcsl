@@ -1722,6 +1722,21 @@ fn indexes_and_slices() {
 }
 
 #[test]
+fn long_string_reads_preserve_signed_scalar_bounds_across_sources() {
+    let first = "pkg/β📦".repeat(200);
+    let second = "/📦βpkg".repeat(200);
+    let source = format!(
+        r#"let a = "{first}"
+           let b = "{second}"
+           [a[1199], a[-8..=-6], b[-8..=-6], a[0], b[1200..], a[..=-1201], a[0..=-1] == a]"#
+    );
+    assert_eq!(
+        value(&source),
+        r#"["📦", "β📦p", "kg/", "p", "", "", true]"#
+    );
+}
+
+#[test]
 fn ranges() {
     values(&[
         ("0..10", "0..10"),

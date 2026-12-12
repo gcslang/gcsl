@@ -95,6 +95,7 @@ mod host;
 mod keys;
 mod lists;
 mod testing;
+mod text;
 
 use testing::TypeTesting;
 pub(crate) use testing::computed_fits;
@@ -1039,6 +1040,7 @@ pub(crate) struct Machine<'p> {
     run: RunId,
     tasks: Vec<Task>,
     values: Vec<Value>,
+    text: text::Cursor,
     /// The slots the code being run can read, the current code's last.
     envs: Vec<Env>,
     /// How many calls are under way.
@@ -1129,6 +1131,7 @@ impl<'p> Machine<'p> {
             context,
             entry,
             line,
+            text: text::Cursor::default(),
             stopping: None,
             ahead: false,
             step: false,
@@ -3489,23 +3492,23 @@ impl<'p> Machine<'p> {
                     inclusive,
                 }))
             }
-            &NodeKind::Index(Sequence::String, _, index_node) => {
+            &NodeKind::Index(Sequence::String, source, index_node) => {
                 let index = int(self.pop());
                 let text = string(self.pop());
-                let len = text.chars().count();
-                match position(&index, len).and_then(|at| text.chars().nth(at)) {
-                    Some(c) => Ok(Value::String(c.to_string().into())),
+                let cursor = self.text_cursor(source, &text);
+                match position(&index, cursor.len) {
+                    Some(at) => Ok(Value::String(cursor.slice(text, at, at + 1))),
                     None => Err(EvalError::new(
                         ErrorKind::IndexOutOfRange {
                             index,
                             sequence: Sequence::String,
-                            len,
+                            len: cursor.len,
                         },
                         code.node(index_node).span,
                     )),
                 }
             }
-            &NodeKind::Slice(sequence, _, range_node) => {
+            &NodeKind::Slice(sequence, source, range_node) => {
                 let Value::Range(range) = self.pop().plain() else {
                     unreachable!("the checker guarantees a range");
                 };
@@ -3530,31 +3533,29 @@ impl<'p> Machine<'p> {
                         }
                     }));
                 }
-                let len = match &base {
-                    Value::List(list) => list.len().expect("checked above"),
-                    Value::String(text) => text.chars().count(),
-                    _ => unreachable!("the checker guarantees a list or a string"),
-                };
-                let Some((from, to)) = slice_bounds(&range, len) else {
-                    return Err(EvalError::new(
-                        ErrorKind::SliceOutOfRange {
-                            range: Box::new(range),
-                            sequence,
-                            len,
-                        },
-                        code.node(range_node).span,
-                    ));
+                let bounds = |len| {
+                    slice_bounds(&range, len).ok_or_else(|| {
+                        EvalError::new(
+                            ErrorKind::SliceOutOfRange {
+                                range: Box::new(range),
+                                sequence,
+                                len,
+                            },
+                            code.node(range_node).span,
+                        )
+                    })
                 };
                 Ok(match base {
-                    Value::List(list) => Value::List(list.slice(from, to)),
-                    Value::String(text) => Value::String(
-                        text.chars()
-                            .skip(from)
-                            .take(to - from)
-                            .collect::<String>()
-                            .into(),
-                    ),
-                    _ => unreachable!("checked above"),
+                    Value::List(list) => {
+                        let (from, to) = bounds(list.len().expect("checked above"))?;
+                        Value::List(list.slice(from, to))
+                    }
+                    Value::String(text) => {
+                        let cursor = self.text_cursor(source, &text);
+                        let (from, to) = bounds(cursor.len)?;
+                        Value::String(cursor.slice(text, from, to))
+                    }
+                    _ => unreachable!("the checker guarantees a list or a string"),
                 })
             }
             // Only the fields the object's type lists, each function bound

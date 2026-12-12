@@ -33,8 +33,11 @@ pub(super) fn at(args: &[Value]) -> Answer {
 pub(super) fn slice(args: &[Value]) -> Answer {
     let bytes = bytes(&args[0]);
     Ok(
-        crate::eval::slice_bounds(super::range(&args[1]), bytes.len())
-            .map_or(Value::None, |(start, end)| made(&bytes[start..end])),
+        match crate::eval::slice_bounds(super::range(&args[1]), bytes.len()) {
+            Some((0, end)) if end == bytes.len() => made(bytes.clone()),
+            Some((start, end)) => made(&bytes[start..end]),
+            None => Value::None,
+        },
     )
 }
 
