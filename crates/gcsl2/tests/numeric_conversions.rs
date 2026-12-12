@@ -133,3 +133,87 @@ fn spreads_and_trailing_blocks_convert_as_ordinary_generic_arguments() {
         "[1.0, 2.0]",
     );
 }
+
+#[test]
+fn promoting_to_a_bound_keeps_tuple_positions_and_unrelated_fields() {
+    value(
+        "fn read<T: List<Float>>(x: T): Float { x[0] / 2.0 }\nread([3])",
+        "1.5",
+    );
+    value(
+        "fn list<T: List<Float>>(x: T) { x }\nlist([1, 2])",
+        "[1.0, 2.0]",
+    );
+    value(
+        "fn id<T: List<Float>>(x: T): T { x }\nlet l: List<Int> = [1, 2]\nid(l)",
+        "[1.0, 2.0]",
+    );
+    value(
+        "fn id<T: List<{ n: Float }>>(x: T): T { x }\nid([{ n = 1; more = 5 }])",
+        "[{ n = 1.0; more = 5 }]",
+    );
+    value(
+        "type Row = { n: Float }\nfn id<T: Row>(x: T): T { x }\nid({ n = 3; extra = 2 })",
+        "{ n = 3.0; extra = 2 }",
+    );
+    value(
+        "type Row = { n: Int; extra: Int }\nfn id<T: { n: Float }>(x: T): T { x }\nlet row: Row = { n = 3; extra = 2 }\nid(row)",
+        "{ n = 3.0; extra = 2 }",
+    );
+    value(
+        "fn id<T: Float | None>(x: T): T { x }\nlet a: Int | None = 3\nid(a)",
+        "3.0",
+    );
+    value(
+        "type T = distinct Int\nfn id<U: Float>(x: U): U { x }\nid(T{ 3 })",
+        "3.0",
+    );
+    value(
+        "fn id<T: [Float, Int]>(x: T): T { x }\nid([1,2])",
+        "[1.0, 2]",
+    );
+    value(
+        "fn get<T: { [String]: Float }>(x: T): T { x }\nget({ extra = 3 })",
+        "{ extra = 3.0 }",
+    );
+    value(
+        "fn get<T: { [1]: Float }>(x: T): T { x }\nget({ [1] = 3; more = 5 })",
+        "{ more = 5; [1] = 3.0 }",
+    );
+    value(
+        "fn foo<T: List<Float>>(x: T): T { x }\nlet r = foo([1,2])\nlet p: [Float, Float] = r\np",
+        "[1.0, 2.0]",
+    );
+    value(
+        "fn foo<T: List<{ n: Float }>>(x: T): T { x }\nlet r = foo([{ n = 1; extra = 2; broken = 1 / 0 }])\n[r[0].n, r[0].extra]",
+        "[1.0, 2]",
+    );
+    value(
+        "fn first<T: List<Float>>(x: T): T { x }\nfirst<List<Int>>([1, 2])",
+        "[1.0, 2.0]",
+    );
+    value(
+        "fn copy<T: List<Float | Int>>(x: T): T { x }\ncopy([1, 2.5])",
+        "[1, 2.5]",
+    );
+}
+
+#[test]
+fn promotion_through_recursive_aliases_preserves_finite_extra_fields() {
+    value(
+        "type Row<T> = { n: T; next: Row<T>? }\nfn copy<T: Row<Float>>(x: T): T { x }\nlet row: Row<Int> = { n = 1; next = { n = 2; next = none } }\ncopy(row)",
+        "{ n = 1.0; next = { n = 2.0; next = none } }",
+    );
+    value(
+        "type Row = { n: Float; next: Row? }\nfn copy<T: Row>(x: T): T { x }\ncopy({ n = 1; next = { n = 2; next = none; extra = 5 } })",
+        "{ n = 1.0; next = { n = 2.0; next = none; extra = 5 } }",
+    );
+    value(
+        "fn pass<T: { f: Float; i: Int }>(x: T): T { x }\nlet result = pass({ f = 1; i = 2; kind = \"red\" })\nlet check: \"red\" = result.kind\n[check, result.f]",
+        "[\"red\", 1.0]",
+    );
+    value(
+        "type R = { n: Float }\nfn pass<T: R>(x: T): T { x }\nlet v = { n = 1; k = \"a\" }\nlet x = pass(v)\n[x.n, x.k]",
+        "[1.0, \"a\"]",
+    );
+}

@@ -304,9 +304,12 @@ impl Checker<'_> {
             self.note_fitted(&ty, bound, at);
             return Some(ty);
         }
-        if ty.fits_converting(bound) {
+        if ty.fits_converting(bound)
+            && let promoted = crate::promoted(&ty, bound)
+            && promoted.fits(bound)
+        {
             self.note_fitted(&ty, bound, at);
-            return Some(crate::promoted(&ty, bound));
+            return Some(promoted);
         }
         self.report(
             Diagnostic::error(

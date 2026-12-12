@@ -504,6 +504,16 @@ The same function written with `{ jobs: Int }` in place of `T` would
 give back an object with only `jobs`, since an argument becomes exactly
 its parameter's type.
 
+An integer becomes a float wherever the bound requires a `Float`, even
+inside a list or an object. The call keeps the other fields and the
+length of a tuple.
+
+```gcsl
+fn samples<T: List<{ n: Float }>>(xs: T): T { xs }
+let readings = samples([{ n = 3; unit = "ms" }])
+[readings[0].n, readings[0].unit]    # [3.0, "ms"]
+```
+
 A type parameter can have a [bound](~gcsl2/language/declaring-types#types-that-take-types),
 written after a `:`. Each call's type
 for it must fit inside the bound, and the body can use a value of the

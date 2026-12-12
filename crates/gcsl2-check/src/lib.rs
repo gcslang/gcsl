@@ -74,6 +74,7 @@ mod module;
 mod named;
 mod object;
 mod operation;
+mod promote;
 mod properties;
 mod replacement;
 mod reports;
@@ -106,6 +107,7 @@ pub use ty::{
 
 use crate::block::{BindingId, Scopes};
 use crate::flow::Read;
+use crate::promote::promoted;
 
 /// How much of the stack checking takes before it stops, in units of
 /// about a kibibyte of a build without optimizations: a thread's stack is
@@ -3704,29 +3706,5 @@ impl Checker<'_> {
             self.add(kind, span)
         });
         Some(Typed { node, ty })
-    }
-}
-
-/// `ty` with its integers that `expected` takes as floats made floats.
-pub(crate) fn promoted(ty: &Ty, expected: &Ty) -> Ty {
-    match (ty, expected) {
-        (Ty::Int | Ty::Literal(ty::Literal::Int(_)), _) if !Ty::Int.fits(expected) => Ty::Float,
-        (Ty::Object(object), Ty::Object(target)) => Ty::Object(std::sync::Arc::new(
-            ObjectTy::new(
-                object
-                    .fields()
-                    .iter()
-                    .map(|(name, field)| {
-                        let field = match target.field(name) {
-                            Some((_, target)) => promoted(field, target),
-                            None => field.clone(),
-                        };
-                        (name.clone(), field)
-                    })
-                    .collect(),
-            )
-            .carrying(object),
-        )),
-        _ => ty.clone(),
     }
 }
