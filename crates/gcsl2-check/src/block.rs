@@ -1811,7 +1811,12 @@ impl Checker<'_> {
         if let Some((Some(expected), ty_span)) = &annotation {
             self.note_expected(&value_expr, expected);
             match self.convert(typed.clone(), expected, value_span) {
-                Some(converted) => typed = converted,
+                Some(converted) => {
+                    typed = Typed {
+                        ty: expected.clone(),
+                        ..converted
+                    }
+                }
                 None => {
                     let written = self.written_type(expected, *ty_span);
                     let mut diagnostic = Diagnostic::error(
@@ -1837,7 +1842,7 @@ impl Checker<'_> {
             typed.node = None;
         }
         if let Some(expected) = &spread_ty {
-            match self.promote(typed.clone(), expected, value_span) {
+            match self.replacement_value(&typed, expected, value_span, annotation.is_some()) {
                 Some(converted) => typed = converted,
                 None => {
                     let spread = replaced
@@ -2248,6 +2253,23 @@ impl Checker<'_> {
         self.note_binding(id, true);
         self.declare_name(name, id, true);
         self.scopes.current().declared.push(id);
+    }
+
+    /// A written field type pins the value even when a spread has
+    /// already supplied the field. Converting a second time would put
+    /// a float in a binding that promises its readers an integer.
+    fn replacement_value(
+        &mut self,
+        value: &Typed,
+        expected: &Ty,
+        span: Span,
+        written: bool,
+    ) -> Option<Typed> {
+        if written {
+            value.ty.fits(expected).then(|| value.clone())
+        } else {
+            self.promote(value.clone(), expected, span)
+        }
     }
 
     /// A lambda needs the written type while its body is checked, as
@@ -2669,6 +2691,7 @@ impl Checker<'_> {
         };
         let key = key_expr.as_ref().map_or(Typed::ERROR, |key| self.expr(key));
         let (mut value, annotation) = self.annotated_value(binding);
+        let written = annotation.is_some();
         let (Some(key_expr), Some(value_expr)) = (key_expr, binding.value()) else {
             return;
         };
@@ -2783,7 +2806,10 @@ impl Checker<'_> {
             // A replacement must fit the field's widened type.
             let field = self.scopes.current().fields[index].clone();
             let replaced = self.field_ty(&field).widen();
-            if !value.ty.fits_converting(&replaced) && value.ty != Ty::Error {
+            if let Some(converted) = self.replacement_value(&value, &replaced, value_span, written)
+            {
+                value = converted;
+            } else if value.ty != Ty::Error {
                 self.report(
                     Diagnostic::error(
                         format!(

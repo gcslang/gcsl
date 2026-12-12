@@ -3660,38 +3660,41 @@ impl Checker<'_> {
     /// one, and an object loses the fields `expected` does not list. `None`
     /// if it does not fit. See [`convert`].
     fn convert(&mut self, typed: Typed, expected: &Ty, span: Span) -> Option<Typed> {
-        self.convert_with(typed, expected, span, true)
+        let typed = self.settle(typed, expected, span);
+        if !typed.ty.fits_converting(expected) {
+            return None;
+        }
+        self.note_fitted(&typed.ty, expected, span);
+        Some(self.convert_to(typed, expected, span))
     }
 
     /// `typed` converted to `expected` as [`convert`](Self::convert) does,
     /// but without losing fields: for a value that replaces a field, which
     /// keeps its own type.
     fn promote(&mut self, typed: Typed, expected: &Ty, span: Span) -> Option<Typed> {
-        self.convert_with(typed, expected, span, false)
-    }
-
-    fn convert_with(
-        &mut self,
-        typed: Typed,
-        expected: &Ty,
-        span: Span,
-        strip: bool,
-    ) -> Option<Typed> {
         let typed = self.settle(typed, expected, span);
+        if typed.ty.fits(expected) {
+            self.note_fitted(&typed.ty, expected, span);
+            return Some(typed);
+        }
         if !typed.ty.fits_converting(expected) {
             return None;
         }
+        let destination = promoted(&typed.ty, expected);
+        if !destination.fits(expected) {
+            return None;
+        }
         self.note_fitted(&typed.ty, expected, span);
-        let Some(coercion) = self.coercion(&typed.ty, expected, strip) else {
-            return Some(typed);
-        };
-        let ty = if strip {
-            expected.clone()
-        } else {
-            promoted(&typed.ty, expected)
+        Some(self.convert_to(typed, &destination, span))
+    }
+
+    /// Use the same destination to plan the conversion and type its result.
+    fn convert_to(&mut self, typed: Typed, expected: &Ty, span: Span) -> Typed {
+        let Some(coercion) = self.coercion(&typed.ty, expected, true) else {
+            return typed;
         };
         let node = typed.node.map(|node| {
-            if strip && let Some(projected) = self.project_branches(node, expected, span) {
+            if let Some(projected) = self.project_branches(node, expected, span) {
                 return projected;
             }
             let kind = match coercion {
@@ -3705,6 +3708,9 @@ impl Checker<'_> {
             };
             self.add(kind, span)
         });
-        Some(Typed { node, ty })
+        Typed {
+            node,
+            ty: expected.clone(),
+        }
     }
 }

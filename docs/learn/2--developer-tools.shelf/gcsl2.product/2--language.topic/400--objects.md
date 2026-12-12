@@ -101,6 +101,12 @@ release = { ...base; mode = "release" }
 `mode = 3` can't, and is an error, so code that reads `mode` from objects
 made this way can rely on it being a string.
 
+An integer given for a `Float` field becomes a float. The same rule
+applies when you write the key in brackets. If you also write a type
+for the replacement, that type must fit the inherited field. For a
+`Float` field, `scale = 3` and `scale: Float = 3` both give `3.0`.
+Writing `scale: Int = 3` would promise an integer instead.
+
 A spread never adds names. In the example, the block can't refer to
 `height` by name, because nothing in it declares `height`. Read it from the
 spread object instead: `base.height`. What a name refers to therefore never

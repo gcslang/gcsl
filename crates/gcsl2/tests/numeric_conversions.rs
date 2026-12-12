@@ -217,3 +217,35 @@ fn promotion_through_recursive_aliases_preserves_finite_extra_fields() {
         "[1.0, \"a\"]",
     );
 }
+
+#[test]
+fn a_replacement_preserves_the_inherited_and_written_types() {
+    rejects(
+        "let a = { x = 2.0 }\nlet v = { ...a; x: Int = 3 }\nv.x + 1",
+        "replaces",
+    );
+    rejects(
+        "let a = { x = [2.0] }\nlet v = { ...a; x: [Int] = [3] }\nv.x[0] + 1",
+        "replaces",
+    );
+    rejects(
+        "let a = { x = 2.0; fn twice() { x + x } }\nlet v = { ...a; [\"x\"]: Int = 3 }\nv.twice()",
+        "replaces",
+    );
+    value(
+        "let a = { x = 2.0; fn twice() { x + x } }\nlet v = { ...a; [\"x\"] = 3 }\n[v.x, v.twice()]",
+        "[3.0, 6.0]",
+    );
+    value(
+        "let a = { x = 2.0; fn twice() { x + x } }\nlet v = { ...a; x: Float = 3 }\n[v.x, v.twice()]",
+        "[3.0, 6.0]",
+    );
+    value(
+        "let a = { v = [2.5] }\nlet b = { ...a; v = [3] }\nb.v[0] + 0.5",
+        "3.5",
+    );
+    value(
+        "let a = { v = { [1] = 2.5 } }\nlet b = { ...a; v = { [1] = 3; other = 4 } }\n[b.v[1], b.v.other]",
+        "[3.0, 4]",
+    );
+}
