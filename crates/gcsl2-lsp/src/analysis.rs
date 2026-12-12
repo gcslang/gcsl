@@ -207,6 +207,7 @@ pub(crate) fn check(
     let mut reports = Reports::new();
     let classify = session(disk.clone(), &job.documents);
     let mut checked_modules = BTreeSet::new();
+    let mut shared = None;
     for path in job.paths {
         if job.current.strong_count() == 0 {
             break;
@@ -230,9 +231,10 @@ pub(crate) fn check(
             );
             continue;
         }
-        // A check-only session per program bounds the retained source
-        // map and checker state when many independent scripts are open.
-        let mut checker = session(disk.clone(), &job.documents);
+        // Small independent programs can share the open buffers, directory
+        // listings and prelude. Retire the session periodically so the
+        // source map and syntax trees cannot grow with the whole workspace.
+        let checker = shared.get_or_insert_with(|| session(disk.clone(), &job.documents));
         let diagnostics = program.and_then(|program| match program {
             Program::Module(top) => checker
                 .check_module(&crate::jobs::EditorJobs, &top)
@@ -241,10 +243,14 @@ pub(crate) fn check(
                 .check_file(&crate::jobs::EditorJobs, &file)
                 .map(|c| c.diagnostics),
         });
+        let sources = checker.sources();
+        if !small_batch(&sources) {
+            shared = None;
+        }
         match diagnostics {
             Ok(diagnostics) => add_reports(
                 &mut reports,
-                &checker.sources(),
+                &sources,
                 diagnostics,
                 encoding,
                 related_information,
@@ -268,6 +274,17 @@ pub(crate) fn check(
         }
     }
     reports
+}
+
+/// Reuse a checker across small programs only within the same revision.
+/// A large program can exceed either limit on its own. Drop it before
+/// starting another, even if it has only a single large file.
+fn small_batch(sources: &SourceMap) -> bool {
+    sources.len() < 64
+        && (0..sources.len())
+            .map(|i| sources.file(FileId::from_index(i as u32)).text().len())
+            .sum::<usize>()
+            < 512 * 1024
 }
 
 fn add_reports(
@@ -375,5 +392,51 @@ fn append_message(message: &mut String, part: &str) {
     if !part.is_empty() && part != message {
         message.push('\n');
         message.push_str(part);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gcsl2::MemoryHost;
+
+    #[test]
+    fn independent_programs_keep_their_own_diagnostics_across_check_batches() {
+        let current = Arc::new(());
+        let mut documents = BTreeMap::new();
+        for i in 0..72 {
+            let path = if i % 2 == 0 {
+                format!("/proj/p{i:02}/mod.gcsl")
+            } else {
+                format!("/proj/p{i:02}/script.gcsls")
+            };
+            let uri = format!("file://{path}").parse().unwrap();
+            let text = format!("result = missing{i:02}");
+            documents.insert(PathBuf::from(path), Document::new(uri, text, 1));
+        }
+        let job = Job {
+            revision: 1,
+            paths: documents.keys().cloned().collect(),
+            documents: Arc::new(documents),
+            current: Arc::downgrade(&current),
+        };
+        let reports = check(
+            Arc::new(MemoryHost::new()),
+            job,
+            None,
+            Encoding::Utf16,
+            true,
+        );
+        assert_eq!(reports.len(), 72);
+        for (i, (uri, reports)) in reports.iter().enumerate() {
+            assert!(uri.contains(&format!("/p{i:02}/")));
+            assert_eq!(reports.len(), 1, "{uri}");
+            let diagnostic = &reports[0].diagnostic;
+            assert!(
+                diagnostic.message.contains(&format!("missing{i:02}")),
+                "{diagnostic:?}"
+            );
+            assert_eq!(diagnostic.range.start.character, 9);
+        }
     }
 }

@@ -19,7 +19,8 @@
 //! The one-shot functions, such as [`check_module`](crate::check_module),
 //! are a session used once.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
@@ -30,7 +31,7 @@ use gcsl2_diagnostics::{Diagnostic, FileId, SourceMap};
 use gcsl2_engine::Jobs;
 
 use crate::files::{self, Entries, Env, Front, Phases, Source, Text};
-use crate::host::{DirEntry, Files, Options, normalize};
+use crate::host::{DirEntry, Files, Options, children, normalize};
 use crate::units::{FindModule, ReplaceStandard};
 use crate::{Analysis, CheckedFile, CheckedModule, Target, checked, load};
 
@@ -771,14 +772,8 @@ fn under<'a>(paths: &'a BTreeSet<PathBuf>, path: &'a Path) -> impl Iterator<Item
     // A path sorts before every path below it, and those below it sort
     // together, since paths are ordered by their components.
     paths
-        .range::<Path, _>(from(path))
+        .range::<Path, _>((Bound::Included(path), Bound::Unbounded))
         .take_while(move |found| found.starts_with(path))
-}
-
-/// The paths from `path` on, for a range of paths, which `path..` cannot
-/// give, since a path is unsized.
-fn from(path: &Path) -> (Bound<&Path>, Bound<&Path>) {
-    (Bound::Included(path), Bound::Unbounded)
 }
 
 /// The host a session reads through: its host's files, under the text of
@@ -839,28 +834,8 @@ impl Files for Overlay {
         let texts = self.texts.read().unwrap_or_else(PoisonError::into_inner);
         // What the texts given add: each file directly in it, and each
         // directory leading to one.
-        let mut added: Vec<DirEntry> = Vec::new();
-        let given = texts
-            .range::<Path, _>(from(path))
-            .map(|(given, _)| given)
-            .take_while(|given| given.starts_with(path));
-        for given in given {
-            let Ok(rest) = given.strip_prefix(path) else {
-                continue;
-            };
-            let mut components = rest.components();
-            let Some(first) = components.next() else {
-                continue;
-            };
-            let entry = DirEntry {
-                name: first.as_os_str().to_string_lossy().into_owned(),
-                is_dir: components.next().is_some(),
-            };
-            if !added.contains(&entry) {
-                added.push(entry);
-            }
-        }
-        if added.is_empty() {
+        let mut given = children(&texts, path).peekable();
+        if given.peek().is_none() {
             return found;
         }
         // Only a missing directory can be supplied by open buffers.
@@ -870,11 +845,21 @@ impl Files for Overlay {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(error),
         };
-        for entry in added {
-            if !entries.contains(&entry) {
-                entries.push(entry);
-            }
-        }
+        // Preserve the host's order and duplicates, then add each new
+        // file or directory once in overlay order. Index both in one
+        // pass so opening many siblings does not scan the listing per tab.
+        let mut seen: HashSet<_> = entries
+            .iter()
+            .map(|entry| (Cow::Borrowed(entry.name.as_str()), entry.is_dir))
+            .collect();
+        let added: Vec<_> = given
+            .filter(|entry| seen.insert(entry.clone()))
+            .map(|(name, is_dir)| DirEntry {
+                name: name.into_owned(),
+                is_dir,
+            })
+            .collect();
+        entries.extend(added);
         Ok(entries)
     }
 

@@ -53,6 +53,44 @@ fn parsing_follows_unsaved_directories_and_keeps_earlier_sources() {
 }
 
 #[test]
+fn unsaved_children_extend_the_listing_in_path_order_without_crossing_into_siblings() {
+    let disk = MemoryHost::new()
+        .with_file("/m/p/z.gcsl", "")
+        .with_file("/m/p/lib/a.gcsl", "")
+        .with_file("/m/p-/x.gcsl", "")
+        .with_file("/m/p.other/y.gcsl", "");
+    let mut session = Session::new(Arc::new(disk), &Options::new());
+    for file in [
+        "/m/p.other/tool.gcsl",
+        "/m/p/z.gcsl",
+        "/m/p/lib/b.gcsl",
+        "/m/p/other/a.gcsl",
+        "/m/p/other/b.gcsl",
+        "/m/p/alpha.gcsl",
+        "/m/p/lib",
+        "/m/p/β.gcsl",
+    ] {
+        session.set_text(Path::new(file), "");
+    }
+    let listing = session.overlay.read_dir(Path::new("/m/p")).unwrap();
+    let entries: Vec<_> = listing
+        .iter()
+        .map(|item| (item.name.as_str(), item.is_dir))
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            ("lib", true),
+            ("z.gcsl", false),
+            ("alpha.gcsl", false),
+            ("lib", false),
+            ("other", true),
+            ("β.gcsl", false),
+        ]
+    );
+}
+
+#[test]
 fn unsaved_files_do_not_mask_directory_errors() {
     struct Denied;
     impl Host for Denied {

@@ -16,8 +16,10 @@
 //! they are members of their directory, as `.gcsl` files are, or stand
 //! alone, as `.gcsls` scripts do: see [`Extension`].
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::ops::Bound;
 use std::path::{Component, Path, PathBuf};
 
 /// What a directory holds: one of its entries.
@@ -202,19 +204,11 @@ impl Files for MemoryHost {
         let path = normalize(path);
         let mut files = BTreeSet::new();
         let mut dirs = BTreeSet::new();
-        for file in self.files.keys() {
-            let Ok(rest) = file.strip_prefix(&path) else {
-                continue;
-            };
-            let mut components = rest.components();
-            let Some(first) = components.next() else {
-                continue;
-            };
-            let name = first.as_os_str().to_string_lossy().into_owned();
-            if components.next().is_some() {
-                dirs.insert(name);
+        for (name, is_dir) in children(&self.files, &path) {
+            if is_dir {
+                dirs.insert(name.into_owned());
             } else {
-                files.insert(name);
+                files.insert(name.into_owned());
             }
         }
         if files.is_empty() && dirs.is_empty() {
@@ -244,6 +238,24 @@ impl Files for MemoryHost {
     fn replace_standard(&self, name: &str) -> Option<PathBuf> {
         self.replacements.get(name).cloned()
     }
+}
+
+/// The direct entries implied by files below a directory. Several files
+/// may imply the same subdirectory. A path sorts before its descendants,
+/// which are contiguous because paths are ordered by component.
+pub(crate) fn children<'a, T>(
+    files: &'a BTreeMap<PathBuf, T>,
+    path: &'a Path,
+) -> impl Iterator<Item = (Cow<'a, str>, bool)> {
+    files
+        .range::<Path, _>((Bound::Included(path), Bound::Unbounded))
+        .map(|(file, _)| file)
+        .take_while(move |file| file.starts_with(path))
+        .filter_map(move |file| {
+            let mut parts = file.strip_prefix(path).ok()?.components();
+            let name = parts.next()?.as_os_str().to_string_lossy();
+            Some((name, parts.next().is_some()))
+        })
 }
 
 /// `path` with each `.` taken out, and each `..` taking out the name
