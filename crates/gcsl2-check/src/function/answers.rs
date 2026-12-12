@@ -167,16 +167,7 @@ impl Checker<'_> {
         }
         let computation = &answer.computation;
         self.note_field_links(&computation.links);
-        // An expression nested too deeply to check is reported once in a
-        // program.
-        let reported_too_deep = self.too_deep;
-        self.too_deep |= answer.too_deep.is_some();
-        for (index, diagnostic) in answer.diagnostics.iter().enumerate() {
-            if reported_too_deep && answer.too_deep == Some(index) {
-                continue;
-            }
-            self.report(diagnostic.clone());
-        }
+        self.replay_reports(&answer.diagnostics, &answer.once);
         // Resolving a field link can itself check a unit and change its
         // bindings. Always merge again in that case.
         if !same_completion

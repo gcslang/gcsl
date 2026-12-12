@@ -1637,7 +1637,13 @@ impl Checker<'_> {
         let receiver = MethodReceiver::new(payload);
         for name in names {
             if let Naming::All = naming(&receiver, &name) {
-                self.report(
+                let once = self
+                    .prelude
+                    .error
+                    .as_ref()
+                    .filter(|error| error.id() == family.id())
+                    .map(|_| crate::reports::Once::HiddenErrorMethod(member.into(), name.clone()));
+                self.diagnostics.record(
                     Diagnostic::warning(
                         format!(
                             "the field {} of `{member}` hides `{family_shown}`'s method {} after a dot",
@@ -1651,6 +1657,8 @@ impl Checker<'_> {
                         "`{family_shown}.{}(value)` calls the method",
                         name::display(&name)
                     )),
+                    self.checking_definition(),
+                    once,
                 );
             }
         }

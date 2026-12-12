@@ -2,23 +2,69 @@
 //! innermost top-level definition enter and leave the log together, even
 //! when a trial replaces several reports with a single explanation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use gcsl2_diagnostics::{Diagnostic, Span};
 
 use crate::function::DefId;
 
+/// What is reported only once in a program. Keep the key through trials
+/// and separately checked answers, without matching diagnostic wording.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Once {
+    TooDeep,
+    HiddenErrorMethod(Arc<str>, Arc<str>),
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct Report {
+    pub(crate) diagnostic: Diagnostic,
+    pub(crate) owner: Option<DefId>,
+    pub(crate) once: Option<Once>,
+}
+
+/// A definition or unit's diagnostics. Only the few that need a key
+/// carry one in the saved answer.
+#[derive(Default, Clone)]
+pub(crate) struct Saved {
+    pub(crate) diagnostics: Vec<Diagnostic>,
+    pub(crate) once: Vec<(usize, Once)>,
+}
+
+impl Saved {
+    pub(crate) fn push(&mut self, report: Report) {
+        if let Some(key) = report.once {
+            self.once.push((self.diagnostics.len(), key));
+        }
+        self.diagnostics.push(report.diagnostic);
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Reports {
-    entries: Vec<(Diagnostic, Option<DefId>)>,
+    entries: Vec<Report>,
     errors: usize,
     first_claim: HashMap<Span, usize>,
 }
 
 impl Reports {
     pub(crate) fn push(&mut self, diagnostic: Diagnostic, owner: Option<DefId>) {
+        self.record(diagnostic, owner, None);
+    }
+
+    pub(crate) fn record(
+        &mut self,
+        diagnostic: Diagnostic,
+        owner: Option<DefId>,
+        once: Option<Once>,
+    ) {
         self.errors += usize::from(diagnostic.is_error());
-        self.entries.push((diagnostic, owner));
+        self.entries.push(Report {
+            diagnostic,
+            owner,
+            once,
+        });
     }
 
     /// Several paths through a recursive group can break the same
@@ -28,9 +74,13 @@ impl Reports {
             .first_claim
             .entry(diagnostic.primary.span)
             .or_insert(self.entries.len());
-        let entry = (diagnostic, owner);
+        let entry = Report {
+            diagnostic,
+            owner,
+            once: None,
+        };
         if !self.entries[first..].contains(&entry) {
-            self.push(entry.0, entry.1);
+            self.push(entry.diagnostic, entry.owner);
         }
     }
 
@@ -43,28 +93,62 @@ impl Reports {
     }
 
     pub(crate) fn drain_from(&mut self, start: usize) -> impl Iterator<Item = Diagnostic> {
+        self.drain_reports(start).map(|entry| entry.diagnostic)
+    }
+
+    pub(crate) fn drain_reports(&mut self, start: usize) -> impl Iterator<Item = Report> {
         let removed = self.entries.drain(start..);
-        for (i, (diagnostic, _)) in removed.as_slice().iter().enumerate() {
+        for (i, entry) in removed.as_slice().iter().enumerate() {
+            let diagnostic = &entry.diagnostic;
             self.errors -= usize::from(diagnostic.is_error());
             let at = diagnostic.primary.span;
             if self.first_claim.get(&at) == Some(&(start + i)) {
                 self.first_claim.remove(&at);
             }
         }
-        removed.map(|(diagnostic, _)| diagnostic)
+        removed
     }
 
-    pub(crate) fn take(&mut self) -> Vec<(Diagnostic, Option<DefId>)> {
+    pub(crate) fn take(&mut self) -> Vec<Report> {
         self.errors = 0;
         self.first_claim.clear();
         std::mem::take(&mut self.entries)
     }
 
     pub(crate) fn finish(&mut self) -> Vec<Diagnostic> {
+        // Keep every owner's copy until the program's committed reports
+        // are in order. A discarded trial or an unused answer cannot win.
+        let mut seen = HashSet::new();
         self.take()
             .into_iter()
-            .map(|(diagnostic, _)| diagnostic)
+            .filter_map(|entry| {
+                if let Some(key) = entry.once
+                    && !seen.insert(key)
+                {
+                    return None;
+                }
+                Some(entry.diagnostic)
+            })
             .collect()
+    }
+}
+
+impl crate::Checker<'_> {
+    pub(crate) fn replay_reports(&mut self, diagnostics: &[Diagnostic], once: &[(usize, Once)]) {
+        let mut keys = once.iter().peekable();
+        for (index, diagnostic) in diagnostics.iter().enumerate() {
+            let key = keys
+                .next_if(|(at, _)| *at == index)
+                .map(|(_, key)| key.clone());
+            if matches!(key, Some(Once::TooDeep)) {
+                if self.too_deep {
+                    continue;
+                }
+                self.too_deep = true;
+            }
+            self.diagnostics
+                .record(diagnostic.clone(), self.checking_definition(), key);
+        }
     }
 }
 
@@ -101,7 +185,7 @@ mod tests {
         assert_eq!(log.error_count(), 1);
         log.push(Diagnostic::error("replacement", at), Some(DefId(3)));
         let reports = log.take();
-        assert_eq!(reports[1].1, Some(DefId(3)));
+        assert_eq!(reports[1].owner, Some(DefId(3)));
         assert_eq!(log.error_count(), 0);
     }
 }

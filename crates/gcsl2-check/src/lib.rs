@@ -1075,7 +1075,6 @@ impl Declared {
                 "where each operation of an answer's table is declared is known"
             );
         }
-        let too_deep = checker.too_deep && !self.too_deep;
         // What this computation changed of the program's bindings that
         // says how they are used, which checking the program needs.
         let flags: Vec<_> = checker
@@ -1096,16 +1095,12 @@ impl Declared {
             checked.retain(|dependency| dependency.id != *only);
         }
         let excused: Vec<Span> = checker.excused.iter().copied().collect();
-        let mut reported: Vec<Vec<Diagnostic>> = vec![Vec::new(); ids.len()];
-        let mut too_deep_at = vec![None; ids.len()];
-        for (diagnostic, reported_in) in checker.diagnostics.take() {
-            let Some(at) = ids.iter().position(|id| Some(*id) == reported_in) else {
+        let mut reported = vec![reports::Saved::default(); ids.len()];
+        for report in checker.diagnostics.take() {
+            let Some(at) = ids.iter().position(|id| Some(*id) == report.owner) else {
                 continue;
             };
-            if too_deep && diagnostic.message == TOO_DEEP {
-                too_deep_at[at] = Some(reported[at].len());
-            }
-            reported[at].push(diagnostic);
+            reported[at].push(report);
         }
         let mut mentions: Vec<((FileId, FileId), Span)> =
             std::mem::take(&mut checker.mentions).into_iter().collect();
@@ -1125,8 +1120,8 @@ impl Declared {
         let answers = ids
             .iter()
             .zip(results)
-            .zip(reported.into_iter().zip(too_deep_at))
-            .map(|((&id, (result, slot)), (diagnostics, too_deep))| {
+            .zip(reported)
+            .map(|((&id, (result, slot)), reports)| {
                 let ty = checker.defs[id.0].checked_type();
                 let lambda = ty
                     .as_ref()
@@ -1136,13 +1131,13 @@ impl Declared {
                     .map(|(slot, part)| Body { slot, part });
                 CheckedDefinition {
                     ty: ty.map(|ty| checker.def_value_ty(id, &ty)),
-                    diagnostics,
+                    diagnostics: reports.diagnostics,
                     result,
                     body,
                     computation: computation.clone(),
                     externs: checker.extern_uses_of(Some(id)),
                     reads: checker.defs[id.0].reads.clone(),
-                    too_deep,
+                    once: reports.once.into_boxed_slice(),
                     defer: ids.len() == 1
                         && self.defs[id.0]
                             .unit()
@@ -1416,7 +1411,6 @@ impl Declared {
         coercions.sort_by_key(|(_, index)| *index);
         let coercions: Vec<Ty> = coercions.into_iter().map(|(ty, _)| ty).collect();
         let operations = checker.operation_places();
-        let too_deep = checker.too_deep && !declared.too_deep;
         let flags = checker
             .scopes
             .bindings
@@ -1445,22 +1439,18 @@ impl Declared {
         // made, which can find otherwise, as when a value of the unit needs
         // itself through the definition. So the statements are checked in
         // place, where what is wrong in it is found where it is here.
-        let mut diagnostics = Vec::new();
-        let mut too_deep_at = None;
-        for (diagnostic, owner) in checker.diagnostics.take() {
-            if owner.is_some() {
+        let mut reports = reports::Saved::default();
+        for report in checker.diagnostics.take() {
+            if report.owner.is_some() {
                 return None;
             }
-            if too_deep && diagnostic.message == TOO_DEEP {
-                too_deep_at = Some(diagnostics.len());
-            }
-            diagnostics.push(diagnostic);
+            reports.push(report);
         }
         Some(CheckedUnit {
             unit,
             statement,
-            diagnostics,
-            too_deep: too_deep_at,
+            diagnostics: reports.diagnostics,
+            once: reports.once.into_boxed_slice(),
             part,
             links,
             types,
@@ -1504,9 +1494,8 @@ pub struct CheckedUnit {
     /// The problems found in its statements, in the order found, without
     /// those of the definitions they checked, which are those definitions'.
     pub diagnostics: Vec<Diagnostic>,
-    /// Which of them says that an expression is nested too deeply to check,
-    /// which a program reports once.
-    too_deep: Option<usize>,
+    /// Which of them a program reports once, by diagnostic index.
+    once: Box<[(usize, reports::Once)]>,
     /// Its code, a fragment whose root's slots are its top-level values,
     /// guards and steps; none if no slot is read.
     part: Option<Arc<gcsl2_runtime::ir::Part>>,
@@ -1808,9 +1797,8 @@ pub struct CheckedDefinition {
     /// The bindings from outside it that its body read, as
     /// `verify_reads` checks them where it is declared.
     reads: Vec<function::OuterRead>,
-    /// Which of its diagnostics says that an expression is nested too deeply
-    /// to check, which a program reports once.
-    too_deep: Option<usize>,
+    /// Which of them a program reports once, by diagnostic index.
+    once: Box<[(usize, reports::Once)]>,
     /// Whether callers can leave replay of this answer to the program.
     /// Library code, recursive groups and links that require checking
     /// another unit's statements need the surrounding checker's state.
@@ -3434,12 +3422,14 @@ impl Checker<'_> {
         if !self.too_deep {
             self.too_deep = true;
             let span = self.span(node);
-            self.report(
+            self.diagnostics.record(
                 Diagnostic::error(TOO_DEEP, span)
                     .with_primary_label("checking it would take too much of the stack")
                     .with_help(
                         "split the expression into smaller parts, as named bindings or definitions",
                     ),
+                self.checking_definition(),
+                Some(reports::Once::TooDeep),
             );
         }
         false

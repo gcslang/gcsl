@@ -1345,14 +1345,7 @@ impl Checker<'_> {
             line.first = line.first.or(taken.first);
         }
         // What it reports, and how it used the program's bindings.
-        let reported_too_deep = self.too_deep;
-        self.too_deep |= answer.too_deep.is_some();
-        for (index, diagnostic) in answer.diagnostics.iter().enumerate() {
-            if reported_too_deep && answer.too_deep == Some(index) {
-                continue;
-            }
-            self.report(diagnostic.clone());
-        }
+        self.replay_reports(&answer.diagnostics, &answer.once);
         for &(id, read, assigned, current_read) in &answer.flags {
             let info = &mut self.scopes.bindings[id.0];
             info.read |= read;

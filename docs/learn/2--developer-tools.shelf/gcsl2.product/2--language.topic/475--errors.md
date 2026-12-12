@@ -38,6 +38,10 @@ A member can also be created by throwing it, with no declaration. Declare a
 member to document it, to give it a message, or to keep an interface
 stable.
 
+If a member has a field named `message`, `err.message` reads the field.
+Use `Error.message(err)` to call the method. The checker warns once per
+member, even if you create it in several places.
+
 The language's own failures are members too. Each has a message:
 
 | Member | Thrown by | Fields |

@@ -543,10 +543,11 @@ impl Checker<'_> {
             let (_, fine, _) = self.give(param, given, &mut spreads, false, &mut state);
             ok &= fine;
         }
-        let reported: Vec<Diagnostic> = self.diagnostics.drain_from(reported).collect();
+        let reported: Vec<_> = self.diagnostics.drain_reports(reported).collect();
         self.restore(checkpoint);
-        for diagnostic in reported {
-            self.report(diagnostic);
+        for report in reported {
+            self.diagnostics
+                .record(report.diagnostic, self.checking_definition(), report.once);
         }
         let mut values = Vec::with_capacity(given_args.len());
         for (given, param) in given_args.iter().zip(&ty.params) {
@@ -617,7 +618,7 @@ impl Checker<'_> {
             let reported = self.diagnostics.len();
             let checkpoint = self.checkpoint();
             self.expr(named);
-            let reported: Vec<Diagnostic> = self.diagnostics.drain_from(reported).collect();
+            let reported: Vec<_> = self.diagnostics.drain_reports(reported).collect();
             self.restore(checkpoint);
             if reported.is_empty() {
                 self.report(
@@ -625,8 +626,9 @@ impl Checker<'_> {
                         .with_note("a property is named as it is declared, as in `#[timeout(30)]`, or read from a directory an import bound, as in `#[jig.timeout(30)]`"),
                 );
             }
-            for diagnostic in reported {
-                self.report(diagnostic);
+            for report in reported {
+                self.diagnostics
+                    .record(report.diagnostic, self.checking_definition(), report.once);
             }
             return None;
         };

@@ -210,6 +210,22 @@ impl Error for Error::Bad {}
 }
 
 #[test]
+fn a_hidden_error_method_is_reported_once_per_member_across_definitions() {
+    let (_, rendered) = warned(
+        r#"fn a() { Error::Config{ message = "a" } }
+fn b() { Error::Config{ message = "b" } }
+[a(), b(), Error::Config{ message = "c" }, Error::Other{ message = "d" }]"#,
+    );
+    let warnings: Vec<_> = rendered
+        .lines()
+        .filter(|line| line.starts_with("warning:"))
+        .collect();
+    assert_eq!(warnings.len(), 2, "{rendered}");
+    assert!(warnings[0].contains("Error::Config"), "{rendered}");
+    assert!(warnings[1].contains("Error::Other"), "{rendered}");
+}
+
+#[test]
 fn static_members_and_methods_share_one_set_of_names() {
     insta::assert_snapshot!(failure(
         "type D = trait { fn twice(): Int { 2 } }
