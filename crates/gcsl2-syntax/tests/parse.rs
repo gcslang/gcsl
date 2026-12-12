@@ -405,6 +405,36 @@ fn a_dot_ending_a_line_is_a_field_access_without_a_name() {
 }
 
 #[test]
+fn spacing_fixes_only_offer_assignments_where_they_parse() {
+    for (text, expected) in [
+        ("x+=1", &["x += 1", "x+ = 1"][..]),
+        ("if-= 2", &["`if` -= 2", "if- = 2"]),
+        ("let x+=1", &["let x+ = 1"]),
+        ("mut x-=1", &["mut x- = 1"]),
+        ("let mut x+=1", &["let mut x+ = 1"]),
+        ("dev.field+=1", &["dev.field+ = 1"]),
+    ] {
+        let parse = parse_text(text);
+        let [diagnostic] = parse.diagnostics() else {
+            panic!("{text:?}: {:?}", parse.diagnostics());
+        };
+        assert_eq!(diagnostic.suggestions.len(), expected.len(), "{text}");
+        for (suggestion, expected) in diagnostic.suggestions.iter().zip(expected) {
+            let [edit] = suggestion.edits.as_slice() else {
+                panic!("{text:?}: {suggestion:?}");
+            };
+            let mut result = text.to_owned();
+            result.replace_range(
+                std::ops::Range::<usize>::from(edit.span.range),
+                &edit.replacement,
+            );
+            assert_eq!(result, *expected);
+            assert!(parse_text(&result).diagnostics().is_empty(), "{result}");
+        }
+    }
+}
+
+#[test]
 fn the_fix_for_a_dot_ending_a_line_moves_it_down() {
     use gcsl2_diagnostics::Applicability;
     for (text, fixed) in [

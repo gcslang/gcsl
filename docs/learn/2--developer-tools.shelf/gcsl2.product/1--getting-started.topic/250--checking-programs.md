@@ -83,6 +83,10 @@ resolves imports from local files and stops after checking.
    remove it. When the edit would delete a comment, the warning stays
    and you can decide where to keep the comment before editing by hand.
 
+   For `x+=1`, the editor offers `x += 1` to change `x` or `x+ = 1` to
+   declare `x+`. After `let` or `mut`, or on a dotted declaration, only
+   the declaration fits.
+
 5. Use the editor's project symbol picker to find declarations by name
    across modules you have opened. Search includes unopened files in
    those modules and uses any unsaved edits. It also includes individual

@@ -133,6 +133,8 @@ fn default_fixes_leave_comments_in_standalone_and_chained_defaults() {
 #[test]
 fn applying_a_quick_fix_keeps_the_rest_of_the_source_and_checks() {
     for (text, expected) in [
+        (r#""😀\{{42}""#, r#""😀\\{{{42}""#),
+        (r#""{42}\}😀""#, r#""{42}\\}}😀""#),
         (
             "let `if` = 2\nlet x = 5\nx-if",
             "let `if` = 2\nlet x = 5\nx - `if`",

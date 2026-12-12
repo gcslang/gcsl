@@ -1138,7 +1138,8 @@ impl Parser<'_> {
             plain = false;
             self.bump();
         }
-        if self.current().is_name() && self.dotted_declaration_follows(0) {
+        let dotted = self.current().is_name() && self.dotted_declaration_follows(0);
+        if dotted {
             self.dotted_prefix();
         }
         let name = self.current_range();
@@ -1169,7 +1170,7 @@ impl Parser<'_> {
 
         let depth = if self.current() == SyntaxKind::Eq {
             let eq = self.current_range();
-            if !self.glued_to_name(name, eq) {
+            if !self.glued_to_name(name, eq, plain && !dotted) {
                 self.check_spacing(eq);
             }
             self.bump();
@@ -1437,7 +1438,7 @@ impl Parser<'_> {
     /// Reports `x+= 1`, which reads as the name `x+` followed by `=`, if the
     /// name at `name` ends in `+` or `-` and runs straight into the `=` at
     /// `eq`. Returns whether it did.
-    fn glued_to_name(&mut self, name: TextRange, eq: TextRange) -> bool {
+    fn glued_to_name(&mut self, name: TextRange, eq: TextRange, can_assign: bool) -> bool {
         let text = &self.text[name];
         let Some(operator) = text.chars().last().filter(|c| matches!(c, '+' | '-')) else {
             return false;
@@ -1459,17 +1460,22 @@ impl Parser<'_> {
             " "
         };
         self.report_with(|_| {
-            Diagnostic::error(
+            let mut diagnostic = Diagnostic::error(
                 format!("`{text}=` reads as the name `{text}` followed by `=`"),
                 span,
             )
-            .with_note("names can contain `-` and `+`, so `=` needs a space before it")
-            .with_possible_suggestion(
-                format!("to change `{stem}`, write `{operator}=` after a space"),
-                span,
-                format!("{stem} {operator}={space}"),
-            )
-            .with_possible_suggestion(
+            .with_note("names can contain `-` and `+`, so `=` needs a space before it");
+            // A declaration with `let`, `mut` or a dotted path cannot
+            // become an assignment by adding spaces. A name such as
+            // `if+` can, but its stem is a keyword on its own.
+            if can_assign {
+                diagnostic = diagnostic.with_possible_suggestion(
+                    format!("to change `{stem}`, write `{operator}=` after a space"),
+                    span,
+                    format!("{} {operator}={space}", crate::name::display(stem)),
+                );
+            }
+            diagnostic.with_possible_suggestion(
                 format!("to declare `{text}`, add the spaces"),
                 span,
                 format!("{text} ={space}"),

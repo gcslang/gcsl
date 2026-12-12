@@ -70,16 +70,22 @@ pub fn check_text(text: &str) -> Vec<LiteralError> {
                     }
                     _ => {
                         let end = next_at + next.len_utf8();
+                        // Doubling the backslash alone would leave a bare
+                        // brace, possibly starting an interpolation.
+                        let (message, replacement) = if matches!(next, '{' | '}') {
+                            (
+                                "to write both characters literally, double them",
+                                format!("\\\\{next}{next}"),
+                            )
+                        } else {
+                            ("to write a backslash, double it", format!("\\\\{next}"))
+                        };
                         errors.push(
                             LiteralError::new(at, end, format!("`\\{next}` is not an escape"))
                                 .with_help(
                                     "the escapes are `\\n`, `\\r`, `\\t`, `\\\\`, `\\\"` and `\\u{…}`",
                                 )
-                                .with_fix(
-                                    "to write a backslash, double it",
-                                    format!("\\\\{next}"),
-                                    false,
-                                ),
+                                .with_fix(message, replacement, false),
                         );
                     }
                 }
@@ -345,6 +351,18 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn a_literal_backslash_fix_keeps_the_character_after_it() {
+        for text in [r"\{", r"\}", r"\q", r"\😀"] {
+            let [error] = &check_text(text)[..] else {
+                panic!("expected one unknown escape for {text:?}");
+            };
+            let fixed = &error.fix.as_ref().unwrap().replacement;
+            assert!(check_text(fixed).is_empty(), "{fixed}");
+            assert_eq!(cooked(fixed), text);
+        }
     }
 
     #[test]
