@@ -473,12 +473,30 @@ impl Analysis {
     /// places: see [`Cold`]. Empty if there are none, so that a rename
     /// that follows the links reaches every use of the field.
     pub fn cold_places(&self, field: SymbolId) -> Vec<&ColdPlace> {
-        let mut fields = self.linked_fields(field);
-        fields.push(field);
-        self.cold
-            .iter()
-            .filter(|place| fields.contains(&place.field))
-            .collect()
+        // Both lists are in symbol order. Skip gaps without searching the
+        // whole group for every place or copying its members first.
+        let fields = self
+            .linked
+            .get(&field)
+            .map_or(std::slice::from_ref(&field), |&group| {
+                self.groups[group].as_slice()
+            });
+        let mut places = self.cold.as_slice();
+        let mut found = Vec::new();
+        for &member in fields {
+            if places.is_empty() {
+                break;
+            }
+            let start = places.partition_point(|place| place.field < member);
+            places = &places[start..];
+            while let Some((first, rest)) = places.split_first()
+                && first.field == member
+            {
+                found.push(first);
+                places = rest;
+            }
+        }
+        found
     }
 
     /// The type of the expression at exactly `span`, or of the binding or

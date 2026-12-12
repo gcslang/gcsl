@@ -1874,6 +1874,40 @@ fn a_declaration_in_a_file_with_no_expression_types_has_its_type() {
 }
 
 #[test]
+fn cold_places_follow_linked_fields_in_order_and_skip_unrelated_fields() {
+    let a = one("fn keyOf(item: { key: Int }): Int { item.key }
+alpha = { key = 1 }
+other = { key = 2 }
+beta = { key = 3 }
+total = keyOf(alpha) + keyOf(beta)
+forgotten: Any = alpha
+");
+    let parameter = a.symbol(MOD, "item: { key", "key");
+    let alpha = a.symbol(MOD, "alpha = { key", "key");
+    let beta = a.symbol(MOD, "beta = { key", "key");
+    let other = a.symbol(MOD, "other = { key", "key");
+    for key in [alpha, beta, parameter] {
+        let places: Vec<_> = a
+            .analysis
+            .cold_places(key)
+            .into_iter()
+            .map(|place| (place.field, place.kind))
+            .collect();
+        assert_eq!(
+            places,
+            [
+                (alpha, gcsl2::Cold::LeavesModule),
+                (alpha, gcsl2::Cold::Any),
+                (beta, gcsl2::Cold::LeavesModule),
+            ]
+        );
+    }
+    let places = a.analysis.cold_places(other);
+    assert_eq!(places.len(), 1);
+    assert_eq!(places[0].field, other);
+}
+
+#[test]
 fn fields_given_a_type_are_linked_to_its_fields() {
     let a = one("fn show(p: { name: String }): String { p.name }
 type Package = { name: String }
