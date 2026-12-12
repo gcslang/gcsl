@@ -1727,13 +1727,13 @@ enum Part<'a> {
 /// indexing, remember each part by its address in the borrowed graph.
 /// A shared subtree can have exponentially many paths to the same field.
 #[derive(Default)]
-struct Visits {
+pub(crate) struct Visits {
     visits: usize,
     seen: Option<HashSet<*const Ty>>,
 }
 
 impl Visits {
-    fn repeated(&mut self, ty: &Ty) -> bool {
+    pub(crate) fn repeated(&mut self, ty: &Ty) -> bool {
         self.visits += 1;
         self.visits > 32
             && matches!(

@@ -36,7 +36,7 @@ use gcsl2_syntax::name;
 use crate::block::{BindingId, BindingInfo};
 use crate::expr::quoted;
 use crate::suggest::similar;
-use crate::ty::{DeclId, DefKind, FnTy, NamedTy, Role, TypeDef, TypeVar};
+use crate::ty::{DeclId, DefKind, FnTy, NamedTy, Role, TypeDef, TypeVar, Visits};
 use crate::{Checker, Ty, Typed};
 
 /// What a binding that names a type names.
@@ -2054,12 +2054,23 @@ fn holds_param(ty: &Ty, params: &[Arc<crate::ty::TypeVar>]) -> bool {
 /// without looking into what any means, until it gives `true`; then
 /// gives `true`.
 fn each_named(ty: &Ty, found: &mut dyn FnMut(&Arc<crate::NamedTy>) -> bool) -> bool {
+    each_named_in(ty, found, &mut Visits::default())
+}
+
+fn each_named_in(
+    ty: &Ty,
+    found: &mut dyn FnMut(&Arc<crate::NamedTy>) -> bool,
+    visits: &mut Visits,
+) -> bool {
+    if visits.repeated(ty) {
+        return false;
+    }
     if let Ty::Named(named) = ty
         && found(named)
     {
         return true;
     }
-    let mut each = |ty: &Ty| each_named(ty, found);
+    let mut each = |ty: &Ty| each_named_in(ty, found, visits);
     match ty {
         Ty::Named(named) => named.args.iter().any(each),
         Ty::List(element) | Ty::Type(element) | Ty::Exact(element) => each(element),
@@ -2108,7 +2119,22 @@ impl References {
 }
 
 fn reaches(ty: &Ty, id: &DeclId, path: &mut Vec<DeclId>, references: &mut References) -> bool {
-    let mut each = |ty: &Ty| reaches(ty, id, path, references);
+    // A declaration's inferred meaning can share the same subtree
+    // through many fields. Only keep its addresses while it is borrowed.
+    reaches_in(ty, id, path, references, &mut Visits::default())
+}
+
+fn reaches_in(
+    ty: &Ty,
+    id: &DeclId,
+    path: &mut Vec<DeclId>,
+    references: &mut References,
+    visits: &mut Visits,
+) -> bool {
+    if visits.repeated(ty) {
+        return false;
+    }
+    let mut each = |ty: &Ty| reaches_in(ty, id, path, references, visits);
     match ty {
         Ty::Named(named) => {
             if named.def.id() == id {

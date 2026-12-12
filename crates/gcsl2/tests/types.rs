@@ -160,6 +160,15 @@ fn an_alias_preserves_a_named_type_inside_a_shared_record() {
 }
 
 #[test]
+fn a_declaration_operand_can_revisit_a_shared_type_before_validation() {
+    let mut text = shared_record("type Key = distinct Int\nfn make() {\nlet v0 = Key{ 7 }\n");
+    text.push_str(
+        "v12 }\ntype Graph = typeof make()\ntype Seen = typeof Graph\nSeen == typeof Graph",
+    );
+    assert_eq!(value(&text), "true");
+}
+
+#[test]
 fn inference_through_recursive_aliases_stops_at_a_repeated_pair() {
     let read = "type Node<T> = { value: T; next: Node<T>? }
 fn read<T>(n: Node<T>): T { n.value }
