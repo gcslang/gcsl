@@ -28,7 +28,7 @@ use gcsl2_diagnostics::{Diagnostic, Span};
 use gcsl2_runtime::ir::{ContainsKind, NodeId, NodeKind, TypeTest};
 use gcsl2_runtime::{Int, Sequence, Value};
 
-use crate::ty::{DeclId, FnTy, SharedType};
+use crate::ty::{DeclId, FnTy, Literal, SharedType, replaced_by_rests};
 use crate::{Checker, SlotAt, Ty};
 
 /// How a test of a value's type is made.
@@ -188,7 +188,8 @@ impl Checker<'_> {
     /// type `scrutinee` can be, because only the types of a list's items or
     /// a callable's parameters differ. Returns whether it did.
     pub(crate) fn report_indistinct(&mut self, scrutinee: &Ty, pattern: &Ty, span: Span) -> bool {
-        if let Some(var) = Pattern::of(pattern).parameter {
+        let test = Pattern::of(pattern);
+        if let Some(var) = test.parameter {
             self.report(
                 Diagnostic::error(
                     format!(
@@ -205,6 +206,18 @@ impl Checker<'_> {
             );
             return true;
         }
+        // TestType checks every list item and other field. A static
+        // guard instead descends through just tuple items and listed
+        // fields. Check that their shallow tests can decide the answer.
+        self.report_shallow(
+            scrutinee,
+            pattern,
+            span,
+            test.inside && test.shallow && !test.runtime,
+        )
+    }
+
+    fn report_shallow(&mut self, scrutinee: &Ty, pattern: &Ty, span: Span, nested: bool) -> bool {
         // A type for other fields would have to compute every field.
         let parts = pattern.test_members();
         let rests = parts.iter().any(|part| {
@@ -224,9 +237,21 @@ impl Checker<'_> {
             );
             return true;
         }
+        // Structural tests look through marks. Derive the plain source
+        // once, and only when the pattern needs it.
+        let plain = std::cell::OnceCell::new();
+        let source = || plain.get_or_init(|| scrutinee.operational());
         for part in parts.iter() {
+            if nested && matches!(part, Ty::Object(_) | Ty::Tuple(_)) {
+                for member in source().test_members().iter() {
+                    if !member.fits(part) && self.report_inside(member, part, span) {
+                        return true;
+                    }
+                }
+                continue;
+            }
             if let Ty::Function(function) = part {
-                if self.report_undecided_callable(scrutinee, function, span) {
+                if self.report_undecided_callable(source(), function, span) {
                     return true;
                 }
                 continue;
@@ -237,11 +262,11 @@ impl Checker<'_> {
             if **element == Ty::Any {
                 continue;
             }
-            let members = scrutinee.test_members();
+            let members = source().test_members();
+            // A tuple with disjoint items still passes the shallow
+            // list test, which only asks whether the value is a list.
             let confused = members.iter().find(|member| {
-                matches!(member, Ty::List(_) | Ty::Tuple(_) | Ty::Any)
-                    && !member.fits(part)
-                    && member.intersect(part) != Ty::Never
+                matches!(member, Ty::List(_) | Ty::Tuple(_) | Ty::Any) && !member.fits(part)
             });
             if let Some(confused) = confused {
                 self.report(
@@ -259,6 +284,56 @@ impl Checker<'_> {
             }
         }
         false
+    }
+
+    /// Match fields within one alternative at a time. When the tag or
+    /// tuple length already rules this alternative out, its other fields
+    /// cannot make the test ambiguous.
+    fn report_inside(&mut self, source: &Ty, target: &Ty, span: Span) -> bool {
+        let mut checks = Vec::new();
+        match target {
+            Ty::Tuple(items) => match source {
+                Ty::Tuple(given) if given.len() == items.len() => {
+                    checks.extend(given.iter().cloned().zip(items.iter()));
+                }
+                Ty::List(item) => checks.extend(items.iter().map(|ty| ((**item).clone(), ty))),
+                Ty::Any => checks.extend(items.iter().map(|ty| (Ty::Any, ty))),
+                _ => return false,
+            },
+            Ty::Object(row) => {
+                let actual = match source {
+                    Ty::Object(row) => Some(row),
+                    Ty::Any => None,
+                    _ => return false,
+                };
+                for (name, ty) in row.fields() {
+                    let field = actual.and_then(|a| {
+                        a.lookup(name).or_else(|| {
+                            replaced_by_rests(
+                                a.rests(),
+                                &Ty::Literal(Literal::String(name.clone())),
+                            )
+                        })
+                    });
+                    checks.push((field.unwrap_or(Ty::Any), ty));
+                }
+                for (key, ty) in row.keyed_fields() {
+                    let field = actual.and_then(|a| {
+                        a.keyed_field(key)
+                            .cloned()
+                            .or_else(|| replaced_by_rests(a.rests(), key))
+                    });
+                    checks.push((field.unwrap_or(Ty::Any), ty));
+                }
+            }
+            _ => return false,
+        }
+        if checks.iter().any(|(a, b)| rules_out(a, b)) {
+            return false;
+        }
+        checks
+            .into_iter()
+            .any(|(a, b)| self.report_shallow(&a, b, span, true))
     }
 
     /// Reports, if a test against the callable type `pattern` cannot be
@@ -324,6 +399,29 @@ impl Checker<'_> {
     }
 }
 
+/// Only use distinctions made by the test itself. In particular, a
+/// mismatch between the types of two lists' items proves nothing here.
+fn rules_out(source: &Ty, target: &Ty) -> bool {
+    fn scalar(ty: &Ty) -> bool {
+        matches!(
+            ty,
+            Ty::Literal(_)
+                | Ty::Int
+                | Ty::Bool
+                | Ty::Float
+                | Ty::None
+                | Ty::String
+                | Ty::Bytes
+                | Ty::Range
+        )
+    }
+    match (source.unfold(), target.unfold()) {
+        (Ty::Tuple(a), Ty::Tuple(b)) => a.len() != b.len(),
+        (a, b) if scalar(a) && scalar(b) => !a.fits(b) && !b.fits(a),
+        _ => false,
+    }
+}
+
 /// What it takes to test a value against a written type. Inspect the same
 /// listed fields and tuple items as the test itself. A marked value can
 /// be recognised by its mark alone, except when the recursive test needs
@@ -331,6 +429,7 @@ impl Checker<'_> {
 #[derive(Default)]
 struct Pattern {
     inside: bool,
+    shallow: bool,
     runtime: bool,
     parameter: Option<Arc<str>>,
 }
@@ -390,6 +489,8 @@ impl Inspect {
                 });
             }
             Ty::Var(var) if !marked => self.pattern.parameter = Some(var.name.clone()),
+            Ty::List(element) if !marked && **element != Ty::Any => self.pattern.shallow = true,
+            Ty::Function(_) if !marked => self.pattern.shallow = true,
             Ty::Union(members) | Ty::Tuple(members) => {
                 self.pattern.inside |= !marked && matches!(ty, Ty::Tuple(_));
                 for member in members.iter() {
@@ -397,6 +498,7 @@ impl Inspect {
                 }
             }
             Ty::Object(object) => {
+                self.pattern.shallow |= !marked && !object.rests().is_empty();
                 self.pattern.inside |=
                     !marked && (!object.fields().is_empty() || !object.keyed_fields().is_empty());
                 for field in object

@@ -376,6 +376,12 @@ The types of a list's items can't be tested: the list would have to be
 computed in full. A test that only they could decide, such as telling a
 `List<Int>` from a `List<String>`, is an error.
 
+The same rule applies to a list inside a tuple or an object. For example,
+if `x` has type `Any`, testing it against `{ items: List<String> }` would
+require checking every item. Test against `{ items: List<Any> }` first,
+then check the items you use. A different tuple length or a field such as
+`tag` with a different literal value can rule out an alternative on its own.
+
 A test against a callable type looks at how the callable is called: how
 many parameters it has, which have defaults, which one collects the rest,
 which take a callable it can store, and whether it is ordered. It can't

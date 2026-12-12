@@ -1357,6 +1357,73 @@ fn types_that_refer_to_themselves_are_compared_as_values() {
 }
 
 #[test]
+fn static_guards_check_ambiguous_item_types_inside_records_and_tuples() {
+    for source in [
+        r#"type Row = { items: List<String> }
+let row: Any = { items = [1] }
+if row is Row { row.items[0] + "!" } else { "no" }"#,
+        "type Row = { [1]: List<String> }\nlet x: Any = { [1] = [1] }\nmatch x { Row => true; else => false }",
+        "type Pair = [Int, List<String>]\nlet x: Any = [1, [1]]\nx is Pair",
+        "type Box = distinct { items: List<Int> }\ntype Row = { items: List<String> }\nBox{ items = [1] } is Row",
+        "type Box = distinct List<Int>\nBox{ [1] } is List<String>",
+        "let xs: [Int] = [1]\nif xs is List<String> { xs[0] + \"!\" } else { \"no\" }",
+    ] {
+        let message = failure(source);
+        assert!(
+            message.contains("cannot be told apart from other lists"),
+            "{source}\n{message}"
+        );
+    }
+    let message = failure(
+        r#"type Row = { callback: (Int): Int }
+fn bad(_n: String): String { "oops" }
+let x: Any = { callback = bad }
+if x is Row { x.callback(1) + 1 } else { 2 }"#,
+    );
+    assert!(
+        message.contains("cannot be decided while the program runs"),
+        "{message}"
+    );
+}
+
+#[test]
+fn shallow_guards_keep_decidable_alternatives_and_laziness() {
+    values(&[
+        (
+            r#"type Target = { tag: "ok"; xs: List<Int> }
+type Other = { tag: "other"; xs: List<String> }
+fn check(x: Target | Other) { x is Target }
+[check({ tag = "ok"; xs = [1] }), check({ tag = "other"; xs = ["x"] })]"#,
+            "[true, false]",
+        ),
+        (
+            "type A = [Int, List<String>]\ntype B = [Int, List<Int>, Int]\nfn check(x: A | B) { x is A }\ncheck([1, [2], 3])",
+            "false",
+        ),
+        (
+            "type A = { [1]: 0; xs: List<String> }\ntype B = { [1]: 1; xs: List<Int> }\nfn check(x: A | B) { x is A }\ncheck({ [1] = 1; xs = [2] })",
+            "false",
+        ),
+        (
+            "type A = { xs: List<Any> }\nlet x: Any = { xs = [abort \"late\"] }\nx is A",
+            "true",
+        ),
+        (
+            "type A = { xs: List<Int> }\nlet x: A = { xs = [abort \"late\"] }\nx is A",
+            "true",
+        ),
+        (
+            "type Mark = distinct { xs: List<Int> }\nlet x: Any = Mark{ xs = abort \"late\" }\nx is Mark",
+            "true",
+        ),
+        (
+            "type A = { xs: List<Int> }\nfn check(x: Any, t: Type) { x is t }\ncheck({ xs = [\"x\"] }, A)",
+            "false",
+        ),
+    ]);
+}
+
+#[test]
 fn type_tests_inspect_the_listed_keys_even_without_named_fields() {
     values(&[
         ("{} is { [1]: Int }", "false"),
