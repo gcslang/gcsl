@@ -852,8 +852,7 @@ pub struct ObjectTy {
     definitions: Vec<(Arc<str>, Ty)>,
     /// Where its fields were written, if a checker that records facts made
     /// it.
-    origins: Option<Origins>,
-    origin_index: NameIndex,
+    origins: Option<IndexedOrigins>,
 }
 
 /// Wide records are often queried once for every name, for example to
@@ -861,7 +860,7 @@ pub struct ObjectTy {
 /// lazily without changing declaration order or copying names. Use a
 /// separate index for origins, which may be absent, reordered or retained
 /// for fields a narrowed type no longer has.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct NameIndex(Option<Arc<OnceLock<Box<[usize]>>>>);
 
 impl NameIndex {
@@ -896,6 +895,21 @@ impl NameIndex {
 /// the type no longer lists, which nothing reads.
 pub type Origins = Arc<[(Arc<str>, Arc<[crate::facts::SymbolKey]>)]>;
 
+/// Keep the lazy index with the places it describes. A spread can look
+/// up each field in turn without retaining the entire object type.
+#[derive(Clone)]
+pub(crate) struct IndexedOrigins {
+    fields: Origins,
+    index: NameIndex,
+}
+
+impl IndexedOrigins {
+    pub(crate) fn get(&self, name: &str) -> Option<&Arc<[crate::facts::SymbolKey]>> {
+        let i = self.index.position(&self.fields, name)?;
+        Some(&self.fields[i].1)
+    }
+}
+
 impl PartialEq for ObjectTy {
     fn eq(&self, other: &Self) -> bool {
         self.fields == other.fields
@@ -921,16 +935,6 @@ impl fmt::Debug for ObjectTy {
         }
         debug.finish()
     }
-}
-
-/// Where the field `name` was written, as `origins` says.
-pub(crate) fn origins_of<'a>(
-    origins: &'a Origins,
-    name: &str,
-) -> Option<&'a Arc<[crate::facts::SymbolKey]>> {
-    origins
-        .iter()
-        .find_map(|(field, places)| (**field == *name).then_some(places))
 }
 
 /// For each field in order of first appearance, all the places it
@@ -1008,7 +1012,6 @@ impl ObjectTy {
             rests,
             definitions: Vec::new(),
             origins: None,
-            origin_index: NameIndex::default(),
         }
     }
 
@@ -1023,7 +1026,6 @@ impl ObjectTy {
             rests: self.rests.clone(),
             definitions: self.definitions.clone(),
             origins: self.origins.clone(),
-            origin_index: self.origin_index.clone(),
         }
     }
 
@@ -1049,14 +1051,16 @@ impl ObjectTy {
 
     /// Where its fields were written, if that is known.
     pub fn origins(&self) -> Option<&Origins> {
-        self.origins.as_ref()
+        self.origins.as_ref().map(|origins| &origins.fields)
+    }
+
+    pub(crate) fn indexed_origins(&self) -> Option<IndexedOrigins> {
+        self.origins.clone()
     }
 
     /// Where its field `name` was written, if that is known.
     pub fn field_origins(&self, name: &str) -> Option<&Arc<[crate::facts::SymbolKey]>> {
-        let origins = self.origins.as_ref()?;
-        let i = self.origin_index.position(origins, name)?;
-        Some(&origins[i].1)
+        self.origins.as_ref()?.get(name)
     }
 
     /// This type, with `origins` for where its fields were written.
@@ -1066,8 +1070,10 @@ impl ObjectTy {
     }
 
     fn set_origins(&mut self, origins: Option<Origins>) {
-        self.origin_index = NameIndex::new(origins.as_ref().map_or(0, |fields| fields.len()));
-        self.origins = origins;
+        self.origins = origins.map(|fields| IndexedOrigins {
+            index: NameIndex::new(fields.len()),
+            fields,
+        });
     }
 
     /// This type, made from `from`, with its origins and the definitions
@@ -1076,10 +1082,10 @@ impl ObjectTy {
         if self.definitions.is_empty() {
             self.definitions.clone_from(&from.definitions);
         }
-        match &from.origins {
-            None => self,
-            Some(origins) => self.with_origins(Some(origins.clone())),
+        if from.origins.is_some() {
+            self.origins.clone_from(&from.origins);
         }
+        self
     }
 
     /// Whether an object of this type can have the field named `name`: it
@@ -1667,7 +1673,6 @@ impl Ty {
                 };
                 Ty::Object(Arc::new(ObjectTy {
                     field_index: object.field_index.clone(),
-                    origin_index: object.origin_index.clone(),
                     fields: object
                         .fields
                         .iter()
@@ -2038,8 +2043,7 @@ impl Ty {
                         (key.clone(), ty)
                     })
                     .collect();
-                let origins =
-                    merge_origins(objects.iter().filter_map(|object| object.origins.as_ref()));
+                let origins = merge_origins(objects.iter().filter_map(|object| object.origins()));
                 // The definitions every object holds, of the same type.
                 let definitions = first
                     .definitions
@@ -2658,7 +2662,7 @@ pub(crate) fn replaced_by_rests(rests: &[(Ty, Ty)], key: &Ty) -> Option<Ty> {
 /// of `given` were written: where `given`'s were, for those it lists, and
 /// otherwise where `base`'s were.
 fn spread_origins(base: &ObjectTy, given: &ObjectTy) -> Option<Origins> {
-    match (&base.origins, &given.origins) {
+    match (base.origins(), given.origins()) {
         (None, None) => None,
         (Some(base_origins), _) if given.fields.is_empty() => Some(base_origins.clone()),
         (None, Some(given_origins)) => Some(given_origins.clone()),
@@ -3242,7 +3246,9 @@ mod tests {
                     assert_eq!(object.field(&name), first);
                     assert_eq!(
                         object.field_origins(&name),
-                        object.origins().and_then(|all| origins_of(all, &name))
+                        object.origins().and_then(|all| all
+                            .iter()
+                            .find_map(|(field, places)| (&**field == name).then_some(places)))
                     );
                 }
             };

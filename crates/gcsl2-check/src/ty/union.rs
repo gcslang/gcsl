@@ -386,7 +386,7 @@ impl RecordIndex {
         for (position, &dropped) in absorbed.iter().enumerate() {
             let member = &members[position].1;
             let Ty::Object(object) = member else { continue };
-            let Some(origins) = &object.origins else {
+            let Some(origins) = object.origins() else {
                 continue;
             };
             if !dropped {
@@ -405,7 +405,7 @@ impl RecordIndex {
             let Ty::Object(holder) = &mut members[i].1 else {
                 unreachable!()
             };
-            let origins = merge_origins(holder.origins.iter().chain(&sources));
+            let origins = merge_origins(holder.origins().into_iter().chain(&sources));
             Arc::make_mut(holder).set_origins(origins);
         }
         let mut absorbed = absorbed.into_iter();
@@ -468,7 +468,7 @@ fn join_payloads(a: &Ty, b: &Ty) -> Ty {
                     })
                     .collect(),
             )
-            .with_origins(merge_origins(a.origins.iter().chain(&b.origins))),
+            .with_origins(merge_origins(a.origins().into_iter().chain(b.origins()))),
         )),
         _ => Ty::union([a.clone(), b.clone()]),
     }

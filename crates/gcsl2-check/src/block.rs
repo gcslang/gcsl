@@ -184,7 +184,7 @@ struct SpreadEntry {
     /// field through, as in `base` or `config.defaults`.
     reference: Option<String>,
     /// Where the spread object's fields were written, if that is known.
-    origins: Option<crate::ty::Origins>,
+    origins: Option<crate::ty::IndexedOrigins>,
 }
 
 /// A block's names and fields. A definition enters the enclosing scopes
@@ -805,9 +805,8 @@ impl Checker<'_> {
     ) -> Option<crate::ty::Origins> {
         self.recorder.as_ref()?;
         let scope = self.scopes.scopes.get(scope)?;
-        let spread_origins = |spread: &SpreadEntry, name: &str| {
-            crate::ty::origins_of(spread.origins.as_ref()?, name).cloned()
-        };
+        let spread_origins =
+            |spread: &SpreadEntry, name: &str| spread.origins.as_ref()?.get(name).cloned();
         let origins: Vec<(Arc<str>, Arc<[crate::facts::SymbolKey]>)> = listed
             .iter()
             .filter_map(|(name, _)| {
@@ -2475,7 +2474,7 @@ impl Checker<'_> {
             slot,
             span,
             reference,
-            origins: object_ty.origins().cloned(),
+            origins: object_ty.indexed_origins(),
         });
 
         // It copies the definitions of other kinds the object holds, each in
@@ -2796,7 +2795,7 @@ impl Checker<'_> {
                     object.fields().to_vec(),
                     object.keyed_fields().to_vec(),
                     object.rests().to_vec(),
-                    object.origins().cloned(),
+                    object.indexed_origins(),
                 ),
                 _ => return false,
             },
@@ -3377,7 +3376,7 @@ struct OpenFields {
     rests: Vec<(Ty, Ty)>,
     /// Where the fields it is known to have were written, if that is
     /// known.
-    origins: Option<crate::ty::Origins>,
+    origins: Option<crate::ty::IndexedOrigins>,
 }
 
 /// What a spread of a value that may be `none` or a list adds the fields

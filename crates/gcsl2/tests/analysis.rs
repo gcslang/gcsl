@@ -1874,6 +1874,31 @@ fn a_declaration_in_a_file_with_no_expression_types_has_its_type() {
 }
 
 #[test]
+fn wide_spreads_follow_the_last_source_and_local_overrides() {
+    let fields = (0..64)
+        .map(|i| format!("v{i} = {i}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let a = one(&format!(
+        "base = {{ {fields} }}
+later = {{ v32 = 100; v63 = 200 }}
+copy = {{ ...base; ...later; v32 = 300 }}
+result = copy.v31 + copy.v32 + copy.v63
+"
+    ));
+    for (name, declaration) in [
+        ("v31", "v31 = 31"),
+        ("v32", "v32 = 300"),
+        ("v63", "v63 = 200"),
+    ] {
+        assert_eq!(
+            a.symbol(MOD, &format!("copy.{name}"), name),
+            a.symbol(MOD, declaration, name),
+        );
+    }
+}
+
+#[test]
 fn cold_places_follow_linked_fields_in_order_and_skip_unrelated_fields() {
     let a = one("fn keyOf(item: { key: Int }): Int { item.key }
 alpha = { key = 1 }
