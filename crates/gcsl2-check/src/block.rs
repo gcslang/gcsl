@@ -3345,7 +3345,7 @@ impl Checker<'_> {
                     diagnostic = diagnostic.with_possible_suggestion(
                         format!("a binding with a similar name exists: {}", quoted(similar)),
                         span,
-                        name::display(similar),
+                        name::display_binding(similar, name::BindingSite::Expression),
                     );
                     typo = Some(similar.to_owned());
                 }

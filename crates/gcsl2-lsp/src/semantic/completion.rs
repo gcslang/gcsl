@@ -2,6 +2,7 @@
 
 use gcsl2::diagnostics::TextRange;
 use gcsl2::{Candidate, Origin, Place, Role, TextSize};
+use gcsl2_syntax::name::BindingSite;
 use gcsl2_syntax::{SyntaxKind as K, SyntaxToken};
 use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionList, CompletionTextEdit, Documentation,
@@ -182,7 +183,7 @@ struct EditContext {
     // such as "test@other" replaces "test@boots".
     key: Option<TextRange>,
     next: TextSize,
-    import: bool,
+    site: BindingSite,
     separate_member: bool,
 }
 
@@ -232,7 +233,11 @@ fn edit_context(parse: &gcsl2::Parse, typed: TextRange, place: &Place) -> EditCo
         name: typed,
         key: None,
         next: typed.end(),
-        import: matches!(place, Place::ImportName { .. }),
+        site: match place {
+            Place::ImportName { .. } => BindingSite::Import,
+            Place::Member { .. } => BindingSite::Member,
+            _ => BindingSite::Expression,
+        },
         separate_member: false,
     };
     let root = parse.syntax();
@@ -260,7 +265,9 @@ fn edit_context(parse: &gcsl2::Parse, typed: TextRange, place: &Place) -> EditCo
         // The typed prefix starts immediately after @, even for a
         // dotted name. Do not shorten it if the last quote is missing.
         if let Some(at) = typed.start().checked_sub(1.into()).and_then(token_at) {
-            edit.import = at.parent().is_some_and(|p| p.kind() == K::ImportItem);
+            if at.parent().is_some_and(|p| p.kind() == K::ImportItem) {
+                edit.site = BindingSite::Import;
+            }
             if let Some(end) = kinded_end(&at) {
                 edit.name = TextRange::new(typed.start(), typed.end().max(end));
                 edit.next = edit.name.end();
@@ -345,19 +352,10 @@ fn candidate_item(
         || receiver
     {
         name.to_owned()
-    } else if let Some((kind, definition)) = name.split_once('@') {
-        // A quoted name cannot contain `@`. Quote each part that needs it
-        // when offering a full key before the separator is written.
-        let kind = kind
-            .split("::")
-            .map(gcsl2_syntax::name::display)
-            .collect::<Vec<_>>()
-            .join("::");
-        format!("{kind}@{}", definition_spelling(definition, context.import))
     } else if *place == Place::Kinded {
-        definition_spelling(name, context.import)
+        gcsl2_syntax::name::display_definition(name, context.site).into_owned()
     } else {
-        gcsl2_syntax::name::display(name).into_owned()
+        gcsl2_syntax::name::display_binding(name, context.site).into_owned()
     };
     let (suffix, already_written) = match candidate.origin {
         Origin::Parameter | Origin::ExpectedField => (" =", after.starts_with('=')),
@@ -401,14 +399,6 @@ fn candidate_item(
         documentation: candidate.documentation.clone().map(Documentation::String),
         text_edit: Some(edit(range, insertion)),
         ..Default::default()
-    }
-}
-
-fn definition_spelling(name: &str, import: bool) -> String {
-    if !import && name.split('.').all(gcsl2_syntax::name::is_plain) {
-        name.to_owned()
-    } else {
-        gcsl2_syntax::name::display(name).into_owned()
     }
 }
 

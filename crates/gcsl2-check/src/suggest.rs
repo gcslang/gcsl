@@ -32,8 +32,6 @@ pub(crate) fn splits(name: &str, is_known: impl Fn(&str) -> bool) -> Splits<'_> 
     }
     let separators = &separators[..len];
 
-    let is_number =
-        |part: &str| part.starts_with(|c: char| c.is_ascii_digit()) && parse_number(part).is_ok();
     let is_operand = |part: &str| !part.is_empty() && (is_known(part) || is_number(part));
     match separators {
         [] => return Splits::default(),
@@ -107,19 +105,32 @@ pub(crate) fn splits(name: &str, is_known: impl Fn(&str) -> bool) -> Splits<'_> 
     found
 }
 
+fn is_number(part: &str) -> bool {
+    part.starts_with(|c: char| c.is_ascii_digit()) && parse_number(part).is_ok()
+}
+
 fn spaced(name: &str, separators: &[usize], choice: u16) -> String {
+    // A word that needs no quoting inside `total-if` may be a keyword
+    // on its own. Keep numeric literals, including exponents, intact.
+    fn operand(text: &mut String, part: &str) {
+        if is_number(part) {
+            text.push_str(part);
+        } else {
+            text.push_str(&gcsl2_syntax::name::display(part));
+        }
+    }
     let mut text = String::with_capacity(name.len() + 2 * choice.count_ones() as usize);
     let mut start = 0;
     for (bit, &at) in separators.iter().enumerate() {
         if choice & (1 << bit) != 0 {
-            text.push_str(&name[start..at]);
+            operand(&mut text, &name[start..at]);
             text.push(' ');
             text.push_str(&name[at..=at]);
             text.push(' ');
             start = at + 1;
         }
     }
-    text.push_str(&name[start..]);
+    operand(&mut text, &name[start..]);
     text
 }
 
@@ -266,7 +277,7 @@ mod tests {
         assert_eq!(suggestions("i+1e-3"), ["i + 1e-3"]);
         assert_eq!(
             splits("γ-1+2", |part| part == "γ").suggestions,
-            ["γ - 1 + 2"]
+            ["`γ` - 1 + 2"]
         );
         assert!(suggestions("i-").is_empty());
         assert!(suggestions("i").is_empty());

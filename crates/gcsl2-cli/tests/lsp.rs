@@ -1987,6 +1987,10 @@ fn completing_a_dot_in_a_kinded_name_preserves_the_chosen_meaning() {
         "test tools() { 1 }\n",
         "test tools.fast() { 2 }\n",
         "test `wide key`.slow() { 3 }\n",
+        "type Toolchain = enum { [String]: String }\n",
+        "type Toolchain::C = { cc: String }\n",
+        "defkind Toolchain<T: Toolchain>(_name: String, _member: Type<T>, body: Thunk<Int>): Int { body() }\n",
+        "let suite = { Toolchain::C gcc() { 1 } }\n",
     );
     for snippets in [false, true] {
         let mut server = Server::start(dir);
@@ -2022,6 +2026,11 @@ fn completing_a_dot_in_a_kinded_name_preserves_the_chosen_meaning() {
                 "e = test@`wide key`.",
                 "`wide key.slow`",
                 "e = test@`wide key.slow`",
+            ),
+            (
+                "f = suite.",
+                "`Toolchain::C`@gcc",
+                "f = suite.`Toolchain::C`@gcc",
             ),
         ] {
             id += 1;

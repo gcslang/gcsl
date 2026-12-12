@@ -27,6 +27,50 @@ pub fn display(name: &str) -> Cow<'_, str> {
     }
 }
 
+/// Where a tool is inserting a binding's name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindingSite {
+    /// An unqualified reference, such as `Tools::C@gcc`.
+    Expression,
+    /// After a dot, where the kind must be a single name.
+    Member,
+    /// Before `from`, where the definition must be a single name.
+    Import,
+}
+
+/// A binding at `site`. The `@` in a definition
+/// key separates names and cannot itself appear inside backticks.
+pub fn display_binding(name: &str, site: BindingSite) -> Cow<'_, str> {
+    let Some((kind, definition)) = name.split_once('@') else {
+        return display(name);
+    };
+    let mut key = String::new();
+    if site != BindingSite::Member
+        && let Some((family, member)) = kind.split_once("::")
+        && !family.is_empty()
+        && !member.is_empty()
+    {
+        key.push_str(&display(family));
+        key.push_str("::");
+        key.push_str(&display(member));
+    } else {
+        key.push_str(&display(kind));
+    }
+    key.push('@');
+    key.push_str(&display_definition(definition, site));
+    Cow::Owned(key)
+}
+
+/// The name after `@`. An expression accepts a dotted path. An import
+/// requires one name, so backticks must enclose the whole path.
+pub fn display_definition(name: &str, site: BindingSite) -> Cow<'_, str> {
+    if site != BindingSite::Import && name.split('.').all(is_plain) {
+        Cow::Borrowed(name)
+    } else {
+        display(name)
+    }
+}
+
 /// Why a name in backticks is malformed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum QuotedNameError {
@@ -101,6 +145,28 @@ mod tests {
             assert!(!is_plain(name), "{name}");
             assert_eq!(display(name), shown);
         }
+    }
+
+    #[test]
+    fn a_definition_key_quotes_only_the_names_that_need_it() {
+        use BindingSite::{Expression, Import, Member};
+        assert_eq!(display_binding("if", Expression), "`if`");
+        assert_eq!(
+            display_binding("run test@dev.fast", Expression),
+            "`run test`@dev.fast"
+        );
+        assert_eq!(
+            display_binding("run test@dev.fast", Import),
+            "`run test`@`dev.fast`"
+        );
+        assert_eq!(
+            display_binding("Tools::if@dev.slow job", Expression),
+            "Tools::`if`@`dev.slow job`"
+        );
+        assert_eq!(
+            display_binding("Tools::C@dev.gcc", Member),
+            "`Tools::C`@dev.gcc"
+        );
     }
 
     #[test]

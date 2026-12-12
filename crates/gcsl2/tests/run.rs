@@ -134,6 +134,34 @@ fn default_fixes_leave_comments_in_standalone_and_chained_defaults() {
 fn applying_a_quick_fix_keeps_the_rest_of_the_source_and_checks() {
     for (text, expected) in [
         (
+            "let `if` = 2\nlet x = 5\nx-if",
+            "let `if` = 2\nlet x = 5\nx - `if`",
+        ),
+        (
+            "let `true` = 2\nlet `3d` = 5\ntrue-3d+1",
+            "let `true` = 2\nlet `3d` = 5\n`true` - `3d` + 1",
+        ),
+        (
+            "let `+foo` = 2\nlet x = 5\nx-+foo",
+            "let `+foo` = 2\nlet x = 5\nx - `+foo`",
+        ),
+        (
+            "defkind test<R>(_name: String, body: () -> R) -> R { body() }\ntest boots() { 1 }\ntest-boots()",
+            "defkind test<R>(_name: String, body: () -> R) -> R { body() }\ntest boots() { 1 }\ntest@boots()",
+        ),
+        (
+            "defkind `run test`<R>(_name: String, body: () -> R) -> R { body() }\n`run test` `wide name`() { 1 }\n`run test`@`wide names`()",
+            "defkind `run test`<R>(_name: String, body: () -> R) -> R { body() }\n`run test` `wide name`() { 1 }\n`run test`@`wide name`()",
+        ),
+        (
+            "defkind test<R>(_name: String, body: () -> R) -> R { body() }\nlet x = { test `if`() { 1 } }\nx # keep 😀\r\n .test@iff()",
+            "defkind test<R>(_name: String, body: () -> R) -> R { body() }\nlet x = { test `if`() { 1 } }\nx # keep 😀\r\n .test@`if`()",
+        ),
+        (
+            "defkind test<R>(_name: String, body: () -> R) -> R { body() }\nlet x = { test hello() { 1 } }\nx?.test@helloo()",
+            "defkind test<R>(_name: String, body: () -> R) -> R { body() }\nlet x = { test hello() { 1 } }\nx?.test@hello()",
+        ),
+        (
             "let `a b` = 1\n`a b` += 2\n`a b`",
             "let mut `a b` = 1\n`a b` += 2\n`a b`",
         ),

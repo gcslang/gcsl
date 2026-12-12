@@ -169,7 +169,9 @@ to narrow the list. If `test@dev` is itself a definition, type
 
 After `suite.test@`, completion lists the definitions of that kind held by
 `suite`. A kind keyed on an enum has a separate list for each member,
-such as `Toolchain::C@`. In an import, completion puts a dotted
+such as `Toolchain::C@`. After a dot the kind must be a single name,
+so completion writes the enum member in backticks, as in
+`` suite.`Toolchain::C`@gcc ``. In an import, completion puts a dotted
 definition's name in backticks so the import reads it as a single name,
 as in `` import test@`dev.build` from lib ``.
 

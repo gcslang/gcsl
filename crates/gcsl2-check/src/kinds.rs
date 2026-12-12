@@ -711,11 +711,17 @@ impl Checker<'_> {
                 .cloned()
                 .collect();
             let mut diagnostic = Diagnostic::error(format!("there is no definition `{key}`"), span);
-            if let Some(similar) = similar(&key, known.iter().map(|other| &**other)) {
+            if let Some(similar) = similar(&key, known.iter().map(|other| &**other))
+                && let Some(at) = expr.at_token()
+                && let Some(name) = similar.strip_prefix(&prefix)
+            {
                 diagnostic = diagnostic.with_possible_suggestion(
                     format!("a definition with a similar name exists: `{similar}`"),
-                    span,
-                    similar,
+                    Span::new(
+                        self.file,
+                        TextRange::new(at.text_range().end(), span.range.end()),
+                    ),
+                    name::display_definition(name, name::BindingSite::Expression),
                 );
             }
             self.report(diagnostic);
@@ -777,11 +783,14 @@ impl Checker<'_> {
                     .map(|(key, _)| key.clone())
                     .collect()
             });
-            if let Some(similar) = similar(&key, known.iter().map(|other| &**other)) {
+            if let Some(similar) = similar(&key, known.iter().map(|other| &**other))
+                && let Some(head) = expr.kind()
+            {
+                let start = head.syntax().text_range().start();
                 diagnostic = diagnostic.with_possible_suggestion(
                     format!("a definition with a similar name exists: `{similar}`"),
-                    span,
-                    format!("{}.{similar}", object_expr.syntax().text()),
+                    Span::new(self.file, TextRange::new(start, span.range.end())),
+                    name::display_binding(similar, name::BindingSite::Member),
                 );
             }
             self.report(diagnostic);
