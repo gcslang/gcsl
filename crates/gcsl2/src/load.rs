@@ -69,7 +69,7 @@ use crate::Target;
 use crate::declared::{Declared, Shared};
 use crate::files::{Front, Parsed, Source, Text, io_error};
 use crate::host::{FileKind, Files, Options, normalize};
-use crate::units::{DirUnit, ImportError, ImportSpec, ImportTarget, UnitKey, file_name};
+use crate::units::{DirInfo, DirUnit, ImportError, ImportSpec, ImportTarget, UnitKey, file_name};
 
 /// A program, loaded: its units, where its imports lead, the file run and
 /// its unit, and the problems found loading it.
@@ -281,37 +281,10 @@ pub(crate) fn load_module(
     top: &Path,
     whole_prelude: bool,
 ) -> LoadedModule {
-    let dirs = crate::files::module_dirs(front, jobs, top);
-    let paths: Vec<PathBuf> = dirs
-        .iter()
-        .flat_map(|dir| {
-            let unit = front.ask(&DirUnit(dir.clone()));
-            unit.members
-                .iter()
-                .map(|(path, _)| path.clone())
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    let texts: Vec<Text> = paths
-        .iter()
-        .map(|path| Text(Source::Path(path.clone())))
-        .collect();
-    let texts = front.ask_all(jobs, &texts);
-    // Identifiers in the order the loader finds the files, since it loads
-    // each directory after those above it, before any is parsed.
-    let parses: Vec<Parsed> = paths
-        .iter()
-        .zip(texts)
-        .filter(|(_, text)| text.is_ok())
-        .map(|(path, _)| Parsed(front.env().file(&Source::Path(path.clone()))))
-        .collect();
-    front.ask_all(jobs, &parses);
-    // The module's files are parsed, so loading its directories needs no
-    // jobs: handing out two files at a time would cost more than it
-    // saves. What it imports from elsewhere is parsed on this thread.
+    // Imported files from outside the module are parsed on this thread.
     let mut loader = Loader::new(front, &crate::Sequential);
     loader.whole_prelude = whole_prelude;
-    let units = dirs.iter().map(|dir| loader.load_dir(dir)).collect();
+    let units = loader.load_directories(jobs, top);
     while let Some(unit) = loader.pending.pop() {
         loader.follow_imports(unit);
     }
@@ -377,8 +350,7 @@ impl<'a> Loader<'a> {
                 continue;
             }
             let file = self.front.env().file(&Source::Path(path.clone()));
-            self.order.push(file);
-            let prelude = kind.extension.and_then(|index| self.prelude(index));
+            let prelude = self.member_prelude(file, *kind);
             found.push((file, prelude, path.clone()));
         }
         let parses: Vec<Parsed> = found.iter().map(|(file, _, _)| Parsed(*file)).collect();
@@ -395,6 +367,14 @@ impl<'a> Loader<'a> {
                 (unit_file, path)
             })
             .unzip()
+    }
+
+    /// A file's extension prelude comes immediately after the first
+    /// member that needs it in diagnostic order, even when all the
+    /// members have already been parsed.
+    fn member_prelude(&mut self, file: FileId, kind: FileKind) -> Option<UnitId> {
+        self.order.push(file);
+        kind.extension.and_then(|index| self.prelude(index))
     }
 
     /// What `files`, a unit's files, declare: see [`Declared`].
@@ -708,6 +688,76 @@ impl<'a> Loader<'a> {
         let dir = self.front.ask(&DirUnit(path.to_path_buf()));
         let parent = dir.parent.as_deref().map(|parent| self.load_dir(parent));
         let (files, paths) = self.add_files(&dir.members);
+        self.add_directory(path, &dir, parent, files, paths)
+    }
+
+    /// Read and parse the whole module in two batches. Keep each
+    /// directory's range so we can use the answers directly, including
+    /// where an unreadable file left a gap.
+    fn load_directories(&mut self, jobs: &dyn Jobs, top: &Path) -> Vec<UnitId> {
+        let paths = crate::files::module_dirs(self.front, jobs, top);
+        let mut dirs = Vec::with_capacity(paths.len());
+        let mut texts = Vec::new();
+        for path in paths {
+            let dir = self.front.ask(&DirUnit(path.clone()));
+            let start = texts.len();
+            texts.extend(
+                dir.members
+                    .iter()
+                    .map(|(file, _)| Text(Source::Path(file.clone()))),
+            );
+            dirs.push((path, dir, start..texts.len()));
+        }
+        // Assign identifiers in discovery order before starting the
+        // parse jobs, independent of which worker runs first.
+        let read = self.front.ask_all(jobs, &texts);
+        let mut parses = Vec::new();
+        let slots: Vec<_> = texts
+            .into_iter()
+            .zip(read)
+            .map(|(text, result)| {
+                result.ok().map(|_| {
+                    let index = parses.len();
+                    parses.push(Parsed(self.front.env().file(&text.0)));
+                    index
+                })
+            })
+            .collect();
+        let parsed = self.front.ask_all(jobs, &parses);
+        let mut units = Vec::with_capacity(dirs.len());
+        for (path, dir, range) in dirs {
+            if let Some(unit) = self.dir_units.get(&path) {
+                units.push(*unit);
+                continue;
+            }
+            let parent = dir.parent.as_deref().map(|parent| self.load_dir(parent));
+            let mut files = Vec::new();
+            let mut paths = Vec::new();
+            for ((path, kind), &slot) in dir.members.iter().zip(&slots[range]) {
+                let Some(index) = slot else { continue };
+                let file = parses[index].0;
+                let prelude = self.member_prelude(file, *kind);
+                let parse = (*parsed[index]).clone();
+                files.push(UnitFile {
+                    file,
+                    parse,
+                    prelude,
+                });
+                paths.push(path.clone());
+            }
+            units.push(self.add_directory(&path, &dir, parent, files, paths));
+        }
+        units
+    }
+
+    fn add_directory(
+        &mut self,
+        path: &Path,
+        dir: &DirInfo,
+        parent: Option<UnitId>,
+        files: Vec<UnitFile>,
+        paths: Vec<PathBuf>,
+    ) -> UnitId {
         if dir.markers.len() > 1 {
             self.report_markers(&files, &paths, &dir.markers);
         }
@@ -1038,6 +1088,74 @@ fn library_names() -> &'static [LibraryFile] {
 mod tests {
     use super::*;
     use gcsl2_syntax::ast::{Name, is_field_name};
+
+    #[test]
+    fn module_batches_align_unreadable_members_and_extension_preludes() {
+        use crate::files::Env;
+        use crate::{Extension, MemoryHost, SourceMap};
+
+        struct Reverse;
+        impl Jobs for Reverse {
+            fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
+                for index in (0..count).rev() {
+                    job(index);
+                }
+            }
+        }
+        let host = MemoryHost::new()
+            .with_file("/m/MOD.jig", "a = step(1)")
+            .with_file("/m/mod.gcsl", "b = 2")
+            .with_file("/m/broken.gcsl", "")
+            .with_file("/m/last.gcsl", "c = b")
+            .with_file("/m/sub/broken.jig", "")
+            .with_file("/m/sub/next.jig", "d = step(c)");
+        let options = Options::new().with_extension(Extension {
+            name: "jig".into(),
+            prelude: Some("fn step(x: Int) { x + 1 }".into()),
+            member: true,
+        });
+        let mut front = Front::new(Env::new(Arc::new(host), options, &SourceMap::new()));
+        for path in ["/m/broken.gcsl", "/m/sub/broken.jig"] {
+            front.set(
+                &Text(Source::Path(path.into())),
+                Err(Arc::new(std::io::ErrorKind::PermissionDenied.into())),
+            );
+        }
+        let loaded = load_module(&front, &Reverse, Path::new("/m"), false);
+        let id = |path: &str| front.env().found_file(&Source::Path(path.into()));
+        let first = id("/m/MOD.jig");
+        let second = id("/m/mod.gcsl");
+        let last = id("/m/last.gcsl");
+        let next = id("/m/sub/next.jig");
+        let prelude = front.env().found_file(&Source::Prelude(0));
+        // All readable members receive IDs first, but the prelude's
+        // diagnostics still follow its first user.
+        assert!(first < second && second < last && last < next && next < prelude);
+        assert_eq!(&loaded.order[..5], &[first, prelude, second, last, next]);
+        let top = loaded.modules.unit(loaded.units[0]);
+        let child = loaded.modules.unit(loaded.units[1]);
+        assert_eq!(child.parent, Some(loaded.units[0]));
+        assert_eq!(top.files[2].parse.syntax().text().to_string(), "c = b");
+        assert_eq!(
+            child.files[0].parse.syntax().text().to_string(),
+            "d = step(c)"
+        );
+        assert_eq!(top.files[2].prelude, None);
+        assert_eq!(child.files[0].prelude, loaded.modules.unit_of(prelude));
+        assert_eq!(loaded.diagnostics.len(), 1);
+        assert_eq!(loaded.diagnostics[0].primary.span.file, second);
+        assert_eq!(loaded.diagnostics[0].secondary[0].span.file, first);
+
+        // A member that becomes readable later gets a new ID but still
+        // belongs before the other members of that directory.
+        let recovered = Source::Path("/m/sub/broken.jig".into());
+        front.set(&Text(recovered.clone()), Ok("v = step(3)".into()));
+        let loaded = load_module(&front, &Reverse, Path::new("/m"), false);
+        let child = loaded.modules.unit(loaded.units[1]);
+        assert_eq!(child.files[0].file, front.env().found_file(&recovered));
+        assert_eq!(child.files[1].file, next);
+        assert_eq!(child.files[0].prelude, child.files[1].prelude);
+    }
 
     #[test]
     fn library_selection_matches_reading_names_from_syntax_nodes() {
