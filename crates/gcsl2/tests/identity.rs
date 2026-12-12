@@ -182,6 +182,40 @@ fn an_objects_contents_identity_follows_its_definitions_of_other_kinds() {
 }
 
 #[test]
+fn lazy_map_calls_keep_their_inputs_and_captures_after_computing() {
+    fn items(source: &str, complete: bool) -> Vec<Identity> {
+        let program = load_values(source, Bindings::new());
+        let root = request(
+            &program,
+            if complete {
+                Want::Complete(program.root())
+            } else {
+                Want::Look(program.root())
+            },
+        );
+        let Some(View::List(items)) = root.view() else {
+            panic!("a mapped list")
+        };
+        items.iter().map(Handle::identity).collect()
+    }
+
+    let captured = "let factor = 3\n[1, 2].map(x => x * factor)";
+    for source in [
+        captured,
+        "fn scale(x: Int, by: Int = 10): Int { x * by }\n[1, 2].map(scale)",
+        "type P = { n: Int }\nimpl P { fn add(k: Int): Int { this.n + k } }\n[1, 2].map(P{ n = 10 }.add)",
+    ] {
+        let pending = items(source, false);
+        assert_eq!(pending, items(source, true), "{source}");
+        assert_ne!(pending[0], pending[1], "{source}");
+    }
+    assert_ne!(
+        items(captured, true),
+        items(&captured.replace("= 3", "= 4"), true)
+    );
+}
+
+#[test]
 fn a_container_keeps_its_contents_identity_as_its_parts_are_computed() {
     let program = load_values("[1 + 2, 4 + 5]", Bindings::new());
     let root = request(&program, Want::Look(program.root()));

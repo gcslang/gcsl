@@ -291,6 +291,12 @@ pub(crate) enum Kept {
     /// A list's rest needs only the step for identity, not the span or
     /// another allocation to wrap it in a State.
     Rest(Option<Box<crate::rest::Step>>),
+    /// `map`, `filter` and iterator pulls usually need a function and
+    /// one argument. Keep both here without a State or an argument buffer.
+    UnaryCall {
+        function: Function,
+        input: Option<Lazy>,
+    },
     /// Another recipe, as its state held it: a call, a binding or an
     /// operation's answer.
     Other(Box<State>),
@@ -299,6 +305,16 @@ pub(crate) enum Kept {
 /// The deepest of `inputs`' depths: see [`Lazy::depth`].
 fn deepest<'a>(inputs: impl Iterator<Item = &'a Lazy>) -> u32 {
     inputs.map(Lazy::depth).max().unwrap_or(0)
+}
+
+fn call_depth(function: &Function, inputs: &[Option<Lazy>]) -> u32 {
+    deepest(
+        inputs
+            .iter()
+            .flatten()
+            .chain(function.outer())
+            .chain(function.this()),
+    )
 }
 
 impl Kept {
@@ -313,6 +329,9 @@ impl Kept {
                 .as_ref()
                 .expect("a kept rest has a step")
                 .inputs_depth(),
+            Kept::UnaryCall { function, input } => {
+                call_depth(function, std::slice::from_ref(input))
+            }
             Kept::Other(state) => state.inputs_depth(),
         }
     }
@@ -327,13 +346,7 @@ impl State {
             State::Coerce { source, .. } | State::Fold { source, .. } => deepest(source.iter()),
             State::Call {
                 function, inputs, ..
-            } => deepest(
-                inputs
-                    .iter()
-                    .flatten()
-                    .chain(function.outer())
-                    .chain(function.this()),
-            ),
+            } => call_depth(function, inputs),
             State::HostCall { callable, args, .. } => {
                 deepest(callable.iter().chain(args.iter().map(|(arg, _)| arg)))
             }
@@ -362,6 +375,7 @@ impl Made {
         match self {
             Made::Kept(Kept::Slot { env, .. }) => env.take_inputs(taken),
             Made::Kept(Kept::Coerce { source, .. }) => taken.extend(source.take()),
+            Made::Kept(Kept::UnaryCall { input, .. }) => taken.extend(input.take()),
             Made::Kept(Kept::Rest(step)) => {
                 if let Some(step) = step.take() {
                     step.into_inputs(taken);
@@ -1267,6 +1281,13 @@ impl From<Arc<[Lazy]>> for Captured {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn a_kept_call_does_not_enlarge_a_lazy_cell() {
+        assert!(std::mem::size_of::<Kept>() <= 32);
+        assert!(std::mem::size_of::<Made>() <= 40);
+    }
 
     #[test]
     fn pending_and_remembered_list_steps_release_each_input_once() {

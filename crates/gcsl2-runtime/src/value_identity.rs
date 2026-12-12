@@ -307,11 +307,17 @@ impl ValueIdentities {
                 function,
                 inputs,
                 span,
-            } => Kept::Other(Box::new(State::Call {
-                function: function.clone(),
-                inputs: inputs.clone(),
-                span: *span,
-            })),
+            } => match inputs.as_slice() {
+                [input] => Kept::UnaryCall {
+                    function: function.clone(),
+                    input: input.clone(),
+                },
+                _ => Kept::Other(Box::new(State::Call {
+                    function: function.clone(),
+                    inputs: inputs.clone(),
+                    span: *span,
+                })),
+            },
             State::HostCall {
                 callable: Some(callable),
                 args,
@@ -395,6 +401,9 @@ impl ValueIdentities {
                 recipe
             }
             Kept::Rest(step) => self.rest(step.as_ref().expect("a kept rest has a step")),
+            Kept::UnaryCall { function, input } => {
+                self.call_recipe(function, std::slice::from_ref(input))
+            }
             Kept::Other(state) => self.origin(value, state),
         }
     }
@@ -581,15 +590,7 @@ impl ValueIdentities {
             }
             State::Call {
                 function, inputs, ..
-            } => {
-                let mut recipe = Recipe::new(b'F');
-                self.function(&mut recipe, function);
-                recipe.count(inputs.len());
-                for input in inputs {
-                    recipe.optional(input.as_ref());
-                }
-                recipe
-            }
+            } => self.call_recipe(function, inputs),
             State::HostCall { callable, args, .. } => {
                 let mut recipe = Recipe::new(b'H');
                 recipe.input(callable.as_ref().expect("a host call has its callable"));
@@ -814,6 +815,18 @@ impl ValueIdentities {
                 recipe.hash.write_hash(&self.code().coercion_hash(coercion));
                 recipe.input(source);
             }
+        }
+        recipe
+    }
+
+    /// Pending and remembered calls have the same encoding regardless
+    /// of how many arguments the retained recipe stores inline.
+    fn call_recipe(&self, function: &Function, inputs: &[Option<Lazy>]) -> Recipe {
+        let mut recipe = Recipe::new(b'F');
+        self.function(&mut recipe, function);
+        recipe.count(inputs.len());
+        for input in inputs {
+            recipe.optional(input.as_ref());
         }
         recipe
     }
