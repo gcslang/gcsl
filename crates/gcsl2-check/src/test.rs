@@ -102,7 +102,7 @@ impl Checker<'_> {
     /// `ty`.
     fn test_node(&mut self, path: &Path, ty: &Ty, span: Span) -> NodeId {
         let members: Vec<NodeId> = ty
-            .members()
+            .test_members()
             .iter()
             .map(|member| self.member_test(path, member, span))
             .collect();
@@ -206,7 +206,8 @@ impl Checker<'_> {
             return true;
         }
         // A type for other fields would have to compute every field.
-        let rests = pattern.members().iter().any(|part| {
+        let parts = pattern.test_members();
+        let rests = parts.iter().any(|part| {
             matches!(part.unfold(), Ty::Object(object)
                 if object.rests().iter().any(|(key, value)| *key != Ty::Any || *value != Ty::Any))
         });
@@ -223,7 +224,7 @@ impl Checker<'_> {
             );
             return true;
         }
-        for part in pattern.members().iter() {
+        for part in parts.iter() {
             if let Ty::Function(function) = part {
                 if self.report_undecided_callable(scrutinee, function, span) {
                     return true;
@@ -236,7 +237,7 @@ impl Checker<'_> {
             if **element == Ty::Any {
                 continue;
             }
-            let members = scrutinee.members();
+            let members = scrutinee.test_members();
             let confused = members.iter().find(|member| {
                 matches!(member, Ty::List(_) | Ty::Tuple(_) | Ty::Any)
                     && !member.fits(part)
@@ -279,7 +280,7 @@ impl Checker<'_> {
         span: Span,
     ) -> bool {
         let shape = pattern.shape();
-        for member in scrutinee.members().iter() {
+        for member in scrutinee.test_members().iter() {
             let undecided = match member {
                 Ty::Function(function) => !function.fits(pattern) && function.shape().fits(&shape),
                 // Its parameters' types are known only at each call, so no

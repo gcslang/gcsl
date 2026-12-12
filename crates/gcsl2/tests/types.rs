@@ -1139,6 +1139,24 @@ fn type_tests_inspect_the_listed_keys_even_without_named_fields() {
 }
 
 #[test]
+fn repeated_alias_tests_keep_the_first_success_and_check_later_arguments() {
+    values(&[
+        (
+            "type Cases<T> = { value: T } | { other: T }\nlet x = { value = 1; other = abort \"unused\" }\nx is Cases<Int> | Cases<String> | Cases<Int>",
+            "true",
+        ),
+        (
+            "type Box<T> = { value: T }\nfn pick(x: Any) { match x { Box<Int> | Box<Int> | Box<String> => x.value; else => none } }\n[pick({ value = 2 }), pick({ value = \"ok\" }), pick({ value = false })]",
+            "[2, \"ok\", none]",
+        ),
+        (
+            "type A = distinct Int\ntype B = distinct Int\ntype Id<T> = T\n[B{1} is Id<A> | Id<A>, B{1} is Id<A> | Id<A> | Id<B>]",
+            "[false, true]",
+        ),
+    ]);
+}
+
+#[test]
 fn type_tests_distinguish_arguments_of_a_repeated_alias() {
     values(&[
         (

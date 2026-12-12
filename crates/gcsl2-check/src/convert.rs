@@ -199,7 +199,7 @@ fn preserve_marks(target: &Ty, plan: Coercion) -> Coercion {
         return plan;
     }
     let tests: Vec<_> = target
-        .members()
+        .test_members()
         .iter()
         .filter_map(|member| match member {
             Ty::Named(named) => Some(named.mark_test()),
@@ -226,7 +226,7 @@ pub(crate) fn loses_mark(source: &Ty, target: &Ty) -> bool {
     if !matches!(source, Ty::Named(_) | Ty::Var(_) | Ty::Union(_)) {
         return false;
     }
-    let targets = target.unfold().members();
+    let targets = target.test_members();
     let keeps = |def: &crate::TypeDef| {
         targets.iter().any(|member| match member.unfold() {
             Ty::Any | Ty::Var(_) => true,
@@ -244,7 +244,7 @@ pub(crate) fn loses_mark(source: &Ty, target: &Ty) -> bool {
     let mut pending = vec![source.clone()];
     let mut vars: Vec<crate::ty::DeclId> = Vec::new();
     while let Some(ty) = pending.pop() {
-        for member in ty.members().iter() {
+        for member in ty.test_members().iter() {
             match member {
                 Ty::Var(var) if !vars.contains(var.id()) => {
                     vars.push(var.id().clone());
@@ -1017,6 +1017,40 @@ mod tests {
         let list = applied(Ty::List(item.clone()));
         let ty = applied(Ty::Type(item));
         assert!(AppliedAlias::of(&list) != AppliedAlias::of(&ty));
+    }
+
+    #[test]
+    fn testing_can_skip_a_repeated_alias_but_written_members_keep_their_positions() {
+        let def = identity();
+        def.check_recursion();
+        let applied = |arg| Ty::Named(Arc::new(NamedTy::new(def.clone(), vec![arg])));
+        let first = declaration(Ty::written_union([Ty::Float, Ty::None]));
+        let other = declaration(Ty::String);
+        let ty = Ty::written_union([
+            applied(Ty::Int),
+            alias(&first),
+            applied(Ty::Int),
+            alias(&other),
+            alias(&first),
+            applied(Ty::Bool),
+        ]);
+        assert_eq!(
+            ty.test_members().as_ref(),
+            &[Ty::Int, Ty::Float, Ty::None, Ty::String, Ty::Bool]
+        );
+        assert_eq!(
+            ty.members().as_ref(),
+            &[
+                Ty::Int,
+                Ty::Float,
+                Ty::None,
+                Ty::Int,
+                Ty::String,
+                Ty::Float,
+                Ty::None,
+                Ty::Bool
+            ]
+        );
     }
 
     #[test]

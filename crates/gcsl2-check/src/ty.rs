@@ -2094,6 +2094,19 @@ impl Ty {
     /// has none. An alias's are those of the type it names, and a member
     /// of a union that is an alias is replaced by its own members.
     pub fn members(&self) -> Cow<'_, [Ty]> {
+        self.flattened(false)
+    }
+
+    /// For questions answered by testing any or all of the alternatives.
+    /// Expanding the very same alias application again cannot change the
+    /// answer. Keep first appearances in order so a lazy test still looks
+    /// at exactly the fields it needs. Use members() whenever the number
+    /// or positions of the alternatives matter.
+    pub(crate) fn test_members(&self) -> Cow<'_, [Ty]> {
+        self.flattened(true)
+    }
+
+    fn flattened(&self, testing: bool) -> Cow<'_, [Ty]> {
         match self.unfold() {
             Ty::Union(members) => {
                 let flat = members.iter().all(|member| match member {
@@ -2105,13 +2118,33 @@ impl Ty {
                     return Cow::Borrowed(members);
                 }
                 let mut flat = Vec::with_capacity(members.len());
+                let mut seen = testing.then(HashSet::new);
                 for member in members.iter() {
-                    flat.extend(member.members().iter().cloned());
+                    member.add_members(&mut flat, &mut seen);
                 }
                 Cow::Owned(flat)
             }
             Ty::Never => Cow::Borrowed(&[]),
             other => Cow::Borrowed(std::slice::from_ref(other)),
+        }
+    }
+
+    fn add_members(&self, flat: &mut Vec<Ty>, seen: &mut Option<HashSet<SharedType>>) {
+        // The borrowed union keeps each use and its payload alive.
+        if let Some(seen) = seen
+            && let Some(key) = SharedType::alias(self)
+            && !seen.insert(key)
+        {
+            return;
+        }
+        match self.unfold() {
+            Ty::Union(members) => {
+                for member in members.iter() {
+                    member.add_members(flat, seen);
+                }
+            }
+            Ty::Never => {}
+            other => flat.push(other.clone()),
         }
     }
 
@@ -2857,7 +2890,7 @@ impl Ty {
     /// value passes.
     pub(crate) fn tests(&self) -> Option<Vec<TypeTest>> {
         let mut tests = Vec::new();
-        for member in self.members().iter() {
+        for member in self.test_members().iter() {
             tests.push(match member {
                 Ty::Int => TypeTest::Int,
                 Ty::Float => TypeTest::Float,
