@@ -266,6 +266,58 @@ fn a_vector_of_handles_keeps_its_items_lazy() {
 }
 
 #[test]
+fn preparing_a_lazy_list_resumes_its_length_without_reading_the_items() {
+    struct Count;
+    impl Operation for Count {
+        fn needs(&self) -> &[Need] {
+            &[Need::Look]
+        }
+        fn call(&self, call: &OperationCall<'_>) -> Answer {
+            let items = Vec::<gcsl2::Handle>::from_gcsl(&call.args()[0]).unwrap();
+            Answer::Value(count(items).into())
+        }
+    }
+    fn count(items: Vec<gcsl2::Handle>) -> i64 {
+        assert!(items.iter().all(|item| item.view().is_none()));
+        items.len() as i64
+    }
+    for typed in [true, false] {
+        let mut bindings = Bindings::new();
+        bindings.defer_all();
+        if typed {
+            bindings.function("test:count", count);
+        } else {
+            bindings.operation("test:count", Count);
+        }
+        let p = program(load(
+            bindings,
+            "extern fn select(i: Int): Bool
+             extern fn read(i: Int): Int
+             extern fn count(xs: List<Int>): Int
+             let xs = (0..4).toList().filter(i => select(i)).map(i => read(i))
+             count(xs)",
+        ));
+        for i in 0..4 {
+            let Stop::Waiting(calls) = p.test_request(Want::Look(p.root())).run() else {
+                panic!("the length still depends on select")
+            };
+            let [pending] = calls.as_slice() else {
+                panic!("only the next filter predicate should be needed")
+            };
+            let call = pending.deferred_call().unwrap();
+            assert_eq!(call.operation().name.as_ref(), "test:select");
+            // Resume from a fresh request each time.
+            pending
+                .take_fulfil()
+                .unwrap()
+                .value(Value::Bool(i % 2 == 0));
+        }
+        let result = drive(p.test_request(Want::Look(p.root()))).unwrap();
+        assert_eq!(i64::from_gcsl(&result).unwrap(), 2);
+    }
+}
+
+#[test]
 fn a_typed_binding_mismatch_is_a_load_error_at_its_declaration() {
     for tail in ["scale(2)", "0"] {
         let mut bindings = Bindings::new();
@@ -668,6 +720,10 @@ fn earlier_typed_cases_agree_across_eight_request_threads() {
         (
             stringify!(a_vector_of_handles_keeps_its_items_lazy),
             a_vector_of_handles_keeps_its_items_lazy,
+        ),
+        (
+            stringify!(preparing_a_lazy_list_resumes_its_length_without_reading_the_items),
+            preparing_a_lazy_list_resumes_its_length_without_reading_the_items,
         ),
         (
             stringify!(a_typed_binding_mismatch_is_a_load_error_at_its_declaration),

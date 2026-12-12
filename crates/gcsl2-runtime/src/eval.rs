@@ -971,12 +971,17 @@ fn marks(tasks: &[Task]) -> impl DoubleEndedIterator<Item = Mark> + '_ {
     })
 }
 
-fn prepare(lazy: Lazy, need: Need) -> Option<Task> {
+fn prepare(lazy: &Lazy, need: Need) -> Option<Task> {
     match need {
         Need::Lazy => None,
-        Need::Look => Some(Task::Look(lazy, None, true)),
-        Need::Complete => Some(Task::CompleteLazy(lazy)),
-        Need::Parts(parts) => Some(Task::Prepare(lazy, parts)),
+        // A computed list can still have an unknown end. Every other
+        // computed value is ready for a host that only looks at it.
+        Need::Look => match lazy.computed().map(Value::plain_ref) {
+            None | Some(Value::List(_)) => Some(Task::Look(lazy.clone(), None, true)),
+            Some(_) => None,
+        },
+        Need::Complete => Some(Task::CompleteLazy(lazy.clone())),
+        Need::Parts(parts) => Some(Task::Prepare(lazy.clone(), parts)),
     }
 }
 
@@ -1836,20 +1841,22 @@ impl<'p> Machine<'p> {
                 }
                 // A list's rest is the same container, continued, so it is
                 // prepared as the list is.
-                let (parts, rest) = match value.plain_ref() {
-                    Value::List(list) => (list.known(), list.rest()),
-                    Value::Object(object) => (object.fields(), None),
-                    _ => (&[][..], None),
-                };
-                let rest = rest.cloned().map(|rest| Task::Prepare(rest, need));
-                self.tasks.extend(rest);
-                self.tasks.extend(
-                    parts
-                        .iter()
-                        .rev()
-                        .cloned()
-                        .filter_map(|part| prepare(part, *need)),
-                );
+                let value = value.plain_ref();
+                if let Value::List(list) = value
+                    && let Some(rest) = list.rest()
+                {
+                    self.tasks.push(Task::Prepare(rest.clone(), need));
+                }
+                // Lazy parts need neither a walk nor a flat copy of a join.
+                if !matches!(need, Need::Lazy) {
+                    let parts = match value {
+                        Value::List(list) => list.known(),
+                        Value::Object(object) => object.fields(),
+                        _ => return Ok(()),
+                    };
+                    self.tasks
+                        .extend(parts.iter().rev().filter_map(|part| prepare(part, *need)));
+                }
             }
             Task::Look(lazy, need, finish) => {
                 self.tasks.push(Task::Discard);
@@ -2920,13 +2927,14 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::Issue(id, place));
                 // The inputs the host needs, in order, so pushed in
                 // reverse; each is left in its lazy value.
-                let env = self.env();
-                let mut computing = Vec::new();
-                for (slot, need) in inputs.iter().zip(self.graph.needs(*op)).rev() {
-                    let lazy = env.slot(self.program, *slot).clone();
-                    computing.extend(prepare(lazy, *need));
-                }
-                self.tasks.extend(computing);
+                let env = self.envs.last().expect("code is running");
+                self.tasks.extend(
+                    inputs
+                        .iter()
+                        .zip(self.graph.needs(*op))
+                        .rev()
+                        .filter_map(|(slot, need)| prepare(env.slot(self.program, *slot), *need)),
+                );
             }
             NodeKind::Fail(kind) => self.tasks.push(Task::Fail(Box::new(EvalError::new(
                 kind.clone(),
