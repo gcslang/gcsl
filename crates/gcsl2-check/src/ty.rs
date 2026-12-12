@@ -838,6 +838,7 @@ impl fmt::Debug for TypeVar {
 pub struct ObjectTy {
     fields: Vec<(Arc<str>, Ty)>,
     field_index: NameIndex,
+    data_record: OnceLock<bool>,
     spreads: Vec<Ty>,
     /// The fields whose keys are not names, each a literal type or `None`,
     /// as in `{ [80]: String }`.
@@ -1006,6 +1007,7 @@ impl ObjectTy {
     ) -> Self {
         Self {
             field_index: NameIndex::new(fields.len()),
+            data_record: OnceLock::new(),
             fields,
             spreads,
             keyed,
@@ -1020,6 +1022,7 @@ impl ObjectTy {
     pub fn with_fields(&self, fields: Vec<(Arc<str>, Ty)>) -> Self {
         Self {
             field_index: NameIndex::new(fields.len()),
+            data_record: OnceLock::new(),
             fields,
             spreads: self.spreads.clone(),
             keyed: self.keyed.clone(),
@@ -1112,6 +1115,39 @@ impl ObjectTy {
     /// Whether it lists nothing but named fields.
     pub fn is_plain(&self) -> bool {
         self.spreads.is_empty() && self.keyed.is_empty() && self.rests.is_empty()
+    }
+
+    /// A plain record of uniquely named, unmarked data. Passing it to a
+    /// parameter of its own type needs no conversion, even inside a list
+    /// or a tuple. A method, by contrast, might need its receiver bound.
+    /// Only follow other records (which cache this answer too) and one
+    /// layer of list or tuple at a time, never aliases or type parameters.
+    pub(crate) fn is_data_record(&self) -> bool {
+        fn data(ty: &Ty) -> bool {
+            match ty {
+                Ty::Literal(_)
+                | Ty::Int
+                | Ty::Float
+                | Ty::Bool
+                | Ty::String
+                | Ty::None
+                | Ty::Range
+                | Ty::Bytes => true,
+                Ty::Object(row) => row.is_data_record(),
+                _ => false,
+            }
+        }
+        *self.data_record.get_or_init(|| {
+            self.is_plain()
+                && self.fields.iter().enumerate().all(|(i, (name, ty))| {
+                    self.field(name).is_some_and(|(at, _)| at == i)
+                        && match ty {
+                            Ty::List(item) => data(item),
+                            Ty::Tuple(items) => items.iter().all(data),
+                            _ => data(ty),
+                        }
+                })
+        })
     }
 
     /// The type of the field whose key is the literal type `key`, if it
@@ -1673,6 +1709,7 @@ impl Ty {
                 };
                 Ty::Object(Arc::new(ObjectTy {
                     field_index: object.field_index.clone(),
+                    data_record: OnceLock::new(),
                     fields: object
                         .fields
                         .iter()
@@ -3262,6 +3299,35 @@ mod tests {
             check(&changed);
             check(&original);
         }
+    }
+
+    #[test]
+    fn data_records_keep_only_unambiguous_fields_without_methods() {
+        let leaf = object(&[("score", Ty::Float), ("name", Ty::String)]);
+        let data = ObjectTy::new(vec![
+            ("source".into(), leaf.clone()),
+            ("builds".into(), Ty::List(Arc::new(leaf.clone()))),
+            (
+                "flags".into(),
+                Ty::Tuple(Arc::from([leaf, int(1), Ty::None])),
+            ),
+        ]);
+        assert!(data.is_data_record());
+        // A replacement must not inherit the cached answer. In particular
+        // looking up the second field would find an integer for a float.
+        let changed =
+            data.with_fields(vec![("score".into(), Ty::Int), ("score".into(), Ty::Float)]);
+        assert!(!changed.is_data_record());
+        let method = object(&[("read", function(&[], Ty::Int, false))]);
+        let nested = Ty::Tuple(Arc::from([method]));
+        assert!(
+            !data
+                .with_fields(vec![("items".into(), nested)])
+                .is_data_record()
+        );
+        let rest = ObjectTy::keyed(vec![], vec![], vec![], vec![(Ty::String, Ty::Int)]);
+        assert!(!rest.is_data_record());
+        assert!(data.is_data_record());
     }
 
     #[test]

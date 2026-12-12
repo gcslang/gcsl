@@ -196,6 +196,15 @@ impl Checker<'_> {
             {
                 None
             }
+            // Instantiating a generic parameter with the record it was
+            // passed often gives us the exact same type allocation.
+            // Reuse the proof that no field needs conversion or rebinding.
+            Ty::Object(target_object)
+                if matches!(source, Ty::Object(row) if Arc::ptr_eq(row, target_object))
+                    && target_object.is_data_record() =>
+            {
+                None
+            }
             Ty::Object(target_object) => {
                 let members = source.members();
                 let objects: Vec<&crate::ObjectTy> = members

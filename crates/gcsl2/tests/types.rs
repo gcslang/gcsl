@@ -148,6 +148,12 @@ fn generics_return_what_they_were_given() {
             "fn ensureJobs<T: { jobs: Int }>(pkg: T): T { pkg }\nlet p = ensureJobs(zlib)\n[p, p.flags]",
             "[{ name = \"zlib\"; jobs = 4; flags = [\"-O2\"] }, [\"-O2\"]]",
         ),
+        // The same record passed twice, then given a narrower type that
+        // converts its integer and drops the other fields.
+        (
+            "fn keep<T>(x: T): T { x }\nlet build = { pkg = zlib; cost = 3.5 }\nlet small: { pkg: { jobs: Float } } = keep(build)\n[keep(build).pkg.flags, small, small.pkg.jobs / 8]",
+            "[[\"-O2\"], { pkg = { jobs = 4.0 } }, 0.5]",
+        ),
         // A spread of a type parameter adds to what it was given.
         (
             "fn markBuilt<T>(pkg: T): { ...T; built: Bool } { { ...pkg; built = true } }\nlet p = markBuilt(zlib)\n[p, p.name, p.built]",
