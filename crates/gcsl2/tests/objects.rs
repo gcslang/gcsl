@@ -37,6 +37,33 @@ fn values(cases: &[(&str, &str)]) {
 }
 
 #[test]
+fn wide_objects_keep_field_positions_through_spreads_and_computed_keys() {
+    let fields = (0..48)
+        .map(|i| format!("x{i} = {i}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let base = format!("let base = {{ {fields} }}\n");
+    assert_eq!(
+        value(&format!(
+            r#"{base}let r = {{ ...base; x39 = 77; [0] = 4; ["x35"] = 900; last = 11 }}
+[r.x0, r.x39, r[0], r.x35, r.last]"#
+        )),
+        "[0, 77, 4, 900, 11]"
+    );
+    assert_eq!(
+        value(&format!(
+            r#"{base}let m: {{ [String]: Int }} = {{ x35 = 900 }}
+let r = {{ ...base; ...m; x39 = 77; last = 11 }}
+[r.x0, r.x39, r.x35, r.last]"#
+        )),
+        "[0, 77, 900, 11]"
+    );
+    assert!(
+        failure(&format!("{{ {fields}; x38 = 88 }}")).contains("the field `x38` is declared twice")
+    );
+}
+
+#[test]
 fn a_field_a_spread_may_replace_keeps_its_place() {
     values(&[
         // A map spread over a record's fields: each is there, holding its

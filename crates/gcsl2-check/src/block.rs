@@ -231,6 +231,9 @@ pub(crate) struct ScopeData {
     /// fields, whose definitions are fields too.
     pub(crate) object: bool,
     fields: Vec<FieldEntry>,
+    /// First visible position of each named field. Keep the vector as
+    /// the source of field order. Short blocks need no index.
+    field_index: std::sync::OnceLock<HashMap<Arc<str>, usize>>,
     /// The definitions of other kinds its object holds, in order, each key
     /// once.
     definitions: Vec<DefinitionEntry>,
@@ -259,9 +262,43 @@ pub(crate) struct ScopeData {
 
 impl Scope {
     fn field(&self, name: &str) -> Option<usize> {
-        self.fields
-            .iter()
-            .position(|field| &*field.name == name && !field.hidden && field.key.is_none())
+        if self.fields.len() < 32 {
+            return self
+                .fields
+                .iter()
+                .position(|field| &*field.name == name && !field.hidden && field.key.is_none());
+        }
+        self.field_index
+            .get_or_init(|| {
+                let mut index = HashMap::with_capacity(self.fields.len());
+                for (at, field) in self.fields.iter().enumerate() {
+                    if !field.hidden && field.key.is_none() {
+                        index.entry(field.name.clone()).or_insert(at);
+                    }
+                }
+                index
+            })
+            .get(name)
+            .copied()
+    }
+
+    /// Replacing a field keeps its name and position. For a new field
+    /// update an existing index without rebuilding it on every insert.
+    fn put_field(&mut self, existing: Option<usize>, entry: FieldEntry) {
+        if let Some(at) = existing {
+            debug_assert_eq!(self.fields[at].key, entry.key);
+            debug_assert!(entry.key.is_some() || self.fields[at].name == entry.name);
+            self.fields[at] = entry;
+        } else {
+            let at = self.fields.len();
+            if !entry.hidden
+                && entry.key.is_none()
+                && let Some(index) = self.field_index.get_mut()
+            {
+                index.entry(entry.name.clone()).or_insert(at);
+            }
+            self.fields.push(entry);
+        }
     }
 
     /// Adds `entry` to the definitions its object holds, in place of one of
@@ -406,7 +443,9 @@ impl Scope {
             self.private.entry(file).or_default().extend(names);
         }
         self.declared.extend(added.declared);
-        self.fields.extend(added.fields);
+        for field in added.fields {
+            self.put_field(None, field);
+        }
         self.definitions.extend(added.definitions);
         self.warned.extend(added.warned);
         self.object |= added.object;
@@ -772,10 +811,7 @@ impl Checker<'_> {
         let origins: Vec<(Arc<str>, Arc<[crate::facts::SymbolKey]>)> = listed
             .iter()
             .filter_map(|(name, _)| {
-                let field = scope
-                    .fields
-                    .iter()
-                    .find(|field| field.name == *name && !field.hidden && field.key.is_none());
+                let field = scope.field(name).map(|at| &scope.fields[at]);
                 let places = match field {
                     Some(FieldEntry {
                         spread: Some(spread),
@@ -1237,10 +1273,7 @@ impl Checker<'_> {
             hidden: false,
             key: None,
         };
-        match scope.field(&name) {
-            Some(index) => scope.fields[index] = entry,
-            None => scope.fields.push(entry),
-        }
+        scope.put_field(scope.field(&name), entry);
     }
 
     /// Makes binding `id`, a definition of a kind other than `fn` whose
@@ -1298,6 +1331,7 @@ impl Checker<'_> {
         let scope = self.scopes.current();
         let spreads = scope.spreads.clone();
         let fields = scope.fields.clone();
+        let field_index = std::mem::take(&mut scope.field_index);
         let definitions = scope.definitions.clone();
         let dynamic = std::mem::take(&mut scope.dynamic);
         let open_vars = std::mem::take(&mut scope.open_vars);
@@ -1319,6 +1353,7 @@ impl Checker<'_> {
         let typed = self.object(span);
         let scope = self.scopes.current();
         scope.fields = fields;
+        scope.field_index = field_index;
         scope.definitions = definitions;
         scope.dynamic = dynamic;
         scope.open_vars = open_vars;
@@ -1860,10 +1895,7 @@ impl Checker<'_> {
             hidden: false,
             key: None,
         };
-        match replaced {
-            Some(index) => scope.fields[index] = entry,
-            None => scope.fields.push(entry),
-        }
+        scope.put_field(replaced, entry);
     }
 
     /// Declares the names in `pattern`, whose value is held in `slot` and
@@ -2462,19 +2494,22 @@ impl Checker<'_> {
         for (field_index, (name, ty)) in object_ty.fields().iter().enumerate() {
             let existing = self.scopes.current().field(name);
             let Some(existing) = existing else {
-                self.scopes.current().fields.push(FieldEntry {
-                    name: name.clone(),
-                    ty: ty.clone(),
-                    source: Source::Spread {
-                        spread: index,
-                        field: field_index,
+                self.scopes.current().put_field(
+                    None,
+                    FieldEntry {
+                        name: name.clone(),
+                        ty: ty.clone(),
+                        source: Source::Spread {
+                            spread: index,
+                            field: field_index,
+                        },
+                        binding: None,
+                        declared: None,
+                        spread: Some(index),
+                        hidden: false,
+                        key: None,
                     },
-                    binding: None,
-                    declared: None,
-                    spread: Some(index),
-                    hidden: false,
-                    key: None,
-                });
+                );
                 continue;
             };
 
@@ -2716,11 +2751,7 @@ impl Checker<'_> {
             hidden: false,
             key: field_key,
         };
-        let scope = self.scopes.current();
-        match existing {
-            Some(index) => scope.fields[index] = entry,
-            None => scope.fields.push(entry),
-        }
+        self.scopes.current().put_field(existing, entry);
     }
 
     /// `...value`, if `typed`, the value, has fields the checker cannot
@@ -2953,6 +2984,7 @@ impl Checker<'_> {
         }
         let slot = node.map(|node| self.slot(node));
         let scope = self.scopes.current();
+        scope.field_index.take();
         for field in &mut scope.fields {
             if replaced(field) {
                 field.hidden = true;

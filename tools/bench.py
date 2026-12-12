@@ -20,6 +20,8 @@ def records(n):
     yield "position", f"let xs = {rows}\nxs[0].a", "0"
     yield "spread", f"let xs = {rows}\nlet ys = [...xs]\nys[0].a", "0"
     yield "dynamic", f"let xs = {rows}\nlet i: Int = 0\nxs[i].a", "0"
+    fields = "; ".join(f"v{i} = {i}" for i in range(n))
+    yield "wide", f"let record = {{ {fields} }}\nrecord.v{n-1}", str(n - 1)
 
 
 def unions(n):
