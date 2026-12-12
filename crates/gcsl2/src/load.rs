@@ -62,7 +62,7 @@ use gcsl2_check::{Declarations, Modules, Unit, UnitFile, UnitId};
 use gcsl2_diagnostics::{Diagnostic, FileId, Span, TextRange};
 use gcsl2_engine::Jobs;
 use gcsl2_syntax::SyntaxKind;
-use gcsl2_syntax::ast::ImportPath;
+use gcsl2_syntax::ast::{Import, ImportPath};
 use gcsl2_syntax::green::GreenRef;
 
 use crate::Target;
@@ -777,7 +777,7 @@ impl<'a> Loader<'a> {
                     continue;
                 };
                 let span = Span::new(file.file, path.syntax().text_range());
-                if let Some(target) = self.resolve(unit, &file_path, &path, span) {
+                if let Some(target) = self.resolve(unit, &file_path, &import, &path, span) {
                     self.modules.set_target(span, target);
                 }
             }
@@ -787,12 +787,13 @@ impl<'a> Loader<'a> {
     }
 
     /// The unit that `path`, written at `span` in the file at `file_path`
-    /// of unit `unit`, leads to, loading it; `None`, having reported it,
-    /// if it leads to none. See [`ImportTarget`].
+    /// of unit `unit`, leads to, loading it. If there is no target,
+    /// report why or leave the report with its binding for the checker.
     fn resolve(
         &mut self,
         unit: UnitId,
         file_path: &Path,
+        import: &Import,
         path: &ImportPath,
         span: Span,
     ) -> Option<UnitId> {
@@ -817,8 +818,21 @@ impl<'a> Loader<'a> {
         let target = match target {
             Ok(target) => target,
             Err(error) => {
-                self.diagnostics
-                    .push(import_error(&error, spec.text(), span));
+                let diagnostic = import_error(&error, spec.text(), span);
+                // Invalid paths, broken module layouts and conflicting
+                // host mappings are errors in their own right.
+                let report = match error {
+                    ImportError::NoSuchModule
+                    | ImportError::ModuleNoDir { .. }
+                    | ImportError::NoFileOrDir
+                    | ImportError::NoDir { .. } => {
+                        self.modules.defer_missing_import(import, path, diagnostic)
+                    }
+                    _ => Some(diagnostic),
+                };
+                if let Some(report) = report {
+                    self.diagnostics.push(report);
+                }
                 return None;
             }
         };

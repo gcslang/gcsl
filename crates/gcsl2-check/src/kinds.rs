@@ -224,7 +224,11 @@ impl Checker<'_> {
         while let Some(imported) = self.imported.get(&id).cloned() {
             id = match imported {
                 Imported::Name(unit, imported) => self.unit_binding(unit, &imported, true)?,
-                Imported::Unit(_) | Imported::Nothing => {
+                Imported::Nothing(path) => {
+                    self.missing_import(path);
+                    return None;
+                }
+                Imported::Unit(_) => {
                     self.not_a_kind(name, found, span);
                     return None;
                 }

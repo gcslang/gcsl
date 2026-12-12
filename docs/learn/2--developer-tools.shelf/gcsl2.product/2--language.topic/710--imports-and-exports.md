@@ -38,6 +38,28 @@ Every form can be written with `export` in place of `import`.
   file of the importing directory declares publicly, is an error: the
   import would hide that name in its file.
 
+## Missing dependencies
+
+An import that binds a private name can refer to a dependency the host
+has yet to fetch. For example, a host can read the list in this marker
+file before it has a copy of `tools/build`.
+
+```gcsl
+import "tools/build" as build
+dependencies = ["tools/build"]
+```
+
+If any checked code reads `build`, even in a function that never runs,
+the checker reports the missing module at the import. The same rule
+applies to names imported with `from`, including types. A local binding
+that hides the imported name doesn't count as a read.
+
+An `export`, an `import *`, or an import that builds a dotted name needs
+the target when it declares its names. The loader also reports invalid
+paths, missing module markers, and conflicting host mappings straight away.
+An import that resolves still brings the directory's implementations into
+scope and orders its effects.
+
 ## What an import gives
 
 Importing a directory gives the names its own files declare publicly: not

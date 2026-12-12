@@ -883,7 +883,12 @@ impl Checker<'_> {
                 }
                 None
             }
-            crate::module::Imported::Nothing => None,
+            crate::module::Imported::Nothing(path) => {
+                if report {
+                    self.missing_import(path);
+                }
+                None
+            }
         }
     }
 
@@ -1072,7 +1077,12 @@ impl Checker<'_> {
                 self.imported.get(&id).cloned()
             }) {
                 Some(crate::module::Imported::Unit(next)) => unit = Some(next),
-                Some(crate::module::Imported::Nothing) => return None,
+                Some(crate::module::Imported::Nothing(path)) => {
+                    if report {
+                        self.missing_import(path);
+                    }
+                    return None;
+                }
                 _ => {
                     if report {
                         self.report(
@@ -1896,6 +1906,14 @@ impl Checker<'_> {
 
     /// Reports `name`, at `span`, which names no type.
     fn unknown_type(&mut self, name: &str, span: Span) {
+        // An enum family can be looked up without resolving an ordinary
+        // type expression first. Preserve the loader's error in that case.
+        if let Some((id, _)) = self.scopes.lookup(name)
+            && let Some(crate::module::Imported::Nothing(path)) = self.imported.get(&id)
+        {
+            self.missing_import(*path);
+            return;
+        }
         let mut diagnostic = Diagnostic::error(format!("there is no type {}", quoted(name)), span)
             .with_note(
                 "the built-in types are `Int`, `Float`, `Bool`, `String`, `None`, `Any`, `Never`, `Range`, `Callable`, `List<T>`, `Type<T>` and `Thunk<R>`",

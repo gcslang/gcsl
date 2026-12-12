@@ -185,8 +185,10 @@ pub struct Modules {
     /// The module's name, separately from the directory's display name.
     names: HashMap<UnitId, Arc<str>>,
     /// The unit each import's path leads to, by where the path is written.
-    /// A path that leads nowhere has been reported, and is not here.
     targets: HashMap<Span, UnitId>,
+    /// A missing dependency can leave a private name in scope before
+    /// the host has fetched it. Keep the loader's diagnostic for a read.
+    missing: HashMap<Span, Diagnostic>,
     /// The unit each file is in, worked out the first time it is asked for
     /// after the units last changed: see [`Modules::unit_of`].
     files: std::sync::OnceLock<HashMap<FileId, UnitId>>,
@@ -424,6 +426,7 @@ impl Modules {
                     })
             })
             && self.targets == other.targets
+            && self.missing == other.missing
             && self.names == other.names
             && self.prelude == other.prelude
             && self.standard_modules == other.standard_modules
@@ -435,6 +438,29 @@ impl Modules {
     /// one.
     pub fn target(&self, path: Span) -> Option<UnitId> {
         self.targets.get(&path).copied()
+    }
+
+    /// Keep a missing target's diagnostic until a name needs it. Return
+    /// the report to the loader when the import itself needs the target:
+    /// exports and stars must discover what the directory shares, and
+    /// dotted bindings must assemble their object from all its parts.
+    #[must_use]
+    pub fn defer_missing_import(
+        &mut self,
+        import: &Import,
+        path: &ImportPath,
+        diagnostic: Diagnostic,
+    ) -> Option<Diagnostic> {
+        if import.is_export()
+            || import.star().is_some()
+            || (!import.has_from()
+                && import.alias().is_none()
+                && crate::shared::bound_name(path, false).is_none_or(|name| name.contains('.')))
+        {
+            return Some(diagnostic);
+        }
+        self.missing.insert(diagnostic.primary.span, diagnostic);
+        None
     }
 
     /// Every import path that leads to a unit, with the unit.
@@ -469,8 +495,8 @@ pub(crate) enum Imported {
     /// A name a unit declares publicly, as `import join from libs/helpers`
     /// binds `join`.
     Name(UnitId, Arc<str>),
-    /// Nothing: the import's path leads nowhere, which is reported.
-    Nothing,
+    /// No target. The path identifies a deferred diagnostic, if any.
+    Nothing(Span),
 }
 
 /// A public name after following exports. Statements supply their
@@ -2149,7 +2175,8 @@ impl Checker<'_> {
         let Some(path) = import.path() else {
             return Vec::new();
         };
-        let target = self.modules.target(self.span(path.syntax()));
+        let at = self.span(path.syntax());
+        let target = self.modules.target(at);
         let mut bound = Vec::new();
         if !import.has_from() {
             let (name, span) = match import.alias() {
@@ -2164,7 +2191,7 @@ impl Checker<'_> {
             if name.contains('.') {
                 return bound;
             }
-            let imported = target.map_or(Imported::Nothing, Imported::Unit);
+            let imported = target.map_or(Imported::Nothing(at), Imported::Unit);
             bound.push(self.bind_imported(name.into(), span, imported, private));
             return bound;
         }
@@ -2222,7 +2249,7 @@ impl Checker<'_> {
                 if self.recorder.is_some() {
                     self.note_kind_use(span, Some(kind));
                 }
-                let imported = target.map_or(Imported::Nothing, |target| {
+                let imported = target.map_or(Imported::Nothing(at), |target| {
                     Imported::Name(target, key.clone())
                 });
                 bound.push(self.bind_imported(key, span, imported, private));
@@ -2244,7 +2271,7 @@ impl Checker<'_> {
                 continue;
             };
             let span = self.span(shown.syntax());
-            let imported = target.map_or(Imported::Nothing, |target| {
+            let imported = target.map_or(Imported::Nothing(at), |target| {
                 Imported::Name(target, name.into())
             });
             bound.push(self.bind_imported(bound_as.into(), span, imported, private));
@@ -2372,11 +2399,26 @@ impl Checker<'_> {
         }
     }
 
+    /// A missing import is reported once per path, even when independent
+    /// answers read different names from it or a trial is rolled back.
+    pub(crate) fn missing_import(&mut self, path: Span) {
+        if let Some(diagnostic) = self.modules.missing.get(&path) {
+            self.diagnostics.record(
+                diagnostic.clone(),
+                self.checking_definition(),
+                Some(crate::reports::Once::MissingImport(path)),
+            );
+        }
+    }
+
     /// The value of `imported`, which an import binding refers to, read
     /// where its name is, at `span`.
     pub(crate) fn imported_value(&mut self, imported: Imported, span: Span) -> Typed {
         match imported {
-            Imported::Nothing => Typed::ERROR,
+            Imported::Nothing(path) => {
+                self.missing_import(path);
+                Typed::ERROR
+            }
             Imported::Unit(unit) => self.unit_value(unit, span),
             Imported::Name(unit, name) => self.unit_member(unit, &name, span),
         }

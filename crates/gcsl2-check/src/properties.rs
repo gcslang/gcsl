@@ -463,6 +463,7 @@ impl Checker<'_> {
         let mut locals = Locals::new();
         for param in params {
             let before = locals.len();
+            let errors = self.diagnostics.error_count();
             match param
                 .default()
                 .map(|default| self.constant_in(&default, &mut locals))
@@ -470,7 +471,9 @@ impl Checker<'_> {
                 Some(Ok(value)) => defaults.push(Some(value)),
                 None => defaults.push(None),
                 Some(Err(not)) => {
-                    self.not_a_constant(&not, "a property's default");
+                    if self.diagnostics.error_count() == errors {
+                        self.not_a_constant(&not, "a property's default");
+                    }
                     defaults.push(None);
                 }
             }
@@ -596,6 +599,7 @@ impl Checker<'_> {
         }
         let mut values = Vec::with_capacity(given_args.len());
         for (given, param) in given_args.iter().zip(&ty.params) {
+            let errors = self.diagnostics.error_count();
             let value = match given {
                 Given::Nothing => Ok(None),
                 Given::Rest(items) if items.is_empty() => Ok(None),
@@ -619,7 +623,9 @@ impl Checker<'_> {
             match value {
                 Ok(value) => values.push(value),
                 Err(not) => {
-                    self.not_a_constant(&not, "a property's argument");
+                    if self.diagnostics.error_count() == errors {
+                        self.not_a_constant(&not, "a property's argument");
+                    }
                     ok = false;
                 }
             }
@@ -679,7 +685,7 @@ impl Checker<'_> {
             return None;
         };
         self.scopes.bindings[id.0].read = true;
-        let id = self.imported_binding(id);
+        let id = self.imported_binding(id)?;
         let def = self.scopes.bindings[id.0]
             .def
             .filter(|def| self.defs[def.0].form == DefForm::Property);
@@ -725,11 +731,17 @@ impl Checker<'_> {
 
     /// The binding `id` stands for: the one it imports, if an import made
     /// it, through every import between.
-    fn imported_binding(&mut self, id: BindingId) -> BindingId {
-        let Some(Imported::Name(unit, name)) = self.imported.get(&id).cloned() else {
-            return id;
-        };
-        self.unit_binding(unit, &name, true).unwrap_or(id)
+    fn imported_binding(&mut self, id: BindingId) -> Option<BindingId> {
+        match self.imported.get(&id).cloned() {
+            Some(Imported::Name(unit, name)) => {
+                Some(self.unit_binding(unit, &name, true).unwrap_or(id))
+            }
+            Some(Imported::Nothing(path)) => {
+                self.missing_import(path);
+                None
+            }
+            _ => Some(id),
+        }
     }
 
     /// Checks the properties put on `statement`, which is not a definition,
@@ -1119,6 +1131,10 @@ impl Checker<'_> {
                 return Err(not("a name that refers to itself"));
             }
             seen.push(id);
+            if let Imported::Nothing(path) = imported {
+                self.missing_import(path);
+                return Err(not("a name of nothing"));
+            }
             let Imported::Name(unit, name) = imported else {
                 return Err(not("a directory"));
             };

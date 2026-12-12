@@ -1528,13 +1528,66 @@ fn a_value_that_needs_itself_through_its_directory_is_reported_by_each_request()
 }
 
 #[test]
+fn a_marker_can_list_dependencies_before_the_host_fetches_them() {
+    let files = [
+        (
+            "/proj/mod.gcsl",
+            "import \"packages/tool\"\nimport local/missing as local\n\
+             import Name, version from \"other\"\n\
+             dependencies = [\"packages/tool\", \"other\"]",
+        ),
+        ("/proj/sub/a.gcsl", "fn f() { import \"./future\"; 1 }"),
+    ];
+    assert_eq!(
+        value(&files, "/proj/mod.gcsl"),
+        "{ dependencies = [\"packages/tool\", \"other\"] }"
+    );
+    for (request, report) in each_request(&files, &["/proj/mod.gcsl"]) {
+        assert!(report.is_empty(), "{request}: {report}");
+    }
+}
+
+#[test]
+fn missing_targets_are_reported_once_at_the_path_when_a_name_is_needed() {
+    for source in [
+        "import \"unfetched\" as dep\nfn a() { dep }\nfn b() { dep.x }\n[a(), b()]",
+        "import a, b as c from \"unfetched\"\n[a, c, a]",
+        "import T from \"unfetched\"\nfn read(v: T) { v }\nread",
+        "import T from \"unfetched\"\nT::A{}",
+        "import x from \"unfetched\"\nproperty wait(n: Int)\n#[wait(x)]\nfn f() { 1 }\nf()",
+        "import \"unfetched\"\nfn read(v: unfetched.T) { v }\nread",
+        "fn read() { import value from \"unfetched\"; value }\nread()",
+        "import timeout from \"unfetched\"\n#[timeout(4)]\nfn f() { 1 }\nf()",
+        "import test from \"unfetched\"\ntest boots() { 1 }",
+        "import test@boots from \"unfetched\"\ntest@boots()",
+    ] {
+        let files = [("/proj/mod.gcsl", ""), ("/proj/main.gcsl", source)];
+        for (request, report) in each_request(&files, &["/proj/main.gcsl"]) {
+            assert_eq!(
+                report.matches("there is no module named").count(),
+                1,
+                "{request}: {source}\n{report}"
+            );
+            assert!(
+                !report.contains("must be a constant"),
+                "{request}: {source}\n{report}"
+            );
+            assert!(
+                report.contains("main.gcsl:1:"),
+                "{request}: {source}\n{report}"
+            );
+        }
+    }
+}
+
+#[test]
 fn paths_that_lead_nowhere_are_reported() {
     let files = [
         ("/proj/mod.gcsl", ""),
         ("/proj/lib/helpers/a.gcsl", "x = 1"),
         (
             "/proj/main.gcsl",
-            "import lib.helpers\nimport lib/nothing\nimport \"./missing\"\nimport \"no/such/module\"\nimport pkgs/*",
+            "import lib.helpers\nimport lib/nothing\nimport \"./missing\"\nimport \"no/such/module\"\nimport pkgs/*\n[nothing, missing, module]",
         ),
     ];
     insta::assert_snapshot!(failure(&files, "/proj/main.gcsl"));

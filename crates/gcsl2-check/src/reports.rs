@@ -14,6 +14,7 @@ use crate::function::DefId;
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Once {
     TooDeep,
+    MissingImport(Span),
     HiddenErrorMethod(Arc<str>, Arc<str>),
 }
 

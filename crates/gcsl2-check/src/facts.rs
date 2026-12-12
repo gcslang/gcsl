@@ -2974,7 +2974,7 @@ impl Checker<'_> {
         if let Some(imported) = self.imported.get(&id) {
             return match imported {
                 crate::module::Imported::Unit(_) => Role::ImportedModule,
-                crate::module::Imported::Name(..) | crate::module::Imported::Nothing => {
+                crate::module::Imported::Name(..) | crate::module::Imported::Nothing(_) => {
                     Role::ImportedName
                 }
             };

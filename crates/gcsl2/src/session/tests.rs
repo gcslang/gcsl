@@ -1095,6 +1095,45 @@ fn statement_reuse_leaves_top_level_effects_to_the_whole_program() {
 }
 
 #[test]
+fn missing_imports_follow_uses_and_files_as_they_change() {
+    let top = Path::new("/proj");
+    let marker = Path::new("/proj/mod.gcsl");
+    let dep = Path::new("/proj/dep/values.gcsl");
+    let host = Arc::new(MemoryHost::new().with_file(marker, ""));
+    let mut session = Session::new(host.clone(), &Options::new());
+    for (body, present, reports) in [
+        ("1", false, 0),
+        ("dep.x", false, 1),
+        ("dep.x", true, 0),
+        ("dep.x", false, 1),
+        ("1", false, 0),
+    ] {
+        let mut fresh = Session::new(host.clone(), &Options::new());
+        for editor in [&mut session, &mut fresh] {
+            editor.set_text(marker, format!("import dep\nfn read() {{ {body} }}"));
+            if present {
+                editor.set_text(dep, "x = 1");
+            } else {
+                editor.clear_text(dep);
+            }
+        }
+        let edited = session.analyze_module(&Threads(3), top).unwrap();
+        let expected = fresh.analyze_module(&Sequential, top).unwrap();
+        assert_eq!(
+            expected.diagnostics.len(),
+            reports,
+            "{body} {present}: {:?}",
+            expected.diagnostics
+        );
+        assert_eq!(
+            edited.canonical(&session.sources()),
+            expected.canonical(&fresh.sources()),
+            "{body} {present}"
+        );
+    }
+}
+
+#[test]
 fn a_member_imported_as_a_file_invalidates_both_sets_of_users() {
     let top = Path::new("/proj");
     let path = Path::new("/proj/a/file.gcsl");
