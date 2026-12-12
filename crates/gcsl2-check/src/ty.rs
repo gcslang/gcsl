@@ -1802,6 +1802,7 @@ enum SimpleArgument {
     Declared(*const TypeDef, Box<[Self]>),
     Group(std::mem::Discriminant<Ty>, Box<[Self]>),
     Shared(Branch),
+    WrappedBuiltin(std::mem::Discriminant<Ty>, std::mem::Discriminant<Ty>),
     Wrapped(std::mem::Discriminant<Ty>, *const Ty),
 }
 
@@ -1832,8 +1833,15 @@ impl SimpleArgument {
             Ty::Literal(value) => Self::Literal(value.clone()),
             Ty::Var(var) => Self::Parameter(Arc::as_ptr(var)),
             Ty::List(inner) | Ty::Type(inner) | Ty::Exact(inner) => {
-                match Self::parts(std::slice::from_ref(inner.as_ref()), remaining) {
-                    Some(items) => Self::Group(kind, items),
+                // A common argument like List<Int> fits in the key
+                // without allocating another slice just for Int.
+                let child = remaining.checked_sub(1).and_then(|left| {
+                    *remaining = left;
+                    Self::of(inner, remaining)
+                });
+                match child {
+                    Some(Self::Builtin(item)) => Self::WrappedBuiltin(kind, item),
+                    Some(item) => Self::Group(kind, Box::new([item])),
                     None => Self::Wrapped(kind, Arc::as_ptr(inner)),
                 }
             }

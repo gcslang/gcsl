@@ -1039,6 +1039,14 @@ mod tests {
         assert!(key != AppliedAlias::of(&reordered));
         assert!(key != AppliedAlias::of(&different));
 
+        let list = |item| applied(Ty::List(Arc::new(item)));
+        let ints = list(Ty::Int);
+        let key = AppliedAlias::of(&ints);
+        assert!(key.is_some());
+        assert!(key == AppliedAlias::of(&list(Ty::Int)));
+        assert!(key != AppliedAlias::of(&list(Ty::Float)));
+        assert!(key != AppliedAlias::of(&applied(Ty::Type(Arc::new(Ty::Int)))));
+
         // A huge ordered argument uses allocation identity once the
         // small key budget runs out. It must not get truncated.
         let wide = |last| {
