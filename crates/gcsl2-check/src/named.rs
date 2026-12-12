@@ -591,7 +591,7 @@ impl Checker<'_> {
         // arguments, before anything unfolds it.
         for (def, decl, file) in &declared {
             self.switch_file(*file);
-            let Some(growing) = growing_reference(&def.target(), def) else {
+            let Some(growing) = growing_reference(def) else {
                 continue;
             };
             let span = decl
@@ -1890,20 +1890,20 @@ pub(crate) fn unguarded(ty: &Ty, path: &mut Vec<DeclId>) -> bool {
     }
 }
 
-/// A use, in `ty`, the meaning of the generic declaration `def`, of a type
+/// A use, in the meaning of the generic declaration `def`, of a type
 /// that refers back to `def`, whose arguments would make each step into
 /// it a new type: one of its arguments holds a parameter of `def` without
 /// being that parameter as it is, as `T<List<X>>` in `type T<X> = { next:
 /// T<List<X>>? }` does. Each type the steps reach then has arguments made
 /// only of `def`'s own and of types that hold none of them, of which
 /// there are few: so without such a use, unfolding the type ends.
-fn growing_reference(ty: &Ty, def: &TypeDef) -> Option<Ty> {
+pub(crate) fn growing_reference(def: &TypeDef) -> Option<Ty> {
     if def.params.is_empty() {
         return None;
     }
     let own = |arg: &Ty| matches!(arg, Ty::Var(var) if def.params.contains(var));
     let mut found = None;
-    each_named(ty, &mut |named| {
+    each_named(&def.target(), &mut |named| {
         let back = named.def.id() == def.id()
             || (named.def.is_resolved()
                 && refers_to(

@@ -16,6 +16,7 @@
 //! knows of: an object can have more, as a value narrowed from `Any` can,
 //! whose values could be of any type.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use gcsl2_diagnostics::{Diagnostic, Span};
@@ -24,7 +25,7 @@ use gcsl2_runtime::{Key, KeyFilter};
 use gcsl2_syntax::ast::Expr;
 
 use crate::expr::{Operand, quoted};
-use crate::ty::{DeclId, Literal, ObjectTy, key_field_name};
+use crate::ty::{DeclId, Literal, NamedTy, ObjectTy, key_field_name};
 use crate::{Checker, Ty, Typed};
 
 /// Which keys a read through a computed key, or a loop over an object of
@@ -63,38 +64,24 @@ pub(crate) fn finding_filter(object: &ObjectTy) -> Option<Arc<KeyFilter>> {
 /// The member of `ty` that keeps a value of it from being a key, if one
 /// does: a callable, a range, a type, or `Any`, which can be any of them.
 pub(crate) fn not_a_key(ty: &Ty) -> Option<Ty> {
-    not_a_key_in(ty, &mut Vec::new(), &mut Vec::new())
+    not_a_key_in(ty, &mut HashMap::new())
 }
 
-/// [`not_a_key`], with the declarations looked inside already in `seen`,
-/// and the aliases that refer to themselves in `aliases`: what one holds
-/// when it comes round again, it held the first time.
-fn not_a_key_in(ty: &Ty, seen: &mut Vec<DeclId>, aliases: &mut Vec<Ty>) -> Option<Ty> {
-    // `members` unfolds aliases, so they are looked for first.
-    match ty {
-        Ty::Named(named) if named.def.is_alias() => {
-            if named.def.is_recursive() {
-                if aliases.contains(ty) {
-                    return None;
-                }
-                aliases.push(ty.clone());
-            }
-            return not_a_key_in(named.payload(), seen, aliases);
-        }
-        Ty::Union(members) => {
-            return members
-                .iter()
-                .find_map(|member| not_a_key_in(member, seen, aliases));
-        }
-        _ => {}
-    }
+/// Group by declaration and literal arguments. Full equality compares
+/// the remaining arguments and implicit enum payloads in each group.
+type KeyUses = HashMap<(DeclId, Vec<Option<Literal>>), Vec<Arc<NamedTy>>>;
+
+/// Check each named type once, including aliases shared by many fields.
+/// Two uses of the same declaration with different arguments can hold
+/// different values, as in `[Box<Int>, Box<Range>]`.
+fn not_a_key_in(ty: &Ty, seen: &mut KeyUses) -> Option<Ty> {
     match ty {
         Ty::Int | Ty::Float | Ty::Bool | Ty::String | Ty::Bytes | Ty::None | Ty::Literal(_) => None,
         Ty::Never | Ty::Error => None,
-        Ty::List(element) => not_a_key_in(element, seen, aliases),
-        Ty::Tuple(items) => items
-            .iter()
-            .find_map(|item| not_a_key_in(item, seen, aliases)),
+        Ty::List(element) => not_a_key_in(element, seen),
+        Ty::Tuple(items) | Ty::Union(items) => {
+            items.iter().find_map(|item| not_a_key_in(item, seen))
+        }
         Ty::Object(object) => object
             .fields()
             .iter()
@@ -102,21 +89,57 @@ fn not_a_key_in(ty: &Ty, seen: &mut Vec<DeclId>, aliases: &mut Vec<Ty>) -> Optio
             .chain(object.keyed_fields().iter().map(|(_, ty)| ty))
             .chain(object.rests().iter().map(|(_, ty)| ty))
             .chain(object.spreads())
-            .find_map(|ty| not_a_key_in(ty, seen, aliases)),
+            .find_map(|ty| not_a_key_in(ty, seen)),
         Ty::Named(named) => {
-            if seen.contains(named.def.id()) {
-                None
-            } else {
-                seen.push(named.def.id().clone());
-                not_a_key_in(named.payload(), seen, aliases)
+            // A written key can be checked while declarations are still
+            // being resolved. Inspect the first use, but stop an invalid
+            // growing recursion until the declaration check reports it.
+            if !named.def.recursion_checked()
+                && crate::named::growing_reference(&named.def).is_some()
+                && seen.keys().any(|(id, _)| id == named.def.id())
+            {
+                return None;
             }
+            let literals = named
+                .args
+                .iter()
+                .map(|arg| match arg {
+                    Ty::Literal(value) => Some(value.clone()),
+                    _ => None,
+                })
+                .collect();
+            let uses = seen.entry((named.def.id().clone(), literals)).or_default();
+            if uses.contains(named) {
+                return None;
+            }
+            uses.push(named.clone());
+            not_a_key_in(named.payload(), seen)
         }
         // A parameter a written object type takes as a key type is given
         // only types of keys, which each call checks.
         Ty::Var(var) if var.is_keyed() => None,
-        Ty::Var(var) => not_a_key_in(&var.bound(), seen, aliases),
+        Ty::Var(var) => not_a_key_in(&var.bound(), seen),
         other => Some(other.clone()),
     }
+}
+
+#[test]
+fn key_check_visits_each_shared_alias_once() {
+    use crate::ty::{DefKind, Role, TypeDef};
+    use gcsl2_diagnostics::FileId;
+
+    let mut ty = Ty::Int;
+    for file in 0..12 {
+        let span = Span::new(FileId::from_index(file), Default::default());
+        let id = DeclId::At(span, Role::Type);
+        let def = Arc::new(TypeDef::new(id, "Pair".into(), vec![], DefKind::Alias));
+        def.set_target(ty);
+        let alias = || Ty::Named(Arc::new(NamedTy::new(def.clone(), vec![])));
+        ty = Ty::Tuple(Arc::from([alias(), alias()]));
+    }
+    let mut seen = HashMap::new();
+    assert_eq!(not_a_key_in(&ty, &mut seen), None);
+    assert_eq!(seen.values().map(Vec::len).sum::<usize>(), 12);
 }
 
 /// The literal key a key of type `ty` is, if it can be only one: a literal

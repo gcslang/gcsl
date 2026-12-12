@@ -209,6 +209,53 @@ ks<(Int): Int, Int>({})"
     ));
 }
 
+#[test]
+fn every_use_of_a_generic_distinct_type_must_hold_comparable_keys() {
+    let program = |key: &str| {
+        format!(
+            "type Box<T> = distinct {{ value: T }}
+fn get(x: {key}, map: Object) {{ map[x] }}
+1"
+        )
+    };
+    for key in [
+        "[Box<Int>, Box<Range>]",
+        "[Box<Range>, Box<Int>]",
+        "Box<Box<Range>>",
+    ] {
+        assert!(
+            failure(&program(key)).contains("a key is a value that can be compared, not a range")
+        );
+    }
+    assert!(failure(&program("[Box<Int>, Box<(): Int>]")).contains("not a function"));
+    assert_eq!(value(&program("[Box<Int>, Box<String>]")), "1");
+}
+
+#[test]
+fn checking_a_recursive_key_follows_changed_arguments_until_the_type_repeats() {
+    let table = |second: &str| {
+        format!(
+            "type Pair<A, B> = distinct {{ value: A; child: Pair<B, A>? }}
+type Table = {{ [Pair<Int, {second}>]: Int }}
+1"
+        )
+    };
+    assert_eq!(value(&table("String")), "1");
+    assert!(
+        failure(&table("Range")).contains("a key is a value that can be compared, not a range")
+    );
+
+    // A written key can be resolved before the declarations are checked
+    // for arguments that would grow without end.
+    let growing = "type A<T> = distinct { next: B<T>? }
+type B<T> = distinct { next: A<List<T>>?; value: T }
+type Table = { [A<Range>]: Int }
+1";
+    let errors = failure(growing);
+    assert!(errors.contains("a type that refers to itself must use the same arguments"));
+    assert!(errors.contains("a key is a value that can be compared, not a range"));
+}
+
 /// An `equalBy()` that gives a range cannot be compared: at `b8c5aba` a
 /// value was not equal to itself.
 #[test]

@@ -564,11 +564,16 @@ impl TypeDef {
         self.recursion_checked.store(true, Ordering::Relaxed);
     }
 
+    /// Whether declaration has finished validating recursive references,
+    /// including the arguments a generic declaration passes to itself.
+    pub(crate) fn recursion_checked(&self) -> bool {
+        self.recursion_checked.load(Ordering::Relaxed)
+    }
+
     /// Before declaration finishes, a negative answer can still change as
     /// forward references are filled in. Only reuse it in this walk.
     fn recursive_when_widening(&self, references: &mut crate::named::References) -> bool {
-        self.is_recursive()
-            || (!self.recursion_checked.load(Ordering::Relaxed) && references.recursive(self))
+        self.is_recursive() || (!self.recursion_checked() && references.recursive(self))
     }
 
     /// Whether it is another name for a type: an alias, or a trait,
