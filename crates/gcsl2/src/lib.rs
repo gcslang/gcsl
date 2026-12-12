@@ -2,8 +2,8 @@
 //!
 //! This crate runs the language's stages in order: loading, parsing,
 //! checking and evaluation. Programs that embed GCSL, such as the `gcsl2`
-//! command, use it rather than the stages directly. It is also where the
-//! embedding API. Load a [`Program`] to bind operations and make
+//! command, use it rather than the stages directly. Load a [`Program`]
+//! to bind operations and make
 //! [`Request`]s into its shared values.
 //!
 //! [`run`] runs text that stands alone. [`run_file`] runs a file, with the
@@ -22,9 +22,9 @@
 //! again only what the edit changed: each of those functions is a session
 //! used once.
 //!
-//! Files are read and parsed as questions with remembered answers, which
-//! the front end is being rebuilt around: see [`gcsl2_engine`] and
-//! [`files`]. A program that embeds GCSL can give a way to run [`Jobs`] on
+//! File reads, parses, declarations and independent checks are questions
+//! with remembered answers. See [`gcsl2_engine`], [`files`] and [`checked`].
+//! A program that embeds GCSL can give a way to run [`Jobs`] on
 //! its own threads, with [`run_file_with`] and [`parse_module`], so that
 //! many files are parsed at once. Without one, everything runs on the
 //! calling thread. The language starts no thread of its own.

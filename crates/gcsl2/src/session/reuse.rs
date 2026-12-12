@@ -117,6 +117,16 @@ fn an_analysis_and_its_sources_are_reused_and_retired_together() {
 }
 
 #[test]
+fn replacing_the_source_map_releases_the_cached_analysis() {
+    let mut session = Session::new(Arc::new(module()), &Options::new());
+    let path = Path::new("/proj");
+    let analysis = Arc::downgrade(&session.analyze_module(&Sequential, path).unwrap());
+    assert!(analysis.upgrade().is_some());
+    session.parse_module(&Sequential, path).unwrap();
+    assert!(analysis.upgrade().is_none());
+}
+
+#[test]
 fn a_retired_overlay_releases_its_parse_but_keeps_its_file_number() {
     use crate::files::Parsed;
     let mut session = Session::new(

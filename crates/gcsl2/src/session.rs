@@ -69,6 +69,8 @@ pub struct Session {
     /// At most one completed analysis. The session options and host are
     /// fixed, and editing any input advances the engine revision.
     last_analysis: Option<Snapshot>,
+    /// The most recent full module analysis. Reused bodies and their
+    /// type owners always come from this one basis, never a chain.
     baseline: Option<Arc<gcsl2_check::Baseline>>,
 }
 
@@ -78,7 +80,6 @@ struct Snapshot {
     units: Option<Vec<gcsl2_check::UnitId>>,
     revision: u64,
     analysis: Arc<Analysis>,
-    sources: Arc<SourceMap>,
 }
 
 impl Session {
@@ -279,7 +280,6 @@ impl Session {
         if let Some(last) = self.last_analysis.take()
             && last.path == path
             && last.units.as_ref() == Some(&loaded.units)
-            && Arc::ptr_eq(&last.sources, &self.sources)
             && last.analysis.diagnostics.is_empty()
             && loaded.diagnostics.is_empty()
             && let Some(program) = self.front.ask(&checked::Program)
@@ -295,9 +295,17 @@ impl Session {
         let mut phases = Phases::start();
         self.sources = Arc::new(self.snapshot());
         phases.end(self.front.env(), "source map");
+        // A module with no files supplies no Program input. Its empty
+        // analysis must never be associated with a prior program.
+        let populated = facts.is_some();
         let analysis = Arc::new(Analysis::new(checked.diagnostics, facts, &self.sources));
         phases.end(self.front.env(), "merging facts");
-        Ok(self.remember(path, Some(units), analysis))
+        if populated {
+            Ok(self.remember(path, Some(units), analysis))
+        } else {
+            self.baseline = None;
+            Ok(analysis)
+        }
     }
 
     /// Checks the program that running `path` would load, keeping what
@@ -322,12 +330,11 @@ impl Session {
         Ok(self.remember(path, None, analysis))
     }
 
-    fn cached(&mut self, path: &Path, module: bool) -> Option<Arc<Analysis>> {
+    fn cached(&self, path: &Path, module: bool) -> Option<Arc<Analysis>> {
         let last = self.last_analysis.as_ref()?;
         if last.revision == self.front.revision()
             && last.units.is_some() == module
             && last.path == path
-            && Arc::ptr_eq(&last.sources, &self.sources)
             && self.sources.len() == self.front.env().file_count()
         {
             return Some(last.analysis.clone());
@@ -346,7 +353,6 @@ impl Session {
             units,
             revision: self.front.revision(),
             analysis: analysis.clone(),
-            sources: self.sources.clone(),
         });
         analysis
     }
@@ -435,6 +441,9 @@ impl Session {
 
     /// Every file found, as the engine has them now.
     fn snapshot(&mut self) -> SourceMap {
+        // An analysis belongs to exactly one source map. A parse or
+        // check also replaces that map, even at an unchanged revision.
+        self.last_analysis = None;
         let mut sources = SourceMap::new();
         // A broad disk notification does not imply every file changed.
         // Keep stable file numbers, but release the trees of absent files.
