@@ -1577,6 +1577,18 @@ impl Ty {
         }
     }
 
+    /// A nonrecursive alias whose declaration alone determines its
+    /// expansion. This key is for a single walk while the declarations
+    /// are alive. Two checks can declare different types at the same
+    /// source location.
+    pub(crate) fn fixed_alias(&self) -> Option<*const TypeDef> {
+        let Ty::Named(named) = self else { return None };
+        (matches!(named.def.kind, DefKind::Alias)
+            && named.def.params.is_empty()
+            && !named.def.is_recursive())
+        .then(|| Arc::as_ptr(&named.def))
+    }
+
     /// The type an alias names, however many aliases lead to it; any
     /// other type, itself.
     pub fn unfold(&self) -> &Ty {

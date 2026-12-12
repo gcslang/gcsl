@@ -27,14 +27,6 @@ type AliasPlans = HashMap<*const TypeDef, Option<Arc<Coercion>>>;
 /// fields are stripped all matter.
 type FieldPlans = HashMap<(*const TypeDef, *const TypeDef, bool), Option<Arc<Coercion>>>;
 
-fn fixed_alias(ty: &Ty) -> Option<*const TypeDef> {
-    let Ty::Named(named) = ty else { return None };
-    (matches!(named.def.kind, crate::DefKind::Alias)
-        && named.def.params.is_empty()
-        && !named.def.is_recursive())
-    .then(|| Arc::as_ptr(&named.def))
-}
-
 /// Whether a value of type `source`, given type `target`, loses its mark:
 /// whether it can be of a distinct type or an enum's member that `target`
 /// does not hold as itself, as its enum, or as a trait, a type parameter or
@@ -165,8 +157,9 @@ impl Checker<'_> {
         strip: bool,
         plans: &mut FieldPlans,
     ) -> Option<Arc<Coercion>> {
-        let key = fixed_alias(source)
-            .zip(fixed_alias(target))
+        let key = source
+            .fixed_alias()
+            .zip(target.fixed_alias())
             .map(|(a, b)| (a, b, strip));
         if let Some(plan) = key.and_then(|pair| plans.get(&pair)) {
             return plan.clone();
@@ -461,7 +454,7 @@ impl Checker<'_> {
                 // Each use has its own expansion, even when several
                 // fields name the same declaration. Only share when the
                 // declaration alone determines that expansion.
-                let Some(declaration) = fixed_alias(ty) else {
+                let Some(declaration) = ty.fixed_alias() else {
                     return self.full_plan(named.payload(), aliases);
                 };
                 if let Some(plan) = aliases.get(&declaration) {

@@ -1874,6 +1874,29 @@ fn a_declaration_in_a_file_with_no_expression_types_has_its_type() {
 }
 
 #[test]
+fn a_shortened_origin_walk_is_retried_from_another_path() {
+    // Reaching Alias through Wrap first encounters Wrap again and stops.
+    // The direct path must still reach Leaf, for both a fit and an erasure.
+    let a = one("type Wrap<T> = { value: T }
+type Leaf = { key: Int }
+type Other = { key: Int }
+type Alias = Wrap<Leaf>
+type Target = Wrap<Other>
+type Pair = { nested: Wrap<Alias>; direct: Alias }
+type Result = { nested: Wrap<Target>; direct: Target }
+fn convert(x: Pair): Result { x }
+fn erase(x: Pair): Any { x }
+");
+    let key = a.symbol(MOD, "Leaf = { key", "key");
+    let other = a.symbol(MOD, "Other = { key", "key");
+    assert_eq!(a.analysis.linked_fields(key), [other]);
+    let places = a.analysis.cold_places(key);
+    assert_eq!(places.len(), 1);
+    assert_eq!(places[0].field, key);
+    assert_eq!(places[0].kind, gcsl2::Cold::Any);
+}
+
+#[test]
 fn a_field_can_name_a_recursive_alias_while_types_are_still_being_declared() {
     let a = one("type Tree = { tag: \"branch\"; children: List<Tree> }
 type Box = { tree: Tree }

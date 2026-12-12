@@ -1886,7 +1886,7 @@ impl Checker<'_> {
     #[inline(never)]
     fn record_leaving(&mut self, ty: &Ty) {
         let mut fields = Vec::new();
-        every_origin(ty, &mut fields, &mut Vec::new());
+        every_origin(ty, &mut fields, &mut Unfolded::default());
         if let Some((recorder, owner)) = self.recording() {
             for field in fields {
                 let SymbolKey::At { span, .. } = &field else {
@@ -3100,6 +3100,34 @@ fn computed_key_origins_match_individual_lookups() {
 struct Unfolded {
     value: Vec<DeclId>,
     expected: Vec<DeclId>,
+    complete: std::collections::HashSet<Visit>,
+    cutoffs: usize,
+}
+
+/// Repeated visits to a parameterless declaration contribute the same
+/// set of places. The checker owns the declarations for the whole walk.
+/// A generic's arguments and an implicit member's fields belong to the
+/// use, so a declaration alone cannot stand for them.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Visit {
+    Origins(*const crate::TypeDef),
+    Fitted(*const crate::TypeDef, *const crate::TypeDef),
+}
+
+impl Unfolded {
+    fn visit(&mut self, key: Option<Visit>, descend: impl FnOnce(&mut Self)) {
+        let Some(key) = key else { return descend(self) };
+        if self.complete.contains(&key) {
+            return;
+        }
+        let before = self.cutoffs;
+        descend(self);
+        // Hitting a declaration already on this path can hide places
+        // that a different path to the same type would reach.
+        if self.cutoffs == before {
+            self.complete.insert(key);
+        }
+    }
 }
 
 /// Puts in `links` each pair of fields that are one because a value of
@@ -3115,17 +3143,25 @@ fn fitted(
     unfolded: &mut Unfolded,
 ) {
     match (value, expected) {
-        (_, Ty::Any) => every_origin(value, forgotten, &mut Vec::new()),
+        (_, Ty::Any) => every_origin(value, forgotten, &mut Unfolded::default()),
         (Ty::Named(named), _) => {
             if unfolded.value.contains(named.def.id()) {
+                unfolded.cutoffs += 1;
                 return;
             }
-            unfolded.value.push(named.def.id().clone());
-            fitted(named.payload(), expected, links, forgotten, unfolded);
-            unfolded.value.pop();
+            let pair = value
+                .fixed_alias()
+                .zip(expected.fixed_alias())
+                .map(|(a, b)| Visit::Fitted(a, b));
+            unfolded.visit(pair, |unfolded| {
+                unfolded.value.push(named.def.id().clone());
+                fitted(named.payload(), expected, links, forgotten, unfolded);
+                unfolded.value.pop();
+            });
         }
         (_, Ty::Named(named)) => {
             if unfolded.expected.contains(named.def.id()) {
+                unfolded.cutoffs += 1;
                 return;
             }
             unfolded.expected.push(named.def.id().clone());
@@ -3134,6 +3170,7 @@ fn fitted(
         }
         (Ty::Var(var), _) => {
             if unfolded.value.contains(var.id()) {
+                unfolded.cutoffs += 1;
                 return;
             }
             unfolded.value.push(var.id().clone());
@@ -3192,23 +3229,27 @@ fn fitted(
 /// Puts in `found` where each field of a value of type `ty` was written,
 /// as far as its type says, in objects, lists and tuples inside it too,
 /// unfolding each declaration in `unfolded` once on each path.
-fn every_origin(ty: &Ty, found: &mut Vec<SymbolKey>, unfolded: &mut Vec<DeclId>) {
+fn every_origin(ty: &Ty, found: &mut Vec<SymbolKey>, unfolded: &mut Unfolded) {
     match ty {
         Ty::Named(named) => {
-            if unfolded.contains(named.def.id()) {
+            if unfolded.value.contains(named.def.id()) {
+                unfolded.cutoffs += 1;
                 return;
             }
-            unfolded.push(named.def.id().clone());
-            every_origin(named.payload(), found, unfolded);
-            unfolded.pop();
+            unfolded.visit(ty.fixed_alias().map(Visit::Origins), |unfolded| {
+                unfolded.value.push(named.def.id().clone());
+                every_origin(named.payload(), found, unfolded);
+                unfolded.value.pop();
+            });
         }
         Ty::Var(var) => {
-            if unfolded.contains(var.id()) {
+            if unfolded.value.contains(var.id()) {
+                unfolded.cutoffs += 1;
                 return;
             }
-            unfolded.push(var.id().clone());
+            unfolded.value.push(var.id().clone());
             every_origin(&var.bound(), found, unfolded);
-            unfolded.pop();
+            unfolded.value.pop();
         }
         Ty::Union(members) | Ty::Tuple(members) => {
             for member in members.iter() {
@@ -3229,6 +3270,40 @@ fn every_origin(ty: &Ty, found: &mut Vec<SymbolKey>, unfolded: &mut Vec<DeclId>)
         }
         _ => {}
     }
+}
+
+#[test]
+fn shared_aliases_record_a_leaf_once_before_fact_deduplication() {
+    use crate::{NamedTy, ObjectTy, TypeDef};
+    let leaf = SymbolKey::BuiltIn("key".into());
+    let origins = Arc::from([(Arc::from("key"), Arc::from([leaf.clone()]))]);
+    let mut ty = Ty::Object(Arc::new(
+        ObjectTy::new(vec![("key".into(), Ty::Int)]).with_origins(Some(origins)),
+    ));
+    for file in 0..12 {
+        let span = Span::new(FileId::from_index(file), Default::default());
+        let id = DeclId::At(span, crate::ty::Role::Type);
+        let def = Arc::new(TypeDef::new(id, "Pair".into(), vec![], DefKind::Alias));
+        def.set_target(ty);
+        let alias = || Ty::Named(Arc::new(NamedTy::new(def.clone(), vec![])));
+        ty = Ty::Object(Arc::new(ObjectTy::new(vec![
+            ("left".into(), alias()),
+            ("right".into(), alias()),
+        ])));
+    }
+    let mut found = Vec::new();
+    every_origin(&ty, &mut found, &mut Unfolded::default());
+    assert_eq!(found, [leaf]);
+    let mut links = Vec::new();
+    fitted(
+        &ty,
+        &ty,
+        &mut links,
+        &mut Vec::new(),
+        &mut Unfolded::default(),
+    );
+    // One link from each side's list of origins for this single fit.
+    assert_eq!(links.len(), 2);
 }
 
 /// The key of the field that the path `path` through a dotted binding
