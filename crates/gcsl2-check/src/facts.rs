@@ -3398,6 +3398,21 @@ struct Unfolded {
 enum Visit {
     Origins(*const crate::TypeDef),
     Fitted(AliasPair),
+    Expected(crate::ty::Branch, *const crate::TypeDef),
+    ExpectedList(*const Ty, *const crate::TypeDef),
+}
+
+impl Visit {
+    /// The input value and its declarations own these branches for the
+    /// whole walk. Only the expected side can be a temporary lookup
+    /// result, so key that side by the declaration alone.
+    fn expected(value: &Ty, expected: &Ty) -> Option<Self> {
+        let target = expected.fixed_alias()?;
+        match value {
+            Ty::List(item) => Some(Self::ExpectedList(Arc::as_ptr(item), target)),
+            _ => Some(Self::Expected(crate::ty::Branch::of(value)?, target)),
+        }
+    }
 }
 
 impl Unfolded {
@@ -3428,6 +3443,15 @@ fn fitted(
     forgotten: &mut Vec<SymbolKey>,
     unfolded: &mut Unfolded,
 ) {
+    // Only a value that can contain fields can contribute a link or
+    // forget a field. In particular, passing a string literal must not
+    // walk every path through the parameter's union of string aliases.
+    if !matches!(
+        value,
+        Ty::Object(_) | Ty::List(_) | Ty::Tuple(_) | Ty::Named(_) | Ty::Union(_) | Ty::Var(_)
+    ) {
+        return;
+    }
     match (value, expected) {
         (_, Ty::Any) => every_origin(value, forgotten, &mut Unfolded::default()),
         (Ty::Named(named), _) => {
@@ -3447,9 +3471,11 @@ fn fitted(
                 unfolded.cutoffs += 1;
                 return;
             }
-            unfolded.expected.push(named.def.id().clone());
-            fitted(value, named.payload(), links, forgotten, unfolded);
-            unfolded.expected.pop();
+            unfolded.visit(Visit::expected(value, expected), |unfolded| {
+                unfolded.expected.push(named.def.id().clone());
+                fitted(value, named.payload(), links, forgotten, unfolded);
+                unfolded.expected.pop();
+            });
         }
         (Ty::Var(var), _) => {
             if unfolded.value.contains(var.id()) {
@@ -3552,6 +3578,55 @@ fn every_origin(ty: &Ty, found: &mut Vec<SymbolKey>, unfolded: &mut Unfolded) {
             }
         }
         _ => {}
+    }
+}
+
+#[test]
+fn shared_expected_aliases_link_each_argument_record_separately() {
+    use crate::{NamedTy, ObjectTy, TypeDef};
+    let row = |origin: &str| {
+        let key = SymbolKey::BuiltIn(origin.into());
+        let origins = Arc::from([(Arc::from("n"), Arc::from([key]))]);
+        Ty::Object(Arc::new(
+            ObjectTy::new(vec![("n".into(), Ty::Int)]).with_origins(Some(origins)),
+        ))
+    };
+    for list in [false, true] {
+        let item = |name| {
+            if list {
+                Ty::List(Arc::new(row(name)))
+            } else {
+                row(name)
+            }
+        };
+        let mut expected = item("target");
+        for file in 0..10 {
+            let span = Span::new(FileId::from_index(file), Default::default());
+            let id = DeclId::At(span, crate::ty::Role::Type);
+            let def = Arc::new(TypeDef::new(id, "Choice".into(), vec![], DefKind::Alias));
+            def.set_target(expected);
+            let alias = || Ty::Named(Arc::new(NamedTy::new(def.clone(), vec![])));
+            expected = Ty::written_union([alias(), alias()]);
+        }
+        let value = Ty::written_union([item("first"), item("second")]);
+        let mut links = Vec::new();
+        fitted(
+            &value,
+            &expected,
+            &mut links,
+            &mut Vec::new(),
+            &mut Unfolded::default(),
+        );
+        let link = |name: &str| {
+            (
+                SymbolKey::BuiltIn(name.into()),
+                SymbolKey::BuiltIn("target".into()),
+            )
+        };
+        assert_eq!(
+            links,
+            [link("first"), link("first"), link("second"), link("second")]
+        );
     }
 }
 
