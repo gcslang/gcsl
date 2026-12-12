@@ -95,6 +95,21 @@ instead.
 A callable parameter of an `extern fn` is call-only unless it's written
 `escaping`, as any function's is. See [Functions](~gcsl2/language/functions).
 
+If the host will run an expression after it answers the call, declare
+an [escaping thunk](~gcsl2/language/functions#thunk-parameters).
+
+```gcsl
+extern fn schedule(escaping body: Thunk<Int>) -> {}
+
+let n = 21
+schedule(n * 2)
+```
+
+Here the host receives a callable with no arguments. It can keep that
+callable, answer `schedule`, and get `42` when it runs the body later.
+Running this example requires a host that implements `schedule`.
+See [Run a callable from the host](~gcsl2/getting-started/embedding-gcsl#run-a-callable-from-the-host).
+
 Use [`inspect.isPure`](~gcsl2/language/inspection) to ask whether GCSL
 can guarantee that a callable needs no host operation. An unordered
 function can still need the host.

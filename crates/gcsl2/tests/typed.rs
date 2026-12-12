@@ -352,6 +352,31 @@ fn a_method_read_from_an_object_keeps_its_receiver_when_called() {
 }
 
 #[test]
+fn a_host_can_run_an_escaping_thunk_after_answering_the_operation() {
+    let saved = Arc::new(Mutex::new(None));
+    let kept = saved.clone();
+    let mut bindings = Bindings::new();
+    bindings.function(
+        "test:schedule",
+        move |call: &OperationCall<'_>, _body: Callable| {
+            *kept.lock().unwrap() = Some(call.keep(0).unwrap());
+        },
+    );
+    let program = program(load(
+        bindings,
+        "extern fn schedule(escaping body: Thunk<Int>) -> {}\nlet n = 21\nschedule(n * 2)",
+    ));
+    drive(program.test_request(Want::Complete(program.root()))).unwrap();
+    let callable = saved.lock().unwrap().take().unwrap();
+    let result = drive(program.test_request(Want::Call {
+        callable,
+        args: vec![],
+    }))
+    .unwrap();
+    assert_eq!(i64::from_gcsl(&result).unwrap(), 42);
+}
+
+#[test]
 fn a_call_only_callable_can_be_invoked_only_during_its_callback() {
     let saved = Arc::new(Mutex::new(None));
     let kept = saved.clone();
