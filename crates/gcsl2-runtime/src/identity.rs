@@ -1902,6 +1902,10 @@ impl CodeIdentities {
                 number(&mut frame.out, *len);
             }
             ErrorKind::Thrown => out.push(8),
+            ErrorKind::Exit(status) => {
+                out.push(18);
+                out.push(*status);
+            }
             ErrorKind::BrokeDeclaration {
                 operation,
                 answer,

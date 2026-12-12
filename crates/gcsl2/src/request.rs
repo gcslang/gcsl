@@ -298,6 +298,15 @@ struct FailureDetails {
 }
 
 impl Failure {
+    /// The status requested by `process.exit`, if this is how the
+    /// program ended. A host application keeps control of its own process.
+    pub fn exit_status(&self) -> Option<u8> {
+        match self.details.runtime.kind {
+            ErrorKind::Exit(status) => Some(status),
+            _ => None,
+        }
+    }
+
     /// Whether the evaluation aborted and could never have caught this
     /// failure.
     pub fn is_abort(&self) -> bool {
@@ -424,6 +433,7 @@ fn library_boundary(program: &Program, error: &EvalError) -> Option<(usize, Labe
     };
     let message = match error.kind {
         ErrorKind::Aborted(_) => format!("{name} aborted here"),
+        ErrorKind::Exit(_) => "exit requested here".to_owned(),
         ErrorKind::Thrown => format!("{name} threw this"),
         _ => format!("{name} failed here"),
     };
@@ -543,6 +553,13 @@ impl<'a> Call<'a> {
             return Err(NotEscaping);
         }
         handle.callable().map_err(|_| NotEscaping)
+    }
+
+    pub(crate) fn exit(&self, status: u8) -> Answer {
+        Answer::Failure(Failure::new(
+            self.program,
+            EvalError::new(ErrorKind::Exit(status), self.place),
+        ))
     }
 
     pub(crate) fn mismatch(&self, mismatch: Mismatch) -> Answer {

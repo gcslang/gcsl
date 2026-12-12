@@ -147,6 +147,9 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Stop::Finished(Err(failure)) => {
+                    if let Some(status) = failure.exit_status() {
+                        return ExitCode::from(status);
+                    }
                     eprint!(
                         "{}",
                         display(

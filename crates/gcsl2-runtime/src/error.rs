@@ -58,6 +58,8 @@ impl Sequence {
 /// What went wrong while evaluating.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ErrorKind {
+    /// The program requested an exit. Only the command itself exits.
+    Exit(u8),
     /// A value needed itself to be computed.
     DependsOnItself,
     /// Calls nested deeper than [`MAX_CALL_DEPTH`](crate::MAX_CALL_DEPTH)
@@ -192,7 +194,8 @@ impl ErrorKind {
     pub fn is_abort(&self) -> bool {
         matches!(
             self,
-            ErrorKind::Aborted(_)
+            ErrorKind::Exit(_)
+                | ErrorKind::Aborted(_)
                 | ErrorKind::CallTooDeep
                 | ErrorKind::Arith(ArithError::IntTooLarge)
                 | ErrorKind::BrokeDeclaration { .. }
@@ -214,7 +217,8 @@ impl ErrorKind {
         };
         let text = |text: &str| Value::String(text.into());
         let (name, fields): (&str, Vec<(&str, Value)>) = match self {
-            ErrorKind::CallTooDeep
+            ErrorKind::Exit(_)
+            | ErrorKind::CallTooDeep
             | ErrorKind::Thrown
             | ErrorKind::Aborted(_)
             | ErrorKind::BrokeDeclaration { .. }
@@ -450,6 +454,12 @@ impl EvalError {
             Diagnostic::error(message, self.span).with_primary_label(label)
         };
         let arith = match &self.kind {
+            ErrorKind::Exit(status) => {
+                return error(
+                    &format!("the program exited with status {status}"),
+                    "exit requested here",
+                );
+            }
             ErrorKind::Arith(arith) => *arith,
             ErrorKind::Thrown => {
                 return Diagnostic::error(message(self), self.span)

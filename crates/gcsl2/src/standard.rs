@@ -68,6 +68,7 @@ pub(crate) fn system(arguments: Vec<String>) -> Bindings {
     environment::bind(&mut bindings, arguments);
     files::bind(&mut bindings, &streams);
     process::bind(&mut bindings);
+    bindings.operation("process:exit", Exit);
     random::bind(&mut bindings);
     bindings.mark_standard();
     bindings
@@ -132,6 +133,24 @@ impl IntoError for Error {
             .make(self.0, self.1)
             .map(Answer::Error)
             .map_err(|error| Mismatch::new(error.to_string()))
+    }
+}
+
+struct Exit;
+
+impl Operation for Exit {
+    fn needs(&self) -> &[Need] {
+        &[Need::Complete]
+    }
+
+    fn call(&self, call: &OperationCall<'_>) -> Answer {
+        let status = match crate::Int::from_gcsl(&call.args()[0]) {
+            Ok(status) => status,
+            Err(error) => return call.mismatch(error),
+        };
+        // The command returns the low byte, even for a negative or large Int.
+        let byte = status.rem(&256.into()).expect("nonzero modulus");
+        call.exit(u8::try_from(byte.to_i64().expect("a byte")).expect("a byte"))
     }
 }
 
