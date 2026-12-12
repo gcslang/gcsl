@@ -541,6 +541,55 @@ fn a_host_can_run_an_escaping_thunk_after_answering_the_operation() {
 }
 
 #[test]
+fn a_deferred_method_keeps_its_receiver_offset_and_each_calls_own_scope() {
+    let mut bindings = Bindings::new();
+    bindings.defer_all();
+    let p = program(load(
+        bindings,
+        "type Callback = (): Int
+         type Job = distinct Int
+         impl Job {
+             extern fn schedule(n: Int, first: Callback, escaping later: (): Int): Int
+         }
+         [Job{ 4 }.schedule(1, () => 3, () => 9),
+          Job{ 4 }.schedule(2, () => 5, () => 11)]",
+    ));
+    let mut request = p.test_request(Want::Complete(p.root()));
+    let Stop::Waiting(calls) = request.run() else {
+        panic!("expected deferred operations")
+    };
+    let mut scopes = BTreeMap::new();
+    for demand in calls {
+        let call = demand.deferred_call().unwrap();
+        let index = drive(p.test_request(Want::Look(call.args()[1].clone()))).unwrap();
+        assert!(call.keep(0).is_err());
+        assert!(call.keep(1).is_err());
+        assert!(call.keep(2).is_err());
+        let first = Callable::from_gcsl(&call.args()[2]).unwrap();
+        scopes.insert(
+            i64::from_gcsl(&index).unwrap(),
+            (first, call.keep(3).unwrap(), demand.take_fulfil().unwrap()),
+        );
+    }
+    let invoke = |f: &Callable| {
+        drive(p.test_request(Want::Call {
+            callable: f.clone(),
+            args: vec![],
+        }))
+        .map(|h| i64::from_gcsl(&h).unwrap())
+    };
+    for (index, expected) in [(1, 3), (2, 5)] {
+        let (first, later, answer) = scopes.remove(&index).unwrap();
+        assert_eq!(invoke(&first).unwrap(), expected);
+        answer.value(index);
+        let failure = invoke(&first).unwrap_err();
+        assert!(failure.diagnostic.primary.message.contains("call-only"));
+        assert_eq!(invoke(&later).unwrap(), expected + 6);
+    }
+    assert_eq!(show(&drive(request).unwrap()), "[1, 2]");
+}
+
+#[test]
 fn a_call_only_callable_can_be_invoked_only_during_its_callback() {
     let saved = Arc::new(Mutex::new(None));
     let kept = saved.clone();
@@ -783,6 +832,10 @@ fn earlier_typed_cases_agree_across_eight_request_threads() {
         (
             stringify!(a_method_read_from_an_object_keeps_its_receiver_when_called),
             a_method_read_from_an_object_keeps_its_receiver_when_called,
+        ),
+        (
+            stringify!(a_deferred_method_keeps_its_receiver_offset_and_each_calls_own_scope),
+            a_deferred_method_keeps_its_receiver_offset_and_each_calls_own_scope,
         ),
         (
             stringify!(a_call_only_callable_can_be_invoked_only_during_its_callback),

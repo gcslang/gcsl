@@ -3,7 +3,7 @@
 use std::any::TypeId;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use gcsl2_check::{ExternKind, HostDeclaration};
 use gcsl2_runtime::ir::OpId;
@@ -576,7 +576,46 @@ struct BoundOperation {
     implementation: Option<Arc<dyn Operation>>,
     silent_debug: bool,
     needs: Vec<Need>,
-    escaping: Vec<bool>,
+    escaping: Box<[bool]>,
+    callables: OnceLock<Arc<[CallableParameter]>>,
+}
+
+/// Only callable parameters need special access for a host. Their types
+/// and receiver offsets are fixed when this operation is linked.
+pub(crate) struct CallableParameter {
+    pub(crate) index: usize,
+    pub(crate) escaping: bool,
+}
+
+impl BoundOperation {
+    /// Resolve aliases once per operation, and only for a call the host
+    /// sees. An unused declaration needs no runtime type comparisons.
+    fn callable_parameters(
+        &self,
+        program: &Program,
+        params: &[RtType],
+    ) -> &Arc<[CallableParameter]> {
+        self.callables.get_or_init(|| {
+            let ir = program.0.graph.program();
+            let receivers = params.len().saturating_sub(self.escaping.len());
+            let mut callables = Vec::new();
+            for (index, ty) in params.iter().enumerate() {
+                if ir.type_fits(ty, &RtType::AnyCallable) {
+                    let escaping = index
+                        .checked_sub(receivers)
+                        .and_then(|i| self.escaping.get(i))
+                        .copied()
+                        .unwrap_or(false);
+                    callables.push(CallableParameter { index, escaping });
+                }
+            }
+            if callables.is_empty() {
+                Arc::default()
+            } else {
+                callables.into()
+            }
+        })
+    }
 }
 
 fn bind_operations(
@@ -760,15 +799,12 @@ fn bind_operations(
                 implementation,
                 silent_debug: silent_debug(span),
                 needs,
-                escaping: by_span.get(&span).map_or_else(Vec::new, |declaration| {
-                    let receivers = operation
-                        .params
-                        .len()
-                        .saturating_sub(declaration.escaping.len());
-                    std::iter::repeat_n(false, receivers)
-                        .chain(declaration.escaping.iter().copied())
-                        .collect()
-                }),
+                escaping: by_span
+                    .get(&span)
+                    .filter(|d| d.escaping.contains(&true))
+                    .map(|d| d.escaping.as_slice().into())
+                    .unwrap_or_default(),
+                callables: OnceLock::new(),
             }
         })
         .collect();
@@ -784,17 +820,31 @@ struct Issuer {
     record: bool,
 }
 
+enum DeferredArgs {
+    One(gcsl2_runtime::RetainedValue),
+    Many(Box<[gcsl2_runtime::RetainedValue]>),
+}
+
 pub(crate) struct DeferredCall {
     pub(crate) op: OpId,
-    pub(crate) args: Vec<gcsl2_runtime::RetainedValue>,
+    args: DeferredArgs,
     pub(crate) order: Option<Order>,
     pub(crate) place: Span,
     pub(crate) fulfil: Mutex<Option<Fulfil>>,
-    pub(crate) escaping: Vec<bool>,
+    pub(crate) callables: Arc<[CallableParameter]>,
     /// The lifetime of the call-only callables among its arguments: the
     /// record's, which goes when the call is answered or its pending
     /// result dropped (Jack's decision 3 on the review).
-    pub(crate) scope: Arc<()>,
+    pub(crate) scope: Option<Arc<()>>,
+}
+
+impl DeferredCall {
+    pub(crate) fn args(&self) -> &[gcsl2_runtime::RetainedValue] {
+        match &self.args {
+            DeferredArgs::One(value) => std::slice::from_ref(value),
+            DeferredArgs::Many(values) => values,
+        }
+    }
 }
 
 impl Issue for Issuer {
@@ -809,31 +859,41 @@ impl Issue for Issuer {
                 .expect("a running request owns its program"),
         );
         let bound = &self.operations[raw.op().index()];
+        let access = || {
+            let params = bound.callable_parameters(&program, &raw.operation().params);
+            let scope = params.iter().any(|p| !p.escaping).then(|| Arc::new(()));
+            (params, scope)
+        };
         let Some(operation) = &bound.implementation else {
             if bound.silent_debug {
                 return RawAnswer::Handle(raw.args()[0].clone());
             }
             if self.record {
                 let (pending, fulfil) = Pending::at(&program, raw.place());
+                let (callables, scope) = access();
                 pending.raw.attach(Arc::new(DeferredCall {
                     op: raw.op(),
-                    args: raw
-                        .args()
-                        .iter()
-                        .cloned()
-                        .map(|arg| program.0.graph.retain(arg))
-                        .collect(),
+                    args: match raw.args() {
+                        [arg] => DeferredArgs::One(program.0.graph.retain(arg.clone())),
+                        args => DeferredArgs::Many(
+                            args.iter()
+                                .cloned()
+                                .map(|arg| program.0.graph.retain(arg))
+                                .collect(),
+                        ),
+                    },
                     order: raw.order(),
                     place: raw.place(),
                     fulfil: Mutex::new(Some(fulfil)),
-                    escaping: bound.escaping.clone(),
-                    scope: Arc::new(()),
+                    callables: callables.clone(),
+                    scope,
                 }));
                 return RawAnswer::Pending(pending.raw);
             }
             return RawAnswer::Pending(gcsl2_runtime::Pending::new().0);
         };
-        let call = Call::new(&program, raw, &bound.escaping);
+        let (callables, scope) = access();
+        let call = Call::new(&program, raw, callables, scope);
         operation.call(&call).into_raw(&program, raw.place())
     }
 }

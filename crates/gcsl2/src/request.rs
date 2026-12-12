@@ -13,7 +13,7 @@ use gcsl2_runtime::{
     RunStop, TraceStep,
 };
 
-use crate::program::{DeferredCall, ProgramData};
+use crate::program::{CallableParameter, DeferredCall, ProgramData};
 use crate::{
     CallId, Diagnostic, ExternValue, Float, Identity, Int, Key, Mark, Mismatch, OperationInfo,
     Order, Program, Range, RtType, Span, SteppedRange, Value,
@@ -214,23 +214,21 @@ impl Demand {
     pub fn deferred_call(&self) -> Option<Call<'_>> {
         let call = self.raw.attachment::<DeferredCall>()?;
         let operation = self.program.0.graph.program().operation(call.op);
-        let args = call
-            .args
-            .iter()
-            .map(|arg| arg.handle())
-            .collect::<Option<Vec<_>>>()?;
+        let mut args = Vec::with_capacity(call.args().len());
+        for (arg, ty) in call.args().iter().zip(&operation.params) {
+            args.push(Handle::new(&self.program, arg.handle()?, ty.clone()));
+        }
+        Call::grant_access(
+            &mut args,
+            &call.callables,
+            self.call,
+            call.place,
+            call.scope.as_ref(),
+        );
         Some(Call {
             program: &self.program,
             operation,
-            args: Call::handles(
-                &self.program,
-                operation,
-                &args,
-                &call.escaping,
-                self.call,
-                call.place,
-                Some(&call.scope),
-            ),
+            args,
             id: self.call,
             order: call.order,
             place: call.place,
@@ -462,47 +460,35 @@ struct ArgumentAccess {
 }
 
 impl<'a> Call<'a> {
-    fn handles(
-        program: &Program,
-        operation: &OperationInfo,
-        args: &[LazyValue],
-        escaping: &[bool],
+    fn grant_access(
+        args: &mut [Handle],
+        callables: &[CallableParameter],
         call: CallId,
         place: Span,
         scope: Option<&Arc<()>>,
-    ) -> Vec<Handle> {
-        args.iter()
-            .zip(&operation.params)
-            .enumerate()
-            .map(|(index, (arg, ty))| {
-                let mut handle = Handle::new(program, arg.clone(), ty.clone());
-                if program
-                    .0
-                    .graph
-                    .program()
-                    .type_fits(ty, &RtType::AnyCallable)
-                {
-                    let scope = (!escaping.get(index).copied().unwrap_or(false))
-                        .then(|| scope.map_or_else(Weak::new, Arc::downgrade));
-                    handle.access = Some(Arc::new(ArgumentAccess { call, place, scope }));
-                }
-                handle
-            })
-            .collect()
+    ) {
+        for param in callables {
+            let scope = (!param.escaping).then(|| {
+                Arc::downgrade(scope.expect("a call with call-only arguments has a scope"))
+            });
+            args[param.index].access = Some(Arc::new(ArgumentAccess { call, place, scope }));
+        }
     }
 
-    pub(crate) fn new(program: &'a Program, raw: &'a RawCall<'_>, escaping: &[bool]) -> Self {
+    pub(crate) fn new(
+        program: &'a Program,
+        raw: &'a RawCall<'_>,
+        callables: &[CallableParameter],
+        scope: Option<Arc<()>>,
+    ) -> Self {
         let operation = raw.operation();
-        let scope = Arc::new(());
-        let args = Self::handles(
-            program,
-            operation,
-            raw.args(),
-            escaping,
-            raw.id(),
-            raw.place(),
-            Some(&scope),
-        );
+        let mut args: Vec<_> = raw
+            .args()
+            .iter()
+            .zip(&operation.params)
+            .map(|(arg, ty)| Handle::new(program, arg.clone(), ty.clone()))
+            .collect();
+        Self::grant_access(&mut args, callables, raw.id(), raw.place(), scope.as_ref());
         Self {
             program,
             operation,
@@ -511,7 +497,7 @@ impl<'a> Call<'a> {
             order: raw.order(),
             place: raw.place(),
             chain: raw.chain().iter().map(TraceStep::span).collect(),
-            _scope: Some(scope),
+            _scope: scope,
         }
     }
 
