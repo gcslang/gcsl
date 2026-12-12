@@ -1642,8 +1642,7 @@ impl Checker<'_> {
         matches!(
             last.expr().as_ref().map(unparenthesized),
             Some(Expr::Abort(_))
-        ) && !body
-            .syntax()
+        ) && !GreenRef::of(body.syntax())
             .descendants()
             .any(|node| node.kind() == SyntaxKind::ReturnExpr)
     }
@@ -1652,60 +1651,58 @@ impl Checker<'_> {
     /// that are never used or never changed.
     pub(crate) fn pop_scope(&mut self) {
         let scope = self.scopes.scopes.pop().expect("a block is being checked");
-        let mut warnings = Vec::new();
         for &id in &scope.declared {
-            if self.near_syntax_error(self.scopes.bindings[id.0].name_span) {
-                continue;
-            }
             let binding = &self.scopes.bindings[id.0];
             let name = &binding.name;
-            let shown = quoted(name);
+            // Only walk back to the enclosing block for a potential warning.
+            let valid = || !self.near_syntax_error(binding.name_span);
             if binding.local && !binding.read {
                 // A binding whose value is wrong has been reported already.
-                if !name.starts_with('_') && binding.current.slot.is_some() {
-                    let mut warning =
-                        Diagnostic::warning(format!("{shown} is never used"), binding.name_span)
-                            .with_note("so it is never computed");
-                    // In `let { x } = item`, changing the name to `_x`
-                    // would ask the object for a different field.
-                    if self
-                        .name_owner(binding.name_span)
-                        .is_none_or(|owner| owner.kind() != SyntaxKind::ObjectPattern)
-                    {
-                        warning = warning.with_possible_suggestion(
-                            "if that is deliberate, start the name with `_`",
-                            binding.name_span,
-                            name::display(&format!("_{name}")),
-                        );
-                    }
-                    warnings.push(warning);
+                if name.starts_with('_') || binding.current.slot.is_none() || !valid() {
+                    continue;
                 }
-                continue;
-            }
-            if let Some(mut_range) = binding.mut_range
+                let mut warning = Diagnostic::warning(
+                    format!("{} is never used", quoted(name)),
+                    binding.name_span,
+                )
+                .with_note("so it is never computed");
+                // In `let { x } = item`, changing the name to `_x`
+                // would ask the object for a different field.
+                if self
+                    .name_owner(binding.name_span)
+                    .is_none_or(|owner| owner.kind() != SyntaxKind::ObjectPattern)
+                {
+                    warning = warning.with_possible_suggestion(
+                        "if that is deliberate, start the name with `_`",
+                        binding.name_span,
+                        name::display(&format!("_{name}")),
+                    );
+                }
+                self.report(warning);
+            } else if let Some(mut_range) = binding.mut_range
                 && !binding.assigned
+                && valid()
             {
                 // In the file of its name, which is not the current one for
                 // a unit's top level.
                 let mut_span = Span::new(binding.name_span.file, mut_range);
-                warnings.push(
-                    Diagnostic::warning(format!("{shown} never changes"), binding.name_span)
-                        .with_label(mut_span, "it is declared `mut`")
-                        .with_suggestion("remove `mut`", mut_span, ""),
-                );
-            }
-            if binding.local && binding.assigned && !binding.current.read {
-                warnings.push(
+                self.report(
                     Diagnostic::warning(
-                        format!("this value of {shown} is never used"),
+                        format!("{} never changes", quoted(name)),
+                        binding.name_span,
+                    )
+                    .with_label(mut_span, "it is declared `mut`")
+                    .with_suggestion("remove `mut`", mut_span, ""),
+                );
+            } else if binding.local && binding.assigned && !binding.current.read && valid() {
+                self.report(
+                    Diagnostic::warning(
+                        format!("this value of {} is never used", quoted(name)),
                         binding.current.span,
                     )
                     .with_note("so it is never computed"),
                 );
             }
-        }
-        for warning in warnings {
-            self.report(warning);
         }
     }
 
