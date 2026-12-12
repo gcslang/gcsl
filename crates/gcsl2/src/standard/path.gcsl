@@ -1,7 +1,13 @@
+import Data, ToData from "data"
+
 # A path is its text. None of these operations access the file system.
 type Path = distinct String
 
 fn Path(text: String): Path { Path{ text } }
+
+impl ToData for Path {
+    fn toData(): Data { (this: String) }
+}
 
 impl Divide<String, Path> for Path {
     fn divide(other: String): Path throws Error::InvalidArgument {

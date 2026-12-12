@@ -93,6 +93,22 @@ assert json.write({ z = true; a = [1,2] }, indent = 2, sortKeys = true) == "{{\n
 }
 
 #[test]
+fn standard_types_convert_even_inside_an_object_without_opening_a_file() {
+    check(
+        r#"
+import File, Dir from "fs"
+import Path from "path"
+import Duration from "time"
+let info = { entries = [Path("a"), File("b"), Dir("c")]; wait = Duration.milliseconds(250) }
+assert json.write(info) == r"""{"entries":["a","b","c"],"wait":0.25}"""
+assert Path("a").toData() == "a"
+assert File("b").toData() == "b"
+assert Dir("c").toData() == "c"
+"#,
+    );
+}
+
+#[test]
 fn nested_documents_use_the_same_limit_on_read_and_write() {
     check(
         r####"

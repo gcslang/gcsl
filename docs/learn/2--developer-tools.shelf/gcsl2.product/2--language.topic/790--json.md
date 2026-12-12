@@ -48,7 +48,9 @@ level. Use `sortKeys = true` to sort the keys of each object.
 
 A distinct value normally contributes its payload. Implement `ToData`
 from `"data"` to choose what to write, including for a value inside
-another object or list. Bytes become base64 text.
+another object or list. Bytes become base64 text. A duration gives its
+length in seconds. A path, file, or directory gives its path as text
+without accessing the file system.
 
 ```gcsl
 import "json"

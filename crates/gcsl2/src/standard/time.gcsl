@@ -1,3 +1,5 @@
+import Data, ToData from "data"
+
 # Both measurements use whole nanoseconds. Only now and sleep need a host.
 type Duration = distinct { nanoseconds: Int }
 type Instant = distinct { nanoseconds: Int }
@@ -37,6 +39,10 @@ impl Duration {
     fn inMinutes(): Float { this.nanoseconds / 60000000000 }
     fn inHours(): Float { this.nanoseconds / 3600000000000 }
     fn inDays(): Float { this.nanoseconds / 86400000000000 }
+}
+
+impl ToData for Duration {
+    fn toData(): Data { this.inSeconds() }
 }
 
 impl ToString for Duration {
