@@ -164,6 +164,10 @@ the value as their first argument. When a field hides a method of the same
 name, the field's completion detail shows how to reach the method if the
 checker knows a name for it.
 
+In a type annotation, type `api.util.` to see the types shared by the
+`util` directory that `api` exports. After `api.util.Shape::`, completion
+lists the members of that directory's `Shape` enum.
+
 Type `#[` for properties in scope or `#[lib.` for properties from an
 imported directory named `lib`. Inside the parentheses, completion and
 signature help work as they do in a function call.

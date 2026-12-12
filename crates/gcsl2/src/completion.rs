@@ -1462,6 +1462,25 @@ impl Analysis {
         let name = name.trim_matches('`');
         let span = Span::new(file, family.text_range());
         let prefix = format!("{name}::");
+        if let Some(dot) = family
+            .first_token()?
+            .prev_token()
+            .filter(|token| token.kind() == SyntaxKind::Dot)
+        {
+            // A qualified type reads the whole member name from that
+            // directory. An unrelated local enum may have the same name.
+            let unit = self.type_directory(file, offset, &dot)?;
+            let candidates = self
+                .tables
+                .shared(unit, true)
+                .filter(|named| self.symbol(named.symbol).role == Role::EnumMember)
+                .filter_map(|named| {
+                    let member = named.name.strip_prefix(&prefix)?;
+                    Some(self.candidate(member.into(), named.symbol, Origin::Shared))
+                })
+                .collect();
+            return Some((Place::EnumMember { family: span }, candidates));
+        }
         let visible = self.tables.visible(
             self,
             file,
@@ -1711,18 +1730,18 @@ impl Analysis {
             return Some((Place::Property, properties));
         }
         let parent = dot.parent()?;
-        if parent.kind() == SyntaxKind::Path {
+        // In an unfinished type the parser leaves a trailing dot outside
+        // the path until there is a name after it.
+        if parent.kind() == SyntaxKind::Path
+            || (dot.kind() == SyntaxKind::Dot
+                && dot.text_range().end() == offset
+                && dot
+                    .prev_token()
+                    .and_then(|token| token.parent())
+                    .is_some_and(|node| in_type(&node, dot.text_range().start())))
+        {
             // `util.` in a type: the types an imported directory shares.
-            let name = std::iter::successors(dot.prev_sibling_or_token(), |element| {
-                element.prev_sibling_or_token()
-            })
-            .find_map(|element| element.into_node())
-            .filter(|node| node.kind() == SyntaxKind::NameRef)?;
-            let name = name.text().to_string();
-            let symbol = self
-                .tables
-                .lookup(self, file, offset, name.trim_matches('`'))?;
-            let unit = self.tables.unit_of_directory(self.definition(symbol))?;
+            let unit = self.type_directory(file, offset, dot)?;
             let candidates = self
                 .tables
                 .shared(unit, false)
@@ -1766,6 +1785,42 @@ impl Analysis {
                 (place, candidates)
             }
         })
+    }
+
+    /// The directory before a dot in a type path. Only the first name is
+    /// in scope. Each following name must be shared by the previous one.
+    fn type_directory(&self, file: FileId, offset: TextSize, dot: &SyntaxToken) -> Option<u32> {
+        let last = dot.prev_token()?.parent()?;
+        if last.kind() != SyntaxKind::NameRef {
+            return None;
+        }
+        let path = last
+            .parent()
+            .filter(|node| node.kind() == SyntaxKind::Path)
+            .unwrap_or(last);
+        let mut unit = None;
+        for token in path
+            .descendants_with_tokens()
+            .filter_map(|element| element.into_token())
+            .take_while(|token| token.text_range().start() < dot.text_range().start())
+            .filter(|token| token.kind() != SyntaxKind::Dot)
+        {
+            if !token.kind().is_name() {
+                return None;
+            }
+            let name = gcsl2_syntax::name::text(token.kind(), token.text()).ok()?;
+            let symbol = match unit {
+                None => self.tables.lookup(self, file, offset, name)?,
+                Some(unit) => {
+                    self.tables
+                        .shared(unit, false)
+                        .find(|named| &*named.name == name)?
+                        .symbol
+                }
+            };
+            unit = Some(self.tables.unit_of_directory(self.definition(symbol))?);
+        }
+        unit
     }
 
     /// The candidate for `member`, a member of a value.

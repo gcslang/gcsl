@@ -842,6 +842,49 @@ fn members_of_an_imported_directory() {
 }
 
 #[test]
+fn qualified_type_completion_follows_the_directory_chain() {
+    let complete = |ty: &str| {
+        let text = format!(
+            "import api\nimport outer as lib\nimport wrong as util\ntype Shape = enum\ntype Shape::Here = Int\nfn use(x: {ty}) {{ x }}"
+        );
+        ask(&[
+            (MOD, ""),
+            ("/proj/outer/dir.gcsl", "export api as child"),
+            (
+                "/proj/api/dir.gcsl",
+                "export util\nexport util as `under space`\ntype Build = Int",
+            ),
+            (
+                "/proj/util/dir.gcsl",
+                "type Pair<T> = { value: T }\nsize = 3\ntype Shape = enum\ntype Shape::Circle = Int",
+            ),
+            ("/proj/wrong/dir.gcsl", "type Mismatch = Bool"),
+            ("/proj/app/main.gcsl", &text),
+        ])
+        .completions()
+    };
+    let found = complete("api.‸");
+    assert!(offers(&found, "Build"));
+    for ty in [
+        "api.util.‸",
+        "api.util.P‸air<Int>",
+        "api.`under space`.‸",
+        "lib.child.util.‸",
+    ] {
+        let found = complete(ty);
+        assert_eq!(found.place, Place::TypeName, "{ty}");
+        assert!(offers(&found, "Pair"), "{ty}");
+        assert!(
+            !offers(&found, "size") && !offers(&found, "Mismatch"),
+            "{ty}"
+        );
+    }
+    let found = complete("api.util.Shape::‸");
+    assert_eq!(names(&found.candidates), ["Circle"]);
+    assert!(complete("missing.util.‸X").candidates.is_empty());
+}
+
+#[test]
 fn nothing_after_a_dot_on_a_value_whose_type_is_not_known() {
     let asked = one("x = nowhere.‸\ny = 1");
     let found = asked.completions();
